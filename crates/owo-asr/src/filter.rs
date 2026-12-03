@@ -523,14 +523,10 @@ fn is_standalone_outro_boh(normalized: &str) -> bool {
     }
     // Catch minor trailing-word outro variants like "thank you for watching everyone" (<= 6 words).
     let word_count = normalized.split_whitespace().count();
-    if word_count <= 6
+    word_count <= 6
         && (normalized.starts_with("thank you for watching")
             || normalized.starts_with("thanks for watching")
             || normalized.starts_with("please like and subscribe"))
-    {
-        return true;
-    }
-    false
 }
 
 fn zlib_compression_ratio(bytes: &[u8]) -> f64 {

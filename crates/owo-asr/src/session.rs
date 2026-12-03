@@ -424,8 +424,13 @@ impl ProgressiveAsrSession {
         // Keep up to TRAILING_SILENCE_PAD_MS of trailing silence frames after last speech frame.
         let mut pad_ms = 0_u64;
         let mut cut_idx = last_speech_idx;
-        for idx in (last_speech_idx + 1)..self.active_frames.len() {
-            pad_ms = pad_ms.saturating_add(self.active_frames[idx].duration_ms);
+        for (idx, frame) in self
+            .active_frames
+            .iter()
+            .enumerate()
+            .skip(last_speech_idx + 1)
+        {
+            pad_ms = pad_ms.saturating_add(frame.duration_ms);
             cut_idx = idx;
             if pad_ms >= TRAILING_SILENCE_PAD_MS {
                 break;
@@ -444,8 +449,8 @@ impl ProgressiveAsrSession {
         // at least one frame on the left and leave remainder frames on the right when possible.
         let mut window_ms = 0_u64;
         let mut start_idx = len - 1;
-        for idx in (1..len).rev() {
-            window_ms = window_ms.saturating_add(self.active_frames[idx].duration_ms);
+        for (idx, frame) in self.active_frames.iter().enumerate().skip(1).rev() {
+            window_ms = window_ms.saturating_add(frame.duration_ms);
             start_idx = idx;
             if window_ms >= self.config.split_search_window_ms {
                 break;
@@ -456,8 +461,13 @@ impl ProgressiveAsrSession {
         let mut best_non_speech: Option<(usize, f32)> = None;
         let mut best_overall: (usize, f32) = (end_inclusive, f32::INFINITY);
 
-        for idx in start_idx..=end_inclusive {
-            let frame = self.active_frames[idx];
+        for (idx, &frame) in self
+            .active_frames
+            .iter()
+            .enumerate()
+            .take(end_inclusive + 1)
+            .skip(start_idx)
+        {
             if !frame.is_speech {
                 match best_non_speech {
                     None => best_non_speech = Some((idx, frame.rms)),
