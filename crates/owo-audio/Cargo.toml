@@ -1,0 +1,26 @@
+[package]
+name = "owo-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Apple Silicon-native CoreAudio AUHAL capture, vDSP 3:1 FIR decimation, pre-roll ring, SIMD VAD, and 120 Hz HUD metering for OwO Speak."
+
+[lints]
+workspace = true
+
+[dependencies]
+earshot.workspace = true
+libc.workspace = true
+objc2-audio-toolbox.workspace = true
+objc2-core-audio.workspace = true
+objc2-core-audio-types.workspace = true
+owo-core.workspace = true
+rtrb.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[[bench]]
+name = "dsp_bench"
+harness = false

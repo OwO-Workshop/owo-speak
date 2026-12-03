@@ -1,0 +1,811 @@
+//! Off-RT DSP worker and audio route supervisor wiring Tier-1 `rtrb` SPSC -> 80 Hz HPF ->
+//! 48->16 kHz `vDSP_desamp` / fallback resampler -> 500 ms `Zeroizing` Pre-Roll Ring ->
+//! `VadEngine` + 120 Hz HUD `MeterRing` + Mach RT workgroup join + hot-swap rebuilds.
+
+use std::sync::Arc;
+
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::auhal::{CaptureFactory, CaptureStream, GrantedHardwareFormat};
+use crate::config::{AudioConfig, CaptureMode, TARGET_SAMPLE_RATE_HZ};
+use crate::device::{
+    AudioDeviceInfo, AudioHardwareBackend, DeviceSelection, RouteEvent, RouteEventBus,
+    select_input_device,
+};
+use crate::dsp::{AudioResampler, HighPassBiquad};
+use crate::error::AudioResult;
+use crate::meter::{MeterAnalyzer, MeterConsumer, MeterProducer, MeterRing};
+use crate::preroll::{
+    AudioTransferConsumer, AudioTransferRing, HostTimeBase, PreRollRing, PreRollSnapshot,
+};
+use crate::vad::{VadDecision, VadEngine};
+use crate::workgroup::{WorkgroupOps, WorkgroupStatus};
+
+/// Maximum input samples drained per `DspWorker::poll_once` iteration (fixed scratch capacity).
+const DSP_POLL_CHUNK_SAMPLES: usize = 2_048;
+
+/// Summary of one off-RT [`DspWorker::poll_once`] processing pass.
+#[derive(Debug, Clone, Default)]
+pub struct DspStepReport {
+    /// Raw hardware-rate samples drained from Tier-1 `rtrb`.
+    pub input_samples_drained: usize,
+    /// Canonical 16 kHz mono samples written into the 500 ms Pre-Roll Ring.
+    pub output_samples_16k: usize,
+    /// VAD decisions emitted for every completed 16 ms (256-sample) frame in this pass.
+    pub vad_decisions: Vec<VadDecision>,
+    /// Number of 120 Hz HUD meter frames published (false drops are tracked in `MeterStats`).
+    pub meter_frames_published: usize,
+}
+
+/// Off-RT DSP, pre-roll, VAD, and HUD metering worker processing Tier-1 SPSC audio chunks.
+pub struct DspWorker {
+    consumer: AudioTransferConsumer,
+    input_sample_rate_hz: u32,
+    hpf: HighPassBiquad,
+    resampler: AudioResampler,
+    preroll: PreRollRing,
+    vad: Box<dyn VadEngine>,
+    vad_accum: Zeroizing<Box<[f32]>>,
+    vad_accum_len: usize,
+    meter_analyzer: MeterAnalyzer,
+    meter_producer: MeterProducer,
+    input_scratch: Zeroizing<Box<[f32]>>,
+    output_scratch: Zeroizing<Box<[f32]>>,
+    timebase: HostTimeBase,
+    last_host_time: u64,
+    last_speech: bool,
+}
+
+impl DspWorker {
+    /// Creates a [`DspWorker`] bound to `consumer` at `input_sample_rate_hz` with system Mach timebase.
+    pub fn new(
+        consumer: AudioTransferConsumer,
+        input_sample_rate_hz: u32,
+        vad: Box<dyn VadEngine>,
+        meter_producer: MeterProducer,
+    ) -> AudioResult<Self> {
+        Self::with_timebase(
+            consumer,
+            input_sample_rate_hz,
+            vad,
+            meter_producer,
+            HostTimeBase::system(),
+        )
+    }
+
+    /// Creates a [`DspWorker`] with an explicit [`HostTimeBase`] for deterministic headless tests.
+    pub fn with_timebase(
+        consumer: AudioTransferConsumer,
+        input_sample_rate_hz: u32,
+        vad: Box<dyn VadEngine>,
+        meter_producer: MeterProducer,
+        timebase: HostTimeBase,
+    ) -> AudioResult<Self> {
+        let hpf = HighPassBiquad::new_80hz(input_sample_rate_hz)?;
+        let resampler = AudioResampler::new(input_sample_rate_hz, DSP_POLL_CHUNK_SAMPLES)?;
+        let out_cap = resampler.max_output_len(DSP_POLL_CHUNK_SAMPLES).max(512);
+        let vad_frame_len = vad.frame_samples().max(1);
+
+        Ok(Self {
+            consumer,
+            input_sample_rate_hz,
+            hpf,
+            resampler,
+            preroll: PreRollRing::with_timebase(timebase),
+            vad,
+            vad_accum: Zeroizing::new(vec![0.0_f32; vad_frame_len].into_boxed_slice()),
+            vad_accum_len: 0,
+            meter_analyzer: MeterAnalyzer::new(),
+            meter_producer,
+            input_scratch: Zeroizing::new(vec![0.0_f32; DSP_POLL_CHUNK_SAMPLES].into_boxed_slice()),
+            output_scratch: Zeroizing::new(vec![0.0_f32; out_cap].into_boxed_slice()),
+            timebase,
+            last_host_time: 0,
+            last_speech: false,
+        })
+    }
+
+    /// Attempts to join the active device's Apple Silicon HAL I/O RT workgroup on the calling thread.
+    pub fn join_workgroup(
+        &self,
+        ops: &dyn WorkgroupOps,
+        device_id: u32,
+    ) -> AudioResult<WorkgroupStatus> {
+        ops.join_device_workgroup(device_id)
+    }
+
+    /// Drains one chunk from Tier-1 `rtrb`, runs 80 Hz HPF -> resampler -> Pre-Roll Ring ->
+    /// VAD -> 120 Hz HUD meter publishing, returning a summary of processed frames.
+    pub fn poll_once(&mut self) -> AudioResult<DspStepReport> {
+        let mut report = DspStepReport::default();
+        let (drained, anchor) = self.consumer.pop_chunk(&mut self.input_scratch);
+        if drained == 0 {
+            return Ok(report);
+        }
+        report.input_samples_drained = drained;
+
+        let chunk_start_host_time = match anchor {
+            Some(anc) => {
+                // Interpolate from the anchor's sample index to this drained chunk's start.
+                let chunk_start_idx = self
+                    .consumer
+                    .consumed_samples()
+                    .saturating_sub(drained as u64);
+                let delta_samples = chunk_start_idx.saturating_sub(anc.sample_index);
+                let delta_ticks = self
+                    .timebase
+                    .samples_to_ticks(delta_samples, self.input_sample_rate_hz)?;
+                anc.host_time.saturating_add(delta_ticks)
+            }
+            None => self.last_host_time,
+        };
+
+        let in_slice = &mut self.input_scratch[..drained];
+        self.hpf.process_in_place(in_slice)?;
+
+        let out_count = self.resampler.process(in_slice, &mut self.output_scratch)?;
+        report.output_samples_16k = out_count;
+
+        if out_count == 0 {
+            return Ok(report);
+        }
+
+        let out_16k = &self.output_scratch[..out_count];
+        self.preroll.push_samples(out_16k, chunk_start_host_time)?;
+
+        let out_span_ticks = self
+            .timebase
+            .samples_to_ticks(out_count as u64, TARGET_SAMPLE_RATE_HZ)?;
+        self.last_host_time = chunk_start_host_time.saturating_add(out_span_ticks);
+
+        // Feed exact `vad.frame_samples()` (256-sample / 16 ms) windows into `VadEngine`.
+        let frame_len = self.vad_accum.len();
+        let mut offset = 0_usize;
+        while offset < out_16k.len() {
+            let need = frame_len - self.vad_accum_len;
+            let take = need.min(out_16k.len() - offset);
+            self.vad_accum[self.vad_accum_len..self.vad_accum_len + take]
+                .copy_from_slice(&out_16k[offset..offset + take]);
+            self.vad_accum_len += take;
+            offset += take;
+
+            if self.vad_accum_len == frame_len {
+                let decision = self.vad.process_frame(&self.vad_accum)?;
+                self.last_speech = decision.is_speech;
+                report.vad_decisions.push(decision);
+                self.vad_accum_len = 0;
+
+                // Publish synchronized meter frame per 16 ms VAD frame.
+                let frame_ticks = self
+                    .timebase
+                    .samples_to_ticks(offset as u64, TARGET_SAMPLE_RATE_HZ)?;
+                let frame_host_time = chunk_start_host_time.saturating_add(frame_ticks);
+                let meter_frame = self.meter_analyzer.analyze(
+                    &self.vad_accum,
+                    frame_host_time,
+                    decision.is_speech,
+                );
+                if self.meter_producer.publish(meter_frame) {
+                    report.meter_frames_published += 1;
+                }
+            }
+        }
+
+        // If sub-frame samples arrived without completing a 256-sample VAD frame, still publish
+        // a responsive 120 Hz HUD update so the Metal waveform stays smooth on 128-frame callbacks.
+        if report.vad_decisions.is_empty() {
+            let meter_frame =
+                self.meter_analyzer
+                    .analyze(out_16k, self.last_host_time, self.last_speech);
+            if self.meter_producer.publish(meter_frame) {
+                report.meter_frames_published += 1;
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Snapshots `duration_ms` (`1..=500 ms`) of chronological pre-roll PCM + interpolated `mHostTime`.
+    pub fn snapshot_preroll(&self, duration_ms: u16) -> AudioResult<PreRollSnapshot> {
+        self.preroll.snapshot_preroll(duration_ms)
+    }
+
+    /// Returns `true` when the active resampler uses the 48 -> 16 kHz `vDSP_desamp` fast path.
+    pub fn is_fast_path_48k(&self) -> bool {
+        self.resampler.is_fast_path()
+    }
+
+    /// Returns the number of 16 kHz mono samples currently buffered in the 500 ms pre-roll ring.
+    pub fn preroll_len(&self) -> usize {
+        self.preroll.len()
+    }
+
+    /// Zeroizes all PCM buffers (pre-roll ring, VAD accumulator, scratch buffers) and resets DSP/VAD.
+    pub fn reset(&mut self) {
+        self.preroll.reset();
+        self.hpf.reset();
+        self.resampler.reset();
+        self.vad.reset();
+        self.vad_accum.zeroize();
+        self.vad_accum_len = 0;
+        self.input_scratch.zeroize();
+        self.output_scratch.zeroize();
+        self.meter_analyzer.reset();
+        self.last_speech = false;
+    }
+}
+
+/// Active pipeline session handle returned when [`AudioSupervisor`] opens or rebuilds capture.
+pub struct ActivePipelineSession {
+    /// Device selection decision (including any Bluetooth/A2DP guard fallback info).
+    pub selection: DeviceSelection,
+    /// Verified hardware buffer/sample-rate parameters negotiated by AUHAL.
+    pub granted_format: GrantedHardwareFormat,
+    /// Tier-1 SPSC consumer ready to construct or rebind a [`DspWorker`].
+    pub transfer_consumer: AudioTransferConsumer,
+    /// 120 Hz HUD meter consumer for the `OwO Pill` Metal renderer.
+    pub meter_consumer: MeterConsumer,
+    /// 120 Hz HUD meter producer passed into [`DspWorker`].
+    pub meter_producer: MeterProducer,
+}
+
+impl std::fmt::Debug for ActivePipelineSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActivePipelineSession")
+            .field("selection", &self.selection)
+            .field("granted_format", &self.granted_format)
+            .finish()
+    }
+}
+
+/// Outcome of processing pending CoreAudio route changes in [`AudioSupervisor::handle_route_events`].
+#[derive(Debug)]
+pub enum RouteHandlingOutcome {
+    /// No route events were pending on the lock-free bus.
+    Idle,
+    /// Events were drained while capture was intentionally dormant (`OnDemand` privacy mode).
+    DeferredWhileDormant(Vec<RouteEvent>),
+    /// Active stream was torn down and cleanly rebuilt for the updated device/format.
+    Rebuilt {
+        /// Route events that triggered the rebuild.
+        events: Vec<RouteEvent>,
+        /// New active pipeline session with freshly bound SPSC + HUD rings.
+        session: Box<ActivePipelineSession>,
+    },
+}
+
+/// Off-RT audio supervisor managing `AlwaysWarm` vs `OnDemand` lifecycle, Bluetooth/A2DP
+/// device pinning, ordered AUHAL teardown, and lock-free route-change rebuilds.
+pub struct AudioSupervisor<H: AudioHardwareBackend, F: CaptureFactory> {
+    config: AudioConfig,
+    hardware: H,
+    factory: F,
+    route_bus: Arc<RouteEventBus>,
+    active_stream: Option<Box<dyn CaptureStream>>,
+    active_selection: Option<DeviceSelection>,
+    dictation_active: bool,
+}
+
+impl<H: AudioHardwareBackend, F: CaptureFactory> AudioSupervisor<H, F> {
+    /// Constructs a validated off-RT [`AudioSupervisor`] without starting capture yet.
+    pub fn new(config: AudioConfig, hardware: H, factory: F) -> AudioResult<Self> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            hardware,
+            factory,
+            route_bus: Arc::new(RouteEventBus::new()),
+            active_stream: None,
+            active_selection: None,
+            dictation_active: false,
+        })
+    }
+
+    /// Returns a shared handle to the lock-free [`RouteEventBus`] fed by CoreAudio listeners.
+    pub fn route_bus(&self) -> Arc<RouteEventBus> {
+        Arc::clone(&self.route_bus)
+    }
+
+    /// Returns `true` when an AUHAL capture stream is currently running.
+    pub fn is_capturing(&self) -> bool {
+        self.active_stream.is_some()
+    }
+
+    /// Returns the currently selected input device, if capture is active.
+    pub fn active_selection(&self) -> Option<&DeviceSelection> {
+        self.active_selection.as_ref()
+    }
+
+    /// Starts the supervisor according to [`CaptureMode`]:
+    /// - `AlwaysWarm`: opens AUHAL immediately for 0 ms wake and live 500 ms Pre-Roll Ring.
+    /// - `OnDemand`: stays dormant (no macOS orange mic dot) until [`Self::begin_dictation`].
+    pub fn start(&mut self) -> AudioResult<Option<ActivePipelineSession>> {
+        match self.config.capture_mode {
+            CaptureMode::AlwaysWarm => Ok(Some(self.open_capture_session()?)),
+            CaptureMode::OnDemand => Ok(None),
+        }
+    }
+
+    /// Called on dictation hotkey press.
+    ///
+    /// In `AlwaysWarm` mode, capture is already hot (returns `Ok(None)` so caller immediately
+    /// calls `worker.snapshot_preroll(...)` with 0 ms wake). In `OnDemand` privacy mode, starts
+    /// AUHAL on demand and returns the new [`ActivePipelineSession`].
+    pub fn begin_dictation(&mut self) -> AudioResult<Option<ActivePipelineSession>> {
+        self.dictation_active = true;
+        if self.active_stream.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(self.open_capture_session()?))
+    }
+
+    /// Called on dictation stop.
+    ///
+    /// In `AlwaysWarm` mode, keeps AUHAL warm for the next utterance. In `OnDemand` privacy mode,
+    /// tears down AUHAL cleanly so macOS extinguishes the orange microphone indicator.
+    pub fn end_dictation(&mut self) -> AudioResult<()> {
+        self.dictation_active = false;
+        if self.config.capture_mode == CaptureMode::OnDemand {
+            self.stop_active_stream()?;
+        }
+        Ok(())
+    }
+
+    /// Stops any active capture stream in strict order (RT thread stopped before buffers drop).
+    pub fn stop(&mut self) -> AudioResult<()> {
+        self.dictation_active = false;
+        self.stop_active_stream()
+    }
+
+    /// Drains pending lock-free CoreAudio [`RouteEvent`]s off-RT, tearing down any existing
+    /// AUHAL stream cleanly before rebuilding on the newly selected input device/format.
+    pub fn handle_route_events(&mut self) -> AudioResult<RouteHandlingOutcome> {
+        let events = self.route_bus.drain_events();
+        if events.is_empty() {
+            return Ok(RouteHandlingOutcome::Idle);
+        }
+
+        let should_run = match self.config.capture_mode {
+            CaptureMode::AlwaysWarm => self.active_stream.is_some(),
+            CaptureMode::OnDemand => self.dictation_active,
+        };
+        if !should_run {
+            return Ok(RouteHandlingOutcome::DeferredWhileDormant(events));
+        }
+
+        // Ordered teardown strictly precedes opening the replacement AUHAL stream.
+        self.stop_active_stream()?;
+        let session = self.open_capture_session()?;
+        Ok(RouteHandlingOutcome::Rebuilt {
+            events,
+            session: Box::new(session),
+        })
+    }
+
+    fn select_current_device(&self) -> AudioResult<DeviceSelection> {
+        let default_id = self.hardware.default_input_device_id()?;
+        let devices = self.hardware.list_devices()?;
+        select_input_device(&devices, default_id, &self.config.bluetooth_policy)
+    }
+
+    fn open_capture_session(&mut self) -> AudioResult<ActivePipelineSession> {
+        self.stop_active_stream()?;
+
+        let selection = self.select_current_device()?;
+        let (producer, transfer_consumer) =
+            AudioTransferRing::channel(self.config.transfer_ring_capacity);
+        let (meter_producer, meter_consumer) = MeterRing::channel(self.config.meter_ring_capacity);
+
+        let stream = self.factory.open_stream(
+            &selection.device,
+            &self.config,
+            producer,
+            Arc::clone(&self.route_bus),
+        )?;
+        let granted_format = stream.granted_format();
+
+        self.active_stream = Some(stream);
+        self.active_selection = Some(selection.clone());
+
+        Ok(ActivePipelineSession {
+            selection,
+            granted_format,
+            transfer_consumer,
+            meter_consumer,
+            meter_producer,
+        })
+    }
+
+    fn stop_active_stream(&mut self) -> AudioResult<()> {
+        self.active_selection = None;
+        if let Some(mut stream) = self.active_stream.take() {
+            stream.stop()?;
+        }
+        Ok(())
+    }
+}
+
+impl<H: AudioHardwareBackend, F: CaptureFactory> Drop for AudioSupervisor<H, F> {
+    fn drop(&mut self) {
+        let _ = self.stop_active_stream();
+    }
+}
+
+/// Convenience helper checking whether `device` runs on the 48 kHz `vDSP_desamp` fast path.
+pub const fn uses_fast_path_48k(device: &AudioDeviceInfo) -> bool {
+    device.nominal_sample_rate_hz == crate::config::FAST_PATH_INPUT_RATE_HZ
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::device::{DeviceSelectionReason, TransportType};
+    use crate::error::AudioError;
+    use crate::preroll::AudioTransferProducer;
+    use crate::vad::{EarshotVad, EnergySpectralVad};
+
+    #[derive(Clone)]
+    struct MockHardware {
+        state: Arc<Mutex<(Option<u32>, Vec<AudioDeviceInfo>)>>,
+    }
+
+    impl MockHardware {
+        fn new(default_id: Option<u32>, devices: Vec<AudioDeviceInfo>) -> Self {
+            Self {
+                state: Arc::new(Mutex::new((default_id, devices))),
+            }
+        }
+
+        fn set(&self, default_id: Option<u32>, devices: Vec<AudioDeviceInfo>) -> AudioResult<()> {
+            let mut guard = self.state.lock().map_err(|_| AudioError::InvalidConfig {
+                field: "mock_hardware",
+                reason: "mutex poisoned".to_owned(),
+            })?;
+            *guard = (default_id, devices);
+            Ok(())
+        }
+    }
+
+    impl AudioHardwareBackend for MockHardware {
+        fn default_input_device_id(&self) -> AudioResult<Option<u32>> {
+            let guard = self.state.lock().map_err(|_| AudioError::InvalidConfig {
+                field: "mock_hardware",
+                reason: "mutex poisoned".to_owned(),
+            })?;
+            Ok(guard.0)
+        }
+
+        fn list_devices(&self) -> AudioResult<Vec<AudioDeviceInfo>> {
+            let guard = self.state.lock().map_err(|_| AudioError::InvalidConfig {
+                field: "mock_hardware",
+                reason: "mutex poisoned".to_owned(),
+            })?;
+            Ok(guard.1.clone())
+        }
+    }
+
+    struct MockStream {
+        granted: GrantedHardwareFormat,
+        producer: Option<AudioTransferProducer>,
+        stops: Arc<AtomicUsize>,
+        stopped: bool,
+    }
+
+    impl CaptureStream for MockStream {
+        fn granted_format(&self) -> GrantedHardwareFormat {
+            self.granted
+        }
+
+        fn synthesized_host_time_count(&self) -> u64 {
+            0
+        }
+
+        fn stop(&mut self) -> AudioResult<()> {
+            if !self.stopped {
+                self.stopped = true;
+                // Ordered teardown: drop producer when stream stops, proving RT producer ends
+                // before consumer teardown.
+                self.producer.take();
+                self.stops.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for MockStream {
+        fn drop(&mut self) {
+            let _ = self.stop();
+        }
+    }
+
+    struct MockFactory {
+        opens: Arc<AtomicUsize>,
+        stops: Arc<AtomicUsize>,
+        last_producer: Arc<Mutex<Option<AudioTransferProducer>>>,
+        detach_producer: bool,
+    }
+
+    impl MockFactory {
+        fn new(detach_producer: bool) -> Self {
+            Self {
+                opens: Arc::new(AtomicUsize::new(0)),
+                stops: Arc::new(AtomicUsize::new(0)),
+                last_producer: Arc::new(Mutex::new(None)),
+                detach_producer,
+            }
+        }
+
+        fn take_producer(&self) -> Option<AudioTransferProducer> {
+            self.last_producer.lock().ok().and_then(|mut g| g.take())
+        }
+    }
+
+    impl CaptureFactory for MockFactory {
+        fn open_stream(
+            &self,
+            device: &AudioDeviceInfo,
+            config: &AudioConfig,
+            producer: AudioTransferProducer,
+            _route_bus: Arc<RouteEventBus>,
+        ) -> AudioResult<Box<dyn CaptureStream>> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            let stream_producer = if self.detach_producer {
+                if let Ok(mut g) = self.last_producer.lock() {
+                    *g = Some(producer);
+                }
+                None
+            } else {
+                Some(producer)
+            };
+
+            Ok(Box::new(MockStream {
+                granted: GrantedHardwareFormat {
+                    device_id: device.id,
+                    requested_buffer_frames: config.buffer_frames,
+                    granted_buffer_frames: config.buffer_frames.as_u32(),
+                    max_frames_per_slice: config.max_frames_per_slice,
+                    sample_rate_hz: device.nominal_sample_rate_hz,
+                    hardware_channels: device.input_channels,
+                },
+                producer: stream_producer,
+                stops: Arc::clone(&self.stops),
+                stopped: false,
+            }))
+        }
+    }
+
+    fn device(id: u32, name: &str, transport: TransportType, rate: u32) -> AudioDeviceInfo {
+        AudioDeviceInfo {
+            id,
+            name: name.to_owned(),
+            transport,
+            nominal_sample_rate_hz: rate,
+            input_channels: 1,
+            is_alive: true,
+        }
+    }
+
+    #[test]
+    fn end_to_end_48khz_pipeline_runs_hpf_vdsp_preroll_vad_and_hud_meter_headlessly()
+    -> AudioResult<()> {
+        let tb = HostTimeBase::NANOS_1TO1;
+        let (mut tx, rx) = AudioTransferRing::channel(8_192);
+        let (meter_tx, mut meter_rx) = MeterRing::channel(64);
+        let mut worker =
+            DspWorker::with_timebase(rx, 48_000, Box::new(EarshotVad::new()), meter_tx, tb)?;
+        assert!(worker.is_fast_path_48k());
+
+        // Synthesize 0.6 s of 48 kHz audio: 60 Hz rumble (filtered out by 80 Hz HPF) +
+        // speech-like multi-formant harmonics starting at t = 0.25 s.
+        let total_samples = 28_800_usize; // 600 ms @ 48 kHz
+        let start_host = 50_000_000_000_u64;
+        let mut speech_frames = 0_usize;
+        let mut total_meter_frames = 0_usize;
+
+        for chunk_idx in 0..(total_samples / 128) {
+            let sample_offset = chunk_idx * 128;
+            let chunk: Vec<f32> = (0..128)
+                .map(|i| {
+                    let n = sample_offset + i;
+                    let t = n as f32 / 48_000.0;
+                    let rumble = 0.12 * (2.0 * std::f32::consts::PI * 50.0 * t).sin();
+                    let speech = if t >= 0.20 {
+                        let f0 = 135.0_f32;
+                        let mut acc = 0.0_f32;
+                        for h in 1..=20 {
+                            let freq = f0 * (h as f32);
+                            let g1 = (-((freq - 520.0) / 140.0).powi(2)).exp();
+                            let g2 = 0.75 * (-((freq - 1_350.0) / 220.0).powi(2)).exp();
+                            acc += (g1 + g2) / (h as f32).sqrt()
+                                * (2.0 * std::f32::consts::PI * freq * t).sin();
+                        }
+                        acc * 0.25
+                    } else {
+                        0.0
+                    };
+                    (rumble + speech).clamp(-0.95, 0.95)
+                })
+                .collect();
+
+            let chunk_ts = start_host + tb.samples_to_ticks(sample_offset as u64, 48_000)?;
+            tx.push_chunk(&chunk, chunk_ts);
+
+            let report = worker.poll_once()?;
+            speech_frames += report.vad_decisions.iter().filter(|d| d.is_speech).count();
+            total_meter_frames += report.meter_frames_published;
+        }
+
+        // Pre-roll ring filled to full 500 ms (8000 samples @ 16 kHz).
+        assert_eq!(worker.preroll_len(), 8_000);
+        let snap = worker.snapshot_preroll(400)?;
+        assert_eq!(snap.samples.len(), 6_400);
+        assert!(snap.start_host_time > start_host);
+        assert!(
+            speech_frames >= 8,
+            "expected EarshotVad speech detections, got {speech_frames}"
+        );
+        assert!(total_meter_frames > 0);
+        assert!(meter_rx.drain_latest().is_some());
+
+        // Reset zeroizes state cleanly.
+        worker.reset();
+        assert_eq!(worker.preroll_len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn supervisor_enforces_on_demand_privacy_mode_and_always_warm_mode() -> AudioResult<()> {
+        let hw = MockHardware::new(
+            Some(1),
+            vec![device(1, "Built-in Mic", TransportType::BuiltIn, 48_000)],
+        );
+
+        // On-Demand privacy mode stays dormant on start(), opens only during dictation.
+        let on_demand_cfg = AudioConfig {
+            capture_mode: CaptureMode::OnDemand,
+            ..AudioConfig::default()
+        };
+        let factory = MockFactory::new(false);
+        let opens = Arc::clone(&factory.opens);
+        let stops = Arc::clone(&factory.stops);
+        let mut sup = AudioSupervisor::new(on_demand_cfg, hw.clone(), factory)?;
+
+        assert!(sup.start()?.is_none());
+        assert!(!sup.is_capturing());
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+
+        let session = sup.begin_dictation()?;
+        assert!(session.is_some());
+        assert!(sup.is_capturing());
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        sup.end_dictation()?;
+        assert!(!sup.is_capturing());
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+
+        // Always-Warm starts immediately and keeps running across dictation end.
+        let warm_factory = MockFactory::new(false);
+        let warm_opens = Arc::clone(&warm_factory.opens);
+        let warm_stops = Arc::clone(&warm_factory.stops);
+        let mut warm_sup = AudioSupervisor::new(AudioConfig::default(), hw, warm_factory)?;
+        assert!(warm_sup.start()?.is_some());
+        assert!(warm_sup.is_capturing());
+        assert!(warm_sup.begin_dictation()?.is_none()); // Already warm -> 0 ms wake!
+        warm_sup.end_dictation()?;
+        assert!(warm_sup.is_capturing());
+        assert_eq!(warm_opens.load(Ordering::SeqCst), 1);
+        assert_eq!(warm_stops.load(Ordering::SeqCst), 0);
+        warm_sup.stop()?;
+        assert_eq!(warm_stops.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn supervisor_handles_hot_swap_bluetooth_plug_and_sample_rate_change_off_rt() -> AudioResult<()>
+    {
+        let hw = MockHardware::new(
+            Some(1),
+            vec![device(1, "Built-in Mic", TransportType::BuiltIn, 48_000)],
+        );
+        let factory = MockFactory::new(false);
+        let opens = Arc::clone(&factory.opens);
+        let stops = Arc::clone(&factory.stops);
+        let mut sup = AudioSupervisor::new(AudioConfig::default(), hw.clone(), factory)?;
+
+        let initial = sup.start()?;
+        assert!(initial.is_some());
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // AirPods connect and become system default; device also shifts USB fallback to 44.1 kHz.
+        hw.set(
+            Some(99),
+            vec![
+                device(99, "AirPods Pro", TransportType::Bluetooth, 16_000),
+                device(2, "USB Studio Mic", TransportType::Usb, 44_100),
+            ],
+        )?;
+        sup.route_bus()
+            .signal(RouteEvent::DefaultInputDeviceChanged);
+        sup.route_bus().signal(RouteEvent::NominalSampleRateChanged);
+
+        let outcome = sup.handle_route_events()?;
+        match outcome {
+            RouteHandlingOutcome::Rebuilt { events, session } => {
+                assert_eq!(events.len(), 2);
+                // Previous stream was torn down BEFORE rebuilding.
+                assert_eq!(stops.load(Ordering::SeqCst), 1);
+                assert_eq!(opens.load(Ordering::SeqCst), 2);
+                assert_eq!(session.selection.device.id, 2);
+                assert_eq!(
+                    session.selection.reason,
+                    DeviceSelectionReason::BluetoothGuardFallback
+                );
+                assert_eq!(session.granted_format.sample_rate_hz, 44_100);
+
+                // Verify fallback resampler activates automatically for 44.1 kHz USB mic.
+                let worker = DspWorker::with_timebase(
+                    session.transfer_consumer,
+                    session.granted_format.sample_rate_hz,
+                    Box::new(EnergySpectralVad::new()),
+                    session.meter_producer,
+                    HostTimeBase::NANOS_1TO1,
+                )?;
+                assert!(!worker.is_fast_path_48k());
+            }
+            other => {
+                return Err(AudioError::InvalidConfig {
+                    field: "route_outcome",
+                    reason: format!("expected Rebuilt outcome, got {other:?}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_teardown_stops_stream_producer_before_consumer_drops() -> AudioResult<()> {
+        let hw = MockHardware::new(
+            Some(1),
+            vec![device(1, "Built-in Mic", TransportType::BuiltIn, 48_000)],
+        );
+        let factory = MockFactory::new(false);
+        let mut sup = AudioSupervisor::new(AudioConfig::default(), hw, factory)?;
+        let session = sup.start()?.ok_or(AudioError::NoInputDevice)?;
+        assert!(!session.transfer_consumer.is_abandoned());
+
+        // Stopping supervisor stops the stream and drops the RT producer BEFORE the consumer drops.
+        sup.stop()?;
+        assert!(session.transfer_consumer.is_abandoned());
+        Ok(())
+    }
+
+    #[test]
+    fn detached_mock_factory_helper_delivers_samples_to_worker() -> AudioResult<()> {
+        let hw = MockHardware::new(
+            Some(1),
+            vec![device(1, "Built-in Mic", TransportType::BuiltIn, 48_000)],
+        );
+        let factory = MockFactory::new(true);
+        let mut sup = AudioSupervisor::new(AudioConfig::default(), hw, factory)?;
+        let session = sup.start()?.ok_or(AudioError::NoInputDevice)?;
+        let mut producer = sup
+            .factory
+            .take_producer()
+            .ok_or(AudioError::NoInputDevice)?;
+        let mut worker = DspWorker::with_timebase(
+            session.transfer_consumer,
+            session.granted_format.sample_rate_hz,
+            Box::new(EnergySpectralVad::new()),
+            session.meter_producer,
+            HostTimeBase::NANOS_1TO1,
+        )?;
+        producer.push_chunk(&[0.0_f32; 300], 1_000);
+        let report = worker.poll_once()?;
+        assert_eq!(report.input_samples_drained, 300);
+        assert_eq!(report.output_samples_16k, 100);
+        Ok(())
+    }
+}
