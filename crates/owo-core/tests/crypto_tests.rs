@@ -1,10 +1,27 @@
 //! TDD tests for `owo_core::crypto` AEAD envelope, AAD binding, and key providers.
 
+use chacha20poly1305::ChaCha20Poly1305;
 use owo_core::{
     ENVELOPE_FORMAT_VERSION, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, InMemoryKeyProvider, KeyProvider,
     KeychainKeyProvider, MASTER_KEY_LEN, MIN_ENVELOPE_LEN, MasterKey, OwoError, decrypt_record,
-    encrypt_record, envelope_nonce,
+    encrypt_record,
 };
+use zeroize::ZeroizeOnDrop;
+
+fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+#[test]
+fn cipher_and_master_key_zeroize_on_drop_and_pin_key_on_heap()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_zeroize_on_drop::<ChaCha20Poly1305>();
+    assert_zeroize_on_drop::<MasterKey>();
+
+    let key = MasterKey::generate()?;
+    let addr_before = key.expose_bytes().as_ptr();
+    let moved_key = key;
+    assert_eq!(moved_key.expose_bytes().as_ptr(), addr_before);
+    Ok(())
+}
 
 #[test]
 fn aead_encrypt_uses_unique_nonces_and_roundtrips_cleanly() -> Result<(), Box<dyn std::error::Error>>
@@ -21,7 +38,7 @@ fn aead_encrypt_uses_unique_nonces_and_roundtrips_cleanly() -> Result<(), Box<dy
         u16::from_be_bytes([env1[4], env1[5]]),
         ENVELOPE_FORMAT_VERSION
     );
-    assert_ne!(envelope_nonce(&env1)?, envelope_nonce(&env2)?);
+    assert_ne!(&env1[6..ENVELOPE_HEADER_LEN], &env2[6..ENVELOPE_HEADER_LEN]);
     assert_ne!(env1, env2);
 
     let dec1 = decrypt_record(&key, "rec-001", &env1)?;
@@ -142,6 +159,13 @@ fn keychain_key_provider_validates_identifiers_and_fails_closed_when_unentitled(
 -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(
         KeychainKeyProvider::new("", "account"),
+        Err(OwoError::InvalidDomainValue {
+            field: "service",
+            ..
+        })
+    ));
+    assert!(matches!(
+        KeychainKeyProvider::new(" padded ", "account"),
         Err(OwoError::InvalidDomainValue {
             field: "service",
             ..

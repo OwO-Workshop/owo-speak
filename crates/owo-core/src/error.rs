@@ -95,10 +95,10 @@ pub enum OwoError {
     },
 
     /// OS CSPRNG failed to supply random bytes.
-    #[error("CSPRNG failure (code {code})")]
+    #[error("CSPRNG failure (os_error {os_error:?})")]
     RandomGenerationFailed {
-        /// Platform error code returned by `getrandom`.
-        code: u32,
+        /// Optional platform OS error code returned by `getrandom`.
+        os_error: Option<i32>,
     },
 
     /// Encrypted envelope failed structural validation before decryption.
@@ -144,12 +144,12 @@ pub enum OwoError {
     },
 
     /// Key provider returned an unexpected failure status.
-    #[error("key provider failed during {operation} (OSStatus {status})")]
+    #[error("key provider failed during {operation} (status {status:?})")]
     KeyProviderFailed {
         /// Keychain or store operation that failed.
         operation: &'static str,
-        /// Platform or internal error code.
-        status: i32,
+        /// Optional platform `OSStatus` code (`None` for internal/lock failures).
+        status: Option<i32>,
     },
 
     /// Fixed-capacity buffer could not accommodate additional elements.

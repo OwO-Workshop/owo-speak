@@ -1,6 +1,8 @@
 //! TDD tests for `owo_core::fs` fail-closed filesystem primitives.
 
+use std::ffi::CString;
 use std::fs::{self, Permissions};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,7 +47,7 @@ impl Drop for TestDir {
 }
 
 #[test]
-fn ensure_private_dir_creates_0700_and_rejects_symlinks_and_group_world_writable()
+fn ensure_private_dir_creates_0700_and_rejects_symlinks_traversal_and_group_world_writable()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = TestDir::new("ensure")?;
     let nested = fixture.path().join("private/transcripts");
@@ -71,13 +73,29 @@ fn ensure_private_dir_creates_0700_and_rejects_symlinks_and_group_world_writable
         Err(OwoError::InsecurePermissions { mode: 0o702, .. })
     ));
 
-    // Symlink target must be rejected.
+    // Symlink target (with and without trailing slash) and symlink ancestor must be rejected.
     let link = fixture.path().join("symlink-dir");
     symlink(&created, &link)?;
     assert!(matches!(
         ensure_private_dir(&link),
         Err(OwoError::SymlinkRejected { .. })
     ));
+    let link_with_slash = PathBuf::from(format!("{}/", link.display()));
+    assert!(matches!(
+        ensure_private_dir(&link_with_slash),
+        Err(OwoError::SymlinkRejected { .. })
+    ));
+    assert!(matches!(
+        ensure_private_dir(&link.join("child")),
+        Err(OwoError::SymlinkRejected { .. })
+    ));
+
+    // Traversal `..` must be rejected before touching the filesystem.
+    assert!(matches!(
+        ensure_private_dir(&fixture.path().join("missing/../target")),
+        Err(OwoError::UnsafePath { .. })
+    ));
+    assert!(!fixture.path().join("missing").exists());
     Ok(())
 }
 
@@ -126,9 +144,18 @@ fn validate_safe_subpath_rejects_traversal_nul_control_and_symlink_escapes()
 }
 
 #[test]
-fn atomic_write_private_enforces_0600_stays_in_dir_and_cleans_up_on_drop_or_failure()
+fn atomic_write_private_enforces_0600_checks_before_effects_and_cleans_up()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = TestDir::new("atomic")?;
+
+    // Checks before effects (`PROG-064`): bad filename must not create missing `dir`.
+    let uncreated = fixture.path().join("should-not-exist");
+    assert!(matches!(
+        atomic_write_private(&uncreated, "../escape", b"nope"),
+        Err(OwoError::UnsafePath { .. })
+    ));
+    assert!(!uncreated.exists());
+
     let dir = ensure_private_dir(&fixture.path().join("store"))?;
 
     let payload = b"encrypted-envelope-bytes";
@@ -159,11 +186,19 @@ fn atomic_write_private_enforces_0600_stays_in_dir_and_cleans_up_on_drop_or_fail
     drop(staged);
     assert!(!temp_path.exists());
 
-    // Failure path: rename onto an existing directory fails and leaves zero stale temp files.
+    // Failure path: rename onto an existing directory fails with exact `OwoError::Io` and leaves
+    // `blocking_dir` intact and zero stale temp files.
     let blocking_dir = dir.join("already-a-dir");
     fs::create_dir(&blocking_dir)?;
     fs::set_permissions(&blocking_dir, Permissions::from_mode(PRIVATE_DIR_MODE))?;
-    assert!(atomic_write_private(&dir, "already-a-dir", b"nope").is_err());
+    assert!(matches!(
+        atomic_write_private(&dir, "already-a-dir", b"nope"),
+        Err(OwoError::Io {
+            context: "atomic rename of staged private file",
+            ..
+        })
+    ));
+    assert!(blocking_dir.is_dir());
 
     let leftover_temps: Vec<_> = fs::read_dir(&dir)?
         .collect::<Result<Vec<_>, _>>()?
@@ -175,16 +210,18 @@ fn atomic_write_private_enforces_0600_stays_in_dir_and_cleans_up_on_drop_or_fail
 }
 
 #[test]
-fn read_bounded_private_enforces_size_limit_permissions_and_symlink_refusal()
+fn read_bounded_private_enforces_size_permissions_symlink_and_fifo_refusal()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = TestDir::new("read")?;
     let dir = ensure_private_dir(&fixture.path().join("store"))?;
     let data = b"0123456789";
     atomic_write_private(&dir, "small.bin", data)?;
 
-    // Exact boundary succeeds; one byte smaller fails closed.
+    // Exact boundary and `u64::MAX` succeed; one byte smaller fails closed.
     let exact = read_bounded_private(&dir, Path::new("small.bin"), data.len() as u64)?;
     assert_eq!(exact, data);
+    let max_ok = read_bounded_private(&dir, Path::new("small.bin"), u64::MAX)?;
+    assert_eq!(max_ok, data);
 
     assert!(matches!(
         read_bounded_private(&dir, Path::new("small.bin"), (data.len() - 1) as u64),
@@ -194,11 +231,19 @@ fn read_bounded_private_enforces_size_limit_permissions_and_symlink_refusal()
         })
     ));
 
-    // Symlink file must be refused.
+    // Leaf symlink and intermediate directory symlink must both be refused.
     let link = dir.join("alias.bin");
     symlink(dir.join("small.bin"), &link)?;
     assert!(matches!(
         read_bounded_private(&dir, Path::new("alias.bin"), 64),
+        Err(OwoError::SymlinkRejected { .. })
+    ));
+
+    let outside = ensure_private_dir(&fixture.path().join("outside"))?;
+    atomic_write_private(&outside, "secret.bin", b"secret")?;
+    symlink(&outside, dir.join("sub-link"))?;
+    assert!(matches!(
+        read_bounded_private(&dir, Path::new("sub-link/secret.bin"), 64),
         Err(OwoError::SymlinkRejected { .. })
     ));
 
@@ -209,6 +254,17 @@ fn read_bounded_private_enforces_size_limit_permissions_and_symlink_refusal()
     assert!(matches!(
         read_bounded_private(&dir, Path::new("loose.bin"), 64),
         Err(OwoError::InsecurePermissions { mode: 0o644, .. })
+    ));
+
+    // FIFO named pipe must be rejected immediately without blocking (`O_NONBLOCK`).
+    let fifo_path = dir.join("trap.fifo");
+    let c_fifo = CString::new(fifo_path.as_os_str().as_bytes())?;
+    // SAFETY: `c_fifo` is a valid NUL-terminated path inside our owned test directory.
+    let mkfifo_rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), PRIVATE_FILE_MODE as libc::mode_t) };
+    assert_eq!(mkfifo_rc, 0);
+    assert!(matches!(
+        read_bounded_private(&dir, Path::new("trap.fifo"), 64),
+        Err(OwoError::UnsafePath { .. })
     ));
     Ok(())
 }

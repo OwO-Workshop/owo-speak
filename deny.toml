@@ -31,9 +31,10 @@ highlight = "all"
 # Zero-network enforcement for all core runtime crates (owo-core and future
 # core crates: owo-audio, owo-asr, owo-llm, owo-dictation, owo-store,
 # owo-macos, owo-ui, owo-core-xpc).
-# When the isolated zero-TCC downloader `owo-fetch` (SPEAK-08) is added, only
-# its single audited TLS 1.3 client crate may be scoped via `wrappers = ["owo-fetch"]`
-# (or excluded at the fetch-crate boundary) without weakening core bans.
+# When the isolated zero-TCC downloader `owo-fetch` (SPEAK-08) is added, isolate
+# it outside core ban checks via `[workspace] exclude` (with its own lockfile
+# and `deny.toml`) or `cargo deny --exclude owo-fetch check bans` so transitive
+# TLS crates never enter or weaken core runtime bans.
 deny = [
     { crate = "reqwest", reason = "zero-network core runtime policy: HTTP clients are banned in core crates" },
     { crate = "hyper", reason = "zero-network core runtime policy: HTTP engines are banned in core crates" },

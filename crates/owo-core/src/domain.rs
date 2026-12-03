@@ -1,43 +1,59 @@
 //! Canonical domain types for OwO Speak (`GLOSSARY.md`).
 
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{OwoError, OwoResult};
 
-/// Maximum accepted byte size for `speak.toml` before parsing (64 KiB).
+/// Maximum accepted byte size for `speak.toml` before parsing (64 KiB, well above realistic
+/// user configs while capping TOML parser allocation against untrusted input).
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
-/// Maximum allowed character count for `selected_text` or `surrounding_context`.
+/// Maximum allowed character count for `selected_text` or `surrounding_context` (1024 chars per
+/// prompt-injection surface cap in `docs/research/08-security-privacy.md`).
 pub const MAX_CONTEXT_CHARS: usize = 1024;
-/// Maximum allowed character count for a dictionary canonical term or alias.
+/// Maximum allowed character count for a dictionary canonical term or alias (128 chars covers
+/// long technical identifiers without bloating Phonetic RAG prompts).
 pub const MAX_DICTIONARY_TERM_CHARS: usize = 128;
-/// Maximum number of phonetic aliases permitted per dictionary entry.
+/// Maximum number of phonetic aliases permitted per dictionary entry (16 bounds per-term RAG fanout).
 pub const MAX_DICTIONARY_ALIASES: usize = 16;
-/// Maximum allowed character count for a snippet trigger phrase.
+/// Maximum allowed character count for a snippet trigger phrase (128 chars covers multi-word phrases).
 pub const MAX_SNIPPET_TRIGGER_CHARS: usize = 128;
-/// Maximum allowed character count for a snippet replacement payload.
+/// Maximum allowed character count for a snippet replacement payload (4096 chars covers boilerplate
+/// templates while bounding expansion size).
 pub const MAX_SNIPPET_PAYLOAD_CHARS: usize = 4096;
-/// Maximum allowed character count for a model identifier string.
+/// Maximum allowed character count for a model identifier string (128 chars covers Hugging Face /
+/// local slug IDs safely within filename limits).
 pub const MAX_MODEL_ID_CHARS: usize = 128;
-/// Maximum allowed character count for hotkey shortcut descriptions.
+/// Maximum allowed character count for hotkey shortcut descriptions (64 chars covers chord labels).
 pub const MAX_SHORTCUT_CHARS: usize = 64;
-/// Maximum allowed character count for transcript record identifiers.
+/// Maximum allowed character count for transcript record identifiers (128 chars leaves headroom
+/// for `.owot` suffixes and AAD headers within macOS 255-byte filename limits).
 pub const MAX_RECORD_ID_CHARS: usize = 128;
-/// Maximum allowed character count for bundle identifiers and app display names.
+/// Maximum allowed character count for bundle identifiers and app display names (256 chars covers
+/// reverse-DNS macOS bundle identifiers).
 pub const MAX_APP_IDENTIFIER_CHARS: usize = 256;
-/// Minimum allowed pre-roll ring buffer duration in milliseconds.
+/// Minimum allowed pre-roll ring buffer duration in milliseconds (100 ms floor avoids clipped onset).
 pub const MIN_PRE_ROLL_MS: u32 = 100;
-/// Maximum allowed pre-roll ring buffer duration in milliseconds.
+/// Maximum allowed pre-roll ring buffer duration in milliseconds (2000 ms caps wired RAM budget).
 pub const MAX_PRE_ROLL_MS: u32 = 2_000;
-/// Default pre-roll ring buffer duration in milliseconds (300-500 ms window).
+/// Default pre-roll ring buffer duration in milliseconds (midpoint of the 300-500 ms target window).
 pub const DEFAULT_PRE_ROLL_MS: u32 = 400;
-/// Minimum allowed VAD inter-clause pause threshold in milliseconds.
+/// Minimum allowed VAD inter-clause pause threshold in milliseconds (100 ms avoids mid-word splits).
 pub const MIN_VAD_PAUSE_MS: u32 = 100;
-/// Maximum allowed VAD inter-clause pause threshold in milliseconds.
+/// Maximum allowed VAD inter-clause pause threshold in milliseconds (5000 ms bounds flush latency).
 pub const MAX_VAD_PAUSE_MS: u32 = 5_000;
-/// Default VAD inter-clause pause threshold in milliseconds.
+/// Default VAD inter-clause pause threshold in milliseconds (300 ms balances latency and clause quality).
 pub const DEFAULT_VAD_PAUSE_MS: u32 = 300;
+
+/// Highest ASCII C0 control byte (`0x00..=0x1F`) rejected in paths and identifiers.
+pub(crate) const ASCII_CONTROL_MAX: u8 = 0x1F;
+/// ASCII DEL byte (`0x7F`) rejected in paths and identifiers.
+pub(crate) const ASCII_DEL: u8 = 0x7F;
+/// Redaction sentinel emitted by custom `Debug` implementations on sensitive fields.
+const REDACTED: &str = "[REDACTED]";
 
 /// Known macOS terminal emulator bundle identifiers subject to newline stripping
 /// and default context-read refusal.
@@ -200,7 +216,7 @@ pub struct SpeakConfig {
     pub hotkeys: HotkeyBinding,
     /// Local ASR and cleanup LLM model IDs.
     pub models: ModelSelection,
-    /// Optional override for the encrypted Transcript Store directory.
+    /// Optional absolute directory override for the encrypted Transcript Store (never `/tmp`).
     pub transcript_store_dir: Option<PathBuf>,
     /// Opt-in flag enabling the read-only `control.sock` query socket for OwO Mux (fail-closed `false`).
     pub mux_control_socket_enabled: bool,
@@ -265,38 +281,38 @@ impl SpeakConfig {
             });
         }
 
-        validate_config_string(
+        validate_config_ident(
             "hotkeys.dictation_shortcut",
             &self.hotkeys.dictation_shortcut,
             MAX_SHORTCUT_CHARS,
             false,
         )?;
-        validate_config_string(
+        validate_config_ident(
             "hotkeys.command_shortcut",
             &self.hotkeys.command_shortcut,
             MAX_SHORTCUT_CHARS,
             false,
         )?;
-        validate_config_string(
+        validate_config_ident(
             "hotkeys.meeting_shortcut",
             &self.hotkeys.meeting_shortcut,
             MAX_SHORTCUT_CHARS,
             false,
         )?;
 
-        validate_config_string(
+        validate_config_ident(
             "models.asr_model_id",
             &self.models.asr_model_id,
             MAX_MODEL_ID_CHARS,
             true,
         )?;
-        validate_config_string(
+        validate_config_ident(
             "models.spotter_model_id",
             &self.models.spotter_model_id,
             MAX_MODEL_ID_CHARS,
             true,
         )?;
-        validate_config_string(
+        validate_config_ident(
             "models.cleanup_model_id",
             &self.models.cleanup_model_id,
             MAX_MODEL_ID_CHARS,
@@ -318,8 +334,10 @@ pub struct DictionaryEntry {
     /// Canonical spelling and casing for the term.
     pub canonical: String,
     /// Optional phonetic aliases that map to the canonical term.
+    #[serde(default)]
     pub phonetic_aliases: Vec<String>,
     /// Whether matching preserves exact case sensitivity.
+    #[serde(default)]
     pub case_sensitive: bool,
 }
 
@@ -341,7 +359,12 @@ impl DictionaryEntry {
 
     /// Validates term bounds, alias limits, and absence of control characters.
     pub fn validate(&self) -> OwoResult<()> {
-        validate_domain_single_line("canonical", &self.canonical, MAX_DICTIONARY_TERM_CHARS)?;
+        validate_single_line_text(
+            "canonical",
+            &self.canonical,
+            MAX_DICTIONARY_TERM_CHARS,
+            false,
+        )?;
         if self.phonetic_aliases.len() > MAX_DICTIONARY_ALIASES {
             return Err(OwoError::InvalidDomainValue {
                 field: "phonetic_aliases",
@@ -352,14 +375,17 @@ impl DictionaryEntry {
             });
         }
         for alias in &self.phonetic_aliases {
-            validate_domain_single_line("phonetic_aliases", alias, MAX_DICTIONARY_TERM_CHARS)?;
+            validate_single_line_text("phonetic_aliases", alias, MAX_DICTIONARY_TERM_CHARS, false)?;
         }
         Ok(())
     }
 }
 
 /// Sentinel Snippet definition mapping a spoken trigger to an exact replacement payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Redacts `payload` in `Debug` output and zeroizes `payload` on drop because personal
+/// snippets commonly contain addresses, credentials, or sensitive templates.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnippetEntry {
     /// Spoken trigger phrase matched deterministically before LLM cleanup.
@@ -381,7 +407,7 @@ impl SnippetEntry {
 
     /// Validates trigger and payload lengths and rejects control characters in triggers.
     pub fn validate(&self) -> OwoResult<()> {
-        validate_domain_single_line("trigger", &self.trigger, MAX_SNIPPET_TRIGGER_CHARS)?;
+        validate_single_line_text("trigger", &self.trigger, MAX_SNIPPET_TRIGGER_CHARS, false)?;
         if self.payload.is_empty() {
             return Err(OwoError::InvalidDomainValue {
                 field: "payload",
@@ -394,22 +420,27 @@ impl SnippetEntry {
                 reason: format!("payload exceeds maximum length of {MAX_SNIPPET_PAYLOAD_CHARS}"),
             });
         }
-        // Reject NUL and non-whitespace control characters in snippet payloads to block
-        // ANSI/control injection while permitting multiline prose with `\n`, `\r`, `\t`.
-        if self
-            .payload
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-        {
-            return Err(OwoError::InvalidDomainValue {
-                field: "payload",
-                reason: "payload must not contain NUL or non-whitespace control characters"
-                    .to_owned(),
-            });
-        }
+        validate_multiline_safe_text("payload", &self.payload)?;
         Ok(())
     }
 }
+
+impl fmt::Debug for SnippetEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnippetEntry")
+            .field("trigger", &self.trigger)
+            .field("payload", &REDACTED)
+            .finish()
+    }
+}
+
+impl Drop for SnippetEntry {
+    fn drop(&mut self) {
+        self.payload.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SnippetEntry {}
 
 /// Speaker attribution label for a transcript segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -434,7 +465,10 @@ pub enum SessionMode {
 }
 
 /// Single timestamped utterance segment within a [`TranscriptRecord`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Redacts `text` in `Debug` output and zeroizes `text` on drop so decrypted transcript
+/// content never leaks into logs or freed heap memory.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TranscriptSegment {
     /// Speaker label for this segment.
@@ -450,7 +484,7 @@ pub struct TranscriptSegment {
 }
 
 impl TranscriptSegment {
-    /// Validates timestamp monotonicity (`end_ms >= start_ms`).
+    /// Validates timestamp monotonicity (`end_ms >= start_ms`) and text control-char hygiene.
     pub fn validate(&self) -> OwoResult<()> {
         if self.end_ms < self.start_ms {
             return Err(OwoError::InvalidDomainValue {
@@ -461,11 +495,34 @@ impl TranscriptSegment {
                 ),
             });
         }
+        validate_multiline_safe_text("text", &self.text)?;
         Ok(())
     }
 }
 
+impl fmt::Debug for TranscriptSegment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TranscriptSegment")
+            .field("speaker", &self.speaker)
+            .field("start_ms", &self.start_ms)
+            .field("end_ms", &self.end_ms)
+            .field("host_time_ns", &self.host_time_ns)
+            .field("text", &REDACTED)
+            .finish()
+    }
+}
+
+impl Drop for TranscriptSegment {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for TranscriptSegment {}
+
 /// Complete local transcript record persisted in the encrypted Transcript Store.
+///
+/// Inherits redacted `Debug` and drop zeroization from its [`TranscriptSegment`] elements.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TranscriptRecord {
@@ -484,13 +541,15 @@ pub struct TranscriptRecord {
 impl TranscriptRecord {
     /// Validates the record ID format and every contained segment.
     pub fn validate(&self) -> OwoResult<()> {
-        validate_record_id(&self.record_id)?;
+        validate_safe_slug("record_id", &self.record_id, MAX_RECORD_ID_CHARS)?;
         for segment in &self.segments {
             segment.validate()?;
         }
         Ok(())
     }
 }
+
+impl ZeroizeOnDrop for TranscriptRecord {}
 
 /// Formatting tone profile inferred from the active frontmost application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -508,7 +567,10 @@ pub enum ToneProfile {
 }
 
 /// Frontmost macOS application context snapshot captured before dictation or rewrite.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Redacts `selected_text` and `surrounding_context` in `Debug` output and zeroizes both
+/// fields on drop so scraped window text never leaks into logs or freed heap memory.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppContext {
     /// macOS bundle identifier (e.g. `com.apple.Terminal`).
@@ -549,8 +611,9 @@ impl AppContext {
 
     /// Validates identifier hygiene and the `<= 1024` character bounds on context fields.
     pub fn validate(&self) -> OwoResult<()> {
-        validate_domain_single_line("bundle_id", &self.bundle_id, MAX_APP_IDENTIFIER_CHARS)?;
-        validate_domain_single_line("app_name", &self.app_name, MAX_APP_IDENTIFIER_CHARS)?;
+        // Reject leading/trailing whitespace on bundle_id so denylist checks cannot be bypassed.
+        validate_single_line_text("bundle_id", &self.bundle_id, MAX_APP_IDENTIFIER_CHARS, true)?;
+        validate_single_line_text("app_name", &self.app_name, MAX_APP_IDENTIFIER_CHARS, false)?;
 
         if let Some(selected) = &self.selected_text {
             validate_bounded_context("selected_text", selected)?;
@@ -586,16 +649,56 @@ impl AppContext {
     }
 }
 
-/// Validates a non-empty, bounded single-line domain string with no control characters.
-fn validate_domain_single_line(
+impl fmt::Debug for AppContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppContext")
+            .field("bundle_id", &self.bundle_id)
+            .field("app_name", &self.app_name)
+            .field("tone", &self.tone)
+            .field(
+                "selected_text",
+                &self.selected_text.as_ref().map(|_| REDACTED),
+            )
+            .field(
+                "surrounding_context",
+                &self.surrounding_context.as_ref().map(|_| REDACTED),
+            )
+            .field("is_secure_field", &self.is_secure_field)
+            .finish()
+    }
+}
+
+impl Drop for AppContext {
+    fn drop(&mut self) {
+        if let Some(selected) = &mut self.selected_text {
+            selected.zeroize();
+        }
+        if let Some(surrounding) = &mut self.surrounding_context {
+            surrounding.zeroize();
+        }
+    }
+}
+
+impl ZeroizeOnDrop for AppContext {}
+
+/// Validates a non-empty, bounded single-line string with no control characters.
+/// When `reject_edge_whitespace` is `true`, leading or trailing whitespace is also rejected.
+pub(crate) fn validate_single_line_text(
     field: &'static str,
     value: &str,
     max_chars: usize,
+    reject_edge_whitespace: bool,
 ) -> OwoResult<()> {
     if value.trim().is_empty() {
         return Err(OwoError::InvalidDomainValue {
             field,
             reason: "value must not be empty or whitespace-only".to_owned(),
+        });
+    }
+    if reject_edge_whitespace && value.trim() != value {
+        return Err(OwoError::InvalidDomainValue {
+            field,
+            reason: "identifier must not have leading or trailing whitespace".to_owned(),
         });
     }
     if value.chars().count() > max_chars {
@@ -613,41 +716,55 @@ fn validate_domain_single_line(
     Ok(())
 }
 
-/// Validates a configuration string field, optionally banning path separators and traversal.
-fn validate_config_string(
+/// Validates a configuration identifier, mapping errors into [`OwoError::ConfigValidation`].
+fn validate_config_ident(
     field: &'static str,
     value: &str,
     max_chars: usize,
-    reject_path_chars: bool,
+    strict_slug: bool,
 ) -> OwoResult<()> {
-    if value.trim().is_empty() {
-        return Err(OwoError::ConfigValidation {
+    let check = if strict_slug {
+        validate_safe_slug(field, value, max_chars)
+    } else {
+        validate_single_line_text(field, value, max_chars, true)
+    };
+    check.map_err(|err| match err {
+        OwoError::InvalidDomainValue { field, reason } => {
+            OwoError::ConfigValidation { field, reason }
+        }
+        other => other,
+    })
+}
+
+/// Validates a strict filename-safe ASCII slug (`[A-Za-z0-9._-]`, no leading `.`, no `..`).
+fn validate_safe_slug(field: &'static str, value: &str, max_len: usize) -> OwoResult<()> {
+    if value.is_empty() || value.len() > max_len {
+        return Err(OwoError::InvalidDomainValue {
             field,
-            reason: "value must not be empty or whitespace-only".to_owned(),
+            reason: format!("identifier length must be in 1..={max_len}"),
         });
     }
-    if value.chars().count() > max_chars {
-        return Err(OwoError::ConfigValidation {
+    if value.starts_with('.') || value.contains("..") {
+        return Err(OwoError::InvalidDomainValue {
             field,
-            reason: format!("value exceeds maximum length of {max_chars} characters"),
+            reason: "identifier must not start with `.` or contain `..`".to_owned(),
         });
     }
-    if value.chars().any(char::is_control) {
-        return Err(OwoError::ConfigValidation {
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(OwoError::InvalidDomainValue {
             field,
-            reason: "value must not contain control characters".to_owned(),
-        });
-    }
-    if reject_path_chars && (value.contains('/') || value.contains('\\') || value.contains("..")) {
-        return Err(OwoError::ConfigValidation {
-            field,
-            reason: "identifier must not contain path separators or traversal sequences".to_owned(),
+            reason: "identifier must contain only ASCII alphanumeric, `-`, `_`, or `.` characters"
+                .to_owned(),
         });
     }
     Ok(())
 }
 
 /// Validates an optional directory path override inside `SpeakConfig`.
+/// Requires an absolute path, rejects `/tmp` and `/private/tmp`, control chars, and `..`.
 fn validate_config_dir_override(field: &'static str, path: &Path) -> OwoResult<()> {
     let raw = path.as_os_str().as_encoded_bytes();
     if raw.is_empty() {
@@ -656,10 +773,33 @@ fn validate_config_dir_override(field: &'static str, path: &Path) -> OwoResult<(
             reason: "path override must not be empty".to_owned(),
         });
     }
-    if raw.iter().any(|&b| b <= 0x1F || b == 0x7F) {
+    if raw
+        .iter()
+        .any(|&b| b <= ASCII_CONTROL_MAX || b == ASCII_DEL)
+    {
         return Err(OwoError::ConfigValidation {
             field,
-            reason: "path override must not contain NUL or control bytes".to_owned(),
+            reason: "path override must not contain NUL or ASCII control bytes".to_owned(),
+        });
+    }
+    if let Some(utf8) = path.to_str() {
+        if utf8.trim().is_empty() {
+            return Err(OwoError::ConfigValidation {
+                field,
+                reason: "path override must not be whitespace-only".to_owned(),
+            });
+        }
+        if utf8.chars().any(char::is_control) {
+            return Err(OwoError::ConfigValidation {
+                field,
+                reason: "path override must not contain Unicode control characters".to_owned(),
+            });
+        }
+    }
+    if !path.is_absolute() {
+        return Err(OwoError::ConfigValidation {
+            field,
+            reason: "path override must be an absolute path".to_owned(),
         });
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -668,31 +808,25 @@ fn validate_config_dir_override(field: &'static str, path: &Path) -> OwoResult<(
             reason: "path override must not contain `..` traversal components".to_owned(),
         });
     }
+    // Reject `/tmp` and `/private/tmp` per `.owo-spec/policies/security.md` §6.
+    if path.starts_with(Path::new("/tmp")) || path.starts_with(Path::new("/private/tmp")) {
+        return Err(OwoError::ConfigValidation {
+            field,
+            reason: "path override must not point inside /tmp or /private/tmp".to_owned(),
+        });
+    }
     Ok(())
 }
 
-/// Validates a transcript record identifier so it is safe both for AAD binding and filenames.
-fn validate_record_id(record_id: &str) -> OwoResult<()> {
-    if record_id.is_empty() || record_id.len() > MAX_RECORD_ID_CHARS {
-        return Err(OwoError::InvalidDomainValue {
-            field: "record_id",
-            reason: format!("record_id length must be in 1..={MAX_RECORD_ID_CHARS}"),
-        });
-    }
-    if record_id.starts_with('.') || record_id.contains("..") {
-        return Err(OwoError::InvalidDomainValue {
-            field: "record_id",
-            reason: "record_id must not start with `.` or contain `..`".to_owned(),
-        });
-    }
-    if !record_id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+/// Rejects NUL and non-whitespace control characters (permitting `\n`, `\r`, `\t`).
+fn validate_multiline_safe_text(field: &'static str, text: &str) -> OwoResult<()> {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
     {
         return Err(OwoError::InvalidDomainValue {
-            field: "record_id",
-            reason: "record_id must contain only ASCII alphanumeric, `-`, `_`, or `.` characters"
-                .to_owned(),
+            field,
+            reason: "text must not contain NUL or non-whitespace control characters".to_owned(),
         });
     }
     Ok(())

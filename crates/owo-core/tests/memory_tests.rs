@@ -29,7 +29,7 @@ fn sensitive_wrappers_emit_redacted_for_debug_and_display() -> Result<(), Box<dy
     assert_eq!(format!("{bytes:?}"), "[REDACTED]");
     assert_eq!(format!("{bytes}"), "[REDACTED]");
 
-    let pcm = SensitivePcm::from_samples(&[0.25_f32, -0.5_f32, 0.75_f32])?;
+    let pcm = SensitivePcm::from_samples(&[0.25_f32, -0.5_f32, 0.75_f32]);
     assert_eq!(pcm.expose(), &[0.25_f32, -0.5_f32, 0.75_f32]);
     assert_eq!(format!("{pcm:?}"), "[REDACTED]");
     assert_eq!(format!("{pcm}"), "[REDACTED]");

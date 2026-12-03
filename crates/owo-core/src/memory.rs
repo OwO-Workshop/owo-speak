@@ -11,21 +11,25 @@ use crate::error::{OwoError, OwoResult};
 const REDACTED: &str = "[REDACTED]";
 
 /// Zeroizing sensitive UTF-8 text wrapper whose `Debug` and `Display` emit `[REDACTED]`.
+///
+/// Wraps `String` directly inside `SecretBox<String>` so ownership transfers without
+/// shrinking/reallocating the heap buffer (preventing unzeroed ghost copies) and wipes
+/// the full allocation capacity on drop.
 pub struct SensitiveText {
-    inner: SecretBox<str>,
+    inner: SecretBox<String>,
 }
 
 impl SensitiveText {
-    /// Wraps `text` in a zeroizing secret container.
+    /// Wraps `text` in a zeroizing secret container without reallocating its backing buffer.
     pub fn new(text: String) -> Self {
         Self {
-            inner: SecretBox::from(text.into_boxed_str()),
+            inner: SecretBox::new(Box::new(text)),
         }
     }
 
     /// Exposes the underlying secret string slice to authorized callers.
     pub fn expose(&self) -> &str {
-        self.inner.expose_secret()
+        self.inner.expose_secret().as_str()
     }
 
     /// Returns the UTF-8 byte length of the contained text.
@@ -54,21 +58,25 @@ impl fmt::Display for SensitiveText {
 }
 
 /// Zeroizing sensitive byte buffer whose `Debug` and `Display` emit `[REDACTED]`.
+///
+/// Wraps `Vec<u8>` directly inside `SecretBox<Vec<u8>>` so ownership transfers without
+/// `shrink_to_fit` / `realloc` (critical for AEAD decrypt outputs whose capacity includes
+/// the stripped 16-byte Poly1305 tag) and wipes the full allocation capacity on drop.
 pub struct SensitiveBytes {
-    inner: SecretBox<[u8]>,
+    inner: SecretBox<Vec<u8>>,
 }
 
 impl SensitiveBytes {
-    /// Wraps `bytes` in a zeroizing secret container.
+    /// Wraps `bytes` in a zeroizing secret container without reallocating its backing buffer.
     pub fn new(bytes: Vec<u8>) -> Self {
         Self {
-            inner: SecretBox::from(bytes.into_boxed_slice()),
+            inner: SecretBox::new(Box::new(bytes)),
         }
     }
 
     /// Exposes the underlying secret byte slice to authorized callers.
     pub fn expose(&self) -> &[u8] {
-        self.inner.expose_secret()
+        self.inner.expose_secret().as_slice()
     }
 
     /// Returns the length in bytes.
@@ -110,10 +118,10 @@ impl SensitivePcm {
     }
 
     /// Creates a fixed-capacity PCM buffer initialized from `samples`.
-    pub fn from_samples(samples: &[f32]) -> OwoResult<Self> {
-        let mut pcm = Self::with_capacity(samples.len());
-        pcm.extend_from_slice(samples)?;
-        Ok(pcm)
+    pub fn from_samples(samples: &[f32]) -> Self {
+        Self {
+            inner: FixedBuffer::from_slice_exact(samples),
+        }
     }
 
     /// Appends a single PCM sample without reallocating the backing buffer.
@@ -179,6 +187,14 @@ impl<T: Zeroize + Default + Copy> FixedBuffer<T> {
         Self {
             data: Zeroizing::new(vec![T::default(); capacity].into_boxed_slice()),
             len: 0,
+        }
+    }
+
+    /// Allocates an exact-sized zeroizing buffer initialized from `slice`.
+    pub(crate) fn from_slice_exact(slice: &[T]) -> Self {
+        Self {
+            data: Zeroizing::new(slice.to_vec().into_boxed_slice()),
+            len: slice.len(),
         }
     }
 
@@ -285,6 +301,21 @@ pub fn disable_core_dumps() -> OwoResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensitive_bytes_and_text_transfer_ownership_without_reallocation() {
+        let mut raw_vec = Vec::with_capacity(64);
+        raw_vec.extend_from_slice(b"decrypted-transcript-payload");
+        let original_ptr = raw_vec.as_ptr();
+        let wrapped = SensitiveBytes::new(raw_vec);
+        assert_eq!(wrapped.expose().as_ptr(), original_ptr);
+
+        let mut raw_str = String::with_capacity(64);
+        raw_str.push_str("decrypted-transcript-text");
+        let original_str_ptr = raw_str.as_ptr();
+        let wrapped_text = SensitiveText::new(raw_str);
+        assert_eq!(wrapped_text.expose().as_ptr(), original_str_ptr);
+    }
 
     #[test]
     fn fixed_buffer_clear_zeroizes_backing_storage_bytes() -> OwoResult<()> {

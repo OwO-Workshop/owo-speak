@@ -9,6 +9,9 @@ use owo_core::{
     MIN_PRE_ROLL_MS, MIN_VAD_PAUSE_MS, OwoError, SessionMode, SnippetEntry, SpeakConfig,
     SpeakerLabel, ToneProfile, TranscriptRecord, TranscriptSegment,
 };
+use zeroize::ZeroizeOnDrop;
+
+fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
 
 #[test]
 fn speak_config_defaults_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
@@ -109,35 +112,52 @@ fn speak_config_validates_numeric_boundaries_both_sides() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn speak_config_rejects_unsafe_store_dir_and_bad_model_ids() {
-    let mut cfg = SpeakConfig {
-        transcript_store_dir: Some(PathBuf::from("../escape/store")),
-        ..SpeakConfig::default()
-    };
-    assert!(matches!(
-        cfg.validate(),
-        Err(OwoError::ConfigValidation {
-            field: "transcript_store_dir",
-            ..
-        })
-    ));
+fn speak_config_rejects_unsafe_store_dir_tmp_and_bad_model_ids() {
+    for bad_dir in [
+        "../escape/store",
+        "relative/store",
+        "   ",
+        "/tmp/owo-store",
+        "/private/tmp/owo-store",
+        "/var/data/../escape",
+    ] {
+        let cfg = SpeakConfig {
+            transcript_store_dir: Some(PathBuf::from(bad_dir)),
+            ..SpeakConfig::default()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(OwoError::ConfigValidation {
+                field: "transcript_store_dir",
+                ..
+            })
+        ));
+    }
 
-    cfg.transcript_store_dir = None;
-    cfg.models.asr_model_id = "bad/model".to_owned();
-    assert!(matches!(
-        cfg.validate(),
-        Err(OwoError::ConfigValidation {
-            field: "models.asr_model_id",
-            ..
-        })
-    ));
+    for bad_model in ["bad/model", ".", "..", ".hidden", " padded "] {
+        let mut cfg = SpeakConfig::default();
+        cfg.models.asr_model_id = bad_model.to_owned();
+        assert!(matches!(
+            cfg.validate(),
+            Err(OwoError::ConfigValidation {
+                field: "models.asr_model_id",
+                ..
+            })
+        ));
+    }
 }
 
 #[test]
-fn dictionary_entry_validates_bounds_and_control_chars() -> Result<(), Box<dyn std::error::Error>> {
+fn dictionary_entry_validates_bounds_defaults_and_control_chars()
+-> Result<(), Box<dyn std::error::Error>> {
     let valid = DictionaryEntry::new("OwO Speak", vec!["oh woe speak".to_owned()], true)?;
     assert_eq!(valid.canonical, "OwO Speak");
     assert!(valid.case_sensitive);
+
+    let minimal: DictionaryEntry = toml::from_str("canonical = \"Parakeet\"\n")?;
+    minimal.validate()?;
+    assert!(minimal.phonetic_aliases.is_empty());
+    assert!(!minimal.case_sensitive);
 
     assert!(matches!(
         DictionaryEntry::new("   ", vec![], false),
@@ -179,10 +199,14 @@ fn dictionary_entry_validates_bounds_and_control_chars() -> Result<(), Box<dyn s
 }
 
 #[test]
-fn snippet_entry_rejects_control_chars_in_trigger_and_bounds_lengths()
+fn snippet_entry_rejects_control_chars_redacts_debug_and_bounds_lengths()
 -> Result<(), Box<dyn std::error::Error>> {
-    let ok = SnippetEntry::new("my email", "hello@example.com\nRegards")?;
+    assert_zeroize_on_drop::<SnippetEntry>();
+    let ok = SnippetEntry::new("my email", "secret-payload@example.com\nRegards")?;
     assert_eq!(ok.trigger, "my email");
+    let dbg = format!("{ok:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains("secret-payload"));
 
     assert!(matches!(
         SnippetEntry::new("bad\ntrigger", "payload"),
@@ -225,8 +249,11 @@ fn snippet_entry_rejects_control_chars_in_trigger_and_bounds_lengths()
 }
 
 #[test]
-fn transcript_record_and_segment_validate_timestamps_and_ids()
+fn transcript_record_and_segment_validate_timestamps_ids_and_redact_debug()
 -> Result<(), Box<dyn std::error::Error>> {
+    assert_zeroize_on_drop::<TranscriptSegment>();
+    assert_zeroize_on_drop::<TranscriptRecord>();
+
     let valid_record = TranscriptRecord {
         record_id: "mtg_2026-12-03_001".to_owned(),
         mode: SessionMode::Meeting,
@@ -238,7 +265,7 @@ fn transcript_record_and_segment_validate_timestamps_and_ids()
                 start_ms: 0,
                 end_ms: 1_250,
                 host_time_ns: 42_000_000,
-                text: "Testing dual stream.".to_owned(),
+                text: "Confidential meeting remark.".to_owned(),
             },
             TranscriptSegment {
                 speaker: SpeakerLabel::Others,
@@ -257,6 +284,9 @@ fn transcript_record_and_segment_validate_timestamps_and_ids()
         ],
     };
     valid_record.validate()?;
+    let dbg = format!("{valid_record:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains("Confidential meeting remark"));
 
     let mut inverted = valid_record.clone();
     inverted.segments[0].start_ms = 2_000;
@@ -267,6 +297,13 @@ fn transcript_record_and_segment_validate_timestamps_and_ids()
             field: "end_ms",
             ..
         })
+    ));
+
+    let mut bad_ctrl = valid_record.clone();
+    bad_ctrl.segments[0].text = "escape\x1b[31mseq".to_owned();
+    assert!(matches!(
+        bad_ctrl.validate(),
+        Err(OwoError::InvalidDomainValue { field: "text", .. })
     ));
 
     let mut traversal_id = valid_record;
@@ -282,8 +319,10 @@ fn transcript_record_and_segment_validate_timestamps_and_ids()
 }
 
 #[test]
-fn app_context_enforces_bounds_and_classifies_terminals_and_secure_fields()
+fn app_context_enforces_bounds_redacts_debug_and_blocks_whitespace_bypass()
 -> Result<(), Box<dyn std::error::Error>> {
+    assert_zeroize_on_drop::<AppContext>();
+
     let exact_ctx = "x".repeat(MAX_CONTEXT_CHARS);
     let editor = AppContext::new(
         "dev.zed.Zed",
@@ -297,6 +336,26 @@ fn app_context_enforces_bounds_and_classifies_terminals_and_secure_fields()
     assert!(!editor.is_password_manager());
     assert!(!editor.is_sensitive_context());
     assert!(editor.allows_context_read());
+
+    let dbg = format!("{editor:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains("xxxx"));
+
+    // Leading/trailing whitespace in bundle_id must be rejected so denylists cannot be bypassed.
+    assert!(matches!(
+        AppContext::new(
+            " com.1password.1password ",
+            "1Password",
+            ToneProfile::Professional,
+            None,
+            None,
+            false,
+        ),
+        Err(OwoError::InvalidDomainValue {
+            field: "bundle_id",
+            ..
+        })
+    ));
 
     let over_ctx = "x".repeat(MAX_CONTEXT_CHARS + 1);
     assert!(matches!(

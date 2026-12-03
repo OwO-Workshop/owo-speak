@@ -1,11 +1,6 @@
 //! Core domain types, fail-closed filesystem helpers, memory hygiene wrappers,
 //! and AEAD encryption-at-rest primitives for OwO Speak.
 
-#![cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    allow(dead_code)
-)]
-
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
 
@@ -24,15 +19,16 @@ pub use crypto::{
     DEFAULT_KEYCHAIN_ACCOUNT, DEFAULT_KEYCHAIN_SERVICE, ENVELOPE_FORMAT_VERSION,
     ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, InMemoryKeyProvider, KeyProvider, KeychainKeyProvider,
     MASTER_KEY_LEN, MIN_ENVELOPE_LEN, MasterKey, NONCE_LEN, TAG_LEN, decrypt_record,
-    encrypt_record, envelope_nonce,
+    encrypt_record,
 };
 pub use domain::{
     AppContext, CommandSettings, DEFAULT_PRE_ROLL_MS, DEFAULT_VAD_PAUSE_MS, DictationSettings,
-    DictionaryEntry, HotkeyBinding, HotkeyMode, MAX_CONFIG_BYTES, MAX_CONTEXT_CHARS,
-    MAX_DICTIONARY_ALIASES, MAX_DICTIONARY_TERM_CHARS, MAX_MODEL_ID_CHARS, MAX_PRE_ROLL_MS,
-    MAX_SNIPPET_PAYLOAD_CHARS, MAX_SNIPPET_TRIGGER_CHARS, MAX_VAD_PAUSE_MS, MIN_PRE_ROLL_MS,
-    MIN_VAD_PAUSE_MS, MeetingSettings, ModelSelection, SessionMode, SnippetEntry, SpeakConfig,
-    SpeakerLabel, ToneProfile, TranscriptRecord, TranscriptSegment,
+    DictionaryEntry, HotkeyBinding, HotkeyMode, MAX_APP_IDENTIFIER_CHARS, MAX_CONFIG_BYTES,
+    MAX_CONTEXT_CHARS, MAX_DICTIONARY_ALIASES, MAX_DICTIONARY_TERM_CHARS, MAX_MODEL_ID_CHARS,
+    MAX_PRE_ROLL_MS, MAX_RECORD_ID_CHARS, MAX_SHORTCUT_CHARS, MAX_SNIPPET_PAYLOAD_CHARS,
+    MAX_SNIPPET_TRIGGER_CHARS, MAX_VAD_PAUSE_MS, MIN_PRE_ROLL_MS, MIN_VAD_PAUSE_MS,
+    MeetingSettings, ModelSelection, SessionMode, SnippetEntry, SpeakConfig, SpeakerLabel,
+    ToneProfile, TranscriptRecord, TranscriptSegment,
 };
 pub use error::{OwoError, OwoResult};
 pub use fs::{
