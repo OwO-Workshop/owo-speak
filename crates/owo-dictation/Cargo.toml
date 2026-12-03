@@ -1,0 +1,22 @@
+[package]
+name = "owo-dictation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Local dictation intelligence: Sentinel Snippets, Phonetic RAG, app tone profiles, spotlighting prompts, and 7-layer anti-chatbot/prompt-injection guard."
+
+[lints]
+workspace = true
+
+[dependencies]
+aho-corasick.workspace = true
+getrandom.workspace = true
+owo-core = { path = "../owo-core", version = "=0.1.0" }
+regex.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+zeroize.workspace = true
