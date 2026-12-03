@@ -1,0 +1,25 @@
+[package]
+name = "owo-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Zero-network Apple Silicon local LLM cleanup engine: CleanupBackend trait, generic Prompt Lookup Decoding, safe GGUF pre-validator, deterministic backend, llama-metal prototype, and 3-state 16 GB RAM lifecycle."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+llama-metal = []
+
+[dependencies]
+dispatch2.workspace = true
+libc.workspace = true
+owo-core = { path = "../owo-core", version = "=0.1.0" }
+owo-dictation = { path = "../owo-dictation", version = "=0.1.0" }
+secrecy.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
