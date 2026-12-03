@@ -388,6 +388,8 @@ fn walk_bundle_dir(
         let name_lossy = name_os.to_string_lossy();
 
         // Check `fstatat(..., AT_SYMLINK_NOFOLLOW)` first to reject symlinks and special nodes.
+        // SAFETY: `libc::stat` is a plain C POD struct where all-zero bits are valid before
+        // `fstatat` populates its fields.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `dir_fd` is an open directory fd, `name_cstr` is a valid NUL-terminated entry
         // name, and `&mut st` is a valid writable `libc::stat` buffer.

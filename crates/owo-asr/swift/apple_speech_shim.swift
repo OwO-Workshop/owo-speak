@@ -121,8 +121,41 @@ private func runDictationTranscriber(
         context.contextualStrings[.general] = Array(contextualTerms.prefix(kMaxContextualStrings))
     }
 
+    let analysisBuffer: AVAudioPCMBuffer
+    if let bestFormat = await SpeechAnalyzer.bestAvailableAudioFormat(
+        compatibleWith: [transcriber],
+        considering: sourceFormat
+    ), bestFormat != sourceFormat {
+        guard let converter = AVAudioConverter(from: sourceFormat, to: bestFormat) else {
+            return (kSpeechInferenceFailed, "", "failed to construct AVAudioConverter for DictationTranscriber")
+        }
+        let ratio = bestFormat.sampleRate / sourceFormat.sampleRate
+        let outFrames = AVAudioFrameCount((Double(samples.count) * ratio).rounded(.up)) + 16
+        guard let converted = AVAudioPCMBuffer(pcmFormat: bestFormat, frameCapacity: outFrames) else {
+            return (kSpeechInferenceFailed, "", "failed to allocate converted AVAudioPCMBuffer")
+        }
+        var provided = false
+        var convErr: NSError? = nil
+        let status = converter.convert(to: converted, error: &convErr) { _, outStatus in
+            if provided {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            provided = true
+            outStatus.pointee = .haveData
+            return pcmBuffer
+        }
+        if status == .error || convErr != nil {
+            let desc = convErr?.localizedDescription ?? "conversion error"
+            return (kSpeechInferenceFailed, "", "AVAudioConverter failed: \(desc)")
+        }
+        analysisBuffer = converted
+    } else {
+        analysisBuffer = pcmBuffer
+    }
+
     let (inputStream, inputContinuation) = AsyncStream.makeStream(of: AnalyzerInput.self)
-    inputContinuation.yield(AnalyzerInput(buffer: pcmBuffer))
+    inputContinuation.yield(AnalyzerInput(buffer: analysisBuffer))
     inputContinuation.finish()
 
     let analyzer = SpeechAnalyzer(
@@ -132,16 +165,22 @@ private func runDictationTranscriber(
     )
 
     do {
-        var chunks: [String] = []
-        for try await result in transcriber.results {
-            if result.isFinal {
-                let piece = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-                if piece.isEmpty == false {
-                    chunks.append(piece)
+        // Drain results concurrently with finalization so neither side can deadlock.
+        async let collectedChunks: [String] = {
+            var chunks: [String] = []
+            for try await result in transcriber.results {
+                if result.isFinal {
+                    let piece = String(result.text.characters)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if piece.isEmpty == false {
+                        chunks.append(piece)
+                    }
                 }
             }
-        }
+            return chunks
+        }()
         try await analyzer.finalizeAndFinishThroughEndOfInput()
+        let chunks = try await collectedChunks
         return (kSpeechOk, chunks.joined(separator: " "), "")
     } catch {
         await analyzer.cancelAndFinishNow()

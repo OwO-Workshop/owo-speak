@@ -125,6 +125,8 @@ impl HotwordEntry {
     }
 }
 
+impl ZeroizeOnDrop for HotwordEntry {}
+
 impl fmt::Debug for HotwordEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HotwordEntry")
@@ -199,6 +201,8 @@ impl HotwordHints {
         out
     }
 }
+
+impl ZeroizeOnDrop for HotwordHints {}
 
 impl fmt::Debug for HotwordHints {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

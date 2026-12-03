@@ -378,3 +378,54 @@ fn cancel_aborts_queued_clauses_cleanly_without_hanging() -> AsrResult<()> {
     assert!(calls.load(Ordering::SeqCst) < 5);
     Ok(())
 }
+
+#[test]
+fn variable_clause_latencies_preserve_strict_chronological_order_and_propagate_errors()
+-> AsrResult<()> {
+    let backend = FixtureAsrBackend::new(vec![
+        FixtureResponse::Text {
+            text: "first slow clause".to_owned(),
+            confidence: 0.95,
+            delay: Some(Duration::from_millis(20)),
+        },
+        FixtureResponse::Text {
+            text: "second fast clause".to_owned(),
+            confidence: 0.95,
+            delay: Some(Duration::from_millis(1)),
+        },
+        FixtureResponse::Text {
+            text: "third medium clause".to_owned(),
+            confidence: 0.95,
+            delay: Some(Duration::from_millis(8)),
+        },
+    ]);
+
+    let mut session =
+        ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
+    let mut host_time = 0_u64;
+    for _ in 0..2 {
+        push_speech_ms(&mut session, 800, 0.2, &mut host_time)?;
+        push_silence_ms(&mut session, 280, &mut host_time)?;
+    }
+    push_speech_ms(&mut session, 800, 0.2, &mut host_time)?;
+
+    let transcript = session.finalize()?;
+    assert_eq!(
+        transcript.full_text().expose(),
+        "first slow clause second fast clause third medium clause"
+    );
+    assert_eq!(transcript.segments.len(), 3);
+
+    // Verify backend error propagates cleanly without panicking.
+    let failing_backend = FixtureAsrBackend::new(vec![FixtureResponse::Error(
+        owo_asr::FixtureErrorKind::InferenceFailed,
+    )]);
+    let mut failing_session =
+        ProgressiveAsrSession::start(Box::new(failing_backend), ProgressiveConfig::default())?;
+    push_speech_ms(&mut failing_session, 600, 0.2, &mut host_time)?;
+    assert!(matches!(
+        failing_session.finalize(),
+        Err(AsrError::InferenceFailed { .. })
+    ));
+    Ok(())
+}

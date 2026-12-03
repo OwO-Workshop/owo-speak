@@ -297,6 +297,19 @@ impl ProgressiveAsrSession {
             return Ok(());
         }
 
+        // Never allow `active_buffer` to exceed `MAX_SEGMENT_SAMPLES` before splitting.
+        if self.active_buffer.len().saturating_add(samples_16k.len()) > MAX_SEGMENT_SAMPLES
+            && !self.active_frames.is_empty()
+        {
+            let last_idx = self.active_frames.len() - 1;
+            self.dispatch_clause_prefix(last_idx, true)?;
+            if vad.is_speech {
+                self.in_speech = true;
+                self.clause_start_offset_ms = self.total_audio_ms;
+                self.clause_start_host_time = frame_start_host_time;
+            }
+        }
+
         self.append_active_frame(
             samples_16k,
             frame_rms,

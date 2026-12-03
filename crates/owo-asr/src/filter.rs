@@ -6,6 +6,7 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use owo_audio::{peak_magnitude_safe, rms_safe};
 use owo_core::SensitiveText;
+use zeroize::Zeroizing;
 
 use crate::error::{AsrError, AsrResult};
 use crate::types::{
@@ -317,13 +318,14 @@ impl HallucinationFilter {
         acoustic: &AcousticSummary,
         flags: &mut Vec<FilterDiagnosticFlag>,
     ) -> Option<AsrSegment> {
-        let raw_text = segment.text.expose().trim().to_owned();
+        let raw_text = Zeroizing::new(segment.text.expose().trim().to_owned());
         if raw_text.is_empty() {
             return None;
         }
 
         // 1. Strip bracketed non-speech phantom tokens ([BLANK_AUDIO], [MUSIC], etc.).
-        let (stripped_text, stripped_any) = strip_phantom_markers(&raw_text);
+        let (stripped_raw, stripped_any) = strip_phantom_markers(raw_text.as_str());
+        let stripped_text = Zeroizing::new(stripped_raw);
         if stripped_any {
             flags.push(FilterDiagnosticFlag::ArtifactTokenStripped);
         }
@@ -333,7 +335,7 @@ impl HallucinationFilter {
         }
 
         // 2. Normalized Bag-of-Hallucinations check.
-        let normalized = normalize_for_boh(&stripped_text);
+        let normalized = Zeroizing::new(normalize_for_boh(stripped_text.as_str()));
         if normalized.is_empty() {
             flags.push(FilterDiagnosticFlag::ArtifactTokenStripped);
             return None;
@@ -387,7 +389,7 @@ impl HallucinationFilter {
             flags.push(FilterDiagnosticFlag::RepetitionLoopTruncated);
         }
 
-        let final_text = words_vec.join(" ");
+        let mut final_text = Zeroizing::new(words_vec.join(" "));
 
         // 5. Zlib compression ratio loop check on sufficiently long segments.
         if final_text.len() >= self.config.min_compression_bytes {
@@ -407,7 +409,8 @@ impl HallucinationFilter {
             if let Some(last_word) = segment.words.last() {
                 segment.end_ms = segment.end_ms.min(last_word.end_ms).max(segment.start_ms);
             }
-            segment.text = SensitiveText::new(final_text);
+            let owned = std::mem::take(&mut *final_text);
+            segment.text = SensitiveText::new(owned);
         }
 
         Some(segment)

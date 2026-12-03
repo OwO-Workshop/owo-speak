@@ -301,6 +301,8 @@ fn read_c_err_buf(buf: &[u8]) -> String {
     }
 }
 
+// SAFETY: Signatures match the `@_cdecl` entry points compiled in `swift/apple_speech_shim.swift`
+// and statically linked by `build.rs` when feature `apple-speech-macos26` is enabled.
 unsafe extern "C" {
     fn owo_apple_speech_is_available(locale_cstr: *const c_char) -> i32;
 

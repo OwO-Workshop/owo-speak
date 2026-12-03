@@ -361,25 +361,32 @@ pub fn decode_tdt_tokens(
     }
 
     let mut spans = Vec::with_capacity(words_acc.len());
-    let mut text_parts = Vec::with_capacity(words_acc.len());
+    let mut full = Zeroizing::new(String::new());
     let mut total_conf = 0.0_f32;
     let mut prev_end = 0_u64;
 
     for acc in words_acc {
-        let canonical = apply_hotword_canonicalization(acc.text.as_str(), hotwords);
+        let canonical = Zeroizing::new(apply_hotword_canonicalization(acc.text.as_str(), hotwords));
         let avg_conf = (acc.conf_sum / (acc.token_count.max(1) as f32)).clamp(0.0, 1.0);
         let start_ms = acc.start_ms.max(prev_end);
         let end_ms = acc.end_ms.max(start_ms);
         prev_end = end_ms;
         total_conf += avg_conf;
-        text_parts.push(canonical.clone());
-        spans.push(WordSpan::new(canonical, start_ms, end_ms, avg_conf)?);
+        if !full.is_empty() {
+            full.push(' ');
+        }
+        full.push_str(canonical.as_str());
+        spans.push(WordSpan::new(
+            canonical.as_str(),
+            start_ms,
+            end_ms,
+            avg_conf,
+        )?);
     }
 
     let seg_start = spans.first().map_or(0, |w| w.start_ms);
     let seg_end = spans.last().map_or(audio_duration_ms, |w| w.end_ms);
     let seg_conf = (total_conf / (spans.len() as f32)).clamp(0.0, 1.0);
-    let full = Zeroizing::new(text_parts.join(" "));
     let segment = AsrSegment::new(full.as_str(), seg_start, seg_end, spans, seg_conf)?;
     Ok(vec![segment])
 }
@@ -492,9 +499,9 @@ impl CoreMlRuntime for SwiftCoreMlRuntime {
         &mut self,
         samples_16k: &[f32],
     ) -> AsrResult<Vec<TdtEmittedToken>> {
-        let mut out_tokens = vec![0_i32; MAX_TDT_OUTPUT_TOKENS];
-        let mut out_durations = vec![0_i32; MAX_TDT_OUTPUT_TOKENS];
-        let mut out_confidences = vec![0.0_f32; MAX_TDT_OUTPUT_TOKENS];
+        let mut out_tokens = Zeroizing::new(vec![0_i32; MAX_TDT_OUTPUT_TOKENS]);
+        let mut out_durations = Zeroizing::new(vec![0_i32; MAX_TDT_OUTPUT_TOKENS]);
+        let mut out_confidences = Zeroizing::new(vec![0.0_f32; MAX_TDT_OUTPUT_TOKENS]);
         let mut out_len: usize = 0;
         let mut err_buf = [0_u8; FFI_ERR_BUF_LEN];
 
@@ -550,6 +557,8 @@ fn read_c_err_buf(buf: &[u8]) -> String {
     }
 }
 
+// SAFETY: Signatures match the `@_cdecl` entry points compiled in `swift/coreml_ane_shim.swift`
+// and statically linked by `build.rs` when feature `coreml-ane` is enabled.
 unsafe extern "C" {
     fn owo_coreml_compute_units_cpu_and_ane() -> i32;
 
