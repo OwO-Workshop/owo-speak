@@ -10,9 +10,12 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::error::{ContextAbort, FnConflictStatus, FocusMismatch, MacOsError, MacOsResult};
+use crate::hotkey::ModifierFlags;
 
 /// Accessibility subrole value identifying macOS password / secure text inputs.
 pub const AX_SECURE_TEXT_FIELD_SUBROLE: &str = "AXSecureTextField";
+/// Apple Universal Clipboard / Handoff remote pasteboard item marker UTI.
+pub const NSPB_TYPE_REMOTE_CLIPBOARD: &str = "com.apple.is-remote-clipboard";
 /// Default number of characters fetched before the caret for surrounding context.
 pub const DEFAULT_SURROUNDING_BEFORE_CHARS: usize = 500;
 /// Default number of characters fetched after the selection for surrounding context.
@@ -80,8 +83,19 @@ pub struct FocusSnapshot {
     pub pid: i32,
     /// Optional `CFHash` of the focused `AXUIElement`.
     pub focused_element_hash: Option<u64>,
-    /// Optional hash of the focused window title (never stores raw title text).
-    pub window_title_hash: Option<u64>,
+    /// Optional `CFHash` of the focused `kAXFocusedWindowAttribute` `AXUIElement`.
+    pub focused_window_hash: Option<u64>,
+}
+
+/// One synthetic keyboard event in the 4-event `Cmd+V` paste sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyntheticKeyEvent {
+    /// macOS virtual keycode.
+    pub keycode: u16,
+    /// `true` for key-down, `false` for key-up.
+    pub key_down: bool,
+    /// Explicit modifier flags applied to this event.
+    pub flags: ModifierFlags,
 }
 
 /// Clamped character range `(location, length)` for bounded surrounding-text queries.
@@ -177,14 +191,8 @@ pub fn verify_focus_unchanged(
 ) -> Result<(), FocusMismatch> {
     let bundle_changed = !expected.bundle_id.eq_ignore_ascii_case(&actual.bundle_id);
     let pid_changed = expected.pid != actual.pid;
-    let element_changed = match (expected.focused_element_hash, actual.focused_element_hash) {
-        (Some(a), Some(b)) => a != b,
-        _ => false,
-    };
-    let window_changed = match (expected.window_title_hash, actual.window_title_hash) {
-        (Some(a), Some(b)) => a != b,
-        _ => false,
-    };
+    let element_changed = expected.focused_element_hash != actual.focused_element_hash;
+    let window_changed = expected.focused_window_hash != actual.focused_window_hash;
 
     if bundle_changed || pid_changed || element_changed || window_changed {
         return Err(FocusMismatch {
@@ -196,6 +204,40 @@ pub fn verify_focus_unchanged(
         });
     }
     Ok(())
+}
+
+/// Returns `true` when an `NSPasteboardItem`'s UTI list indicates a remote Universal Clipboard /
+/// Handoff promise that could stall on Continuity network transfer if materialized.
+pub fn is_remote_handoff_pasteboard_item(utis: &[&str]) -> bool {
+    utis.iter()
+        .any(|uti| uti.eq_ignore_ascii_case(NSPB_TYPE_REMOTE_CLIPBOARD))
+}
+
+/// Builds the clean 4-event synthetic `Cmd+V` sequence for layout-resolved `v_keycode`,
+/// explicitly ending with `Cmd` up (`flags = 0`) so Command never sticks.
+pub const fn build_cmd_v_event_sequence(v_keycode: u16) -> [SyntheticKeyEvent; 4] {
+    [
+        SyntheticKeyEvent {
+            keycode: KVK_COMMAND_LEFT,
+            key_down: true,
+            flags: ModifierFlags::COMMAND,
+        },
+        SyntheticKeyEvent {
+            keycode: v_keycode,
+            key_down: true,
+            flags: ModifierFlags::COMMAND,
+        },
+        SyntheticKeyEvent {
+            keycode: v_keycode,
+            key_down: false,
+            flags: ModifierFlags::COMMAND,
+        },
+        SyntheticKeyEvent {
+            keycode: KVK_COMMAND_LEFT,
+            key_down: false,
+            flags: ModifierFlags::empty(),
+        },
+    ]
 }
 
 /// Unconditionally strips all `\n`, `\r`, C0/C1 control characters, invisible Unicode,

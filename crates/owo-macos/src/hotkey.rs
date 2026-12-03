@@ -49,6 +49,11 @@ impl ModifierFlags {
         Self(0)
     }
 
+    /// Returns the raw `CGEventFlags`-compatible bit representation.
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
     /// Constructs a [`ModifierFlags`] value from raw `CGEventFlags` bits.
     pub const fn from_bits_truncate(bits: u64) -> Self {
         let mask = Self::SHIFT.0
@@ -459,6 +464,7 @@ impl HotkeyStateMachine {
     fn reset_to_idle(&mut self) {
         self.state = HotkeyState::Idle;
         self.press_started_ns = None;
+        self.last_short_tap_release_ns = None;
         self.second_tap_candidate = false;
         self.hands_free_stop_pressed = false;
     }

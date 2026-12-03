@@ -29,11 +29,12 @@ use owo_macos::injection::{
 use owo_macos::repo::{collect_repo_context, decode_file_url, extract_declaration_symbols};
 use owo_macos::security::{
     DEFAULT_SURROUNDING_AFTER_CHARS, DEFAULT_SURROUNDING_BEFORE_CHARS, FocusSnapshot,
-    KVK_ANSI_PERIOD, KVK_ANSI_V, KVK_COMMAND_LEFT, MAX_UNICODE_CHUNK_UTF16_UNITS, SecuritySignals,
+    KVK_ANSI_PERIOD, KVK_ANSI_V, KVK_COMMAND_LEFT, MAX_UNICODE_CHUNK_UTF16_UNITS,
+    NSPB_TYPE_REMOTE_CLIPBOARD, SecuritySignals, SyntheticKeyEvent, build_cmd_v_event_sequence,
     chunk_utf16_surrogate_safe, clamp_surrounding_range, evaluate_security_gate,
-    is_direct_ax_allowlisted_bundle, is_electron_or_chromium_bundle, parse_apple_fn_usage_type,
-    resolve_char_keycode_with, sanitize_for_target, sanitize_for_terminal, slice_utf16_window,
-    verify_focus_unchanged,
+    is_direct_ax_allowlisted_bundle, is_electron_or_chromium_bundle,
+    is_remote_handoff_pasteboard_item, parse_apple_fn_usage_type, resolve_char_keycode_with,
+    sanitize_for_target, sanitize_for_terminal, slice_utf16_window, verify_focus_unchanged,
 };
 
 const MS: u64 = 1_000_000;
@@ -489,7 +490,7 @@ fn toctou_focus_guard_detects_bundle_pid_and_element_switches() {
         bundle_id: "com.apple.Notes".to_owned(),
         pid: 4242,
         focused_element_hash: Some(0xABCD_1234),
-        window_title_hash: Some(0x1111),
+        focused_window_hash: Some(0x1111),
     };
     assert!(verify_focus_unchanged(&start, &start).is_ok());
 
@@ -497,7 +498,7 @@ fn toctou_focus_guard_detects_bundle_pid_and_element_switches() {
         bundle_id: "com.apple.Terminal".to_owned(),
         pid: 9999,
         focused_element_hash: Some(0xDEAD_BEEF),
-        window_title_hash: Some(0x2222),
+        focused_window_hash: Some(0x2222),
     };
     let mismatch = verify_focus_unchanged(&start, &switched_app);
     assert!(mismatch.is_err());
@@ -638,6 +639,7 @@ fn context_extractor_wakes_electron_uses_parameterized_range_and_enforces_250ms_
             selected_range: Some((10, 10)),
             total_chars: Some(2_000),
             focused_element_hash: Some(0xCAFE),
+            focused_window_hash: Some(0xBEEF),
             electron_wake_applied: true,
         }),
         terminal_cwd: None,
@@ -993,7 +995,7 @@ fn injection_multi_uti_snapshot_transient_write_and_200ms_guarded_restore() -> M
         bundle_id: "com.microsoft.VSCode".to_owned(),
         pid: 123,
         focused_element_hash: Some(0x99),
-        window_title_hash: None,
+        focused_window_hash: None,
     };
     let mut injector = TextInjector::new(
         MockPasteboard::with_rich_items(),
@@ -1065,7 +1067,7 @@ fn injection_aborts_restore_when_change_count_diverges() -> MacOsResult<()> {
         bundle_id: "com.google.Chrome".to_owned(),
         pid: 456,
         focused_element_hash: Some(0xAA),
-        window_title_hash: None,
+        focused_window_hash: None,
     };
     let mut pb = MockPasteboard::with_rich_items();
     pb.external_bump_after_write = true;
@@ -1116,7 +1118,7 @@ fn injection_honors_restore_clipboard_false_without_reading_prior_pasteboard() -
         bundle_id: "com.google.Chrome".to_owned(),
         pid: 789,
         focused_element_hash: None,
-        window_title_hash: None,
+        focused_window_hash: None,
     };
     let mut injector = TextInjector::new(
         MockPasteboard::with_rich_items(),
@@ -1164,7 +1166,7 @@ fn injection_uses_verified_direct_ax_fast_path_for_native_appkit_with_zero_clipb
         bundle_id: "com.apple.Notes".to_owned(),
         pid: 321,
         focused_element_hash: Some(0x123),
-        window_title_hash: None,
+        focused_window_hash: None,
     };
     assert!(is_direct_ax_allowlisted_bundle("com.apple.Notes"));
 
@@ -1207,7 +1209,7 @@ fn injection_aborts_on_security_gate_and_toctou_focus_switch_and_strips_terminal
         bundle_id: "com.apple.Notes".to_owned(),
         pid: 100,
         focused_element_hash: Some(0x10),
-        window_title_hash: None,
+        focused_window_hash: None,
     };
 
     // 1. Focus switched to Terminal while ASR/LLM ran -> refuse auto-injection.
@@ -1232,7 +1234,7 @@ fn injection_aborts_on_security_gate_and_toctou_focus_switch_and_strips_terminal
                     bundle_id: "com.apple.Terminal".to_owned(),
                     pid: 200,
                     focused_element_hash: Some(0x20),
-                    window_title_hash: None,
+                    focused_window_hash: None,
                 },
             },
         },
@@ -1278,7 +1280,7 @@ fn injection_aborts_on_security_gate_and_toctou_focus_switch_and_strips_terminal
         bundle_id: "com.mitchellh.ghostty".to_owned(),
         pid: 300,
         focused_element_hash: Some(0x30),
-        window_title_hash: None,
+        focused_window_hash: None,
     };
     let mut term_injector = TextInjector::new(
         MockPasteboard::with_rich_items(),
@@ -1354,7 +1356,7 @@ fn non_qwerty_dvorak_keycode_resolution_and_surrogate_pair_safe_utf16_chunking()
         bundle_id: "com.apple.Terminal".to_owned(),
         pid: 888,
         focused_element_hash: None,
-        window_title_hash: None,
+        focused_window_hash: None,
     };
     let mut injector = TextInjector::new(
         MockPasteboard::with_rich_items(),
@@ -1570,7 +1572,7 @@ fn injection_falls_back_when_direct_ax_unverified_and_respects_always_deny_and_c
         bundle_id: "com.apple.Notes".to_owned(),
         pid: 321,
         focused_element_hash: Some(0x123),
-        window_title_hash: None,
+        focused_window_hash: None,
     };
 
     let mut pb = MockPasteboard::with_rich_items();
@@ -1637,4 +1639,130 @@ fn config_and_chunk_size_validation_fail_closed() {
     assert!(chunk_utf16_surrogate_safe("abc", 21).is_err());
     // Read-only HIToolbox AppleFnUsageType probe never panics in headless CI.
     let _status = owo_macos::read_apple_fn_usage_type();
+}
+
+#[test]
+fn escape_cancel_clears_double_tap_window_and_cmd_v_sequence_ends_with_zero_flags()
+-> MacOsResult<()> {
+    let mut sm = HotkeyStateMachine::new(HotkeyConfig::default())?;
+    // First short tap.
+    sm.handle_event(RawTapEvent::FlagsChanged {
+        timestamp_ns: 0,
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::SECONDARY_FN,
+    });
+    sm.handle_event(RawTapEvent::FlagsChanged {
+        timestamp_ns: 50 * MS,
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::empty(),
+    });
+    // Second tap canceled via Escape.
+    sm.handle_event(RawTapEvent::FlagsChanged {
+        timestamp_ns: 120 * MS,
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::SECONDARY_FN,
+    });
+    let escaped = sm.handle_event(RawTapEvent::KeyDown {
+        timestamp_ns: 150 * MS,
+        keycode: KVK_ESCAPE,
+        flags: ModifierFlags::empty(),
+    });
+    assert_eq!(
+        escaped,
+        vec![HotkeyAction::CancelDictation {
+            timestamp_ns: 150 * MS
+        }]
+    );
+    // Subsequent short tap within 350 ms of the first tap must NOT falsely enter HandsFreeActive.
+    sm.handle_event(RawTapEvent::FlagsChanged {
+        timestamp_ns: 200 * MS,
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::SECONDARY_FN,
+    });
+    let release = sm.handle_event(RawTapEvent::FlagsChanged {
+        timestamp_ns: 240 * MS,
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::empty(),
+    });
+    assert_eq!(
+        release,
+        vec![HotkeyAction::CancelDictation {
+            timestamp_ns: 240 * MS
+        }]
+    );
+    assert_eq!(sm.state(), HotkeyState::Idle);
+
+    // Verify exact 4-event Cmd+V sequence for Dvorak 'v' (KVK_ANSI_PERIOD) ending with flags = 0.
+    let seq = build_cmd_v_event_sequence(KVK_ANSI_PERIOD);
+    assert_eq!(
+        seq,
+        [
+            SyntheticKeyEvent {
+                keycode: KVK_COMMAND_LEFT,
+                key_down: true,
+                flags: ModifierFlags::COMMAND,
+            },
+            SyntheticKeyEvent {
+                keycode: KVK_ANSI_PERIOD,
+                key_down: true,
+                flags: ModifierFlags::COMMAND,
+            },
+            SyntheticKeyEvent {
+                keycode: KVK_ANSI_PERIOD,
+                key_down: false,
+                flags: ModifierFlags::COMMAND,
+            },
+            SyntheticKeyEvent {
+                keycode: KVK_COMMAND_LEFT,
+                key_down: false,
+                flags: ModifierFlags::empty(),
+            },
+        ]
+    );
+    assert_eq!(seq[3].flags.bits(), 0);
+
+    // Remote Continuity/Handoff pasteboard items are detected and skipped.
+    assert!(is_remote_handoff_pasteboard_item(&[
+        NSPB_TYPE_STRING,
+        NSPB_TYPE_REMOTE_CLIPBOARD
+    ]));
+    assert!(!is_remote_handoff_pasteboard_item(&[NSPB_TYPE_STRING]));
+
+    // Fail-closed TOCTOU when focused element disappears (Some -> None).
+    let start = FocusSnapshot {
+        bundle_id: "com.apple.Notes".to_owned(),
+        pid: 100,
+        focused_element_hash: Some(0x1111),
+        focused_window_hash: Some(0x2222),
+    };
+    let lost_focus = FocusSnapshot {
+        focused_element_hash: None,
+        ..start.clone()
+    };
+    assert!(verify_focus_unchanged(&start, &lost_focus).is_err());
+
+    // Declaration symbol extractor ignores keywords inside string literals.
+    let noisy = "let s = \"fn FakeLiteral()\";\npub async fn realHandler() {}";
+    let syms = extract_declaration_symbols(noisy, 16);
+    assert_eq!(syms.len(), 1);
+    assert_eq!(syms[0].canonical, "realHandler");
+    Ok(())
+}
+
+#[test]
+fn crate_never_invokes_screen_recording_window_list_api() -> Result<(), std::io::Error> {
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for entry in std::fs::read_dir(src_dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path)?;
+        assert!(
+            !source.contains("CGWindowListCopyWindowInfo("),
+            "{} must never call CGWindowListCopyWindowInfo (zero Screen Recording TCC)",
+            path.display()
+        );
+    }
+    Ok(())
 }

@@ -88,6 +88,8 @@ pub struct RawAxSnapshot {
     pub total_chars: Option<usize>,
     /// `CFHash` identity of the focused `AXUIElement` for TOCTOU focus checks.
     pub focused_element_hash: Option<u64>,
+    /// `CFHash` identity of the focused `kAXFocusedWindowAttribute` `AXUIElement`.
+    pub focused_window_hash: Option<u64>,
     /// Whether `AXManualAccessibility` wake was applied on this query.
     pub electron_wake_applied: bool,
 }
@@ -109,6 +111,7 @@ impl Clone for RawAxSnapshot {
             selected_range: self.selected_range,
             total_chars: self.total_chars,
             focused_element_hash: self.focused_element_hash,
+            focused_window_hash: self.focused_window_hash,
             electron_wake_applied: self.electron_wake_applied,
         }
     }
@@ -143,6 +146,7 @@ impl fmt::Debug for RawAxSnapshot {
             .field("selected_range", &self.selected_range)
             .field("total_chars", &self.total_chars)
             .field("focused_element_hash", &self.focused_element_hash)
+            .field("focused_window_hash", &self.focused_window_hash)
             .field("electron_wake_applied", &self.electron_wake_applied)
             .finish()
     }
@@ -377,16 +381,11 @@ impl<B: SystemContextBackend> ContextExtractor<B> {
         )
         .map_err(|err| ContextExtractError::Failed(err.to_string()))?;
 
-        let window_title_hash = ax_snapshot
-            .window_title
-            .as_ref()
-            .map(|title| fnv1a_64(title.expose().as_bytes()));
-
         let focus_snapshot = FocusSnapshot {
             bundle_id: app.bundle_id,
             pid: app.pid,
             focused_element_hash: ax_snapshot.focused_element_hash,
-            window_title_hash,
+            focused_window_hash: ax_snapshot.focused_window_hash,
         };
 
         let repo_context = if self.config.collect_repo_symbols {
@@ -542,15 +541,4 @@ fn cap_chars(text: &str, max_chars: usize) -> String {
 
 fn clone_sensitive_text(text: &SensitiveText) -> SensitiveText {
     SensitiveText::new(text.expose().to_owned())
-}
-
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0100_0000_01b3;
-    let mut hash = FNV_OFFSET_BASIS;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
 }

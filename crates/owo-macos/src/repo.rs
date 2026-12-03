@@ -195,6 +195,25 @@ pub fn collect_repo_context(active_path: &Path) -> MacOsResult<Option<RepoContex
     }))
 }
 
+/// Visibility and modifier prefixes permitted before a declaration keyword at line start.
+const LEADING_DECL_PREFIXES: &[&str] = &[
+    "pub",
+    "async",
+    "unsafe",
+    "extern",
+    "export",
+    "default",
+    "public",
+    "private",
+    "internal",
+    "fileprivate",
+    "open",
+    "final",
+    "static",
+    "abstract",
+    "declare",
+];
+
 /// Extracts bounded declaration identifiers from `source` and de-compounds each on
 /// camelCase, snake_case, and kebab-case boundaries via `owo_dictation::decompound_identifier`.
 pub fn extract_declaration_symbols(source: &str, max_symbols: usize) -> Vec<RepoSymbol> {
@@ -210,31 +229,37 @@ pub fn extract_declaration_symbols(source: &str, max_symbols: usize) -> Vec<Repo
         if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("/*") {
             continue;
         }
-        let mut iter = trimmed.split_whitespace().peekable();
-        while let Some(word) = iter.next() {
-            if !DECLARATION_KEYWORDS.contains(&word) {
-                continue;
+        let mut iter = trimmed.split_whitespace();
+        let mut decl_keyword_found = false;
+        for word in iter.by_ref() {
+            if DECLARATION_KEYWORDS.contains(&word) {
+                decl_keyword_found = true;
+                break;
             }
-            if let Some(raw_next) = iter.peek() {
-                let ident = extract_leading_identifier(raw_next);
-                if ident.len() >= 2
-                    && ident.len() <= MAX_SYMBOL_IDENT_CHARS
-                    && seen.insert(ident.to_owned())
-                {
-                    let spoken_aliases = decompound_identifier(ident);
-                    out.push(RepoSymbol {
-                        canonical: ident.to_owned(),
-                        spoken_aliases,
-                    });
-                    if out.len() >= cap {
-                        break;
-                    }
-                }
+            if !is_leading_decl_prefix(word) {
+                break;
+            }
+        }
+        if decl_keyword_found && let Some(raw_next) = iter.next() {
+            let ident = extract_leading_identifier(raw_next);
+            if ident.len() >= 2
+                && ident.len() <= MAX_SYMBOL_IDENT_CHARS
+                && seen.insert(ident.to_owned())
+            {
+                let spoken_aliases = decompound_identifier(ident);
+                out.push(RepoSymbol {
+                    canonical: ident.to_owned(),
+                    spoken_aliases,
+                });
             }
         }
     }
 
     out
+}
+
+fn is_leading_decl_prefix(word: &str) -> bool {
+    LEADING_DECL_PREFIXES.contains(&word) || word.starts_with("pub(")
 }
 
 fn read_active_file_symbols(path: &Path) -> MacOsResult<Vec<RepoSymbol>> {

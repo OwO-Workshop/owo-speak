@@ -22,7 +22,6 @@ objc2-foundation.workspace = true
 owo-core.workspace = true
 owo-dictation.workspace = true
 rtrb.workspace = true
-secrecy.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true

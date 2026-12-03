@@ -60,8 +60,8 @@ pub use injection::{
 };
 pub use macos_sys::{
     RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend,
-    RealPasteboardBackend, is_secure_event_input_enabled, query_frontmost_app,
-    resolve_active_v_keycode, resolve_terminal_shell_cwd,
+    RealPasteboardBackend, invalidate_cached_v_keycode, is_secure_event_input_enabled,
+    query_frontmost_app, resolve_active_v_keycode, resolve_terminal_shell_cwd,
 };
 pub use repo::{
     RepoContext, RepoSymbol, collect_repo_context, decode_file_url, extract_declaration_symbols,
@@ -70,9 +70,11 @@ pub use repo::{
 pub use security::{
     AX_SECURE_TEXT_FIELD_SUBROLE, DEFAULT_SURROUNDING_AFTER_CHARS,
     DEFAULT_SURROUNDING_BEFORE_CHARS, FocusSnapshot, HARD_MAX_UNICODE_CHUNK_UTF16_UNITS,
-    KVK_ANSI_PERIOD, KVK_ANSI_V, KVK_COMMAND_LEFT, MAX_UNICODE_CHUNK_UTF16_UNITS, SecuritySignals,
-    TextWindowRange, chunk_utf16_surrogate_safe, clamp_surrounding_range, evaluate_security_gate,
-    is_direct_ax_allowlisted_bundle, is_electron_or_chromium_bundle, is_password_manager_bundle,
-    is_terminal_bundle, parse_apple_fn_usage_type, resolve_char_keycode_with, sanitize_for_target,
+    KVK_ANSI_PERIOD, KVK_ANSI_V, KVK_COMMAND_LEFT, MAX_UNICODE_CHUNK_UTF16_UNITS,
+    NSPB_TYPE_REMOTE_CLIPBOARD, SecuritySignals, SyntheticKeyEvent, TextWindowRange,
+    build_cmd_v_event_sequence, chunk_utf16_surrogate_safe, clamp_surrounding_range,
+    evaluate_security_gate, is_direct_ax_allowlisted_bundle, is_electron_or_chromium_bundle,
+    is_password_manager_bundle, is_remote_handoff_pasteboard_item, is_terminal_bundle,
+    parse_apple_fn_usage_type, resolve_char_keycode_with, sanitize_for_target,
     sanitize_for_terminal, slice_utf16_window, verify_focus_unchanged,
 };

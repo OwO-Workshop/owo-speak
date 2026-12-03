@@ -8,6 +8,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::mem::MaybeUninit;
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use dispatch2::DispatchQueue;
@@ -24,7 +25,7 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSArray, NSData, NSObjectProtocol, NSString};
 use owo_core::{MAX_CONTEXT_CHARS, SensitiveBytes, SensitiveText};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::context::{AxQueryError, FrontmostApp, RawAxSnapshot, SystemContextBackend};
 use crate::error::{MacOsError, MacOsResult};
@@ -37,8 +38,8 @@ use crate::injection::{
 use crate::repo::validate_clean_absolute_path;
 use crate::security::{
     DEFAULT_SURROUNDING_AFTER_CHARS, DEFAULT_SURROUNDING_BEFORE_CHARS, FocusSnapshot, KVK_ANSI_V,
-    KVK_COMMAND_LEFT, SecuritySignals, clamp_surrounding_range, is_direct_ax_allowlisted_bundle,
-    resolve_char_keycode_with,
+    SecuritySignals, build_cmd_v_event_sequence, clamp_surrounding_range,
+    is_direct_ax_allowlisted_bundle, is_remote_handoff_pasteboard_item, resolve_char_keycode_with,
 };
 
 /// Maximum number of child PIDs inspected when walking a terminal's process subtree.
@@ -54,6 +55,9 @@ const K_UC_KEY_ACTION_DISPLAY: u16 = 3;
 /// Carbon `kUCKeyTranslateNoDeadKeysMask` constant (`1 << 0`).
 const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK: u32 = 1;
 
+/// Process-wide cache of `(TIS input source ID, resolved 'v' virtual keycode)`.
+static CACHED_V_KEYCODE: Mutex<Option<(String, u16)>> = Mutex::new(None);
+
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
@@ -62,6 +66,7 @@ unsafe extern "C" {
         input_source: *const c_void,
         property_key: *const CFString,
     ) -> *const c_void;
+    static kTISPropertyInputSourceID: *const CFString;
     static kTISPropertyUnicodeKeyLayoutData: *const CFString;
     fn LMGetKbdType() -> u8;
     fn UCKeyTranslate(
@@ -160,14 +165,49 @@ pub fn query_frontmost_app() -> MacOsResult<FrontmostApp> {
     })
 }
 
+/// Clears the cached layout-aware `'v'` keycode (call from a
+/// `kTISNotifySelectedKeyboardInputSourceChanged` observer on the main thread).
+pub fn invalidate_cached_v_keycode() {
+    if let Ok(mut guard) = CACHED_V_KEYCODE.lock() {
+        *guard = None;
+    }
+}
+
 /// Resolves the physical virtual keycode for `'v'` on the active macOS keyboard layout using
-/// `TISCopyCurrentKeyboardLayoutInputSource` + `UCKeyTranslate` on the main thread.
+/// `TISCopyCurrentKeyboardLayoutInputSource` + `UCKeyTranslate` on the main thread, caching
+/// the result per `kTISPropertyInputSourceID`.
 pub fn resolve_active_v_keycode() -> MacOsResult<u16> {
     run_on_main_thread_result("TISCopyCurrentKeyboardLayoutInputSource", || {
         // SAFETY: Called on the macOS main thread as required by HIToolbox TIS APIs.
         let source = unsafe { TISCopyCurrentKeyboardLayoutInputSource() };
         if source.is_null() {
             return Ok(KVK_ANSI_V);
+        }
+
+        // SAFETY: `source` is a non-null owned `TISInputSourceRef` and
+        // `kTISPropertyInputSourceID` is a system constant CFString pointer.
+        let source_id = unsafe {
+            let id_key = kTISPropertyInputSourceID;
+            if id_key.is_null() {
+                None
+            } else {
+                let raw = TISGetInputSourceProperty(source, id_key);
+                if raw.is_null() {
+                    None
+                } else {
+                    Some((&*(raw.cast::<CFString>())).to_string())
+                }
+            }
+        };
+
+        if let Some(ref current_id) = source_id
+            && let Ok(guard) = CACHED_V_KEYCODE.lock()
+            && let Some((cached_id, cached_kc)) = guard.as_ref()
+            && cached_id == current_id
+        {
+            // SAFETY: `source` was acquired via `TISCopyCurrentKeyboardLayoutInputSource` (Copy rule).
+            unsafe { CFRelease(source) };
+            return Ok(*cached_kc);
         }
 
         // SAFETY: `source` is a non-null owned `TISInputSourceRef` and
@@ -203,7 +243,13 @@ pub fn resolve_active_v_keycode() -> MacOsResult<u16> {
         // and is non-null; release exactly once.
         unsafe { CFRelease(source) };
 
-        Ok(resolved.unwrap_or(KVK_ANSI_V))
+        let keycode = resolved.unwrap_or(KVK_ANSI_V);
+        if let Some(current_id) = source_id
+            && let Ok(mut guard) = CACHED_V_KEYCODE.lock()
+        {
+            *guard = Some((current_id, keycode));
+        }
+        Ok(keycode)
     })
 }
 
@@ -361,6 +407,7 @@ impl SystemContextBackend for RealContextBackend {
         }
 
         let focused_window = copy_ax_element(&app_elem, "AXFocusedWindow").ok();
+        let focused_window_hash = focused_window.as_deref().map(cf_hash_element);
         let window_title = focused_window
             .as_deref()
             .and_then(|win| copy_ax_string(win, "AXTitle").ok())
@@ -372,6 +419,7 @@ impl SystemContextBackend for RealContextBackend {
         let mut snapshot = RawAxSnapshot {
             window_title,
             document_url,
+            focused_window_hash,
             electron_wake_applied,
             ..RawAxSnapshot::default()
         };
@@ -442,14 +490,10 @@ impl FocusProbeBackend for RealFocusProbeBackend {
             .as_deref()
             .and_then(|elem| copy_ax_string(elem, "AXSubrole").ok());
         let focused_element_hash = focused.as_deref().map(cf_hash_element);
-        let window_title_hash = copy_ax_element(&app_elem, "AXFocusedWindow")
+        let focused_window_hash = copy_ax_element(&app_elem, "AXFocusedWindow")
             .ok()
-            .and_then(|win| copy_ax_string(&win, "AXTitle").ok())
-            .map(|mut title| {
-                let hash = fnv1a_64(title.as_bytes());
-                title.zeroize();
-                hash
-            });
+            .as_deref()
+            .map(cf_hash_element);
 
         Ok(LiveFocusState {
             security: SecuritySignals {
@@ -461,7 +505,7 @@ impl FocusProbeBackend for RealFocusProbeBackend {
                 bundle_id: app.bundle_id,
                 pid: app.pid,
                 focused_element_hash,
-                window_title_hash,
+                focused_window_hash,
             },
         })
     }
@@ -503,10 +547,15 @@ impl PasteboardBackend for RealPasteboardBackend {
             };
             for item in items.iter() {
                 let types = item.types();
+                let uti_strings: Vec<String> = types.iter().map(|uti| uti.to_string()).collect();
+                let uti_refs: Vec<&str> = uti_strings.iter().map(String::as_str).collect();
+                // Skip remote Universal Clipboard / Handoff promises so Continuity network fetches
+                // never block pasteboard snapshotting.
+                if is_remote_handoff_pasteboard_item(&uti_refs) {
+                    continue;
+                }
                 let mut representations = Vec::new();
-                for uti in types.iter() {
-                    let uti_str = uti.to_string();
-                    // Skip remote Handoff/Universal Clipboard promise placeholders safely if nil.
+                for (uti, uti_str) in types.iter().zip(uti_strings) {
                     if let Some(data) = item.dataForType(&uti) {
                         representations.push((uti_str, SensitiveBytes::new(data.to_vec())));
                     }
@@ -526,9 +575,8 @@ impl PasteboardBackend for RealPasteboardBackend {
         text: &str,
         markers: TransientMarkers,
     ) -> MacOsResult<isize> {
-        let owned = text.to_owned();
+        let owned = Zeroizing::new(text.to_owned());
         run_on_main_thread_result("NSPasteboard.writeObjects", move || {
-            let mut owned = owned;
             let pboard = NSPasteboard::generalPasteboard();
             pboard.clearContents();
 
@@ -536,7 +584,7 @@ impl PasteboardBackend for RealPasteboardBackend {
             let ns_text = NSString::from_str(&owned);
             let string_uti = NSString::from_str(NSPB_TYPE_STRING);
             let ok = item.setString_forType(&ns_text, &string_uti);
-            owned.zeroize();
+            drop(owned);
             if !ok {
                 return Err(MacOsError::PlatformApi {
                     api: "NSPasteboardItem::setString_forType",
@@ -563,35 +611,34 @@ impl PasteboardBackend for RealPasteboardBackend {
         snapshot: &PasteboardSnapshot,
         markers: TransientMarkers,
     ) -> MacOsResult<()> {
-        let cloned_items: Vec<Vec<(String, Vec<u8>)>> = snapshot
+        let cloned_items: Vec<Vec<(String, Zeroizing<Vec<u8>>)>> = snapshot
             .items
             .iter()
             .map(|item| {
                 item.representations
                     .iter()
-                    .map(|(uti, bytes)| (uti.clone(), bytes.expose().to_vec()))
+                    .map(|(uti, bytes)| (uti.clone(), Zeroizing::new(bytes.expose().to_vec())))
                     .collect()
             })
             .collect();
 
         run_on_main_thread_result("NSPasteboard.restore_snapshot", move || {
-            let mut cloned_items = cloned_items;
             let pboard = NSPasteboard::generalPasteboard();
             pboard.clearContents();
 
             let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
                 Vec::with_capacity(cloned_items.len());
-            for reps in &mut cloned_items {
+            for reps in &cloned_items {
                 let item = NSPasteboardItem::new();
-                for (uti, bytes) in reps.iter_mut() {
+                for (uti, bytes) in reps {
                     let ns_uti = NSString::from_str(uti);
                     let ns_data = NSData::with_bytes(bytes);
                     let _ = item.setData_forType(&ns_data, &ns_uti);
-                    bytes.zeroize();
                 }
                 attach_transient_markers(&item, markers);
                 objects.push(ProtocolObject::from_retained(item));
             }
+            drop(cloned_items);
             if objects.is_empty() {
                 return Ok(());
             }
@@ -644,22 +691,16 @@ impl KeyEventBackend for RealKeyEventBackend {
         })?;
 
         // Clean 4-event Cmd+V sequence ending with Cmd up flags = 0 (prevents stuck Command).
-        let sequence = [
-            (KVK_COMMAND_LEFT, true, CGEventFlags::MaskCommand),
-            (v_keycode, true, CGEventFlags::MaskCommand),
-            (v_keycode, false, CGEventFlags::MaskCommand),
-            (KVK_COMMAND_LEFT, false, CGEventFlags::empty()),
-        ];
-
-        for (keycode, key_down, flags) in sequence {
-            let event =
-                CGEvent::new_keyboard_event(Some(&source), keycode, key_down).ok_or_else(|| {
-                    MacOsError::PlatformApi {
-                        api: "CGEventCreateKeyboardEvent",
-                        reason: format!("failed to create keyboard event for keycode {keycode}"),
-                    }
+        for step in build_cmd_v_event_sequence(v_keycode) {
+            let event = CGEvent::new_keyboard_event(Some(&source), step.keycode, step.key_down)
+                .ok_or_else(|| MacOsError::PlatformApi {
+                    api: "CGEventCreateKeyboardEvent",
+                    reason: format!(
+                        "failed to create keyboard event for keycode {}",
+                        step.keycode
+                    ),
                 })?;
-            CGEvent::set_flags(Some(&event), flags);
+            CGEvent::set_flags(Some(&event), CGEventFlags(step.flags.bits()));
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
         }
         Ok(())
@@ -891,15 +932,4 @@ fn cf_hash_element(elem: &AXUIElement) -> u64 {
     let cf_ref: &CFType = elem.as_ref();
     // SAFETY: `cf_ref` is a valid non-null `CFType` reference.
     (unsafe { CFHash(cf_ref as *const CFType) }) as u64
-}
-
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0100_0000_01b3;
-    let mut hash = FNV_OFFSET_BASIS;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
 }

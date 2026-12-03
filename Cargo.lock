@@ -477,7 +477,6 @@ dependencies = [
  "owo-core",
  "owo-dictation",
  "rtrb",
- "secrecy",
  "serde",
  "thiserror",
  "zeroize",

@@ -27,8 +27,6 @@ pub const NSPB_TYPE_CONCEALED: &str = "org.nspasteboard.ConcealedType";
 
 /// Default restore delay allowing asynchronous Electron/Chromium/Java pasteboard reads (`200 ms`).
 pub const DEFAULT_RESTORE_DELAY_MS: u64 = 200;
-/// Recommended minimum restore delay in milliseconds (`150 ms`).
-pub const RECOMMENDED_MIN_RESTORE_DELAY_MS: u64 = 150;
 /// Maximum allowed restore delay in milliseconds (`2_000 ms`).
 pub const MAX_RESTORE_DELAY_MS: u64 = 2_000;
 /// Default modifier-settle pause before posting synthetic `Cmd+V` (`20 ms`).
