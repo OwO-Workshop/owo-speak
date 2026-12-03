@@ -15,6 +15,6 @@ Canonical domain vocabulary for **OwO Speak** (`OwO-Workshop/owo-speak`). Use th
 - **Prompt Lookup Decoding (PLD):** Parameter-free n-gram self-speculative decoding matching candidate tokens against the raw ASR transcript for 2.5–4× lossless decode speedup with 0 extra RAM.
 - **Sentinel Snippet:** Two-phase deterministic snippet expansion (`aho-corasick`) replacing spoken triggers with `«SNIP_N»` before LLM cleanup and re-hydrating exact payloads after.
 - **Phonetic RAG:** Sub-millisecond Double Metaphone + SymSpell lookup retrieving at most 12 sound-alike custom dictionary or repo-symbol candidates for the cleanup LLM user turn.
-- **Transcript Store:** Standalone `0700`/`0600` local directory (`~/Library/Application Support/owo-speak/transcripts/`) holding `<id>.md`, `<id>.json`, and atomic `index.json`, passively readable by **OwO Mux**.
+- **Transcript Store:** Standalone `0700`/`0600` AEAD-encrypted local directory (`~/Library/Application Support/owo-speak/transcripts/`) holding `*.owot` records and `index.enc` sealed with a macOS Keychain (`WhenUnlockedThisDeviceOnly`) key, exposed to **OwO Mux** only through the opt-in `getpeereid()`-authenticated `control.sock` query interface (zero plaintext transcripts on disk).
 - **Zero-Edit Rate (ZER) & AMEND:** Primary Wispr-parity evaluation metrics — % of dictations usable with zero edits, and mean % character edits required to make output ready to send.
 - **False-Slip Rate:** % of utterances where a custom-dictionary entry is erroneously substituted for a phonetically similar ordinary word.

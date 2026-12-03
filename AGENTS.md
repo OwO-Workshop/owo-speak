@@ -16,7 +16,7 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter and policies synce
    - Heterogeneous Apple Silicon architecture: CPU (`objc2-core-audio` AUHAL + `vDSP` + `earshot` VAD) + ANE (CoreML `MLProgram` Parakeet TDT) + Metal GPU (`CleanupBackend` → `owo-qwen3-metal` custom MSL + 120 Hz `CAMetalDisplayLink` `NSGlassEffectView` pill).
 4. **Standalone First, Ecosystem Ready:**
    - **OwO Speak** works 100% standalone with zero dependency on `OwO Mux`, `OwO Hardware`, or `OwO Harness`.
-   - Exposes a clean, passive, read-only local transcript & snippet contract (`~/Library/Application Support/owo-speak/transcripts/` + `~/.config/owo/speak/snippets.toml`) so `OwO Mux` can optionally render a `Transcripts` tab and copy snippets.
+   - Exposes a clean, opt-in (disabled by default), read-only local query socket (`~/Library/Application Support/owo-speak/control.sock`, `0600`, `getpeereid()` auth) so `OwO Mux` can optionally render a `Transcripts` tab and copy snippets without ever touching plaintext files on disk.
 
 ## Canonical Product Identity
 
@@ -25,8 +25,8 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter and policies synce
 - **Sandboxed XPC Core:** `dev.constdecimalserrno.owo-speak.core` (`owo-core.xpc`, `app-sandbox = true`, zero network entitlements)
 - **CLI / Downloader:** `owo-speak`, `owo-fetch`
 - **Config & Vocabulary:** `~/.config/owo/speak.toml`, `~/.config/owo/speak/dictionary.toml`, `~/.config/owo/speak/snippets.toml`
-- **Transcript Store:** `~/Library/Application Support/owo-speak/transcripts/` (`0700` dir, `0600` files)
-- **Control Socket:** `~/Library/Application Support/owo-speak/control.sock` (`0600`, `getpeereid()` auth)
+- **Transcript Store:** `~/Library/Application Support/owo-speak/transcripts/` (`0700` dir, `0600` AEAD-encrypted `*.owot` & `index.enc` records; macOS Keychain `WhenUnlockedThisDeviceOnly` key; zero plaintext on disk)
+- **Control Socket:** `~/Library/Application Support/owo-speak/control.sock` (`0600`, `getpeereid()` auth, opt-in / disabled by default)
 - **Env Prefix:** `OWO_SPEAK_*`
 
 ## Verification Commands
