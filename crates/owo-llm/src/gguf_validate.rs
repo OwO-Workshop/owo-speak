@@ -274,19 +274,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 struct BoundedReader<'a, R: Read> {
     inner: &'a mut R,
     bytes_read: u64,
+    file_len: u64,
     max_header_bytes: u64,
 }
 
 impl<'a, R: Read> BoundedReader<'a, R> {
-    fn new(inner: &'a mut R, max_header_bytes: u64) -> Self {
+    fn new(inner: &'a mut R, file_len: u64, max_header_bytes: u64) -> Self {
         Self {
             inner,
             bytes_read: 0,
+            file_len,
             max_header_bytes,
         }
     }
 
-    fn charge(&mut self, count: u64) -> LlmResult<()> {
+    fn verify_can_read(&self, count: u64, context: &'static str) -> LlmResult<u64> {
         let next = self
             .bytes_read
             .checked_add(count)
@@ -300,12 +302,14 @@ impl<'a, R: Read> BoundedReader<'a, R> {
                 max: self.max_header_bytes,
             });
         }
-        self.bytes_read = next;
-        Ok(())
+        if next > self.file_len {
+            return Err(LlmError::GgufUnexpectedEof { context });
+        }
+        Ok(next)
     }
 
     fn read_exact_bytes(&mut self, dst: &mut [u8], context: &'static str) -> LlmResult<()> {
-        self.charge(dst.len() as u64)?;
+        let next = self.verify_can_read(dst.len() as u64, context)?;
         self.inner.read_exact(dst).map_err(|err| {
             if err.kind() == std::io::ErrorKind::UnexpectedEof {
                 LlmError::GgufUnexpectedEof { context }
@@ -315,7 +319,9 @@ impl<'a, R: Read> BoundedReader<'a, R> {
                     source: err,
                 }
             }
-        })
+        })?;
+        self.bytes_read = next;
+        Ok(())
     }
 
     fn read_u32(&mut self, context: &'static str) -> LlmResult<u32> {
@@ -331,6 +337,7 @@ impl<'a, R: Read> BoundedReader<'a, R> {
     }
 
     fn skip_exact(&mut self, mut remaining: u64, context: &'static str) -> LlmResult<()> {
+        let _ = self.verify_can_read(remaining, context)?;
         let mut scratch = [0_u8; 4096];
         while remaining > 0 {
             let chunk = usize::try_from(remaining.min(scratch.len() as u64)).unwrap_or(4096);
@@ -349,6 +356,9 @@ impl<'a, R: Read> BoundedReader<'a, R> {
                 max: max_len,
             });
         }
+        // Validate against both `max_header_bytes` and `file_len` BEFORE allocating `raw`
+        // so a tiny malformed file cannot trigger a 1 MiB heap allocation.
+        let _ = self.verify_can_read(len, context)?;
         let len_usize = usize::try_from(len).map_err(|_| LlmError::ArithmeticOverflow {
             context: "GGUF string length conversion",
         })?;
@@ -382,7 +392,7 @@ fn validate_gguf_reader<R: Read>(
     limits: &GgufLimits,
     canonical_path: PathBuf,
 ) -> LlmResult<ValidatedGguf> {
-    let mut r = BoundedReader::new(reader, limits.max_header_bytes);
+    let mut r = BoundedReader::new(reader, file_len, limits.max_header_bytes);
 
     let magic = r.read_u32("magic")?;
     if magic != GGUF_MAGIC {

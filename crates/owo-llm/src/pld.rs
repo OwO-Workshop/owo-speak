@@ -179,23 +179,24 @@ fn find_subslice(haystack: &[u32], needle: &[u32], from: usize, to: usize) -> Op
     None
 }
 
-/// Checks whether detokenizing `generated` hits any configured stop sequence and returns the
-/// truncated output text if stopped.
-fn check_stop_sequence<B: TokenStepBackend>(
+/// Checks whether the trailing token window of `generated` hits any configured stop sequence.
+///
+/// Detokenizes only the bounded tail (`max_stop_bytes + 4` tokens) so stop detection stays
+/// `O(1)` per token even on long utterances; the caller performs one full detokenization at the
+/// end of decoding to strip the matched stop sequence cleanly.
+fn hits_stop_sequence<B: TokenStepBackend>(
     backend: &B,
     generated: &[u32],
     stop_sequences: &[String],
-) -> LlmResult<Option<Zeroizing<String>>> {
-    if stop_sequences.is_empty() {
-        return Ok(None);
+) -> LlmResult<bool> {
+    let max_stop_bytes = stop_sequences.iter().map(String::len).max().unwrap_or(0);
+    if max_stop_bytes == 0 || generated.is_empty() {
+        return Ok(false);
     }
-    let decoded = backend.detokenize(generated)?;
-    if let Some(cut_idx) = earliest_stop_index(decoded.as_str(), stop_sequences) {
-        return Ok(Some(Zeroizing::new(
-            decoded[..cut_idx].trim_end().to_owned(),
-        )));
-    }
-    Ok(None)
+    let window_tokens = max_stop_bytes.saturating_add(4);
+    let tail_start = generated.len().saturating_sub(window_tokens);
+    let tail_decoded = backend.detokenize(&generated[tail_start..])?;
+    Ok(earliest_stop_index(tail_decoded.as_str(), stop_sequences).is_some())
 }
 
 fn earliest_stop_index(text: &str, stop_sequences: &[String]) -> Option<usize> {
@@ -245,12 +246,13 @@ pub fn decode_with_pld<B: TokenStepBackend>(
     let mut generated = Vec::with_capacity(max_tokens.min(256));
     generated.push(first_token);
 
-    if let Some(stopped_text) = check_stop_sequence(backend, &generated, &config.stop_sequences)? {
+    if hits_stop_sequence(backend, &generated, &config.stop_sequences)? {
         backend.truncate_kv(start_pos)?;
+        let text = strip_stop_sequences(backend.detokenize(&generated)?, &config.stop_sequences);
         return Ok(PldOutput {
             decode_tokens: generated.len(),
             tokens: generated,
-            text: stopped_text,
+            text,
             forward_steps: 0,
             draft_tokens_proposed: 0,
             draft_tokens_accepted: 0,
@@ -264,7 +266,6 @@ pub fn decode_with_pld<B: TokenStepBackend>(
     let mut draft_tokens_proposed: usize = 0;
     let mut draft_tokens_accepted: usize = 0;
     let mut haystack_cursor: usize = 0;
-    let mut final_text: Option<Zeroizing<String>> = None;
     let mut batch = Vec::with_capacity(config.draft_k + 1);
 
     while generated.len() < max_tokens {
@@ -337,16 +338,13 @@ pub fn decode_with_pld<B: TokenStepBackend>(
                     })?;
             generated.push(draft_tok);
 
-            if let Some(stopped_text) =
-                check_stop_sequence(backend, &generated, &config.stop_sequences)?
-            {
+            if hits_stop_sequence(backend, &generated, &config.stop_sequences)? {
                 let new_kv = kv_pos
                     .checked_add(1 + idx)
                     .ok_or(LlmError::ArithmeticOverflow {
                         context: "pld stop kv_pos",
                     })?;
                 backend.truncate_kv(new_kv)?;
-                final_text = Some(stopped_text);
                 stopped = true;
                 break;
             }
@@ -375,20 +373,14 @@ pub fn decode_with_pld<B: TokenStepBackend>(
         }
 
         generated.push(next_tok);
-        if let Some(stopped_text) =
-            check_stop_sequence(backend, &generated, &config.stop_sequences)?
-        {
-            final_text = Some(stopped_text);
+        if hits_stop_sequence(backend, &generated, &config.stop_sequences)? {
             break;
         }
 
         last_accepted = next_tok;
     }
 
-    let text = match final_text {
-        Some(t) => t,
-        None => strip_stop_sequences(backend.detokenize(&generated)?, &config.stop_sequences),
-    };
+    let text = strip_stop_sequences(backend.detokenize(&generated)?, &config.stop_sequences);
     let pld_accept_rate = if draft_tokens_proposed == 0 {
         0.0
     } else {
@@ -431,12 +423,13 @@ pub fn decode_vanilla_greedy<B: TokenStepBackend>(
     let mut generated = Vec::with_capacity(max_tokens.min(256));
     generated.push(first_token);
 
-    if let Some(stopped_text) = check_stop_sequence(backend, &generated, stop_sequences)? {
+    if hits_stop_sequence(backend, &generated, stop_sequences)? {
         backend.truncate_kv(start_pos)?;
+        let text = strip_stop_sequences(backend.detokenize(&generated)?, stop_sequences);
         return Ok(PldOutput {
             decode_tokens: generated.len(),
             tokens: generated,
-            text: stopped_text,
+            text,
             forward_steps: 0,
             draft_tokens_proposed: 0,
             draft_tokens_accepted: 0,
@@ -447,7 +440,6 @@ pub fn decode_vanilla_greedy<B: TokenStepBackend>(
     let mut kv_pos = start_pos;
     let mut last_accepted = first_token;
     let mut forward_steps: usize = 0;
-    let mut final_text: Option<Zeroizing<String>> = None;
 
     while generated.len() < max_tokens {
         let predicted = backend.eval_batch_argmax(&[last_accepted], kv_pos)?;
@@ -470,17 +462,13 @@ pub fn decode_vanilla_greedy<B: TokenStepBackend>(
             break;
         }
         generated.push(next_tok);
-        if let Some(stopped_text) = check_stop_sequence(backend, &generated, stop_sequences)? {
-            final_text = Some(stopped_text);
+        if hits_stop_sequence(backend, &generated, stop_sequences)? {
             break;
         }
         last_accepted = next_tok;
     }
 
-    let text = match final_text {
-        Some(t) => t,
-        None => strip_stop_sequences(backend.detokenize(&generated)?, stop_sequences),
-    };
+    let text = strip_stop_sequences(backend.detokenize(&generated)?, stop_sequences);
 
     Ok(PldOutput {
         decode_tokens: generated.len(),

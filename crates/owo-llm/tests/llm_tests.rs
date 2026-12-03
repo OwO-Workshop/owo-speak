@@ -830,6 +830,61 @@ fn deterministic_cleanup_handles_fillers_semantic_like_stutters_repairs_itn_and_
         clean_transcript_deterministic("what is the status of the release").as_str(),
         "What is the status of the release?"
     );
+    assert_eq!(
+        clean_transcript_deterministic("deploy to staging scratch that ship to production")
+            .as_str(),
+        "Ship to production."
+    );
+}
+
+#[test]
+fn config_validators_reject_out_of_range_bounds_on_both_sides() {
+    let pld_low = PldConfig {
+        draft_k: 7,
+        ..Default::default()
+    };
+    assert!(matches!(
+        pld_low.validate(),
+        Err(LlmError::InvalidConfig {
+            field: "draft_k",
+            ..
+        })
+    ));
+    let pld_high = PldConfig {
+        draft_k: 17,
+        ..Default::default()
+    };
+    assert!(matches!(
+        pld_high.validate(),
+        Err(LlmError::InvalidConfig {
+            field: "draft_k",
+            ..
+        })
+    ));
+    let pld_ngram = PldConfig {
+        min_ngram: 4,
+        max_ngram: 3,
+        ..Default::default()
+    };
+    assert!(matches!(
+        pld_ngram.validate(),
+        Err(LlmError::InvalidConfig {
+            field: "min_ngram",
+            ..
+        })
+    ));
+
+    let bad_lc = LifecycleConfig {
+        standby_after_ms: 300_000,
+        deep_sleep_after_ms: 300_000,
+    };
+    assert!(matches!(
+        bad_lc.validate(),
+        Err(LlmError::InvalidConfig {
+            field: "lifecycle_thresholds",
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -1045,6 +1100,18 @@ fn gguf_validator_rejects_malformed_headers_overflows_and_oob_tensors() {
     // 9. Truncated header
     assert!(matches!(
         validate_gguf_bytes(&[0x47, 0x47, 0x55], &limits),
+        Err(LlmError::GgufUnexpectedEof { .. })
+    ));
+
+    // 10. Crafted tiny file claiming max_string_bytes fails before heap allocation with EOF
+    let mut bomb_str = Vec::new();
+    bomb_str.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+    bomb_str.extend_from_slice(&3_u32.to_le_bytes());
+    bomb_str.extend_from_slice(&0_u64.to_le_bytes());
+    bomb_str.extend_from_slice(&1_u64.to_le_bytes());
+    bomb_str.extend_from_slice(&limits.max_string_bytes.to_le_bytes());
+    assert!(matches!(
+        validate_gguf_bytes(&bomb_str, &limits),
         Err(LlmError::GgufUnexpectedEof { .. })
     ));
 }
@@ -1355,10 +1422,21 @@ fn lifecycle_coordinator_enforces_idle_thresholds_pressure_escalation_and_hotkey
     assert_eq!(dispatcher.dispatches.load(Ordering::SeqCst), 1);
 
     // Immediate pressure escalation: Warning -> Standby, Critical -> DeepSleep
+    // Because DeepSleep cleared stale weight regions earlier, transitioning back to Standby
+    // without re-registering must NOT invoke `madvise` on the old unmapped region!
     assert_eq!(
         coordinator.handle_memory_pressure(MemoryPressureLevel::Warning)?,
         RamState::Standby
     );
+    {
+        let ranges = advice
+            .madvise_ranges
+            .lock()
+            .map_err(|_| LlmError::LockPoisoned {
+                context: "assert stale regions cleared after deep sleep",
+            })?;
+        assert_eq!(ranges.len(), 1);
+    }
     assert_eq!(
         coordinator.handle_memory_pressure(MemoryPressureLevel::Critical)?,
         RamState::DeepSleep

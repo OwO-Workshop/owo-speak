@@ -11,7 +11,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use owo_core::{ensure_private_dir, validate_safe_subpath};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::{
@@ -20,9 +19,7 @@ use crate::backend::{
     compute_max_tokens, format_qwen3_system_prefix, format_qwen3_user_turn_and_prefill,
 };
 use crate::error::{LlmError, LlmResult};
-use crate::gguf_validate::{
-    GgufLimits, ModelManifestPin, ValidatedGguf, reject_pickle_extension, validate_gguf_file,
-};
+use crate::gguf_validate::{GgufLimits, ModelManifestPin, ValidatedGguf, validate_gguf_file};
 use crate::pld::{PldConfig, decode_with_pld};
 
 /// Default candidate paths searched when loading `libllama.dylib` dynamically on Apple Silicon.
@@ -751,6 +748,12 @@ impl<R: LlamaRuntimeOps> LlamaMetalBackend<R> {
         &self.validated_gguf
     }
 
+    /// Returns the validated canonical LoRA adapter path, if configured.
+    #[must_use]
+    pub fn validated_lora_path(&self) -> Option<&Path> {
+        self.validated_lora_path.as_deref()
+    }
+
     /// Returns the underlying runtime adapter for inspection in tests.
     #[must_use]
     pub fn runtime(&self) -> &R {
@@ -771,10 +774,8 @@ fn validate_lora_artifact(
     lora_relative_path: &Path,
     limits: &GgufLimits,
 ) -> LlmResult<PathBuf> {
-    reject_pickle_extension(lora_relative_path)?;
-    let canonical_root = ensure_private_dir(model_root)?;
-    let _safe = validate_safe_subpath(&canonical_root, lora_relative_path)?;
-    // LoRA adapters in llama.cpp are also GGUF files — pre-validate header + tensor bounds.
+    // LoRA adapters in llama.cpp are GGUF files; delegate directly to `validate_gguf_file`
+    // so pickle refusal, `0700` root jail, `O_NOFOLLOW`, and header/tensor checks stay shared.
     let validated = validate_gguf_file(model_root, lora_relative_path, limits, None)?;
     Ok(validated.canonical_path)
 }
@@ -898,13 +899,16 @@ impl<R: LlamaRuntimeOps> CleanupBackend for LlamaMetalBackend<R> {
 
         let decode_start = Instant::now();
         let decode_start_pos = self.kv_pos;
+        // Clamp generation budget to remaining context slots so PLD never overflows `n_ctx`.
+        let effective_max_tokens =
+            max_tokens.min(self.config.n_ctx.saturating_sub(decode_start_pos));
         let pld_config = self.config.pld_config.clone();
         let pld_result = decode_with_pld(
             self,
             decode_start_pos,
             first_token,
             &haystack_tokens,
-            max_tokens,
+            effective_max_tokens,
             &pld_config,
         );
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1_000.0;

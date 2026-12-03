@@ -282,6 +282,7 @@ fn llama_metal_validates_gguf_uses_static_qwen3_template_runs_pld_and_wipes_kv()
     ]);
     let mut backend = LlamaMetalBackend::with_runtime(cfg, runtime)?;
     assert_eq!(backend.ram_state(), RamState::Active);
+    assert!(backend.validated_lora_path().is_some());
 
     let prefix = backend.warm_static_prefix(STATIC_SYSTEM_PROMPT)?;
     assert!(prefix.token_len > 0);

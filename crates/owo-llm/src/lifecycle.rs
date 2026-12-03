@@ -288,7 +288,10 @@ extern "C" fn memory_pressure_event_handler(ctx_raw: *mut c_void) {
     // SAFETY: `ctx.source_ptr` points to the live `DispatchSource` currently executing this handler.
     let raw_flags = unsafe { ctx.source_ptr.as_ref().data() };
     if let Some(level) = decode_pressure_flags(raw_flags) {
-        (ctx.callback)(level);
+        // Prevent any Rust panic from unwinding across the `extern "C"` GCD boundary.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (ctx.callback)(level);
+        }));
     }
 }
 
@@ -441,6 +444,19 @@ where
         Ok(())
     }
 
+    /// Clears all registered weight regions (called automatically when entering `DeepSleep`
+    /// so `madvise` can never target unmapped weight addresses).
+    pub fn clear_weight_regions(&self) -> LlmResult<()> {
+        let mut regions = self
+            .weight_regions
+            .lock()
+            .map_err(|_| LlmError::LockPoisoned {
+                context: "lifecycle clear_weight_regions",
+            })?;
+        regions.clear();
+        Ok(())
+    }
+
     /// Returns the backend's current [`RamState`].
     pub fn ram_state(&self) -> LlmResult<RamState> {
         let guard = self.backend.lock().map_err(|_| LlmError::LockPoisoned {
@@ -581,6 +597,9 @@ where
         if backend.ram_state() == RamState::DeepSleep {
             return Ok(RamState::DeepSleep);
         }
+        // Clear mapped weight descriptors BEFORE dropping weights so stale addresses can never
+        // be passed to `madvise` on any future `Standby` transition.
+        self.clear_weight_regions()?;
         backend.enter_deep_sleep()?;
         drop(backend);
 
