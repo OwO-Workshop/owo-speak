@@ -7,6 +7,7 @@ members = [
     "crates/owo-dictation",
     "crates/owo-eval",
     "crates/owo-llm",
+    "crates/owo-macos",
     "crates/owo-store",
 ]
 
@@ -38,10 +39,17 @@ flate2 = { version = "=1.1.11", default-features = false, features = ["rust_back
 getrandom = "=0.4.3"
 hdrhistogram = { version = "=7.6.0", default-features = false }
 libc = "=0.2.191"
+objc2 = "=0.6.5"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "libc", "NSWorkspace", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem"] }
+objc2-application-services = { version = "=0.3.2", default-features = false, features = ["std", "HIServices", "AXError", "AXUIElement", "AXValue", "libc"] }
 objc2-audio-toolbox = { version = "=0.3.2", default-features = false, features = ["std", "AudioComponent", "AudioUnit", "AudioUnitProperties", "AUComponent", "AudioOutputUnit", "objc2-core-audio-types"] }
 objc2-core-audio = { version = "=0.3.2", default-features = false, features = ["std", "AudioHardware", "HostTime", "objc2-core-audio-types"] }
 objc2-core-audio-types = { version = "=0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes", "bitflags"] }
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFBase", "CFDictionary", "CFMachPort", "CFNumber", "CFPreferences", "CFRunLoop", "CFString", "CFArray", "CFData", "CFURL"] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSString", "NSObject"] }
 owo-core = { version = "=0.1.0", path = "crates/owo-core" }
+owo-dictation = { version = "=0.1.0", path = "crates/owo-dictation" }
 regex = "=1.13.2"
 rtrb = "=0.4.1"
 secrecy = "=0.10.3"

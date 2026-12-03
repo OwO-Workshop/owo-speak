@@ -1,0 +1,905 @@
+//! Audited native Apple Silicon macOS adapters (`objc2-*`, Carbon HIToolbox, `libproc`).
+//!
+//! Every `unsafe` FFI call carries an explicit `// SAFETY:` proof, never calls
+//! `CGWindowListCopyWindowInfo` (zero Screen Recording TCC), and executes AppKit / HIToolbox
+//! main-thread APIs safely via `MainThreadMarker` or `dispatch2::DispatchQueue::main()`.
+
+use std::ffi::{CStr, c_char, c_void};
+use std::mem::MaybeUninit;
+use std::path::PathBuf;
+use std::ptr::{self, NonNull};
+use std::time::Duration;
+
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{MainThreadMarker, sel};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardAccessBehavior, NSPasteboardItem, NSPasteboardWriting, NSWorkspace,
+};
+use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
+use objc2_core_foundation::{CFBoolean, CFData, CFNumber, CFRange, CFRetained, CFString, CFType};
+use objc2_core_graphics::{
+    CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+};
+use objc2_foundation::{NSArray, NSData, NSObjectProtocol, NSString};
+use owo_core::{MAX_CONTEXT_CHARS, SensitiveBytes, SensitiveText};
+use zeroize::Zeroize;
+
+use crate::context::{AxQueryError, FrontmostApp, RawAxSnapshot, SystemContextBackend};
+use crate::error::{MacOsError, MacOsResult};
+use crate::injection::{
+    DirectAxBackend, DirectAxOutcome, FocusProbeBackend, KeyEventBackend, LiveFocusState,
+    NSPB_TYPE_AUTO_GENERATED, NSPB_TYPE_CONCEALED, NSPB_TYPE_STRING, NSPB_TYPE_TRANSIENT,
+    PasteboardAccessBehavior, PasteboardBackend, PasteboardItemSnapshot, PasteboardSnapshot,
+    TransientMarkers,
+};
+use crate::repo::validate_clean_absolute_path;
+use crate::security::{
+    DEFAULT_SURROUNDING_AFTER_CHARS, DEFAULT_SURROUNDING_BEFORE_CHARS, FocusSnapshot, KVK_ANSI_V,
+    KVK_COMMAND_LEFT, SecuritySignals, clamp_surrounding_range, is_direct_ax_allowlisted_bundle,
+    resolve_char_keycode_with,
+};
+
+/// Maximum number of child PIDs inspected when walking a terminal's process subtree.
+const MAX_CHILD_PIDS: usize = 64;
+/// Maximum process-tree depth walked when resolving a terminal's foreground shell CWD.
+const MAX_CHILD_WALK_DEPTH: usize = 4;
+/// Brief pause after setting `AXManualAccessibility` on an Electron/Chromium app (`15 ms`).
+const ELECTRON_WAKE_RETRY_DELAY: Duration = Duration::from_millis(15);
+/// Maximum UTF-16 code units returned by one `UCKeyTranslate` probe.
+const UC_KEY_TRANSLATE_BUF_LEN: usize = 4;
+/// Carbon `kUCKeyActionDisplay` constant (`3`).
+const K_UC_KEY_ACTION_DISPLAY: u16 = 3;
+/// Carbon `kUCKeyTranslateNoDeadKeysMask` constant (`1 << 0`).
+const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK: u32 = 1;
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn IsSecureEventInputEnabled() -> u8;
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> *const c_void;
+    fn TISGetInputSourceProperty(
+        input_source: *const c_void,
+        property_key: *const CFString,
+    ) -> *const c_void;
+    static kTISPropertyUnicodeKeyLayoutData: *const CFString;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        key_layout_ptr: *const c_void,
+        virtual_key_code: u16,
+        key_action: u16,
+        modifier_key_state: u32,
+        keyboard_type: u32,
+        key_translate_options: u32,
+        dead_key_state: *mut u32,
+        max_string_length: usize,
+        actual_string_length: *mut usize,
+        unicode_string: *mut u16,
+    ) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFHash(cf: *const CFType) -> usize;
+    fn CFRelease(cf: *const c_void);
+}
+
+/// Runs a fallible closure synchronously on the macOS main thread, avoiding deadlock if already on main.
+fn run_on_main_thread_result<R, F>(api: &'static str, f: F) -> MacOsResult<R>
+where
+    R: Send,
+    F: FnOnce() -> MacOsResult<R> + Send,
+{
+    if MainThreadMarker::new().is_some() {
+        f()
+    } else {
+        let mut slot: Option<MacOsResult<R>> = None;
+        DispatchQueue::main().exec_sync(|| {
+            slot = Some(f());
+        });
+        slot.unwrap_or_else(|| {
+            Err(MacOsError::PlatformApi {
+                api,
+                reason: "main-thread dispatch completed without a result".to_owned(),
+            })
+        })
+    }
+}
+
+/// Runs an infallible closure synchronously on the macOS main thread, returning `fallback` only
+/// if dispatch somehow failed to populate the slot.
+fn run_on_main_thread_or<R, F>(fallback: R, f: F) -> R
+where
+    R: Send,
+    F: FnOnce() -> R + Send,
+{
+    if MainThreadMarker::new().is_some() {
+        f()
+    } else {
+        let mut slot: Option<R> = None;
+        DispatchQueue::main().exec_sync(|| {
+            slot = Some(f());
+        });
+        slot.unwrap_or(fallback)
+    }
+}
+
+/// Calls macOS HIToolbox `IsSecureEventInputEnabled()`.
+pub fn is_secure_event_input_enabled() -> bool {
+    // SAFETY: `IsSecureEventInputEnabled` is a thread-safe Carbon HIToolbox C function with no arguments.
+    unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
+/// Queries `NSWorkspace::sharedWorkspace().frontmostApplication()` without Screen Recording TCC.
+pub fn query_frontmost_app() -> MacOsResult<FrontmostApp> {
+    run_on_main_thread_result("NSWorkspace.frontmostApplication", || {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let Some(app) = workspace.frontmostApplication() else {
+            return Err(MacOsError::FrontmostAppUnavailable {
+                reason: "NSWorkspace.frontmostApplication returned nil".to_owned(),
+            });
+        };
+        let bundle_id = app
+            .bundleIdentifier()
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| MacOsError::FrontmostAppUnavailable {
+                reason: "frontmost application has no bundleIdentifier".to_owned(),
+            })?;
+        let app_name = app
+            .localizedName()
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| bundle_id.clone());
+        let pid = app.processIdentifier();
+        Ok(FrontmostApp {
+            bundle_id,
+            app_name,
+            pid,
+        })
+    })
+}
+
+/// Resolves the physical virtual keycode for `'v'` on the active macOS keyboard layout using
+/// `TISCopyCurrentKeyboardLayoutInputSource` + `UCKeyTranslate` on the main thread.
+pub fn resolve_active_v_keycode() -> MacOsResult<u16> {
+    run_on_main_thread_result("TISCopyCurrentKeyboardLayoutInputSource", || {
+        // SAFETY: Called on the macOS main thread as required by HIToolbox TIS APIs.
+        let source = unsafe { TISCopyCurrentKeyboardLayoutInputSource() };
+        if source.is_null() {
+            return Ok(KVK_ANSI_V);
+        }
+
+        // SAFETY: `source` is a non-null owned `TISInputSourceRef` and
+        // `kTISPropertyUnicodeKeyLayoutData` is a system constant CFString pointer.
+        let layout_data_ptr = unsafe {
+            let prop_key = kTISPropertyUnicodeKeyLayoutData;
+            if prop_key.is_null() {
+                ptr::null()
+            } else {
+                TISGetInputSourceProperty(source, prop_key)
+            }
+        };
+
+        let resolved = if layout_data_ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `kTISPropertyUnicodeKeyLayoutData` returns a borrowed `CFDataRef`
+            // containing the `UCKeyboardLayout` table, valid while `source` is retained.
+            let cf_data = unsafe { &*(layout_data_ptr.cast::<CFData>()) };
+            let layout_bytes = cf_data.to_vec();
+            if layout_bytes.is_empty() {
+                None
+            } else {
+                // SAFETY: `LMGetKbdType()` takes no arguments and returns the current hardware keyboard type.
+                let kbd_type = u32::from(unsafe { LMGetKbdType() });
+                resolve_char_keycode_with('v', |keycode| {
+                    translate_keycode_uc(layout_bytes.as_ptr().cast(), keycode, kbd_type)
+                })
+            }
+        };
+
+        // SAFETY: `source` was acquired via `TISCopyCurrentKeyboardLayoutInputSource` (Create/Copy rule)
+        // and is non-null; release exactly once.
+        unsafe { CFRelease(source) };
+
+        Ok(resolved.unwrap_or(KVK_ANSI_V))
+    })
+}
+
+fn translate_keycode_uc(layout_ptr: *const c_void, keycode: u16, kbd_type: u32) -> Option<char> {
+    let mut dead_key_state: u32 = 0;
+    let mut actual_len: usize = 0;
+    let mut buf = [0u16; UC_KEY_TRANSLATE_BUF_LEN];
+
+    // SAFETY: `layout_ptr` points to the copied `UCKeyboardLayout` bytes for the duration of this call;
+    // `dead_key_state`, `actual_len`, and `buf` are valid initialized stack destinations bounded by
+    // `UC_KEY_TRANSLATE_BUF_LEN`.
+    let status = unsafe {
+        UCKeyTranslate(
+            layout_ptr,
+            keycode,
+            K_UC_KEY_ACTION_DISPLAY,
+            0,
+            kbd_type,
+            K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK,
+            &mut dead_key_state,
+            UC_KEY_TRANSLATE_BUF_LEN,
+            &mut actual_len,
+            buf.as_mut_ptr(),
+        )
+    };
+    if status != 0 || actual_len == 0 || actual_len > UC_KEY_TRANSLATE_BUF_LEN {
+        return None;
+    }
+    char::decode_utf16(buf[..actual_len].iter().copied())
+        .next()
+        .and_then(Result::ok)
+}
+
+/// Walks child processes of `terminal_pid` via Darwin `libproc` and returns the deepest child's
+/// validated current working directory (`PROC_PIDVNODEPATHINFO`).
+pub fn resolve_terminal_shell_cwd(terminal_pid: i32) -> MacOsResult<Option<PathBuf>> {
+    if terminal_pid <= 0 {
+        return Ok(None);
+    }
+
+    let mut current_pid = terminal_pid;
+    for _ in 0..MAX_CHILD_WALK_DEPTH {
+        let children = list_child_pids(current_pid);
+        match children.last().copied() {
+            Some(child) if child > 0 && child != current_pid => current_pid = child,
+            _ => break,
+        }
+    }
+
+    let Some(raw_cwd) = read_pid_cwd(current_pid)? else {
+        return Ok(None);
+    };
+    let clean = validate_clean_absolute_path(&raw_cwd, "resolve_terminal_shell_cwd")?;
+    Ok(Some(clean))
+}
+
+fn list_child_pids(parent_pid: i32) -> Vec<i32> {
+    let mut pids = vec![0i32; MAX_CHILD_PIDS];
+    let buf_bytes = (pids.len() * std::mem::size_of::<i32>()) as i32;
+    // SAFETY: `pids` is a valid writable buffer of `buf_bytes` bytes; `proc_listchildpids`
+    // writes at most `buf_bytes` bytes and returns the number of child PIDs written (or <= 0 on error).
+    let count =
+        unsafe { libc::proc_listchildpids(parent_pid, pids.as_mut_ptr().cast(), buf_bytes) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let count_usize = (count as usize).min(pids.len());
+    pids.truncate(count_usize);
+    pids
+}
+
+fn read_pid_cwd(pid: i32) -> MacOsResult<Option<String>> {
+    let mut info = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let expected_size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
+    // SAFETY: `info` is a zero-initialized `proc_vnodepathinfo` buffer of `expected_size` bytes;
+    // `proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, ...)` writes at most `expected_size` bytes and
+    // returns `expected_size` when populated.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            expected_size,
+        )
+    };
+    if written < expected_size {
+        return Ok(None);
+    }
+
+    // SAFETY: `proc_pidinfo` returned `written >= expected_size`, initializing `info`.
+    let info = unsafe { info.assume_init() };
+    let path_bytes: &[c_char] = info.pvi_cdir.vip_path.as_flattened();
+    let Some(nul_pos) = path_bytes.iter().position(|&b| b == 0) else {
+        return Ok(None);
+    };
+    if nul_pos == 0 {
+        return Ok(None);
+    }
+    // SAFETY: `path_bytes[..=nul_pos]` is a valid NUL-terminated C string inside `info`.
+    let cstr = unsafe { CStr::from_ptr(path_bytes.as_ptr()) };
+    let Ok(path_str) = cstr.to_str() else {
+        return Ok(None);
+    };
+    Ok(Some(path_str.to_owned()))
+}
+
+/// Real macOS [`SystemContextBackend`] using `NSWorkspace`, `AXUIElement`, `IsSecureEventInputEnabled`,
+/// and `libproc` (zero Screen Recording permission, zero `CGWindowListCopyWindowInfo`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealContextBackend;
+
+impl SystemContextBackend for RealContextBackend {
+    fn is_secure_event_input_enabled(&self) -> bool {
+        is_secure_event_input_enabled()
+    }
+
+    fn frontmost_app(&self) -> MacOsResult<FrontmostApp> {
+        query_frontmost_app()
+    }
+
+    fn query_ax_state(
+        &mut self,
+        pid: i32,
+        wake_electron: bool,
+        timeout_secs: f32,
+    ) -> Result<RawAxSnapshot, AxQueryError> {
+        // SAFETY: `AXUIElement::new_application` takes a `pid_t` and returns an owned retained handle.
+        let app_elem = unsafe { AXUIElement::new_application(pid) };
+        // SAFETY: `app_elem` is a valid retained `AXUIElement`; sets per-app 250 ms IPC timeout.
+        let timeout_err = unsafe { app_elem.set_messaging_timeout(timeout_secs) };
+        if timeout_err == AXError::APIDisabled {
+            return Err(AxQueryError::ApiDisabled);
+        }
+
+        let mut electron_wake_applied = false;
+        if wake_electron {
+            set_ax_bool(&app_elem, "AXManualAccessibility", true);
+            electron_wake_applied = true;
+        }
+
+        let mut focused = match copy_ax_element(&app_elem, "AXFocusedUIElement") {
+            Ok(elem) => Some(elem),
+            Err(AXError::CannotComplete) => return Err(AxQueryError::CannotComplete),
+            Err(AXError::APIDisabled) => return Err(AxQueryError::ApiDisabled),
+            Err(_) => None,
+        };
+
+        // If Electron/Chromium lazy AX tree hasn't populated yet, set AXEnhancedUserInterface
+        // and perform a single bounded retry.
+        if wake_electron && focused.is_none() {
+            set_ax_bool(&app_elem, "AXEnhancedUserInterface", true);
+            std::thread::sleep(ELECTRON_WAKE_RETRY_DELAY);
+            focused = copy_ax_element(&app_elem, "AXFocusedUIElement").ok();
+        }
+
+        let focused_window = copy_ax_element(&app_elem, "AXFocusedWindow").ok();
+        let window_title = focused_window
+            .as_deref()
+            .and_then(|win| copy_ax_string(win, "AXTitle").ok())
+            .map(SensitiveText::new);
+        let document_url = focused_window
+            .as_deref()
+            .and_then(|win| copy_ax_string(win, "AXDocument").ok());
+
+        let mut snapshot = RawAxSnapshot {
+            window_title,
+            document_url,
+            electron_wake_applied,
+            ..RawAxSnapshot::default()
+        };
+
+        if let Some(elem) = focused.as_deref() {
+            snapshot.focused_element_hash = Some(cf_hash_element(elem));
+            snapshot.role = copy_ax_string(elem, "AXRole").ok();
+            snapshot.subrole = copy_ax_string(elem, "AXSubrole").ok();
+            snapshot.placeholder = copy_ax_string(elem, "AXPlaceholderValue")
+                .ok()
+                .map(SensitiveText::new);
+            snapshot.selected_text = copy_ax_string(elem, "AXSelectedText")
+                .ok()
+                .map(SensitiveText::new);
+            snapshot.selected_range = copy_ax_range(elem, "AXSelectedTextRange").ok();
+            snapshot.total_chars = copy_ax_usize(elem, "AXNumberOfCharacters").ok();
+
+            if let (Some((sel_loc, sel_len)), Some(total)) =
+                (snapshot.selected_range, snapshot.total_chars)
+            {
+                let clamped = clamp_surrounding_range(
+                    sel_loc,
+                    sel_len,
+                    total,
+                    DEFAULT_SURROUNDING_BEFORE_CHARS,
+                    DEFAULT_SURROUNDING_AFTER_CHARS,
+                    MAX_CONTEXT_CHARS,
+                );
+                match copy_ax_string_for_range(elem, clamped.location, clamped.length) {
+                    Ok(text) => snapshot.parameterized_surrounding = Some(SensitiveText::new(text)),
+                    Err(
+                        AXError::AttributeUnsupported | AXError::ParameterizedAttributeUnsupported,
+                    ) => {
+                        if let Ok(full_val) = copy_ax_string(elem, "AXValue") {
+                            snapshot.full_value_fallback = Some(SensitiveText::new(full_val));
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        Ok(snapshot)
+    }
+
+    fn terminal_shell_cwd(&self, terminal_pid: i32) -> MacOsResult<Option<PathBuf>> {
+        resolve_terminal_shell_cwd(terminal_pid)
+    }
+}
+
+/// Real macOS [`FocusProbeBackend`] querying live security state and frontmost focus identity.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealFocusProbeBackend;
+
+impl FocusProbeBackend for RealFocusProbeBackend {
+    fn probe_security_and_focus(&self) -> MacOsResult<LiveFocusState> {
+        let secure_event_input_enabled = is_secure_event_input_enabled();
+        let app = query_frontmost_app()?;
+
+        // SAFETY: `AXUIElement::new_application` takes a `pid_t` and returns a retained handle.
+        let app_elem = unsafe { AXUIElement::new_application(app.pid) };
+        // SAFETY: `app_elem` is valid; sets 250 ms timeout so probing never stalls injection.
+        let _ =
+            unsafe { app_elem.set_messaging_timeout(crate::context::AX_MESSAGING_TIMEOUT_SECS) };
+
+        let focused = copy_ax_element(&app_elem, "AXFocusedUIElement").ok();
+        let focused_subrole = focused
+            .as_deref()
+            .and_then(|elem| copy_ax_string(elem, "AXSubrole").ok());
+        let focused_element_hash = focused.as_deref().map(cf_hash_element);
+        let window_title_hash = copy_ax_element(&app_elem, "AXFocusedWindow")
+            .ok()
+            .and_then(|win| copy_ax_string(&win, "AXTitle").ok())
+            .map(|mut title| {
+                let hash = fnv1a_64(title.as_bytes());
+                title.zeroize();
+                hash
+            });
+
+        Ok(LiveFocusState {
+            security: SecuritySignals {
+                secure_event_input_enabled,
+                focused_subrole,
+                bundle_id: app.bundle_id.clone(),
+            },
+            focus: FocusSnapshot {
+                bundle_id: app.bundle_id,
+                pid: app.pid,
+                focused_element_hash,
+                window_title_hash,
+            },
+        })
+    }
+}
+
+/// Real macOS [`PasteboardBackend`] operating directly on `NSPasteboard` on the main thread
+/// (bypassing `arboard` to preserve rich multi-UTI items and `nspasteboard.org` markers).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealPasteboardBackend;
+
+impl PasteboardBackend for RealPasteboardBackend {
+    fn access_behavior(&self) -> PasteboardAccessBehavior {
+        run_on_main_thread_or(PasteboardAccessBehavior::Unavailable, || {
+            let pboard = NSPasteboard::generalPasteboard();
+            // Runtime availability check: `accessBehavior` was added in macOS 15.4.
+            if !pboard.respondsToSelector(sel!(accessBehavior)) {
+                return PasteboardAccessBehavior::Unavailable;
+            }
+            match pboard.accessBehavior() {
+                NSPasteboardAccessBehavior::Default => PasteboardAccessBehavior::Default,
+                NSPasteboardAccessBehavior::Ask => PasteboardAccessBehavior::Ask,
+                NSPasteboardAccessBehavior::AlwaysAllow => PasteboardAccessBehavior::AlwaysAllow,
+                NSPasteboardAccessBehavior::AlwaysDeny => PasteboardAccessBehavior::AlwaysDeny,
+                other => PasteboardAccessBehavior::Unknown(other.0),
+            }
+        })
+    }
+
+    fn change_count(&self) -> isize {
+        run_on_main_thread_or(-1, || NSPasteboard::generalPasteboard().changeCount())
+    }
+
+    fn snapshot_items(&mut self) -> MacOsResult<PasteboardSnapshot> {
+        run_on_main_thread_result("NSPasteboard.pasteboardItems", || {
+            let pboard = NSPasteboard::generalPasteboard();
+            let mut snapshot = PasteboardSnapshot::default();
+            let Some(items) = pboard.pasteboardItems() else {
+                return Ok(snapshot);
+            };
+            for item in items.iter() {
+                let types = item.types();
+                let mut representations = Vec::new();
+                for uti in types.iter() {
+                    let uti_str = uti.to_string();
+                    // Skip remote Handoff/Universal Clipboard promise placeholders safely if nil.
+                    if let Some(data) = item.dataForType(&uti) {
+                        representations.push((uti_str, SensitiveBytes::new(data.to_vec())));
+                    }
+                }
+                if !representations.is_empty() {
+                    snapshot
+                        .items
+                        .push(PasteboardItemSnapshot { representations });
+                }
+            }
+            Ok(snapshot)
+        })
+    }
+
+    fn write_transient_string(
+        &mut self,
+        text: &str,
+        markers: TransientMarkers,
+    ) -> MacOsResult<isize> {
+        let owned = text.to_owned();
+        run_on_main_thread_result("NSPasteboard.writeObjects", move || {
+            let mut owned = owned;
+            let pboard = NSPasteboard::generalPasteboard();
+            pboard.clearContents();
+
+            let item = NSPasteboardItem::new();
+            let ns_text = NSString::from_str(&owned);
+            let string_uti = NSString::from_str(NSPB_TYPE_STRING);
+            let ok = item.setString_forType(&ns_text, &string_uti);
+            owned.zeroize();
+            if !ok {
+                return Err(MacOsError::PlatformApi {
+                    api: "NSPasteboardItem::setString_forType",
+                    reason: "failed to set UTF-8 string payload".to_owned(),
+                });
+            }
+            attach_transient_markers(&item, markers);
+
+            let writable: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+                ProtocolObject::from_retained(item);
+            let array = NSArray::from_retained_slice(&[writable]);
+            if !pboard.writeObjects(&array) {
+                return Err(MacOsError::PlatformApi {
+                    api: "NSPasteboard::writeObjects",
+                    reason: "failed to write transient pasteboard item".to_owned(),
+                });
+            }
+            Ok(pboard.changeCount())
+        })
+    }
+
+    fn restore_snapshot(
+        &mut self,
+        snapshot: &PasteboardSnapshot,
+        markers: TransientMarkers,
+    ) -> MacOsResult<()> {
+        let cloned_items: Vec<Vec<(String, Vec<u8>)>> = snapshot
+            .items
+            .iter()
+            .map(|item| {
+                item.representations
+                    .iter()
+                    .map(|(uti, bytes)| (uti.clone(), bytes.expose().to_vec()))
+                    .collect()
+            })
+            .collect();
+
+        run_on_main_thread_result("NSPasteboard.restore_snapshot", move || {
+            let mut cloned_items = cloned_items;
+            let pboard = NSPasteboard::generalPasteboard();
+            pboard.clearContents();
+
+            let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+                Vec::with_capacity(cloned_items.len());
+            for reps in &mut cloned_items {
+                let item = NSPasteboardItem::new();
+                for (uti, bytes) in reps.iter_mut() {
+                    let ns_uti = NSString::from_str(uti);
+                    let ns_data = NSData::with_bytes(bytes);
+                    let _ = item.setData_forType(&ns_data, &ns_uti);
+                    bytes.zeroize();
+                }
+                attach_transient_markers(&item, markers);
+                objects.push(ProtocolObject::from_retained(item));
+            }
+            if objects.is_empty() {
+                return Ok(());
+            }
+            let array = NSArray::from_retained_slice(&objects);
+            if !pboard.writeObjects(&array) {
+                return Err(MacOsError::PlatformApi {
+                    api: "NSPasteboard::writeObjects",
+                    reason: "failed to restore multi-UTI pasteboard snapshot".to_owned(),
+                });
+            }
+            Ok(())
+        })
+    }
+}
+
+fn attach_transient_markers(item: &NSPasteboardItem, markers: TransientMarkers) {
+    let empty_data = NSData::with_bytes(&[]);
+    if markers.transient {
+        let uti = NSString::from_str(NSPB_TYPE_TRANSIENT);
+        let _ = item.setData_forType(&empty_data, &uti);
+    }
+    if markers.auto_generated {
+        let uti = NSString::from_str(NSPB_TYPE_AUTO_GENERATED);
+        let _ = item.setData_forType(&empty_data, &uti);
+    }
+    if markers.concealed {
+        let uti = NSString::from_str(NSPB_TYPE_CONCEALED);
+        let _ = item.setData_forType(&empty_data, &uti);
+    }
+}
+
+/// Real macOS [`KeyEventBackend`] using `UCKeyTranslate` and private `CGEventSource` synthetic events.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealKeyEventBackend;
+
+impl KeyEventBackend for RealKeyEventBackend {
+    fn resolve_v_keycode(&self) -> MacOsResult<u16> {
+        resolve_active_v_keycode()
+    }
+
+    fn post_cmd_v(&mut self, v_keycode: u16, settle_delay: Duration) -> MacOsResult<()> {
+        if !settle_delay.is_zero() {
+            std::thread::sleep(settle_delay);
+        }
+        let source = CGEventSource::new(CGEventSourceStateID::Private).ok_or_else(|| {
+            MacOsError::PlatformApi {
+                api: "CGEventSourceCreate",
+                reason: "failed to create private CGEventSource".to_owned(),
+            }
+        })?;
+
+        // Clean 4-event Cmd+V sequence ending with Cmd up flags = 0 (prevents stuck Command).
+        let sequence = [
+            (KVK_COMMAND_LEFT, true, CGEventFlags::MaskCommand),
+            (v_keycode, true, CGEventFlags::MaskCommand),
+            (v_keycode, false, CGEventFlags::MaskCommand),
+            (KVK_COMMAND_LEFT, false, CGEventFlags::empty()),
+        ];
+
+        for (keycode, key_down, flags) in sequence {
+            let event =
+                CGEvent::new_keyboard_event(Some(&source), keycode, key_down).ok_or_else(|| {
+                    MacOsError::PlatformApi {
+                        api: "CGEventCreateKeyboardEvent",
+                        reason: format!("failed to create keyboard event for keycode {keycode}"),
+                    }
+                })?;
+            CGEvent::set_flags(Some(&event), flags);
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+        }
+        Ok(())
+    }
+
+    fn post_unicode_chunks(
+        &mut self,
+        chunks: &[Vec<u16>],
+        pace_delay: Duration,
+    ) -> MacOsResult<()> {
+        let source = CGEventSource::new(CGEventSourceStateID::Private).ok_or_else(|| {
+            MacOsError::PlatformApi {
+                api: "CGEventSourceCreate",
+                reason: "failed to create private CGEventSource".to_owned(),
+            }
+        })?;
+
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if chunk.is_empty() {
+                continue;
+            }
+            for key_down in [true, false] {
+                let event =
+                    CGEvent::new_keyboard_event(Some(&source), 0, key_down).ok_or_else(|| {
+                        MacOsError::PlatformApi {
+                            api: "CGEventCreateKeyboardEvent",
+                            reason: "failed to create Unicode keyboard event".to_owned(),
+                        }
+                    })?;
+                // SAFETY: `chunk` is a valid non-empty UTF-16 slice whose length matches
+                // `chunk.len()`; CoreGraphics copies the UTF-16 buffer immediately during the call.
+                unsafe {
+                    CGEvent::keyboard_set_unicode_string(
+                        Some(&event),
+                        chunk.len() as _,
+                        chunk.as_ptr(),
+                    );
+                }
+                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+            }
+            if !pace_delay.is_zero() && idx + 1 < chunks.len() {
+                std::thread::sleep(pace_delay);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Real macOS [`DirectAxBackend`] implementing conservative verified Direct-AX insertion for
+/// allowlisted native AppKit targets only.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealDirectAxBackend;
+
+impl DirectAxBackend for RealDirectAxBackend {
+    fn try_direct_ax_insert(
+        &mut self,
+        bundle_id: &str,
+        text: &str,
+    ) -> MacOsResult<DirectAxOutcome> {
+        if !is_direct_ax_allowlisted_bundle(bundle_id) {
+            return Ok(DirectAxOutcome::FallbackRequired);
+        }
+        let app = query_frontmost_app()?;
+        if !app.bundle_id.eq_ignore_ascii_case(bundle_id) {
+            return Ok(DirectAxOutcome::FallbackRequired);
+        }
+
+        // SAFETY: `AXUIElement::new_application` takes a valid `pid_t` and returns a retained handle.
+        let app_elem = unsafe { AXUIElement::new_application(app.pid) };
+        // SAFETY: Sets 250 ms IPC timeout on valid `app_elem`.
+        let _ =
+            unsafe { app_elem.set_messaging_timeout(crate::context::AX_MESSAGING_TIMEOUT_SECS) };
+
+        let Ok(focused) = copy_ax_element(&app_elem, "AXFocusedUIElement") else {
+            return Ok(DirectAxOutcome::FallbackRequired);
+        };
+
+        let attr = CFString::from_static_str("AXSelectedText");
+        let mut settable: u8 = 0;
+        // SAFETY: `settable` is a valid initialized stack `Boolean` out-parameter.
+        let check_err =
+            unsafe { focused.is_attribute_settable(&attr, NonNull::from(&mut settable)) };
+        if check_err != AXError::Success || settable == 0 {
+            return Ok(DirectAxOutcome::FallbackRequired);
+        }
+
+        let before_range = copy_ax_range(&focused, "AXSelectedTextRange").ok();
+        let before_chars = copy_ax_usize(&focused, "AXNumberOfCharacters").ok();
+
+        let cf_text = CFString::from_str(text);
+        // SAFETY: `focused` is a valid retained `AXUIElement` and `cf_text` is a valid `CFType`.
+        let write_err = unsafe { focused.set_attribute_value(&attr, cf_text.as_ref()) };
+        if write_err != AXError::Success {
+            return Ok(DirectAxOutcome::FallbackRequired);
+        }
+
+        // Verify actual mutation by re-reading AX range or character count (never trust Success blindly).
+        let after_range = copy_ax_range(&focused, "AXSelectedTextRange").ok();
+        let after_chars = copy_ax_usize(&focused, "AXNumberOfCharacters").ok();
+
+        let range_moved = match (before_range, after_range) {
+            (Some((b_loc, b_len)), Some((a_loc, a_len))) => a_loc != b_loc || a_len != b_len,
+            _ => false,
+        };
+        let chars_changed = match (before_chars, after_chars) {
+            (Some(b), Some(a)) => a != b,
+            _ => false,
+        };
+
+        if range_moved || chars_changed {
+            Ok(DirectAxOutcome::Verified)
+        } else {
+            Ok(DirectAxOutcome::FallbackRequired)
+        }
+    }
+}
+
+fn set_ax_bool(elem: &AXUIElement, attr_name: &str, value: bool) {
+    let attr = CFString::from_str(attr_name);
+    let cf_bool = CFBoolean::new(value);
+    // SAFETY: `elem` is a valid retained `AXUIElement` and `cf_bool` is a static `CFBoolean`.
+    let _ = unsafe { elem.set_attribute_value(&attr, cf_bool.as_ref()) };
+}
+
+fn copy_ax_value(elem: &AXUIElement, attr_name: &str) -> Result<CFRetained<CFType>, AXError> {
+    let attr = CFString::from_str(attr_name);
+    let mut raw: *const CFType = ptr::null();
+    // SAFETY: `raw` is a valid stack out-pointer; on `AXError::Success`, `AXUIElementCopyAttributeValue`
+    // returns an owned (+1 retained) `CFTypeRef`.
+    let err = unsafe { elem.copy_attribute_value(&attr, NonNull::from(&mut raw)) };
+    if err != AXError::Success {
+        return Err(err);
+    }
+    let Some(non_null) = NonNull::new(raw as *mut CFType) else {
+        return Err(AXError::NoValue);
+    };
+    // SAFETY: `non_null` is owned (+1) per CoreFoundation Copy rule.
+    Ok(unsafe { CFRetained::from_raw(non_null) })
+}
+
+fn copy_ax_element(
+    elem: &AXUIElement,
+    attr_name: &str,
+) -> Result<CFRetained<AXUIElement>, AXError> {
+    let val = copy_ax_value(elem, attr_name)?;
+    val.downcast::<AXUIElement>()
+        .map_err(|_| AXError::IllegalArgument)
+}
+
+fn copy_ax_string(elem: &AXUIElement, attr_name: &str) -> Result<String, AXError> {
+    let val = copy_ax_value(elem, attr_name)?;
+    let cf_str = val
+        .downcast_ref::<CFString>()
+        .ok_or(AXError::IllegalArgument)?;
+    Ok(cf_str.to_string())
+}
+
+fn copy_ax_usize(elem: &AXUIElement, attr_name: &str) -> Result<usize, AXError> {
+    let val = copy_ax_value(elem, attr_name)?;
+    let cf_num = val
+        .downcast_ref::<CFNumber>()
+        .ok_or(AXError::IllegalArgument)?;
+    let signed = cf_num.as_i64().ok_or(AXError::IllegalArgument)?;
+    usize::try_from(signed).map_err(|_| AXError::IllegalArgument)
+}
+
+fn copy_ax_range(elem: &AXUIElement, attr_name: &str) -> Result<(usize, usize), AXError> {
+    let val = copy_ax_value(elem, attr_name)?;
+    let ax_val = val
+        .downcast_ref::<AXValue>()
+        .ok_or(AXError::IllegalArgument)?;
+    let mut range = CFRange {
+        location: 0,
+        length: 0,
+    };
+    // SAFETY: `range` is a valid stack `CFRange` matching `AXValueType::CFRange`.
+    let ok = unsafe {
+        ax_val.value(
+            AXValueType::CFRange,
+            NonNull::from(&mut range).cast::<c_void>(),
+        )
+    };
+    if !ok {
+        return Err(AXError::IllegalArgument);
+    }
+    let loc = usize::try_from(range.location).map_err(|_| AXError::IllegalArgument)?;
+    let len = usize::try_from(range.length).map_err(|_| AXError::IllegalArgument)?;
+    Ok((loc, len))
+}
+
+fn copy_ax_string_for_range(
+    elem: &AXUIElement,
+    location: usize,
+    length: usize,
+) -> Result<String, AXError> {
+    let cf_loc = isize::try_from(location).map_err(|_| AXError::IllegalArgument)?;
+    let cf_len = isize::try_from(length).map_err(|_| AXError::IllegalArgument)?;
+    let range = CFRange {
+        location: cf_loc,
+        length: cf_len,
+    };
+    // SAFETY: `range` is a valid initialized `CFRange` passed to `AXValueCreate(kAXValueTypeCFRange, ...)`.
+    let ax_range =
+        unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&range).cast::<c_void>()) }
+            .ok_or(AXError::Failure)?;
+
+    let attr = CFString::from_static_str("AXStringForRange");
+    let mut raw: *const CFType = ptr::null();
+    // SAFETY: `raw` is a valid stack out-pointer; on `AXError::Success`,
+    // `AXUIElementCopyParameterizedAttributeValue` returns an owned (+1) `CFTypeRef`.
+    let err = unsafe {
+        elem.copy_parameterized_attribute_value(&attr, ax_range.as_ref(), NonNull::from(&mut raw))
+    };
+    if err != AXError::Success {
+        return Err(err);
+    }
+    let Some(non_null) = NonNull::new(raw as *mut CFType) else {
+        return Err(AXError::NoValue);
+    };
+    // SAFETY: `non_null` is owned (+1) per CoreFoundation Copy rule.
+    let val = unsafe { CFRetained::from_raw(non_null) };
+    let cf_str = val
+        .downcast_ref::<CFString>()
+        .ok_or(AXError::IllegalArgument)?;
+    Ok(cf_str.to_string())
+}
+
+fn cf_hash_element(elem: &AXUIElement) -> u64 {
+    let cf_ref: &CFType = elem.as_ref();
+    // SAFETY: `cf_ref` is a valid non-null `CFType` reference.
+    (unsafe { CFHash(cf_ref as *const CFType) }) as u64
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
