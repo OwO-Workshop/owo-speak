@@ -1,0 +1,21 @@
+[package]
+name = "owo-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Encrypted local Transcript Store, validated vocabulary/snippets loaders, and opt-in read-only control.sock for OwO Speak."
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+owo-core.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+zeroize.workspace = true

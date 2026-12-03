@@ -1,0 +1,44 @@
+//! Encrypted local Transcript Store, validated personal dictionary/snippets loaders,
+//! and opt-in `getpeereid()`-authenticated read-only `control.sock` server for OwO Speak.
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
+
+/// Opt-in, `getpeereid()`-authenticated read-only Unix domain control socket for OwO Mux.
+pub mod control_socket;
+/// Typed domain and security errors for `owo-store`.
+pub mod error;
+/// Pure data models, validation rules, pagination helpers, and Markdown rendering.
+pub mod model;
+/// Encrypted-at-rest local Transcript Store (`*.owot` + `index.enc`) and explicit manual export.
+pub mod store;
+/// Validated bounded loaders for `dictionary.toml` / `snippets.toml` and encrypted `*.owoc` files.
+pub mod vocab;
+
+pub use control_socket::{
+    CONTROL_PROTOCOL_VERSION, CONTROL_SOCKET_IO_TIMEOUT, ControlErrorBody, ControlRequest,
+    ControlResponse, ControlSocketClient, ControlSocketHandle, ControlSocketServer,
+    MAX_CONTROL_REQUEST_BYTES, MAX_CONTROL_RESPONSE_BYTES, SnippetsResponse, StatusResponse,
+    TranscriptViewResponse, check_peer_euid, handle_raw_request, verify_peer_credentials,
+};
+pub use error::{StoreError, StoreResult};
+pub use model::{
+    DEFAULT_PAGE_LIMIT, INDEX_AAD_ID, INDEX_FILENAME, INDEX_SCHEMA_VERSION, MAX_CLEAN_TEXT_BYTES,
+    MAX_INDEX_ENTRIES, MAX_INDEX_FILE_BYTES, MAX_PAGE_LIMIT, MAX_SEGMENTS_PER_TRANSCRIPT,
+    MAX_TITLE_CHARS, MAX_TRANSCRIPT_FILE_BYTES, StoreIndex, StoredTranscript,
+    TRANSCRIPT_FILE_EXTENSION, TRANSCRIPT_PAYLOAD_VERSION, TranscriptAppContext, TranscriptPage,
+    TranscriptSummary, format_timestamp_ms, render_transcript_markdown, transcript_filename,
+    validate_non_tmp_dir, validate_transcript_id,
+};
+pub use store::{
+    TranscriptStore, default_app_support_dir, default_control_socket_path,
+    default_transcript_store_dir, default_vocab_config_dir,
+};
+pub use vocab::{
+    DICTIONARY_AAD_ID, DICTIONARY_ENCRYPTED_FILENAME, DICTIONARY_TOML_FILENAME,
+    MAX_DICTIONARY_ENTRIES, MAX_DICTIONARY_FILE_BYTES, MAX_SNIPPET_ENTRIES,
+    MAX_SNIPPETS_FILE_BYTES, SNIPPETS_AAD_ID, SNIPPETS_ENCRYPTED_FILENAME, SNIPPETS_TOML_FILENAME,
+    VOCAB_ENCRYPTED_SCHEMA_VERSION, VocabLoadMode, load_dictionary, load_dictionary_encrypted,
+    load_dictionary_toml, load_snippets, load_snippets_encrypted, load_snippets_toml,
+    save_dictionary_encrypted, save_snippets_encrypted,
+};
