@@ -338,6 +338,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-asr"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "libc",
+ "owo-audio",
+ "owo-core",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "owo-audio"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,24 @@
+[package]
+name = "owo-asr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "100% local Apple Silicon ASR engine: AsrBackend trait, progressive VAD clause commit, silence/hallucination suppressor, CoreML ANE Parakeet TDT, and macOS 26 DictationTranscriber fallback."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+coreml-ane = []
+apple-speech-macos26 = []
+
+[dependencies]
+flate2.workspace = true
+libc.workspace = true
+owo-audio = { path = "../owo-audio", version = "=0.1.0" }
+owo-core.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

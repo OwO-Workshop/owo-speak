@@ -1,0 +1,306 @@
+//! Feature-gated integration tests for `coreml-ane` and `apple-speech-macos26`.
+
+#[cfg(feature = "coreml-ane")]
+mod coreml_ane_tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    };
+
+    use owo_asr::{
+        ApprovedModelRoot, AsrBackend, AsrError, AsrRequest, AsrResult,
+        COREML_COMPUTE_UNITS_CPU_AND_ANE, CoreMlParakeetBackend, CoreMlParakeetConfig,
+        CoreMlRuntime, HotwordEntry, HotwordHints, TdtEmittedToken, coreml_sdk_cpu_and_ane_raw,
+    };
+
+    static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempBundles {
+        root: PathBuf,
+    }
+
+    impl TempBundles {
+        fn new(label: &str) -> Result<Self, std::io::Error> {
+            let id = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!(
+                    "owo-asr-coreml-{label}-{}-{id}",
+                    std::process::id()
+                ))
+                .join("Library")
+                .join("Application Support")
+                .join("models");
+            for name in [
+                "preprocessor.mlmodelc",
+                "encoder.mlmodelc",
+                "decoder_joint.mlmodelc",
+                "ctc_spotter.mlmodelc",
+            ] {
+                let dir = root.join(name);
+                fs::create_dir_all(&dir)?;
+                fs::write(dir.join("metadata.json"), b"{\"format\":\"mlprogram\"}")?;
+            }
+            Ok(Self { root })
+        }
+    }
+
+    impl Drop for TempBundles {
+        fn drop(&mut self) {
+            if let Some(parent) = self
+                .root
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+            {
+                let _ = fs::remove_dir_all(parent);
+            }
+        }
+    }
+
+    struct SimCoreMlRuntime {
+        compute_units: i32,
+        has_ctc: bool,
+        in_flight: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+        tokens: Vec<TdtEmittedToken>,
+    }
+
+    impl CoreMlRuntime for SimCoreMlRuntime {
+        fn compute_units_raw(&self) -> i32 {
+            self.compute_units
+        }
+
+        fn has_ctc_spotter(&self) -> bool {
+            self.has_ctc
+        }
+
+        fn run_serialized_prediction(
+            &mut self,
+            _samples_16k: &[f32],
+        ) -> AsrResult<Vec<TdtEmittedToken>> {
+            let was_busy = self.in_flight.swap(true, Ordering::AcqRel);
+            if was_busy {
+                return Err(AsrError::InferenceFailed {
+                    backend: "sim-coreml",
+                    detail: "concurrent MLState access detected".to_owned(),
+                });
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.in_flight.store(false, Ordering::Release);
+            Ok(self.tokens.clone())
+        }
+    }
+
+    #[test]
+    fn live_coreml_framework_reports_cpu_and_neural_engine_raw_value_3() {
+        assert_eq!(
+            coreml_sdk_cpu_and_ane_raw(),
+            COREML_COMPUTE_UNITS_CPU_AND_ANE
+        );
+    }
+
+    #[test]
+    fn coreml_backend_validates_bundles_decodes_tdt_and_applies_hotwords()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bundles = TempBundles::new("tdt")?;
+        let mut cfg = CoreMlParakeetConfig::new(
+            ApprovedModelRoot::XpcContainerLibrary(bundles.root.clone()),
+            PathBuf::from("preprocessor.mlmodelc"),
+            PathBuf::from("encoder.mlmodelc"),
+            PathBuf::from("decoder_joint.mlmodelc"),
+            vec![
+                "▁hello".to_owned(),
+                "▁parakeet".to_owned(),
+                "▁engine".to_owned(),
+            ],
+        );
+        cfg.ctc_spotter_rel = Some(PathBuf::from("ctc_spotter.mlmodelc"));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sim = SimCoreMlRuntime {
+            compute_units: COREML_COMPUTE_UNITS_CPU_AND_ANE,
+            has_ctc: true,
+            in_flight: Arc::new(AtomicBool::new(false)),
+            calls: Arc::clone(&calls),
+            tokens: vec![
+                TdtEmittedToken {
+                    token_id: 0,
+                    duration_steps: 2,
+                    confidence: 0.97,
+                },
+                TdtEmittedToken {
+                    token_id: 1,
+                    duration_steps: 3,
+                    confidence: 0.91,
+                },
+                TdtEmittedToken {
+                    token_id: 2,
+                    duration_steps: 2,
+                    confidence: 0.95,
+                },
+            ],
+        };
+
+        let mut backend = CoreMlParakeetBackend::with_runtime(cfg, Box::new(sim))?;
+        assert!(backend.supports_hotwords());
+        assert_eq!(backend.backend_name(), "coreml-ane-parakeet-tdt");
+
+        let hotwords = HotwordHints::new(vec![HotwordEntry::new(
+            "ParakeetTDT",
+            vec!["parakeet".to_owned()],
+        )?])?;
+        let req = AsrRequest::new(vec![0.1_f32; 16_000], Some(hotwords), None, 0)?;
+        let transcript = backend.transcribe_segment(&req)?;
+
+        assert_eq!(transcript.full_text().expose(), "hello ParakeetTDT engine");
+        assert_eq!(transcript.total_words(), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn coreml_backend_rejects_wrong_compute_units_and_unsafe_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bundles = TempBundles::new("reject")?;
+        let cfg = CoreMlParakeetConfig::new(
+            ApprovedModelRoot::XpcContainerLibrary(bundles.root.clone()),
+            PathBuf::from("preprocessor.mlmodelc"),
+            PathBuf::from("encoder.mlmodelc"),
+            PathBuf::from("decoder_joint.mlmodelc"),
+            vec!["▁ok".to_owned()],
+        );
+
+        // Compute units = 0 (All / includes GPU) must be rejected.
+        let bad_runtime = SimCoreMlRuntime {
+            compute_units: 0,
+            has_ctc: false,
+            in_flight: Arc::new(AtomicBool::new(false)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            tokens: Vec::new(),
+        };
+        let err = CoreMlParakeetBackend::with_runtime(cfg, Box::new(bad_runtime));
+        assert!(matches!(err, Err(AsrError::InvalidConfig { .. })));
+
+        // Traversal path rejected before runtime load.
+        let bad_path_cfg = CoreMlParakeetConfig::new(
+            ApprovedModelRoot::XpcContainerLibrary(bundles.root.clone()),
+            PathBuf::from("../escape.mlmodelc"),
+            PathBuf::from("encoder.mlmodelc"),
+            PathBuf::from("decoder_joint.mlmodelc"),
+            vec!["▁ok".to_owned()],
+        );
+        let good_runtime = SimCoreMlRuntime {
+            compute_units: COREML_COMPUTE_UNITS_CPU_AND_ANE,
+            has_ctc: false,
+            in_flight: Arc::new(AtomicBool::new(false)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            tokens: Vec::new(),
+        };
+        let err_path = CoreMlParakeetBackend::with_runtime(bad_path_cfg, Box::new(good_runtime));
+        assert!(matches!(err_path, Err(AsrError::InvalidModelPath { .. })));
+        Ok(())
+    }
+}
+
+#[cfg(feature = "apple-speech-macos26")]
+mod apple_speech_tests {
+    use std::sync::{Arc, Mutex};
+
+    use owo_asr::{
+        AppleSpeechAvailability, AppleSpeechBackend, AppleSpeechConfig, AppleSpeechRuntime,
+        AsrBackend, AsrError, AsrRequest, AsrResult, HotwordEntry, HotwordHints,
+        MAX_APPLE_CONTEXTUAL_STRINGS,
+    };
+    use zeroize::Zeroizing;
+
+    struct SimAppleSpeech {
+        availability: AppleSpeechAvailability,
+        captured_terms: Arc<Mutex<Vec<String>>>,
+        reply: String,
+    }
+
+    impl AppleSpeechRuntime for SimAppleSpeech {
+        fn check_availability(&self, _locale_id: &str) -> AppleSpeechAvailability {
+            self.availability
+        }
+
+        fn transcribe_dictation(
+            &mut self,
+            _locale_id: &str,
+            _samples_16k: &[f32],
+            contextual_strings: &[String],
+        ) -> AsrResult<Zeroizing<String>> {
+            if let Ok(mut guard) = self.captured_terms.lock() {
+                *guard = contextual_strings.to_vec();
+            }
+            Ok(Zeroizing::new(self.reply.clone()))
+        }
+    }
+
+    #[test]
+    fn apple_speech_fails_closed_on_unsupported_os_and_missing_local_assets() {
+        let os_err = AppleSpeechBackend::with_runtime(
+            AppleSpeechConfig::default(),
+            Box::new(SimAppleSpeech {
+                availability: AppleSpeechAvailability::OsUnsupported,
+                captured_terms: Arc::new(Mutex::new(Vec::new())),
+                reply: String::new(),
+            }),
+        );
+        assert!(matches!(os_err, Err(AsrError::BackendUnavailable { .. })));
+
+        let asset_err = AppleSpeechBackend::with_runtime(
+            AppleSpeechConfig::default(),
+            Box::new(SimAppleSpeech {
+                availability: AppleSpeechAvailability::AssetsMissing,
+                captured_terms: Arc::new(Mutex::new(Vec::new())),
+                reply: String::new(),
+            }),
+        );
+        assert!(matches!(
+            asset_err,
+            Err(AsrError::BackendUnavailable { .. })
+        ));
+    }
+
+    #[test]
+    fn apple_speech_caps_contextual_strings_at_100_and_transcribes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = AppleSpeechBackend::with_runtime(
+            AppleSpeechConfig::default(),
+            Box::new(SimAppleSpeech {
+                availability: AppleSpeechAvailability::Available,
+                captured_terms: Arc::clone(&captured),
+                reply: "dictated via macos speech".to_owned(),
+            }),
+        )?;
+
+        assert!(backend.supports_hotwords());
+        assert_eq!(backend.backend_name(), "apple-speech-macos26");
+
+        let mut entries = Vec::new();
+        for idx in 0..130 {
+            entries.push(HotwordEntry::new(format!("Term{idx}"), Vec::new())?);
+        }
+        let hotwords = HotwordHints::new(entries)?;
+        let req = AsrRequest::new(vec![0.1_f32; 8_000], Some(hotwords), None, 0)?;
+        let transcript = backend.transcribe_segment(&req)?;
+
+        assert_eq!(transcript.full_text().expose(), "dictated via macos speech");
+        let terms = captured.lock().map_err(|_| AsrError::WorkerDisconnected)?;
+        assert_eq!(terms.len(), MAX_APPLE_CONTEXTUAL_STRINGS);
+        Ok(())
+    }
+
+    #[test]
+    fn probe_system_availability_never_panics_and_rejects_bogus_locale() {
+        let status = AppleSpeechBackend::probe_system_availability("zz-ZZ");
+        assert!(matches!(
+            status,
+            AppleSpeechAvailability::AssetsMissing | AppleSpeechAvailability::OsUnsupported
+        ));
+    }
+}
