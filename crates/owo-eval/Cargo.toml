@@ -1,0 +1,21 @@
+[package]
+name = "owo-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Offline Wispr-parity evaluation harness, contextual biasing scorers, latency histograms, and zero-tolerance safety gates for OwO Speak."
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2.workspace = true
+hdrhistogram.workspace = true
+libc.workspace = true
+owo-core = { path = "../owo-core", version = "=0.1.0" }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
