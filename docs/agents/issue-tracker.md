@@ -1,0 +1,19 @@
+# Issue tracker: GitHub
+
+Issues and specs for this repo live as GitHub issues on `OwO-Workshop/owo-speak`. Use the `gh` CLI for all operations.
+
+## Conventions
+
+- **Create an issue**: `gh issue create --title "..." --body "..."`. Use a heredoc for multi-line bodies.
+- **Read an issue**: `gh issue view <number> --json number,title,body,labels,comments`.
+- **List issues**: `gh issue list --state open --json number,title,body,labels,comments --jq '[.[] | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'` with appropriate `--label` and `--state` filters.
+- **Make an issue a sub-issue of a parent**: `gh issue create --parent <parent> ...`, or `gh issue edit <parent> --add-sub-issue <child>` afterwards. Older `gh`: `gh api --method POST repos/OwO-Workshop/owo-speak/issues/<parent>/sub_issues -F sub_issue_id=<child-db-id>`.
+- **Blocking**: GitHub's native issue dependencies. Add an edge with `gh api --method POST repos/OwO-Workshop/owo-speak/issues/<child>/dependencies/blocked_by -F issue_id=<blocker-db-id>`, where `<blocker-db-id>` is `gh api repos/OwO-Workshop/owo-speak/issues/<n> --jq .id`.
+- **Count open blockers**: `gh api repos/OwO-Workshop/owo-speak/issues/<n> --jq .issue_dependencies_summary.blocked_by`.
+- **Comment on an issue**: `gh issue comment <number> --body "..."`
+- **Apply / remove labels**: `gh issue edit <number> --add-label "..."` / `--remove-label "..."`
+- **Close**: post the explanation with `gh issue comment <number> --body "..."`, then `gh issue close <number>`.
+
+## Pull requests as a triage surface
+
+**PRs as a request surface: no.**

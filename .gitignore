@@ -1,0 +1,16 @@
+/target
+**/*.rs.bk
+.DS_Store
+*.swp
+*.swo
+.env
+.env.*
+/models/
+*.gguf
+*.mlmodelc/
+*.safetensors
+*.onnx
+*.wav
+*.flac
+!evals/datasets/fixtures/*.wav
+.scratch/
