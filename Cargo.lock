@@ -410,6 +410,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-store"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "owo-core",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+ "zeroize",
+]
+
+[[package]]
 name = "poly1305"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
