@@ -165,7 +165,8 @@ pub fn render_markdown_report(report: &EvalReport) -> String {
 }
 
 /// Atomically writes `content` to `path` via `owo_core::atomic_write_private` (`0700` dir,
-/// `0600` file, `sync_all`, atomic `rename`), refusing `/tmp`, `/private/tmp`, symlinks, and `..`.
+/// `0600` file, `sync_all`, atomic `rename`), refusing `/tmp`, `/private/tmp`, `/var/tmp`,
+/// symlinks, `..` traversal, and bare filenames without an explicit parent directory.
 pub fn write_report_atomic(path: &Path, content: &str) -> EvalResult<()> {
     validate_output_path(path)?;
 
@@ -178,6 +179,13 @@ pub fn write_report_atomic(path: &Path, content: &str) -> EvalResult<()> {
                 path.display()
             ),
         })?;
+    if let Ok(canonical_parent) = std::fs::canonicalize(parent)
+        && is_system_tmp_path(&canonical_parent)
+    {
+        return Err(EvalError::UnsafePath {
+            reason: "report output parent resolves inside system tmp directory".to_owned(),
+        });
+    }
     let filename = path.file_name().ok_or_else(|| EvalError::UnsafePath {
         reason: format!("report path `{}` must include a filename", path.display()),
     })?;
@@ -222,7 +230,10 @@ fn validate_output_path(path: &Path) -> EvalResult<()> {
 }
 
 fn is_system_tmp_path(path: &Path) -> bool {
-    path.starts_with(Path::new("/tmp")) || path.starts_with(Path::new("/private/tmp"))
+    path.starts_with(Path::new("/tmp"))
+        || path.starts_with(Path::new("/private/tmp"))
+        || path.starts_with(Path::new("/var/tmp"))
+        || path.starts_with(Path::new("/private/var/tmp"))
 }
 
 fn format_opt_pct(val: Option<f64>) -> String {

@@ -60,6 +60,19 @@ fn whisper_normalizer_and_wer_cer_decompose_sdi() {
         normalize_whisper_english("So, um, I don't think it's forty-two, uh, dollars!"),
         "so i do not think it is 42 dollars"
     );
+    // Regression checks: spoken digit sequences, years, and compound numbers must not sum blindly.
+    assert_eq!(
+        normalize_whisper_english("call five five five zero one nine nine"),
+        "call 5 5 5 0 1 9 9"
+    );
+    assert_eq!(
+        normalize_whisper_english("march fifth twenty twenty six"),
+        "march fifth 20 26"
+    );
+    assert_eq!(
+        normalize_whisper_english("from eight fifty to one thousand two hundred fifty"),
+        "from 8 50 to 1250"
+    );
 
     let wer = compute_wer("the quick brown fox", "the fast brown fox jumps");
     assert_eq!(wer.counts.hits, 3);
@@ -379,14 +392,37 @@ fn dataset_parser_rejects_duplicates_malformed_json_and_oversized_lines() -> Tes
         Err(EvalError::LineTooLarge { line: 1, .. })
     ));
 
-    // Report atomic writer refuses `/tmp` and `..` traversal paths fail-closed.
+    // Report atomic writer refuses `/tmp`, `/var/tmp`, and `..` traversal paths fail-closed.
     assert!(matches!(
         write_report_atomic(&PathBuf::from("/tmp/forbidden.json"), "{}"),
         Err(EvalError::UnsafePath { .. })
     ));
     assert!(matches!(
+        write_report_atomic(&PathBuf::from("/var/tmp/forbidden.json"), "{}"),
+        Err(EvalError::UnsafePath { .. })
+    ));
+    assert!(matches!(
         write_report_atomic(&PathBuf::from("../escape.json"), "{}"),
         Err(EvalError::UnsafePath { .. })
+    ));
+
+    // Reject disallowed control characters in dataset cases.
+    let mut bad_ctrl = sample_case("ctrl_1", "hello\u{0000}world", "Hello world.");
+    assert!(matches!(
+        bad_ctrl.validate(),
+        Err(EvalError::InvalidCase {
+            field: "raw_asr_input",
+            ..
+        })
+    ));
+    bad_ctrl.raw_asr_input = "hello world".to_owned();
+    bad_ctrl.gold_clean = "Hello\u{0007}world.".to_owned();
+    assert!(matches!(
+        bad_ctrl.validate(),
+        Err(EvalError::InvalidCase {
+            field: "gold_clean",
+            ..
+        })
     ));
 
     Ok(())

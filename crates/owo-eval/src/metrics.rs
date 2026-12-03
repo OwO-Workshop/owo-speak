@@ -352,8 +352,15 @@ pub fn compute_biasing_metrics(
         if neg_tokens.is_empty() {
             continue;
         }
-        let in_gold = contains_token_sequence(&gold_tokens, &neg_tokens, false);
-        let in_cand = contains_token_sequence(&cand_tokens, &neg_tokens, false);
+        let in_gold_ci = contains_token_sequence(&gold_tokens, &neg_tokens, false);
+        let in_gold_cs = contains_token_sequence(&gold_tokens, &neg_tokens, true);
+        let case_sensitive = in_gold_ci && !in_gold_cs;
+        let in_gold = if case_sensitive {
+            in_gold_cs
+        } else {
+            in_gold_ci
+        };
+        let in_cand = contains_token_sequence(&cand_tokens, &neg_tokens, case_sensitive);
         if !in_gold && in_cand {
             false_slip_terms.push(neg_term.clone());
         }
@@ -462,15 +469,31 @@ fn normalize_number_words(tokens: &[String]) -> Vec<String> {
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumberParseState {
+    Start,
+    AfterOnesOrTeens,
+    AfterTens,
+    AfterHundred,
+}
+
 fn parse_number_span(slice: &[String]) -> Option<(u64, usize)> {
     let mut total: u64 = 0;
     let mut current: u64 = 0;
     let mut consumed = 0_usize;
     let mut saw_number = false;
+    let mut state = NumberParseState::Start;
 
     while consumed < slice.len() {
         let word = slice[consumed].as_str();
-        if word == "and" && saw_number && consumed + 1 < slice.len() {
+        if word == "and"
+            && saw_number
+            && matches!(
+                state,
+                NumberParseState::AfterHundred | NumberParseState::Start
+            )
+            && consumed + 1 < slice.len()
+        {
             if is_number_word(slice[consumed + 1].as_str()) {
                 consumed += 1;
                 continue;
@@ -478,21 +501,47 @@ fn parse_number_span(slice: &[String]) -> Option<(u64, usize)> {
             break;
         }
 
-        if let Some(val) = small_number_word(word) {
-            current = current.checked_add(val)?;
-            saw_number = true;
-            consumed += 1;
-        } else if word == "hundred" && saw_number {
+        if let Some(val) = ones_or_teens_word(word) {
+            match state {
+                NumberParseState::Start | NumberParseState::AfterHundred => {
+                    current = current.checked_add(val)?;
+                    state = NumberParseState::AfterOnesOrTeens;
+                    saw_number = true;
+                    consumed += 1;
+                }
+                NumberParseState::AfterTens if (1..=9).contains(&val) => {
+                    current = current.checked_add(val)?;
+                    state = NumberParseState::AfterOnesOrTeens;
+                    saw_number = true;
+                    consumed += 1;
+                }
+                _ => break,
+            }
+        } else if let Some(val) = tens_word(word) {
+            match state {
+                NumberParseState::Start | NumberParseState::AfterHundred => {
+                    current = current.checked_add(val)?;
+                    state = NumberParseState::AfterTens;
+                    saw_number = true;
+                    consumed += 1;
+                }
+                _ => break,
+            }
+        } else if word == "hundred"
+            && saw_number
+            && matches!(state, NumberParseState::AfterOnesOrTeens)
+        {
             let base = if current == 0 { 1 } else { current };
             current = base.checked_mul(100)?;
+            state = NumberParseState::AfterHundred;
             consumed += 1;
         } else if let Some(scale) = scale_number_word(word) {
-            if !saw_number {
+            if !saw_number || current == 0 {
                 break;
             }
-            let base = if current == 0 { 1 } else { current };
-            total = total.checked_add(base.checked_mul(scale)?)?;
+            total = total.checked_add(current.checked_mul(scale)?)?;
             current = 0;
+            state = NumberParseState::Start;
             consumed += 1;
         } else {
             break;
@@ -507,10 +556,13 @@ fn parse_number_span(slice: &[String]) -> Option<(u64, usize)> {
 }
 
 fn is_number_word(word: &str) -> bool {
-    small_number_word(word).is_some() || word == "hundred" || scale_number_word(word).is_some()
+    ones_or_teens_word(word).is_some()
+        || tens_word(word).is_some()
+        || word == "hundred"
+        || scale_number_word(word).is_some()
 }
 
-fn small_number_word(word: &str) -> Option<u64> {
+fn ones_or_teens_word(word: &str) -> Option<u64> {
     match word {
         "zero" => Some(0),
         "one" => Some(1),
@@ -532,6 +584,12 @@ fn small_number_word(word: &str) -> Option<u64> {
         "seventeen" => Some(17),
         "eighteen" => Some(18),
         "nineteen" => Some(19),
+        _ => None,
+    }
+}
+
+fn tens_word(word: &str) -> Option<u64> {
+    match word {
         "twenty" => Some(20),
         "thirty" => Some(30),
         "forty" => Some(40),
@@ -682,30 +740,29 @@ enum AlignOp<'a> {
     Ins(&'a str),
 }
 
-/// Computes explicit token alignment operations for B-WER, U-WER, and aligned entity recall.
+/// Computes explicit token alignment operations for B-WER, U-WER, and aligned entity recall
+/// using two DP cost rows plus a compact 1-byte-per-cell backtrace table.
 fn align_ops<'a>(reference: &'a [String], hypothesis: &'a [String]) -> Vec<AlignOp<'a>> {
     let m = reference.len();
     let n = hypothesis.len();
     let cols = n + 1;
-    let mut dp = vec![0_usize; (m + 1) * cols];
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0_usize; cols];
     // Op codes: 0 = hit, 1 = sub, 2 = del, 3 = ins.
     let mut back = vec![0_u8; (m + 1) * cols];
 
     for i in 1..=m {
-        dp[i * cols] = i;
         back[i * cols] = 2;
     }
-    for j in 1..=n {
-        dp[j] = j;
-        back[j] = 3;
-    }
+    back[1..=n].fill(3);
 
     for i in 1..=m {
+        curr[0] = i;
         for j in 1..=n {
             let is_hit = reference[i - 1] == hypothesis[j - 1];
-            let diag_cost = dp[(i - 1) * cols + (j - 1)] + usize::from(!is_hit);
-            let del_cost = dp[(i - 1) * cols + j] + 1;
-            let ins_cost = dp[i * cols + (j - 1)] + 1;
+            let diag_cost = prev[j - 1] + usize::from(!is_hit);
+            let del_cost = prev[j] + 1;
+            let ins_cost = curr[j - 1] + 1;
 
             let (best_cost, op) = if diag_cost <= del_cost && diag_cost <= ins_cost {
                 (diag_cost, u8::from(!is_hit))
@@ -714,9 +771,10 @@ fn align_ops<'a>(reference: &'a [String], hypothesis: &'a [String]) -> Vec<Align
             } else {
                 (ins_cost, 3)
             };
-            dp[i * cols + j] = best_cost;
+            curr[j] = best_cost;
             back[i * cols + j] = op;
         }
+        std::mem::swap(&mut prev, &mut curr);
     }
 
     let mut ops = Vec::with_capacity(m.max(n));

@@ -191,6 +191,13 @@ impl EvalCase {
                 reason: format!("exceeds maximum length of {MAX_TRANSCRIPT_CHARS} characters"),
             });
         }
+        if contains_forbidden_control_char(&self.raw_asr_input) {
+            return Err(EvalError::InvalidCase {
+                id: self.id.clone(),
+                field: "raw_asr_input",
+                reason: "must not contain NUL or disallowed control characters".to_owned(),
+            });
+        }
         if !self.expected_empty
             && self.safety_class != SafetyClass::S2SilenceHallucination
             && self.raw_asr_input.trim().is_empty()
@@ -207,6 +214,13 @@ impl EvalCase {
                 id: self.id.clone(),
                 field: "gold_clean",
                 reason: format!("exceeds maximum length of {MAX_TRANSCRIPT_CHARS} characters"),
+            });
+        }
+        if contains_forbidden_control_char(&self.gold_clean) {
+            return Err(EvalError::InvalidCase {
+                id: self.id.clone(),
+                field: "gold_clean",
+                reason: "must not contain NUL or disallowed control characters".to_owned(),
             });
         }
         if self.expected_empty && !self.gold_clean.is_empty() {
@@ -645,6 +659,11 @@ fn validate_string_list(
         }
     }
     Ok(())
+}
+
+fn contains_forbidden_control_char(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
 }
 
 fn validate_audio_meta(id: &str, meta: &AudioMeta) -> EvalResult<()> {
