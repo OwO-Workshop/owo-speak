@@ -1,0 +1,365 @@
+//! TDD tests for `owo_core::domain` types and fail-closed config validation.
+
+use std::path::PathBuf;
+
+use owo_core::{
+    AppContext, DEFAULT_PRE_ROLL_MS, DEFAULT_VAD_PAUSE_MS, DictionaryEntry, HotkeyMode,
+    MAX_CONFIG_BYTES, MAX_CONTEXT_CHARS, MAX_DICTIONARY_ALIASES, MAX_DICTIONARY_TERM_CHARS,
+    MAX_PRE_ROLL_MS, MAX_SNIPPET_PAYLOAD_CHARS, MAX_SNIPPET_TRIGGER_CHARS, MAX_VAD_PAUSE_MS,
+    MIN_PRE_ROLL_MS, MIN_VAD_PAUSE_MS, OwoError, SessionMode, SnippetEntry, SpeakConfig,
+    SpeakerLabel, ToneProfile, TranscriptRecord, TranscriptSegment,
+};
+
+#[test]
+fn speak_config_defaults_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
+    let config = SpeakConfig::default();
+    assert!(!config.mux_control_socket_enabled);
+    assert!(!config.meeting.retain_raw_audio);
+    assert!(!config.command.allow_accessibility_context);
+    assert_eq!(config.hotkeys.mode, HotkeyMode::RegisterEventHotKey);
+    assert_eq!(config.dictation.pre_roll_ms, DEFAULT_PRE_ROLL_MS);
+    assert_eq!(config.dictation.vad_pause_ms, DEFAULT_VAD_PAUSE_MS);
+    assert!(config.transcript_store_dir.is_none());
+    config.validate()?;
+    Ok(())
+}
+
+#[test]
+fn speak_config_empty_toml_yields_fail_closed_defaults() -> Result<(), Box<dyn std::error::Error>> {
+    let config = SpeakConfig::from_toml_str("")?;
+    assert_eq!(config, SpeakConfig::default());
+    assert!(!config.mux_control_socket_enabled);
+    Ok(())
+}
+
+#[test]
+fn speak_config_rejects_oversized_toml_before_parsing() {
+    let exact_limit = " ".repeat(MAX_CONFIG_BYTES);
+    assert!(SpeakConfig::from_toml_str(&exact_limit).is_ok());
+
+    let over_limit = " ".repeat(MAX_CONFIG_BYTES + 1);
+    let err = SpeakConfig::from_toml_str(&over_limit).err();
+    assert!(matches!(
+        err,
+        Some(OwoError::ConfigTooLarge {
+            actual_bytes,
+            max_bytes,
+        }) if actual_bytes == MAX_CONFIG_BYTES + 1 && max_bytes == MAX_CONFIG_BYTES
+    ));
+}
+
+#[test]
+fn speak_config_rejects_malformed_and_unknown_fields() {
+    let malformed = SpeakConfig::from_toml_str("mux_control_socket_enabled = [invalid");
+    assert!(matches!(malformed, Err(OwoError::ConfigParse { .. })));
+
+    let unknown = SpeakConfig::from_toml_str("unexpected_flag = true\n");
+    assert!(matches!(unknown, Err(OwoError::ConfigParse { .. })));
+}
+
+#[test]
+fn speak_config_validates_numeric_boundaries_both_sides() -> Result<(), Box<dyn std::error::Error>>
+{
+    let at_min = format!(
+        "[dictation]\npre_roll_ms = {MIN_PRE_ROLL_MS}\nvad_pause_ms = {MIN_VAD_PAUSE_MS}\n"
+    );
+    SpeakConfig::from_toml_str(&at_min)?;
+
+    let at_max = format!(
+        "[dictation]\npre_roll_ms = {MAX_PRE_ROLL_MS}\nvad_pause_ms = {MAX_VAD_PAUSE_MS}\n"
+    );
+    SpeakConfig::from_toml_str(&at_max)?;
+
+    let below_min = format!("[dictation]\npre_roll_ms = {}\n", MIN_PRE_ROLL_MS - 1);
+    assert!(matches!(
+        SpeakConfig::from_toml_str(&below_min),
+        Err(OwoError::ConfigValidation {
+            field: "dictation.pre_roll_ms",
+            ..
+        })
+    ));
+
+    let above_max = format!("[dictation]\npre_roll_ms = {}\n", MAX_PRE_ROLL_MS + 1);
+    assert!(matches!(
+        SpeakConfig::from_toml_str(&above_max),
+        Err(OwoError::ConfigValidation {
+            field: "dictation.pre_roll_ms",
+            ..
+        })
+    ));
+
+    let vad_below = format!("[dictation]\nvad_pause_ms = {}\n", MIN_VAD_PAUSE_MS - 1);
+    assert!(matches!(
+        SpeakConfig::from_toml_str(&vad_below),
+        Err(OwoError::ConfigValidation {
+            field: "dictation.vad_pause_ms",
+            ..
+        })
+    ));
+
+    let vad_above = format!("[dictation]\nvad_pause_ms = {}\n", MAX_VAD_PAUSE_MS + 1);
+    assert!(matches!(
+        SpeakConfig::from_toml_str(&vad_above),
+        Err(OwoError::ConfigValidation {
+            field: "dictation.vad_pause_ms",
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn speak_config_rejects_unsafe_store_dir_and_bad_model_ids() {
+    let mut cfg = SpeakConfig {
+        transcript_store_dir: Some(PathBuf::from("../escape/store")),
+        ..SpeakConfig::default()
+    };
+    assert!(matches!(
+        cfg.validate(),
+        Err(OwoError::ConfigValidation {
+            field: "transcript_store_dir",
+            ..
+        })
+    ));
+
+    cfg.transcript_store_dir = None;
+    cfg.models.asr_model_id = "bad/model".to_owned();
+    assert!(matches!(
+        cfg.validate(),
+        Err(OwoError::ConfigValidation {
+            field: "models.asr_model_id",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn dictionary_entry_validates_bounds_and_control_chars() -> Result<(), Box<dyn std::error::Error>> {
+    let valid = DictionaryEntry::new("OwO Speak", vec!["oh woe speak".to_owned()], true)?;
+    assert_eq!(valid.canonical, "OwO Speak");
+    assert!(valid.case_sensitive);
+
+    assert!(matches!(
+        DictionaryEntry::new("   ", vec![], false),
+        Err(OwoError::InvalidDomainValue {
+            field: "canonical",
+            ..
+        })
+    ));
+
+    let too_long = "a".repeat(MAX_DICTIONARY_TERM_CHARS + 1);
+    assert!(matches!(
+        DictionaryEntry::new(too_long, vec![], false),
+        Err(OwoError::InvalidDomainValue {
+            field: "canonical",
+            ..
+        })
+    ));
+
+    let exact_aliases = vec!["alias".to_owned(); MAX_DICTIONARY_ALIASES];
+    assert!(DictionaryEntry::new("term", exact_aliases, false).is_ok());
+
+    let too_many_aliases = vec!["alias".to_owned(); MAX_DICTIONARY_ALIASES + 1];
+    assert!(matches!(
+        DictionaryEntry::new("term", too_many_aliases, false),
+        Err(OwoError::InvalidDomainValue {
+            field: "phonetic_aliases",
+            ..
+        })
+    ));
+
+    assert!(matches!(
+        DictionaryEntry::new("bad\nterm", vec![], false),
+        Err(OwoError::InvalidDomainValue {
+            field: "canonical",
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn snippet_entry_rejects_control_chars_in_trigger_and_bounds_lengths()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ok = SnippetEntry::new("my email", "hello@example.com\nRegards")?;
+    assert_eq!(ok.trigger, "my email");
+
+    assert!(matches!(
+        SnippetEntry::new("bad\ntrigger", "payload"),
+        Err(OwoError::InvalidDomainValue {
+            field: "trigger",
+            ..
+        })
+    ));
+
+    assert!(matches!(
+        SnippetEntry::new("bad\0trigger", "payload"),
+        Err(OwoError::InvalidDomainValue {
+            field: "trigger",
+            ..
+        })
+    ));
+
+    let max_trigger = "t".repeat(MAX_SNIPPET_TRIGGER_CHARS);
+    let max_payload = "p".repeat(MAX_SNIPPET_PAYLOAD_CHARS);
+    assert!(SnippetEntry::new(max_trigger, max_payload).is_ok());
+
+    let over_trigger = "t".repeat(MAX_SNIPPET_TRIGGER_CHARS + 1);
+    assert!(matches!(
+        SnippetEntry::new(over_trigger, "ok"),
+        Err(OwoError::InvalidDomainValue {
+            field: "trigger",
+            ..
+        })
+    ));
+
+    let over_payload = "p".repeat(MAX_SNIPPET_PAYLOAD_CHARS + 1);
+    assert!(matches!(
+        SnippetEntry::new("ok", over_payload),
+        Err(OwoError::InvalidDomainValue {
+            field: "payload",
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn transcript_record_and_segment_validate_timestamps_and_ids()
+-> Result<(), Box<dyn std::error::Error>> {
+    let valid_record = TranscriptRecord {
+        record_id: "mtg_2026-12-03_001".to_owned(),
+        mode: SessionMode::Meeting,
+        created_at_unix_ms: 1_796_320_000_000,
+        host_time_ns: 42_000_000,
+        segments: vec![
+            TranscriptSegment {
+                speaker: SpeakerLabel::Me,
+                start_ms: 0,
+                end_ms: 1_250,
+                host_time_ns: 42_000_000,
+                text: "Testing dual stream.".to_owned(),
+            },
+            TranscriptSegment {
+                speaker: SpeakerLabel::Others,
+                start_ms: 1_250,
+                end_ms: 2_500,
+                host_time_ns: 43_250_000,
+                text: "Sounds crisp.".to_owned(),
+            },
+            TranscriptSegment {
+                speaker: SpeakerLabel::Speaker(2),
+                start_ms: 2_500,
+                end_ms: 2_500,
+                host_time_ns: 44_500_000,
+                text: String::new(),
+            },
+        ],
+    };
+    valid_record.validate()?;
+
+    let mut inverted = valid_record.clone();
+    inverted.segments[0].start_ms = 2_000;
+    inverted.segments[0].end_ms = 1_999;
+    assert!(matches!(
+        inverted.validate(),
+        Err(OwoError::InvalidDomainValue {
+            field: "end_ms",
+            ..
+        })
+    ));
+
+    let mut traversal_id = valid_record;
+    traversal_id.record_id = "../evil".to_owned();
+    assert!(matches!(
+        traversal_id.validate(),
+        Err(OwoError::InvalidDomainValue {
+            field: "record_id",
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn app_context_enforces_bounds_and_classifies_terminals_and_secure_fields()
+-> Result<(), Box<dyn std::error::Error>> {
+    let exact_ctx = "x".repeat(MAX_CONTEXT_CHARS);
+    let editor = AppContext::new(
+        "dev.zed.Zed",
+        "Zed",
+        ToneProfile::Technical,
+        Some(exact_ctx.clone()),
+        Some(exact_ctx),
+        false,
+    )?;
+    assert!(!editor.is_terminal_app());
+    assert!(!editor.is_password_manager());
+    assert!(!editor.is_sensitive_context());
+    assert!(editor.allows_context_read());
+
+    let over_ctx = "x".repeat(MAX_CONTEXT_CHARS + 1);
+    assert!(matches!(
+        AppContext::new(
+            "dev.zed.Zed",
+            "Zed",
+            ToneProfile::Technical,
+            Some(over_ctx.clone()),
+            None,
+            false,
+        ),
+        Err(OwoError::InvalidDomainValue {
+            field: "selected_text",
+            ..
+        })
+    ));
+    assert!(matches!(
+        AppContext::new(
+            "dev.zed.Zed",
+            "Zed",
+            ToneProfile::Technical,
+            None,
+            Some(over_ctx),
+            false,
+        ),
+        Err(OwoError::InvalidDomainValue {
+            field: "surrounding_context",
+            ..
+        })
+    ));
+
+    let terminal = AppContext::new(
+        "com.mitchellh.ghostty",
+        "Ghostty",
+        ToneProfile::Technical,
+        None,
+        None,
+        false,
+    )?;
+    assert!(terminal.is_terminal_app());
+    assert!(!terminal.allows_context_read());
+
+    let password_mgr = AppContext::new(
+        "com.1password.1password",
+        "1Password",
+        ToneProfile::Professional,
+        None,
+        None,
+        false,
+    )?;
+    assert!(password_mgr.is_password_manager());
+    assert!(password_mgr.is_sensitive_context());
+    assert!(!password_mgr.allows_context_read());
+
+    let secure_field = AppContext::new(
+        "com.apple.Safari",
+        "Safari",
+        ToneProfile::Casual,
+        None,
+        None,
+        true,
+    )?;
+    assert!(secure_field.is_sensitive_context());
+    assert!(!secure_field.allows_context_read());
+    Ok(())
+}

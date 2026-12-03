@@ -1,0 +1,59 @@
+# cargo-deny configuration for OwO Speak (OwO-Workshop/owo-speak)
+# Enforces zero-network core runtime guarantees (.owo-spec/policies/security.md §1)
+# and OSI-permissive licensing across all workspace crates.
+
+[graph]
+targets = ["aarch64-apple-darwin"]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+# Zero-network enforcement for all core runtime crates (owo-core and future
+# core crates: owo-audio, owo-asr, owo-llm, owo-dictation, owo-store,
+# owo-macos, owo-ui, owo-core-xpc).
+# When the isolated zero-TCC downloader `owo-fetch` (SPEAK-08) is added, only
+# its single audited TLS 1.3 client crate may be scoped via `wrappers = ["owo-fetch"]`
+# (or excluded at the fetch-crate boundary) without weakening core bans.
+deny = [
+    { crate = "reqwest", reason = "zero-network core runtime policy: HTTP clients are banned in core crates" },
+    { crate = "hyper", reason = "zero-network core runtime policy: HTTP engines are banned in core crates" },
+    { crate = "ureq", reason = "zero-network core runtime policy: HTTP clients are banned in core crates" },
+    { crate = "curl", reason = "zero-network core runtime policy: libcurl bindings are banned in core crates" },
+    { crate = "curl-sys", reason = "zero-network core runtime policy: libcurl bindings are banned in core crates" },
+    { crate = "socket2", reason = "zero-network core runtime policy: raw network sockets are banned in core crates" },
+    { crate = "tokio-rustls", reason = "zero-network core runtime policy: TLS network stacks are banned in core crates" },
+    { crate = "rustls", reason = "zero-network core runtime policy: TLS network stacks are banned in core crates" },
+    { crate = "native-tls", reason = "zero-network core runtime policy: TLS network stacks are banned in core crates" },
+    { crate = "openssl-sys", reason = "zero-network core runtime policy: OpenSSL bindings are banned in core crates" },
+    { crate = "h2", reason = "zero-network core runtime policy: HTTP/2 stacks are banned in core crates" },
+    { crate = "quinn", reason = "zero-network core runtime policy: QUIC network stacks are banned in core crates" },
+    { crate = "tungstenite", reason = "zero-network core runtime policy: WebSocket stacks are banned in core crates" },
+    { crate = "surf", reason = "zero-network core runtime policy: HTTP clients are banned in core crates" },
+    { crate = "isahc", reason = "zero-network core runtime policy: HTTP clients are banned in core crates" },
+    { crate = "attohttpc", reason = "zero-network core runtime policy: HTTP clients are banned in core crates" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
