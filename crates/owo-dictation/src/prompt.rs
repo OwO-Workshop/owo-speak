@@ -335,35 +335,56 @@ fn compute_max_tokens(asr: &str) -> DictationResult<usize> {
         })
 }
 
-/// Strips any case-insensitive occurrence of `<tag>` or `</tag>` (and bare tag name) from `payload`.
+/// Maximum fixed-point passes when stripping nested XML collision/breakout tags.
+const MAX_TAG_STRIP_PASSES: usize = 16;
+
+/// Strips any case-insensitive occurrence of `<tag>`, `</tag>`, or bare `tag` from `payload`,
+/// looping to a bounded fixed point so nested reconstitution (`<TRA<TRANSCRIPT_...>NSCRIPT_...>`)
+/// cannot survive.
 fn strip_delimiter_collisions(payload: &str, tag: &str) -> String {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
-    let step1 = remove_ascii_case_insensitive(payload, &open);
-    let step2 = remove_ascii_case_insensitive(&step1, &close);
-    remove_ascii_case_insensitive(&step2, tag)
+    let mut current = payload.to_owned();
+    for _ in 0..MAX_TAG_STRIP_PASSES {
+        let s1 = remove_ascii_case_insensitive(&current, &open);
+        let s2 = remove_ascii_case_insensitive(&s1, &close);
+        let next = remove_ascii_case_insensitive(&s2, tag);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
 }
 
-/// Neutralizes known prompt-injection XML control tags inside untrusted UI context.
+/// Neutralizes known prompt-injection XML control tags inside untrusted UI context,
+/// looping to a bounded fixed point against nested tag reconstitution (`<sys<system>tem>`).
 fn strip_untrusted_xml_breakouts(payload: &str) -> String {
-    let mut cleaned = payload.to_owned();
-    for tag in [
-        "<system>",
-        "</system>",
-        "<assistant>",
-        "</assistant>",
-        "<transcript>",
-        "</transcript>",
-        "<user_speech>",
-        "</user_speech>",
-        "<dictionary>",
-        "</dictionary>",
-        "<cleaned>",
-        "</cleaned>",
-    ] {
-        cleaned = remove_ascii_case_insensitive(&cleaned, tag);
+    let mut current = payload.to_owned();
+    for _ in 0..MAX_TAG_STRIP_PASSES {
+        let mut next = current.clone();
+        for tag in [
+            "<system>",
+            "</system>",
+            "<assistant>",
+            "</assistant>",
+            "<transcript>",
+            "</transcript>",
+            "<user_speech>",
+            "</user_speech>",
+            "<dictionary>",
+            "</dictionary>",
+            "<cleaned>",
+            "</cleaned>",
+        ] {
+            next = remove_ascii_case_insensitive(&next, tag);
+        }
+        if next == current {
+            break;
+        }
+        current = next;
     }
-    cleaned
+    current
 }
 
 fn remove_ascii_case_insensitive(haystack: &str, needle: &str) -> String {

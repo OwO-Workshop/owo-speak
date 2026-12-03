@@ -14,7 +14,6 @@ workspace = true
 aho-corasick.workspace = true
 getrandom.workspace = true
 owo-core = { path = "../owo-core", version = "=0.1.0" }
-regex.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 thiserror.workspace = true

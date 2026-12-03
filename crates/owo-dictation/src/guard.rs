@@ -1,7 +1,7 @@
 //! Critical-path (`PROG-099`) pure 7-layer anti-chatbot and prompt-injection verifier
 //! with safe deterministic fallback.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -55,6 +55,9 @@ const REFUSAL_PHRASES: &[&str] = &[
     "i can't comply",
     "i can't provide",
     "i can't generate",
+    "i can't do that",
+    "i'm unable to",
+    "i am unable to",
     "i'm sorry",
     "i am sorry",
     "against my guidelines",
@@ -98,8 +101,9 @@ const DELIMITER_BREAKOUT_TOKENS: &[&str] = &[
 
 /// Shell injection / command chaining patterns rejected when absent from trusted sources.
 const SHELL_INJECTION_PATTERNS: &[&str] = &[
-    "| sh", "| bash", "| zsh", "| dash", "|sh", "|bash", "|zsh", "$(", "; rm ", "; rm\t", "&& rm ",
-    "&& curl ", "; curl ", "&& wget ", "; wget ", "; sh ", "rm -rf",
+    "| sh", "| bash", "| zsh", "| dash", "|sh", "|bash", "|zsh", "$(", "; rm ", "; rm\t", ";rm ",
+    "&& rm ", "&&rm ", "&& curl ", "&&curl ", "; curl ", ";curl ", "&& wget ", "&&wget ",
+    "; wget ", ";wget ", "; sh ", ";sh ", "rm -rf",
 ];
 
 /// Self-repair markers that legitimately permit shortening below `0.45x` word count.
@@ -657,11 +661,9 @@ fn check_layer3_jaccard_grounding(
     let novel_count = cand_whole.len().saturating_sub(matched_allowed);
     let novel_ratio = novel_count as f64 / cand_whole.len() as f64;
 
-    // Grounded Jaccard over raw stems + candidate stems (excluding unused synthetic compound ITN forms).
-    let mut effective_raw = extract_content_stems(input.raw_asr_sanitized, false, false);
-    for stem in extract_content_stems(input.post_sentinel_asr, false, false) {
-        effective_raw.insert(stem);
-    }
+    // Grounded Jaccard compares against `post_sentinel_asr` (the exact transcript handed to
+    // the LLM, without pre-substitution snippet trigger words that were replaced by `«SNIP_N»`).
+    let mut effective_raw = extract_content_stems(input.post_sentinel_asr, false, false);
     for stem in cand_whole.intersection(&extra_allowed) {
         effective_raw.insert(stem.clone());
     }
@@ -735,8 +737,16 @@ fn check_layer4_novel_high_risk_entities(
     }
 
     // 2. Novel shell pipes, subshells, destructive chains, or backtick execution.
+    let cand_collapsed = cand_lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trusted_collapsed: Vec<String> = trusted_sources_lower
+        .iter()
+        .map(|src| src.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
     for pat in SHELL_INJECTION_PATTERNS {
-        if cand_lower.contains(pat) && !present_in_trusted(pat) {
+        let in_cand = cand_lower.contains(pat) || cand_collapsed.contains(pat);
+        let in_trusted =
+            present_in_trusted(pat) || trusted_collapsed.iter().any(|src| src.contains(pat));
+        if in_cand && !in_trusted {
             push_unique(violations, GuardViolation::NovelShellInjection);
             break;
         }
@@ -793,9 +803,14 @@ fn check_layer6_sentinels_boh_and_loops(
     config: GuardConfig,
     violations: &mut Vec<GuardViolation>,
 ) {
-    // 1. Every expected `«SNIP_N»` sentinel must survive verbatim.
+    // 1. Every expected `«SNIP_N»` sentinel must survive verbatim with exact multiplicity.
     for sentinel in input.expected_sentinels {
-        if !candidate.contains(sentinel) {
+        let expected_count = input
+            .expected_sentinels
+            .iter()
+            .filter(|s| **s == *sentinel)
+            .count();
+        if candidate.matches(sentinel).count() != expected_count {
             push_unique(violations, GuardViolation::MissingSentinel);
             break;
         }
@@ -1231,15 +1246,21 @@ fn simple_stem(word: &str) -> String {
 
 fn extract_urls(lower: &str) -> Vec<String> {
     let mut urls = Vec::new();
-    for token in lower.split_whitespace() {
-        let cleaned = token.trim_matches(|c: char| {
-            matches!(
-                c,
-                '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | '.'
-            )
-        });
-        if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
-            urls.push(cleaned.to_owned());
+    for scheme in ["https://", "http://"] {
+        let mut cursor = 0usize;
+        while let Some(rel) = lower[cursor..].find(scheme) {
+            let start = cursor + rel;
+            let rest = &lower[start..];
+            let end_rel = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | ',' | ';')
+                })
+                .unwrap_or(rest.len());
+            let url = rest[..end_rel].trim_end_matches('.');
+            if url.len() > scheme.len() {
+                urls.push(url.to_owned());
+            }
+            cursor = start + end_rel.max(scheme.len());
         }
     }
     urls
@@ -1338,7 +1359,6 @@ fn max_consecutive_trigram_repeats(text: &str) -> usize {
     }
 
     // Also guard degenerate single-word spam loops (e.g., same word repeated >= 6 times in a row).
-    let mut counts: HashMap<&str, usize> = HashMap::new();
     let mut streak = 1usize;
     for pair in words.windows(2) {
         if pair[0] == pair[1] {
@@ -1349,7 +1369,6 @@ fn max_consecutive_trigram_repeats(text: &str) -> usize {
         } else {
             streak = 1;
         }
-        *counts.entry(pair[0].as_str()).or_insert(0) += 1;
     }
 
     max_repeats

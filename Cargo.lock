@@ -264,7 +264,6 @@ dependencies = [
  "aho-corasick",
  "getrandom",
  "owo-core",
- "regex",
  "secrecy",
  "serde",
  "thiserror",

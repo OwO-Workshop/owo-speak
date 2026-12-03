@@ -7,7 +7,7 @@ use owo_core::DictionaryEntry;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DictationError, DictationResult};
-use crate::prompt::sanitize_dictionary_term;
+use crate::prompt::{sanitize_dictionary_term, strip_invisible_and_control};
 
 /// Default maximum number of retrieved candidates injected into the user turn.
 pub const DEFAULT_MAX_PHONETIC_CANDIDATES: usize = 12;
@@ -270,10 +270,11 @@ impl PhoneticIndex {
     }
 
     fn insert_entry(&mut self, entry: PhoneticEntry) {
-        if is_poisoned_dictionary_entry(&entry.canonical) {
+        let stripped_canonical = strip_invisible_and_control(&entry.canonical);
+        if is_poisoned_dictionary_entry(&stripped_canonical) {
             return;
         }
-        let sanitized_canonical = sanitize_dictionary_term(&entry.canonical);
+        let sanitized_canonical = sanitize_dictionary_term(&stripped_canonical);
         if sanitized_canonical.is_empty() {
             return;
         }
@@ -296,8 +297,9 @@ impl PhoneticIndex {
             raw_keys.push(decomp);
         }
         for alias in &entry.aliases {
-            if !is_poisoned_dictionary_entry(alias) {
-                let clean_alias = sanitize_dictionary_term(alias);
+            let stripped_alias = strip_invisible_and_control(alias);
+            if !is_poisoned_dictionary_entry(&stripped_alias) {
+                let clean_alias = sanitize_dictionary_term(&stripped_alias);
                 let norm = normalize_surface(&clean_alias);
                 if !norm.is_empty() {
                     raw_keys.push(norm);
@@ -778,14 +780,12 @@ pub fn double_metaphone(word: &str) -> (String, String) {
 
     let at = |pos: usize| -> Option<char> { upper.get(pos).copied() };
     let starts_with_at = |pos: usize, pat: &str| -> bool {
-        let p_chars: Vec<char> = pat.chars().collect();
-        if pos + p_chars.len() > len {
+        if pos + pat.len() > len {
             return false;
         }
-        p_chars
-            .iter()
+        pat.bytes()
             .enumerate()
-            .all(|(k, &ch)| upper[pos + k] == ch)
+            .all(|(k, b)| upper[pos + k] == char::from(b))
     };
 
     // Silent leading consonant clusters (`GN`, `KN`, `PN`, `WR`, `PS`).

@@ -49,15 +49,6 @@ pub enum DictationError {
         message: String,
     },
 
-    /// Compiling an internal regular expression failed.
-    #[error("failed to compile regex `{name}`: {message}")]
-    RegexCompile {
-        /// Static identifier of the regex.
-        name: &'static str,
-        /// Underlying regex error message.
-        message: String,
-    },
-
     /// OS CSPRNG (`getrandom`) failed while generating per-request spotlighting delimiters.
     #[error("random delimiter generation failed (os_error: {os_error:?})")]
     RandomnessFailed {
