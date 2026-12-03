@@ -423,20 +423,12 @@ fn hex_lower(bytes: &[u8]) -> String {
 fn is_forbidden_invisible_or_control(ch: char) -> bool {
     let code = ch as u32;
     // Unicode Tags block (U+E0000..=U+E007F) used for invisible prompt injection.
-    if (0xE0000..=0xE007F).contains(&code) {
-        return true;
-    }
-    // Zero-width characters (ZWSP, ZWNJ, ZWJ, WORD JOINER, BOM).
-    if matches!(code, 0x200B..=0x200D | 0x2060 | 0xFEFF) {
-        return true;
-    }
-    // Bidirectional override/isolate control characters.
-    if matches!(code, 0x202A..=0x202E | 0x2066..=0x2069) {
-        return true;
-    }
-    // C0 controls (except `\n` and `\t`), DEL, and C1 controls.
-    if (code <= 0x1F && !matches!(ch, '\n' | '\t')) || (0x7F..=0x9F).contains(&code) {
-        return true;
-    }
-    false
+    (0xE0000..=0xE007F).contains(&code)
+        // Zero-width characters (ZWSP, ZWNJ, ZWJ, WORD JOINER, BOM).
+        || matches!(code, 0x200B..=0x200D | 0x2060 | 0xFEFF)
+        // Bidirectional override/isolate control characters.
+        || matches!(code, 0x202A..=0x202E | 0x2066..=0x2069)
+        // C0 controls (except `\n` and `\t`), DEL, and C1 controls.
+        || (code <= 0x1F && !matches!(ch, '\n' | '\t'))
+        || (0x7F..=0x9F).contains(&code)
 }

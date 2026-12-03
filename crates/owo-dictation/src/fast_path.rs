@@ -266,15 +266,11 @@ fn requires_structural_profile_transform(
 ) -> bool {
     match profile {
         AppProfile::EmailBody => {
-            if !trimmed.contains("\n\n")
+            !trimmed.contains("\n\n")
                 && words
                     .first()
                     .is_some_and(|w| EMAIL_GREETING_LEADS.contains(&w.as_str()))
                 && words.len() > 3
-            {
-                return true;
-            }
-            false
         }
         AppProfile::NotesDocs => {
             let has_first = contains_any_phrase(joined, &["first"]);
