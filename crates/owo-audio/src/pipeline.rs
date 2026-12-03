@@ -9,8 +9,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::auhal::{CaptureFactory, CaptureStream, GrantedHardwareFormat};
 use crate::config::{AudioConfig, CaptureMode, TARGET_SAMPLE_RATE_HZ};
 use crate::device::{
-    AudioDeviceInfo, AudioHardwareBackend, DeviceSelection, RouteEvent, RouteEventBus,
-    select_input_device,
+    AudioHardwareBackend, DeviceSelection, RouteEvent, RouteEventBus, select_input_device,
 };
 use crate::dsp::{AudioResampler, HighPassBiquad};
 use crate::error::AudioResult;
@@ -126,16 +125,24 @@ impl DspWorker {
 
         let chunk_start_host_time = match anchor {
             Some(anc) => {
-                // Interpolate from the anchor's sample index to this drained chunk's start.
+                // Interpolate signed offset from the anchor's sample index to this chunk's start.
                 let chunk_start_idx = self
                     .consumer
                     .consumed_samples()
                     .saturating_sub(drained as u64);
-                let delta_samples = chunk_start_idx.saturating_sub(anc.sample_index);
-                let delta_ticks = self
-                    .timebase
-                    .samples_to_ticks(delta_samples, self.input_sample_rate_hz)?;
-                anc.host_time.saturating_add(delta_ticks)
+                if chunk_start_idx >= anc.sample_index {
+                    let delta_samples = chunk_start_idx - anc.sample_index;
+                    let delta_ticks = self
+                        .timebase
+                        .samples_to_ticks(delta_samples, self.input_sample_rate_hz)?;
+                    anc.host_time.saturating_add(delta_ticks)
+                } else {
+                    let delta_samples = anc.sample_index - chunk_start_idx;
+                    let delta_ticks = self
+                        .timebase
+                        .samples_to_ticks(delta_samples, self.input_sample_rate_hz)?;
+                    anc.host_time.saturating_sub(delta_ticks)
+                }
             }
             None => self.last_host_time,
         };
@@ -431,18 +438,13 @@ impl<H: AudioHardwareBackend, F: CaptureFactory> Drop for AudioSupervisor<H, F> 
     }
 }
 
-/// Convenience helper checking whether `device` runs on the 48 kHz `vDSP_desamp` fast path.
-pub const fn uses_fast_path_48k(device: &AudioDeviceInfo) -> bool {
-    device.nominal_sample_rate_hz == crate::config::FAST_PATH_INPUT_RATE_HZ
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::device::{DeviceSelectionReason, TransportType};
+    use crate::device::{AudioDeviceInfo, DeviceSelectionReason, TransportType};
     use crate::error::AudioError;
     use crate::preroll::AudioTransferProducer;
     use crate::vad::{EarshotVad, EnergySpectralVad};
@@ -806,6 +808,34 @@ mod tests {
         let report = worker.poll_once()?;
         assert_eq!(report.input_samples_drained, 300);
         assert_eq!(report.output_samples_16k, 100);
+        Ok(())
+    }
+
+    #[test]
+    fn batched_multi_callback_drain_interpolates_host_time_backwards_accurately() -> AudioResult<()>
+    {
+        let tb = HostTimeBase::NANOS_1TO1;
+        let (mut tx, rx) = AudioTransferRing::channel(4_096);
+        let (meter_tx, _meter_rx) = MeterRing::channel(16);
+        let mut worker =
+            DspWorker::with_timebase(rx, 48_000, Box::new(EnergySpectralVad::new()), meter_tx, tb)?;
+
+        // Push 3 consecutive 480-sample (10 ms @ 48 kHz) callbacks BEFORE polling once so
+        // `pop_chunk` drains all 1440 samples with the latest anchor at sample_index = 960.
+        let t0: u64 = 100_000_000;
+        let step_ns = tb.samples_to_ticks(480, 48_000)?; // 10_000_000 ns
+        tx.push_chunk(&[0.0_f32; 480], t0);
+        tx.push_chunk(&[0.0_f32; 480], t0 + step_ns);
+        tx.push_chunk(&[0.0_f32; 480], t0 + 2 * step_ns);
+
+        let report = worker.poll_once()?;
+        assert_eq!(report.input_samples_drained, 1_440);
+        assert_eq!(report.output_samples_16k, 480); // 30 ms @ 16 kHz
+
+        // Pre-roll snapshot of all 30 ms must start at `t0`, NOT shifted forward to `t0 + 20 ms`.
+        let snap = worker.snapshot_preroll(30)?;
+        assert_eq!(snap.samples.len(), 480);
+        assert_eq!(snap.start_host_time, t0);
         Ok(())
     }
 }

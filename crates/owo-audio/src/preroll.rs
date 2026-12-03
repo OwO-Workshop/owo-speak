@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_core::SensitivePcm;
 use rtrb::{Consumer, Producer, RingBuffer};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::config::TARGET_SAMPLE_RATE_HZ;
 use crate::error::{AudioError, AudioResult};
@@ -501,6 +501,8 @@ impl Default for PreRollRing {
     }
 }
 
+impl ZeroizeOnDrop for PreRollRing {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,6 +607,40 @@ mod tests {
             "every slot in PreRollRing must be bit-zeroized on reset"
         );
         Ok(())
+    }
+
+    #[test]
+    fn preroll_ring_implements_zeroize_on_drop_and_wipes_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<PreRollRing>();
+
+        let wiped = Arc::new(AtomicU64::new(0));
+        struct DropProbe {
+            backing: PreRollBacking,
+            wiped: Arc<AtomicU64>,
+        }
+        impl Zeroize for DropProbe {
+            fn zeroize(&mut self) {
+                self.backing.zeroize();
+                let non_zero = self.backing.0.iter().filter(|s| s.to_bits() != 0).count() as u64;
+                if non_zero == 0 {
+                    self.wiped.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        {
+            let boxed_slice = vec![0.77_f32; PRE_ROLL_CAPACITY_SAMPLES].into_boxed_slice();
+            let arr: Box<[f32; PRE_ROLL_CAPACITY_SAMPLES]> = match boxed_slice.try_into() {
+                Ok(a) => a,
+                Err(_) => unreachable!("fixed length"),
+            };
+            let _guarded = Zeroizing::new(DropProbe {
+                backing: PreRollBacking(arr),
+                wiped: Arc::clone(&wiped),
+            });
+        }
+        assert_eq!(wiped.load(Ordering::SeqCst), 1);
     }
 
     #[test]

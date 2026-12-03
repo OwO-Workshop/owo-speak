@@ -5,6 +5,7 @@
 //! Explicitly guarantees `kAudioUnitSubType_VoiceProcessingIO` is never instantiated so
 //! macOS never ducks system audio, colors speech spectra, or forces AirPods out of A2DP.
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::NonNull;
@@ -135,15 +136,22 @@ impl CaptureFactory for AuhalCaptureFactory {
     }
 }
 
-/// Hard-RT IOProc context owned exclusively by [`AuhalStream`] on the heap.
-///
-/// Accessed by the CoreAudio RT callback strictly between `AudioOutputUnitStart` and
-/// `AudioOutputUnitStop`. Zero heap allocations, zero locks, and zero logging occur inside
-/// [`auhal_input_callback`].
-struct IoProcContext {
-    unit: AudioUnit,
+/// RT-thread-exclusive mutable state accessed only by CoreAudio's single IOProc thread
+/// while the AUHAL unit is running, and reclaimed on the supervisor thread strictly after
+/// `AudioOutputUnitStop` + `AudioComponentInstanceDispose`.
+struct IoProcRtState {
     producer: AudioTransferProducer,
     scratch: Zeroizing<Box<[f32]>>,
+}
+
+/// Hard-RT IOProc context owned via raw pointer (`Box::into_raw` / `Box::from_raw`) by
+/// [`AuhalStream`] to avoid `Box` `noalias` retagging while CoreAudio's RT thread holds
+/// `inputProcRefCon`.
+///
+/// Zero heap allocations, zero locks, and zero logging occur inside [`auhal_input_callback`].
+struct IoProcContext {
+    unit: AudioUnit,
+    rt: UnsafeCell<IoProcRtState>,
     synthesized_host_times: AtomicU64,
     render_errors: AtomicU64,
     stopped: AtomicBool,
@@ -287,15 +295,20 @@ unsafe extern "C-unwind" fn auhal_input_callback(
     in_number_frames: u32,
     _io_data: *mut AudioBufferList,
 ) -> i32 {
-    // SAFETY: `in_ref_con` points to the pinned heap `IoProcContext` owned by `AuhalStream`
-    // and exclusively accessed by CoreAudio's single RT IOProc thread while the unit is running.
-    let ctx = unsafe { &mut *(in_ref_con.as_ptr() as *mut IoProcContext) };
+    // SAFETY: `in_ref_con` points to the heap-allocated `IoProcContext` owned via raw pointer by
+    // `AuhalStream` until strictly after `AudioOutputUnitStop` + `AudioComponentInstanceDispose`.
+    // Using a shared `&IoProcContext` avoids aliasing with main-thread atomic reads/writes.
+    let ctx = unsafe { &*(in_ref_con.as_ptr() as *const IoProcContext) };
     if ctx.stopped.load(Ordering::Acquire) {
         return AUDIO_NO_ERROR;
     }
 
+    // SAFETY: CoreAudio invokes the IOProc serially on a single RT thread while started, and the
+    // supervisor thread never touches `ctx.rt` until after `AudioOutputUnitStop` returns.
+    let rt = unsafe { &mut *ctx.rt.get() };
+
     let frames = in_number_frames as usize;
-    if frames == 0 || frames > ctx.scratch.len() {
+    if frames == 0 || frames > rt.scratch.len() {
         ctx.render_errors.fetch_add(1, Ordering::Relaxed);
         return AUDIO_NO_ERROR;
     }
@@ -313,14 +326,14 @@ unsafe extern "C-unwind" fn auhal_input_callback(
         mBuffers: [AudioBuffer {
             mNumberChannels: 1,
             mDataByteSize: byte_len,
-            mData: ctx.scratch.as_mut_ptr().cast::<c_void>(),
+            mData: rt.scratch.as_mut_ptr().cast::<c_void>(),
         }],
     };
 
     // SAFETY:
     // - `ctx.unit` is the initialized, started AUHAL AudioUnit.
     // - `buffer_list` describes one valid writable `f32` buffer of `byte_len` bytes inside
-    //   `ctx.scratch` (`frames <= ctx.scratch.len()`).
+    //   `rt.scratch` (`frames <= rt.scratch.len()`).
     // - `io_action_flags` and `in_time_stamp` are the non-null pointers provided by CoreAudio.
     let status = unsafe {
         AudioUnitRender(
@@ -347,7 +360,7 @@ unsafe extern "C-unwind" fn auhal_input_callback(
         ctx.synthesized_host_times.fetch_add(1, Ordering::Relaxed);
     }
 
-    ctx.producer.push_chunk(&ctx.scratch[..frames], host_time);
+    rt.producer.push_chunk(&rt.scratch[..frames], host_time);
     AUDIO_NO_ERROR
 }
 
@@ -358,9 +371,11 @@ pub struct AuhalStream {
     running: bool,
     granted: GrantedHardwareFormat,
     listeners: Option<RouteListenerGuard>,
-    // Dropped strictly AFTER `AudioOutputUnitStop` + `AudioComponentInstanceDispose` so the
-    // RT thread can never touch freed memory or drop the last `Arc`.
-    io_ctx: Box<IoProcContext>,
+    // Raw pointer from `Box::into_raw`; reclaimed via `Box::from_raw` strictly AFTER
+    // `AudioOutputUnitStop` + `AudioComponentInstanceDispose` so moving `AuhalStream`
+    // never retags unique `Box` ownership while the RT thread is active.
+    io_ctx: *mut IoProcContext,
+    final_synthesized_host_times: u64,
 }
 
 // SAFETY: `AuhalStream` owns its `AudioUnit` exclusively and controls lifecycle transitions
@@ -406,17 +421,16 @@ impl AuhalStream {
         }
 
         // Wrap `unit` in an incomplete `AuhalStream` immediately so any error path cleans up
-        // via ordered Drop teardown without leaking the AudioUnit.
+        // via ordered Drop teardown without leaking the AudioUnit or `io_ctx`.
         let scratch =
             Zeroizing::new(vec![0.0_f32; config.max_frames_per_slice as usize].into_boxed_slice());
-        let io_ctx = Box::new(IoProcContext {
+        let io_ctx = Box::into_raw(Box::new(IoProcContext {
             unit,
-            producer,
-            scratch,
+            rt: UnsafeCell::new(IoProcRtState { producer, scratch }),
             synthesized_host_times: AtomicU64::new(0),
             render_errors: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
-        });
+        }));
 
         let mut stream = Self {
             unit: Some(unit),
@@ -432,6 +446,7 @@ impl AuhalStream {
             },
             listeners: None,
             io_ctx,
+            final_synthesized_host_times: 0,
         };
 
         // 3. Enable input on bus 1, disable output on bus 0.
@@ -521,7 +536,7 @@ impl AuhalStream {
         // 8. Register hard-RT input callback pointing to the heap-stable `io_ctx`.
         let cb = AURenderCallbackStruct {
             inputProc: Some(auhal_input_callback),
-            inputProcRefCon: (&raw mut *stream.io_ctx).cast::<c_void>(),
+            inputProcRefCon: stream.io_ctx.cast::<c_void>(),
         };
         set_unit_property(
             unit,
@@ -566,8 +581,14 @@ impl AuhalStream {
 
         let mut first_err: Option<AudioError> = None;
 
-        // 2. Stop AUHAL before uninitializing/disposing or touching `io_ctx`.
-        self.io_ctx.stopped.store(true, Ordering::Release);
+        // 2. Signal stop via shared atomic ref before stopping and disposing the AudioUnit.
+        if !self.io_ctx.is_null() {
+            // SAFETY: `self.io_ctx` remains alive until step 3 below; shared access to `stopped`
+            // does not alias the RT thread's exclusive `rt` `UnsafeCell`.
+            unsafe {
+                (*self.io_ctx).stopped.store(true, Ordering::Release);
+            }
+        }
         if let Some(unit) = self.unit.take() {
             if self.running {
                 // SAFETY: `unit` is a valid started AUHAL AudioUnit.
@@ -592,7 +613,7 @@ impl AuhalStream {
                 }
             }
             // SAFETY: `unit` is stopped and uninitialized; disposing releases CoreAudio resources
-            // synchronously before `io_ctx` (and its `rtrb` producer / scratch buffer) drops.
+            // synchronously before `io_ctx` (and its `rtrb` producer / scratch buffer) is reclaimed.
             let dispose_status = unsafe { AudioComponentInstanceDispose(unit) };
             if dispose_status != AUDIO_NO_ERROR && first_err.is_none() {
                 first_err = Some(AudioError::CoreAudio {
@@ -602,8 +623,16 @@ impl AuhalStream {
             }
         }
 
-        // 3. Zeroize the IOProc PCM scratch buffer now that the RT thread is guaranteed stopped.
-        self.io_ctx.scratch.zeroize();
+        // 3. Reclaim and zeroize `io_ctx` strictly after the RT thread is guaranteed stopped.
+        if !self.io_ctx.is_null() {
+            let ptr = std::mem::replace(&mut self.io_ctx, std::ptr::null_mut());
+            // SAFETY: `ptr` was created with `Box::into_raw`, CoreAudio's RT thread has been
+            // synchronously stopped and disposed above, and `self.io_ctx` is now null so this
+            // reclamation executes at most once.
+            let mut ctx = unsafe { Box::from_raw(ptr) };
+            self.final_synthesized_host_times = ctx.synthesized_host_times.load(Ordering::Relaxed);
+            ctx.rt.get_mut().scratch.zeroize();
+        }
 
         match first_err {
             Some(err) => Err(err),
@@ -618,7 +647,17 @@ impl CaptureStream for AuhalStream {
     }
 
     fn synthesized_host_time_count(&self) -> u64 {
-        self.io_ctx.synthesized_host_times.load(Ordering::Relaxed)
+        if self.io_ctx.is_null() {
+            self.final_synthesized_host_times
+        } else {
+            // SAFETY: `self.io_ctx` is non-null and live while `self` is borrowed; shared atomic
+            // load does not alias the RT thread's `rt` `UnsafeCell`.
+            unsafe {
+                (*self.io_ctx)
+                    .synthesized_host_times
+                    .load(Ordering::Relaxed)
+            }
+        }
     }
 
     fn stop(&mut self) -> AudioResult<()> {
@@ -644,7 +683,10 @@ fn negotiate_buffer_frame_size(
     };
     let mut desired = requested.as_u32();
     // SAFETY: `address` and `desired` are valid stack locals matching `u32` property schema.
-    let set_status = unsafe {
+    // Some virtual/locked devices expose a read-only buffer frame size; we always verify
+    // the actual granted frame size below via `AudioObjectGetPropertyData` and fail closed
+    // if querying fails or returns a frame size outside `1..=max_frames_per_slice`.
+    let _set_status = unsafe {
         AudioObjectSetPropertyData(
             device_id,
             NonNull::from(&address),
@@ -654,12 +696,6 @@ fn negotiate_buffer_frame_size(
             NonNull::from(&mut desired).cast::<c_void>(),
         )
     };
-    if set_status != AUDIO_NO_ERROR {
-        return Err(AudioError::CoreAudio {
-            operation: "AudioObjectSetPropertyData(BufferFrameSize)",
-            status: set_status,
-        });
-    }
 
     let mut granted: u32 = 0;
     let mut size = size_of::<u32>() as u32;

@@ -113,8 +113,8 @@ impl MeterAnalyzer {
 
     /// Analyzes a 16 kHz mono frame using `vDSP_rmsqv` + `vDSP_maxmgv` + 8-band Goertzel envelopes.
     pub fn analyze(&mut self, samples: &[f32], host_time: u64, is_speech: bool) -> MeterFrame {
-        let raw_rms = rms_vdsp(samples).clamp(0.0, 1.0);
-        let peak = peak_magnitude_vdsp(samples).clamp(0.0, 1.0);
+        let raw_rms = clamp_unit(rms_vdsp(samples));
+        let peak = clamp_unit(peak_magnitude_vdsp(samples));
 
         self.smoothed_rms = smooth_envelope(self.smoothed_rms, raw_rms);
 
@@ -130,8 +130,8 @@ impl MeterAnalyzer {
                 }
                 let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
                 // Convert Goertzel magnitude to perceptual 0..=1 bar height (soft-compressed).
-                let mag = (power.sqrt() * 2.0 / norm).clamp(0.0, 1.0);
-                let boosted = (mag * 3.0).sqrt().clamp(0.0, 1.0);
+                let mag = clamp_unit(power.sqrt() * 2.0 / norm);
+                let boosted = clamp_unit((mag * 3.0).sqrt());
                 self.smoothed_bands[idx] = smooth_envelope(self.smoothed_bands[idx], boosted);
             }
         } else {
@@ -163,13 +163,22 @@ impl Default for MeterAnalyzer {
 }
 
 #[inline]
+fn clamp_unit(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
 fn smooth_envelope(prev: f32, next: f32) -> f32 {
     let alpha = if next >= prev {
         METER_ATTACK_ALPHA
     } else {
         METER_RELEASE_ALPHA
     };
-    (alpha * next + (1.0 - alpha) * prev).clamp(0.0, 1.0)
+    clamp_unit(alpha * next + (1.0 - alpha) * prev)
 }
 
 /// Lock-free telemetry counters for the 120 Hz HUD meter ring.

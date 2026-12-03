@@ -52,7 +52,6 @@ pub use meter::{
 };
 pub use pipeline::{
     ActivePipelineSession, AudioSupervisor, DspStepReport, DspWorker, RouteHandlingOutcome,
-    uses_fast_path_48k,
 };
 pub use preroll::{
     AudioTransferConsumer, AudioTransferProducer, AudioTransferRing, HostTimeAnchor, HostTimeBase,
