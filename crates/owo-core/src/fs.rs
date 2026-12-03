@@ -1,0 +1,641 @@
+//! Fail-closed filesystem primitives for OwO Speak.
+
+use std::ffi::{CString, OsStr};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Component, Path, PathBuf};
+
+use crate::crypto::fill_random;
+use crate::domain::{ASCII_CONTROL_MAX, ASCII_DEL};
+use crate::error::{OwoError, OwoResult};
+
+/// Required POSIX mode for all private OwO Speak directories (`rwx------`).
+pub const PRIVATE_DIR_MODE: u32 = 0o700;
+/// Required POSIX mode for all private OwO Speak files and sockets (`rw-------`).
+pub const PRIVATE_FILE_MODE: u32 = 0o600;
+/// Full 12-bit POSIX permission mask (`setuid`/`setgid`/`sticky` + `rwx` for user/group/other).
+const POSIX_MODE_MASK: u32 = 0o7777;
+/// Bitmask detecting forbidden group- or world-writable directory permissions (`----w--w-`).
+const FORBIDDEN_GROUP_WORLD_WRITE_MASK: u32 = 0o022;
+/// Bitmask detecting any group, world, or special (`setuid`/`setgid`/`sticky`) mode bits on files.
+const FORBIDDEN_PRIVATE_FILE_BITS: u32 = 0o7077;
+/// Random byte count used for unguessable staging temp filenames (128 bits = 32 hex chars).
+const TEMP_TOKEN_BYTES: usize = 16;
+/// Initial pre-allocation ceiling (64 KiB) for bounded reads to avoid sparse-file OOM spikes.
+const INITIAL_READ_CAPACITY_CAP: usize = 64 * 1024;
+
+/// RAII drop guard that removes an uncommitted staging file from disk.
+#[derive(Debug)]
+struct TempPathGuard(Option<PathBuf>);
+
+impl TempPathGuard {
+    fn path(&self) -> Option<&Path> {
+        self.0.as_deref()
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// RAII staging file created at `0600` inside an owned `0700` directory.
+/// Dropping before [`StagedPrivateFile::commit`] closes the handle and removes the temp file
+/// so interrupted or failed writes never leave stale artifacts behind.
+#[derive(Debug)]
+pub struct StagedPrivateFile {
+    dir: PathBuf,
+    // Declared before `guard` so Rust drops `file` (closing the fd) before `guard` unlinks it.
+    file: File,
+    guard: TempPathGuard,
+}
+
+impl StagedPrivateFile {
+    /// Creates a new uniquely named `0600` temp file inside `dir` (never `/tmp`).
+    pub fn create(dir: &Path) -> OwoResult<Self> {
+        let canonical_dir = ensure_private_dir(dir)?;
+        let token = generate_random_hex_token()?;
+        let temp_path = canonical_dir.join(format!(".owo-tmp-{token}"));
+
+        // Create exclusively with `O_NOFOLLOW` and mode `0600` inside the owned `0700` dir
+        // so symlink races and predictable `/tmp` attacks are impossible.
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(PRIVATE_FILE_MODE)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp_path)
+            .map_err(|source| OwoError::Io {
+                context: "create staged private temp file",
+                source,
+            })?;
+
+        // Arm the RAII cleanup guard immediately after `open` so a `set_permissions` failure
+        // cannot leak the newly created temp file.
+        let staged = Self {
+            dir: canonical_dir,
+            file,
+            guard: TempPathGuard(Some(temp_path)),
+        };
+
+        // Explicitly enforce `0600` via `fchmod` on the open fd regardless of process umask.
+        staged
+            .file
+            .set_permissions(Permissions::from_mode(PRIVATE_FILE_MODE))
+            .map_err(|source| OwoError::Io {
+                context: "set 0600 permissions on staged temp file",
+                source,
+            })?;
+
+        Ok(staged)
+    }
+
+    /// Returns the temporary file path while still staged.
+    pub fn temp_path(&self) -> Option<&Path> {
+        self.guard.path()
+    }
+
+    /// Writes `bytes`, calls `sync_all()`, and atomically renames onto `filename` in `dir`.
+    pub fn commit(mut self, filename: &Path, bytes: &[u8]) -> OwoResult<PathBuf> {
+        validate_single_filename(filename)?;
+        // `validate_safe_subpath` also rejects an existing symlink at `target_path`.
+        let target_path = validate_safe_subpath(&self.dir, filename)?;
+
+        self.file.write_all(bytes).map_err(|source| OwoError::Io {
+            context: "write staged private temp file",
+            source,
+        })?;
+        self.file.sync_all().map_err(|source| OwoError::Io {
+            context: "sync staged private temp file",
+            source,
+        })?;
+
+        let Self {
+            dir,
+            file,
+            mut guard,
+        } = self;
+        drop(file);
+
+        let temp_path = guard.path().ok_or_else(|| OwoError::UnsafePath {
+            reason: "staged private temp path missing".to_owned(),
+        })?;
+        fs::rename(temp_path, &target_path).map_err(|source| OwoError::Io {
+            context: "atomic rename of staged private file",
+            source,
+        })?;
+
+        // Disarm RAII cleanup only after `rename(2)` has atomically published the file.
+        guard.disarm();
+
+        // Flush parent directory metadata for crash durability on APFS (`RULE-025`: propagate error).
+        let dir_handle = open_dir_nofollow(&dir)?;
+        dir_handle.sync_all().map_err(|source| OwoError::Io {
+            context: "sync parent private directory",
+            source,
+        })?;
+
+        Ok(target_path)
+    }
+}
+
+/// Ensures `path` exists as a non-symlink directory with mode `0700` owned by the current user.
+///
+/// Fails closed with [`OwoError::SymlinkRejected`] if `path` (or any created parent component)
+/// is a symlink, [`OwoError::UnsafePath`] on traversal/control characters, or
+/// [`OwoError::InsecurePermissions`] if an existing directory is group- or world-writable
+/// (`mode & 0o022 != 0`) or owned by another UID.
+pub fn ensure_private_dir(path: &Path) -> OwoResult<PathBuf> {
+    validate_dir_path_lexical(path)?;
+    let normalized = strip_trailing_slashes(path);
+
+    match fs::symlink_metadata(&normalized) {
+        Ok(_) => {
+            let dir_fd = open_dir_nofollow(&normalized)?;
+            verify_dir_fd(&normalized, &dir_fd, true)?;
+            fs::canonicalize(&normalized).map_err(|source| OwoError::Io {
+                context: "canonicalize private directory",
+                source,
+            })
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            create_missing_private_dirs(&normalized)?;
+            let dir_fd = open_dir_nofollow(&normalized)?;
+            verify_dir_fd(&normalized, &dir_fd, true)?;
+            fs::canonicalize(&normalized).map_err(|source| OwoError::Io {
+                context: "canonicalize created private directory",
+                source,
+            })
+        }
+        Err(source) => Err(OwoError::Io {
+            context: "inspect private directory metadata",
+            source,
+        }),
+    }
+}
+
+/// Validates that relative path `rel` contains no NULs, control chars, `..`, or symlink escapes,
+/// and stays strictly contained inside `root`.
+pub fn validate_safe_subpath(root: &Path, rel: &Path) -> OwoResult<PathBuf> {
+    let normal_parts = extract_safe_relative_parts(rel)?;
+    let normalized_root = strip_trailing_slashes(root);
+    let _root_fd = open_dir_nofollow(&normalized_root)?;
+
+    let canonical_root = fs::canonicalize(&normalized_root).map_err(|source| OwoError::Io {
+        context: "canonicalize root directory",
+        source,
+    })?;
+
+    // Walk component-by-component to detect intermediate symlinks before canonicalization.
+    let mut current = canonical_root.clone();
+    let mut existing_prefix = true;
+    for part in normal_parts {
+        current.push(part);
+        if existing_prefix {
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(OwoError::SymlinkRejected { path: current });
+                    }
+                    let canonical_cur =
+                        fs::canonicalize(&current).map_err(|source| OwoError::Io {
+                            context: "canonicalize subpath component",
+                            source,
+                        })?;
+                    if !canonical_cur.starts_with(&canonical_root) {
+                        return Err(OwoError::PathEscapesRoot {
+                            path: canonical_cur,
+                            root: canonical_root,
+                        });
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    existing_prefix = false;
+                }
+                Err(source) => {
+                    return Err(OwoError::Io {
+                        context: "inspect subpath component",
+                        source,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(current)
+}
+
+/// Atomically writes `bytes` to `filename` inside private `0700` `dir` via a `0600`
+/// same-filesystem temp file, `sync_all()`, and `rename(2)`.
+pub fn atomic_write_private(
+    dir: &Path,
+    filename: impl AsRef<Path>,
+    bytes: &[u8],
+) -> OwoResult<PathBuf> {
+    let filename = filename.as_ref();
+    // Validate `filename` before any directory creation or staging side effects (`PROG-064`).
+    validate_single_filename(filename)?;
+    let staged = StagedPrivateFile::create(dir)?;
+    staged.commit(filename, bytes)
+}
+
+/// Reads a private file at `rel` inside `root`, refusing symlinks, FIFOs, and insecure
+/// permissions, and enforcing `max_bytes` before allocating the read buffer.
+pub fn read_bounded_private(root: &Path, rel: &Path, max_bytes: u64) -> OwoResult<Vec<u8>> {
+    let normal_parts = extract_safe_relative_parts(rel)?;
+    let normalized_root = strip_trailing_slashes(root);
+    let root_fd = open_dir_nofollow(&normalized_root)?;
+    verify_dir_fd(&normalized_root, &root_fd, false)?;
+
+    // Open component-by-component with `openat` + `O_NOFOLLOW` + `O_NONBLOCK` so neither
+    // intermediate symlink swaps nor FIFO named pipes can bypass validation or hang.
+    let (file, resolved_path) =
+        open_regular_file_via_openat(&root_fd, &normalized_root, &normal_parts)?;
+
+    // Inspect the open file descriptor (`fstat`) so permission/size checks are race-free.
+    let meta = file.metadata().map_err(|source| OwoError::Io {
+        context: "fstat private file",
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(OwoError::UnsafePath {
+            reason: "target path is not a regular file".to_owned(),
+        });
+    }
+
+    let mode = meta.permissions().mode() & POSIX_MODE_MASK;
+    if meta.uid() != current_euid() || (mode & FORBIDDEN_PRIVATE_FILE_BITS) != 0 {
+        return Err(OwoError::InsecurePermissions {
+            path: resolved_path,
+            mode,
+        });
+    }
+
+    let file_len = meta.len();
+    if file_len > max_bytes {
+        return Err(OwoError::PayloadTooLarge {
+            actual_bytes: file_len,
+            max_bytes,
+        });
+    }
+
+    let initial_cap = usize::try_from(file_len)
+        .unwrap_or(INITIAL_READ_CAPACITY_CAP)
+        .min(INITIAL_READ_CAPACITY_CAP);
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    // Read at most `max_bytes + 1` (saturating at `u64::MAX`) to detect concurrent file growth.
+    let read_limit = max_bytes.saturating_add(1);
+    file.take(read_limit)
+        .read_to_end(&mut buf)
+        .map_err(|source| OwoError::Io {
+            context: "read bounded private file",
+            source,
+        })?;
+
+    if (buf.len() as u64) > max_bytes {
+        return Err(OwoError::PayloadTooLarge {
+            actual_bytes: buf.len() as u64,
+            max_bytes,
+        });
+    }
+
+    Ok(buf)
+}
+
+/// Validates a directory path lexically (non-empty, no control bytes/chars, no `..`).
+fn validate_dir_path_lexical(path: &Path) -> OwoResult<()> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    if raw.is_empty() {
+        return Err(OwoError::UnsafePath {
+            reason: "directory path must not be empty".to_owned(),
+        });
+    }
+    if raw
+        .iter()
+        .any(|&b| b <= ASCII_CONTROL_MAX || b == ASCII_DEL)
+    {
+        return Err(OwoError::UnsafePath {
+            reason: "directory path must not contain NUL or ASCII control bytes".to_owned(),
+        });
+    }
+    if let Some(utf8) = path.to_str()
+        && utf8.chars().any(char::is_control)
+    {
+        return Err(OwoError::UnsafePath {
+            reason: "directory path must not contain Unicode control characters".to_owned(),
+        });
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(OwoError::UnsafePath {
+            reason: "directory path must not contain `..` traversal components".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates that `filename` is a single normal relative component safe for atomic writes.
+fn validate_single_filename(filename: &Path) -> OwoResult<()> {
+    let parts = extract_safe_relative_parts(filename)?;
+    if parts.len() != 1 {
+        return Err(OwoError::UnsafePath {
+            reason: "atomic write filename must be a single path component".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Extracts strictly normal components from a relative subpath, rejecting control chars,
+/// `..`, `.`, and absolute paths.
+fn extract_safe_relative_parts(rel: &Path) -> OwoResult<Vec<&OsStr>> {
+    let raw = rel.as_os_str().as_encoded_bytes();
+    if raw.is_empty() {
+        return Err(OwoError::UnsafePath {
+            reason: "relative subpath must not be empty".to_owned(),
+        });
+    }
+    if raw
+        .iter()
+        .any(|&b| b <= ASCII_CONTROL_MAX || b == ASCII_DEL)
+    {
+        return Err(OwoError::UnsafePath {
+            reason: "relative subpath must not contain NUL or control characters".to_owned(),
+        });
+    }
+    if let Some(utf8) = rel.to_str()
+        && utf8.chars().any(char::is_control)
+    {
+        return Err(OwoError::UnsafePath {
+            reason: "relative subpath must not contain Unicode control characters".to_owned(),
+        });
+    }
+    if rel.is_absolute() {
+        return Err(OwoError::UnsafePath {
+            reason: "subpath must be relative to root".to_owned(),
+        });
+    }
+
+    let mut normal_parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => normal_parts.push(part),
+            Component::ParentDir => {
+                return Err(OwoError::UnsafePath {
+                    reason: "subpath must not contain `..` traversal components".to_owned(),
+                });
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(OwoError::UnsafePath {
+                    reason: "subpath must contain only normal relative path segments".to_owned(),
+                });
+            }
+        }
+    }
+    if normal_parts.is_empty() {
+        return Err(OwoError::UnsafePath {
+            reason: "subpath must contain at least one path segment".to_owned(),
+        });
+    }
+    Ok(normal_parts)
+}
+
+/// Strips trailing `/` bytes (preserving `"/"`) so POSIX `lstat` / `O_NOFOLLOW` cannot be
+/// bypassed on macOS by passing a symlink directory with a trailing slash.
+fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    let bytes = path.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    PathBuf::from(OsStr::from_bytes(&bytes[..end]))
+}
+
+/// Opens a directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` to refuse symlinks race-free.
+fn open_dir_nofollow(path: &Path) -> OwoResult<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|source| {
+            map_open_dir_error(path, source, "open private directory with O_NOFOLLOW")
+        })
+}
+
+/// Verifies ownership and POSIX mode on an open directory fd (`fstat`), optionally tightening
+/// to `0700` via `fchmod` on the same fd (eliminating `lstat -> chmod` TOCTOU races).
+fn verify_dir_fd(path: &Path, dir_file: &File, tighten_to_0700: bool) -> OwoResult<()> {
+    let meta = dir_file.metadata().map_err(|source| OwoError::Io {
+        context: "fstat private directory",
+        source,
+    })?;
+    if !meta.is_dir() {
+        return Err(OwoError::UnsafePath {
+            reason: format!("expected directory at `{}`", path.display()),
+        });
+    }
+    let mode = meta.permissions().mode() & POSIX_MODE_MASK;
+    if meta.uid() != current_euid() || (mode & FORBIDDEN_GROUP_WORLD_WRITE_MASK) != 0 {
+        return Err(OwoError::InsecurePermissions {
+            path: path.to_path_buf(),
+            mode,
+        });
+    }
+    if tighten_to_0700 && mode != PRIVATE_DIR_MODE {
+        dir_file
+            .set_permissions(Permissions::from_mode(PRIVATE_DIR_MODE))
+            .map_err(|source| OwoError::Io {
+                context: "tighten private directory permissions to 0700",
+                source,
+            })?;
+    }
+    Ok(())
+}
+
+/// Creates each missing leaf directory component with mode `0700`, walking via `symlink_metadata`
+/// so symlink ancestors are rejected rather than followed, and verifying any raced `AlreadyExists`.
+fn create_missing_private_dirs(path: &Path) -> OwoResult<()> {
+    let mut missing_stack = Vec::new();
+    let mut probe = path;
+    loop {
+        match fs::symlink_metadata(probe) {
+            Ok(meta) => {
+                // Reject symlinks on the immediate existing parent of any directory we would create.
+                if meta.file_type().is_symlink() {
+                    return Err(OwoError::SymlinkRejected {
+                        path: probe.to_path_buf(),
+                    });
+                }
+                if !meta.is_dir() {
+                    return Err(OwoError::UnsafePath {
+                        reason: format!("ancestor `{}` is not a directory", probe.display()),
+                    });
+                }
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                missing_stack.push(probe.to_path_buf());
+                match probe.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+                    _ => break,
+                }
+            }
+            Err(source) => {
+                return Err(OwoError::Io {
+                    context: "inspect ancestor directory metadata",
+                    source,
+                });
+            }
+        }
+    }
+
+    let mut builder = DirBuilder::new();
+    builder.mode(PRIVATE_DIR_MODE);
+
+    for dir in missing_stack.into_iter().rev() {
+        match builder.create(&dir) {
+            Ok(()) => {
+                let fd = open_dir_nofollow(&dir)?;
+                verify_dir_fd(&dir, &fd, true)?;
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                // Fail closed if a concurrent race created a symlink, foreign dir, or 0o022 dir.
+                let fd = open_dir_nofollow(&dir)?;
+                verify_dir_fd(&dir, &fd, false)?;
+            }
+            Err(source) => {
+                return Err(OwoError::Io {
+                    context: "create private 0700 directory",
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Walks `normal_parts` under `root_fd` using `openat(2)` with `O_NOFOLLOW` on every component
+/// and `O_NONBLOCK` on the final leaf so neither intermediate symlink swaps nor FIFOs can slip past.
+fn open_regular_file_via_openat(
+    root_fd: &File,
+    root_path: &Path,
+    normal_parts: &[&OsStr],
+) -> OwoResult<(File, PathBuf)> {
+    let (leaf, intermediates) = normal_parts
+        .split_last()
+        .ok_or_else(|| OwoError::UnsafePath {
+            reason: "subpath must contain at least one path segment".to_owned(),
+        })?;
+
+    let mut current_path = root_path.to_path_buf();
+    let mut owned_dir: Option<OwnedFd> = None;
+
+    for part in intermediates {
+        current_path.push(part);
+        let parent_raw = owned_dir
+            .as_ref()
+            .map_or_else(|| root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+        let c_part = cstring_from_os_str(part)?;
+        // SAFETY: `parent_raw` is an open directory fd owned by `root_fd` or `owned_dir`, and
+        // `c_part.as_ptr()` is a valid NUL-terminated single path segment.
+        let next_fd = unsafe {
+            libc::openat(
+                parent_raw,
+                c_part.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            return Err(map_open_dir_error(
+                &current_path,
+                std::io::Error::last_os_error(),
+                "open intermediate private directory",
+            ));
+        }
+        // SAFETY: `next_fd >= 0` is a freshly opened owned file descriptor returned by `openat`.
+        owned_dir = Some(unsafe { OwnedFd::from_raw_fd(next_fd) });
+    }
+
+    current_path.push(leaf);
+    let parent_raw = owned_dir
+        .as_ref()
+        .map_or_else(|| root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+    let c_leaf = cstring_from_os_str(leaf)?;
+    // SAFETY: `parent_raw` is an open directory fd and `c_leaf.as_ptr()` is a valid NUL-terminated
+    // filename. `O_NONBLOCK` prevents blocking if the target is a FIFO before `fstat` rejects it.
+    let file_fd = unsafe {
+        libc::openat(
+            parent_raw,
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if file_fd < 0 {
+        return Err(map_open_dir_error(
+            &current_path,
+            std::io::Error::last_os_error(),
+            "open private file for bounded read",
+        ));
+    }
+    // SAFETY: `file_fd >= 0` is a freshly opened owned file descriptor returned by `openat`.
+    let owned_file = unsafe { OwnedFd::from_raw_fd(file_fd) };
+    Ok((File::from(owned_file), current_path))
+}
+
+/// Converts a single validated `OsStr` path component into a `CString` for `openat(2)`.
+fn cstring_from_os_str(part: &OsStr) -> OwoResult<CString> {
+    CString::new(part.as_bytes()).map_err(|_| OwoError::UnsafePath {
+        reason: "path component contains interior NUL byte".to_owned(),
+    })
+}
+
+/// Maps `open`/`openat` OS errors into typed `OwoError` variants.
+/// On macOS XNU, `O_DIRECTORY | O_NOFOLLOW` on a symlink returns `ENOTDIR` instead of `ELOOP`,
+/// so we inspect `symlink_metadata` on `ENOTDIR` to classify symlinks as `SymlinkRejected`.
+fn map_open_dir_error(path: &Path, source: std::io::Error, context: &'static str) -> OwoError {
+    match source.raw_os_error() {
+        Some(libc::ELOOP) => OwoError::SymlinkRejected {
+            path: path.to_path_buf(),
+        },
+        Some(libc::ENOTDIR) => {
+            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                OwoError::SymlinkRejected {
+                    path: path.to_path_buf(),
+                }
+            } else {
+                OwoError::UnsafePath {
+                    reason: format!("expected directory at `{}`", path.display()),
+                }
+            }
+        }
+        _ => OwoError::Io { context, source },
+    }
+}
+
+/// Returns the process effective UID via `geteuid(2)`.
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, has no preconditions, and never fails.
+    unsafe { libc::geteuid() }
+}
+
+/// Generates a 32-character lowercase hexadecimal CSPRNG token for temporary filenames.
+fn generate_random_hex_token() -> OwoResult<String> {
+    let mut raw = [0_u8; TEMP_TOKEN_BYTES];
+    fill_random(&mut raw)?;
+    let mut hex = String::with_capacity(TEMP_TOKEN_BYTES * 2);
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for byte in raw {
+        hex.push(HEX_DIGITS[usize::from(byte >> 4)] as char);
+        hex.push(HEX_DIGITS[usize::from(byte & 0x0F)] as char);
+    }
+    Ok(hex)
+}
