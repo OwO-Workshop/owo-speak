@@ -1,5 +1,6 @@
 //! Pure data models, validation rules, pagination logic, and Markdown rendering for `owo-store`.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 
@@ -355,8 +356,15 @@ impl StoreIndex {
                 max: MAX_INDEX_ENTRIES,
             });
         }
+        let mut seen_ids = HashSet::with_capacity(self.entries.len());
         for entry in &self.entries {
             entry.validate()?;
+            if !seen_ids.insert(entry.id.as_str()) {
+                return Err(StoreError::Core(OwoError::InvalidDomainValue {
+                    field: "index.entries",
+                    reason: format!("duplicate transcript id `{}` in store index", entry.id),
+                }));
+            }
         }
         Ok(())
     }
@@ -370,6 +378,7 @@ impl StoreIndex {
             if self.entries.len() >= MAX_INDEX_ENTRIES {
                 return Err(StoreError::LimitExceeded {
                     field: "index.entries",
+                    // saturating_add - clamping diagnostic count at `usize::MAX` if at bound.
                     actual: self.entries.len().saturating_add(1),
                     max: MAX_INDEX_ENTRIES,
                 });
@@ -477,6 +486,19 @@ pub fn validate_non_tmp_dir(path: &Path) -> StoreResult<()> {
         return Err(StoreError::Core(OwoError::UnsafePath {
             reason: "private store paths must not live under /tmp or /private/tmp".to_owned(),
         }));
+    }
+    if path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        let resolved = cwd.join(path);
+        if resolved.starts_with(Path::new("/tmp"))
+            || resolved.starts_with(Path::new("/private/tmp"))
+        {
+            return Err(StoreError::Core(OwoError::UnsafePath {
+                reason: "private store paths must not resolve under /tmp or /private/tmp"
+                    .to_owned(),
+            }));
+        }
     }
     Ok(())
 }

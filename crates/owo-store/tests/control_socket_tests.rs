@@ -424,5 +424,29 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
     handle.shutdown()?;
     assert!(!bound_path.exists());
 
+    // 9. Synchronous accept_once serves a single authenticated request and cleans up on drop.
+    let sync_sock = fixture.path().join("sync.sock");
+    let sync_server = ControlSocketServer::bind_if_enabled(
+        &cfg,
+        &sync_sock,
+        Arc::clone(&store),
+        fixture.path().join("c"),
+        VocabLoadMode::EncryptedPreferred,
+    )?
+    .ok_or("expected sync control socket server")?;
+    let sync_bound = sync_server.socket_path().to_path_buf();
+    let client_thread = std::thread::spawn(move || {
+        ControlSocketClient::request(&sync_bound, &ControlRequest::Status)
+    });
+    sync_server.accept_once()?;
+    let sync_raw = client_thread
+        .join()
+        .map_err(|_| "client thread panicked")??;
+    let sync_resp: ControlResponse<StatusResponse> = serde_json::from_slice(&sync_raw)?;
+    assert!(matches!(sync_resp, ControlResponse::Ok { ok: true, .. }));
+    let cleanup_path = sync_server.socket_path().to_path_buf();
+    drop(sync_server);
+    assert!(!cleanup_path.exists());
+
     Ok(())
 }

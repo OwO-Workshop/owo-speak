@@ -459,6 +459,14 @@ impl ControlSocketClient {
     /// Sends raw request bytes to `socket_path` and reads a bounded zeroizing response.
     pub fn send_raw(socket_path: &Path, payload: &[u8]) -> StoreResult<Zeroizing<Vec<u8>>> {
         validate_non_tmp_dir(socket_path)?;
+        if let Some(parent) = socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            validate_non_tmp_dir(parent)?;
+            if let Ok(canonical_parent) = fs::canonicalize(parent) {
+                validate_non_tmp_dir(&canonical_parent)?;
+            }
+        }
         let meta = fs::symlink_metadata(socket_path).map_err(|source| StoreError::Io {
             context: "inspect control socket path before connect",
             source,
@@ -538,12 +546,11 @@ impl ControlSocketClient {
         socket_path: &Path,
         request: &ControlRequest,
     ) -> StoreResult<Zeroizing<Vec<u8>>> {
-        let mut payload = Zeroizing::new(serde_json::to_vec(request).map_err(|err| {
-            StoreError::Serialization {
-                context: "control socket request",
-                message: err.to_string(),
-            }
-        })?);
+        let mut payload = Zeroizing::new(Vec::with_capacity(256));
+        serde_json::to_writer(&mut *payload, request).map_err(|err| StoreError::Serialization {
+            context: "control socket request",
+            message: err.to_string(),
+        })?;
         payload.push(b'\n');
         Self::send_raw(socket_path, &payload)
     }
@@ -784,10 +791,11 @@ fn trim_frame_line_endings(mut raw: &[u8]) -> &[u8] {
 
 fn encode_ok_line<T: Serialize>(data: &T) -> Zeroizing<Vec<u8>> {
     let envelope = ControlResponse::Ok { ok: true, data };
-    match serde_json::to_vec(&envelope) {
-        Ok(mut bytes) => {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(1024));
+    match serde_json::to_writer(&mut *bytes, &envelope) {
+        Ok(()) => {
             bytes.push(b'\n');
-            Zeroizing::new(bytes)
+            bytes
         }
         Err(err) => encode_error_line("serialization_error", err.to_string()),
     }

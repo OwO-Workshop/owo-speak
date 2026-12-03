@@ -11,8 +11,9 @@ use owo_core::{
     SpeakerLabel, ToneProfile, TranscriptRecord, TranscriptSegment,
 };
 use owo_store::{
-    INDEX_FILENAME, StoreError, StoredTranscript, TranscriptAppContext, TranscriptStore,
-    validate_transcript_id,
+    INDEX_FILENAME, INDEX_SCHEMA_VERSION, StoreError, StoreIndex, StoredTranscript,
+    TranscriptAppContext, TranscriptStore, default_app_support_dir, default_control_socket_path,
+    default_transcript_store_dir, default_vocab_config_dir, validate_transcript_id,
 };
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -538,6 +539,32 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
             ref actual,
         }) if expected == "outer-id" && actual == "inner-id"
     ));
+
+    // Duplicate IDs in StoreIndex must fail validation.
+    let dup_summary = inner.summary();
+    let dup_index = StoreIndex {
+        schema_version: INDEX_SCHEMA_VERSION,
+        entries: vec![dup_summary.clone(), dup_summary],
+    };
+    assert!(matches!(
+        dup_index.validate(),
+        Err(StoreError::Core(OwoError::InvalidDomainValue {
+            field: "index.entries",
+            ..
+        }))
+    ));
+
+    // Canonical default path helpers resolve expected macOS Application Support & config suffixes.
+    assert!(default_app_support_dir()?.ends_with("Library/Application Support/owo-speak"));
+    assert!(
+        default_transcript_store_dir()?
+            .ends_with("Library/Application Support/owo-speak/transcripts")
+    );
+    assert!(
+        default_control_socket_path()?
+            .ends_with("Library/Application Support/owo-speak/control.sock")
+    );
+    assert!(default_vocab_config_dir()?.ends_with(".config/owo/speak"));
 
     Ok(())
 }

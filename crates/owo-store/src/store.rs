@@ -292,7 +292,6 @@ impl<K: KeyProvider> TranscriptStore<K> {
             .ok_or_else(|| StoreError::TranscriptNotFound { id: id.to_owned() })?;
         let rendered = render_transcript_markdown(&transcript);
         let written = atomic_write_private(dest_dir, filename.as_ref(), rendered.as_bytes())?;
-        validate_non_tmp_dir(&written)?;
         Ok(written)
     }
 
