@@ -258,6 +258,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-dictation"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "getrandom",
+ "owo-core",
+ "secrecy",
+ "serde",
+ "thiserror",
+ "toml",
+ "zeroize",
+]
+
+[[package]]
 name = "owo-eval"
 version = "0.1.0"
 dependencies = [
@@ -265,6 +279,7 @@ dependencies = [
  "hdrhistogram",
  "libc",
  "owo-core",
+ "owo-dictation",
  "regex",
  "serde",
  "serde_json",

@@ -19,3 +19,6 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+owo-dictation = { path = "../owo-dictation", version = "=0.1.0" }

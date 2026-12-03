@@ -1,0 +1,48 @@
+//! Local dictation intelligence for OwO Speak: two-phase Sentinel Snippets,
+//! sub-millisecond Phonetic RAG, app tone profiles, clean-utterance fast-path,
+//! KV-cache-preserving spotlighting prompt assembly, and a 7-layer anti-chatbot /
+//! prompt-injection verification gate.
+
+#![forbid(unsafe_code)]
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
+
+/// Typed domain errors for dictation pre-pass, prompt assembly, and verification.
+pub mod error;
+/// Sub-millisecond deterministic clean-utterance LLM bypass classifier.
+pub mod fast_path;
+/// Critical-path (`PROG-099`) pure 7-layer anti-chatbot and prompt-injection guard.
+pub mod guard;
+/// Sub-millisecond Double Metaphone + SymSpell Phonetic RAG retriever.
+pub mod phonetic_rag;
+/// End-to-end `DictationPipeline` orchestrator with zeroizing redacted wrappers.
+pub mod pipeline;
+/// Frontmost application classification, compact `STYLE:` headers, and deterministic post-rules.
+pub mod profiles;
+/// Static KV-cacheable system prompt, Unicode hygiene, and per-request XML spotlighting.
+pub mod prompt;
+/// Two-phase `aho-corasick` Sentinel Snippets with bounded template hydration.
+pub mod snippets;
+
+pub use error::{DictationError, DictationResult};
+pub use fast_path::{FastPathDecision, FastPathReason, classify_fast_path};
+pub use guard::{GuardConfig, GuardInput, GuardOutcome, GuardViolation, verify_and_clean};
+pub use phonetic_rag::{
+    DEFAULT_MAX_PHONETIC_CANDIDATES, DEFAULT_MIN_PHONETIC_SCORE, PhoneticCategory, PhoneticEntry,
+    PhoneticIndex, PhoneticRetrieval, RetrievedCandidate, decompound_identifier, double_metaphone,
+    jaro_winkler, levenshtein,
+};
+pub use pipeline::{
+    DictationPipeline, ExecutionPath, FinalizedUtterance, LlmTurn, PipelineConfig, PreparedTurn,
+};
+pub use profiles::{AppProfile, ProfileSignals, apply_post_rules, classify_profile};
+pub use prompt::{
+    ASSISTANT_PREFILL, MAX_UNTRUSTED_CONTEXT_CHARS, OsRandomSource, PromptBundle, RandomSource,
+    STATIC_SYSTEM_PROMPT, SpotlightingConfig, build_prompt_bundle, cap_untrusted_context,
+    sanitize_dictionary_term, strip_ansi_and_control_output, strip_invisible_and_control,
+};
+pub use snippets::{
+    Clock, FixedClock, SnippetEngine, SnippetHydrationTable, SnippetPrePass, SystemClock,
+    parse_snippets_toml,
+};
