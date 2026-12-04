@@ -509,10 +509,13 @@ fn e2e_doctor_models_meeting_lifecycle_and_ui_host_smoke() -> TestResult {
 #[test]
 fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
 -> Result<(), Box<dyn std::error::Error>> {
-    use owo_app::{DesktopCommand, LiveDesktopCoordinator, WorkerEvent, parse_trigger_key};
+    use owo_app::{
+        DesktopCommand, FocusMismatchRecovery, LiveDesktopCoordinator, WorkerEvent,
+        classify_focus_mismatch, parse_trigger_key,
+    };
     use owo_macos::{
-        AccessibilityStatus, AudioCaptureTccStatus, HotkeyConfig, HotkeySummary, HudAction,
-        HudState, KVK_ANSI_O, KVK_FUNCTION, MenuBarAction, MenuBarPaths, ModifierFlags,
+        AccessibilityStatus, AudioCaptureTccStatus, FocusMismatch, HotkeyConfig, HotkeySummary,
+        HudAction, HudState, KVK_ANSI_O, KVK_FUNCTION, MenuBarAction, MenuBarPaths, ModifierFlags,
         RawTapEvent, TriggerKey,
     };
 
@@ -523,6 +526,28 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     );
     assert_eq!(parse_trigger_key("cmd-o"), Some(TriggerKey::CommandO));
     assert_eq!(parse_trigger_key("unknown"), None);
+
+    // Same-app dynamic AX hash shift retries injection; cross-app switch copies cleanly to clipboard.
+    assert_eq!(
+        classify_focus_mismatch(&FocusMismatch {
+            expected_bundle_id: "com.microsoft.VSCode".to_owned(),
+            actual_bundle_id: "com.microsoft.VSCode".to_owned(),
+            expected_pid: 4242,
+            actual_pid: 4242,
+            element_changed: true,
+        }),
+        FocusMismatchRecovery::RetrySameApp
+    );
+    assert_eq!(
+        classify_focus_mismatch(&FocusMismatch {
+            expected_bundle_id: "com.microsoft.VSCode".to_owned(),
+            actual_bundle_id: "com.apple.Safari".to_owned(),
+            expected_pid: 4242,
+            actual_pid: 9999,
+            element_changed: true,
+        }),
+        FocusMismatchRecovery::CopyToClipboard
+    );
 
     let paths = MenuBarPaths {
         transcripts_dir: PathBuf::from("/nonexistent/transcripts"),

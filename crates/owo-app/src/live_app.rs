@@ -37,14 +37,15 @@ use owo_llm::DeterministicCleanupBackend;
 use owo_macos::{
     AccessibilityStatus, AudioCaptureTccStatus, ContextExtractError, ContextExtractor,
     ContextExtractorConfig, ContextWorker, DictationDisplayState, EventTapHandle, ExtractedContext,
-    FocusProbeBackend, FocusSnapshot, HotkeyAction, HotkeyStateMachine, HotkeySummary, HudAction,
-    HudEvent, HudState, HudStateMachine, InjectionConfig, InjectionResult, MenuBarAction,
-    MenuBarPaths, MenuBarState, MetalWaveformRenderer, MicrophoneTccStatus,
-    NativeMenuBarController, OwOPillWindow, PasteboardBackend, RawTapEvent, RealContextBackend,
-    RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend, RealPasteboardBackend, Rect,
-    ScreenGeometry, SharedMeterBuffer, SystemSettingsPane, TccPermissionsState, TextInjector,
-    ThreadSleeper, TransientMarkers, TriggerKey, accessibility_status, active_screen_geometry,
-    check_fn_conflict, configure_accessory_activation_policy, open_system_settings_pane,
+    FocusMismatch, FocusProbeBackend, FocusSnapshot, HotkeyAction, HotkeyStateMachine,
+    HotkeySummary, HudAction, HudEvent, HudState, HudStateMachine, InjectionConfig,
+    InjectionResult, MenuBarAction, MenuBarPaths, MenuBarState, MetalWaveformRenderer,
+    MicrophoneTccStatus, NativeMenuBarController, OwOPillWindow, PasteboardBackend, RawTapEvent,
+    RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend,
+    RealPasteboardBackend, Rect, ScreenGeometry, SharedMeterBuffer, SystemSettingsPane,
+    TccPermissionsState, TextInjector, ThreadSleeper, TransientMarkers, TriggerKey,
+    accessibility_status, active_screen_geometry, check_fn_conflict,
+    configure_accessory_activation_policy, open_system_settings_pane,
 };
 use owo_meeting::{
     CoreAudioProcessTap, MeetingConfig, MeetingError, MeetingEvent, MeetingResult, MeetingSession,
@@ -64,6 +65,39 @@ const ACCESSIBILITY_RETRY_INTERVAL_NS: u64 = 2_000_000_000;
 const AUDIO_POLL_SLEEP: Duration = Duration::from_millis(8);
 /// Pre-roll snapshot window captured at hotkey press (`350 ms`).
 const DICTATION_PREROLL_MS: u16 = 350;
+
+/// Explicit user-copy pasteboard markers (normal clipboard item, visible to Cmd+V and tools).
+const USER_COPY_MARKERS: TransientMarkers = TransientMarkers {
+    transient: false,
+    auto_generated: false,
+    concealed: false,
+};
+
+/// Recovery action when TOCTOU focus verification detects a focus delta at paste time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusMismatchRecovery {
+    /// Same app & PID remain frontmost (e.g. dynamic AX element hash shifted during AX wake);
+    /// safe to retry live injection against the fresh focus snapshot (security gate still runs).
+    RetrySameApp,
+    /// Frontmost app or PID changed mid-dictation; never blind-paste into the wrong app, copy to
+    /// clipboard instead so the user can press `Cmd+V`.
+    CopyToClipboard,
+}
+
+/// Decides how live dictation should recover from a [`FocusMismatch`].
+#[must_use]
+pub fn classify_focus_mismatch(mismatch: &FocusMismatch) -> FocusMismatchRecovery {
+    if mismatch.expected_pid > 0
+        && mismatch.expected_pid == mismatch.actual_pid
+        && mismatch
+            .expected_bundle_id
+            .eq_ignore_ascii_case(&mismatch.actual_bundle_id)
+    {
+        FocusMismatchRecovery::RetrySameApp
+    } else {
+        FocusMismatchRecovery::CopyToClipboard
+    }
+}
 
 /// Selected local ASR runtime flavor discovered at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1131,6 +1165,32 @@ fn finish_live_dictation(mut run: ActiveDictationRun, paths: &AppPaths) -> Worke
                         reason: format!("injection aborted: {abort:?}"),
                     };
                 }
+                Ok(InjectionResult::FocusChanged(mismatch)) => {
+                    match classify_focus_mismatch(&mismatch) {
+                        FocusMismatchRecovery::RetrySameApp => {
+                            if let Ok(live) = RealFocusProbeBackend.probe_security_and_focus() {
+                                match injector.inject(&final_text, &live.focus) {
+                                    Ok(InjectionResult::Aborted(abort)) => {
+                                        return WorkerEvent::DictationAborted {
+                                            session_id,
+                                            reason: format!("injection aborted: {abort:?}"),
+                                        };
+                                    }
+                                    Ok(InjectionResult::FocusChanged(_)) | Err(_) => {
+                                        let mut pb = RealPasteboardBackend;
+                                        let _ = pb
+                                            .write_transient_string(&final_text, USER_COPY_MARKERS);
+                                    }
+                                    Ok(_) => {}
+                                }
+                            }
+                        }
+                        FocusMismatchRecovery::CopyToClipboard => {
+                            let mut pb = RealPasteboardBackend;
+                            let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
+                        }
+                    }
+                }
                 Ok(_) => {}
                 Err(err) => {
                     return WorkerEvent::DictationFailed {
@@ -1185,7 +1245,7 @@ fn copy_transcript_to_pasteboard(paths: &AppPaths, record_id: &str) -> AppResult
         return Ok(());
     };
     let mut pb = RealPasteboardBackend;
-    let _ = pb.write_transient_string(&stored.clean_text, TransientMarkers::default())?;
+    let _ = pb.write_transient_string(&stored.clean_text, USER_COPY_MARKERS)?;
     Ok(())
 }
 

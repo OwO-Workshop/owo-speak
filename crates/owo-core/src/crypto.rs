@@ -563,10 +563,17 @@ mod keychain_ffi {
     }
 
     /// Returns `true` ONLY when macOS Data Protection Keychain returns `errSecMissingEntitlement`
-    /// (`-34018`, expected on ad-hoc signed local builds) so we can fall back to the standard
+    /// (`-34018`, expected on ad-hoc signed local builds) so writes can fall back to the standard
     /// macOS Login Keychain while preserving `WhenUnlockedThisDeviceOnly` and zero iCloud sync.
     pub(super) const fn should_fallback_to_login_keychain(status: OsStatus) -> bool {
         status == ERR_SEC_MISSING_ENTITLEMENT
+    }
+
+    /// Returns `true` when a Data Protection Keychain lookup/delete returns `-34018` or
+    /// `errSecItemNotFound` (`-25300`), allowing reads/deletes to find keys written to the
+    /// standard macOS Login Keychain by ad-hoc builds while still failing closed on auth/lock errors.
+    pub(super) const fn should_fallback_lookup_to_login_keychain(status: OsStatus) -> bool {
+        status == ERR_SEC_MISSING_ENTITLEMENT || status == ERR_SEC_ITEM_NOT_FOUND
     }
 
     /// Builds the common Keychain query dictionary for `(service, account)`.
@@ -663,7 +670,7 @@ mod keychain_ffi {
         account: &str,
     ) -> OwoResult<Option<MasterKey>> {
         let (status, result) = copy_generic_password_with_mode(service, account, true)?;
-        let (status, result) = if should_fallback_to_login_keychain(status) {
+        let (status, result) = if should_fallback_lookup_to_login_keychain(status) {
             copy_generic_password_with_mode(service, account, false)?
         } else {
             (status, result)
@@ -733,7 +740,7 @@ mod keychain_ffi {
         let query = build_base_query(service, account, true)?;
         // SAFETY: `query` is a valid immutable view of our mutable `CFDictionary`.
         let status = unsafe { SecItemDelete(query.as_ptr()) };
-        let final_status = if should_fallback_to_login_keychain(status) {
+        let final_status = if should_fallback_lookup_to_login_keychain(status) {
             let fallback_query = build_base_query(service, account, false)?;
             // SAFETY: `fallback_query` is a valid immutable view of our mutable `CFDictionary`.
             unsafe { SecItemDelete(fallback_query.as_ptr()) }
@@ -808,6 +815,21 @@ mod keychain_ffi {
                 ERR_SEC_INTERACTION_NOT_ALLOWED
             ));
             assert!(!should_fallback_to_login_keychain(-25293));
+
+            assert!(should_fallback_lookup_to_login_keychain(
+                ERR_SEC_MISSING_ENTITLEMENT
+            ));
+            assert!(should_fallback_lookup_to_login_keychain(
+                ERR_SEC_ITEM_NOT_FOUND
+            ));
+            assert!(!should_fallback_lookup_to_login_keychain(ERR_SEC_SUCCESS));
+            assert!(!should_fallback_lookup_to_login_keychain(
+                ERR_SEC_DUPLICATE_ITEM
+            ));
+            assert!(!should_fallback_lookup_to_login_keychain(
+                ERR_SEC_INTERACTION_NOT_ALLOWED
+            ));
+            assert!(!should_fallback_lookup_to_login_keychain(-25293));
         }
     }
 }
