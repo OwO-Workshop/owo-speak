@@ -148,11 +148,15 @@ fn core_engine_wipes_kv_cache_and_persists_encrypted_dictation() -> TestResult {
             service_id,
             core_dumps_disabled: disabled,
             kv_cache_clears,
+            asr_backend,
+            cleanup_backend,
             ..
         } => {
             assert_eq!(service_id, OWO_CORE_XPC_SERVICE_ID);
             assert!(disabled);
             assert_eq!(kv_cache_clears, 0);
+            assert_eq!(asr_backend.as_deref(), Some("fixture-asr"));
+            assert_eq!(cleanup_backend.as_deref(), Some("deterministic"));
         }
         other => return Err(format!("unexpected ping response: {other:?}").into()),
     }
@@ -247,6 +251,105 @@ fn core_engine_wipes_kv_cache_and_persists_encrypted_dictation() -> TestResult {
         } => assert_eq!(kv_cache_clears, 2),
         other => return Err(format!("unexpected ping response: {other:?}").into()),
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn core_engine_honors_cleanup_levels_and_style_presets_end_to_end() -> TestResult {
+    use owo_core::{CleanupLevel, SpeakConfig, StylePreset};
+
+    let dir = temp_test_dir("core_cleanup_levels_style")?;
+    let store = TranscriptStore::open(&dir, InMemoryKeyProvider::new())?;
+    let snippets = SnippetEngine::compile(vec![owo_core::SnippetEntry::new(
+        "my email",
+        "team@example.com",
+    )?])?;
+    let phonetic = PhoneticIndex::build(Vec::new())?;
+    let dictation = DictationPipeline::new(snippets, phonetic, PipelineConfig::default());
+    let mut engine = CoreEngine::new(
+        FixtureAsrBackend::new(Vec::new()),
+        DeterministicCleanupBackend::new(),
+        dictation,
+        store,
+        disable_core_dumps().is_ok(),
+    );
+
+    let chat_ctx = AppContext {
+        bundle_id: "com.apple.MobileSMS".to_owned(),
+        app_name: "Messages".to_owned(),
+        tone: ToneProfile::Casual,
+        selected_text: None,
+        surrounding_context: None,
+        is_secure_field: false,
+    };
+
+    // 1. Verbatim preserves spoken words/fillers verbatim while still hydrating snippets.
+    engine.set_cleanup_level(CleanupLevel::Verbatim);
+    let verbatim = engine.run_dictation_text(
+        "rec-verbatim",
+        "um I I want to send to my email",
+        &chat_ctx,
+        &[],
+        false,
+        false,
+    )?;
+    assert!(
+        verbatim.clean_text == "um I I want to send to team@example.com",
+        "verbatim mode should preserve spoken fillers while hydrating inline snippets"
+    );
+    assert!(!verbatim.kv_cache_cleared);
+
+    // 2. Light strips filled pauses + stutters, applies casing/punctuation + style preset without
+    //    heavy self-repair excision or LLM invocation.
+    let mut light_cfg = SpeakConfig::default();
+    light_cfg.dictation.cleanup_level = CleanupLevel::Light;
+    light_cfg.style.personal_chat = StylePreset::VeryCasual;
+    engine.apply_speak_config(&light_cfg);
+    let light = engine.run_dictation_text(
+        "rec-light",
+        "um sounds sounds good",
+        &chat_ctx,
+        &[],
+        false,
+        false,
+    )?;
+    assert!(
+        light.clean_text == "sounds good",
+        "light cleanup with VeryCasual preset should strip fillers/stutters and drop period"
+    );
+    assert!(!light.kv_cache_cleared);
+
+    // 3. Medium with Formal per-app override capitalizes and terminates cleanly via LLM path.
+    let mut formal_cfg = SpeakConfig::default();
+    formal_cfg.dictation.cleanup_level = CleanupLevel::Medium;
+    formal_cfg
+        .style
+        .per_app_overrides
+        .insert("com.apple.MobileSMS".to_owned(), StylePreset::Formal);
+    engine.apply_speak_config(&formal_cfg);
+    let medium_formal = engine.run_dictation_text(
+        "rec-formal",
+        "um let us meet at three no wait four",
+        &chat_ctx,
+        &[],
+        false,
+        false,
+    )?;
+    assert!(medium_formal.kv_cache_cleared);
+    assert!(
+        medium_formal.clean_text.ends_with('.'),
+        "Formal override should terminate with punctuation"
+    );
+    assert!(
+        medium_formal
+            .clean_text
+            .chars()
+            .next()
+            .is_some_and(char::is_uppercase),
+        "Formal override should capitalize opening word"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

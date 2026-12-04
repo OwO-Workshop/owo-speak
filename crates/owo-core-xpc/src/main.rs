@@ -20,8 +20,8 @@ use owo_store::{TranscriptStore, default_transcript_store_dir};
 use owo_core_xpc::{
     CoreEngine, CoreResponse, DualChannelShmemRing, LiveCleanupBackend, MAX_XPC_FRAME_BYTES,
     OWO_CORE_XPC_SERVICE_ID, OWO_UI_BUNDLE_ID, RawXpcObject, XpcPeerAuthPolicy,
-    accept_authenticated_peer, encode_response, extract_event_payload, open_live_cleanup_backend,
-    run_xpc_main, send_reply_payload,
+    accept_authenticated_peer, encode_response, extract_event_payload,
+    resolve_live_cleanup_backend, run_xpc_main, send_reply_payload,
 };
 
 type LiveEngine = CoreEngine<FixtureAsrBackend, LiveCleanupBackend, KeychainKeyProvider>;
@@ -61,11 +61,24 @@ fn init_engine(core_dumps_disabled: bool) -> Result<(), String> {
     let phonetic = PhoneticIndex::build(Vec::new()).map_err(|e| e.to_string())?;
     let dictation = DictationPipeline::new(snippets, phonetic, PipelineConfig::default());
     let models_dir = discover_xpc_models_dir();
-    let (cleanup_backend, _backend_label) =
-        open_live_cleanup_backend(models_dir.as_deref(), CleanupProvider::Auto, "qwen3-0.6b");
+    let cleanup = resolve_live_cleanup_backend(
+        models_dir.as_deref(),
+        CleanupProvider::Auto,
+        "qwen3-0.6b",
+        None,
+    );
+    eprintln!(
+        "owo-core-xpc: active cleanup backend = {}{}",
+        cleanup.label,
+        cleanup
+            .fallback_reason
+            .as_deref()
+            .map(|r| format!(" (fallback: {r})"))
+            .unwrap_or_default()
+    );
     let engine = CoreEngine::new(
         FixtureAsrBackend::new(Vec::new()),
-        cleanup_backend,
+        cleanup.backend,
         dictation,
         store,
         core_dumps_disabled,

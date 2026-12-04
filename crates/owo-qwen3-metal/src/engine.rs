@@ -338,7 +338,7 @@ pub struct Qwen3MetalEngine {
     model_config: Qwen3Config,
     tokenizer: Box<dyn Qwen3Tokenizer>,
     active: Option<ActiveGpuState>,
-    lora_reload_spec: Option<(PathBuf, usize, f32, Option<ModelManifestPin>)>,
+    lora_reload_spec: Option<(PathBuf, PathBuf, usize, f32, Option<ModelManifestPin>)>,
     ram_state: RamState,
     static_prefix_len: usize,
     kv_pos: usize,
@@ -414,10 +414,24 @@ impl Qwen3MetalEngine {
         self.static_prefix_len
     }
 
-    /// Hot-swaps an FP16 PEFT/MLX LoRA adapter (`r in {8, 16, 32}`) onto the live engine without
-    /// reloading base weights.
+    /// Hot-swaps an FP16/BF16 PEFT or `mlx-lm` LoRA adapter (`r in {8, 16, 32}`) stored inside
+    /// `self.config.model_root` onto the live engine without reloading base weights.
     pub fn attach_lora(
         &mut self,
+        relative_adapter_path: PathBuf,
+        rank: usize,
+        alpha: f32,
+        manifest_pin: Option<ModelManifestPin>,
+    ) -> MetalResult<()> {
+        let root = self.config.model_root.clone();
+        self.attach_lora_from_root(root, relative_adapter_path, rank, alpha, manifest_pin)
+    }
+
+    /// Hot-swaps an FP16/BF16 PEFT or `mlx-lm` LoRA adapter (`r in {8, 16, 32}`) validated inside
+    /// `adapter_root` onto the live engine without reloading base weights.
+    pub fn attach_lora_from_root(
+        &mut self,
+        adapter_root: PathBuf,
         relative_adapter_path: PathBuf,
         rank: usize,
         alpha: f32,
@@ -427,7 +441,7 @@ impl Qwen3MetalEngine {
         let adapter = LoraAdapterWeights::load(
             self.runtime.device(),
             self.runtime.in_flight_tracker(),
-            &self.config.model_root,
+            &adapter_root,
             &relative_adapter_path,
             &self.model_config,
             rank,
@@ -435,7 +449,13 @@ impl Qwen3MetalEngine {
             manifest_pin.as_ref(),
         )?;
         self.active_mut()?.lora = Some(adapter);
-        self.lora_reload_spec = Some((relative_adapter_path, rank, alpha, manifest_pin));
+        self.lora_reload_spec = Some((
+            adapter_root,
+            relative_adapter_path,
+            rank,
+            alpha,
+            manifest_pin,
+        ));
         Ok(())
     }
 
@@ -1397,6 +1417,10 @@ impl CleanupBackend for Qwen3MetalEngine {
             }
         }
     }
+
+    fn backend_name(&self) -> &'static str {
+        "qwen3-metal"
+    }
 }
 
 fn resolve_model_config(config: &Qwen3MetalConfig) -> MetalResult<Qwen3Config> {
@@ -1422,7 +1446,7 @@ fn build_active_state(
     runtime: &Arc<MetalRuntime>,
     config: &Qwen3MetalConfig,
     model_config: &Qwen3Config,
-    lora_spec: Option<&(PathBuf, usize, f32, Option<ModelManifestPin>)>,
+    lora_spec: Option<&(PathBuf, PathBuf, usize, f32, Option<ModelManifestPin>)>,
 ) -> MetalResult<ActiveGpuState> {
     let weights = LoadedQwen3Weights::load(
         runtime.device(),
@@ -1433,10 +1457,10 @@ fn build_active_state(
         config.manifest_pin.as_ref(),
     )?;
     let lora = match lora_spec {
-        Some((rel_path, rank, alpha, pin)) => Some(LoraAdapterWeights::load(
+        Some((adapter_root, rel_path, rank, alpha, pin)) => Some(LoraAdapterWeights::load(
             runtime.device(),
             runtime.in_flight_tracker(),
-            &config.model_root,
+            adapter_root,
             Path::new(rel_path),
             model_config,
             *rank,

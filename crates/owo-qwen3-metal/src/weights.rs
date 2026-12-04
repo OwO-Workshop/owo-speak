@@ -570,6 +570,26 @@ struct Bf16Span {
     byte_len: usize,
 }
 
+/// Validated 2D FP16 tensor span stored in `mlx-lm` transposed layout (`[src_rows, src_cols]`)
+/// that must be transposed in place to `[src_cols, src_rows]` on a private Copy-on-Write mapping
+/// before Metal dispatch (leaving the on-disk `.safetensors` file untouched).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TransposeF16Span {
+    offset: usize,
+    src_rows: usize,
+    src_cols: usize,
+}
+
+/// Detected tensor shape convention for a loaded LoRA adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoraWeightLayout {
+    /// Standard PEFT row-major layout (`lora_a: [rank, in_dim]`, `lora_b: [out_dim, rank]`).
+    Peft,
+    /// `mlx-lm` transposed layout (`lora_a: [in_dim, rank]`, `lora_b: [rank, out_dim]`), transposed
+    /// on private COW pages at load time to match PEFT Metal kernel layout.
+    MlxTransposed,
+}
+
 /// RAII owner of a read-only 16 KB page-aligned `mmap(MAP_PRIVATE)` mapping.
 pub struct MmapOwner {
     ptr: NonNull<u8>,
@@ -634,6 +654,18 @@ impl MmapOwner {
         file_len: usize,
         spans: &[Bf16Span],
     ) -> MetalResult<Self> {
+        Self::map_private_cow_transform(file, file_len, spans, &[])
+    }
+
+    /// Maps `file` Copy-on-Write (`MAP_PRIVATE`), converts validated `BF16` spans to `F16`,
+    /// transposes validated `mlx-lm` 2D FP16 spans in place (preserving exact byte offsets and
+    /// leaving disk files immutable), then restores `PROT_READ`.
+    fn map_private_cow_transform(
+        file: &File,
+        file_len: usize,
+        bf16_spans: &[Bf16Span],
+        transpose_spans: &[TransposeF16Span],
+    ) -> MetalResult<Self> {
         let aligned_len = align_up_to_apple_page(file_len)?;
         // SAFETY: `fd` is an open, valid regular file descriptor; `MAP_PRIVATE` guarantees disk
         // files are never mutated; `aligned_len` is a non-zero 16 KB page multiple.
@@ -649,7 +681,7 @@ impl MmapOwner {
         };
         if raw == libc::MAP_FAILED {
             return Err(MetalEngineError::Io {
-                context: "mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE) for BF16 conversion",
+                context: "mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE) for COW weight transform",
                 source: std::io::Error::last_os_error(),
             });
         }
@@ -677,7 +709,7 @@ impl MmapOwner {
         // and no `MTLBuffer` or external reference exists yet.
         let mutable_bytes =
             unsafe { std::slice::from_raw_parts_mut(owner.ptr.as_ptr(), owner.file_len) };
-        for span in spans {
+        for span in bf16_spans {
             let end = span.offset.checked_add(span.byte_len).ok_or(
                 MetalEngineError::ArithmeticOverflow {
                     context: "bf16 span end",
@@ -701,6 +733,41 @@ impl MmapOwner {
             }
         }
 
+        for span in transpose_spans {
+            let elem_count = span.src_rows.checked_mul(span.src_cols).ok_or(
+                MetalEngineError::ArithmeticOverflow {
+                    context: "lora transpose element count",
+                },
+            )?;
+            let byte_len =
+                elem_count
+                    .checked_mul(2)
+                    .ok_or(MetalEngineError::ArithmeticOverflow {
+                        context: "lora transpose byte length",
+                    })?;
+            let end =
+                span.offset
+                    .checked_add(byte_len)
+                    .ok_or(MetalEngineError::ArithmeticOverflow {
+                        context: "lora transpose span end",
+                    })?;
+            if end > mutable_bytes.len() {
+                return Err(MetalEngineError::InvalidWeights {
+                    context: "lora transpose bounds",
+                    detail: format!(
+                        "transpose span [{}, {end}) exceeds file length {}",
+                        span.offset,
+                        mutable_bytes.len()
+                    ),
+                });
+            }
+            transpose_f16_bytes_in_place(
+                &mut mutable_bytes[span.offset..end],
+                span.src_rows,
+                span.src_cols,
+            )?;
+        }
+
         // SAFETY: `owner.ptr` is 16 KB page-aligned and `owner.aligned_len` spans this private
         // mapping exclusively; downgrading to `PROT_READ` restores immutable read-only invariants.
         let rc = unsafe {
@@ -712,7 +779,7 @@ impl MmapOwner {
         };
         if rc != 0 {
             return Err(MetalEngineError::Io {
-                context: "mprotect(PROT_READ) after BF16 conversion",
+                context: "mprotect(PROT_READ) after COW weight transform",
                 source: std::io::Error::last_os_error(),
             });
         }
@@ -1121,6 +1188,7 @@ impl LoraAdapterWeights {
             })?;
         let mut mmap_owner = MmapOwner::map_readonly(&file, file_len)?;
         let mut bf16_spans = Vec::new();
+        let mut transpose_spans = Vec::new();
         let layers = {
             let bytes = mmap_owner.as_file_bytes();
             let data_base = parse_safetensors_data_offset(bytes)?;
@@ -1149,6 +1217,7 @@ impl LoraAdapterWeights {
                         h,
                         q_out,
                         &mut bf16_spans,
+                        &mut transpose_spans,
                     )?,
                     k_proj: parse_optional_lora_pair(
                         &st,
@@ -1159,6 +1228,7 @@ impl LoraAdapterWeights {
                         h,
                         kv_out,
                         &mut bf16_spans,
+                        &mut transpose_spans,
                     )?,
                     v_proj: parse_optional_lora_pair(
                         &st,
@@ -1169,6 +1239,7 @@ impl LoraAdapterWeights {
                         h,
                         kv_out,
                         &mut bf16_spans,
+                        &mut transpose_spans,
                     )?,
                     o_proj: parse_optional_lora_pair(
                         &st,
@@ -1179,6 +1250,7 @@ impl LoraAdapterWeights {
                         q_out,
                         h,
                         &mut bf16_spans,
+                        &mut transpose_spans,
                     )?,
                     gate_proj: parse_optional_lora_pair(
                         &st,
@@ -1189,6 +1261,7 @@ impl LoraAdapterWeights {
                         h,
                         i_dim,
                         &mut bf16_spans,
+                        &mut transpose_spans,
                     )?,
                     up_proj: parse_optional_lora_pair(
                         &st,
@@ -1199,6 +1272,7 @@ impl LoraAdapterWeights {
                         h,
                         i_dim,
                         &mut bf16_spans,
+                        &mut transpose_spans,
                     )?,
                     down_proj: parse_optional_lora_pair(
                         &st,
@@ -1209,6 +1283,7 @@ impl LoraAdapterWeights {
                         i_dim,
                         h,
                         &mut bf16_spans,
+                        &mut transpose_spans,
                     )?,
                 };
                 layers.push(layer);
@@ -1216,8 +1291,13 @@ impl LoraAdapterWeights {
             layers
         };
 
-        if !bf16_spans.is_empty() {
-            mmap_owner = MmapOwner::map_private_cow_bf16_to_f16(&file, file_len, &bf16_spans)?;
+        if !bf16_spans.is_empty() || !transpose_spans.is_empty() {
+            mmap_owner = MmapOwner::map_private_cow_transform(
+                &file,
+                file_len,
+                &bf16_spans,
+                &transpose_spans,
+            )?;
         }
         let buffer = MappedWeightBuffer::from_mmap(device, in_flight, canonical, mmap_owner)?;
 
@@ -1684,6 +1764,7 @@ fn parse_optional_lora_pair(
     in_dim: usize,
     out_dim: usize,
     bf16_spans: &mut Vec<Bf16Span>,
+    transpose_spans: &mut Vec<TransposeF16Span>,
 ) -> MetalResult<Option<LoraProjectionRef>> {
     let a_name = format!("{prefix}.lora_a");
     let b_name = format!("{prefix}.lora_b");
@@ -1724,24 +1805,27 @@ fn parse_optional_lora_pair(
             ),
         });
     }
-    if a_view.shape() != [rank, in_dim] {
+
+    // Auto-detect PEFT `[rank, in_dim]` / `[out_dim, rank]` vs `mlx-lm` `[in_dim, rank]` / `[rank, out_dim]`.
+    let a_is_peft = a_view.shape() == [rank, in_dim];
+    let b_is_peft = b_view.shape() == [out_dim, rank];
+    let a_is_mlx = a_view.shape() == [in_dim, rank];
+    let b_is_mlx = b_view.shape() == [rank, out_dim];
+
+    let layout = if a_is_peft && b_is_peft {
+        LoraWeightLayout::Peft
+    } else if a_is_mlx && b_is_mlx {
+        LoraWeightLayout::MlxTransposed
+    } else {
         return Err(MetalEngineError::InvalidWeights {
-            context: "lora_a shape",
+            context: "LoRA tensor shape",
             detail: format!(
-                "tensor `{a_name}` expected [{rank}, {in_dim}], got {:?}",
-                a_view.shape()
-            ),
-        });
-    }
-    if b_view.shape() != [out_dim, rank] {
-        return Err(MetalEngineError::InvalidWeights {
-            context: "lora_b shape",
-            detail: format!(
-                "tensor `{b_name}` expected [{out_dim}, {rank}], got {:?}",
+                "LoRA `{prefix}` expected PEFT (A=[{rank}, {in_dim}], B=[{out_dim}, {rank}]) or mlx-lm (A=[{in_dim}, {rank}], B=[{rank}, {out_dim}]), got A={:?}, B={:?}",
+                a_view.shape(),
                 b_view.shape()
             ),
         });
-    }
+    };
 
     let a_offset = tensor_file_offset(file_bytes, data_base, a_view.data(), &a_name, 2)?;
     let b_offset = tensor_file_offset(file_bytes, data_base, b_view.data(), &b_name, 2)?;
@@ -1755,6 +1839,18 @@ fn parse_optional_lora_pair(
         bf16_spans.push(Bf16Span {
             offset: b_offset,
             byte_len: b_view.data().len(),
+        });
+    }
+    if layout == LoraWeightLayout::MlxTransposed {
+        transpose_spans.push(TransposeF16Span {
+            offset: a_offset,
+            src_rows: in_dim,
+            src_cols: rank,
+        });
+        transpose_spans.push(TransposeF16Span {
+            offset: b_offset,
+            src_rows: rank,
+            src_cols: out_dim,
         });
     }
 
@@ -1771,4 +1867,181 @@ fn parse_optional_lora_pair(
         in_dim,
         out_dim,
     }))
+}
+
+/// Transposes a row-major `[src_rows, src_cols]` matrix of 2-byte FP16 elements in place into
+/// `[src_cols, src_rows]` layout.
+fn transpose_f16_bytes_in_place(
+    bytes: &mut [u8],
+    src_rows: usize,
+    src_cols: usize,
+) -> MetalResult<()> {
+    let expected = src_rows
+        .checked_mul(src_cols)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or(MetalEngineError::ArithmeticOverflow {
+            context: "transpose_f16_bytes_in_place size",
+        })?;
+    if bytes.len() != expected {
+        return Err(MetalEngineError::InvalidWeights {
+            context: "lora transpose byte length",
+            detail: format!(
+                "expected {expected} bytes for [{src_rows}, {src_cols}], got {}",
+                bytes.len()
+            ),
+        });
+    }
+    let mut dst = vec![0_u8; expected];
+    for r in 0..src_rows {
+        for c in 0..src_cols {
+            let src_idx = (r * src_cols + c) * 2;
+            let dst_idx = (c * src_rows + r) * 2;
+            dst[dst_idx] = bytes[src_idx];
+            dst[dst_idx + 1] = bytes[src_idx + 1];
+        }
+    }
+    bytes.copy_from_slice(&dst);
+    Ok(())
+}
+
+/// Resolves `(rank, alpha)` for a LoRA adapter `.safetensors` file under `adapter_root`:
+/// 1. Reads optional sibling `adapter_config.json` supporting `mlx-lm` (`lora_parameters.{rank,scale}`),
+///    PEFT (`{r, lora_alpha}`), and flat (`{rank, alpha|scale}`) schemas.
+/// 2. Falls back to inferring `rank` from the first `*.lora_a` tensor shape in the safetensors header
+///    with default `alpha = rank as f32`.
+pub fn read_lora_adapter_metadata(
+    adapter_root: &Path,
+    relative_adapter_path: &Path,
+) -> MetalResult<(usize, f32)> {
+    #[derive(Deserialize)]
+    struct MlxLoraParams {
+        rank: Option<usize>,
+        scale: Option<f32>,
+        alpha: Option<f32>,
+    }
+
+    #[derive(Deserialize)]
+    struct AdapterConfigJson {
+        #[serde(alias = "r")]
+        rank: Option<usize>,
+        #[serde(alias = "lora_alpha")]
+        alpha: Option<f32>,
+        scale: Option<f32>,
+        lora_parameters: Option<MlxLoraParams>,
+    }
+
+    reject_banned_weight_extension(relative_adapter_path)?;
+    let canonical = validate_safe_subpath(adapter_root, relative_adapter_path)?;
+
+    let sibling_rel = match relative_adapter_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("adapter_config.json"),
+        _ => PathBuf::from("adapter_config.json"),
+    };
+    if let Ok(cfg_canonical) = validate_safe_subpath(adapter_root, &sibling_rel)
+        && cfg_canonical.is_file()
+    {
+        let file = open_regular_readonly(&cfg_canonical, "open adapter_config.json")?;
+        let meta = file.metadata().map_err(|source| MetalEngineError::Io {
+            context: "stat adapter_config.json",
+            source,
+        })?;
+        if meta.len() > MAX_CONFIG_JSON_BYTES {
+            return Err(MetalEngineError::InvalidConfig {
+                field: "adapter_config.json",
+                reason: format!(
+                    "adapter_config.json size {} exceeds limit {}",
+                    meta.len(),
+                    MAX_CONFIG_JSON_BYTES
+                ),
+            });
+        }
+        let mut raw = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_CONFIG_JSON_BYTES + 1)
+            .read_to_end(&mut raw)
+            .map_err(|source| MetalEngineError::Io {
+                context: "read adapter_config.json",
+                source,
+            })?;
+        let parsed: AdapterConfigJson =
+            serde_json::from_slice(&raw).map_err(|err| MetalEngineError::InvalidConfig {
+                field: "adapter_config.json",
+                reason: format!("JSON parse failed: {err}"),
+            })?;
+        let rank = parsed
+            .lora_parameters
+            .as_ref()
+            .and_then(|p| p.rank)
+            .or(parsed.rank);
+        if let Some(rank) = rank {
+            if !SUPPORTED_LORA_RANKS.contains(&rank) {
+                return Err(MetalEngineError::InvalidConfig {
+                    field: "lora_rank",
+                    reason: format!("must be one of {SUPPORTED_LORA_RANKS:?}, got {rank}"),
+                });
+            }
+            let alpha = if let Some(a) = parsed
+                .lora_parameters
+                .as_ref()
+                .and_then(|p| p.alpha)
+                .or(parsed.alpha)
+            {
+                a
+            } else if let Some(scale) = parsed
+                .lora_parameters
+                .as_ref()
+                .and_then(|p| p.scale)
+                .or(parsed.scale)
+            {
+                // `mlx-lm` stores effective `scale = alpha / rank` directly in `lora_parameters.scale`.
+                scale * (rank as f32)
+            } else {
+                rank as f32
+            };
+            if !alpha.is_finite() || alpha <= 0.0 {
+                return Err(MetalEngineError::InvalidConfig {
+                    field: "lora_alpha",
+                    reason: format!("must be positive and finite, got {alpha}"),
+                });
+            }
+            return Ok((rank, alpha));
+        }
+    }
+
+    // Infer rank from the first `*.lora_a` tensor in the safetensors header.
+    let file = open_regular_readonly(&canonical, "open lora safetensors for metadata")?;
+    let meta = file.metadata().map_err(|source| MetalEngineError::Io {
+        context: "stat lora safetensors for metadata",
+        source,
+    })?;
+    let file_len =
+        usize::try_from(meta.len()).map_err(|_| MetalEngineError::ArithmeticOverflow {
+            context: "lora file length to usize",
+        })?;
+    let mmap_owner = MmapOwner::map_readonly(&file, file_len)?;
+    let bytes = mmap_owner.as_file_bytes();
+    let _ = parse_safetensors_data_offset(bytes)?;
+    let st = SafeTensors::deserialize(bytes).map_err(|err| MetalEngineError::InvalidWeights {
+        context: "deserialize lora safetensors for metadata",
+        detail: err.to_string(),
+    })?;
+    for (name, view) in st.tensors() {
+        if name.ends_with(".lora_a") && view.shape().len() == 2 {
+            let inferred_rank = view.shape()[0].min(view.shape()[1]);
+            if SUPPORTED_LORA_RANKS.contains(&inferred_rank) {
+                return Ok((inferred_rank, inferred_rank as f32));
+            }
+            return Err(MetalEngineError::InvalidConfig {
+                field: "lora_rank",
+                reason: format!(
+                    "inferred rank {inferred_rank} from `{name}` shape {:?} not in {SUPPORTED_LORA_RANKS:?}",
+                    view.shape()
+                ),
+            });
+        }
+    }
+
+    Err(MetalEngineError::InvalidWeights {
+        context: "lora metadata inference",
+        detail: "no `*.lora_a` 2D tensor found in LoRA safetensors archive".to_owned(),
+    })
 }

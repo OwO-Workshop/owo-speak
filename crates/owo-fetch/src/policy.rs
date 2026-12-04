@@ -12,6 +12,11 @@ use crate::error::{FetchError, FetchResult};
 /// Unconditionally banned executable Python pickle weight extensions (lowercase, without dot).
 pub const BANNED_PICKLE_EXTENSIONS: &[&str] = &["pkl", "pickle", "pt", "pth", "ckpt", "bin"];
 
+/// Known precompiled Apple CoreML binary blob filenames permitted strictly inside `.mlmodelc`
+/// bundle trees (matching `crates/owo-asr/src/model_path.rs`). Never permitted outside `.mlmodelc`
+/// bundles or under archive wrappers (e.g. `coremldata.bin.gz`).
+pub const COREML_BINARY_BLOB_NAMES: &[&str] = &["coremldata.bin", "weight.bin"];
+
 /// Trailing wrapper extensions stripped iteratively when scanning for disguised pickle archives
 /// such as `weights.pt.gz` or `model.bin.tar.gz`.
 const ARCHIVE_WRAPPER_EXTENSIONS: &[&str] = &["gz", "tgz", "tar", "zst", "xz", "bz2"];
@@ -113,17 +118,53 @@ pub fn reject_banned_pickle_filename(path: &Path) -> FetchResult<()> {
     Ok(())
 }
 
+/// Returns `true` when `filename` is an exact allowlisted CoreML binary weight/program filename
+/// (`coremldata.bin` or `weight.bin`, case-insensitive).
+pub fn is_allowed_coreml_binary_blob(filename: &str) -> bool {
+    COREML_BINARY_BLOB_NAMES
+        .iter()
+        .any(|allowed| filename.eq_ignore_ascii_case(allowed))
+}
+
 /// Rejects a relative path if any path segment carries a banned pickle extension.
+///
+/// Allowlisted CoreML binary blobs (`coremldata.bin`, `weight.bin`) are permitted strictly as
+/// regular leaf filenames underneath a `.mlmodelc` directory segment; all other `.bin` and pickle
+/// artifacts remain unconditionally banned.
 pub fn reject_banned_pickle_relative_path(rel: &Path) -> FetchResult<()> {
-    for component in rel.components() {
-        if let Component::Normal(segment) = component {
-            let segment_str = segment.to_string_lossy();
-            if let Some(ext) = banned_pickle_extension(&segment_str) {
-                return Err(FetchError::BannedPickleArtifact {
-                    path: rel.to_path_buf(),
-                    extension: format!(".{ext}"),
-                });
-            }
+    reject_banned_pickle_relative_path_with_context(rel, false)
+}
+
+/// Rejects a relative path if any segment carries a banned pickle extension, optionally treating
+/// the path root as already inside a `.mlmodelc` bundle archive (`allow_coreml_blobs = true`).
+pub fn reject_banned_pickle_relative_path_with_context(
+    rel: &Path,
+    allow_coreml_blobs: bool,
+) -> FetchResult<()> {
+    let normal_segments: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(segment) => Some(segment),
+            _ => None,
+        })
+        .collect();
+
+    let mut inside_mlmodelc = allow_coreml_blobs;
+    let total = normal_segments.len();
+    for (idx, segment) in normal_segments.into_iter().enumerate() {
+        let segment_str = segment.to_string_lossy();
+        let is_leaf = idx + 1 == total;
+        if is_leaf && inside_mlmodelc && is_allowed_coreml_binary_blob(&segment_str) {
+            continue;
+        }
+        if let Some(ext) = banned_pickle_extension(&segment_str) {
+            return Err(FetchError::BannedPickleArtifact {
+                path: rel.to_path_buf(),
+                extension: format!(".{ext}"),
+            });
+        }
+        if !is_leaf && segment_str.to_ascii_lowercase().ends_with(".mlmodelc") {
+            inside_mlmodelc = true;
         }
     }
     Ok(())
@@ -187,6 +228,16 @@ pub fn resolve_redirect_url(current_url: &str, location: &str) -> FetchResult<Va
 ///
 /// Returns `Ok(None)` when the entry is literally the archive root `.` (directory header).
 pub fn validate_archive_entry_path(raw_path: &Path) -> FetchResult<Option<PathBuf>> {
+    validate_archive_entry_path_for_bundle(raw_path, false)
+}
+
+/// Validates an archive entry path with explicit `.mlmodelc` bundle context so allowlisted CoreML
+/// binary blobs (`coremldata.bin`, `weight.bin`) are permitted inside `.mlmodelc` archives while
+/// all pickle and arbitrary `.bin` artifacts remain banned.
+pub fn validate_archive_entry_path_for_bundle(
+    raw_path: &Path,
+    allow_coreml_blobs: bool,
+) -> FetchResult<Option<PathBuf>> {
     let raw_bytes = raw_path.as_os_str().as_encoded_bytes();
     if raw_bytes.is_empty() {
         return Err(FetchError::UnsafeArchiveEntry {
@@ -258,7 +309,7 @@ pub fn validate_archive_entry_path(raw_path: &Path) -> FetchResult<Option<PathBu
         return Ok(None);
     }
 
-    reject_banned_pickle_relative_path(&clean)?;
+    reject_banned_pickle_relative_path_with_context(&clean, allow_coreml_blobs)?;
     Ok(Some(clean))
 }
 
@@ -492,6 +543,83 @@ mod tests {
             validate_archive_entry_path(Path::new("weights/model.PT")),
             Err(FetchError::BannedPickleArtifact { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn coreml_binary_blobs_allowed_strictly_inside_mlmodelc_while_pickle_remains_banned()
+    -> FetchResult<()> {
+        // Allowed inside explicit `.mlmodelc` archive extraction context.
+        assert_eq!(
+            validate_archive_entry_path_for_bundle(Path::new("coremldata.bin"), true)?,
+            Some(PathBuf::from("coremldata.bin"))
+        );
+        assert_eq!(
+            validate_archive_entry_path_for_bundle(Path::new("weights/weight.bin"), true)?,
+            Some(PathBuf::from("weights/weight.bin"))
+        );
+        assert_eq!(
+            validate_archive_entry_path_for_bundle(
+                Path::new("encoder.mlmodelc/weights/weight.bin"),
+                true
+            )?,
+            Some(PathBuf::from("encoder.mlmodelc/weights/weight.bin"))
+        );
+
+        // Allowed under a `.mlmodelc` directory segment even with default context.
+        assert!(
+            reject_banned_pickle_relative_path(Path::new(
+                "parakeet-tdt-0.6b-v2.mlmodelc/coremldata.bin"
+            ))
+            .is_ok()
+        );
+        assert!(
+            reject_banned_pickle_relative_path(Path::new(
+                "parakeet-tdt-0.6b-v2.mlmodelc/encoder.mlmodelc/weights/weight.bin"
+            ))
+            .is_ok()
+        );
+
+        // Rejected outside `.mlmodelc` (e.g. top-level or inside MLX bundle).
+        for disallowed in [
+            "coremldata.bin",
+            "weights/weight.bin",
+            "qwen3-0.6b/coremldata.bin",
+            "qwen3-0.6b/weight.bin",
+        ] {
+            assert!(
+                matches!(
+                    reject_banned_pickle_relative_path(Path::new(disallowed)),
+                    Err(FetchError::BannedPickleArtifact { .. })
+                ),
+                "expected `{disallowed}` outside .mlmodelc to be rejected"
+            );
+        }
+
+        // Non-allowlisted `.bin`, pickle extensions, disguised wrappers, and `.bin` directories
+        // remain unconditionally banned even inside `.mlmodelc`.
+        for banned_even_in_mlmodelc in [
+            "pytorch_model.bin",
+            "weights/pytorch_model.bin",
+            "model.pkl",
+            "weights/evil.pickle",
+            "weights/checkpoint.pt",
+            "weights/adapter.pth",
+            "weights/model.ckpt",
+            "coremldata.bin.gz",
+            "coremldata.bin/nested.txt",
+        ] {
+            assert!(
+                matches!(
+                    validate_archive_entry_path_for_bundle(
+                        Path::new(banned_even_in_mlmodelc),
+                        true
+                    ),
+                    Err(FetchError::BannedPickleArtifact { .. })
+                ),
+                "expected `{banned_even_in_mlmodelc}` to stay banned inside .mlmodelc"
+            );
+        }
         Ok(())
     }
 

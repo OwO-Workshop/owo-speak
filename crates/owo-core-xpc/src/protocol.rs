@@ -142,6 +142,12 @@ pub enum CoreResponse {
         core_dumps_disabled: bool,
         /// Total LLM KV-cache wipes performed since launch.
         kv_cache_clears: u64,
+        /// Active local ASR backend identifier (e.g. `coreml-ane-parakeet-tdt` / `apple-on-device-speech`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asr_backend: Option<String>,
+        /// Active local cleanup backend identifier (`qwen3-metal` or `deterministic`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cleanup_backend: Option<String>,
     },
     /// Cleaned dictation response (sensitive text redacted in `Debug`).
     Dictation(DictationReply),
@@ -219,12 +225,16 @@ impl fmt::Debug for CoreResponse {
                 version,
                 core_dumps_disabled,
                 kv_cache_clears,
+                asr_backend,
+                cleanup_backend,
             } => f
                 .debug_struct("CoreResponse::Pong")
                 .field("service_id", service_id)
                 .field("version", version)
                 .field("core_dumps_disabled", core_dumps_disabled)
                 .field("kv_cache_clears", kv_cache_clears)
+                .field("asr_backend", asr_backend)
+                .field("cleanup_backend", cleanup_backend)
                 .finish(),
             Self::Dictation(reply) => f
                 .debug_tuple("CoreResponse::Dictation")

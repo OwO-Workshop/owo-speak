@@ -211,7 +211,14 @@ pub fn download_model(
             })?
             .to_path_buf();
 
-        extract_verified_archive(&part_path, is_gzip, &staged_bundle, extraction_limit)?;
+        let allow_coreml_blobs = entry.format == ModelFormat::Mlmodelc;
+        extract_verified_archive_with_context(
+            &part_path,
+            is_gzip,
+            &staged_bundle,
+            extraction_limit,
+            allow_coreml_blobs,
+        )?;
 
         // Drop and remove the `.part` archive now that extraction succeeded.
         drop(part_guard);
@@ -219,7 +226,8 @@ pub fn download_model(
             validate_mlx_bundle_required_files(&staged_bundle, &entry.id)?;
         }
 
-        let (extracted_bytes, extracted_sha256) = hash_directory_tree(&staged_bundle, true)?;
+        let (extracted_bytes, extracted_sha256) =
+            hash_directory_tree_with_context(&staged_bundle, true, allow_coreml_blobs)?;
         if let (Some(expected_size), Some(expected_hash)) =
             (entry.extracted_byte_size, entry.extracted_sha256.as_deref())
         {
@@ -379,17 +387,20 @@ pub fn import_local_model(
                 } else {
                     entry.expected_installed_pin().0
                 };
+                let allow_coreml_blobs = entry.format == ModelFormat::Mlmodelc;
                 copy_directory_bundle_secure(
                     &normalized_source,
                     &staged_bundle,
                     &entry.id,
                     max_bytes,
+                    allow_coreml_blobs,
                 )?;
                 if entry.format == ModelFormat::MlxBundle {
                     validate_mlx_bundle_required_files(&staged_bundle, &entry.id)?;
                 }
 
-                let (bytes, sha256) = hash_directory_tree(&staged_bundle, true)?;
+                let (bytes, sha256) =
+                    hash_directory_tree_with_context(&staged_bundle, true, allow_coreml_blobs)?;
                 if !allow_unpinned {
                     let (expected_size, expected_hash) = entry.expected_installed_pin();
                     verify_exact_size_and_hash(
@@ -463,13 +474,21 @@ pub fn import_local_model(
                         reason: "staged archive bundle dir missing".to_owned(),
                     })?
                     .to_path_buf();
-                extract_verified_archive(&part_path, is_gzip, &staged_bundle, extraction_limit)?;
+                let allow_coreml_blobs = entry.format == ModelFormat::Mlmodelc;
+                extract_verified_archive_with_context(
+                    &part_path,
+                    is_gzip,
+                    &staged_bundle,
+                    extraction_limit,
+                    allow_coreml_blobs,
+                )?;
                 drop(part_guard);
                 if entry.format == ModelFormat::MlxBundle {
                     validate_mlx_bundle_required_files(&staged_bundle, &entry.id)?;
                 }
 
-                let (bytes, sha256) = hash_directory_tree(&staged_bundle, true)?;
+                let (bytes, sha256) =
+                    hash_directory_tree_with_context(&staged_bundle, true, allow_coreml_blobs)?;
                 if !allow_unpinned
                     && let (Some(expected_size), Some(expected_hash)) =
                         (entry.extracted_byte_size, entry.extracted_sha256.as_deref())
@@ -599,8 +618,12 @@ pub fn verify_models_dir(manifest: &ModelManifest, dir: &Path) -> FetchResult<Ve
                             {
                                 Err(err.to_string())
                             } else {
-                                hash_directory_tree(&target_path, true)
-                                    .map_err(|err| err.to_string())
+                                hash_directory_tree_with_context(
+                                    &target_path,
+                                    true,
+                                    entry.format == ModelFormat::Mlmodelc,
+                                )
+                                .map_err(|err| err.to_string())
                             }
                         }
                     }
@@ -697,8 +720,27 @@ pub fn verify_models_dir(manifest: &ModelManifest, dir: &Path) -> FetchResult<Ve
 /// rejecting symlinks, special files, banned pickle filenames, and (when `enforce_private_perms`)
 /// any directory not `0700` or file not `0600`.
 pub fn hash_directory_tree(root: &Path, enforce_private_perms: bool) -> FetchResult<(u64, String)> {
+    let allow_coreml_blobs = root
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mlmodelc"));
+    hash_directory_tree_with_context(root, enforce_private_perms, allow_coreml_blobs)
+}
+
+/// Computes a deterministic `(total_bytes, lowercase_sha256_hex)` fingerprint with explicit
+/// `.mlmodelc` CoreML binary blob context.
+pub fn hash_directory_tree_with_context(
+    root: &Path,
+    enforce_private_perms: bool,
+    allow_coreml_blobs: bool,
+) -> FetchResult<(u64, String)> {
     let mut files = Vec::new();
-    collect_directory_files(root, Path::new(""), enforce_private_perms, &mut files)?;
+    collect_directory_files(
+        root,
+        Path::new(""),
+        enforce_private_perms,
+        allow_coreml_blobs,
+        &mut files,
+    )?;
     files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
     let mut hasher = Sha256::new();
@@ -760,12 +802,35 @@ pub fn extract_verified_archive(
     target_dir: &Path,
     max_uncompressed_bytes: u64,
 ) -> FetchResult<u64> {
+    extract_verified_archive_with_context(
+        archive_path,
+        is_gzip,
+        target_dir,
+        max_uncompressed_bytes,
+        false,
+    )
+}
+
+/// Safely extracts a `.tar` or `.tar.gz` archive with explicit `.mlmodelc` CoreML binary blob
+/// allowlist context (`coremldata.bin`, `weight.bin`).
+pub fn extract_verified_archive_with_context(
+    archive_path: &Path,
+    is_gzip: bool,
+    target_dir: &Path,
+    max_uncompressed_bytes: u64,
+    allow_coreml_blobs: bool,
+) -> FetchResult<u64> {
     let file = open_regular_file_nofollow(archive_path)?;
     if is_gzip {
         let decoder = GzDecoder::new(file);
-        extract_tar_reader(decoder, target_dir, max_uncompressed_bytes)
+        extract_tar_reader(
+            decoder,
+            target_dir,
+            max_uncompressed_bytes,
+            allow_coreml_blobs,
+        )
     } else {
-        extract_tar_reader(file, target_dir, max_uncompressed_bytes)
+        extract_tar_reader(file, target_dir, max_uncompressed_bytes, allow_coreml_blobs)
     }
 }
 
@@ -773,6 +838,7 @@ fn extract_tar_reader<R: Read>(
     reader: R,
     target_dir: &Path,
     max_uncompressed_bytes: u64,
+    allow_coreml_blobs: bool,
 ) -> FetchResult<u64> {
     let mut archive = Archive::new(reader);
     let entries = archive.entries().map_err(|source| FetchError::Io {
@@ -807,13 +873,17 @@ fn extract_tar_reader<R: Read>(
 
         match entry_type {
             EntryType::Directory => {
-                let Some(clean_rel) = policy::validate_archive_entry_path(&raw_path)? else {
+                let Some(clean_rel) =
+                    policy::validate_archive_entry_path_for_bundle(&raw_path, allow_coreml_blobs)?
+                else {
                     continue;
                 };
                 create_private_subdirs_under(target_dir, &clean_rel)?;
             }
             EntryType::Regular => {
-                let Some(clean_rel) = policy::validate_archive_entry_path(&raw_path)? else {
+                let Some(clean_rel) =
+                    policy::validate_archive_entry_path_for_bundle(&raw_path, allow_coreml_blobs)?
+                else {
                     return Err(FetchError::UnsafeArchiveEntry {
                         entry: raw_path.display().to_string(),
                         reason: "regular file entry cannot target archive root `.`".to_owned(),
@@ -1038,6 +1108,7 @@ fn copy_directory_bundle_secure(
     staged_dest: &Path,
     model_id: &str,
     max_total_bytes: u64,
+    allow_coreml_blobs: bool,
 ) -> FetchResult<u64> {
     let mut total_bytes = 0_u64;
     let mut file_count = 0_usize;
@@ -1047,18 +1118,21 @@ fn copy_directory_bundle_secure(
         staged_dest,
         model_id,
         max_total_bytes,
+        allow_coreml_blobs,
         &mut total_bytes,
         &mut file_count,
     )?;
     Ok(total_bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_dir_recursive(
     src_root: &Path,
     rel: &Path,
     staged_dest: &Path,
     model_id: &str,
     max_total_bytes: u64,
+    allow_coreml_blobs: bool,
     total_bytes: &mut u64,
     file_count: &mut usize,
 ) -> FetchResult<()> {
@@ -1083,7 +1157,7 @@ fn copy_dir_recursive(
         let entry_rel = rel.join(&name);
 
         // Enforce pickle hard-ban on every nested file and directory unconditionally.
-        policy::reject_banned_pickle_relative_path(&entry_rel)?;
+        policy::reject_banned_pickle_relative_path_with_context(&entry_rel, allow_coreml_blobs)?;
 
         let entry_src = entry.path();
         let meta = fs::symlink_metadata(&entry_src).map_err(|source| FetchError::Io {
@@ -1111,6 +1185,7 @@ fn copy_dir_recursive(
                 staged_dest,
                 model_id,
                 max_total_bytes,
+                allow_coreml_blobs,
                 total_bytes,
                 file_count,
             )?;
@@ -1184,6 +1259,7 @@ fn collect_directory_files(
     root: &Path,
     rel: &Path,
     enforce_private_perms: bool,
+    allow_coreml_blobs: bool,
     out: &mut Vec<(String, PathBuf)>,
 ) -> FetchResult<()> {
     let cur = if rel.as_os_str().is_empty() {
@@ -1204,7 +1280,7 @@ fn collect_directory_files(
         })?;
         let name = entry.file_name();
         let entry_rel = rel.join(&name);
-        policy::reject_banned_pickle_relative_path(&entry_rel)?;
+        policy::reject_banned_pickle_relative_path_with_context(&entry_rel, allow_coreml_blobs)?;
 
         let abs_path = entry.path();
         let meta = fs::symlink_metadata(&abs_path).map_err(|source| FetchError::Io {
@@ -1225,7 +1301,13 @@ fn collect_directory_files(
                     mode,
                 }));
             }
-            collect_directory_files(root, &entry_rel, enforce_private_perms, out)?;
+            collect_directory_files(
+                root,
+                &entry_rel,
+                enforce_private_perms,
+                allow_coreml_blobs,
+                out,
+            )?;
         } else if meta.is_file() {
             if enforce_private_perms && mode != PRIVATE_FILE_MODE {
                 return Err(FetchError::Core(OwoError::InsecurePermissions {

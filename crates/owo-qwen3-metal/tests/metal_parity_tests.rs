@@ -1608,3 +1608,184 @@ fn test_logits_mode_prefill_parity_and_dispatch_reduction() {
 
     fixture.cleanup();
 }
+
+#[test]
+fn test_mlx_lora_auto_transpose_matches_peft_logits_and_preserves_disk_file() {
+    use owo_qwen3_metal::{
+        LoraProjection, MetalEngineError, read_lora_adapter_metadata, serialize_aligned_safetensors,
+    };
+    use safetensors::SafeTensors;
+
+    let Some(rt) = get_runtime_or_skip() else {
+        return;
+    };
+
+    let dir = create_private_test_dir("mlx_lora_transpose_parity");
+    let cfg_res = Qwen3Config::synthetic_for_tests(2, 128, 256, 4, 2, 64, 128, 64, QuantBits::Q4);
+    assert!(cfg_res.is_ok());
+    let Ok(cfg) = cfg_res else { return };
+    let max_ctx = 64_usize;
+    let rank = 8_usize;
+    let alpha = 16.0_f32;
+
+    let lora_projs = [
+        LoraProjection::Q,
+        LoraProjection::K,
+        LoraProjection::V,
+        LoraProjection::O,
+        LoraProjection::Gate,
+        LoraProjection::Up,
+        LoraProjection::Down,
+    ];
+    let fixture_res = SyntheticModelFixture::generate(
+        &dir,
+        cfg.clone(),
+        QuantBits::Q4,
+        QuantBits::Q4,
+        max_ctx,
+        Some((rank, alpha, &lora_projs)),
+        9001,
+    );
+    assert!(fixture_res.is_ok());
+    let Ok(fixture) = fixture_res else { return };
+    let Some(peft_rel) = fixture.lora_rel.clone() else {
+        fixture.cleanup();
+        return;
+    };
+
+    // Transpose every 2D FP16 tensor in the PEFT LoRA file into `mlx-lm` shape (`[in, rank]` / `[rank, out]`).
+    let Ok(peft_bytes) = std::fs::read(fixture.model_root.join(&peft_rel)) else {
+        fixture.cleanup();
+        return;
+    };
+    let Ok(peft_st) = SafeTensors::deserialize(&peft_bytes) else {
+        fixture.cleanup();
+        return;
+    };
+
+    let mut mlx_names = Vec::new();
+    let mut mlx_meta: Vec<(&str, Vec<usize>, Vec<u8>)> = Vec::new();
+    let mut mixed_names = Vec::new();
+    let mut mixed_meta: Vec<(&str, Vec<usize>, Vec<u8>)> = Vec::new();
+
+    for (name, view) in peft_st.tensors() {
+        let shape = view.shape();
+        assert_eq!(shape.len(), 2);
+        let rows = shape[0];
+        let cols = shape[1];
+        let src = view.data();
+        let mut transposed = vec![0_u8; src.len()];
+        for r in 0..rows {
+            for c in 0..cols {
+                let s = (r * cols + c) * 2;
+                let d = (c * rows + r) * 2;
+                transposed[d] = src[s];
+                transposed[d + 1] = src[s + 1];
+            }
+        }
+        mlx_names.push(name.clone());
+        mlx_meta.push(("F16", vec![cols, rows], transposed.clone()));
+
+        // Build a deliberately corrupted mixed-layout file (PEFT A + MLX B) for negative testing.
+        mixed_names.push(name.clone());
+        if name.ends_with(".lora_b") {
+            mixed_meta.push(("F16", vec![cols, rows], transposed));
+        } else {
+            mixed_meta.push(("F16", vec![rows, cols], src.to_vec()));
+        }
+    }
+
+    let mlx_refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = mlx_names
+        .iter()
+        .zip(mlx_meta)
+        .map(|(n, (dt, sh, d))| (n.as_str(), dt, sh, d))
+        .collect();
+    let Ok(mlx_bytes) = serialize_aligned_safetensors(&mlx_refs) else {
+        fixture.cleanup();
+        return;
+    };
+    let mlx_dir = fixture.model_root.join("mlx_adapters");
+    assert!(std::fs::create_dir_all(&mlx_dir).is_ok());
+    let mlx_rel = std::path::PathBuf::from("mlx_adapters/adapters.safetensors");
+    let mlx_abs = fixture.model_root.join(&mlx_rel);
+    assert!(std::fs::write(&mlx_abs, &mlx_bytes).is_ok());
+    assert!(
+        std::fs::write(
+            mlx_dir.join("adapter_config.json"),
+            r#"{"lora_parameters":{"rank":8,"scale":2.0}}"#,
+        )
+        .is_ok()
+    );
+
+    // Verify metadata parser extracts `rank = 8` and `alpha = scale * rank = 16.0`.
+    let meta_res = read_lora_adapter_metadata(&fixture.model_root, &mlx_rel);
+    assert!(meta_res.is_ok(), "metadata read failed: {meta_res:?}");
+    if let Ok((meta_rank, meta_alpha)) = meta_res {
+        assert_eq!(meta_rank, 8);
+        assert!((meta_alpha - 16.0).abs() < 1e-6);
+    }
+
+    let mixed_refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = mixed_names
+        .iter()
+        .zip(mixed_meta)
+        .map(|(n, (dt, sh, d))| (n.as_str(), dt, sh, d))
+        .collect();
+    let Ok(mixed_bytes) = serialize_aligned_safetensors(&mixed_refs) else {
+        fixture.cleanup();
+        return;
+    };
+    let mixed_rel = std::path::PathBuf::from("mixed_bad_lora.safetensors");
+    assert!(std::fs::write(fixture.model_root.join(&mixed_rel), &mixed_bytes).is_ok());
+
+    let make_engine = || {
+        let engine_cfg = Qwen3MetalConfig::synthetic(
+            fixture.model_root.clone(),
+            fixture.weights_rel.clone(),
+            cfg.clone(),
+            max_ctx,
+        );
+        let tok = ByteFallbackTokenizer::new(cfg.vocab_size, vec![127]).ok()?;
+        Qwen3MetalEngine::load(Arc::clone(&rt), engine_cfg, Box::new(tok)).ok()
+    };
+
+    let Some(mut peft_engine) = make_engine() else {
+        fixture.cleanup();
+        return;
+    };
+    let Some(mut mlx_engine) = make_engine() else {
+        fixture.cleanup();
+        return;
+    };
+
+    assert!(peft_engine.attach_lora(peft_rel, rank, alpha, None).is_ok());
+    assert!(mlx_engine.attach_lora(mlx_rel, rank, alpha, None).is_ok());
+
+    let prompt = [3_u32, 11, 29, 47, 61];
+    let peft_out = peft_engine.forward_batch_logits(&prompt, 0);
+    let mlx_out = mlx_engine.forward_batch_logits(&prompt, 0);
+    assert!(peft_out.is_ok() && mlx_out.is_ok());
+    if let (Ok((peft_logits, peft_ids)), Ok((mlx_logits, mlx_ids))) = (peft_out, mlx_out) {
+        assert_eq!(peft_ids, mlx_ids);
+        let diff = max_abs_diff(&peft_logits, &mlx_logits);
+        assert!(
+            diff < 1e-5,
+            "mlx-lm transposed LoRA diverged from PEFT LoRA: max_abs_diff={diff}"
+        );
+    }
+
+    // Verify disk file remained byte-for-byte immutable after COW transpose.
+    let after_bytes = std::fs::read(&mlx_abs);
+    assert!(after_bytes.is_ok());
+    if let Ok(disk_bytes) = after_bytes {
+        assert_eq!(disk_bytes, mlx_bytes);
+    }
+
+    // Mixed PEFT/MLX shape corruption must fail closed.
+    let bad_attach = mlx_engine.attach_lora(mixed_rel, rank, alpha, None);
+    assert!(
+        matches!(bad_attach, Err(MetalEngineError::InvalidWeights { .. })),
+        "expected InvalidWeights on mixed PEFT/MLX LoRA, got: {bad_attach:?}"
+    );
+
+    fixture.cleanup();
+}
