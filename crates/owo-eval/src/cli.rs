@@ -44,7 +44,7 @@ pub enum Command {
         /// Optional output path written atomically (`0700`/`0600`).
         out: Option<PathBuf>,
         /// Configurable CI pass/fail thresholds.
-        thresholds: EvalThresholds,
+        thresholds: Box<EvalThresholds>,
     },
 }
 
@@ -107,7 +107,7 @@ pub fn execute_command(command: Command) -> EvalResult<(String, bool)> {
             format,
             out,
             thresholds,
-        } => execute_run(dataset, predictions, mode, format, out, thresholds),
+        } => execute_run(dataset, predictions, mode, format, out, *thresholds),
     }
 }
 
@@ -211,6 +211,11 @@ fn parse_run_args(args: &[String]) -> EvalResult<Command> {
                 })?;
                 thresholds.max_p95_e2e_us = Some(parsed);
             }
+            "--min-formatting-score" => {
+                let value = next_arg(args, &mut idx, "--min-formatting-score")?;
+                thresholds.min_formatting_match_score =
+                    Some(parse_f64_flag("--min-formatting-score", value)?);
+            }
             other => {
                 return Err(EvalError::CliUsage {
                     message: format!("unknown flag `{other}` for `run`"),
@@ -256,7 +261,7 @@ fn parse_run_args(args: &[String]) -> EvalResult<Command> {
         mode: resolved_mode,
         format,
         out,
-        thresholds,
+        thresholds: Box::new(thresholds),
     })
 }
 

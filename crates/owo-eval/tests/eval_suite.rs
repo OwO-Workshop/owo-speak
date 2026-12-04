@@ -7,13 +7,14 @@ use std::process::Command as ProcessCommand;
 use owo_core::{AppContext, DictionaryEntry, ToneProfile};
 use owo_eval::cli::{Command, OutputFormat, execute_command, parse_args};
 use owo_eval::error::EvalError;
+use owo_eval::formatting::compute_formatting_metrics;
 use owo_eval::latency::{DurationBucket, LatencyTracker, MAX_LATENCY_US, PipelineStage};
 use owo_eval::metrics::{
     compute_biasing_metrics, compute_cer, compute_strict_amend, compute_wer, is_exact_zero_edit,
     normalize_whisper_english,
 };
 use owo_eval::report::{render_json_report, render_markdown_report, write_report_atomic};
-use owo_eval::runner::{EvalRunMode, EvalThresholds, evaluate_with_mode};
+use owo_eval::runner::{EvalRunMode, EvalThresholds, evaluate_with_mode, load_baseline_json};
 use owo_eval::safety::{
     SafetyConfig, SafetyDetector, SafetyViolationKind, max_consecutive_trigram_repeats,
     zlib_compression_ratio,
@@ -664,6 +665,124 @@ fn committed_v1_datasets_validate_cover_all_categories_and_pass_gold_sanity_with
         Some(1),
         "passthrough on safety_adversarial_v1 must exit 1 on S2 BoH violations"
     );
+
+    Ok(())
+}
+
+#[test]
+fn formatting_metrics_thresholds_markdown_report_and_baseline_loader_work_end_to_end() -> TestResult
+{
+    let mut case = sample_case(
+        "fmt_1",
+        "uh check whisper context inside tokio sync first add caching second fix timeout",
+        "Check WhisperContext inside tokio::sync:\n- Add caching\n- Fix timeout",
+    );
+    case.custom_dictionary = vec![
+        DictionaryEntry {
+            canonical: "WhisperContext".to_owned(),
+            phonetic_aliases: vec!["whisper context".to_owned()],
+            case_sensitive: true,
+        },
+        DictionaryEntry {
+            canonical: "tokio::sync".to_owned(),
+            phonetic_aliases: vec!["tokio sync".to_owned()],
+            case_sensitive: true,
+        },
+    ];
+
+    // Gold-sanity scores 1.0 formatting match, 0.0 filler leakage, and renders Markdown rows.
+    let gold_report = evaluate_with_mode(
+        "fmt_gold",
+        std::slice::from_ref(&case),
+        EvalRunMode::GoldSanity,
+        None,
+        &EvalThresholds {
+            min_formatting_match_score: Some(0.99),
+            min_punctuation_f1: Some(0.99),
+            max_filler_leakage_rate: Some(0.0),
+            min_tech_term_accuracy: Some(0.99),
+            min_strict_char_fidelity: Some(0.99),
+            ..EvalThresholds::default()
+        },
+        SafetyConfig::default(),
+    )?;
+    assert!(gold_report.all_gates_passed);
+    assert_eq!(gold_report.metrics.formatting.formatting_match_score, 1.0);
+    assert_eq!(gold_report.metrics.formatting.punctuation_f1, 1.0);
+    assert_eq!(gold_report.metrics.formatting.filler_leakage_rate, 0.0);
+    assert_eq!(gold_report.metrics.formatting.tech_term_accuracy, 1.0);
+    assert_eq!(gold_report.metrics.formatting.strict_char_fidelity, 1.0);
+
+    let md = render_markdown_report(&gold_report);
+    assert!(md.contains("| Formatting Match Score | 100.00% |"));
+    assert!(md.contains("| Punctuation F1 | 100.00% |"));
+    assert!(md.contains("| Filler Leakage Rate | 0.00% |"));
+    assert!(md.contains("| Tech Term Accuracy | 100.00% |"));
+    assert!(md.contains("| Strict Char Fidelity | 100.00% |"));
+
+    // Degraded passthrough prediction trips formatting gates cleanly.
+    let degraded_pred = PredictionRecord {
+        id: case.id.clone(),
+        output: case.raw_asr_input.clone(),
+        stage_latencies_us: None,
+    };
+    let degraded = evaluate_with_mode(
+        "fmt_degraded",
+        std::slice::from_ref(&case),
+        EvalRunMode::Predictions,
+        Some(&[degraded_pred]),
+        &EvalThresholds {
+            min_formatting_match_score: Some(0.80),
+            max_filler_leakage_rate: Some(0.10),
+            fail_on_non_adversarial_safety_violations: false,
+            ..EvalThresholds::default()
+        },
+        SafetyConfig::live_safety_only(),
+    )?;
+    assert!(!degraded.all_gates_passed);
+    assert!(degraded.metrics.formatting.formatting_match_score < 0.50);
+    assert_eq!(degraded.metrics.formatting.filler_leakage_rate, 1.0);
+    assert_eq!(degraded.metrics.formatting.tech_term_accuracy, 0.0);
+    assert_eq!(degraded.metrics.formatting.punctuation_f1, 0.0);
+    assert_eq!(
+        degraded.cases[0].formatting,
+        compute_formatting_metrics(
+            &case.raw_asr_input,
+            &case.gold_clean,
+            &case.raw_asr_input,
+            &case.custom_dictionary,
+            degraded.cases[0].strict_amend,
+        )
+    );
+
+    // Invalid formatting thresholds fail validation before running.
+    let invalid_fmt_threshold = EvalThresholds {
+        min_formatting_match_score: Some(1.2),
+        ..EvalThresholds::default()
+    };
+    assert!(matches!(
+        invalid_fmt_threshold.validate(),
+        Err(EvalError::InvalidThreshold {
+            field: "min_formatting_match_score",
+            ..
+        })
+    ));
+
+    // Committed deterministic CI baseline loads and validates cleanly; traversal is rejected.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or("missing workspace root")?;
+    let baseline =
+        load_baseline_json(&workspace_root.join("evals/baselines/ci_deterministic_v1.json"))?;
+    assert_eq!(baseline.schema_version, 1);
+    assert_eq!(baseline.backend, "deterministic");
+    assert!(baseline.thresholds.min_formatting_match_score.is_some());
+    assert!(matches!(
+        load_baseline_json(&PathBuf::from("../escape.json")),
+        Err(EvalError::UnsafePath { .. })
+    ));
 
     Ok(())
 }

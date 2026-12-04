@@ -426,9 +426,15 @@ fn e2e_dual_channel_meeting_mode_encryption_and_opt_in_control_socket() -> TestR
 #[test]
 fn e2e_eval_zero_tolerance_s1_s2_s3_ci_gate_passes_100_percent() -> TestResult {
     let report = execute_live_eval(EvalSuiteFilter::All, None)?;
+    let viols: Vec<_> = report
+        .cases
+        .iter()
+        .filter(|c| !c.safety.passed())
+        .map(|c| (&c.id, &c.safety.violations))
+        .collect();
     assert!(
         report.all_gates_passed,
-        "eval gates failed: {:?}",
+        "eval gates failed: {:?}; violations: {viols:?}",
         report.gates
     );
     assert!(report.safety.s1_cases >= 47);
@@ -875,5 +881,139 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
         owo_app::CliCommand::ControlSocketServe
     );
     let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_baseline()
+-> TestResult {
+    use owo_app::{
+        AppError, CLI_HELP, CliCommand, EvalBackendChoice, execute_live_eval_with_options, run_eval,
+    };
+
+    // 1. CLI argument parsing & help documentation for `--suite wispr`, `--backend`, `--baseline`.
+    assert!(CLI_HELP.contains("wispr"));
+    assert!(CLI_HELP.contains("--backend auto|qwen3|deterministic"));
+    assert!(CLI_HELP.contains("--baseline <path>"));
+
+    let parsed = parse_args([
+        "eval",
+        "--suite",
+        "wispr",
+        "--backend",
+        "deterministic",
+        "--baseline",
+        "evals/baselines/ci_deterministic_v1.json",
+        "--json",
+    ])?;
+    assert_eq!(
+        parsed,
+        CliCommand::Eval {
+            suite: EvalSuiteFilter::Wispr,
+            dataset: None,
+            backend: EvalBackendChoice::Deterministic,
+            baseline: Some(PathBuf::from("evals/baselines/ci_deterministic_v1.json")),
+            json: true,
+        }
+    );
+    assert_eq!(
+        parse_args(["eval", "--backend", "qwen3"])?,
+        CliCommand::Eval {
+            suite: EvalSuiteFilter::All,
+            dataset: None,
+            backend: EvalBackendChoice::Qwen3,
+            baseline: None,
+            json: false,
+        }
+    );
+    assert!(matches!(
+        parse_args(["eval", "--backend", "bogus"]),
+        Err(AppError::CliUsage { .. })
+    ));
+    assert!(matches!(
+        parse_args(["eval", "--suite", "bogus"]),
+        Err(AppError::CliUsage { .. })
+    ));
+
+    // 2. `--suite all --backend deterministic --baseline ci_deterministic_v1.json` passes 175 cases
+    //    (47 S1 + 12 S2 + 37 S3 + 79 Wispr), scoring ACTUAL live output (NOT Pass C gold_clean).
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or("missing workspace root")?
+        .to_path_buf();
+    let baseline_path = workspace_root.join("evals/baselines/ci_deterministic_v1.json");
+    let outcome = execute_live_eval_with_options(
+        EvalSuiteFilter::All,
+        None,
+        EvalBackendChoice::Deterministic,
+        Some(&baseline_path),
+    )?;
+    assert_eq!(outcome.backend_label, "deterministic");
+    assert!(
+        outcome.report.all_gates_passed,
+        "baseline gates failed: {:?}",
+        outcome.report.gates
+    );
+    assert_eq!(outcome.report.total_cases, 175);
+    assert_eq!(outcome.report.safety.s1_violations, 0);
+    assert_eq!(outcome.report.safety.s2_violations, 0);
+    assert_eq!(outcome.report.safety.s3_violations, 0);
+    // Regression proof against the Pass C blind spot: deterministic live output must NOT score
+    // as a fake 0.0 AMEND / 1.0 ZER gold echo.
+    assert!(
+        outcome.report.metrics.strict_amend > 0.0,
+        "live deterministic output must register real non-zero strict_amend"
+    );
+    assert!(
+        outcome.report.metrics.exact_zer < 1.0,
+        "live deterministic output must not fake 100% exact_zer from Pass C gold_clean"
+    );
+    assert!(outcome.guard_rogue_probes_blocked >= 80);
+    assert!(outcome.report.metrics.formatting.formatting_match_score > 0.70);
+
+    // 3. `--suite wispr` runs all 79 Wispr cases and JSON output exposes `guard_false_rejections`
+    //    and `formatting.formatting_match_score`.
+    let wispr_json = run_eval(
+        EvalSuiteFilter::Wispr,
+        None,
+        EvalBackendChoice::Deterministic,
+        None,
+        true,
+    )?;
+    let parsed_json: serde_json::Value = serde_json::from_str(&wispr_json)?;
+    assert_eq!(parsed_json["total_cases"], 79);
+    assert_eq!(parsed_json["backend_label"], "deterministic");
+    assert!(parsed_json["guard_false_rejections"].is_u64());
+    assert!(parsed_json["metrics"]["formatting"]["formatting_match_score"].is_f64());
+
+    // 4. Regression baseline gate fails closed when thresholds exceed live performance.
+    let root = fresh_test_root("strict-baseline")?;
+    let strict_baseline_path = root.join("strict_baseline.json");
+    fs::write(
+        &strict_baseline_path,
+        r#"{
+  "schema_version": 1,
+  "name": "impossible_regression_check",
+  "backend": "deterministic",
+  "suite": "wispr",
+  "thresholds": {
+    "min_formatting_match_score": 0.99
+  }
+}"#,
+    )?;
+    let regressed = run_eval(
+        EvalSuiteFilter::Wispr,
+        None,
+        EvalBackendChoice::Deterministic,
+        Some(&strict_baseline_path),
+        false,
+    );
+    assert!(
+        matches!(regressed, Err(AppError::EvalGateFailed { .. })),
+        "expected regression gate failure, got {regressed:?}"
+    );
+    let _ = fs::remove_dir_all(&root);
+
     Ok(())
 }
