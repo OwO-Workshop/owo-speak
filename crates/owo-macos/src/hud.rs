@@ -2,7 +2,7 @@
 //! exact `.owo-spec/tokens/tokens.json` styling, pure state machine, 0 Hz idle pause gating,
 //! three-segment capsule geometry, and lock-free audio meter bridge.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -14,9 +14,9 @@ use objc2::{
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSBezierPath,
     NSButton, NSColor, NSControl, NSEvent, NSGlassEffectView, NSGlassEffectViewStyle, NSImage,
-    NSPanel, NSResponder, NSScreen, NSStatusWindowLevel, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSLineCapStyle, NSLineJoinStyle, NSPanel, NSResponder, NSScreen, NSStatusWindowLevel, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString};
@@ -30,17 +30,17 @@ pub const DEFAULT_COMMIT_FLASH_NS: u64 = 150_000_000;
 /// Default alert error display duration (`2_500 ms`) before auto-hiding.
 pub const DEFAULT_ERROR_DISPLAY_NS: u64 = 2_500_000_000;
 /// Default OwO Pill logical width in points.
-pub const DEFAULT_PILL_WIDTH_PT: f64 = 216.0;
+pub const DEFAULT_PILL_WIDTH_PT: f64 = 148.0;
 /// Default OwO Pill logical height in points.
-pub const DEFAULT_PILL_HEIGHT_PT: f64 = 48.0;
+pub const DEFAULT_PILL_HEIGHT_PT: f64 = 32.0;
 /// Default bottom clearance above the active screen's visible frame (Dock-safe) in points.
-pub const DEFAULT_PILL_BOTTOM_MARGIN_PT: f64 = 20.0;
+pub const DEFAULT_PILL_BOTTOM_MARGIN_PT: f64 = 18.0;
 /// Default minimum horizontal inset from visible screen edges in points.
 pub const DEFAULT_PILL_EDGE_INSET_PT: f64 = 12.0;
 /// Default horizontal padding inside the capsule around the left/right circular buttons in points.
-pub const DEFAULT_PILL_INNER_PADDING_PT: f64 = 6.0;
+pub const DEFAULT_PILL_INNER_PADDING_PT: f64 = 4.0;
 /// Default gap between the circular buttons and the center Metal waveform canvas in points.
-pub const DEFAULT_PILL_SEGMENT_GAP_PT: f64 = 8.0;
+pub const DEFAULT_PILL_SEGMENT_GAP_PT: f64 = 6.0;
 /// Default fast attack smoothing coefficient for waveform bar rise (< 1 frame at 120 Hz).
 pub const DEFAULT_WAVEFORM_ATTACK_ALPHA: f32 = 0.65;
 /// Default smooth release smoothing coefficient for waveform bar decay at 120 Hz.
@@ -206,38 +206,38 @@ impl HudState {
         let (accent, border, glass_tint) = match self {
             Self::Hidden => (
                 OwOTokens::IDLE_VIOLET,
-                OwOTokens::HAIRLINE,
-                OwOTokens::ANODIZED.with_alpha(0.86),
+                OwOTokens::HAIRLINE_STRONG,
+                OwOTokens::ANODIZED.with_alpha(0.92),
             ),
             Self::Listening => (
                 OwOTokens::TELEMETRY_CYAN,
-                OwOTokens::HAIRLINE,
-                blend_tint(OwOTokens::ANODIZED, OwOTokens::TELEMETRY_CYAN, 0.12, 0.88),
+                OwOTokens::HAIRLINE_STRONG,
+                blend_tint(OwOTokens::ANODIZED, OwOTokens::TELEMETRY_CYAN, 0.05, 0.92),
             ),
             Self::Processing => (
                 OwOTokens::WORKING_AMBER,
                 OwOTokens::BRASS_SUBTLE,
-                blend_tint(OwOTokens::ANODIZED, OwOTokens::WORKING_AMBER, 0.14, 0.88),
+                blend_tint(OwOTokens::ANODIZED, OwOTokens::WORKING_AMBER, 0.07, 0.92),
             ),
             Self::MeetingRecording => (
                 OwOTokens::TELEMETRY_CYAN,
                 OwOTokens::SATIN_BRASS.with_alpha(0.55),
-                blend_tint(OwOTokens::ANODIZED, OwOTokens::TELEMETRY_CYAN, 0.16, 0.90),
+                blend_tint(OwOTokens::ANODIZED, OwOTokens::TELEMETRY_CYAN, 0.08, 0.93),
             ),
             Self::Committed => (
                 OwOTokens::STATUS_GREEN,
                 OwOTokens::STATUS_GREEN.with_alpha(0.45),
-                blend_tint(OwOTokens::ANODIZED, OwOTokens::STATUS_GREEN, 0.16, 0.88),
+                blend_tint(OwOTokens::ANODIZED, OwOTokens::STATUS_GREEN, 0.08, 0.92),
             ),
             Self::Error => (
                 OwOTokens::ALERT_CORAL,
                 OwOTokens::ALERT_CORAL.with_alpha(0.65),
-                blend_tint(OwOTokens::ANODIZED, OwOTokens::ALERT_CORAL, 0.18, 0.90),
+                blend_tint(OwOTokens::ANODIZED, OwOTokens::ALERT_CORAL, 0.10, 0.93),
             ),
             Self::Sleeping => (
                 OwOTokens::SLEEPING_INDIGO,
                 OwOTokens::IDLE_VIOLET.with_alpha(0.32),
-                blend_tint(OwOTokens::ANODIZED, OwOTokens::SLEEPING_INDIGO, 0.22, 0.84),
+                blend_tint(OwOTokens::ANODIZED, OwOTokens::SLEEPING_INDIGO, 0.14, 0.88),
             ),
         };
 
@@ -247,12 +247,12 @@ impl HudState {
             accent,
             secondary_ink: OwOTokens::WARM_INK,
             border,
-            cancel_surface: OwOTokens::ELEVATED,
-            cancel_surface_pressed: OwOTokens::MILLED,
-            cancel_glyph: OwOTokens::WARM_INK,
+            cancel_surface: OwOTokens::MILLED,
+            cancel_surface_pressed: OwOTokens::RECESSED,
+            cancel_glyph: OwOTokens::MUTED,
             cancel_glyph_muted: OwOTokens::MUTED,
-            commit_surface: OwOTokens::WARM_INK,
-            commit_glyph: OwOTokens::ANODIZED,
+            commit_surface: OwOTokens::ELEVATED,
+            commit_glyph: OwOTokens::WARM_INK,
         }
     }
 }
@@ -1209,7 +1209,9 @@ impl OwOPillPanel {
         panel.setBecomesKeyOnlyIfNeeded(true);
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
-        panel.setHasShadow(true);
+        // Disable WindowServer's rectangular borderless-panel shadow/frame so the rounded
+        // capsule silhouette never renders with a hard rectangular outline box.
+        panel.setHasShadow(false);
 
         panel
     }
@@ -1273,7 +1275,7 @@ enum NativeBackdrop {
 }
 
 /// Native AppKit floating OwO Pill shell hosting the three-segment capsule (cancel `×`, center
-/// waveform container ready for `CAMetalLayer`, and Warm Ink `✓` commit button).
+/// waveform container ready for `CAMetalLayer`, and `✓` commit button).
 pub struct OwOPillWindow {
     panel: Retained<OwOPillPanel>,
     backdrop: NativeBackdrop,
@@ -1282,12 +1284,34 @@ pub struct OwOPillWindow {
     _button_target: Retained<OwOPillButtonTarget>,
     layout: PillLayout,
     config: HudConfig,
+    last_applied_state: Cell<Option<HudState>>,
+    last_panel_frame: Cell<Option<Rect>>,
+}
+
+/// Returns `true` when `next` differs from `previous` so AppKit state mutations stay idempotent
+/// and never cause backdrop re-tint or panel re-ordering flicker on repeated `SyncUi` ticks.
+pub(crate) fn should_apply_hud_state(previous: Option<HudState>, next: HudState) -> bool {
+    previous != Some(next)
+}
+
+/// Returns `true` when `next` differs from `previous` by more than sub-pixel epsilon so
+/// `reanchor_to_screen` avoids forcing unnecessary window redraws on identical display frames.
+pub(crate) fn should_reanchor_frame(previous: Option<Rect>, next: Rect) -> bool {
+    let Some(prev) = previous else {
+        return true;
+    };
+    const EPS: f64 = 0.25;
+    (prev.origin.x - next.origin.x).abs() > EPS
+        || (prev.origin.y - next.origin.y).abs() > EPS
+        || (prev.size.width - next.size.width).abs() > EPS
+        || (prev.size.height - next.size.height).abs() > EPS
 }
 
 impl OwOPillWindow {
     /// Constructs the native floating OwO Pill panel, dynamically selecting `NSGlassEffectView` on
     /// macOS 26+ (attaching content strictly via `setContentView`, never invoking macOS 27-only
-    /// `effectIsInteractive`) and falling back cleanly to `NSVisualEffectView` on macOS 15.
+    /// `effectIsInteractive`) and falling back cleanly to a capsule-masked `NSVisualEffectView`
+    /// on macOS 15.
     pub fn new(
         config: HudConfig,
         initial_screen: ScreenGeometry,
@@ -1298,6 +1322,9 @@ impl OwOPillWindow {
         let layout = PillLayout::from_config(config)?;
         let panel_frame = anchor_pill_frame(config, initial_screen)?;
         let panel = OwOPillPanel::new(panel_frame, mtm);
+
+        let root_container = NSView::initWithFrame(NSView::alloc(mtm), layout.capsule.to_ns_rect());
+        root_container.setWantsLayer(true);
 
         let content_root = NSView::initWithFrame(NSView::alloc(mtm), layout.capsule.to_ns_rect());
         content_root.setWantsLayer(true);
@@ -1344,7 +1371,8 @@ impl OwOPillWindow {
                 // AppKit SDK requirement: attach pill content strictly via `setContentView`.
                 // Never invoke macOS 27-only `effectIsInteractive` selector on macOS 26.x.
                 glass.setContentView(Some(&content_root));
-                panel.setContentView(Some(&glass));
+                root_container.addSubview(&glass);
+                panel.setContentView(Some(&root_container));
                 (
                     BackdropKind::LiquidGlass,
                     NativeBackdrop::LiquidGlass(glass),
@@ -1355,9 +1383,13 @@ impl OwOPillWindow {
                     NSVisualEffectView::alloc(mtm),
                     layout.capsule.to_ns_rect(),
                 );
-                effect.setMaterial(NSVisualEffectMaterial::HUDWindow);
+                // UnderWindowBackground + capsule maskImage clips behind-window vibrancy cleanly
+                // to the pill silhouette without HUDWindow's hard rectangular 1px bezel box.
+                effect.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
                 effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
                 effect.setState(NSVisualEffectState::Active);
+                let mask = build_capsule_mask_image(layout.capsule.size, layout.corner_radius);
+                effect.setMaskImage(Some(&mask));
                 effect.setWantsLayer(true);
                 if let Some(layer) = effect.layer() {
                     layer.setCornerRadius(layout.corner_radius);
@@ -1369,7 +1401,8 @@ impl OwOPillWindow {
                     layer.setBorderColor(Some(&border_cg));
                 }
                 effect.addSubview(&content_root);
-                panel.setContentView(Some(&effect));
+                root_container.addSubview(&effect);
+                panel.setContentView(Some(&root_container));
                 (
                     BackdropKind::VisualEffect,
                     NativeBackdrop::VisualEffect(effect),
@@ -1385,6 +1418,8 @@ impl OwOPillWindow {
             _button_target: button_target,
             layout,
             config,
+            last_applied_state: Cell::new(None),
+            last_panel_frame: Cell::new(Some(panel_frame)),
         })
     }
 
@@ -1404,7 +1439,15 @@ impl OwOPillWindow {
     }
 
     /// Applies state tinting and shows or hides the panel without ever stealing focus.
+    ///
+    /// Idempotent across unchanged states so steady-state `SyncUi` ticks never re-order or
+    /// re-tint the backdrop (eliminating visual flicker).
     pub fn apply_state(&self, state: HudState) {
+        if !should_apply_hud_state(self.last_applied_state.get(), state) {
+            return;
+        }
+        self.last_applied_state.set(Some(state));
+
         let theme = state.theme();
         match &self.backdrop {
             NativeBackdrop::LiquidGlass(glass) => {
@@ -1427,12 +1470,37 @@ impl OwOPillWindow {
         }
     }
 
-    /// Repositions the floating pill to the bottom-center of `screen` (e.g., on display switch).
+    /// Repositions the floating pill to the bottom-center of `screen` only when geometry changed.
     pub fn reanchor_to_screen(&self, screen: ScreenGeometry) -> MacOsResult<()> {
         let frame = anchor_pill_frame(self.config, screen)?;
-        self.panel.setFrame_display(frame.to_ns_rect(), true);
+        if !should_reanchor_frame(self.last_panel_frame.get(), frame) {
+            return Ok(());
+        }
+        self.last_panel_frame.set(Some(frame));
+        self.panel.setFrame_display(frame.to_ns_rect(), false);
         Ok(())
     }
+}
+
+/// Renders an opaque rounded-capsule `NSImage` mask for `NSVisualEffectView::setMaskImage` so
+/// macOS 15 behind-window blur clips strictly to the pill silhouette with zero rectangular frame.
+fn build_capsule_mask_image(size: Size, corner_radius: f64) -> Retained<NSImage> {
+    let ns_size = NSSize::new(size.width.max(1.0), size.height.max(1.0));
+    let image = NSImage::initWithSize(NSImage::alloc(), ns_size);
+    #[allow(deprecated)]
+    {
+        image.lockFocus();
+        NSColor::blackColor().setFill();
+        let rect = NSRect::new(NSPoint::new(0.0, 0.0), ns_size);
+        let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            rect,
+            corner_radius,
+            corner_radius,
+        );
+        path.fill();
+        image.unlockFocus();
+    }
+    image
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1481,7 +1549,7 @@ fn render_vector_button_glyph(
     glyph: PillButtonGlyph,
     color: OwOColor,
 ) -> Retained<NSImage> {
-    let icon_side = (size.width.min(size.height) * 0.48).max(10.0);
+    let icon_side = (size.width.min(size.height) * 0.44).max(9.0);
     let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(icon_side, icon_side));
     image.setTemplate(false);
 
@@ -1491,10 +1559,12 @@ fn render_vector_button_glyph(
         color.to_ns_color().setStroke();
 
         let path = NSBezierPath::bezierPath();
-        path.setLineWidth(1.8);
+        path.setLineWidth(1.4);
+        path.setLineCapStyle(NSLineCapStyle::Round);
+        path.setLineJoinStyle(NSLineJoinStyle::Round);
         match glyph {
             PillButtonGlyph::Cancel => {
-                let inset = icon_side * 0.22;
+                let inset = icon_side * 0.24;
                 let far = icon_side - inset;
                 path.moveToPoint(NSPoint::new(inset, inset));
                 path.lineToPoint(NSPoint::new(far, far));
@@ -1502,9 +1572,9 @@ fn render_vector_button_glyph(
                 path.lineToPoint(NSPoint::new(inset, far));
             }
             PillButtonGlyph::Commit => {
-                path.moveToPoint(NSPoint::new(icon_side * 0.18, icon_side * 0.50));
-                path.lineToPoint(NSPoint::new(icon_side * 0.42, icon_side * 0.24));
-                path.lineToPoint(NSPoint::new(icon_side * 0.84, icon_side * 0.76));
+                path.moveToPoint(NSPoint::new(icon_side * 0.20, icon_side * 0.50));
+                path.lineToPoint(NSPoint::new(icon_side * 0.42, icon_side * 0.26));
+                path.lineToPoint(NSPoint::new(icon_side * 0.82, icon_side * 0.74));
             }
         }
         path.stroke();
@@ -1830,5 +1900,35 @@ mod tests {
         assert!(code_only.contains("orderFrontRegardless"));
         assert!(code_only.contains("NSGlassEffectView"));
         assert!(code_only.contains("setContentView"));
+        assert!(code_only.contains("setHasShadow(false)"));
+        assert!(code_only.contains("setMaskImage"));
+    }
+
+    #[test]
+    fn hud_apply_state_and_reanchor_are_idempotent_to_prevent_flicker() {
+        assert!(should_apply_hud_state(None, HudState::Listening));
+        assert!(!should_apply_hud_state(
+            Some(HudState::Listening),
+            HudState::Listening
+        ));
+        assert!(should_apply_hud_state(
+            Some(HudState::Listening),
+            HudState::Processing
+        ));
+        assert!(should_apply_hud_state(
+            Some(HudState::Processing),
+            HudState::Hidden
+        ));
+        assert!(!should_apply_hud_state(
+            Some(HudState::Hidden),
+            HudState::Hidden
+        ));
+
+        let f1 = Rect::new(682.0, 90.0, 148.0, 32.0);
+        let f_same = Rect::new(682.1, 90.0, 148.0, 32.0);
+        let f_moved = Rect::new(720.0, 90.0, 148.0, 32.0);
+        assert!(should_reanchor_frame(None, f1));
+        assert!(!should_reanchor_frame(Some(f1), f_same));
+        assert!(should_reanchor_frame(Some(f1), f_moved));
     }
 }

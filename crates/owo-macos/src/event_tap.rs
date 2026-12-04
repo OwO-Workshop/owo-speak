@@ -10,10 +10,12 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 use objc2::MainThreadMarker;
-use objc2_application_services::AXIsProcessTrusted;
+use objc2_application_services::{
+    AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt,
+};
 use objc2_core_foundation::{
-    CFMachPort, CFNumber, CFPreferencesCopyAppValue, CFRetained, CFRunLoop, CFString,
-    kCFRunLoopCommonModes,
+    CFBoolean, CFDictionary, CFMachPort, CFNumber, CFPreferencesCopyAppValue, CFRetained,
+    CFRunLoop, CFString, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -179,6 +181,23 @@ impl Drop for EventTapHandle {
 pub fn accessibility_status() -> AccessibilityStatus {
     // SAFETY: `AXIsProcessTrusted` takes no arguments and is safe to call from any thread.
     if unsafe { AXIsProcessTrusted() } {
+        AccessibilityStatus::Trusted
+    } else {
+        AccessibilityStatus::NotTrusted
+    }
+}
+
+/// Checks Accessibility TCC trust and asks macOS to present the native Accessibility permission
+/// prompt pointing directly to `OwO Speak` when trust is not yet granted.
+pub fn request_accessibility_trust_prompt() -> AccessibilityStatus {
+    // SAFETY: `kAXTrustedCheckOptionPrompt` is a static CoreFoundation string constant exported
+    // by `ApplicationServices.framework`, and `CFBoolean::new(true)` is a valid static boolean.
+    let key = unsafe { kAXTrustedCheckOptionPrompt };
+    let val = CFBoolean::new(true);
+    let opts = CFDictionary::from_slices(&[key], &[val]);
+    let raw_opts = opts.as_opaque();
+    // SAFETY: `raw_opts` is a valid non-null `CFDictionary` containing `{kAXTrustedCheckOptionPrompt: true}`.
+    if unsafe { AXIsProcessTrustedWithOptions(Some(raw_opts)) } {
         AccessibilityStatus::Trusted
     } else {
         AccessibilityStatus::NotTrusted

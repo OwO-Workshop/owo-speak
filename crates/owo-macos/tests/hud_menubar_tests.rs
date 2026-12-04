@@ -152,9 +152,10 @@ fn multi_monitor_active_screen_selection_handles_negative_left_display() -> MacO
     );
     assert_eq!(chosen_left, Some(left_external.geometry));
 
-    let anchored = anchor_pill_frame(HudConfig::default(), left_external.geometry)?;
-    assert_eq!(anchored.origin.x, -1920.0 + (1920.0 - 216.0) * 0.5);
-    assert_eq!(anchored.origin.y, 20.0);
+    let cfg = HudConfig::default();
+    let anchored = anchor_pill_frame(cfg, left_external.geometry)?;
+    assert_eq!(anchored.origin.x, -1920.0 + (1920.0 - cfg.width_pt) * 0.5);
+    assert_eq!(anchored.origin.y, cfg.bottom_margin_pt);
 
     // Cursor on main Retina display selects Retina display with Dock offset.
     let chosen_main = select_active_screen(&screens, Point { x: 800.0, y: 400.0 });

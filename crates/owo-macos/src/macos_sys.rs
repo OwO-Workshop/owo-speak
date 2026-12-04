@@ -30,7 +30,8 @@ use owo_core::{MAX_CONTEXT_CHARS, SensitiveBytes, SensitiveText};
 use zeroize::Zeroizing;
 
 use crate::context::{AxQueryError, FrontmostApp, RawAxSnapshot, SystemContextBackend};
-use crate::error::{MacOsError, MacOsResult};
+use crate::error::{AccessibilityStatus, MacOsError, MacOsResult};
+use crate::event_tap::accessibility_status;
 use crate::injection::{
     DirectAxBackend, DirectAxOutcome, FocusProbeBackend, KeyEventBackend, LiveFocusState,
     NSPB_TYPE_AUTO_GENERATED, NSPB_TYPE_CONCEALED, NSPB_TYPE_STRING, NSPB_TYPE_TRANSIENT,
@@ -50,6 +51,9 @@ const MAX_CHILD_PIDS: usize = 64;
 const MAX_CHILD_WALK_DEPTH: usize = 4;
 /// Brief pause after setting `AXManualAccessibility` on an Electron/Chromium app (`15 ms`).
 const ELECTRON_WAKE_RETRY_DELAY: Duration = Duration::from_millis(15);
+/// Brief pause between synthetic `Cmd+V` CGEvent steps (`8 ms`) so Chromium/Electron/terminal
+/// targets reliably observe modifier + key transitions and replace highlighted selections.
+const CMD_V_INTER_EVENT_PACE: Duration = Duration::from_millis(8);
 /// Maximum UTF-16 code units returned by one `UCKeyTranslate` probe.
 const UC_KEY_TRANSLATE_BUF_LEN: usize = 4;
 /// Carbon `kUCKeyActionDisplay` constant (`3`).
@@ -697,6 +701,10 @@ impl KeyEventBackend for RealKeyEventBackend {
     }
 
     fn post_cmd_v(&mut self, v_keycode: u16, settle_delay: Duration) -> MacOsResult<()> {
+        let ax_status = accessibility_status();
+        if ax_status != AccessibilityStatus::Trusted {
+            return Err(MacOsError::Accessibility { status: ax_status });
+        }
         if !settle_delay.is_zero() {
             std::thread::sleep(settle_delay);
         }
@@ -708,7 +716,8 @@ impl KeyEventBackend for RealKeyEventBackend {
         })?;
 
         // Clean 4-event Cmd+V sequence ending with Cmd up flags = 0 (prevents stuck Command).
-        for step in build_cmd_v_event_sequence(v_keycode) {
+        let sequence = build_cmd_v_event_sequence(v_keycode);
+        for (idx, step) in sequence.iter().enumerate() {
             let event = CGEvent::new_keyboard_event(Some(&source), step.keycode, step.key_down)
                 .ok_or_else(|| MacOsError::PlatformApi {
                     api: "CGEventCreateKeyboardEvent",
@@ -719,6 +728,9 @@ impl KeyEventBackend for RealKeyEventBackend {
                 })?;
             CGEvent::set_flags(Some(&event), CGEventFlags(step.flags.bits()));
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+            if idx + 1 < sequence.len() {
+                std::thread::sleep(CMD_V_INTER_EVENT_PACE);
+            }
         }
         Ok(())
     }
@@ -728,6 +740,10 @@ impl KeyEventBackend for RealKeyEventBackend {
         chunks: &[Vec<u16>],
         pace_delay: Duration,
     ) -> MacOsResult<()> {
+        let ax_status = accessibility_status();
+        if ax_status != AccessibilityStatus::Trusted {
+            return Err(MacOsError::Accessibility { status: ax_status });
+        }
         let source = CGEventSource::new(CGEventSourceStateID::Private).ok_or_else(|| {
             MacOsError::PlatformApi {
                 api: "CGEventSourceCreate",
@@ -806,6 +822,7 @@ impl DirectAxBackend for RealDirectAxBackend {
 
         let before_range = copy_ax_range(&focused, "AXSelectedTextRange").ok();
         let before_chars = copy_ax_usize(&focused, "AXNumberOfCharacters").ok();
+        let before_selected = copy_ax_string(&focused, "AXSelectedText").ok();
 
         let cf_text = CFString::from_str(text);
         // SAFETY: `focused` is a valid retained `AXUIElement` and `cf_text` is a valid `CFType`.
@@ -814,9 +831,11 @@ impl DirectAxBackend for RealDirectAxBackend {
             return Ok(DirectAxOutcome::FallbackRequired);
         }
 
-        // Verify actual mutation by re-reading AX range or character count (never trust Success blindly).
+        // Verify actual mutation by re-reading AX range, character count, or replaced selection
+        // text (never trust Success blindly, and avoid double-pasting on same-length replacements).
         let after_range = copy_ax_range(&focused, "AXSelectedTextRange").ok();
         let after_chars = copy_ax_usize(&focused, "AXNumberOfCharacters").ok();
+        let after_selected = copy_ax_string(&focused, "AXSelectedText").ok();
 
         let range_moved = match (before_range, after_range) {
             (Some((b_loc, b_len)), Some((a_loc, a_len))) => a_loc != b_loc || a_len != b_len,
@@ -826,8 +845,12 @@ impl DirectAxBackend for RealDirectAxBackend {
             (Some(b), Some(a)) => a != b,
             _ => false,
         };
+        let selection_replaced = match (before_selected.as_deref(), after_selected.as_deref()) {
+            (Some(before), Some(after)) => before != after && after == text,
+            _ => false,
+        };
 
-        if range_moved || chars_changed {
+        if range_moved || chars_changed || selection_replaced {
             Ok(DirectAxOutcome::Verified)
         } else {
             Ok(DirectAxOutcome::FallbackRequired)
