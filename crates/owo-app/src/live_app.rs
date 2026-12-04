@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
@@ -57,7 +57,7 @@ use owo_meeting::{
 };
 use owo_store::{TranscriptStore, VocabLoadMode, load_dictionary};
 
-use crate::commands::{AppPaths, build_dictation_pipeline, load_speak_config};
+use crate::commands::{AppPaths, build_dictation_pipeline, load_speak_config, save_speak_config};
 use crate::error::{AppError, AppResult};
 use crate::transcript_window::{
     TranscriptEntry, TranscriptFeedModel, TranscriptWindow, TranscriptWindowAction,
@@ -171,6 +171,9 @@ pub enum DesktopCommand {
     CopyLastTranscript,
     /// Export the most recent transcript to a timestamped Markdown file.
     ExportLastTranscript,
+    /// Enable or disable the opt-in read-only local query socket (`control.sock`) in `speak.toml`
+    /// and start/stop the isolated sibling `owo-speak control-socket serve` helper process.
+    SetControlSocketEnabled(bool),
     /// Cleanly terminate the `NSApplication` runloop.
     Quit,
 }
@@ -335,6 +338,11 @@ impl LiveDesktopCoordinator {
         self.last_transcript_id.as_deref()
     }
 
+    /// Synchronizes the Menu Bar opt-in control socket flag (loaded from `speak.toml` at startup).
+    pub fn set_control_socket_enabled(&mut self, enabled: bool) {
+        self.menu_state.control_socket_enabled = enabled;
+    }
+
     /// Updates `CGEventTap` armed status after an initial start or retry attempt.
     pub fn set_tap_status(&mut self, armed: bool, status: AccessibilityStatus) -> bool {
         let changed =
@@ -483,6 +491,13 @@ impl LiveDesktopCoordinator {
             }
             MenuBarAction::ToggleControlSocket => {
                 self.menu_state.control_socket_enabled = !self.menu_state.control_socket_enabled;
+                let enabled = self.menu_state.control_socket_enabled;
+                self.feed.set_delivery(if enabled {
+                    "OwO Mux local query socket (control.sock) enabled.".to_owned()
+                } else {
+                    "OwO Mux local query socket (control.sock) disabled.".to_owned()
+                });
+                out.push(DesktopCommand::SetControlSocketEnabled(enabled));
                 out.push(DesktopCommand::SyncUi);
             }
             MenuBarAction::OpenSystemSettings(pane) => {
@@ -1880,8 +1895,87 @@ fn export_transcript_markdown(paths: &AppPaths, record_id: &str) -> AppResult<Pa
     Ok(written)
 }
 
+/// Manages the isolated sibling `owo-speak control-socket serve` helper process so `owo-ui`
+/// itself retains zero `_socket`/`_connect` symbols (`audit-zero-net.sh`) while serving the
+/// opt-in `0600` `control.sock` whenever enabled in `~/.config/owo/speak.toml`.
+struct ControlSocketHelper {
+    child: Option<Child>,
+}
+
+impl ControlSocketHelper {
+    fn new() -> Self {
+        Self { child: None }
+    }
+
+    fn start(&mut self) {
+        if let Some(child) = self.child.as_mut()
+            && matches!(child.try_wait(), Ok(None))
+        {
+            return;
+        }
+        self.stop();
+
+        let helper_bin = resolve_sibling_owo_speak_bin();
+        match Command::new(&helper_bin)
+            .args(["control-socket", "serve"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                self.child = Some(child);
+            }
+            Err(err) => {
+                eprintln!(
+                    "owo-ui: failed to launch `{}` control-socket helper: {err}",
+                    helper_bin.display()
+                );
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // Closing stdin signals clean EOF so `owo-speak control-socket serve` drops its
+        // `ControlSocketHandle` and unlinks `control.sock` cleanly without orphans.
+        drop(child.stdin.take());
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+impl Drop for ControlSocketHelper {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn resolve_sibling_owo_speak_bin() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("owo-speak");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from("owo-speak")
+}
+
 struct LiveLoopState {
     coordinator: LiveDesktopCoordinator,
+    config_path: PathBuf,
+    control_socket_helper: ControlSocketHelper,
     carbon_hotkey: Option<CarbonHotKeyHandle>,
     event_tap: Option<EventTapHandle>,
     hud_rx: mpsc::Receiver<HudAction>,
@@ -2049,6 +2143,19 @@ define_class!(
                             .worker
                             .send(WorkerCommand::ExportLastTranscript { record_id });
                     }
+                    DesktopCommand::SetControlSocketEnabled(enabled) => {
+                        let mut cfg =
+                            load_speak_config(&state.config_path).unwrap_or_default();
+                        cfg.mux_control_socket_enabled = enabled;
+                        if let Err(err) = save_speak_config(&state.config_path, &cfg) {
+                            eprintln!("owo-ui: failed to save speak.toml control.sock toggle: {err}");
+                        }
+                        if enabled {
+                            state.control_socket_helper.start();
+                        } else {
+                            state.control_socket_helper.stop();
+                        }
+                    }
                     DesktopCommand::Quit => {
                         should_quit = true;
                     }
@@ -2069,6 +2176,7 @@ define_class!(
 
             if should_quit {
                 state.shutting_down.store(true, Ordering::Relaxed);
+                state.control_socket_helper.stop();
                 if let Some(hotkey) = state.carbon_hotkey.as_mut() {
                     hotkey.stop();
                 }
@@ -2146,13 +2254,19 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         }
     };
 
-    let coordinator = LiveDesktopCoordinator::new(
+    let mut coordinator = LiveDesktopCoordinator::new(
         &config,
         menu_paths,
         paths.config_path.clone(),
         tap_armed,
         ax_status,
     )?;
+    let speak_cfg = load_speak_config(&paths.config_path).unwrap_or_default();
+    coordinator.set_control_socket_enabled(speak_cfg.mux_control_socket_enabled);
+    let mut control_socket_helper = ControlSocketHelper::new();
+    if speak_cfg.mux_control_socket_enabled {
+        control_socket_helper.start();
+    }
     let (hud_tx, hud_rx) = mpsc::channel::<HudAction>();
     let (menu_tx, menu_rx) = mpsc::channel::<MenuBarAction>();
     let (window_tx, window_rx) = mpsc::channel::<TranscriptWindowAction>();
@@ -2196,12 +2310,15 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         mtm,
     );
 
+    let config_path = paths.config_path.clone();
     let worker = LivePipelineWorker::spawn(paths, shared_meter)?;
     let shutting_down = Arc::new(AtomicBool::new(false));
 
     let tick_target = LiveTickTarget::new(
         LiveLoopState {
             coordinator,
+            config_path,
+            control_socket_helper,
             carbon_hotkey,
             event_tap,
             hud_rx,

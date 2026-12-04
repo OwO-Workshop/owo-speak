@@ -120,6 +120,8 @@ pub enum CliCommand {
         /// Optional subcommand name passed by the user.
         subcommand: Option<String>,
     },
+    /// Serves the opt-in read-only `control.sock` (`0600`, `getpeereid()` auth) until stdin EOF.
+    ControlSocketServe,
 }
 
 /// Usage text printed for `owo-speak --help`.
@@ -142,6 +144,7 @@ COMMANDS:
     eval [--suite all|s1|s2|s3] [--dataset <path>] [--json]
     doctor [--bundle <path>] [--json]
     models [list|download|import]    (delegates instructions to isolated zero-TCC `owo-fetch`)
+    control-socket serve             (serves opt-in 0600 control.sock when enabled in speak.toml)
 ";
 
 /// Parses command-line arguments (excluding `argv[0]`) into a typed [`CliCommand`].
@@ -168,6 +171,12 @@ where
         "models" => Ok(CliCommand::Models {
             subcommand: rest.first().cloned(),
         }),
+        "control-socket" => match rest {
+            [sub] if sub == "serve" => Ok(CliCommand::ControlSocketServe),
+            _ => Err(AppError::CliUsage {
+                message: "usage: owo-speak control-socket serve".to_owned(),
+            }),
+        },
         other => Err(AppError::CliUsage {
             message: format!("unknown command `{other}` (run `owo-speak --help`)"),
         }),

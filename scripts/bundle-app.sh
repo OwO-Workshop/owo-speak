@@ -55,8 +55,12 @@ mkdir -p \
 cp "$ROOT_DIR/bundle/OwO-Speak.Info.plist" "$STAGED_APP/Contents/Info.plist"
 cp "$ROOT_DIR/bundle/owo-core-xpc.Info.plist" "$STAGED_XPC/Contents/Info.plist"
 cp "$BIN_DIR/owo-ui" "$STAGED_APP/Contents/MacOS/owo-ui"
+cp "$BIN_DIR/owo-speak" "$STAGED_APP/Contents/MacOS/owo-speak"
 cp "$BIN_DIR/owo-core-xpc" "$STAGED_XPC/Contents/MacOS/owo-core-xpc"
-chmod 0755 "$STAGED_APP/Contents/MacOS/owo-ui" "$STAGED_XPC/Contents/MacOS/owo-core-xpc"
+chmod 0755 \
+  "$STAGED_APP/Contents/MacOS/owo-ui" \
+  "$STAGED_APP/Contents/MacOS/owo-speak" \
+  "$STAGED_XPC/Contents/MacOS/owo-core-xpc"
 chmod 0644 "$STAGED_APP/Contents/Info.plist" "$STAGED_XPC/Contents/Info.plist"
 
 echo "==> Signing embedded App-Sandboxed zero-network XPC service ($SIGN_IDENTITY)"
@@ -66,6 +70,14 @@ codesign \
   --entitlements "$ROOT_DIR/entitlements/owo-core-xpc.entitlements" \
   --sign "$SIGN_IDENTITY" \
   "$STAGED_XPC"
+
+echo "==> Signing sibling owo-speak helper binary ($SIGN_IDENTITY)"
+codesign \
+  --force \
+  --options runtime \
+  --entitlements "$ROOT_DIR/entitlements/owo-ui.entitlements" \
+  --sign "$SIGN_IDENTITY" \
+  "$STAGED_APP/Contents/MacOS/owo-speak"
 
 echo "==> Signing outer OwO Speak.app bundle ($SIGN_IDENTITY)"
 codesign \
