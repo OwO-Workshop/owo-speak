@@ -602,8 +602,6 @@ impl Qwen3MetalEngine {
 
         let h = cfg.hidden_size;
         let i_dim = cfg.intermediate_size;
-        let q_out = cfg.q_proj_out_dim();
-        let kv_out = cfg.kv_proj_out_dim();
         let d = cfg.head_dim;
         let n_q = cfg.num_attention_heads;
         let n_kv = cfg.num_key_value_heads;
@@ -837,7 +835,6 @@ impl Qwen3MetalEngine {
             }
 
             // 2e. Output projection (+ optional LoRA) -> proj_out [M, H]
-            let _ = (q_out, kv_out);
             encode_quant_proj(
                 &encoder,
                 pipelines,
@@ -1140,41 +1137,56 @@ impl CleanupBackend for Qwen3MetalEngine {
             });
         }
 
+        let decode_start_pos = self
+            .static_prefix_len
+            .checked_add(dynamic_tokens.len())
+            .ok_or(LlmError::ArithmeticOverflow {
+                context: "qwen3 rewrite decode_start_pos",
+            })?;
+        if decode_start_pos > self.config.max_ctx {
+            return Err(LlmError::ContextCapacityExceeded {
+                requested: decode_start_pos,
+                max_ctx: self.config.max_ctx,
+            });
+        }
+
         let max_tokens = match request.max_tokens() {
             Some(explicit) => explicit,
             None => compute_max_tokens(haystack_tokens.len().max(dynamic_tokens.len()))?,
         };
-
-        let prefill_start = Instant::now();
-        let prefill_preds = self.eval_batch_argmax(&dynamic_tokens, self.static_prefix_len)?;
-        let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
-
-        let Some(&first_token) = prefill_preds.last() else {
-            return Err(LlmError::InferenceFailed {
-                context: "qwen3 prefill",
-                detail: "prefill returned no argmax token".to_owned(),
-            });
-        };
-
-        let decode_start_pos = self.static_prefix_len + dynamic_tokens.len();
         let pld_config = self.config.pld_config.clone();
         let remaining_ctx = self.config.max_ctx.saturating_sub(decode_start_pos);
         let capped_max_tokens = max_tokens.min(remaining_ctx);
 
-        let decode_start = Instant::now();
-        let pld_result = decode_with_pld(
-            self,
-            decode_start_pos,
-            first_token,
-            &haystack_tokens,
-            capped_max_tokens,
-            &pld_config,
-        );
-        let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+        // Run prefill + PLD decode, then ALWAYS wipe user-turn KV slots on GPU (even on error).
+        let run_result: LlmResult<(f64, f64, owo_llm::PldOutput)> = (|| {
+            let prefill_start = Instant::now();
+            let prefill_preds = self.eval_batch_argmax(&dynamic_tokens, self.static_prefix_len)?;
+            let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+
+            let Some(&first_token) = prefill_preds.last() else {
+                return Err(LlmError::InferenceFailed {
+                    context: "qwen3 prefill",
+                    detail: "prefill returned no argmax token".to_owned(),
+                });
+            };
+
+            let decode_start = Instant::now();
+            let pld_output = decode_with_pld(
+                self,
+                decode_start_pos,
+                first_token,
+                &haystack_tokens,
+                capped_max_tokens,
+                &pld_config,
+            )?;
+            let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+            Ok((prefill_ms, decode_ms, pld_output))
+        })();
 
         // Always wipe user-turn KV slots on GPU after every turn (fail-closed privacy hygiene).
         let wipe_res = self.zero_kv_cache();
-        let pld_output = pld_result?;
+        let (prefill_ms, decode_ms, pld_output) = run_result?;
         wipe_res?;
 
         Ok(CleanupResponse {

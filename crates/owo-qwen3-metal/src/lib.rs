@@ -32,8 +32,9 @@ pub use error::{
 pub use fp16::{f16_bits_slice_to_f32, f16_bits_to_f32, f32_slice_to_f16_bits, f32_to_f16_bits};
 pub use metal_runtime::{
     ArgmaxPair, ArgmaxStage1Params, ArgmaxStage2Params, EmbedParams, InFlightCommandTracker,
-    KernelPipelines, KvZeroParams, LibraryLoadMode, LoraParams, MetalRuntime, QkNormRopeKvParams,
-    QuantMatParams, RmsNormParams, SdpaDecodeParams, SdpaPrefillParams, SharedBuffer, SwiGluParams,
+    KernelPipelines, KvZeroParams, LibraryLoadMode, LoraParams, MetalRuntime, MetalZeroablePod,
+    QkNormRopeKvParams, QuantMatParams, RmsNormParams, SdpaDecodeParams, SdpaPrefillParams,
+    SharedBuffer, SwiGluParams,
 };
 pub use reference::{
     DeterministicRng, RefLayerWeights, RefLoraPair, RefQuantMatrix, RefQwen3Model,

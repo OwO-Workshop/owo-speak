@@ -440,7 +440,7 @@ impl MetalRuntime {
 
     /// Allocates a `MTLResourceStorageModeShared` buffer sized for `len` elements of `T`,
     /// zero-initialized.
-    pub fn alloc_shared<T: Copy>(
+    pub fn alloc_shared<T: MetalZeroablePod>(
         &self,
         len: usize,
         context: &'static str,
@@ -449,7 +449,7 @@ impl MetalRuntime {
     }
 
     /// Allocates a `MTLResourceStorageModeShared` buffer initialized from `slice`.
-    pub fn alloc_shared_from_slice<T: Copy>(
+    pub fn alloc_shared_from_slice<T: MetalZeroablePod>(
         &self,
         slice: &[T],
         context: &'static str,
@@ -621,22 +621,46 @@ fn build_pipelines(
     })
 }
 
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
+    impl Sealed for u32 {}
+    impl Sealed for i32 {}
+    impl Sealed for f32 {}
+    impl Sealed for super::ArgmaxPair {}
+}
+
+/// Sealed marker trait for plain-old-data element types where every all-zero bit pattern is valid
+/// and alignment is at most Apple Silicon's 16 KB page size.
+///
+/// Restricting [`SharedBuffer`] to `MetalZeroablePod` guarantees that zero-initialization via
+/// `ptr::write_bytes(..., 0, ...)` and typed slice borrows are sound for all public callers.
+pub trait MetalZeroablePod: Copy + sealed::Sealed {}
+
+impl MetalZeroablePod for u8 {}
+impl MetalZeroablePod for u16 {}
+impl MetalZeroablePod for u32 {}
+impl MetalZeroablePod for i32 {}
+impl MetalZeroablePod for f32 {}
+impl MetalZeroablePod for ArgmaxPair {}
+
 /// Typed zero-copy Apple Silicon Unified Memory buffer (`MTLResourceStorageModeShared`).
-pub struct SharedBuffer<T: Copy> {
+pub struct SharedBuffer<T: MetalZeroablePod> {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,
     len: usize,
     byte_len: usize,
     _marker: PhantomData<T>,
 }
 
-// SAFETY: `MTLBuffer` is a thread-safe reference-counted Objective-C handle, and `T: Copy`
+// SAFETY: `MTLBuffer` is a thread-safe reference-counted Objective-C handle, and `T: MetalZeroablePod`
 // contains no thread-local pointers. Exclusive mutation requires `&mut self` (and callers
 // synchronize GPU access via command buffer completion before CPU reads/writes).
-unsafe impl<T: Copy + Send> Send for SharedBuffer<T> {}
+unsafe impl<T: MetalZeroablePod + Send> Send for SharedBuffer<T> {}
 // SAFETY: Shared references only allow immutable reads when no GPU command writes concurrently.
-unsafe impl<T: Copy + Sync> Sync for SharedBuffer<T> {}
+unsafe impl<T: MetalZeroablePod + Sync> Sync for SharedBuffer<T> {}
 
-impl<T: Copy> SharedBuffer<T> {
+impl<T: MetalZeroablePod> SharedBuffer<T> {
     /// Allocates a new zero-initialized shared Metal buffer with capacity for `len` elements of `T`.
     pub fn new(
         device: &ProtocolObject<dyn MTLDevice>,
