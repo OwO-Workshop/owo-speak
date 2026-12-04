@@ -4,6 +4,7 @@
 //! `CGWindowListCopyWindowInfo` (zero Screen Recording TCC), and executes AppKit / HIToolbox
 //! main-thread APIs safely via `MainThreadMarker` or `dispatch2::DispatchQueue::main()`.
 
+use std::collections::{HashSet, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::MaybeUninit;
 use std::path::PathBuf;
@@ -42,8 +43,10 @@ use crate::injection::{
 use crate::repo::validate_clean_absolute_path;
 use crate::security::{
     DEFAULT_SURROUNDING_AFTER_CHARS, DEFAULT_SURROUNDING_BEFORE_CHARS, FocusSnapshot, KVK_ANSI_V,
-    SecuritySignals, build_cmd_v_event_sequence, clamp_surrounding_range,
-    is_direct_ax_allowlisted_bundle, is_remote_handoff_pasteboard_item, resolve_char_keycode_with,
+    KVK_ANSI_Z, SecuritySignals, SyntheticKeyEvent, build_backspace_event_sequence,
+    build_cmd_v_event_sequence, build_cmd_z_event_sequence, build_shift_return_event_sequence,
+    clamp_surrounding_range, is_direct_ax_allowlisted_bundle, is_remote_handoff_pasteboard_item,
+    resolve_char_keycode_with,
 };
 
 /// Maximum number of child PIDs inspected when walking a terminal's process subtree.
@@ -62,8 +65,8 @@ const K_UC_KEY_ACTION_DISPLAY: u16 = 3;
 /// Carbon `kUCKeyTranslateNoDeadKeysMask` constant (`1 << 0`).
 const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK: u32 = 1;
 
-/// Process-wide cache of `(TIS input source ID, resolved 'v' virtual keycode)`.
-static CACHED_V_KEYCODE: Mutex<Option<(String, u16)>> = Mutex::new(None);
+/// Process-wide cache of `(TIS input source ID, resolved 'v' keycode, resolved 'z' keycode)`.
+static CACHED_LAYOUT_KEYCODES: Mutex<Option<(String, u16, u16)>> = Mutex::new(None);
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
@@ -172,10 +175,10 @@ pub fn query_frontmost_app() -> MacOsResult<FrontmostApp> {
     })
 }
 
-/// Clears the cached layout-aware `'v'` keycode (call from a
+/// Clears the cached layout-aware `'v'` / `'z'` keycodes (call from a
 /// `kTISNotifySelectedKeyboardInputSourceChanged` observer on the main thread).
 pub fn invalidate_cached_v_keycode() {
-    if let Ok(mut guard) = CACHED_V_KEYCODE.lock() {
+    if let Ok(mut guard) = CACHED_LAYOUT_KEYCODES.lock() {
         *guard = None;
     }
 }
@@ -184,11 +187,22 @@ pub fn invalidate_cached_v_keycode() {
 /// `TISCopyCurrentKeyboardLayoutInputSource` + `UCKeyTranslate` on the main thread, caching
 /// the result per `kTISPropertyInputSourceID`.
 pub fn resolve_active_v_keycode() -> MacOsResult<u16> {
+    resolve_active_layout_keycodes().map(|(v, _)| v)
+}
+
+/// Resolves the physical virtual keycode for `'z'` on the active macOS keyboard layout using
+/// `TISCopyCurrentKeyboardLayoutInputSource` + `UCKeyTranslate` on the main thread (handles
+/// QWERTY, QWERTZ, AZERTY, Dvorak, and Colemak layouts cleanly for `"scratch that"` `Cmd+Z`).
+pub fn resolve_active_z_keycode() -> MacOsResult<u16> {
+    resolve_active_layout_keycodes().map(|(_, z)| z)
+}
+
+fn resolve_active_layout_keycodes() -> MacOsResult<(u16, u16)> {
     run_on_main_thread_result("TISCopyCurrentKeyboardLayoutInputSource", || {
         // SAFETY: Called on the macOS main thread as required by HIToolbox TIS APIs.
         let source = unsafe { TISCopyCurrentKeyboardLayoutInputSource() };
         if source.is_null() {
-            return Ok(KVK_ANSI_V);
+            return Ok((KVK_ANSI_V, KVK_ANSI_Z));
         }
 
         // SAFETY: `source` is a non-null owned `TISInputSourceRef` and
@@ -208,13 +222,13 @@ pub fn resolve_active_v_keycode() -> MacOsResult<u16> {
         };
 
         if let Some(ref current_id) = source_id
-            && let Ok(guard) = CACHED_V_KEYCODE.lock()
-            && let Some((cached_id, cached_kc)) = guard.as_ref()
+            && let Ok(guard) = CACHED_LAYOUT_KEYCODES.lock()
+            && let Some((cached_id, cached_v, cached_z)) = guard.as_ref()
             && cached_id == current_id
         {
             // SAFETY: `source` was acquired via `TISCopyCurrentKeyboardLayoutInputSource` (Copy rule).
             unsafe { CFRelease(source) };
-            return Ok(*cached_kc);
+            return Ok((*cached_v, *cached_z));
         }
 
         // SAFETY: `source` is a non-null owned `TISInputSourceRef` and
@@ -228,21 +242,25 @@ pub fn resolve_active_v_keycode() -> MacOsResult<u16> {
             }
         };
 
-        let resolved = if layout_data_ptr.is_null() {
-            None
+        let (resolved_v, resolved_z) = if layout_data_ptr.is_null() {
+            (None, None)
         } else {
             // SAFETY: `kTISPropertyUnicodeKeyLayoutData` returns a borrowed `CFDataRef`
             // containing the `UCKeyboardLayout` table, valid while `source` is retained.
             let cf_data = unsafe { &*(layout_data_ptr.cast::<CFData>()) };
             let layout_bytes = cf_data.to_vec();
             if layout_bytes.is_empty() {
-                None
+                (None, None)
             } else {
                 // SAFETY: `LMGetKbdType()` takes no arguments and returns the current hardware keyboard type.
                 let kbd_type = u32::from(unsafe { LMGetKbdType() });
-                resolve_char_keycode_with('v', |keycode| {
+                let v_kc = resolve_char_keycode_with('v', |keycode| {
                     translate_keycode_uc(layout_bytes.as_ptr().cast(), keycode, kbd_type)
-                })
+                });
+                let z_kc = resolve_char_keycode_with('z', |keycode| {
+                    translate_keycode_uc(layout_bytes.as_ptr().cast(), keycode, kbd_type)
+                });
+                (v_kc, z_kc)
             }
         };
 
@@ -250,13 +268,14 @@ pub fn resolve_active_v_keycode() -> MacOsResult<u16> {
         // and is non-null; release exactly once.
         unsafe { CFRelease(source) };
 
-        let keycode = resolved.unwrap_or(KVK_ANSI_V);
+        let v_keycode = resolved_v.unwrap_or(KVK_ANSI_V);
+        let z_keycode = resolved_z.unwrap_or(KVK_ANSI_Z);
         if let Some(current_id) = source_id
-            && let Ok(mut guard) = CACHED_V_KEYCODE.lock()
+            && let Ok(mut guard) = CACHED_LAYOUT_KEYCODES.lock()
         {
-            *guard = Some((current_id, keycode));
+            *guard = Some((current_id, v_keycode, z_keycode));
         }
-        Ok(keycode)
+        Ok((v_keycode, z_keycode))
     })
 }
 
@@ -311,6 +330,96 @@ pub fn resolve_terminal_shell_cwd(terminal_pid: i32) -> MacOsResult<Option<PathB
     };
     let clean = validate_clean_absolute_path(&raw_cwd, "resolve_terminal_shell_cwd")?;
     Ok(Some(clean))
+}
+
+/// Matches a process name or executable path basename against known terminal-hosted coding agents
+/// (`claude`, `codex`, `opencode`, `aider`, `gemini`, `goose`, `amp`, `antigravity-cli`).
+#[must_use]
+pub fn match_coding_agent_process_name(raw_name_or_path: &str) -> Option<&'static str> {
+    let trimmed = raw_name_or_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let basename = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_start_matches('-');
+    owo_dictation::CODING_AGENT_PROCESS_NAMES
+        .iter()
+        .copied()
+        .find(|known| known.eq_ignore_ascii_case(basename))
+}
+
+/// Walks descendant processes of `terminal_pid` via Darwin `libproc` (zero subprocess spawning)
+/// and returns the canonical name of any active coding-agent child process (`claude`, `codex`,
+/// `opencode`, `aider`, `gemini`, `goose`, `amp`, `antigravity-cli`).
+pub fn detect_terminal_coding_agent(terminal_pid: i32) -> MacOsResult<Option<String>> {
+    if terminal_pid <= 0 {
+        return Ok(None);
+    }
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(terminal_pid);
+    queue.push_back((terminal_pid, 0usize));
+
+    while let Some((pid, depth)) = queue.pop_front() {
+        if depth > 0 {
+            if let Some(name) = read_pid_name(pid)
+                && let Some(matched) = match_coding_agent_process_name(&name)
+            {
+                return Ok(Some(matched.to_owned()));
+            }
+            if let Some(path) = read_pid_path(pid)
+                && let Some(matched) = match_coding_agent_process_name(&path)
+            {
+                return Ok(Some(matched.to_owned()));
+            }
+        }
+        if depth >= MAX_CHILD_WALK_DEPTH || visited.len() >= MAX_CHILD_PIDS {
+            continue;
+        }
+        for child in list_child_pids(pid) {
+            if child > 0 && visited.len() < MAX_CHILD_PIDS && visited.insert(child) {
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn read_pid_name(pid: i32) -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a valid writable 256-byte buffer; `proc_name` writes at most `buf.len()`
+    // NUL-terminated bytes and returns the byte count (or <= 0 on failure).
+    let written = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if written <= 0 {
+        return None;
+    }
+    let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    std::str::from_utf8(&buf[..nul_pos])
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn read_pid_path(pid: i32) -> Option<String> {
+    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `buf` is a valid writable `PROC_PIDPATHINFO_MAXSIZE`-byte buffer; `proc_pidpath`
+    // writes at most `buf.len()` NUL-terminated bytes and returns the byte count (or <= 0 on failure).
+    let written = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if written <= 0 {
+        return None;
+    }
+    let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    std::str::from_utf8(&buf[..nul_pos])
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn list_child_pids(parent_pid: i32) -> Vec<i32> {
@@ -476,6 +585,10 @@ impl SystemContextBackend for RealContextBackend {
 
     fn terminal_shell_cwd(&self, terminal_pid: i32) -> MacOsResult<Option<PathBuf>> {
         resolve_terminal_shell_cwd(terminal_pid)
+    }
+
+    fn terminal_coding_agent(&self, terminal_pid: i32) -> MacOsResult<Option<String>> {
+        detect_terminal_coding_agent(terminal_pid)
     }
 }
 
@@ -762,44 +875,73 @@ fn attach_transient_markers(item: &NSPasteboardItem, markers: TransientMarkers) 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealKeyEventBackend;
 
+fn post_synthetic_key_sequence(
+    sequence: &[SyntheticKeyEvent],
+    settle_delay: Duration,
+    inter_event_pace: Duration,
+) -> MacOsResult<()> {
+    let ax_status = accessibility_status();
+    if ax_status != AccessibilityStatus::Trusted {
+        return Err(MacOsError::Accessibility { status: ax_status });
+    }
+    if !settle_delay.is_zero() {
+        std::thread::sleep(settle_delay);
+    }
+    let source = CGEventSource::new(CGEventSourceStateID::Private).ok_or_else(|| {
+        MacOsError::PlatformApi {
+            api: "CGEventSourceCreate",
+            reason: "failed to create private CGEventSource".to_owned(),
+        }
+    })?;
+
+    for (idx, step) in sequence.iter().enumerate() {
+        let event = CGEvent::new_keyboard_event(Some(&source), step.keycode, step.key_down)
+            .ok_or_else(|| MacOsError::PlatformApi {
+                api: "CGEventCreateKeyboardEvent",
+                reason: format!(
+                    "failed to create keyboard event for keycode {}",
+                    step.keycode
+                ),
+            })?;
+        CGEvent::set_flags(Some(&event), CGEventFlags(step.flags.bits()));
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+        if !inter_event_pace.is_zero() && idx + 1 < sequence.len() {
+            std::thread::sleep(inter_event_pace);
+        }
+    }
+    Ok(())
+}
+
 impl KeyEventBackend for RealKeyEventBackend {
     fn resolve_v_keycode(&self) -> MacOsResult<u16> {
         resolve_active_v_keycode()
     }
 
-    fn post_cmd_v(&mut self, v_keycode: u16, settle_delay: Duration) -> MacOsResult<()> {
-        let ax_status = accessibility_status();
-        if ax_status != AccessibilityStatus::Trusted {
-            return Err(MacOsError::Accessibility { status: ax_status });
-        }
-        if !settle_delay.is_zero() {
-            std::thread::sleep(settle_delay);
-        }
-        let source = CGEventSource::new(CGEventSourceStateID::Private).ok_or_else(|| {
-            MacOsError::PlatformApi {
-                api: "CGEventSourceCreate",
-                reason: "failed to create private CGEventSource".to_owned(),
-            }
-        })?;
+    fn resolve_z_keycode(&self) -> MacOsResult<u16> {
+        resolve_active_z_keycode()
+    }
 
-        // Clean 4-event Cmd+V sequence ending with Cmd up flags = 0 (prevents stuck Command).
+    fn post_cmd_v(&mut self, v_keycode: u16, settle_delay: Duration) -> MacOsResult<()> {
         let sequence = build_cmd_v_event_sequence(v_keycode);
-        for (idx, step) in sequence.iter().enumerate() {
-            let event = CGEvent::new_keyboard_event(Some(&source), step.keycode, step.key_down)
-                .ok_or_else(|| MacOsError::PlatformApi {
-                    api: "CGEventCreateKeyboardEvent",
-                    reason: format!(
-                        "failed to create keyboard event for keycode {}",
-                        step.keycode
-                    ),
-                })?;
-            CGEvent::set_flags(Some(&event), CGEventFlags(step.flags.bits()));
-            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
-            if idx + 1 < sequence.len() {
-                std::thread::sleep(CMD_V_INTER_EVENT_PACE);
-            }
+        post_synthetic_key_sequence(&sequence, settle_delay, CMD_V_INTER_EVENT_PACE)
+    }
+
+    fn post_cmd_z(&mut self, z_keycode: u16, settle_delay: Duration) -> MacOsResult<()> {
+        let sequence = build_cmd_z_event_sequence(z_keycode);
+        post_synthetic_key_sequence(&sequence, settle_delay, CMD_V_INTER_EVENT_PACE)
+    }
+
+    fn post_backspaces(&mut self, count: usize, pace_delay: Duration) -> MacOsResult<()> {
+        let sequence = build_backspace_event_sequence(count);
+        if sequence.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        post_synthetic_key_sequence(&sequence, Duration::ZERO, pace_delay)
+    }
+
+    fn post_shift_return(&mut self, settle_delay: Duration) -> MacOsResult<()> {
+        let sequence = build_shift_return_event_sequence();
+        post_synthetic_key_sequence(&sequence, settle_delay, CMD_V_INTER_EVENT_PACE)
     }
 
     fn post_unicode_chunks(

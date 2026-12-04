@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, Input, MatchKind};
 use owo_core::SnippetEntry;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{DictationError, DictationResult};
@@ -98,6 +98,19 @@ fn civil_from_days(days_since_epoch: i64) -> (i32, u8, u8) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
     let year = (y + i64::from(month <= 2)) as i32;
     (year, month, day)
+}
+
+/// Bounded local repository metadata for dynamic snippet template hydration
+/// (`{{branch}}`, `{{repo}}`, `{{active_file}}`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SnippetTemplateContext {
+    /// Current git branch name (or detached short SHA) resolved for `{{branch}}`.
+    pub branch: Option<String>,
+    /// Active repository directory name resolved for `{{repo}}`.
+    pub repo: Option<String>,
+    /// Active source file path/name resolved for `{{active_file}}`.
+    pub active_file: Option<String>,
 }
 
 /// Turn-local table holding sentinel-to-payload mappings and literal escape metadata.
@@ -233,6 +246,17 @@ impl SnippetEngine {
 
     /// Runs Phase 1a (standalone fast-path) and Phase 1b (inline sentinel substitution).
     pub fn pre_pass(&self, raw_asr: &str, clock: &dyn Clock) -> SnippetPrePass {
+        self.pre_pass_with_context(raw_asr, clock, &SnippetTemplateContext::default())
+    }
+
+    /// Runs Phase 1a (standalone fast-path) and Phase 1b (inline sentinel substitution) with
+    /// optional dynamic repository template context (`{{branch}}`, `{{repo}}`, `{{active_file}}`).
+    pub fn pre_pass_with_context(
+        &self,
+        raw_asr: &str,
+        clock: &dyn Clock,
+        template_ctx: &SnippetTemplateContext,
+    ) -> SnippetPrePass {
         let Some(automaton) = &self.automaton else {
             return SnippetPrePass::InlineSubstituted {
                 text: Zeroizing::new(raw_asr.to_owned()),
@@ -243,7 +267,11 @@ impl SnippetEngine {
         // Phase 1a: Standalone fast-path bypass (ignore edge punctuation & filled pauses).
         let standalone_key = strip_standalone_edge_fillers(raw_asr);
         if let Some(&idx) = self.exact_lookup.get(&standalone_key) {
-            let hydrated = expand_bounded_templates(self.payloads[idx].as_str(), clock);
+            let hydrated = expand_bounded_templates_with_context(
+                self.payloads[idx].as_str(),
+                clock,
+                template_ctx,
+            );
             return SnippetPrePass::StandaloneBypass { hydrated };
         }
 
@@ -309,6 +337,18 @@ impl SnippetEngine {
         table: &SnippetHydrationTable,
         clock: &dyn Clock,
     ) -> Zeroizing<String> {
+        self.hydrate_with_context(text, table, clock, &SnippetTemplateContext::default())
+    }
+
+    /// Runs Phase 2 deterministic hydration with optional dynamic repository template variables
+    /// (`{{branch}}`, `{{repo}}`, `{{active_file}}`).
+    pub fn hydrate_with_context(
+        &self,
+        text: &str,
+        table: &SnippetHydrationTable,
+        clock: &dyn Clock,
+        template_ctx: &SnippetTemplateContext,
+    ) -> Zeroizing<String> {
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
 
@@ -323,7 +363,8 @@ impl SnippetEngine {
                     );
                 }
                 if let Some((sentinel_len, payload)) = match_table_sentinel(&text[start..], table) {
-                    let expanded = expand_bounded_templates(payload, clock);
+                    let expanded =
+                        expand_bounded_templates_with_context(payload, clock, template_ctx);
                     out.push_str(expanded.as_str());
                     cursor = start + sentinel_len;
                 } else {
@@ -531,9 +572,14 @@ fn find_word_boundary_matches(
     results
 }
 
-/// Resolves strictly bounded local template variables (`{{date}}`, `{{iso_date}}`).
-/// Unknown `{{...}}` tokens remain verbatim; never evaluates expressions or shell syntax.
-fn expand_bounded_templates(payload: &str, clock: &dyn Clock) -> Zeroizing<String> {
+/// Resolves strictly bounded local template variables (`{{date}}`, `{{iso_date}}`,
+/// `{{branch}}`, `{{repo}}`, `{{active_file}}`).
+/// Unknown or unset `{{...}}` tokens remain verbatim; never evaluates expressions or shell syntax.
+fn expand_bounded_templates_with_context(
+    payload: &str,
+    clock: &dyn Clock,
+    template_ctx: &SnippetTemplateContext,
+) -> Zeroizing<String> {
     if !payload.contains("{{") {
         return Zeroizing::new(payload.to_owned());
     }
@@ -544,6 +590,18 @@ fn expand_bounded_templates(payload: &str, clock: &dyn Clock) -> Zeroizing<Strin
         .copied()
         .unwrap_or("January");
     let human_date = format!("{month_name} {day}, {year:04}");
+    let branch_val = template_ctx
+        .branch
+        .as_deref()
+        .and_then(sanitize_template_value);
+    let repo_val = template_ctx
+        .repo
+        .as_deref()
+        .and_then(sanitize_template_value);
+    let active_file_val = template_ctx
+        .active_file
+        .as_deref()
+        .and_then(sanitize_template_value);
 
     let mut out = String::with_capacity(payload.len() + 16);
     let mut cursor = 0usize;
@@ -551,12 +609,28 @@ fn expand_bounded_templates(payload: &str, clock: &dyn Clock) -> Zeroizing<Strin
         if let Some(rel) = payload[cursor..].find("{{") {
             let start = cursor + rel;
             out.push_str(&payload[cursor..start]);
-            if payload[start..].starts_with("{{iso_date}}") {
+            let rest = &payload[start..];
+            if rest.starts_with("{{iso_date}}") {
                 out.push_str(&iso_date);
                 cursor = start + "{{iso_date}}".len();
-            } else if payload[start..].starts_with("{{date}}") {
+            } else if rest.starts_with("{{date}}") {
                 out.push_str(&human_date);
                 cursor = start + "{{date}}".len();
+            } else if rest.starts_with("{{branch}}")
+                && let Some(ref branch) = branch_val
+            {
+                out.push_str(branch);
+                cursor = start + "{{branch}}".len();
+            } else if rest.starts_with("{{repo}}")
+                && let Some(ref repo) = repo_val
+            {
+                out.push_str(repo);
+                cursor = start + "{{repo}}".len();
+            } else if rest.starts_with("{{active_file}}")
+                && let Some(ref active_file) = active_file_val
+            {
+                out.push_str(active_file);
+                cursor = start + "{{active_file}}".len();
             } else {
                 out.push_str("{{");
                 cursor = start + 2;
@@ -567,4 +641,19 @@ fn expand_bounded_templates(payload: &str, clock: &dyn Clock) -> Zeroizing<Strin
         }
     }
     Zeroizing::new(out)
+}
+
+/// Sanitizes a single-line dynamic template value (strips control chars, caps at 128 chars).
+fn sanitize_template_value(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(128)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
 }

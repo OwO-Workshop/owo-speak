@@ -224,11 +224,10 @@ fn core_engine_wipes_kv_cache_and_persists_encrypted_dictation() -> TestResult {
         raw_asr: "um deploy tomorrow morning".to_owned(),
         app_context,
         code_symbols: Vec::new(),
-        profile_signals: owo_dictation::ProfileSignalsOwned {
+        profile_signals: Box::new(owo_dictation::ProfileSignalsOwned {
             browser_host: Some("mail.google.com".to_owned()),
-            ax_subrole: None,
-            ax_placeholder: None,
-        },
+            ..owo_dictation::ProfileSignalsOwned::default()
+        }),
         cursor_before: Some("We should".to_owned()),
         cursor_after: Some("before noon".to_owned()),
         is_command_mode: false,

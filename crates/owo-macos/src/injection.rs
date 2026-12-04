@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ContextAbort, FocusMismatch, MacOsError, MacOsResult};
 use crate::security::{
-    FocusSnapshot, HARD_MAX_UNICODE_CHUNK_UTF16_UNITS, MAX_UNICODE_CHUNK_UTF16_UNITS,
+    FocusSnapshot, HARD_MAX_UNICODE_CHUNK_UTF16_UNITS, KVK_ANSI_Z, MAX_UNICODE_CHUNK_UTF16_UNITS,
     SecuritySignals, chunk_utf16_surrogate_safe, evaluate_security_gate,
-    is_direct_ax_allowlisted_bundle, sanitize_for_target, verify_focus_unchanged,
+    is_direct_ax_allowlisted_bundle, is_terminal_bundle, sanitize_for_target,
+    sanitize_for_terminal_multiline, verify_focus_unchanged,
 };
 
 /// Canonical UTI for UTF-8 plain text (`NSPasteboardTypeString`).
@@ -198,6 +199,9 @@ pub struct InjectionConfig {
     pub mark_concealed: bool,
     /// Additional user-configured password-manager bundle identifiers.
     pub extra_denied_bundles: Vec<String>,
+    /// Safe opt-in multiline TUI paste for `AgentPrompt` inside terminals: splits sanitized lines
+    /// and emits `Shift+Return` between lines without ever placing `\n`/`\r` on a terminal clipboard.
+    pub terminal_multiline_shift_return: bool,
 }
 
 impl Default for InjectionConfig {
@@ -211,6 +215,7 @@ impl Default for InjectionConfig {
             unicode_pace_ms: DEFAULT_UNICODE_PACE_MS,
             mark_concealed: false,
             extra_denied_bundles: Vec::new(),
+            terminal_multiline_shift_return: false,
         }
     }
 }
@@ -284,8 +289,24 @@ pub trait PasteboardBackend {
 pub trait KeyEventBackend {
     /// Resolves the physical virtual keycode for `'v'` on the active keyboard layout.
     fn resolve_v_keycode(&self) -> MacOsResult<u16>;
+    /// Resolves the physical virtual keycode for `'z'` on the active keyboard layout.
+    fn resolve_z_keycode(&self) -> MacOsResult<u16> {
+        Ok(KVK_ANSI_Z)
+    }
     /// Posts the clean 4-event `Cmd+V` sequence (`Cmd` down, `V` down, `V` up, `Cmd` up `flags=0`).
     fn post_cmd_v(&mut self, v_keycode: u16, settle_delay: Duration) -> MacOsResult<()>;
+    /// Posts the clean 4-event `Cmd+Z` undo sequence (`Cmd` down, `Z` down, `Z` up, `Cmd` up `flags=0`).
+    fn post_cmd_z(&mut self, _z_keycode: u16, _settle_delay: Duration) -> MacOsResult<()> {
+        Ok(())
+    }
+    /// Posts `count` synthetic Backspace (`kVK_Delete`) keystrokes (capped at `<= 240`).
+    fn post_backspaces(&mut self, _count: usize, _pace_delay: Duration) -> MacOsResult<()> {
+        Ok(())
+    }
+    /// Posts the clean 4-event `Shift+Return` soft-newline sequence for multiline agent TUIs.
+    fn post_shift_return(&mut self, _settle_delay: Duration) -> MacOsResult<()> {
+        Ok(())
+    }
     /// Posts surrogate-pair-safe UTF-16 chunks via `CGEventKeyboardSetUnicodeString`.
     fn post_unicode_chunks(&mut self, chunks: &[Vec<u16>], pace_delay: Duration)
     -> MacOsResult<()>;
@@ -398,7 +419,24 @@ where
             return Ok(InjectionResult::FocusChanged(mismatch));
         }
 
-        // 2. Sanitize output (unconditional newline/CR/control/ANSI/OSC stripping for terminals).
+        // 2. Opt-in safe multiline `Shift+Return` TUI paste for `AgentPrompt` inside terminals:
+        //    splits sanitized lines and posts `Shift+Return` between lines so raw `\n`/`\r`
+        //    NEVER touch a terminal clipboard.
+        if self.config.terminal_multiline_shift_return
+            && is_terminal_bundle(&live.focus.bundle_id)
+            && (raw_text.contains('\n') || raw_text.contains('\r'))
+        {
+            let multiline = sanitize_for_terminal_multiline(raw_text);
+            if multiline.is_empty() {
+                return Ok(InjectionResult::NothingToInject);
+            }
+            let lines: Vec<&str> = multiline.expose().split('\n').collect();
+            if lines.len() > 1 {
+                return self.inject_terminal_multiline_shift_return(&lines);
+            }
+        }
+
+        // 3. Sanitize output (unconditional newline/CR/control/ANSI/OSC stripping for terminals).
         let sanitized = sanitize_for_target(raw_text, &live.focus.bundle_id);
         if sanitized.is_empty() {
             return Ok(InjectionResult::NothingToInject);
@@ -477,6 +515,138 @@ where
             });
         }
         if self.pasteboard.change_count() != written_change_count {
+            return Ok(InjectionResult::PastedWithoutRestore {
+                reason: RestoreSkipReason::ChangeCountDiverged,
+            });
+        }
+
+        let restore_markers = TransientMarkers {
+            transient: true,
+            auto_generated: true,
+            concealed: false,
+        };
+        self.pasteboard
+            .restore_snapshot(&snapshot, restore_markers)?;
+        Ok(InjectionResult::PastedAndRestored)
+    }
+
+    /// Undoes the most recent dictation injection using fail-closed security + TOCTOU focus checks:
+    /// emits `count` Backspace keystrokes inside terminals when `1..=240` chars, or layout-aware
+    /// `Cmd+Z` otherwise (`owo_dictation::select_undo_strategy`).
+    pub fn undo_last_injection(
+        &mut self,
+        is_terminal: bool,
+        injected_char_count: usize,
+        start_focus: &FocusSnapshot,
+    ) -> MacOsResult<InjectionResult> {
+        let live = self.focus_probe.probe_security_and_focus()?;
+        if let Err(abort) =
+            evaluate_security_gate(&live.security, &self.config.extra_denied_bundles)
+        {
+            return Ok(InjectionResult::Aborted(abort));
+        }
+        if let Err(mismatch) = verify_focus_unchanged(start_focus, &live.focus) {
+            return Ok(InjectionResult::FocusChanged(mismatch));
+        }
+
+        match owo_dictation::select_undo_strategy(is_terminal, injected_char_count) {
+            owo_dictation::UndoStrategy::TerminalBackspace { count } => {
+                self.key_events
+                    .post_backspaces(count, Duration::from_millis(self.config.unicode_pace_ms))?;
+                Ok(InjectionResult::TypedUnicodeChunks { chunk_count: count })
+            }
+            owo_dictation::UndoStrategy::CmdZ => {
+                let z_keycode = self.key_events.resolve_z_keycode()?;
+                self.key_events.post_cmd_z(
+                    z_keycode,
+                    Duration::from_millis(self.config.modifier_settle_ms),
+                )?;
+                Ok(InjectionResult::PastedWithoutRestore {
+                    reason: RestoreSkipReason::DisabledByConfig,
+                })
+            }
+        }
+    }
+
+    fn inject_terminal_multiline_shift_return(
+        &mut self,
+        lines: &[&str],
+    ) -> MacOsResult<InjectionResult> {
+        if self.config.mode == InjectionMode::UnicodeFallback {
+            let mut total_chunks = 0usize;
+            for (idx, line) in lines.iter().enumerate() {
+                if !line.is_empty() {
+                    let chunks =
+                        chunk_utf16_surrogate_safe(line, self.config.unicode_chunk_max_units)?;
+                    total_chunks = total_chunks.saturating_add(chunks.len());
+                    self.key_events.post_unicode_chunks(
+                        &chunks,
+                        Duration::from_millis(self.config.unicode_pace_ms),
+                    )?;
+                }
+                if idx + 1 < lines.len() {
+                    self.key_events
+                        .post_shift_return(Duration::from_millis(self.config.modifier_settle_ms))?;
+                }
+            }
+            return Ok(InjectionResult::TypedUnicodeChunks {
+                chunk_count: total_chunks,
+            });
+        }
+
+        let access = self.pasteboard.access_behavior();
+        let maybe_snapshot =
+            if self.config.restore_clipboard && access != PasteboardAccessBehavior::AlwaysDeny {
+                Some(self.pasteboard.snapshot_items()?)
+            } else {
+                None
+            };
+
+        let write_markers = TransientMarkers {
+            transient: true,
+            auto_generated: true,
+            concealed: self.config.mark_concealed,
+        };
+        let v_keycode = self.key_events.resolve_v_keycode()?;
+        let mut last_change_count = self.pasteboard.change_count();
+        let settle = Duration::from_millis(self.config.modifier_settle_ms);
+
+        for (idx, line) in lines.iter().enumerate() {
+            if !line.is_empty() {
+                last_change_count = self
+                    .pasteboard
+                    .write_transient_string(line, write_markers)?;
+                self.key_events.post_cmd_v(v_keycode, settle)?;
+            }
+            if idx + 1 < lines.len() {
+                self.key_events.post_shift_return(settle)?;
+            }
+        }
+
+        self.sleeper
+            .sleep(Duration::from_millis(self.config.restore_delay_ms));
+
+        if !self.config.restore_clipboard {
+            return Ok(InjectionResult::PastedWithoutRestore {
+                reason: RestoreSkipReason::DisabledByConfig,
+            });
+        }
+        if access == PasteboardAccessBehavior::AlwaysDeny {
+            return Ok(InjectionResult::PastedWithoutRestore {
+                reason: RestoreSkipReason::AccessDenied,
+            });
+        }
+        let Some(snapshot) = maybe_snapshot else {
+            return Ok(InjectionResult::PastedWithoutRestore {
+                reason: RestoreSkipReason::EmptySnapshot,
+            });
+        };
+        if snapshot.items.is_empty() {
+            return Ok(InjectionResult::PastedWithoutRestore {
+                reason: RestoreSkipReason::EmptySnapshot,
+            });
+        }
+        if self.pasteboard.change_count() != last_change_count {
             return Ok(InjectionResult::PastedWithoutRestore {
                 reason: RestoreSkipReason::ChangeCountDiverged,
             });

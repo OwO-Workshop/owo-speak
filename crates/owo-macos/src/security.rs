@@ -26,18 +26,32 @@ pub const MAX_UNICODE_CHUNK_UTF16_UNITS: usize = 10;
 pub const HARD_MAX_UNICODE_CHUNK_UTF16_UNITS: usize = 20;
 /// Physical ANSI virtual keycode for `'v'` on QWERTY/Colemak layouts (`kVK_ANSI_V`).
 pub const KVK_ANSI_V: u16 = 0x09;
+/// Physical ANSI virtual keycode for `'z'` on QWERTY layouts (`kVK_ANSI_Z`).
+pub const KVK_ANSI_Z: u16 = 0x06;
 /// Physical ANSI virtual keycode for `'.'` on QWERTY (`'v'` on Dvorak; `kVK_ANSI_Period`).
 pub const KVK_ANSI_PERIOD: u16 = 0x2F;
+/// Physical virtual keycode for Backspace / Delete (`kVK_Delete = 51`).
+pub const KVK_DELETE: u16 = 0x33;
+/// Physical virtual keycode for Return (`kVK_Return = 36`).
+pub const KVK_RETURN: u16 = 0x24;
 /// Physical virtual keycode for Left Command (`kVK_Command = 55`).
 pub const KVK_COMMAND_LEFT: u16 = 0x37;
+/// Physical virtual keycode for Left Shift (`kVK_Shift = 56`).
+pub const KVK_SHIFT_LEFT: u16 = 0x38;
 /// Maximum virtual keycode scanned during layout-aware `UCKeyTranslate` lookup (0..128).
 pub const MAX_VIRTUAL_KEYCODE_SCAN: u16 = 128;
+/// Maximum terminal Backspace count emitted during `"scratch that"` undo (`<= 240` chars).
+pub const MAX_TERMINAL_BACKSPACE_CHARS: usize = 240;
 
 /// Known Electron and Chromium bundle identifiers that require `AXManualAccessibility` wake.
 const ELECTRON_CHROMIUM_BUNDLE_IDS: &[&str] = &[
     "com.microsoft.VSCode",
     "com.microsoft.VSCodeInsiders",
     "com.todesktop.230313mzl4w4u92",
+    "com.exafunction.windsurf",
+    "dev.antigravity.ide",
+    "com.anthropic.claudefordesktop",
+    "com.openai.chat",
     "com.tinyspeck.slackmacgap",
     "com.google.Chrome",
     "com.google.Chrome.canary",
@@ -238,6 +252,118 @@ pub const fn build_cmd_v_event_sequence(v_keycode: u16) -> [SyntheticKeyEvent; 4
             flags: ModifierFlags::empty(),
         },
     ]
+}
+
+/// Builds the clean 4-event synthetic `Cmd+Z` undo sequence for layout-resolved `z_keycode`,
+/// explicitly ending with `Cmd` up (`flags = 0`) so Command never sticks.
+pub const fn build_cmd_z_event_sequence(z_keycode: u16) -> [SyntheticKeyEvent; 4] {
+    [
+        SyntheticKeyEvent {
+            keycode: KVK_COMMAND_LEFT,
+            key_down: true,
+            flags: ModifierFlags::COMMAND,
+        },
+        SyntheticKeyEvent {
+            keycode: z_keycode,
+            key_down: true,
+            flags: ModifierFlags::COMMAND,
+        },
+        SyntheticKeyEvent {
+            keycode: z_keycode,
+            key_down: false,
+            flags: ModifierFlags::COMMAND,
+        },
+        SyntheticKeyEvent {
+            keycode: KVK_COMMAND_LEFT,
+            key_down: false,
+            flags: ModifierFlags::empty(),
+        },
+    ]
+}
+
+/// Builds the clean 4-event synthetic `Shift+Return` soft-newline sequence for opt-in
+/// multiline TUI paste inside coding-agent terminals, explicitly ending with `Shift` up (`flags = 0`).
+pub const fn build_shift_return_event_sequence() -> [SyntheticKeyEvent; 4] {
+    [
+        SyntheticKeyEvent {
+            keycode: KVK_SHIFT_LEFT,
+            key_down: true,
+            flags: ModifierFlags::SHIFT,
+        },
+        SyntheticKeyEvent {
+            keycode: KVK_RETURN,
+            key_down: true,
+            flags: ModifierFlags::SHIFT,
+        },
+        SyntheticKeyEvent {
+            keycode: KVK_RETURN,
+            key_down: false,
+            flags: ModifierFlags::SHIFT,
+        },
+        SyntheticKeyEvent {
+            keycode: KVK_SHIFT_LEFT,
+            key_down: false,
+            flags: ModifierFlags::empty(),
+        },
+    ]
+}
+
+/// Builds a bounded synthetic Backspace (`kVK_Delete`) key-down/key-up sequence capped at
+/// [`MAX_TERMINAL_BACKSPACE_CHARS`] (`240`).
+#[must_use]
+pub fn build_backspace_event_sequence(count: usize) -> Vec<SyntheticKeyEvent> {
+    let capped = count.min(MAX_TERMINAL_BACKSPACE_CHARS);
+    let mut events = Vec::with_capacity(capped * 2);
+    for _ in 0..capped {
+        events.push(SyntheticKeyEvent {
+            keycode: KVK_DELETE,
+            key_down: true,
+            flags: ModifierFlags::empty(),
+        });
+        events.push(SyntheticKeyEvent {
+            keycode: KVK_DELETE,
+            key_down: false,
+            flags: ModifierFlags::empty(),
+        });
+    }
+    events
+}
+
+/// Sanitizes multiline text for opt-in `Shift+Return` TUI paste inside coding-agent terminals:
+/// strips ANSI/CSI/OSC and C0/C1 control characters while normalizing line breaks to `\n` so
+/// the injector can split lines and emit `Shift+Return` between them without ever placing `\n`
+/// or `\r` onto a terminal clipboard.
+pub fn sanitize_for_terminal_multiline(text: &str) -> SensitiveText {
+    let mut ansi_stripped = strip_ansi_and_control_output(text);
+    let mut cleaned = String::with_capacity(ansi_stripped.len());
+    let mut prev_was_cr = false;
+    for ch in ansi_stripped.chars() {
+        if ch == '\r' {
+            cleaned.push('\n');
+            prev_was_cr = true;
+            continue;
+        }
+        if ch == '\n' {
+            if !prev_was_cr {
+                cleaned.push('\n');
+            }
+            prev_was_cr = false;
+            continue;
+        }
+        prev_was_cr = false;
+        if matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}') {
+            cleaned.push('\n');
+            continue;
+        }
+        if ch.is_control() && ch != '\t' {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    ansi_stripped.zeroize();
+    let trimmed = cleaned.trim().to_owned();
+    cleaned.zeroize();
+    SensitiveText::new(trimmed)
 }
 
 /// Unconditionally strips all `\n`, `\r`, C0/C1 control characters, invisible Unicode,

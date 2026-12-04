@@ -96,8 +96,9 @@ pub use injection::{
 };
 pub use macos_sys::{
     RealAxEditProbeBackend, RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend,
-    RealKeyEventBackend, RealPasteboardBackend, invalidate_cached_v_keycode,
-    is_secure_event_input_enabled, query_frontmost_app, resolve_active_v_keycode,
+    RealKeyEventBackend, RealPasteboardBackend, detect_terminal_coding_agent,
+    invalidate_cached_v_keycode, is_secure_event_input_enabled, match_coding_agent_process_name,
+    query_frontmost_app, resolve_active_v_keycode, resolve_active_z_keycode,
     resolve_terminal_shell_cwd,
 };
 pub use menubar::{
@@ -113,19 +114,24 @@ pub use metal_waveform::{
     verify_shader_xcrun_compilation,
 };
 pub use repo::{
-    RepoContext, RepoSymbol, collect_repo_context, decode_file_url, extract_declaration_symbols,
-    find_git_repo_root, validate_clean_absolute_path,
+    ACTIVE_PANE_MAX_AGE_SECS, ActivePaneBeacon, MAX_ACTIVE_PANE_BYTES, MAX_REPO_SLASH_COMMANDS,
+    MAX_WORKSPACE_PACKAGES, RepoContext, RepoSymbol, collect_repo_context, decode_file_url,
+    default_active_pane_beacon_paths, extract_declaration_symbols, find_git_repo_root,
+    parse_git_head, read_active_pane_beacon, validate_clean_absolute_path,
 };
 pub use security::{
     AX_SECURE_TEXT_FIELD_SUBROLE, DEFAULT_SURROUNDING_AFTER_CHARS,
     DEFAULT_SURROUNDING_BEFORE_CHARS, FocusSnapshot, HARD_MAX_UNICODE_CHUNK_UTF16_UNITS,
-    KVK_ANSI_PERIOD, KVK_ANSI_V, KVK_COMMAND_LEFT, MAX_UNICODE_CHUNK_UTF16_UNITS,
+    KVK_ANSI_PERIOD, KVK_ANSI_V, KVK_ANSI_Z, KVK_COMMAND_LEFT, KVK_DELETE, KVK_RETURN,
+    KVK_SHIFT_LEFT, MAX_TERMINAL_BACKSPACE_CHARS, MAX_UNICODE_CHUNK_UTF16_UNITS,
     NSPB_TYPE_REMOTE_CLIPBOARD, SecuritySignals, SyntheticKeyEvent, TextWindowRange,
-    build_cmd_v_event_sequence, chunk_utf16_surrogate_safe, clamp_surrounding_range,
+    build_backspace_event_sequence, build_cmd_v_event_sequence, build_cmd_z_event_sequence,
+    build_shift_return_event_sequence, chunk_utf16_surrogate_safe, clamp_surrounding_range,
     evaluate_security_gate, is_direct_ax_allowlisted_bundle, is_electron_or_chromium_bundle,
     is_password_manager_bundle, is_remote_handoff_pasteboard_item, is_terminal_bundle,
     parse_apple_fn_usage_type, resolve_char_keycode_with, sanitize_for_target,
-    sanitize_for_terminal, slice_utf16_window, verify_focus_unchanged,
+    sanitize_for_terminal, sanitize_for_terminal_multiline, slice_utf16_window,
+    verify_focus_unchanged,
 };
 pub use theme::{
     DEFAULT_THEME_PRESET, MAX_THEME_CATALOG_BYTES, MAX_THEME_CONFIG_BYTES, ThemePaths,

@@ -58,6 +58,21 @@ const IDE_BUNDLE_IDS: &[&str] = &[
 /// Known notes and documentation application bundle identifiers.
 const NOTES_BUNDLE_IDS: &[&str] = &["md.obsidian", "notion.id", "com.apple.Notes", "com.linear"];
 
+/// Known desktop AI prompt application bundle identifiers.
+const AI_PROMPT_BUNDLE_IDS: &[&str] = &["com.anthropic.claudefordesktop", "com.openai.chat"];
+
+/// Known coding-agent child process names detected inside terminal emulators and OwO Mux.
+pub const CODING_AGENT_PROCESS_NAMES: &[&str] = &[
+    "claude",
+    "codex",
+    "opencode",
+    "aider",
+    "gemini",
+    "goose",
+    "amp",
+    "antigravity-cli",
+];
+
 /// Common CLI command binaries whose leading character is lowercased in `Terminal` profile.
 const CLI_COMMANDS: &[&str] = &[
     "git",
@@ -137,6 +152,8 @@ pub enum AppProfile {
     IdeCode,
     /// Terminal emulators and shells (unconditional newline stripping).
     Terminal,
+    /// Coding-agent prompts hosted inside terminal emulators or OwO Mux (`claude`, `codex`, etc.).
+    AgentPrompt,
     /// Structured notes and documentation apps.
     NotesDocs,
     /// AI prompt boxes (`claude.ai`, `chatgpt.com`).
@@ -163,6 +180,9 @@ impl AppProfile {
                 "STYLE: developer prose/code, preserve exact identifiers and technical casing.",
             ),
             Self::Terminal => Some("STYLE: raw CLI shell text, no prose polish or capitalization."),
+            Self::AgentPrompt => Some(
+                "STYLE: concise coding-agent prompt, preserve identifiers, @file paths, /slash commands, and #issue refs.",
+            ),
             Self::NotesDocs => Some("STYLE: structured markdown notes, use bullets for lists."),
             Self::AiPrompt => {
                 Some("STYLE: clear structured prompt, preserve technical terms and numbered steps.")
@@ -196,6 +216,14 @@ pub struct ProfileSignalsOwned {
     pub ax_subrole: Option<String>,
     /// Focused Accessibility placeholder or description (e.g. `Subject`).
     pub ax_placeholder: Option<String>,
+    /// Detected coding-agent child process inside a terminal or OwO Mux (e.g. `claude`, `codex`).
+    pub coding_agent_process: Option<String>,
+    /// Active repository git branch name (or detached short SHA) for `{{branch}}` snippets.
+    pub repo_branch: Option<String>,
+    /// Active repository name for `{{repo}}` snippets.
+    pub repo_name: Option<String>,
+    /// Active source file path/name for `{{active_file}}` snippets.
+    pub active_file: Option<String>,
 }
 
 impl ProfileSignalsOwned {
@@ -206,11 +234,15 @@ impl ProfileSignalsOwned {
             browser_host: self.browser_host.as_deref(),
             ax_subrole: self.ax_subrole.as_deref(),
             ax_placeholder: self.ax_placeholder.as_deref(),
+            coding_agent_process: self.coding_agent_process.as_deref(),
+            repo_branch: self.repo_branch.as_deref(),
+            repo_name: self.repo_name.as_deref(),
+            active_file: self.active_file.as_deref(),
         }
     }
 }
 
-/// Auxiliary macOS Accessibility and browser metadata refining [`AppContext`] classification.
+/// Auxiliary macOS Accessibility, process, and repo metadata refining [`AppContext`] classification.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProfileSignals<'a> {
     /// Active browser hostname extracted from `AXWebArea` (e.g. `mail.google.com`).
@@ -219,6 +251,31 @@ pub struct ProfileSignals<'a> {
     pub ax_subrole: Option<&'a str>,
     /// Focused Accessibility placeholder or description (e.g. `Subject`).
     pub ax_placeholder: Option<&'a str>,
+    /// Detected coding-agent child process inside a terminal or OwO Mux (e.g. `claude`, `codex`).
+    pub coding_agent_process: Option<&'a str>,
+    /// Active repository git branch name (or detached short SHA) for `{{branch}}` snippets.
+    pub repo_branch: Option<&'a str>,
+    /// Active repository name for `{{repo}}` snippets.
+    pub repo_name: Option<&'a str>,
+    /// Active source file path/name for `{{active_file}}` snippets.
+    pub active_file: Option<&'a str>,
+}
+
+/// Returns `true` when `process_name` (or its executable basename) matches a known coding agent.
+#[must_use]
+pub fn is_known_coding_agent_process(process_name: &str) -> bool {
+    let trimmed = process_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let basename = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_start_matches('-');
+    CODING_AGENT_PROCESS_NAMES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(basename))
 }
 
 /// Classifies `(bundle_id, browser_host, ax_subrole, ax_placeholder)` into an [`AppProfile`].
@@ -227,6 +284,18 @@ pub fn classify_profile(
     browser_host: Option<&str>,
     ax_subrole: Option<&str>,
     ax_placeholder: Option<&str>,
+) -> AppProfile {
+    classify_profile_with_agent(bundle_id, browser_host, ax_subrole, ax_placeholder, None)
+}
+
+/// Classifies `(bundle_id, browser_host, ax_subrole, ax_placeholder, coding_agent_process)`
+/// into an [`AppProfile`], routing terminal-hosted coding agents to [`AppProfile::AgentPrompt`].
+pub fn classify_profile_with_agent(
+    bundle_id: &str,
+    browser_host: Option<&str>,
+    ax_subrole: Option<&str>,
+    ax_placeholder: Option<&str>,
+    coding_agent_process: Option<&str>,
 ) -> AppProfile {
     // 1. Search fields and browser address bars override everything else.
     if ax_subrole.is_some_and(|s| s.eq_ignore_ascii_case("AXSearchField")) {
@@ -300,7 +369,14 @@ pub fn classify_profile(
 
     // 3. Frontmost bundle identifier routing.
     if matches_bundle(bundle_id, TERMINAL_BUNDLE_IDS) {
-        return AppProfile::Terminal;
+        return if coding_agent_process.is_some_and(is_known_coding_agent_process) {
+            AppProfile::AgentPrompt
+        } else {
+            AppProfile::Terminal
+        };
+    }
+    if matches_bundle(bundle_id, AI_PROMPT_BUNDLE_IDS) {
+        return AppProfile::AiPrompt;
     }
     if matches_bundle(bundle_id, EMAIL_BUNDLE_IDS) {
         return if is_subject_placeholder {
@@ -324,11 +400,12 @@ pub fn classify_profile(
 
 /// Classifies an [`AppContext`] plus optional [`ProfileSignals`] into an [`AppProfile`].
 pub fn classify_from_context(ctx: &AppContext, signals: &ProfileSignals<'_>) -> AppProfile {
-    let profile = classify_profile(
+    let profile = classify_profile_with_agent(
         &ctx.bundle_id,
         signals.browser_host,
         signals.ax_subrole,
         signals.ax_placeholder,
+        signals.coding_agent_process,
     );
     if profile != AppProfile::Default {
         return profile;
@@ -380,6 +457,7 @@ pub fn resolve_style_preset(
             }
         }
         AppProfile::Terminal
+        | AppProfile::AgentPrompt
         | AppProfile::Search
         | AppProfile::IdeCode
         | AppProfile::NotesDocs
@@ -394,7 +472,11 @@ pub fn apply_style_preset(preset: StylePreset, profile: AppProfile, text: &str) 
     let base = apply_post_rules(profile, text);
     if matches!(
         profile,
-        AppProfile::Terminal | AppProfile::Search | AppProfile::IdeCode | AppProfile::EmailSubject
+        AppProfile::Terminal
+            | AppProfile::AgentPrompt
+            | AppProfile::Search
+            | AppProfile::IdeCode
+            | AppProfile::EmailSubject
     ) || base.is_empty()
     {
         return base;
@@ -475,7 +557,7 @@ pub fn apply_post_rules(profile: AppProfile, text: &str) -> String {
         AppProfile::Chat => apply_chat_rules(text),
         AppProfile::EmailBody => apply_email_body_rules(text),
         AppProfile::EmailSubject => apply_email_subject_rules(text),
-        AppProfile::IdeCode => apply_ide_code_rules(text),
+        AppProfile::IdeCode | AppProfile::AgentPrompt => apply_ide_code_rules(text),
         AppProfile::Terminal => apply_terminal_rules(text),
         AppProfile::NotesDocs => apply_notes_docs_rules(text),
         AppProfile::Search => apply_search_rules(text),

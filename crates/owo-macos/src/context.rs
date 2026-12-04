@@ -14,7 +14,11 @@ use owo_core::{AppContext, MAX_CONTEXT_CHARS, SensitiveText, ToneProfile};
 use thiserror::Error;
 
 use crate::error::{ContextAbort, MacOsError, MacOsResult};
-use crate::repo::{RepoContext, collect_repo_context, decode_file_url};
+use crate::macos_sys::match_coding_agent_process_name;
+use crate::repo::{
+    ActivePaneBeacon, RepoContext, collect_repo_context, decode_file_url,
+    default_active_pane_beacon_paths, read_active_pane_beacon,
+};
 use crate::security::{
     DEFAULT_SURROUNDING_AFTER_CHARS, DEFAULT_SURROUNDING_BEFORE_CHARS, FocusSnapshot,
     SecuritySignals, clamp_surrounding_range, evaluate_security_gate,
@@ -175,6 +179,11 @@ pub trait SystemContextBackend {
 
     /// Walks child processes of `terminal_pid` via `libproc` to discover the active shell CWD.
     fn terminal_shell_cwd(&self, terminal_pid: i32) -> MacOsResult<Option<PathBuf>>;
+
+    /// Detects a known coding-agent child process inside `terminal_pid` via `libproc`.
+    fn terminal_coding_agent(&self, _terminal_pid: i32) -> MacOsResult<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// Configuration for [`ContextExtractor`].
@@ -190,6 +199,9 @@ pub struct ContextExtractorConfig {
     pub backoff_max_ms: u64,
     /// Whether to collect bounded repo filenames and active-file symbols for Phonetic RAG.
     pub collect_repo_symbols: bool,
+    /// Optional explicit path override for OwO Mux's `active-pane.json` focused-pane beacon
+    /// (defaults to `~/Library/Application Support/owo/mux/active-pane.json`; strictly optional).
+    pub active_pane_beacon_path: Option<PathBuf>,
 }
 
 impl Default for ContextExtractorConfig {
@@ -200,6 +212,7 @@ impl Default for ContextExtractorConfig {
             backoff_initial_ms: DEFAULT_BACKOFF_INITIAL_MS,
             backoff_max_ms: DEFAULT_BACKOFF_MAX_MS,
             collect_repo_symbols: true,
+            active_pane_beacon_path: None,
         }
     }
 }
@@ -262,6 +275,9 @@ pub struct ExtractedContext {
     pub cursor_after: Option<SensitiveText>,
     /// Active repository filenames and de-compounded declaration symbols (if inside a git repo).
     pub repo_context: Option<RepoContext>,
+    /// Detected coding-agent child process name when frontmost app is a terminal or OwO Mux
+    /// (e.g. `claude`, `codex`, `opencode`, `aider`, `gemini`, `goose`, `amp`, `antigravity-cli`).
+    pub active_coding_agent: Option<String>,
     /// `true` when AX IPC was skipped or fell back due to per-PID `kAXErrorCannotComplete` backoff.
     pub degraded_backoff: bool,
 }
@@ -285,6 +301,7 @@ impl fmt::Debug for ExtractedContext {
                 &self.cursor_after.as_ref().map(|_| REDACTED),
             )
             .field("repo_context_present", &self.repo_context.is_some())
+            .field("active_coding_agent", &self.active_coding_agent)
             .field("degraded_backoff", &self.degraded_backoff)
             .finish()
     }
@@ -402,14 +419,43 @@ impl<B: SystemContextBackend> ContextExtractor<B> {
         .map_err(|err| ContextExtractError::Failed(err.to_string()))?;
 
         let focus_snapshot = FocusSnapshot {
-            bundle_id: app.bundle_id,
+            bundle_id: app.bundle_id.clone(),
             pid: app.pid,
             focused_element_hash: ax_snapshot.focused_element_hash,
             focused_window_hash: ax_snapshot.focused_window_hash,
         };
 
+        let pane_beacon = if is_terminal {
+            self.load_optional_pane_beacon(&app.bundle_id, now_ms)
+        } else {
+            None
+        };
+
+        let active_coding_agent = if is_terminal {
+            let from_beacon = pane_beacon
+                .as_ref()
+                .and_then(|b| b.process_name.as_deref())
+                .and_then(match_coding_agent_process_name)
+                .map(str::to_owned);
+            from_beacon.or_else(|| {
+                let probe_pid = pane_beacon
+                    .as_ref()
+                    .and_then(|b| b.pid)
+                    .filter(|&p| p > 0)
+                    .unwrap_or(app.pid);
+                self.backend.terminal_coding_agent(probe_pid).ok().flatten()
+            })
+        } else {
+            None
+        };
+
         let repo_context = if self.config.collect_repo_symbols {
-            self.extract_repo_context(is_terminal, app.pid, ax_snapshot.document_url.as_deref())
+            self.extract_repo_context(
+                is_terminal,
+                app.pid,
+                ax_snapshot.document_url.as_deref(),
+                pane_beacon.as_ref(),
+            )
         } else {
             None
         };
@@ -425,8 +471,28 @@ impl<B: SystemContextBackend> ContextExtractor<B> {
             cursor_before,
             cursor_after,
             repo_context,
+            active_coding_agent,
             degraded_backoff,
         })
+    }
+
+    fn load_optional_pane_beacon(
+        &self,
+        bundle_id: &str,
+        now_unix_ms: u64,
+    ) -> Option<ActivePaneBeacon> {
+        if let Some(ref explicit_path) = self.config.active_pane_beacon_path {
+            return read_active_pane_beacon(explicit_path, now_unix_ms);
+        }
+        if !bundle_id.eq_ignore_ascii_case("dev.constdecimalserrno.owo-mux") {
+            return None;
+        }
+        for candidate in default_active_pane_beacon_paths() {
+            if let Some(beacon) = read_active_pane_beacon(&candidate, now_unix_ms) {
+                return Some(beacon);
+            }
+        }
+        None
     }
 
     fn record_pid_backoff(&mut self, pid: i32, now_ms: u64) {
@@ -455,8 +521,14 @@ impl<B: SystemContextBackend> ContextExtractor<B> {
         is_terminal: bool,
         pid: i32,
         document_url: Option<&str>,
+        pane_beacon: Option<&ActivePaneBeacon>,
     ) -> Option<RepoContext> {
         if is_terminal {
+            if let Some(beacon) = pane_beacon
+                && let Ok(Some(ctx)) = collect_repo_context(&beacon.cwd)
+            {
+                return Some(ctx);
+            }
             let cwd = self.backend.terminal_shell_cwd(pid).ok().flatten()?;
             return collect_repo_context(&cwd).ok().flatten();
         }

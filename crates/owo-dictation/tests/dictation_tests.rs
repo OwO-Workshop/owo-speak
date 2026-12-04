@@ -1574,3 +1574,309 @@ fn issue_56_pure_filler_empty_pipeline_ordering_fast_path_and_guard_layer3() -> 
 
     Ok(())
 }
+
+#[test]
+fn issue_57_agent_prompt_classification_slash_commands_hash_markdown_and_dynamic_snippets()
+-> DictationResult<()> {
+    use owo_dictation::{
+        CODING_AGENT_PROCESS_NAMES, ProfileSignals, SnippetTemplateContext, UndoStrategy,
+        VoiceCommand, apply_spoken_punctuation, classify_profile_with_agent, format_code_mode,
+        format_code_mode_with_commands, is_known_coding_agent_process, normalize_itn_pre_llm,
+        parse_voice_command, select_undo_strategy,
+    };
+
+    // 1. AgentPrompt classification vs raw Terminal bypass + AI desktop & IDE bundles.
+    for agent in CODING_AGENT_PROCESS_NAMES {
+        assert!(is_known_coding_agent_process(agent));
+        assert_eq!(
+            classify_profile_with_agent(
+                "dev.constdecimalserrno.owo-mux",
+                None,
+                None,
+                None,
+                Some(agent),
+            ),
+            AppProfile::AgentPrompt,
+            "expected AgentPrompt for agent `{agent}`"
+        );
+        assert_eq!(
+            classify_profile_with_agent(
+                "com.mitchellh.ghostty",
+                None,
+                None,
+                None,
+                Some(&format!("/opt/homebrew/bin/{agent}")),
+            ),
+            AppProfile::AgentPrompt
+        );
+    }
+    assert_eq!(
+        classify_profile_with_agent("com.mitchellh.ghostty", None, None, None, Some("zsh")),
+        AppProfile::Terminal
+    );
+    assert_eq!(
+        classify_profile_with_agent("dev.constdecimalserrno.owo-mux", None, None, None, None),
+        AppProfile::Terminal
+    );
+    assert!(!AppProfile::AgentPrompt.bypasses_llm_by_default());
+    assert!(AppProfile::Terminal.bypasses_llm_by_default());
+    assert_eq!(
+        classify_profile("dev.antigravity.ide", None, None, None),
+        AppProfile::IdeCode
+    );
+    assert_eq!(
+        classify_profile("com.anthropic.claudefordesktop", None, None, None),
+        AppProfile::AiPrompt
+    );
+    assert_eq!(
+        classify_profile("com.openai.chat", None, None, None),
+        AppProfile::AiPrompt
+    );
+
+    // 2. Spoken slash commands, issue refs, markdown markers, and `@filename` in AgentPrompt.
+    let files = vec!["live_app.rs".to_owned(), "profiles.rs".to_owned()];
+    let repo_cmds = vec!["ship-release".to_owned(), "audit".to_owned()];
+    assert_eq!(
+        format_code_mode_with_commands(
+            "run slash plan then slash compact and slash goal or slash ship release in at live app dot rs",
+            AppProfile::AgentPrompt,
+            &files,
+            &[],
+            &repo_cmds,
+        ),
+        "run /plan then /compact and /goal or /ship-release in @live_app.rs"
+    );
+    // Slash commands passed via `/cmd` code_symbols also work in `format_code_mode`.
+    assert_eq!(
+        format_code_mode(
+            "run slash audit on at profiles dot rs",
+            AppProfile::AgentPrompt,
+            &files,
+            &["/audit".to_owned()],
+        ),
+        "run /audit on @profiles.rs"
+    );
+    // Non-command prose after "slash" and spoken paths remain intact.
+    assert_eq!(
+        format_code_mode(
+            "open dot slash src slash main dot rs and slash prices",
+            AppProfile::AgentPrompt,
+            &files,
+            &[],
+        ),
+        "open ./src/main.rs and slash prices"
+    );
+
+    // Issue/PR numbers (`"hash 51"` -> `#51`, `"hash fifty one"` -> `#51`) without tripping prose.
+    assert_eq!(
+        normalize_itn_pre_llm("close hash 51 and link hash fifty seven"),
+        "close #51 and link #57"
+    );
+    assert_eq!(
+        normalize_itn_pre_llm("describe how cryptographic hash collisions work"),
+        "describe how cryptographic hash collisions work"
+    );
+
+    // Structured markers (`bullet point`, `numbered item`, `code block`) skip literal mentions.
+    assert_eq!(
+        apply_spoken_punctuation("Tasks: bullet point fix auth bullet point add tests"),
+        "Tasks:\n- fix auth\n- add tests"
+    );
+    assert_eq!(
+        apply_spoken_punctuation("numbered item run clippy numbered item push PR"),
+        "1. run clippy\n2. push PR"
+    );
+    assert_eq!(
+        apply_spoken_punctuation("code block rust fn main() {} end code block done"),
+        "```rust\nfn main() {}\n```\ndone"
+    );
+    assert_eq!(
+        apply_spoken_punctuation("code block cargo test"),
+        "```\ncargo test\n```"
+    );
+    assert_eq!(
+        apply_spoken_punctuation("add a bullet point and a code block in three bullet points"),
+        "add a bullet point and a code block in three bullet points"
+    );
+
+    // 3. End-to-end DictationPipeline with AgentPrompt skips Terminal bypass & passes guard.
+    let snippets = SnippetEngine::compile(vec![SnippetEntry::new(
+        "pr header",
+        "Repo={{repo}} Branch={{branch}} File={{active_file}} Date={{iso_date}} Unknown={{nope}}",
+    )?])?;
+    let pipeline = DictationPipeline::with_seams(
+        snippets,
+        PhoneticIndex::build(Vec::new())?,
+        Arc::new(FixedClock {
+            year: 2026,
+            month: 12,
+            day: 4,
+        }),
+        Arc::new(DeterministicRng {
+            bytes: [0x42, 0x24, 0x11, 0x99, 0x10, 0x20, 0x30, 0x40],
+        }),
+        PipelineConfig::default(),
+    );
+    let term_ctx = AppContext::new(
+        "dev.constdecimalserrno.owo-mux",
+        "OwO Mux",
+        ToneProfile::Technical,
+        None,
+        None,
+        false,
+    )?;
+    let agent_signals = ProfileSignals {
+        coding_agent_process: Some("claude"),
+        repo_branch: Some("const/issue-57-voice-for-agents"),
+        repo_name: Some("owo-speak"),
+        active_file: Some("crates/owo-dictation/src/profiles.rs"),
+        ..ProfileSignals::default()
+    };
+
+    // Standalone snippet resolves dynamic `{{branch}}`, `{{repo}}`, `{{active_file}}` cleanly.
+    let snip_turn = pipeline.prepare_turn_with_signals(
+        "pr header",
+        &term_ctx,
+        &agent_signals,
+        &files,
+        false,
+    )?;
+    match snip_turn {
+        PreparedTurn::Bypassed(u) => {
+            assert_eq!(u.profile, AppProfile::AgentPrompt);
+            assert_eq!(u.path, ExecutionPath::StandaloneSnippet);
+            assert_eq!(
+                u.expose_text(),
+                "Repo=owo-speak Branch=const/issue-57-voice-for-agents File=crates/owo-dictation/src/profiles.rs Date=2026-12-04 Unknown={{nope}}"
+            );
+        }
+        PreparedTurn::NeedsLlm(_) => {
+            return Err(DictationError::InvalidInput {
+                field: "snippet",
+                reason: "expected standalone snippet bypass".to_owned(),
+            });
+        }
+    }
+
+    // Inline snippet hydration with SnippetTemplateContext also works directly.
+    let direct_engine = SnippetEngine::compile(vec![SnippetEntry::new(
+        "ctx tag",
+        "{{repo}}@{{branch}}:{{active_file}}",
+    )?])?;
+    let tmpl_ctx = SnippetTemplateContext {
+        branch: Some("main".to_owned()),
+        repo: Some("owo-speak".to_owned()),
+        active_file: Some("src/lib.rs".to_owned()),
+    };
+    if let owo_dictation::SnippetPrePass::InlineSubstituted { text, table } = direct_engine
+        .pre_pass_with_context(
+            "check ctx tag now",
+            &FixedClock {
+                year: 2026,
+                month: 12,
+                day: 4,
+            },
+            &tmpl_ctx,
+        )
+    {
+        let hydrated = direct_engine.hydrate_with_context(
+            text.as_str(),
+            &table,
+            &FixedClock {
+                year: 2026,
+                month: 12,
+                day: 4,
+            },
+            &tmpl_ctx,
+        );
+        assert_eq!(hydrated.as_str(), "check owo-speak@main:src/lib.rs now");
+    }
+
+    // AgentPrompt routes through NeedsLlm (not ProfileBypass), pre-normalizing `/plan`, `#51`, `@live_app.rs`, and `code block`.
+    let agent_turn = pipeline.prepare_turn_with_signals(
+        "um run slash plan for hash 51 in at live app dot rs code block cargo test",
+        &term_ctx,
+        &agent_signals,
+        &files,
+        false,
+    )?;
+    match &agent_turn {
+        PreparedTurn::NeedsLlm(turn) => {
+            assert_eq!(turn.profile, AppProfile::AgentPrompt);
+            let prompt = turn.prompt.user_turn.expose();
+            assert!(
+                prompt.contains("/plan"),
+                "missing /plan in prompt: {prompt}"
+            );
+            assert!(prompt.contains("#51"), "missing #51 in prompt: {prompt}");
+            assert!(
+                prompt.contains("@live_app.rs"),
+                "missing @live_app.rs in prompt: {prompt}"
+            );
+            assert!(
+                prompt.contains("```"),
+                "missing code fence in prompt: {prompt}"
+            );
+        }
+        PreparedTurn::Bypassed(u) => {
+            return Err(DictationError::InvalidInput {
+                field: "agent_prompt",
+                reason: format!("expected NeedsLlm for AgentPrompt, got bypass {:?}", u.path),
+            });
+        }
+    }
+    let finalized = pipeline.finalize_turn(
+        agent_turn,
+        "<cleaned>Run /plan for #51 in @live_app.rs\n```\ncargo test\n```</cleaned>",
+    )?;
+    assert_eq!(finalized.path, ExecutionPath::LlmAccepted);
+    assert!(finalized.violations.is_empty());
+
+    // Plain shell inside OwO Mux (no coding agent) still hits Terminal ProfileBypass.
+    let shell_turn = pipeline.prepare_turn_with_signals(
+        "git status",
+        &term_ctx,
+        &ProfileSignals::default(),
+        &files,
+        false,
+    )?;
+    assert!(matches!(
+        shell_turn,
+        PreparedTurn::Bypassed(ref u)
+            if u.profile == AppProfile::Terminal && u.path == ExecutionPath::ProfileBypass
+    ));
+
+    // 4. Voice commands parsing & undo sizing invariants.
+    assert_eq!(
+        parse_voice_command("scratch that"),
+        Some(VoiceCommand::UndoLastDictation)
+    );
+    assert_eq!(
+        parse_voice_command("undo last dictation"),
+        Some(VoiceCommand::UndoLastDictation)
+    );
+    assert_eq!(
+        parse_voice_command("rephrase that: make it numbered list"),
+        Some(VoiceCommand::RephraseLast {
+            instruction: "make it numbered list".to_owned()
+        })
+    );
+    assert_eq!(
+        parse_voice_command("teach this word"),
+        Some(VoiceCommand::TeachSelection)
+    );
+    assert_eq!(
+        parse_voice_command("teach word Parakeet"),
+        Some(VoiceCommand::TeachWord {
+            term: "Parakeet".to_owned()
+        })
+    );
+    assert_eq!(
+        select_undo_strategy(true, 240),
+        UndoStrategy::TerminalBackspace { count: 240 }
+    );
+    assert_eq!(select_undo_strategy(true, 241), UndoStrategy::CmdZ);
+    assert_eq!(select_undo_strategy(false, 20), UndoStrategy::CmdZ);
+
+    Ok(())
+}

@@ -1574,3 +1574,105 @@ fn lifecycle_coordinator_enforces_idle_thresholds_pressure_escalation_and_hotkey
 
     Ok(())
 }
+
+#[test]
+fn deterministic_command_mode_transforms_bullets_numbered_snake_camel_and_code_block()
+-> LlmResult<()> {
+    use owo_dictation::ProfileSignals;
+    use owo_llm::apply_deterministic_command_transform;
+
+    // 1. Direct deterministic command transform coverage.
+    assert_eq!(
+        apply_deterministic_command_transform(
+            "Pin versions, run clippy, and verify zero network crates.",
+            "rewrite as bullets"
+        )
+        .as_deref()
+        .map(String::as_str),
+        Some("- Pin versions\n- Run clippy\n- Verify zero network crates")
+    );
+    assert_eq!(
+        apply_deterministic_command_transform(
+            "first check logs; second run tests; third open PR",
+            "turn into a numbered list"
+        )
+        .as_deref()
+        .map(String::as_str),
+        Some("1. First check logs\n2. Second run tests\n3. Third open PR")
+    );
+    assert_eq!(
+        apply_deterministic_command_transform("AudioRingBuffer", "convert to snake_case")
+            .as_deref()
+            .map(String::as_str),
+        Some("audio_ring_buffer")
+    );
+    assert_eq!(
+        apply_deterministic_command_transform("audio_ring_buffer", "convert to camelCase")
+            .as_deref()
+            .map(String::as_str),
+        Some("audioRingBuffer")
+    );
+    assert_eq!(
+        apply_deterministic_command_transform("cargo test --workspace", "wrap in rust code block")
+            .as_deref()
+            .map(String::as_str),
+        Some("```rust\ncargo test --workspace\n```")
+    );
+
+    // 2. End-to-end Command Mode via DictationPipeline (including AgentPrompt inside terminal!)
+    //    + DeterministicCleanupBackend + 7-layer guard acceptance.
+    let pipeline = DictationPipeline::with_seams(
+        SnippetEngine::compile(Vec::new())?,
+        PhoneticIndex::build(Vec::new())?,
+        Arc::new(FixedClock {
+            year: 2026,
+            month: 12,
+            day: 4,
+        }),
+        Arc::new(FixedRandom([0xAB, 0xCD, 0xEF, 0x01])),
+        PipelineConfig::default(),
+    );
+    let mut backend = DeterministicCleanupBackend::new();
+    let _ = backend.warm_static_prefix(STATIC_SYSTEM_PROMPT)?;
+
+    let agent_ctx = AppContext::new(
+        "dev.constdecimalserrno.owo-mux",
+        "OwO Mux",
+        ToneProfile::Technical,
+        Some("cargo clippy --workspace".to_owned()),
+        None,
+        false,
+    )?;
+    let agent_signals = ProfileSignals {
+        coding_agent_process: Some("claude"),
+        ..ProfileSignals::default()
+    };
+
+    let prepared = pipeline.prepare_turn_with_signals(
+        "wrap in a bash code block",
+        &agent_ctx,
+        &agent_signals,
+        &[],
+        true,
+    )?;
+    let turn = match &prepared {
+        PreparedTurn::NeedsLlm(t) => t,
+        PreparedTurn::Bypassed(_) => {
+            return Err(LlmError::InferenceFailed {
+                context: "command mode test",
+                detail: "expected NeedsLlm for AgentPrompt Command Mode".to_owned(),
+            });
+        }
+    };
+    let req = CleanupRequest::from_prompt_bundle(&turn.prompt);
+    let resp = backend.rewrite_with_pld(&req)?;
+    let finalized = pipeline.finalize_turn(prepared, resp.text.as_str())?;
+    assert_eq!(finalized.path, ExecutionPath::LlmAccepted);
+    assert!(finalized.violations.is_empty());
+    assert_eq!(
+        finalized.expose_text(),
+        "```bash\ncargo clippy --workspace\n```"
+    );
+
+    Ok(())
+}

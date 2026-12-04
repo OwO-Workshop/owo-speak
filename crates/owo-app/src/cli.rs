@@ -113,6 +113,22 @@ pub enum CliCommand {
         /// Expanded payload text.
         expansion: String,
     },
+    /// List configured personal dictionary entries from `dictionary.toml`.
+    DictionaryList,
+    /// Atomically add or update a personal dictionary entry in `dictionary.toml` (`0600`).
+    DictionaryAdd {
+        /// Canonical term spelling.
+        term: String,
+        /// Optional phonetic aliases.
+        aliases: Vec<String>,
+        /// Preserve exact casing when matching.
+        case_sensitive: bool,
+    },
+    /// Atomically remove a personal dictionary entry from `dictionary.toml` (`0600`).
+    DictionaryRemove {
+        /// Canonical term spelling to remove (case-insensitive match).
+        term: String,
+    },
     /// Run the Wispr-parity & zero-tolerance safety evaluation suite.
     Eval {
         /// Suite filter (`all`, `s1`, `s2`, `s3`, `wispr`).
@@ -159,6 +175,9 @@ COMMANDS:
     transcripts export <id> [--format md|json] [--out <path>]
     snippets list
     snippets add <trigger> <expansion>
+    dictionary list
+    dictionary add <term> [--alias <alias>...] [--case-sensitive]
+    dictionary remove <term>
     eval [--suite all|s1|s2|s3|wispr] [--dataset <path>] [--backend auto|qwen3|deterministic] [--baseline <path>] [--json]
     doctor [--bundle <path>] [--json]
     models [list|download|import]    (delegates instructions to isolated zero-TCC `owo-fetch`)
@@ -184,6 +203,7 @@ where
         "meeting" => parse_meeting(rest),
         "transcripts" => parse_transcripts(rest),
         "snippets" => parse_snippets(rest),
+        "dictionary" => parse_dictionary(rest),
         "eval" => parse_eval(rest),
         "doctor" => parse_doctor(rest),
         "models" => Ok(CliCommand::Models {
@@ -457,6 +477,67 @@ fn parse_snippets(args: &[String]) -> AppResult<CliCommand> {
         }
         other => Err(AppError::CliUsage {
             message: format!("unknown `snippets` subcommand `{other}`"),
+        }),
+    }
+}
+
+fn parse_dictionary(args: &[String]) -> AppResult<CliCommand> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(AppError::CliUsage {
+            message: "expected `dictionary list|add|remove`".to_owned(),
+        });
+    };
+    let rest = &args[1..];
+    match sub {
+        "list" => {
+            if !rest.is_empty() {
+                return Err(AppError::CliUsage {
+                    message: "`dictionary list` accepts no extra arguments".to_owned(),
+                });
+            }
+            Ok(CliCommand::DictionaryList)
+        }
+        "add" => {
+            let Some(term) = rest.first() else {
+                return Err(AppError::CliUsage {
+                    message:
+                        "expected `dictionary add <term> [--alias <alias>...] [--case-sensitive]`"
+                            .to_owned(),
+                });
+            };
+            let mut aliases = Vec::new();
+            let mut case_sensitive = false;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--alias" => {
+                        i += 1;
+                        let val = require_value(rest, i, "--alias")?;
+                        aliases.push(val.to_owned());
+                    }
+                    "--case-sensitive" => case_sensitive = true,
+                    other => {
+                        return Err(AppError::CliUsage {
+                            message: format!("unknown `dictionary add` option `{other}`"),
+                        });
+                    }
+                }
+                i += 1;
+            }
+            Ok(CliCommand::DictionaryAdd {
+                term: term.clone(),
+                aliases,
+                case_sensitive,
+            })
+        }
+        "remove" => {
+            let term = require_positional(rest, "dictionary remove <term>")?;
+            Ok(CliCommand::DictionaryRemove {
+                term: term.to_owned(),
+            })
+        }
+        other => Err(AppError::CliUsage {
+            message: format!("unknown `dictionary` subcommand `{other}`"),
         }),
     }
 }

@@ -1587,3 +1587,153 @@ fn e2e_feedback_flag_hotkey_and_menu_action_gate_strictly_on_feedback_enabled() 
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
+
+#[test]
+fn issue_57_cli_dictionary_crud_last_injection_and_no_selection_command_mode() -> TestResult {
+    use owo_app::{
+        CLI_HELP, CliCommand, LastInjection, build_hotword_hints_with_repo,
+        resolve_no_selection_command_target,
+    };
+    use owo_core::DictionaryEntry;
+    use owo_dictation::UndoStrategy;
+
+    let root = fresh_test_root("dict-cli")?;
+    let mut env = AppEnv {
+        paths: AppPaths {
+            store_dir: root.join("store"),
+            vocab_dir: root.join("config").join("speak"),
+            config_path: root.join("config").join("speak.toml"),
+            control_socket_path: root.join("control.sock"),
+            app_support_dir: root.clone(),
+            models_dir: root.join("models"),
+        },
+        key_provider: SharedInMemoryKeyProvider::new(),
+        clipboard: MockClipboard::default(),
+        fixture_asr: None,
+    };
+
+    // 1. CLI help & parser coverage for `owo-speak dictionary list|add|remove`.
+    assert!(CLI_HELP.contains("dictionary list"));
+    assert!(CLI_HELP.contains("dictionary add <term>"));
+    assert!(CLI_HELP.contains("dictionary remove <term>"));
+
+    assert_eq!(
+        parse_args(["dictionary", "list"])?,
+        CliCommand::DictionaryList
+    );
+    assert_eq!(
+        parse_args([
+            "dictionary",
+            "add",
+            "Parakeet",
+            "--alias",
+            "para keet",
+            "--case-sensitive"
+        ])?,
+        CliCommand::DictionaryAdd {
+            term: "Parakeet".to_owned(),
+            aliases: vec!["para keet".to_owned()],
+            case_sensitive: true,
+        }
+    );
+    assert_eq!(
+        parse_args(["dictionary", "remove", "Parakeet"])?,
+        CliCommand::DictionaryRemove {
+            term: "Parakeet".to_owned()
+        }
+    );
+
+    // 2. End-to-end atomic 0700/0600 dictionary CRUD.
+    let empty_list = dispatch_command(CliCommand::DictionaryList, &mut env)?;
+    assert!(empty_list.contains("No personal dictionary entries"));
+
+    let added = dispatch_command(
+        CliCommand::DictionaryAdd {
+            term: "Parakeet".to_owned(),
+            aliases: vec!["para keet".to_owned()],
+            case_sensitive: true,
+        },
+        &mut env,
+    )?;
+    assert!(added.contains("Saved dictionary term `Parakeet`"));
+
+    let dict_path = env.paths.vocab_dir.join("dictionary.toml");
+    let dir_mode = fs::metadata(&env.paths.vocab_dir)?.mode() & 0o777;
+    let file_mode = fs::metadata(&dict_path)?.mode() & 0o777;
+    assert_eq!(dir_mode, PRIVATE_DIR_MODE);
+    assert_eq!(file_mode, PRIVATE_FILE_MODE);
+
+    let listed = dispatch_command(CliCommand::DictionaryList, &mut env)?;
+    assert!(listed.contains("Parakeet (aliases: para keet)"));
+
+    let removed = dispatch_command(
+        CliCommand::DictionaryRemove {
+            term: "parakeet".to_owned(),
+        },
+        &mut env,
+    )?;
+    assert!(removed.contains("Removed dictionary term `parakeet`"));
+    let after_remove = dispatch_command(CliCommand::DictionaryList, &mut env)?;
+    assert!(after_remove.contains("No personal dictionary entries"));
+
+    // 3. `LastInjection` undo sizing & no-selection Command Mode resolution (`Fn+Cmd` + `"rephrase that: ..."`).
+    let term_last = LastInjection::new(
+        "fix the auth check".to_owned(),
+        "dev.constdecimalserrno.owo-mux".to_owned(),
+        42,
+        1_765_000_000_000,
+    );
+    assert!(term_last.is_terminal);
+    assert_eq!(
+        term_last.undo_strategy(),
+        UndoStrategy::TerminalBackspace { count: 18 }
+    );
+    assert!(!format!("{term_last:?}").contains("fix the auth check"));
+
+    let gui_last = LastInjection::new(
+        "fix the auth check".to_owned(),
+        "com.apple.Notes".to_owned(),
+        99,
+        1_765_000_000_000,
+    );
+    assert_eq!(gui_last.undo_strategy(), UndoStrategy::CmdZ);
+
+    // `Fn+Cmd` with no selection targets `LastInjection`.
+    let resolved_hotkey =
+        resolve_no_selection_command_target("turn into bullets", true, false, Some(&term_last));
+    assert_eq!(
+        resolved_hotkey
+            .as_ref()
+            .map(|(i, l)| (i.as_str(), l.text.as_str())),
+        Some(("turn into bullets", "fix the auth check"))
+    );
+    // When user already has a selection, `Fn+Cmd` does NOT override selection with `LastInjection`.
+    assert!(
+        resolve_no_selection_command_target("turn into bullets", true, true, Some(&term_last))
+            .is_none()
+    );
+    // `"rephrase that: ..."` works even without holding Command Mode hotkey.
+    let resolved_voice = resolve_no_selection_command_target(
+        "rephrase that: make it snake_case",
+        false,
+        false,
+        Some(&term_last),
+    );
+    assert_eq!(
+        resolved_voice
+            .as_ref()
+            .map(|(i, l)| (i.as_str(), l.text.as_str())),
+        Some(("make it snake_case", "fix the auth check"))
+    );
+
+    // 4. Priority-ranked `build_hotword_hints_with_repo` respects 100-term budget and aliases.
+    let dict_entries = vec![
+        DictionaryEntry::new("Parakeet".to_owned(), vec!["para keet".to_owned()], true)?,
+        DictionaryEntry::new("Qwen3".to_owned(), Vec::new(), true)?,
+    ];
+    let hints = build_hotword_hints_with_repo(&dict_entries, None);
+    assert_eq!(hints.as_ref().map(|h| h.entries().len()), Some(2));
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

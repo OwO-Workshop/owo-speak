@@ -86,6 +86,8 @@ const SPOKEN_FORMATTING_PHRASES: &[&str] = &[
     "new paragraph",
     "bullet point",
     "bullet points",
+    "numbered item",
+    "code block",
     "number one",
     "first topic",
     "question mark",
@@ -309,6 +311,20 @@ fn requires_structural_profile_transform(
             let has_second = contains_any_phrase(joined, &["second"]);
             has_first && has_second
         }
+        AppProfile::AgentPrompt | AppProfile::IdeCode => contains_any_phrase(
+            joined,
+            &[
+                "slash",
+                "hash",
+                "dash dash",
+                "dot slash",
+                "tilde slash",
+                "camel case",
+                "snake case",
+                "pascal case",
+                "kebab case",
+            ],
+        ),
         _ => false,
     }
 }

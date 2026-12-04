@@ -38,7 +38,7 @@ pub enum CoreRequest {
         code_symbols: Vec<String>,
         /// Optional Accessibility profile signals (`browser_host`, `ax_subrole`, `ax_placeholder`).
         #[serde(default)]
-        profile_signals: ProfileSignalsOwned,
+        profile_signals: Box<ProfileSignalsOwned>,
         /// Optional up to 64 chars before the active caret for spacing/casing stitching.
         #[serde(default)]
         cursor_before: Option<String>,

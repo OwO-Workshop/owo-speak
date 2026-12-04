@@ -296,7 +296,8 @@ pub fn build_prompt_bundle_with_mode(
     let hex_b = hex_lower(&rand_buf[DELIMITER_RANDOM_BYTES..]);
 
     let has_command_selection = is_command_mode
-        && ctx.allows_context_read()
+        && !ctx.is_sensitive_context()
+        && (ctx.allows_context_read() || profile == AppProfile::AgentPrompt)
         && ctx
             .selected_text
             .as_deref()
