@@ -1256,7 +1256,10 @@ fn check_numeric_preservation(
     }
 
     for tok in split_grounding_tokens(candidate, false) {
-        if tok.len() >= 2 && tok.chars().all(|c| c.is_ascii_digit()) && !allowed_nums.contains(&tok)
+        if tok.len() >= 2
+            && tok.chars().all(|c| c.is_ascii_digit())
+            && !tok.bytes().all(|b| b == b'0')
+            && !allowed_nums.contains(&tok)
         {
             push_unique(violations, GuardViolation::NumericDrift);
             break;
