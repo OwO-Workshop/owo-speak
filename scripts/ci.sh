@@ -14,6 +14,9 @@ if [ "$(wc -l < LICENSE | tr -d ' ')" -ne 201 ]; then
   exit 1
 fi
 
+echo "==> Checking shell script syntax"
+bash -n scripts/bundle-app.sh scripts/audit-zero-net.sh scripts/ci.sh
+
 echo "==> Running ADR-0002 privacy leak gate"
 if git grep -nE '(/Users/[a-zA-Z0-9._-]+/|/Volumes/[a-zA-Z0-9._-]+/|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|BEGIN .* PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9]{10,}|sk-proj-[A-Za-z0-9]{10,})' -- ':!scripts/ci.sh' ':!.owo-spec/**' ':!docs/research/**'; then
   echo "ERROR: ADR-0002 privacy leak detected!" >&2
@@ -30,10 +33,16 @@ if [ -f "Cargo.toml" ]; then
   echo "==> Running cargo test"
   cargo test --workspace --locked
 
+  echo "==> Running owo-speak eval (S1/S2/S3 zero-tolerance CI gates)"
+  cargo run --locked -p owo-app -- eval
+
   echo "==> Verifying zero networking crates in core runtime"
   if command -v cargo-deny >/dev/null 2>&1 && [ -f "deny.toml" ]; then
     cargo deny check bans
   fi
+
+  echo "==> Building OwO Speak.app bundle and running zero-network binary audit"
+  ./scripts/bundle-app.sh
 fi
 
 if [ -f "crates/owo-fetch/Cargo.toml" ]; then

@@ -424,6 +424,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-app"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "owo-asr",
+ "owo-audio",
+ "owo-core",
+ "owo-core-xpc",
+ "owo-dictation",
+ "owo-eval",
+ "owo-llm",
+ "owo-macos",
+ "owo-meeting",
+ "owo-store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "toml",
+ "zeroize",
+]
+
+[[package]]
 name = "owo-asr"
 version = "0.1.0"
 dependencies = [
@@ -461,6 +484,24 @@ dependencies = [
  "serde",
  "thiserror",
  "toml",
+ "zeroize",
+]
+
+[[package]]
+name = "owo-core-xpc"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "owo-asr",
+ "owo-audio",
+ "owo-core",
+ "owo-dictation",
+ "owo-llm",
+ "owo-meeting",
+ "owo-store",
+ "serde",
+ "serde_json",
+ "thiserror",
  "zeroize",
 ]
 

@@ -13,6 +13,23 @@ Part of [**The OwO Line**](https://github.com/OwO-Workshop/owo-spec) by [`constd
 - **Provably Zero-Network Core:** Audio, ASR, and LLM cleanup run inside an App-Sandboxed XPC service (`owo-core.xpc`) with **no network entitlements** — verified by XNU Seatbelt, `cargo-deny`, `cargo-auditable`, and `codesign`.
 - **Standalone First, OwO Mux Ready:** Works completely standalone; persists AEAD-encrypted transcripts (`*.owot` + `index.enc`, Keychain-backed key, zero plaintext on disk) and exposes an opt-in, `getpeereid()`-authenticated local query socket (`control.sock`) so [**OwO Mux**](https://github.com/OwO-Workshop/owo-mux) can optionally display a `Transcripts` tab and copy snippets.
 
+## Quickstart & Verification (Apple Silicon macOS 15/26+)
+
+```bash
+# Build, test, run S1/S2/S3 zero-tolerance safety eval, assemble OwO Speak.app, and audit zero-network invariants
+./scripts/ci.sh
+
+# Assemble and sign OwO Speak.app (with embedded App-Sandboxed owo-core.xpc) and audit both binaries
+./scripts/bundle-app.sh
+./scripts/audit-zero-net.sh "target/bundle/OwO Speak.app"
+
+# Run CLI commands
+cargo run --locked -p owo-app -- doctor
+cargo run --locked -p owo-app -- eval
+cargo run --locked -p owo-app -- transcripts list
+cargo run --locked -p owo-app -- snippets list
+```
+
 ## Research & Architecture Docs
 
 See [`docs/research/README.md`](docs/research/README.md) for all 15 primary-source research reports (Apple Silicon ANE, Metal 4 / custom MSL `owo-qwen3-metal`, macOS 26 SDK & Seatbelt verification, Core Audio Process Taps, zero-trust security, and the Wispr-parity evaluation harness).

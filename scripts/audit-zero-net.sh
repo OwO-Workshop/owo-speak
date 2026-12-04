@@ -1,0 +1,100 @@
+#!/bin/bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_BUNDLE="${1:-$ROOT_DIR/target/bundle/OwO Speak.app}"
+XPC_BUNDLE="$APP_BUNDLE/Contents/XPCServices/dev.constdecimalserrno.owo-speak.core.xpc"
+UI_BIN="$APP_BUNDLE/Contents/MacOS/owo-ui"
+XPC_BIN="$XPC_BUNDLE/Contents/MacOS/owo-core-xpc"
+
+fail() {
+  echo "AUDIT FAILURE: $1" >&2
+  exit 1
+}
+
+if [ ! -d "$APP_BUNDLE" ]; then
+  fail "App bundle not found at: $APP_BUNDLE"
+fi
+if [ ! -x "$UI_BIN" ]; then
+  fail "owo-ui binary not found at: $UI_BIN"
+fi
+if [ ! -x "$XPC_BIN" ]; then
+  fail "owo-core-xpc binary not found at: $XPC_BIN"
+fi
+
+echo "==> [1/5] Verifying single-architecture Apple Silicon (arm64) binaries"
+for bin in "$UI_BIN" "$XPC_BIN"; do
+  archs="$(lipo -archs "$bin")"
+  if [ "$archs" != "arm64" ]; then
+    fail "Expected single-arch arm64 for $bin, got: $archs"
+  fi
+done
+
+echo "==> [2/5] Verifying codesign signatures, Hardened Runtime, App Sandbox, and zero network entitlements"
+codesign --verify --deep --strict "$APP_BUNDLE"
+
+audit_entitlements() {
+  local target_path="$1"
+  local require_sandbox="$2"
+  local label="$3"
+
+  local cs_info
+  cs_info="$(codesign -dv "$target_path" 2>&1)"
+  if ! printf '%s\n' "$cs_info" | grep -q "flags=.*runtime"; then
+    fail "$label is missing Hardened Runtime flag"
+  fi
+
+  local ent_xml
+  ent_xml="$(codesign -dv --entitlements :- "$target_path" 2>/dev/null || true)"
+  if [ -z "$ent_xml" ]; then
+    fail "$label has empty entitlements"
+  fi
+
+  if [ "$require_sandbox" = "yes" ]; then
+    if ! printf '%s\n' "$ent_xml" | grep -A1 "com.apple.security.app-sandbox" | grep -q "<true/>"; then
+      fail "$label MUST have com.apple.security.app-sandbox = true"
+    fi
+  fi
+
+  local forbidden
+  for forbidden in \
+    "com.apple.security.network.client" \
+    "com.apple.security.network.server" \
+    "com.apple.security.get-task-allow" \
+    "com.apple.security.cs.disable-library-validation" \
+    "com.apple.security.cs.allow-dyld-environment-variables" \
+    "com.apple.security.cs.allow-unsigned-executable-memory"; do
+    if printf '%s\n' "$ent_xml" | grep -q "$forbidden"; then
+      fail "$label contains forbidden entitlement: $forbidden"
+    fi
+  done
+}
+
+audit_entitlements "$XPC_BUNDLE" "yes" "owo-core.xpc"
+audit_entitlements "$APP_BUNDLE" "no" "OwO Speak.app (owo-ui)"
+
+echo "==> [3/5] Verifying otool -L has ZERO dynamic linkage to networking libraries"
+BANNED_LIBS_REGEX='(CFNetwork|Network\.framework|libcurl|libssl|libcrypto|WebKit)'
+for bin in "$UI_BIN" "$XPC_BIN"; do
+  linked="$(otool -L "$bin")"
+  if printf '%s\n' "$linked" | grep -E "$BANNED_LIBS_REGEX"; then
+    fail "Banned network library linked in $bin"
+  fi
+done
+
+echo "==> [4/5] Verifying nm -u has ZERO imported network/socket symbols"
+STRICT_SYMS_REGEX='(^|[[:space:]])(_socket$|_connect$|_sendto$|_recvfrom$|_getaddrinfo$|_CFStream|_NSURLSession|_nw_connection)'
+for bin in "$UI_BIN" "$XPC_BIN"; do
+  if nm -u "$bin" | grep -E "$STRICT_SYMS_REGEX"; then
+    fail "Banned network/socket symbol imported in $bin"
+  fi
+done
+
+echo "==> [5/5] Verifying cargo-deny zero-network crate bans across workspace"
+if command -v cargo-deny >/dev/null 2>&1 && [ -f "$ROOT_DIR/deny.toml" ]; then
+  (cd "$ROOT_DIR" && cargo deny check bans)
+else
+  echo "    (cargo-deny not installed in PATH; skipped local ban check)"
+fi
+
+echo "==> ZERO-NETWORK AUDIT PASSED for both owo-ui and owo-core.xpc"

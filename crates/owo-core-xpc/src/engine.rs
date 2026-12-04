@@ -1,0 +1,472 @@
+//! App-Sandboxed zero-network core engine (`CoreEngine`) and transport seam (`CoreTransport`).
+//!
+//! Orchestrates `owo-audio` DSP/VAD, `owo-asr`, `owo-dictation` (snippets, phonetic RAG,
+//! 7-layer anti-chatbot & prompt-injection guard), `owo-llm` `CleanupBackend` (with mandatory
+//! post-turn `zero_kv_cache()`), and `owo-store` AEAD encrypted persistence (`*.owot` + `index.enc`).
+
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use owo_asr::{AsrBackend, AsrRequest};
+use owo_audio::{
+    AudioResampler, EnergySpectralVad, HighPassBiquad, TARGET_SAMPLE_RATE_HZ, VAD_FRAME_SAMPLES,
+    VadEngine,
+};
+use owo_core::{
+    AppContext, KeyProvider, SessionMode, SpeakerLabel, TranscriptRecord, TranscriptSegment,
+};
+use owo_dictation::{
+    DictationPipeline, ExecutionPath, PreparedTurn, ProfileSignals, STATIC_SYSTEM_PROMPT,
+};
+use owo_llm::{CleanupBackend, CleanupRequest};
+use owo_store::{
+    StoredTranscript, TranscriptAppContext, TranscriptStore, render_transcript_markdown,
+    validate_transcript_id,
+};
+use zeroize::Zeroizing;
+
+use crate::error::{XpcCoreError, XpcCoreResult};
+use crate::protocol::{
+    CoreRequest, CoreResponse, DictationReply, MAX_INLINE_PCM_SAMPLES, MAX_XPC_FRAME_BYTES,
+    decode_request, decode_response, encode_request, encode_response,
+};
+use crate::xpc_ffi::{OWO_CORE_XPC_SERVICE_ID, XpcClientConnection, XpcShmemHandle};
+
+/// Narrow transport seam between `owo-ui` / CLI and `owo-core.xpc`.
+///
+/// Production macOS `.app` bundles use [`XpcCoreClient`]; headless integration tests and
+/// single-process CLI subcommands use [`InProcessCoreTransport`].
+pub trait CoreTransport: Send {
+    /// Sends a typed [`CoreRequest`] and returns the typed [`CoreResponse`].
+    fn call(&mut self, request: &CoreRequest) -> XpcCoreResult<CoreResponse>;
+}
+
+/// Core inference & encrypted storage service hosted inside `dev.constdecimalserrno.owo-speak.core.xpc`.
+pub struct CoreEngine<A, L, K>
+where
+    A: AsrBackend,
+    L: CleanupBackend,
+    K: KeyProvider,
+{
+    asr: A,
+    llm: L,
+    dictation: DictationPipeline,
+    store: TranscriptStore<K>,
+    core_dumps_disabled: bool,
+    kv_cache_clears: u64,
+    static_prefix_warmed: bool,
+}
+
+impl<A, L, K> CoreEngine<A, L, K>
+where
+    A: AsrBackend,
+    L: CleanupBackend,
+    K: KeyProvider,
+{
+    /// Constructs a new [`CoreEngine`] over the injected ASR, Cleanup LLM, Dictation pipeline,
+    /// and AEAD-encrypted [`TranscriptStore`].
+    pub fn new(
+        asr: A,
+        llm: L,
+        dictation: DictationPipeline,
+        store: TranscriptStore<K>,
+        core_dumps_disabled: bool,
+    ) -> Self {
+        Self {
+            asr,
+            llm,
+            dictation,
+            store,
+            core_dumps_disabled,
+            kv_cache_clears: 0,
+            static_prefix_warmed: false,
+        }
+    }
+
+    /// Total number of post-turn `CleanupBackend::zero_kv_cache()` wipes executed.
+    #[must_use]
+    pub fn kv_cache_clears(&self) -> u64 {
+        self.kv_cache_clears
+    }
+
+    /// Returns a reference to the encrypted [`TranscriptStore`].
+    #[must_use]
+    pub fn store(&self) -> &TranscriptStore<K> {
+        &self.store
+    }
+
+    /// Handles a raw JSON-encoded IPC request frame and returns a bounded JSON reply frame.
+    pub fn handle_raw_frame(&mut self, request_bytes: &[u8]) -> Vec<u8> {
+        let response = match decode_request(request_bytes) {
+            Ok(req) => match self.handle_request(req) {
+                Ok(resp) => resp,
+                Err(err) => CoreResponse::Error {
+                    code: error_code(&err).to_owned(),
+                    message: err.to_string(),
+                },
+            },
+            Err(err) => CoreResponse::Error {
+                code: error_code(&err).to_owned(),
+                message: err.to_string(),
+            },
+        };
+        encode_response(&response).unwrap_or_else(|_| {
+            br#"{"kind":"error","code":"encode_error","message":"failed to encode response"}"#
+                .to_vec()
+        })
+    }
+
+    /// Dispatches a typed [`CoreRequest`], wiping LLM KV caches after every inference turn.
+    pub fn handle_request(&mut self, request: CoreRequest) -> XpcCoreResult<CoreResponse> {
+        match request {
+            CoreRequest::Ping => Ok(CoreResponse::Pong {
+                service_id: OWO_CORE_XPC_SERVICE_ID.to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                core_dumps_disabled: self.core_dumps_disabled,
+                kv_cache_clears: self.kv_cache_clears,
+            }),
+            CoreRequest::DictateText {
+                record_id,
+                raw_asr,
+                app_context,
+                code_symbols,
+                is_command_mode,
+                persist,
+            } => {
+                let raw_zero = Zeroizing::new(raw_asr);
+                let reply = self.run_dictation_text(
+                    &record_id,
+                    raw_zero.as_str(),
+                    &app_context,
+                    &code_symbols,
+                    is_command_mode,
+                    persist,
+                )?;
+                Ok(CoreResponse::Dictation(reply))
+            }
+            CoreRequest::DictatePcm {
+                record_id,
+                sample_rate_hz,
+                pcm_samples,
+                app_context,
+                code_symbols,
+                persist,
+            } => {
+                let reply = self.run_dictation_pcm(
+                    &record_id,
+                    sample_rate_hz,
+                    pcm_samples,
+                    &app_context,
+                    &code_symbols,
+                    persist,
+                )?;
+                Ok(CoreResponse::Dictation(reply))
+            }
+            CoreRequest::ListTranscripts { offset, limit } => {
+                let page = self.store.list(offset, limit)?;
+                Ok(CoreResponse::TranscriptList {
+                    total: page.total,
+                    entries: page.transcripts,
+                })
+            }
+            CoreRequest::GetTranscript { id } => {
+                validate_transcript_id(&id)?;
+                let stored = self.store.load(&id)?.ok_or_else(|| {
+                    XpcCoreError::Store(owo_store::StoreError::TranscriptNotFound {
+                        id: id.clone(),
+                    })
+                })?;
+                let markdown = render_transcript_markdown(&stored);
+                Ok(CoreResponse::TranscriptDetail {
+                    id,
+                    title: stored.title.clone(),
+                    clean_text: stored.clean_text.clone(),
+                    markdown: markdown.as_str().to_owned(),
+                })
+            }
+        }
+    }
+
+    /// Runs `owo-audio` HPF + resampling + VAD -> `owo-asr` -> `owo-dictation` -> `owo-llm`
+    /// -> optional AEAD `owo-store` persistence over mono PCM samples.
+    pub fn run_dictation_pcm(
+        &mut self,
+        record_id: &str,
+        sample_rate_hz: u32,
+        pcm_samples: Vec<f32>,
+        app_context: &AppContext,
+        code_symbols: &[String],
+        persist: bool,
+    ) -> XpcCoreResult<DictationReply> {
+        if pcm_samples.is_empty() || pcm_samples.len() > MAX_INLINE_PCM_SAMPLES {
+            return Err(XpcCoreError::InvalidArgument {
+                field: "pcm_samples",
+                reason: format!(
+                    "sample count {} must be in 1..={MAX_INLINE_PCM_SAMPLES}",
+                    pcm_samples.len()
+                ),
+            });
+        }
+        if !(8_000..=192_000).contains(&sample_rate_hz) {
+            return Err(XpcCoreError::InvalidArgument {
+                field: "sample_rate_hz",
+                reason: format!("sample rate {sample_rate_hz} Hz outside 8000..=192000"),
+            });
+        }
+
+        let mut samples_buf = Zeroizing::new(pcm_samples);
+        let mut hpf = HighPassBiquad::new_80hz(sample_rate_hz)?;
+        hpf.process_in_place(samples_buf.as_mut_slice())?;
+
+        let samples_16k = if sample_rate_hz == TARGET_SAMPLE_RATE_HZ {
+            samples_buf
+        } else {
+            let mut resampler = AudioResampler::new(sample_rate_hz, samples_buf.len())?;
+            let max_out = resampler.max_output_len(samples_buf.len());
+            let mut resampled = Zeroizing::new(vec![0.0_f32; max_out]);
+            let written = resampler.process(samples_buf.as_slice(), resampled.as_mut_slice())?;
+            resampled.truncate(written);
+            resampled
+        };
+
+        // Run local VAD over 256-sample frames so pure-silence clips short-circuit cleanly.
+        let mut vad = EnergySpectralVad::new();
+        let mut voiced_frames = 0_usize;
+        let (vad_chunks, _) = samples_16k.as_chunks::<VAD_FRAME_SAMPLES>();
+        for chunk in vad_chunks {
+            if vad.process_frame(chunk)?.is_speech {
+                voiced_frames += 1;
+            }
+        }
+        if voiced_frames == 0 {
+            return Ok(DictationReply {
+                record_id: record_id.to_owned(),
+                clean_text: String::new(),
+                execution_path: "silence_gated".to_owned(),
+                guard_violation_count: 0,
+                persisted: false,
+                kv_cache_cleared: false,
+            });
+        }
+
+        let asr_req = AsrRequest::new(samples_16k.to_vec(), None, Some("en-US".to_owned()), 0)?;
+        let transcript = self.asr.transcribe_segment(&asr_req)?;
+        let raw_text = transcript.full_text();
+        if raw_text.expose().trim().is_empty() {
+            return Ok(DictationReply {
+                record_id: record_id.to_owned(),
+                clean_text: String::new(),
+                execution_path: "asr_empty".to_owned(),
+                guard_violation_count: 0,
+                persisted: false,
+                kv_cache_cleared: false,
+            });
+        }
+
+        self.run_dictation_text(
+            record_id,
+            raw_text.expose(),
+            app_context,
+            code_symbols,
+            false,
+            persist,
+        )
+    }
+
+    /// Runs `owo-dictation` + `owo-llm` (with mandatory post-turn KV wipe) + optional `owo-store`.
+    pub fn run_dictation_text(
+        &mut self,
+        record_id: &str,
+        raw_asr: &str,
+        app_context: &AppContext,
+        code_symbols: &[String],
+        is_command_mode: bool,
+        persist: bool,
+    ) -> XpcCoreResult<DictationReply> {
+        validate_transcript_id(record_id)?;
+        let prepared = self.dictation.prepare_turn_with_signals(
+            raw_asr,
+            app_context,
+            &ProfileSignals::default(),
+            code_symbols,
+            is_command_mode,
+        )?;
+
+        let (finalized, kv_cache_cleared) = match prepared {
+            PreparedTurn::Bypassed(utterance) => (utterance, false),
+            PreparedTurn::NeedsLlm(turn) => {
+                if !self.static_prefix_warmed {
+                    self.llm.warm_static_prefix(STATIC_SYSTEM_PROMPT)?;
+                    self.static_prefix_warmed = true;
+                }
+                let cleanup_req = CleanupRequest::from_prompt_bundle(&turn.prompt);
+                let llm_result = self.llm.rewrite_with_pld(&cleanup_req);
+                // Always clear KV cache immediately after every turn (even on inference error).
+                let wipe_res = self.llm.zero_kv_cache();
+                self.kv_cache_clears = self.kv_cache_clears.saturating_add(1);
+                wipe_res?;
+                let llm_resp = llm_result?;
+                let finalized = self
+                    .dictation
+                    .finalize_turn(PreparedTurn::NeedsLlm(turn), llm_resp.text.as_str())?;
+                (finalized, true)
+            }
+        };
+
+        let clean_text = finalized.expose_text().to_owned();
+        if persist && !clean_text.is_empty() {
+            let now_ms = now_unix_ms();
+            let record = TranscriptRecord {
+                record_id: record_id.to_owned(),
+                mode: SessionMode::Dictation,
+                created_at_unix_ms: now_ms,
+                host_time_ns: 0,
+                segments: vec![TranscriptSegment {
+                    speaker: SpeakerLabel::Me,
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    host_time_ns: 0,
+                    text: clean_text.clone(),
+                }],
+            };
+            let stored = StoredTranscript::new(
+                record,
+                now_ms,
+                None,
+                Some(TranscriptAppContext {
+                    bundle_id: app_context.bundle_id.clone(),
+                    app_name: app_context.app_name.clone(),
+                    tone: app_context.tone,
+                }),
+                clean_text.as_str(),
+            )?;
+            self.store.save(&stored)?;
+        }
+
+        Ok(DictationReply {
+            record_id: record_id.to_owned(),
+            clean_text,
+            execution_path: execution_path_label(finalized.path).to_owned(),
+            guard_violation_count: finalized.violations.len(),
+            persisted: persist && !finalized.expose_text().is_empty(),
+            kv_cache_cleared,
+        })
+    }
+}
+
+/// Real `libxpc` client transport sending bounded requests to `dev.constdecimalserrno.owo-speak.core.xpc`.
+pub struct XpcCoreClient {
+    connection: XpcClientConnection,
+}
+
+impl XpcCoreClient {
+    /// Wraps an authenticated, activated [`XpcClientConnection`].
+    #[must_use]
+    pub fn new(connection: XpcClientConnection) -> Self {
+        Self { connection }
+    }
+
+    /// Sends a [`CoreRequest`] alongside an optional `xpc_shmem_t` dual-channel PCM ring handle.
+    pub fn call_with_shmem(
+        &mut self,
+        request: &CoreRequest,
+        shmem: Option<&XpcShmemHandle>,
+    ) -> XpcCoreResult<CoreResponse> {
+        let req_bytes = encode_request(request)?;
+        let reply_bytes =
+            self.connection
+                .send_request_sync(&req_bytes, shmem, MAX_XPC_FRAME_BYTES)?;
+        decode_response(&reply_bytes)
+    }
+}
+
+impl CoreTransport for XpcCoreClient {
+    fn call(&mut self, request: &CoreRequest) -> XpcCoreResult<CoreResponse> {
+        self.call_with_shmem(request, None)
+    }
+}
+
+/// In-process [`CoreTransport`] adapter exercising the exact same wire-frame codec and
+/// [`CoreEngine`] dispatch path for headless tests and standalone CLI execution.
+pub struct InProcessCoreTransport<A, L, K>
+where
+    A: AsrBackend,
+    L: CleanupBackend,
+    K: KeyProvider,
+{
+    engine: Arc<Mutex<CoreEngine<A, L, K>>>,
+}
+
+impl<A, L, K> InProcessCoreTransport<A, L, K>
+where
+    A: AsrBackend,
+    L: CleanupBackend,
+    K: KeyProvider,
+{
+    /// Wraps a [`CoreEngine`] behind the wire-encoded [`CoreTransport`] seam.
+    #[must_use]
+    pub fn new(engine: CoreEngine<A, L, K>) -> Self {
+        Self {
+            engine: Arc::new(Mutex::new(engine)),
+        }
+    }
+
+    /// Returns a cloned handle to the underlying engine mutex for assertions in tests.
+    #[must_use]
+    pub fn engine(&self) -> Arc<Mutex<CoreEngine<A, L, K>>> {
+        Arc::clone(&self.engine)
+    }
+}
+
+impl<A, L, K> CoreTransport for InProcessCoreTransport<A, L, K>
+where
+    A: AsrBackend,
+    L: CleanupBackend,
+    K: KeyProvider,
+{
+    fn call(&mut self, request: &CoreRequest) -> XpcCoreResult<CoreResponse> {
+        let req_bytes = encode_request(request)?;
+        let reply_bytes = {
+            let mut guard = self.engine.lock().map_err(|_| XpcCoreError::Transport {
+                operation: "in_process_lock",
+                detail: "core engine mutex poisoned".to_owned(),
+            })?;
+            guard.handle_raw_frame(&req_bytes)
+        };
+        decode_response(&reply_bytes)
+    }
+}
+
+fn execution_path_label(path: ExecutionPath) -> &'static str {
+    match path {
+        ExecutionPath::StandaloneSnippet => "standalone_snippet",
+        ExecutionPath::CleanFastPath => "clean_fast_path",
+        ExecutionPath::ProfileBypass => "profile_bypass",
+        ExecutionPath::LlmAccepted => "llm_accepted",
+        ExecutionPath::GuardFallback => "guard_fallback",
+    }
+}
+
+fn error_code(err: &XpcCoreError) -> &'static str {
+    match err {
+        XpcCoreError::InvalidArgument { .. } => "invalid_argument",
+        XpcCoreError::SharedMemory { .. } => "shmem_error",
+        XpcCoreError::Transport { .. } => "transport_error",
+        XpcCoreError::FrameTooLarge { .. } => "frame_too_large",
+        XpcCoreError::Codec { .. } => "codec_error",
+        XpcCoreError::ArithmeticOverflow { .. } => "arithmetic_overflow",
+        XpcCoreError::Core(_) => "core_error",
+        XpcCoreError::Audio(_) => "audio_error",
+        XpcCoreError::Asr(_) => "asr_error",
+        XpcCoreError::Dictation(_) => "dictation_error",
+        XpcCoreError::Llm(_) => "llm_error",
+        XpcCoreError::Meeting(_) => "meeting_error",
+        XpcCoreError::Store(_) => "store_error",
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}

@@ -1,0 +1,210 @@
+//! Tests for `owo-core-xpc`: 256 KiB `mmap(MAP_SHARED|MAP_ANON)` dual-channel ring,
+//! real `libxpc` `xpc_shmem_create` -> `xpc_shmem_map` round-trip, zeroization on stop/Drop,
+//! peer auth policy validation, and `CoreEngine` KV-wipe + encrypted persistence.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use owo_asr::FixtureAsrBackend;
+use owo_core::{AppContext, InMemoryKeyProvider, SnippetEntry, ToneProfile, disable_core_dumps};
+use owo_core_xpc::{
+    CoreEngine, CoreRequest, CoreResponse, CoreTransport, DUAL_SHMEM_CHANNEL_SAMPLES,
+    DUAL_SHMEM_MIN_BYTES, DualChannelShmemRing, InProcessCoreTransport, MAX_XPC_FRAME_BYTES,
+    OWO_CORE_XPC_SERVICE_ID, OWO_UI_BUNDLE_ID, ShmemChannel, XpcCoreError, XpcPeerAuthPolicy,
+    decode_request, encode_request,
+};
+use owo_dictation::{DictationPipeline, PhoneticIndex, PipelineConfig, SnippetEngine};
+use owo_llm::DeterministicCleanupBackend;
+use owo_store::TranscriptStore;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_test_dir(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = base.join(format!("owo-xpc-{label}-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+#[test]
+fn dual_channel_shmem_ring_is_256k_and_roundtrips_via_real_xpc_shmem() -> TestResult {
+    let producer_ring = DualChannelShmemRing::allocate_default()?;
+    assert!(producer_ring.mapped_len() >= DUAL_SHMEM_MIN_BYTES);
+    assert_eq!(
+        producer_ring.channel_capacity_samples(),
+        DUAL_SHMEM_CHANNEL_SAMPLES
+    );
+
+    // Box into a real macOS `libxpc` `xpc_shmem_t` and map into a separate consumer view.
+    let xpc_shmem = producer_ring.create_xpc_shmem()?;
+    let mut consumer_ring = DualChannelShmemRing::map_from_xpc_shmem(&xpc_shmem)?;
+
+    let ch0_samples = [0.25_f32, -0.5, 0.75, -0.125];
+    let ch1_samples = [-0.1_f32, 0.2, -0.3, 0.4, -0.5];
+    assert_eq!(
+        producer_ring.push_samples(ShmemChannel::Ch0Me, &ch0_samples, 10_000),
+        ch0_samples.len()
+    );
+    assert_eq!(
+        producer_ring.push_samples(ShmemChannel::Ch1Others, &ch1_samples, 20_000),
+        ch1_samples.len()
+    );
+
+    let mut ch0_out = [0.0_f32; 8];
+    let (n0, ht0) = consumer_ring
+        .pop_samples(ShmemChannel::Ch0Me, &mut ch0_out)?
+        .ok_or("expected Ch0 samples")?;
+    assert_eq!(n0, ch0_samples.len());
+    assert_eq!(&ch0_out[..n0], &ch0_samples);
+    assert_eq!(ht0, 10_000);
+
+    let mut ch1_out = [0.0_f32; 8];
+    let (n1, ht1) = consumer_ring
+        .pop_samples(ShmemChannel::Ch1Others, &mut ch1_out)?
+        .ok_or("expected Ch1 samples")?;
+    assert_eq!(n1, ch1_samples.len());
+    assert_eq!(&ch1_out[..n1], &ch1_samples);
+    assert_eq!(ht1, 20_000);
+
+    // Verify explicit session-stop volatile zeroization wipes both channels.
+    assert!(!producer_ring.payload_all_zero());
+    producer_ring.zeroize_payloads();
+    assert!(producer_ring.payload_all_zero());
+    assert!(consumer_ring.payload_all_zero());
+    Ok(())
+}
+
+#[test]
+fn peer_auth_policy_validates_non_empty_and_rejects_nul_or_empty() -> TestResult {
+    XpcPeerAuthPolicy::default_team_pinned().validate()?;
+    XpcPeerAuthPolicy::bundle_identifier_pinned(OWO_UI_BUNDLE_ID).validate()?;
+
+    let empty_req = XpcPeerAuthPolicy::CodeSigningRequirement {
+        requirement: String::new(),
+    };
+    assert!(matches!(
+        empty_req.validate(),
+        Err(XpcCoreError::InvalidArgument { .. })
+    ));
+
+    let nul_id = XpcPeerAuthPolicy::TeamIdentity {
+        signing_identifier: Some("dev.bad\0id".to_owned()),
+    };
+    assert!(matches!(
+        nul_id.validate(),
+        Err(XpcCoreError::InvalidArgument { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn protocol_rejects_oversized_frames_and_unknown_fields() -> TestResult {
+    let huge = vec![b' '; MAX_XPC_FRAME_BYTES + 1];
+    assert!(matches!(
+        decode_request(&huge),
+        Err(XpcCoreError::FrameTooLarge { .. })
+    ));
+
+    let unknown_field = br#"{"op":"ping","extra":123}"#;
+    assert!(matches!(
+        decode_request(unknown_field),
+        Err(XpcCoreError::Codec { .. })
+    ));
+
+    let valid = encode_request(&CoreRequest::Ping)?;
+    assert!(matches!(decode_request(&valid)?, CoreRequest::Ping));
+    Ok(())
+}
+
+#[test]
+fn core_engine_wipes_kv_cache_and_persists_encrypted_dictation() -> TestResult {
+    let dir = temp_test_dir("engine")?;
+    let store_dir = dir.join("transcripts");
+    let key_provider = InMemoryKeyProvider::new();
+    let store = TranscriptStore::open(&store_dir, key_provider)?;
+
+    let snippets = SnippetEngine::compile(vec![SnippetEntry {
+        trigger: "standup link".to_owned(),
+        payload: "https://meet.example.invalid/standup".to_owned(),
+    }])?;
+    let phonetic = PhoneticIndex::build(Vec::new())?;
+    let dictation = DictationPipeline::new(snippets, phonetic, PipelineConfig::default());
+
+    let core_dumps_disabled = disable_core_dumps().is_ok();
+    let engine = CoreEngine::new(
+        FixtureAsrBackend::new(Vec::new()),
+        DeterministicCleanupBackend::new(),
+        dictation,
+        store,
+        core_dumps_disabled,
+    );
+    let mut transport = InProcessCoreTransport::new(engine);
+
+    match transport.call(&CoreRequest::Ping)? {
+        CoreResponse::Pong {
+            service_id,
+            core_dumps_disabled: disabled,
+            kv_cache_clears,
+            ..
+        } => {
+            assert_eq!(service_id, OWO_CORE_XPC_SERVICE_ID);
+            assert!(disabled);
+            assert_eq!(kv_cache_clears, 0);
+        }
+        other => return Err(format!("unexpected ping response: {other:?}").into()),
+    }
+
+    // Filler + self-repair + inline snippet forces LLM cleanup path and KV wipe.
+    let app_context = AppContext {
+        bundle_id: "com.tinyspeck.slackmacgap".to_owned(),
+        app_name: "Slack".to_owned(),
+        tone: ToneProfile::Casual,
+        selected_text: None,
+        surrounding_context: None,
+        is_secure_field: false,
+    };
+    let req = CoreRequest::DictateText {
+        record_id: "dict-001".to_owned(),
+        raw_asr: "um so send over the standup link actually make it by Tuesday".to_owned(),
+        app_context,
+        code_symbols: Vec::new(),
+        is_command_mode: false,
+        persist: true,
+    };
+
+    let reply = match transport.call(&req)? {
+        CoreResponse::Dictation(r) => r,
+        other => return Err(format!("unexpected dictation response: {other:?}").into()),
+    };
+    assert!(reply.persisted);
+    assert!(reply.kv_cache_cleared);
+    assert!(
+        reply
+            .clean_text
+            .contains("https://meet.example.invalid/standup")
+    );
+
+    // Verify encrypted files exist on disk with zero plaintext leakage.
+    let raw_owot = std::fs::read(store_dir.join("dict-001.owot"))?;
+    assert!(
+        !raw_owot
+            .windows("https://meet.example.invalid/standup".len())
+            .any(|w| w == b"https://meet.example.invalid/standup"),
+        "ciphertext must not leak plaintext snippet payload"
+    );
+
+    match transport.call(&CoreRequest::GetTranscript {
+        id: "dict-001".to_owned(),
+    })? {
+        CoreResponse::TranscriptDetail { clean_text, .. } => {
+            assert_eq!(clean_text, reply.clean_text);
+        }
+        other => return Err(format!("unexpected get transcript response: {other:?}").into()),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
