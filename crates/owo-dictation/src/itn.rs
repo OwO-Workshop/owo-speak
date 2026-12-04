@@ -31,6 +31,32 @@ const KNOWN_TLDS: &[&str] = &[
     "com", "org", "net", "io", "dev", "ai", "edu", "gov", "co", "app", "rs", "sh", "me", "us", "uk",
 ];
 
+/// Known fenced code-block language identifiers accepted immediately after `"code block"`.
+const CODE_BLOCK_LANGUAGES: &[&str] = &[
+    "rust",
+    "python",
+    "typescript",
+    "ts",
+    "javascript",
+    "js",
+    "bash",
+    "sh",
+    "zsh",
+    "json",
+    "toml",
+    "yaml",
+    "yml",
+    "sql",
+    "swift",
+    "go",
+    "html",
+    "css",
+    "diff",
+    "markdown",
+    "md",
+    "metal",
+];
+
 /// Runs unambiguous Tier-A inverse text normalization while preserving `\n` structure and
 /// `«SNIP_N»` sentinels verbatim.
 #[must_use]
@@ -122,6 +148,13 @@ fn normalize_line_itn(line: &str) -> String {
             continue;
         }
 
+        // 8. Issue / PR reference: `hash 51` -> `#51`, `hash fifty one` -> `#51`.
+        if let Some((issue_ref, consumed)) = try_parse_issue_ref(&tokens[i..]) {
+            out.push(issue_ref);
+            i += consumed;
+            continue;
+        }
+
         out.push(tok.to_owned());
         i += 1;
     }
@@ -138,6 +171,8 @@ fn apply_spoken_punct_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut prev_norm = String::new();
     let mut attach_next = false;
+    let mut numbered_item_counter = 0usize;
+    let mut in_code_block = false;
     let mut i = 0usize;
 
     while i < tokens.len() {
@@ -152,6 +187,24 @@ fn apply_spoken_punct_line(line: &str) -> String {
         let lower = clean_alpha_key(tok);
         let next_lower = tokens.get(i + 1).map(|t| clean_alpha_key(t));
         let prev_is_literal_det = LITERAL_PUNCT_PRECEDING.contains(&prev_norm.as_str());
+
+        // Three-word structural directive: `"end code block"` closes an open fenced code block.
+        if in_code_block
+            && lower == "end"
+            && next_lower.as_deref() == Some("code")
+            && tokens.get(i + 2).map(|t| clean_alpha_key(t)).as_deref() == Some("block")
+        {
+            trim_trailing_space(&mut out);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("```\n");
+            in_code_block = false;
+            attach_next = true;
+            prev_norm.clear();
+            i += 3;
+            continue;
+        }
 
         // Two-word structural / punctuation directives.
         if let Some(ref next) = next_lower {
@@ -169,6 +222,63 @@ fn apply_spoken_punct_line(line: &str) -> String {
                 attach_next = true;
                 prev_norm.clear();
                 i += 2;
+                continue;
+            }
+            if lower == "bullet" && next == "point" && !prev_is_literal_det {
+                trim_trailing_space(&mut out);
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str("- ");
+                attach_next = true;
+                prev_norm.clear();
+                i += 2;
+                continue;
+            }
+            if lower == "numbered" && next == "item" && !prev_is_literal_det {
+                numbered_item_counter = numbered_item_counter.saturating_add(1);
+                trim_trailing_space(&mut out);
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&format!("{numbered_item_counter}. "));
+                attach_next = true;
+                prev_norm.clear();
+                i += 2;
+                continue;
+            }
+            if lower == "code" && next == "block" && !prev_is_literal_det {
+                trim_trailing_space(&mut out);
+                if in_code_block {
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str("```");
+                    in_code_block = false;
+                    attach_next = false;
+                    prev_norm.clear();
+                    i += 2;
+                } else {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    let mut consumed = 2usize;
+                    let lang = tokens
+                        .get(i + 2)
+                        .filter(|_| i + 3 < tokens.len())
+                        .map(|t| clean_alpha_key(t))
+                        .filter(|k| CODE_BLOCK_LANGUAGES.contains(&k.as_str()));
+                    out.push_str("```");
+                    if let Some(ref lang_tag) = lang {
+                        out.push_str(lang_tag);
+                        consumed = 3;
+                    }
+                    out.push('\n');
+                    in_code_block = true;
+                    attach_next = true;
+                    prev_norm.clear();
+                    i += consumed;
+                }
                 continue;
             }
             if !prev_is_literal_det && !out.is_empty() {
@@ -225,6 +335,14 @@ fn apply_spoken_punct_line(line: &str) -> String {
         push_token(&mut out, tok, &mut attach_next);
         prev_norm = lower;
         i += 1;
+    }
+
+    if in_code_block {
+        trim_trailing_space(&mut out);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("```");
     }
 
     out
@@ -602,6 +720,31 @@ fn try_parse_decimal_or_semver(tokens: &[&str]) -> Option<(String, usize)> {
     }
     out.push_str(&trailing_punct);
     Some((out, idx))
+}
+
+/// Parses spoken issue/PR numbers (`"hash 51"` -> `"#51"`, `"hash fifty one"` -> `"#51"`),
+/// strictly requiring a positive numeric token immediately following `"hash"` so prose such as
+/// `"hash collisions"` is untouched.
+fn try_parse_issue_ref(tokens: &[&str]) -> Option<(String, usize)> {
+    if tokens.len() < 2 || clean_alpha_key(tokens[0]) != "hash" {
+        return None;
+    }
+    let second = tokens[1];
+    let second_punct = trailing_sentence_punct(second);
+    let second_core = &second[..second.len() - second_punct.len()];
+    if !second_core.is_empty()
+        && second_core.len() <= 6
+        && second_core.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some((format!("#{second_core}{second_punct}"), 2));
+    }
+    if let Some((num, consumed)) = parse_cardinal_number(&tokens[1..])
+        && (1..=999_999).contains(&num)
+    {
+        let punct = trailing_sentence_punct(tokens[consumed]);
+        return Some((format!("#{num}{punct}"), 1 + consumed));
+    }
+    None
 }
 
 fn parse_number_or_decimal(tokens: &[&str]) -> Option<(String, usize, String)> {

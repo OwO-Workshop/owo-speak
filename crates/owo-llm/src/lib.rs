@@ -33,8 +33,8 @@ pub use backend::{
     format_qwen3_system_prefix, format_qwen3_user_turn_and_prefill,
 };
 pub use deterministic::{
-    DeterministicCleanupBackend, clean_transcript_deterministic,
-    clean_transcript_deterministic_with_candidates,
+    DeterministicCleanupBackend, apply_deterministic_command_transform,
+    clean_transcript_deterministic, clean_transcript_deterministic_with_candidates,
 };
 pub use error::{LlmError, LlmResult};
 pub use gguf_validate::{

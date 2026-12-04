@@ -23,7 +23,10 @@ use crate::prompt::{
     OsRandomSource, PromptBundle, RandomSource, SpotlightingConfig, build_prompt_bundle_with_mode,
     strip_chatml_and_think_tokens, strip_invisible_and_control,
 };
-use crate::snippets::{Clock, SnippetEngine, SnippetHydrationTable, SnippetPrePass, SystemClock};
+use crate::snippets::{
+    Clock, SnippetEngine, SnippetHydrationTable, SnippetPrePass, SnippetTemplateContext,
+    SystemClock,
+};
 
 /// Maximum raw ASR input length in characters accepted per turn (`16,384`).
 pub const MAX_RAW_ASR_CHARS: usize = 16_384;
@@ -142,6 +145,8 @@ pub struct LlmTurn {
     pub(crate) post_sentinel_asr: Zeroizing<String>,
     /// Turn-local snippet hydration table.
     pub(crate) snippet_table: SnippetHydrationTable,
+    /// Dynamic repository template variables (`{{branch}}`, `{{repo}}`, `{{active_file}}`).
+    pub(crate) snippet_template_ctx: SnippetTemplateContext,
     /// Optional untrusted selected text snapshot for Layer 4 entity checks.
     pub(crate) selected_text: Option<Zeroizing<String>>,
     /// Optional untrusted surrounding context snapshot for Layer 4 injection checks.
@@ -290,15 +295,21 @@ impl DictationPipeline {
             profile,
             signals.browser_host,
         );
+        let snippet_template_ctx = SnippetTemplateContext {
+            branch: signals.repo_branch.map(ToOwned::to_owned),
+            repo: signals.repo_name.map(ToOwned::to_owned),
+            active_file: signals.active_file.map(ToOwned::to_owned),
+        };
         let sanitized_raw = Zeroizing::new(strip_chatml_and_think_tokens(
             &strip_invisible_and_control(raw_asr),
         ));
 
         // 1. Two-phase Sentinel Snippets pre-pass (Phase 1a standalone / Phase 1b inline).
-        let (post_sentinel_asr, snippet_table) = match self
-            .snippets
-            .pre_pass(sanitized_raw.as_str(), self.clock.as_ref())
-        {
+        let (post_sentinel_asr, snippet_table) = match self.snippets.pre_pass_with_context(
+            sanitized_raw.as_str(),
+            self.clock.as_ref(),
+            &snippet_template_ctx,
+        ) {
             SnippetPrePass::StandaloneBypass { hydrated } => {
                 let final_text = if profile == AppProfile::Terminal {
                     apply_post_rules(profile, hydrated.as_str())
@@ -322,10 +333,11 @@ impl DictationPipeline {
             match self.config.cleanup_level {
                 CleanupLevel::Verbatim => {
                     let used_snippet_hydration = !snippet_table.sentinels().is_empty();
-                    let hydrated = self.snippets.hydrate(
+                    let hydrated = self.snippets.hydrate_with_context(
                         post_sentinel_asr.as_str(),
                         &snippet_table,
                         self.clock.as_ref(),
+                        &snippet_template_ctx,
                     );
                     let final_text = if profile == AppProfile::Terminal {
                         apply_post_rules(profile, hydrated.as_str())
@@ -344,9 +356,12 @@ impl DictationPipeline {
                     let used_snippet_hydration = !snippet_table.sentinels().is_empty();
                     let light_cleaned = apply_light_cleanup(post_sentinel_asr.as_str(), profile);
                     let styled = apply_style_preset(style_preset, profile, &light_cleaned);
-                    let hydrated =
-                        self.snippets
-                            .hydrate(&styled, &snippet_table, self.clock.as_ref());
+                    let hydrated = self.snippets.hydrate_with_context(
+                        &styled,
+                        &snippet_table,
+                        self.clock.as_ref(),
+                        &snippet_template_ctx,
+                    );
                     let final_text = if profile == AppProfile::Terminal {
                         apply_post_rules(profile, hydrated.as_str())
                     } else {
@@ -372,7 +387,8 @@ impl DictationPipeline {
             self.config.min_phonetic_score,
         );
 
-        // 3. Profile bypass (`Search`, and `Terminal` unless explicitly opted into LLM cleanup).
+        // 3. Profile bypass (`Search`, and raw shell `Terminal` unless explicitly opted into LLM
+        //    cleanup; `AgentPrompt` intentionally skips bypass for full cleanup + code formatting).
         let should_profile_bypass = !is_command_mode
             && (profile == AppProfile::Search
                 || (profile == AppProfile::Terminal && self.config.bypass_llm_for_terminal));
@@ -388,9 +404,12 @@ impl DictationPipeline {
                 post_sentinel_asr.as_str().to_owned()
             };
             let used_snippet_hydration = !snippet_table.sentinels().is_empty();
-            let hydrated = self
-                .snippets
-                .hydrate(&formatted, &snippet_table, self.clock.as_ref());
+            let hydrated = self.snippets.hydrate_with_context(
+                &formatted,
+                &snippet_table,
+                self.clock.as_ref(),
+                &snippet_template_ctx,
+            );
             let ruled = apply_post_rules(profile, hydrated.as_str());
             return Ok(PreparedTurn::Bypassed(FinalizedUtterance {
                 text: SensitiveText::new(ruled),
@@ -416,9 +435,12 @@ impl DictationPipeline {
         {
             let used_snippet_hydration = !snippet_table.sentinels().is_empty();
             let styled = apply_style_preset(style_preset, profile, &normalized_for_llm);
-            let hydrated = self
-                .snippets
-                .hydrate(&styled, &snippet_table, self.clock.as_ref());
+            let hydrated = self.snippets.hydrate_with_context(
+                &styled,
+                &snippet_table,
+                self.clock.as_ref(),
+                &snippet_template_ctx,
+            );
             let final_text = if profile == AppProfile::Terminal {
                 apply_post_rules(profile, hydrated.as_str())
             } else {
@@ -451,6 +473,7 @@ impl DictationPipeline {
             raw_asr_sanitized: sanitized_raw,
             post_sentinel_asr,
             snippet_table,
+            snippet_template_ctx,
             selected_text: ctx
                 .selected_text
                 .as_ref()
@@ -515,9 +538,12 @@ impl DictationPipeline {
         // snippet payloads (e.g. multi-line signatures or URLs) stay exact, while Terminal ALWAYS
         // re-strips newlines.
         let ruled = apply_style_preset(turn.style_preset, turn.profile, verified_text.as_str());
-        let hydrated = self
-            .snippets
-            .hydrate(&ruled, &turn.snippet_table, self.clock.as_ref());
+        let hydrated = self.snippets.hydrate_with_context(
+            &ruled,
+            &turn.snippet_table,
+            self.clock.as_ref(),
+            &turn.snippet_template_ctx,
+        );
         let final_text = if turn.profile == AppProfile::Terminal {
             apply_post_rules(turn.profile, hydrated.as_str())
         } else {

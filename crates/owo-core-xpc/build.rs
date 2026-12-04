@@ -26,6 +26,7 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=owo_xpc_bridge");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 }
 
 fn compile_object(src: &Path, obj: &Path, sdk_path: &str) {

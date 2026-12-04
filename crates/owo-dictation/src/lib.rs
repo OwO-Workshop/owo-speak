@@ -32,8 +32,10 @@ pub mod progressive;
 pub mod prompt;
 /// Two-phase `aho-corasick` Sentinel Snippets with bounded template hydration.
 pub mod snippets;
+/// Pure deterministic voice-command parser and undo-strategy sizing.
+pub mod voice_commands;
 
-pub use code_format::format_code_mode;
+pub use code_format::{BUILTIN_SLASH_COMMANDS, format_code_mode, format_code_mode_with_commands};
 pub use dict_learn::{
     DICT_CANDIDATE_LEDGER_VERSION, DictCandidateLedger, DictCandidateRecord, LearnedCorrection,
     MAX_CANDIDATE_SPAN_WORDS, MAX_LCS_TOKENS, MAX_LEDGER_CANDIDATES, MIN_LEARN_HYBRID_SCORE,
@@ -57,8 +59,9 @@ pub use pipeline::{
     DictationPipeline, ExecutionPath, FinalizedUtterance, LlmTurn, PipelineConfig, PreparedTurn,
 };
 pub use profiles::{
-    AppProfile, ProfileSignals, ProfileSignalsOwned, apply_post_rules, apply_style_preset,
-    classify_profile, resolve_style_preset, stitch_at_caret,
+    AppProfile, CODING_AGENT_PROCESS_NAMES, ProfileSignals, ProfileSignalsOwned, apply_post_rules,
+    apply_style_preset, classify_profile, classify_profile_with_agent,
+    is_known_coding_agent_process, resolve_style_preset, stitch_at_caret,
 };
 pub use progressive::{
     ProgressiveClauseFormatter, is_cross_clause_repair, join_dedup_clauses,
@@ -71,6 +74,10 @@ pub use prompt::{
     strip_chatml_and_think_tokens, strip_invisible_and_control,
 };
 pub use snippets::{
-    Clock, FixedClock, SnippetEngine, SnippetHydrationTable, SnippetPrePass, SystemClock,
-    parse_snippets_toml,
+    Clock, FixedClock, SnippetEngine, SnippetHydrationTable, SnippetPrePass,
+    SnippetTemplateContext, SystemClock, parse_snippets_toml,
+};
+pub use voice_commands::{
+    MAX_TERMINAL_BACKSPACE_UNDO_CHARS, UndoStrategy, VoiceCommand, parse_voice_command,
+    select_undo_strategy,
 };

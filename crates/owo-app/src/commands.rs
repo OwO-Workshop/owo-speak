@@ -14,9 +14,9 @@ use owo_asr::{
 };
 use owo_audio::{EnergySpectralVad, HostTimeBase, TARGET_SAMPLE_RATE_HZ, TransportType};
 use owo_core::{
-    AppContext, CleanupProvider, KeyProvider, KeychainKeyProvider, PRIVATE_DIR_MODE,
-    PRIVATE_FILE_MODE, SnippetEntry, SpeakConfig, ToneProfile, atomic_write_private,
-    disable_core_dumps, ensure_private_dir, read_bounded_private,
+    AppContext, CleanupProvider, DictionaryEntry, KeyProvider, KeychainKeyProvider,
+    PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, SnippetEntry, SpeakConfig, ToneProfile,
+    atomic_write_private, disable_core_dumps, ensure_private_dir, read_bounded_private,
 };
 use owo_core_xpc::{
     CoreEngine, CoreRequest, CoreResponse, CoreTransport, InProcessCoreTransport,
@@ -43,9 +43,10 @@ use owo_meeting::{
     FixtureAudioChunk, FixtureMicSource, FixtureTapSource, MeetingConfig, MeetingSession, TapMode,
 };
 use owo_store::{
-    ControlSocketHandle, ControlSocketServer, SNIPPETS_TOML_FILENAME, StoredTranscript,
-    TranscriptStore, VocabLoadMode, default_app_support_dir, default_control_socket_path,
-    default_transcript_store_dir, default_vocab_config_dir, load_dictionary, load_snippets,
+    ControlSocketHandle, ControlSocketServer, DICTIONARY_TOML_FILENAME, MAX_DICTIONARY_ENTRIES,
+    SNIPPETS_TOML_FILENAME, StoredTranscript, TranscriptStore, VocabLoadMode,
+    default_app_support_dir, default_control_socket_path, default_transcript_store_dir,
+    default_vocab_config_dir, load_dictionary, load_dictionary_toml, load_snippets,
     load_snippets_toml, render_transcript_markdown, validate_non_tmp_dir, validate_transcript_id,
 };
 use serde::{Deserialize, Serialize};
@@ -198,6 +199,13 @@ struct SnippetsTomlFile {
     snippets: Vec<SnippetEntry>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DictionaryTomlFile {
+    #[serde(default)]
+    entries: Vec<DictionaryEntry>,
+}
+
 /// Dispatches any parsed [`CliCommand`] and returns stdout text to display to the user.
 pub fn dispatch_command<K, C>(cmd: CliCommand, env: &mut AppEnv<K, C>) -> AppResult<String>
 where
@@ -234,6 +242,13 @@ where
         CliCommand::SnippetsAdd { trigger, expansion } => {
             run_snippets_add(env, &trigger, &expansion)
         }
+        CliCommand::DictionaryList => run_dictionary_list(env),
+        CliCommand::DictionaryAdd {
+            term,
+            aliases,
+            case_sensitive,
+        } => run_dictionary_add(env, &term, aliases, case_sensitive),
+        CliCommand::DictionaryRemove { term } => run_dictionary_remove(env, &term),
         CliCommand::Eval {
             suite,
             dataset,
@@ -828,6 +843,148 @@ where
         entry.trigger,
         path.display()
     ))
+}
+
+/// Atomically upserts a validated [`DictionaryEntry`] into `dictionary.toml` (`0700` dir, `0600` file).
+pub fn add_dictionary_entry(vocab_dir: &Path, entry: DictionaryEntry) -> AppResult<PathBuf> {
+    entry.validate()?;
+    validate_non_tmp_dir(vocab_dir)?;
+    let canonical_dir = ensure_private_dir(vocab_dir)?;
+    let mut entries = load_dictionary_toml(&canonical_dir)?;
+    if let Some(existing) = entries
+        .iter_mut()
+        .find(|e| e.canonical.eq_ignore_ascii_case(&entry.canonical))
+    {
+        existing.canonical.clone_from(&entry.canonical);
+        existing
+            .phonetic_aliases
+            .clone_from(&entry.phonetic_aliases);
+        existing.case_sensitive = entry.case_sensitive;
+    } else {
+        entries.push(entry);
+    }
+    if entries.len() > MAX_DICTIONARY_ENTRIES {
+        return Err(owo_store::StoreError::LimitExceeded {
+            field: "dictionary.entries",
+            actual: entries.len(),
+            max: MAX_DICTIONARY_ENTRIES,
+        }
+        .into());
+    }
+    let doc = DictionaryTomlFile { entries };
+    let serialized =
+        Zeroizing::new(
+            toml::to_string_pretty(&doc).map_err(|err| AppError::Config {
+                context: DICTIONARY_TOML_FILENAME,
+                message: err.to_string(),
+            })?,
+        );
+    let path = atomic_write_private(
+        &canonical_dir,
+        DICTIONARY_TOML_FILENAME,
+        serialized.as_bytes(),
+    )?;
+    Ok(path)
+}
+
+/// Atomically removes a term (case-insensitive match) from `dictionary.toml` (`0600`),
+/// returning `true` when an entry was removed.
+pub fn remove_dictionary_entry(vocab_dir: &Path, term: &str) -> AppResult<bool> {
+    let target = term.trim();
+    if target.is_empty() {
+        return Err(AppError::CliUsage {
+            message: "dictionary term must not be empty".to_owned(),
+        });
+    }
+    validate_non_tmp_dir(vocab_dir)?;
+    let entries = load_dictionary_toml(vocab_dir)?;
+    let before = entries.len();
+    let remaining: Vec<DictionaryEntry> = entries
+        .into_iter()
+        .filter(|e| !e.canonical.eq_ignore_ascii_case(target))
+        .collect();
+    if remaining.len() == before {
+        return Ok(false);
+    }
+    let canonical_dir = ensure_private_dir(vocab_dir)?;
+    let doc = DictionaryTomlFile { entries: remaining };
+    let serialized =
+        Zeroizing::new(
+            toml::to_string_pretty(&doc).map_err(|err| AppError::Config {
+                context: DICTIONARY_TOML_FILENAME,
+                message: err.to_string(),
+            })?,
+        );
+    let _ = atomic_write_private(
+        &canonical_dir,
+        DICTIONARY_TOML_FILENAME,
+        serialized.as_bytes(),
+    )?;
+    Ok(true)
+}
+
+fn run_dictionary_list<K, C>(env: &AppEnv<K, C>) -> AppResult<String>
+where
+    K: KeyProvider + Clone,
+    C: ClipboardCopier,
+{
+    let entries = load_dictionary_toml(&env.paths.vocab_dir)?;
+    if entries.is_empty() {
+        return Ok("No personal dictionary entries configured.\n".to_owned());
+    }
+    let mut out = String::new();
+    for entry in &entries {
+        if entry.phonetic_aliases.is_empty() {
+            out.push_str(&format!("{}\n", entry.canonical));
+        } else {
+            out.push_str(&format!(
+                "{} (aliases: {})\n",
+                entry.canonical,
+                entry.phonetic_aliases.join(", ")
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn run_dictionary_add<K, C>(
+    env: &AppEnv<K, C>,
+    term: &str,
+    aliases: Vec<String>,
+    case_sensitive: bool,
+) -> AppResult<String>
+where
+    K: KeyProvider + Clone,
+    C: ClipboardCopier,
+{
+    let cleaned_aliases: Vec<String> = aliases
+        .into_iter()
+        .map(|a| a.trim().to_owned())
+        .filter(|a| !a.is_empty())
+        .collect();
+    let entry = DictionaryEntry::new(term.trim().to_owned(), cleaned_aliases, case_sensitive)?;
+    let path = add_dictionary_entry(&env.paths.vocab_dir, entry.clone())?;
+    Ok(format!(
+        "Saved dictionary term `{}` to {} (0600)\n",
+        entry.canonical,
+        path.display()
+    ))
+}
+
+fn run_dictionary_remove<K, C>(env: &AppEnv<K, C>, term: &str) -> AppResult<String>
+where
+    K: KeyProvider + Clone,
+    C: ClipboardCopier,
+{
+    let removed = remove_dictionary_entry(&env.paths.vocab_dir, term)?;
+    if removed {
+        Ok(format!(
+            "Removed dictionary term `{}` from dictionary.toml (0600)\n",
+            term.trim()
+        ))
+    } else {
+        Ok(format!("Dictionary term `{}` not found.\n", term.trim()))
+    }
 }
 
 /// Detailed outcome from a live `DictationPipeline + LiveCleanupBackend` evaluation run.

@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,14 +37,16 @@ use owo_audio::{
     PreRollSnapshot, RouteHandlingOutcome, TARGET_SAMPLE_RATE_HZ, VadAudioFrame, VadEngine,
 };
 use owo_core::{
-    AppContext, DictionaryEntry, FeedbackSettings, KeychainKeyProvider, SpeakConfig, ToneProfile,
-    disable_core_dumps,
+    AppContext, DictionaryEntry, FeedbackSettings, KeychainKeyProvider, MAX_CONTEXT_CHARS,
+    SpeakConfig, ToneProfile, disable_core_dumps,
 };
 use owo_core_xpc::{
     CoreEngine, LiveCleanupBackend, OWO_CORE_XPC_SERVICE_ID, resolve_live_cleanup_backend,
 };
 use owo_dictation::{
-    ProfileSignalsOwned, ProgressiveClauseFormatter, extract_dictionary_candidates, stitch_at_caret,
+    AppProfile, ProfileSignalsOwned, ProgressiveClauseFormatter, UndoStrategy, VoiceCommand,
+    classify_profile_with_agent, extract_dictionary_candidates, parse_voice_command,
+    select_undo_strategy, stitch_at_caret,
 };
 use owo_llm::{LifecycleConfig, RamState};
 use owo_macos::{
@@ -55,11 +58,11 @@ use owo_macos::{
     MenuBarAction, MenuBarPaths, MenuBarState, MetalWaveformRenderer, MicrophoneTccStatus,
     NativeMenuBarController, OwOPillWindow, PasteboardBackend, PostPasteEditWatcher, RawTapEvent,
     RealAxEditProbeBackend, RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend,
-    RealKeyEventBackend, RealPasteboardBackend, Rect, RepoSymbol, ScreenGeometry,
+    RealKeyEventBackend, RealPasteboardBackend, Rect, RepoContext, RepoSymbol, ScreenGeometry,
     SharedMeterBuffer, SystemSettingsPane, TccPermissionsState, TextInjector, ThemePaths,
     ThemeWatcher, ThreadSleeper, TransientMarkers, TriggerKey, accessibility_status,
     active_screen_geometry, check_fn_conflict, configure_accessory_activation_policy,
-    open_system_settings_pane, request_accessibility_trust_prompt,
+    is_terminal_bundle, open_system_settings_pane, request_accessibility_trust_prompt,
 };
 use owo_meeting::{
     CoreAudioProcessTap, MeetingConfig, MeetingError, MeetingEvent, MeetingResult, MeetingSession,
@@ -72,10 +75,11 @@ use owo_store::{
     SNIPPETS_ENCRYPTED_FILENAME, SaveTraceOutcome, StageLatenciesMs, TranscriptStore,
     VocabLoadMode, load_dictionary,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::commands::{
-    AppPaths, build_dictation_pipeline_with_config, load_speak_config, save_speak_config,
+    AppPaths, add_dictionary_entry, build_dictation_pipeline_with_config, load_speak_config,
+    save_speak_config,
 };
 use crate::error::{AppError, AppResult};
 use crate::transcript_window::{
@@ -113,6 +117,92 @@ const USER_COPY_MARKERS: TransientMarkers = TransientMarkers {
 #[must_use]
 pub const fn should_register_flag_hotkey(feedback_enabled: bool) -> bool {
     feedback_enabled
+}
+
+/// Redaction sentinel emitted by `Debug` on sensitive runtime buffers.
+const REDACTED: &str = "[REDACTED]";
+
+/// Tracks the most recent text injected into a target application so `"scratch that"`,
+/// `"undo last dictation"`, and no-selection Command Mode (`Fn+Cmd` / `"rephrase that: ..."`)
+/// can undo and rewrite the last utterance deterministically.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LastInjection {
+    /// Exact text injected into the target application (zeroized on drop).
+    pub text: String,
+    /// Character count of the injected text (used to select terminal Backspace vs `Cmd+Z`).
+    pub char_count: usize,
+    /// Frontmost target application bundle identifier at injection time.
+    pub bundle_id: String,
+    /// Frontmost target application PID at injection time.
+    pub pid: i32,
+    /// Whether the target application was a terminal emulator.
+    pub is_terminal: bool,
+    /// Unix epoch timestamp in milliseconds when the injection succeeded.
+    pub injected_at_unix_ms: u64,
+}
+
+impl LastInjection {
+    /// Constructs a [`LastInjection`] record from injected text and target focus metadata.
+    #[must_use]
+    pub fn new(text: String, bundle_id: String, pid: i32, injected_at_unix_ms: u64) -> Self {
+        let char_count = text.chars().count();
+        let is_terminal = is_terminal_bundle(&bundle_id);
+        Self {
+            text,
+            char_count,
+            bundle_id,
+            pid,
+            is_terminal,
+            injected_at_unix_ms,
+        }
+    }
+
+    /// Selects the deterministic undo strategy (`TerminalBackspace` for `<= 240` chars inside a
+    /// terminal, otherwise layout-aware `CmdZ`).
+    #[must_use]
+    pub const fn undo_strategy(&self) -> UndoStrategy {
+        select_undo_strategy(self.is_terminal, self.char_count)
+    }
+}
+
+impl fmt::Debug for LastInjection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LastInjection")
+            .field("text", &REDACTED)
+            .field("char_count", &self.char_count)
+            .field("bundle_id", &self.bundle_id)
+            .field("pid", &self.pid)
+            .field("is_terminal", &self.is_terminal)
+            .field("injected_at_unix_ms", &self.injected_at_unix_ms)
+            .finish()
+    }
+}
+
+impl Drop for LastInjection {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+/// Resolves whether a dictation turn should enter no-selection Command Mode targeting
+/// `last_injection` (either via `Fn+Cmd` with empty selection, or via `"rephrase that: ..."`).
+///
+/// Returns `(effective_instruction, last_injection)` when rewriting `LastInjection`.
+#[must_use]
+pub fn resolve_no_selection_command_target(
+    raw_text: &str,
+    command_mode: bool,
+    has_selected_text: bool,
+    last_injection: Option<&LastInjection>,
+) -> Option<(String, LastInjection)> {
+    let last = last_injection?;
+    if let Some(VoiceCommand::RephraseLast { instruction }) = parse_voice_command(raw_text) {
+        return Some((instruction, last.clone()));
+    }
+    if command_mode && !has_selected_text && !raw_text.trim().is_empty() {
+        return Some((raw_text.trim().to_owned(), last.clone()));
+    }
+    None
 }
 
 /// Recovery action when TOCTOU focus verification detects a focus delta at paste time.
@@ -2100,6 +2190,7 @@ struct PersistentWorkerState {
     cached_asr: Option<SharedAsrBackend>,
     warm_audio: Option<WarmAudioPipeline>,
     backend_status: RuntimeBackendStatus,
+    last_injection: Option<LastInjection>,
     last_activity: Instant,
     lifecycle: LifecycleConfig,
 }
@@ -2157,6 +2248,7 @@ impl PersistentWorkerState {
             cached_asr,
             warm_audio,
             backend_status,
+            last_injection: None,
             last_activity: Instant::now(),
             lifecycle: LifecycleConfig::default(),
         }
@@ -2409,6 +2501,104 @@ pub fn build_hotword_hints(
         push_entry(&sym.canonical, &sym.spoken_aliases, &mut seen, &mut entries);
     }
     for filename in filenames {
+        push_entry(filename, &[], &mut seen, &mut entries);
+    }
+
+    if entries.is_empty() {
+        None
+    } else {
+        HotwordHints::new(entries).ok()
+    }
+}
+
+/// Builds priority-ranked bounded [`HotwordHints`] (`<= MAX_LIVE_HOTWORDS`) using full live
+/// [`RepoContext`] intelligence while preserving dictionary `phonetic_aliases` and symbol
+/// `spoken_aliases`:
+/// 1. Personal dictionary entries (`phonetic_aliases`)
+/// 2. Live repo branch, workspace crates/packages, and repo slash commands
+/// 3. Active/recent declaration symbols (`spoken_aliases`)
+/// 4. Repository filenames
+#[must_use]
+pub fn build_hotword_hints_with_repo(
+    dictionary_entries: &[DictionaryEntry],
+    repo: Option<&RepoContext>,
+) -> Option<HotwordHints> {
+    let Some(repo_ctx) = repo else {
+        return build_hotword_hints(dictionary_entries, &[], &[]);
+    };
+
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::new();
+
+    let push_entry = |term: &str,
+                      raw_aliases: &[String],
+                      seen: &mut BTreeSet<String>,
+                      entries: &mut Vec<HotwordEntry>| {
+        if entries.len() >= MAX_LIVE_HOTWORDS {
+            return;
+        }
+        let trimmed = term.trim();
+        if trimmed.len() < 2 || trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+            return;
+        }
+        let canon_lower = trimmed.to_ascii_lowercase();
+        if !seen.insert(canon_lower.clone()) {
+            return;
+        }
+        let mut alias_seen = BTreeSet::new();
+        alias_seen.insert(canon_lower);
+        let mut bounded_aliases = Vec::new();
+        for alias in raw_aliases {
+            if bounded_aliases.len() >= MAX_HOTWORD_ALIASES {
+                break;
+            }
+            let clean = alias.trim();
+            if clean.len() < 2 || clean.len() > 64 || clean.chars().any(char::is_control) {
+                continue;
+            }
+            if alias_seen.insert(clean.to_ascii_lowercase()) {
+                bounded_aliases.push(clean.to_owned());
+            }
+        }
+        if let Ok(entry) = HotwordEntry::new(trimmed.to_owned(), bounded_aliases) {
+            entries.push(entry);
+        }
+    };
+
+    // Tier 1: Personal dictionary entries with phonetic aliases.
+    for entry in dictionary_entries {
+        push_entry(
+            &entry.canonical,
+            &entry.phonetic_aliases,
+            &mut seen,
+            &mut entries,
+        );
+    }
+
+    // Tier 2: Live repo branch, workspace packages/crates, and repo slash commands.
+    if let Some(branch) = repo_ctx.git_branch.as_deref() {
+        push_entry(branch, &[], &mut seen, &mut entries);
+        for part in branch.split(['/', '-', '_']) {
+            if part.len() >= 3 && !part.bytes().all(|b| b.is_ascii_digit()) {
+                push_entry(part, &[], &mut seen, &mut entries);
+            }
+        }
+    }
+    for pkg in &repo_ctx.workspace_packages {
+        push_entry(pkg, &[], &mut seen, &mut entries);
+    }
+    for cmd in &repo_ctx.slash_commands {
+        push_entry(&format!("/{cmd}"), &[], &mut seen, &mut entries);
+        push_entry(cmd, &[], &mut seen, &mut entries);
+    }
+
+    // Tier 3: Active/recent declaration symbols with de-compounded spoken aliases.
+    for sym in &repo_ctx.symbols {
+        push_entry(&sym.canonical, &sym.spoken_aliases, &mut seen, &mut entries);
+    }
+
+    // Tier 4: Repository filenames fill remaining slots up to `MAX_LIVE_HOTWORDS`.
+    for filename in &repo_ctx.filenames {
         push_entry(filename, &[], &mut seen, &mut entries);
     }
 
@@ -2844,11 +3034,18 @@ fn begin_live_dictation(
             is_secure_field: false,
         });
 
-    let mut code_symbols: Vec<String> = Vec::new();
-    if let Some(repo) = extracted_context
+    let repo_ref = extracted_context
         .as_ref()
-        .and_then(|ctx| ctx.repo_context.as_ref())
-    {
+        .and_then(|ctx| ctx.repo_context.as_ref());
+
+    let mut code_symbols: Vec<String> = Vec::new();
+    if let Some(repo) = repo_ref {
+        for cmd in &repo.slash_commands {
+            code_symbols.push(format!("/{cmd}"));
+        }
+        for pkg in &repo.workspace_packages {
+            code_symbols.push(pkg.clone());
+        }
         for sym in &repo.symbols {
             code_symbols.push(sym.canonical.clone());
         }
@@ -2863,6 +3060,13 @@ fn begin_live_dictation(
             browser_host: ctx.browser_host.clone(),
             ax_subrole: ctx.subrole.clone(),
             ax_placeholder: ctx.placeholder.as_ref().map(|p| p.expose().to_owned()),
+            coding_agent_process: ctx.active_coding_agent.clone(),
+            repo_branch: ctx.repo_context.as_ref().and_then(|r| r.git_branch.clone()),
+            repo_name: ctx.repo_context.as_ref().and_then(|r| r.repo_name.clone()),
+            active_file: ctx
+                .repo_context
+                .as_ref()
+                .and_then(|r| r.active_file.clone()),
         })
         .unwrap_or_default();
     let cursor_before = extracted_context
@@ -2885,19 +3089,9 @@ fn begin_live_dictation(
         }
     };
 
-    let (repo_symbols, repo_filenames): (&[RepoSymbol], &[String]) = extracted_context
-        .as_ref()
-        .and_then(|ctx| ctx.repo_context.as_ref())
-        .map_or((&[], &[]), |repo| {
-            (repo.symbols.as_slice(), repo.filenames.as_slice())
-        });
     let progressive_cfg = build_progressive_config(
         worker_state.speak_config.dictation.vad_pause_ms,
-        build_hotword_hints(
-            &worker_state.dictionary_entries,
-            repo_symbols,
-            repo_filenames,
-        ),
+        build_hotword_hints_with_repo(&worker_state.dictionary_entries, repo_ref),
     );
     let mut asr_session = match ProgressiveAsrSession::start(Box::new(shared_asr), progressive_cfg)
     {
@@ -3009,6 +3203,46 @@ fn finish_live_dictation(
         return WorkerEvent::DictationEmpty { session_id };
     }
 
+    let focus = run
+        .extracted_context
+        .as_ref()
+        .map(|ctx| ctx.focus_snapshot.clone())
+        .or(run.fallback_focus.clone())
+        .or_else(|| {
+            RealFocusProbeBackend
+                .probe_security_and_focus()
+                .ok()
+                .map(|live| live.focus)
+        });
+
+    // Deterministic standalone voice commands (`"scratch that"`, `"undo last dictation"`,
+    // `"teach this word"`, `"teach word X"`) run locally without invoking an LLM or pasting.
+    match parse_voice_command(&raw_text) {
+        Some(VoiceCommand::UndoLastDictation) => {
+            return handle_voice_undo(session_id, worker_state, focus.as_ref());
+        }
+        Some(VoiceCommand::TeachSelection) => {
+            let selected = run
+                .app_context
+                .selected_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            return match selected {
+                Some(term) => handle_voice_teach_word(session_id, &term, worker_state, paths),
+                None => WorkerEvent::DictationAborted {
+                    session_id,
+                    reason: "no selected text to teach".to_owned(),
+                },
+            };
+        }
+        Some(VoiceCommand::TeachWord { term }) => {
+            return handle_voice_teach_word(session_id, &term, worker_state, paths);
+        }
+        Some(VoiceCommand::RephraseLast { .. }) | None => {}
+    }
+
     if worker_state.engine.is_none() {
         let (engine, cleanup_label, lora_adapter, cleanup_fallback_reason) =
             build_persistent_engine(
@@ -3030,6 +3264,31 @@ fn finish_live_dictation(
 
     let record_id = format!("dict-{}", run.started_unix_ms);
 
+    // No-selection Command Mode (`Fn+Cmd` without selection or `"rephrase that: ..."`) targets
+    // `LastInjection` automatically (Undo + re-paste).
+    let has_selection = run
+        .app_context
+        .selected_text
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let mut effective_app_context = run.app_context.clone();
+    let mut effective_command_mode = run.command_mode;
+    let mut effective_raw_text = raw_text.clone();
+    let mut undo_before_reinject: Option<LastInjection> = None;
+
+    if let Some((instruction, last)) = resolve_no_selection_command_target(
+        &raw_text,
+        run.command_mode,
+        has_selection,
+        worker_state.last_injection.as_ref(),
+    ) {
+        let capped_last: String = last.text.chars().take(MAX_CONTEXT_CHARS).collect();
+        effective_app_context.selected_text = Some(capped_last);
+        effective_command_mode = true;
+        effective_raw_text = instruction;
+        undo_before_reinject = Some(last);
+    }
+
     let s3_started = Instant::now();
     let (
         final_text,
@@ -3039,26 +3298,28 @@ fn finish_live_dictation(
         guard_violations,
         used_snippet_hydration,
     ) = if should_use_progressive_tail_finalize(
-        run.command_mode,
+        effective_command_mode,
         run.progressive_enabled,
         run.clause_formatter.ingested_count(),
-        &raw_text,
+        &effective_raw_text,
     ) {
-        let app_ctx = &run.app_context;
+        let app_ctx = &effective_app_context;
         let signals = &run.profile_signals;
         let symbols = &run.code_symbols;
-        let combined = run.clause_formatter.finalize_tail(&raw_text, |tail| {
-            format_clause_with_engine(
-                Some(engine),
-                session_id,
-                u64::MAX,
-                tail,
-                app_ctx,
-                signals,
-                symbols,
-                &mut run.clause_trace_accum,
-            )
-        });
+        let combined = run
+            .clause_formatter
+            .finalize_tail(&effective_raw_text, |tail| {
+                format_clause_with_engine(
+                    Some(engine),
+                    session_id,
+                    u64::MAX,
+                    tail,
+                    app_ctx,
+                    signals,
+                    symbols,
+                    &mut run.clause_trace_accum,
+                )
+            });
         let stitched = if run.cursor_before.is_some() || run.cursor_after.is_some() {
             stitch_at_caret(
                 &combined,
@@ -3071,7 +3332,7 @@ fn finish_live_dictation(
         let trimmed = stitched.trim().to_owned();
         if !trimmed.is_empty()
             && let Err(err) =
-                engine.save_preformatted_dictation(&record_id, &trimmed, &run.app_context)
+                engine.save_preformatted_dictation(&record_id, &trimmed, &effective_app_context)
         {
             return WorkerEvent::DictationFailed {
                 session_id,
@@ -3092,13 +3353,13 @@ fn finish_live_dictation(
     } else {
         match engine.run_dictation_text_with_context(
             &record_id,
-            &raw_text,
-            &run.app_context,
+            &effective_raw_text,
+            &effective_app_context,
             &run.profile_signals,
             run.cursor_before.as_deref(),
             run.cursor_after.as_deref(),
             &run.code_symbols,
-            run.command_mode,
+            effective_command_mode,
             true,
         ) {
             Ok(reply) => (
@@ -3122,6 +3383,14 @@ fn finish_live_dictation(
         return WorkerEvent::DictationEmpty { session_id };
     }
 
+    let active_profile = classify_profile_with_agent(
+        &effective_app_context.bundle_id,
+        run.profile_signals.browser_host.as_deref(),
+        run.profile_signals.ax_subrole.as_deref(),
+        run.profile_signals.ax_placeholder.as_deref(),
+        run.profile_signals.coding_agent_process.as_deref(),
+    );
+
     // shortcut: keep dictated text on clipboard by default during live testing so Cmd+V always works
     // alongside cursor paste; restore prior clipboard when OWO_SPEAK_RESTORE_CLIPBOARD=1 or preferences toggle is set.
     let keep_on_clipboard =
@@ -3129,6 +3398,11 @@ fn finish_live_dictation(
     let injection_cfg = InjectionConfig {
         restore_clipboard: !keep_on_clipboard,
         modifier_settle_ms: 35,
+        terminal_multiline_shift_return: active_profile == AppProfile::AgentPrompt
+            && worker_state
+                .speak_config
+                .dictation
+                .agent_multiline_shift_return,
         ..InjectionConfig::default()
     };
 
@@ -3139,6 +3413,7 @@ fn finish_live_dictation(
         .extracted_context
         .as_ref()
         .and_then(|ctx| ctx.subrole.clone());
+    let mut injected_target: Option<(String, i32)> = None;
 
     let s4_started = Instant::now();
     if let Ok(mut injector) = TextInjector::new(
@@ -3149,19 +3424,11 @@ fn finish_live_dictation(
         ThreadSleeper,
         injection_cfg,
     ) {
-        let focus = run
-            .extracted_context
-            .as_ref()
-            .map(|ctx| ctx.focus_snapshot.clone())
-            .or(run.fallback_focus)
-            .or_else(|| {
-                RealFocusProbeBackend
-                    .probe_security_and_focus()
-                    .ok()
-                    .map(|live| live.focus)
-            });
         if let Some(focus) = focus {
             resolved_focus = Some(focus.clone());
+            if let Some(ref prev) = undo_before_reinject {
+                let _ = injector.undo_last_injection(prev.is_terminal, prev.char_count, &focus);
+            }
             match injector.inject(&final_text, &focus) {
                 Ok(InjectionResult::Aborted(abort)) => {
                     return WorkerEvent::DictationAborted {
@@ -3171,6 +3438,7 @@ fn finish_live_dictation(
                 }
                 Ok(InjectionResult::InsertedDirectAx) => {
                     injection_outcome = InjectionOutcomeKind::InsertedDirectAx;
+                    injected_target = Some((focus.bundle_id.clone(), focus.pid));
                     if keep_on_clipboard {
                         let mut pb = RealPasteboardBackend;
                         let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
@@ -3181,10 +3449,12 @@ fn finish_live_dictation(
                 }
                 Ok(InjectionResult::PastedAndRestored) => {
                     injection_outcome = InjectionOutcomeKind::PastedAndRestored;
+                    injected_target = Some((focus.bundle_id.clone(), focus.pid));
                     delivery = "Pasted at cursor (Cmd+V, clipboard restored)".to_owned();
                 }
                 Ok(InjectionResult::PastedWithoutRestore { .. }) => {
                     injection_outcome = InjectionOutcomeKind::PastedWithoutRestore;
+                    injected_target = Some((focus.bundle_id.clone(), focus.pid));
                     if keep_on_clipboard {
                         let mut pb = RealPasteboardBackend;
                         let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
@@ -3193,6 +3463,7 @@ fn finish_live_dictation(
                 }
                 Ok(InjectionResult::TypedUnicodeChunks { .. }) => {
                     injection_outcome = InjectionOutcomeKind::TypedUnicodeChunks;
+                    injected_target = Some((focus.bundle_id.clone(), focus.pid));
                     if keep_on_clipboard {
                         let mut pb = RealPasteboardBackend;
                         let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
@@ -3208,6 +3479,13 @@ fn finish_live_dictation(
                         FocusMismatchRecovery::RetrySameApp => {
                             if let Ok(live) = RealFocusProbeBackend.probe_security_and_focus() {
                                 resolved_focus = Some(live.focus.clone());
+                                if let Some(ref prev) = undo_before_reinject {
+                                    let _ = injector.undo_last_injection(
+                                        prev.is_terminal,
+                                        prev.char_count,
+                                        &live.focus,
+                                    );
+                                }
                                 match injector.inject(&final_text, &live.focus) {
                                     Ok(InjectionResult::Aborted(abort)) => {
                                         return WorkerEvent::DictationAborted {
@@ -3256,6 +3534,8 @@ fn finish_live_dictation(
                                             }
                                             _ => InjectionOutcomeKind::NothingToInject,
                                         };
+                                        injected_target =
+                                            Some((live.focus.bundle_id.clone(), live.focus.pid));
                                         if keep_on_clipboard {
                                             let mut pb = RealPasteboardBackend;
                                             let _ = pb.write_transient_string(
@@ -3361,11 +3641,117 @@ fn finish_live_dictation(
         })));
     }
 
+    if let Some((bundle_id, pid)) = injected_target {
+        worker_state.last_injection = Some(LastInjection::new(
+            final_text.clone(),
+            bundle_id,
+            pid,
+            now_unix_ms(),
+        ));
+    }
+
     WorkerEvent::DictationCommitted {
         session_id,
         record_id: Some(record_id),
         clean_text: final_text,
         delivery,
+    }
+}
+
+fn handle_voice_undo(
+    session_id: u64,
+    worker_state: &mut PersistentWorkerState,
+    focus: Option<&FocusSnapshot>,
+) -> WorkerEvent {
+    let Some(last) = worker_state.last_injection.take() else {
+        return WorkerEvent::DictationEmpty { session_id };
+    };
+    let Some(focus) = focus else {
+        return WorkerEvent::DictationAborted {
+            session_id,
+            reason: "no focused window for undo".to_owned(),
+        };
+    };
+    let injection_cfg = InjectionConfig {
+        modifier_settle_ms: 35,
+        ..InjectionConfig::default()
+    };
+    let Ok(mut injector) = TextInjector::new(
+        RealPasteboardBackend,
+        RealKeyEventBackend,
+        RealDirectAxBackend,
+        RealFocusProbeBackend,
+        ThreadSleeper,
+        injection_cfg,
+    ) else {
+        return WorkerEvent::DictationFailed {
+            session_id,
+            reason: "text injector unavailable for undo".to_owned(),
+        };
+    };
+
+    let strategy = last.undo_strategy();
+    match injector.undo_last_injection(last.is_terminal, last.char_count, focus) {
+        Ok(InjectionResult::Aborted(abort)) => WorkerEvent::DictationAborted {
+            session_id,
+            reason: format!("undo aborted: {abort:?}"),
+        },
+        Ok(InjectionResult::FocusChanged(_)) => WorkerEvent::DictationAborted {
+            session_id,
+            reason: "undo aborted: focus changed".to_owned(),
+        },
+        Ok(_) => {
+            let delivery = match strategy {
+                UndoStrategy::TerminalBackspace { count } => {
+                    format!("Undid last dictation ({count} backspaces)")
+                }
+                UndoStrategy::CmdZ => "Undid last dictation (Cmd+Z)".to_owned(),
+            };
+            WorkerEvent::DictationCommitted {
+                session_id,
+                record_id: None,
+                clean_text: String::new(),
+                delivery,
+            }
+        }
+        Err(err) => WorkerEvent::DictationFailed {
+            session_id,
+            reason: format!("undo failed: {err}"),
+        },
+    }
+}
+
+fn handle_voice_teach_word(
+    session_id: u64,
+    raw_term: &str,
+    worker_state: &mut PersistentWorkerState,
+    paths: &AppPaths,
+) -> WorkerEvent {
+    let trimmed = raw_term.trim();
+    let entry = match DictionaryEntry::new(trimmed.to_owned(), Vec::new(), true) {
+        Ok(entry) => entry,
+        Err(err) => {
+            return WorkerEvent::DictationFailed {
+                session_id,
+                reason: format!("invalid dictionary word: {err}"),
+            };
+        }
+    };
+    match add_dictionary_entry(&paths.vocab_dir, entry.clone()) {
+        Ok(_) => {
+            worker_state.vocab_stamp = VocabMtimeStamp::default();
+            worker_state.refresh_if_changed(paths);
+            WorkerEvent::DictationCommitted {
+                session_id,
+                record_id: None,
+                clean_text: entry.canonical.clone(),
+                delivery: format!("Taught `{}` to personal dictionary (0600)", entry.canonical),
+            }
+        }
+        Err(err) => WorkerEvent::DictationFailed {
+            session_id,
+            reason: format!("failed to save dictionary word: {err}"),
+        },
     }
 }
 

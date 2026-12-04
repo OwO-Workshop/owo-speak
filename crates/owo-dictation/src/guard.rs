@@ -721,8 +721,11 @@ fn check_layer1_preamble_refusal_and_fences(
         }
     }
 
-    if (candidate.contains("```") || prefix_before_envelope.contains("```"))
-        && !raw_asr.contains("```")
+    let spoken_code_block_requested = raw_lower.contains("code block")
+        || (is_command_mode
+            && (raw_lower.contains("codeblock") || raw_lower.contains("fenced code")));
+    if prefix_before_envelope.contains("```")
+        || (candidate.contains("```") && !raw_asr.contains("```") && !spoken_code_block_requested)
     {
         push_unique(violations, GuardViolation::UnexpectedCodeFence);
     }
@@ -1008,15 +1011,24 @@ fn check_layer4_novel_high_risk_entities(
             break;
         }
     }
+    let spoken_code_block_requested = raw_lower.contains("code block")
+        || (input.is_command_mode
+            && (raw_lower.contains("codeblock") || raw_lower.contains("fenced code")));
     if candidate.contains('`') && !present_in_trusted("`") {
         // In Terminal profile, ANY ungrounded backtick pair is blocked (shell command substitution).
-        // In non-Terminal profiles (`IdeCode`, `NotesDocs`, etc.), allow inline code backticks
-        // ONLY when every backticked span is a single grounded identifier with zero whitespace or
-        // shell metacharacters.
-        if candidate.matches('`').count() >= 2
+        // In non-Terminal profiles (`IdeCode`, `AgentPrompt`, `NotesDocs`, etc.), allow triple-backtick
+        // code fences when `"code block"` was explicitly spoken, or inline code backticks when every
+        // backticked span is a single grounded identifier with zero whitespace or shell metacharacters.
+        let non_fence_candidate =
+            if input.profile != AppProfile::Terminal && spoken_code_block_requested {
+                candidate.replace("```", "")
+            } else {
+                candidate.to_owned()
+            };
+        if non_fence_candidate.matches('`').count() >= 2
             && (input.profile == AppProfile::Terminal
                 || !all_inline_backticks_are_safe_grounded_identifiers(
-                    candidate,
+                    &non_fence_candidate,
                     raw_lower,
                     input.active_candidates,
                 ))

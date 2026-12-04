@@ -236,6 +236,9 @@ pub struct DictationSettings {
     pub cleanup_provider: CleanupProvider,
     /// Whether completed pause clauses are formatted progressively on the fly while dictating.
     pub progressive_pause_cleanup: bool,
+    /// Opt-in flag enabling `Shift+Return` multiline TUI paste for `AgentPrompt` inside terminals
+    /// (fail-closed `false`; raw `\n` is never placed onto a terminal clipboard).
+    pub agent_multiline_shift_return: bool,
 }
 
 impl Default for DictationSettings {
@@ -248,6 +251,7 @@ impl Default for DictationSettings {
             cleanup_level: CleanupLevel::Medium,
             cleanup_provider: CleanupProvider::Auto,
             progressive_pause_cleanup: true,
+            agent_multiline_shift_return: false,
         }
     }
 }

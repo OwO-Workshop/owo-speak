@@ -1237,6 +1237,7 @@ struct MockPasteboard {
     read_count: usize,
     write_count: usize,
     restore_count: usize,
+    written_texts: Vec<String>,
 }
 
 impl MockPasteboard {
@@ -1262,6 +1263,7 @@ impl MockPasteboard {
             read_count: 0,
             write_count: 0,
             restore_count: 0,
+            written_texts: Vec::new(),
         }
     }
 }
@@ -1300,6 +1302,7 @@ impl PasteboardBackend for MockPasteboard {
         markers: TransientMarkers,
     ) -> MacOsResult<isize> {
         self.write_count += 1;
+        self.written_texts.push(text.to_owned());
         self.last_written_markers = Some(markers);
         self.change_count += 1;
         let mut reps = vec![(
@@ -1367,7 +1370,11 @@ impl PasteboardBackend for MockPasteboard {
 #[derive(Debug, Default)]
 struct MockKeyEvents {
     v_keycode: u16,
+    z_keycode: u16,
     posted_cmd_v_keycodes: Vec<u16>,
+    posted_cmd_z_keycodes: Vec<u16>,
+    posted_backspace_counts: Vec<usize>,
+    posted_shift_return_count: usize,
     posted_unicode_chunks: Vec<Vec<u16>>,
 }
 
@@ -1376,8 +1383,31 @@ impl KeyEventBackend for MockKeyEvents {
         Ok(self.v_keycode)
     }
 
+    fn resolve_z_keycode(&self) -> MacOsResult<u16> {
+        Ok(if self.z_keycode == 0 {
+            owo_macos::KVK_ANSI_Z
+        } else {
+            self.z_keycode
+        })
+    }
+
     fn post_cmd_v(&mut self, v_keycode: u16, _settle_delay: Duration) -> MacOsResult<()> {
         self.posted_cmd_v_keycodes.push(v_keycode);
+        Ok(())
+    }
+
+    fn post_cmd_z(&mut self, z_keycode: u16, _settle_delay: Duration) -> MacOsResult<()> {
+        self.posted_cmd_z_keycodes.push(z_keycode);
+        Ok(())
+    }
+
+    fn post_backspaces(&mut self, count: usize, _pace_delay: Duration) -> MacOsResult<()> {
+        self.posted_backspace_counts.push(count);
+        Ok(())
+    }
+
+    fn post_shift_return(&mut self, _settle_delay: Duration) -> MacOsResult<()> {
+        self.posted_shift_return_count += 1;
         Ok(())
     }
 
@@ -2203,5 +2233,303 @@ fn crate_never_invokes_screen_recording_window_list_api() -> Result<(), std::io:
             path.display()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_return_undo()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_macos::{
+        ACTIVE_PANE_MAX_AGE_SECS, KVK_ANSI_Z, KVK_DELETE, KVK_RETURN, KVK_SHIFT_LEFT,
+        build_backspace_event_sequence, build_cmd_z_event_sequence,
+        build_shift_return_event_sequence, collect_repo_context, match_coding_agent_process_name,
+        parse_git_head, read_active_pane_beacon,
+    };
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // 1. New Electron/Chromium AI IDE & chat desktop bundle IDs.
+    for bundle in [
+        "dev.antigravity.ide",
+        "com.exafunction.windsurf",
+        "com.anthropic.claudefordesktop",
+        "com.openai.chat",
+    ] {
+        assert!(
+            is_electron_or_chromium_bundle(bundle),
+            "expected `{bundle}` in ELECTRON_CHROMIUM_BUNDLE_IDS"
+        );
+    }
+
+    // 2. Coding-agent process name matching (exact + path basename + non-match for plain shell).
+    for agent in [
+        "claude",
+        "codex",
+        "opencode",
+        "aider",
+        "gemini",
+        "goose",
+        "amp",
+        "antigravity-cli",
+    ] {
+        assert_eq!(match_coding_agent_process_name(agent), Some(agent));
+        assert_eq!(
+            match_coding_agent_process_name(&format!("/usr/local/bin/{agent}")),
+            Some(agent)
+        );
+    }
+    assert_eq!(match_coding_agent_process_name("zsh"), None);
+    assert_eq!(match_coding_agent_process_name("/bin/bash"), None);
+
+    // 3. RepoContext parsing: .git/HEAD ref & detached HEAD, crates/ & packages/, .claude/commands/*.md,
+    //    and 100-term priority-ranked hotword budget.
+    assert_eq!(
+        parse_git_head("ref: refs/heads/const/issue-57-voice-for-agents\n"),
+        Some("const/issue-57-voice-for-agents".to_owned())
+    );
+    assert_eq!(
+        parse_git_head("d088a74a9f31c2e8b40a112233445566778899aa\n"),
+        Some("d088a74a".to_owned())
+    );
+    assert_eq!(parse_git_head(""), None);
+
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("issue-57-macos-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let repo_dir = root.join("demo-repo");
+    fs::create_dir_all(repo_dir.join(".git"))?;
+    fs::write(
+        repo_dir.join(".git").join("HEAD"),
+        "ref: refs/heads/feat/voice-agents\n",
+    )?;
+    fs::create_dir_all(repo_dir.join("crates").join("owo-dictation").join("src"))?;
+    fs::create_dir_all(repo_dir.join("crates").join("owo-macos"))?;
+    fs::create_dir_all(repo_dir.join("packages").join("mux-bridge"))?;
+    fs::create_dir_all(repo_dir.join(".claude").join("commands"))?;
+    fs::write(
+        repo_dir
+            .join(".claude")
+            .join("commands")
+            .join("ship-release.md"),
+        "# ship release\n",
+    )?;
+    fs::write(
+        repo_dir.join(".claude").join("commands").join("audit.md"),
+        "# audit\n",
+    )?;
+    fs::write(
+        repo_dir.join(".claude").join("commands").join("README.md"),
+        "ignored\n",
+    )?;
+    let active_rs = repo_dir
+        .join("crates")
+        .join("owo-dictation")
+        .join("src")
+        .join("profiles.rs");
+    fs::write(
+        &active_rs,
+        "pub struct AgentPromptRouter;\npub fn classify_profile_with_agent() {}\n",
+    )?;
+    // Seed 120 filler files to prove 100-term priority budget keeps personal dict + repo intelligence first.
+    let filler_dir = repo_dir.join("docs");
+    fs::create_dir_all(&filler_dir)?;
+    for idx in 0..120 {
+        fs::write(filler_dir.join(format!("extra_note_{idx:03}.txt")), "x")?;
+    }
+
+    let repo_ctx =
+        collect_repo_context(&active_rs)?.ok_or("expected RepoContext for synthetic git repo")?;
+    assert_eq!(repo_ctx.repo_name.as_deref(), Some("demo-repo"));
+    assert_eq!(
+        repo_ctx.active_file.as_deref(),
+        Some("crates/owo-dictation/src/profiles.rs")
+    );
+    assert_eq!(repo_ctx.git_branch.as_deref(), Some("feat/voice-agents"));
+    assert_eq!(
+        repo_ctx.workspace_packages,
+        vec![
+            "mux-bridge".to_owned(),
+            "owo-dictation".to_owned(),
+            "owo-macos".to_owned()
+        ]
+    );
+    assert_eq!(
+        repo_ctx.slash_commands,
+        vec!["audit".to_owned(), "ship-release".to_owned()]
+    );
+
+    let personal = vec!["Parakeet".to_owned(), "OwO Speak".to_owned()];
+    let ranked = repo_ctx.ranked_hotword_terms(&personal, 100);
+    assert_eq!(ranked.len(), 100);
+    // Personal dictionary wins Tier 1.
+    assert_eq!(ranked[0], "Parakeet");
+    assert_eq!(ranked[1], "OwO Speak");
+    // Branch, workspace packages, and slash commands are guaranteed inside top slots (never evicted by 120 docs).
+    assert!(ranked.contains(&"feat/voice-agents".to_owned()));
+    assert!(ranked.contains(&"owo-dictation".to_owned()));
+    assert!(ranked.contains(&"mux-bridge".to_owned()));
+    assert!(ranked.contains(&"/ship-release".to_owned()));
+    assert!(ranked.contains(&"AgentPromptRouter".to_owned()));
+
+    // Detached HEAD worktree `.git` gitdir file support.
+    let wt_dir = root.join("demo-wt");
+    let wt_gitdir = root.join("wt-gitdir");
+    fs::create_dir_all(&wt_dir)?;
+    fs::create_dir_all(&wt_gitdir)?;
+    fs::write(
+        wt_gitdir.join("HEAD"),
+        "abcdef1234567890abcdef1234567890abcdef12\n",
+    )?;
+    fs::write(
+        wt_dir.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )?;
+    let wt_ctx = collect_repo_context(&wt_dir)?.ok_or("expected RepoContext for git worktree")?;
+    assert_eq!(wt_ctx.git_branch.as_deref(), Some("abcdef12"));
+
+    // 4. `active-pane.json` beacon validation: valid 0600 fresh vs stale >= 15s, loose perms, malformed JSON, symlink.
+    let now_ms: u64 = 1_765_000_000_000;
+    let beacon_path = root.join("active-pane.json");
+    let valid_json = format!(
+        r#"{{"cwd":"{}","pid":4242,"process_name":"claude","updated_at_unix_ms":{}}}"#,
+        repo_dir.display(),
+        now_ms - 4_000
+    );
+    fs::write(&beacon_path, &valid_json)?;
+    fs::set_permissions(&beacon_path, fs::Permissions::from_mode(0o600))?;
+    let parsed_beacon =
+        read_active_pane_beacon(&beacon_path, now_ms).ok_or("expected valid fresh 0600 beacon")?;
+    assert_eq!(parsed_beacon.cwd, repo_dir);
+    assert_eq!(parsed_beacon.process_name.as_deref(), Some("claude"));
+
+    // Stale at exact 15s boundary rejected (fail-closed).
+    assert!(
+        read_active_pane_beacon(
+            &beacon_path,
+            now_ms + (ACTIVE_PANE_MAX_AGE_SECS * 1_000) - 4_000
+        )
+        .is_none()
+    );
+    // Loose permissions (0644) rejected.
+    fs::set_permissions(&beacon_path, fs::Permissions::from_mode(0o644))?;
+    assert!(read_active_pane_beacon(&beacon_path, now_ms).is_none());
+    // Restore 0600, test symlink rejected via O_NOFOLLOW.
+    fs::set_permissions(&beacon_path, fs::Permissions::from_mode(0o600))?;
+    let symlink_beacon = root.join("active-pane-link.json");
+    symlink(&beacon_path, &symlink_beacon)?;
+    assert!(read_active_pane_beacon(&symlink_beacon, now_ms).is_none());
+    // Malformed JSON rejected.
+    let bad_json_path = root.join("bad-pane.json");
+    fs::write(&bad_json_path, "{not valid json")?;
+    fs::set_permissions(&bad_json_path, fs::Permissions::from_mode(0o600))?;
+    assert!(read_active_pane_beacon(&bad_json_path, now_ms).is_none());
+
+    // ContextExtractor wires valid beacon for OwO Mux multi-pane CWD & coding agent.
+    let mux_backend = MockContextBackend {
+        secure_input: false,
+        frontmost: FrontmostApp {
+            bundle_id: "dev.constdecimalserrno.owo-mux".to_owned(),
+            app_name: "OwO Mux".to_owned(),
+            pid: 777,
+        },
+        ax_result: Ok(RawAxSnapshot::default()),
+        terminal_cwd: Some(wt_dir.clone()),
+        last_wake_electron: None,
+        last_timeout_secs: None,
+        query_calls: 0,
+    };
+    let mut mux_ext = ContextExtractor::new(
+        mux_backend,
+        ContextExtractorConfig {
+            active_pane_beacon_path: Some(beacon_path.clone()),
+            ..ContextExtractorConfig::default()
+        },
+    )?;
+    let extracted = mux_ext.extract_at(now_ms)?;
+    assert_eq!(extracted.active_coding_agent.as_deref(), Some("claude"));
+    assert_eq!(
+        extracted
+            .repo_context
+            .as_ref()
+            .and_then(|r| r.git_branch.as_deref()),
+        Some("feat/voice-agents")
+    );
+
+    // 5. Opt-in Shift+Return multiline TUI paste & undo (`<= 240` terminal Backspace vs layout-aware Cmd+Z).
+    let term_focus = FocusSnapshot {
+        bundle_id: "dev.constdecimalserrno.owo-mux".to_owned(),
+        pid: 777,
+        focused_element_hash: Some(1),
+        focused_window_hash: Some(2),
+    };
+    let mut injector = TextInjector::new(
+        MockPasteboard::with_rich_items(),
+        MockKeyEvents {
+            v_keycode: KVK_ANSI_V,
+            z_keycode: 0x10, // QWERTZ-like custom Z keycode
+            ..MockKeyEvents::default()
+        },
+        MockDirectAx {
+            outcome: DirectAxOutcome::FallbackRequired,
+            calls: Vec::new(),
+        },
+        MockFocusProbe {
+            live: LiveFocusState {
+                security: SecuritySignals {
+                    secure_event_input_enabled: false,
+                    focused_subrole: None,
+                    bundle_id: term_focus.bundle_id.clone(),
+                },
+                focus: term_focus.clone(),
+            },
+        },
+        RecordingSleeper::default(),
+        InjectionConfig {
+            terminal_multiline_shift_return: true,
+            ..InjectionConfig::default()
+        },
+    )?;
+
+    let res = injector.inject("- line one\n- line two\n- line three", &term_focus)?;
+    assert_eq!(res, InjectionResult::PastedAndRestored);
+    assert_eq!(injector.key_events().posted_cmd_v_keycodes.len(), 3);
+    assert_eq!(injector.key_events().posted_shift_return_count, 2);
+    // Verify raw `\n` was NEVER written onto the terminal pasteboard and each line was pasted individually.
+    assert_eq!(
+        injector.pasteboard().written_texts,
+        vec![
+            "- line one".to_owned(),
+            "- line two".to_owned(),
+            "- line three".to_owned()
+        ]
+    );
+    assert!(
+        injector
+            .pasteboard()
+            .written_texts
+            .iter()
+            .all(|s| !s.contains('\n') && !s.contains('\r'))
+    );
+
+    // Terminal undo `<= 240` chars uses Backspace; `> 240` chars uses layout-aware Cmd+Z.
+    let _ = injector.undo_last_injection(true, 42, &term_focus)?;
+    assert_eq!(injector.key_events().posted_backspace_counts, vec![42]);
+    assert!(injector.key_events().posted_cmd_z_keycodes.is_empty());
+
+    let _ = injector.undo_last_injection(true, 241, &term_focus)?;
+    assert_eq!(injector.key_events().posted_cmd_z_keycodes, vec![0x10]);
+
+    // Verify synthetic key sequence invariants (end with flags = 0, Backspace capped at 240).
+    let cmd_z_seq = build_cmd_z_event_sequence(KVK_ANSI_Z);
+    assert_eq!(cmd_z_seq[3].flags.bits(), 0);
+    let shift_ret_seq = build_shift_return_event_sequence();
+    assert_eq!(shift_ret_seq[0].keycode, KVK_SHIFT_LEFT);
+    assert_eq!(shift_ret_seq[1].keycode, KVK_RETURN);
+    assert_eq!(shift_ret_seq[3].flags.bits(), 0);
+    let bs_seq = build_backspace_event_sequence(500);
+    assert_eq!(bs_seq.len(), 240 * 2);
+    assert!(bs_seq.iter().all(|e| e.keycode == KVK_DELETE));
+
+    let _ = fs::remove_dir_all(&root);
     Ok(())
 }

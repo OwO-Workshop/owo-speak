@@ -1,11 +1,20 @@
-//! Pure-Rust Developer & Code Mode formatter for `IdeCode` and `Terminal` profiles.
+//! Pure-Rust Developer & Code Mode formatter for `IdeCode`, `AgentPrompt`, and `Terminal` profiles.
 //!
 //! Deterministically normalizes spoken CLI flags (`dash dash workspace` -> `--workspace`),
-//! relative/home paths (`dot slash src slash main dot rs` -> `./src/main.rs`), explicit spoken
-//! casing directives (`camel case foo bar` -> `fooBar`, `snake case foo bar` -> `foo_bar`),
-//! `@filename` mentions grounded in active repository filenames, and canonical tech acronyms.
+//! relative/home paths (`dot slash src slash main dot rs` -> `./src/main.rs`), spoken slash
+//! commands (`slash plan` -> `/plan`, `slash compact` -> `/compact`, plus repo-discovered commands),
+//! explicit spoken casing directives (`camel case foo bar` -> `fooBar`, `snake case foo bar` ->
+//! `foo_bar`), `@filename` mentions grounded in active repository filenames, and canonical acronyms.
 
 use crate::profiles::AppProfile;
+
+/// Built-in coding-agent slash commands normalized deterministically from `"slash <cmd>"`.
+pub const BUILTIN_SLASH_COMMANDS: &[&str] = &[
+    "plan", "compact", "goal", "help", "clear", "init", "review", "status", "diff", "cost",
+    "model", "memory", "config", "doctor", "login", "logout", "bug", "pr", "commit", "test", "fix",
+    "explain", "refactor", "grill-me", "boost", "learn", "teamwork", "schedule", "browser",
+    "swarm", "reset", "undo", "exit", "quit",
+];
 
 /// Canonical developer acronym and product spellings normalized in `IdeCode` / `Terminal` modes.
 const TECH_ACRONYMS: &[(&str, &str)] = &[
@@ -67,26 +76,58 @@ const CODE_EXTENSIONS: &[&str] = &[
     "yml", "sh", "sql", "c", "h", "cpp", "hpp", "html", "css", "txt",
 ];
 
-/// Applies deterministic developer formatting to `text` when `profile` is `IdeCode` or `Terminal`,
-/// preserving `«SNIP_N»` sentinels verbatim and never inventing ungrounded filenames.
+/// Applies deterministic developer formatting to `text` when `profile` is `IdeCode`,
+/// `AgentPrompt`, or `Terminal`, preserving `«SNIP_N»` sentinels verbatim and never inventing
+/// ungrounded filenames.
+///
+/// Any `/command` entries inside `code_symbols` are automatically treated as repo-discovered
+/// slash commands alongside [`BUILTIN_SLASH_COMMANDS`].
 #[must_use]
 pub fn format_code_mode(
     text: &str,
     profile: AppProfile,
     repo_filenames: &[String],
-    _code_symbols: &[String],
+    code_symbols: &[String],
 ) -> String {
-    if !matches!(profile, AppProfile::IdeCode | AppProfile::Terminal) || text.is_empty() {
+    let repo_commands: Vec<String> = code_symbols
+        .iter()
+        .filter_map(|s| s.trim().strip_prefix('/'))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    format_code_mode_with_commands(text, profile, repo_filenames, code_symbols, &repo_commands)
+}
+
+/// Applies deterministic developer formatting with explicit repo-discovered slash commands
+/// (e.g. stems from `.claude/commands/*.md`).
+#[must_use]
+pub fn format_code_mode_with_commands(
+    text: &str,
+    profile: AppProfile,
+    repo_filenames: &[String],
+    _code_symbols: &[String],
+    repo_slash_commands: &[String],
+) -> String {
+    if !matches!(
+        profile,
+        AppProfile::IdeCode | AppProfile::Terminal | AppProfile::AgentPrompt
+    ) || text.is_empty()
+    {
         return text.to_owned();
     }
 
     text.split('\n')
-        .map(|line| format_code_line(line, profile, repo_filenames))
+        .map(|line| format_code_line(line, profile, repo_filenames, repo_slash_commands))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-fn format_code_line(line: &str, profile: AppProfile, repo_filenames: &[String]) -> String {
+fn format_code_line(
+    line: &str,
+    profile: AppProfile,
+    repo_filenames: &[String],
+    repo_slash_commands: &[String],
+) -> String {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.is_empty() {
         return String::new();
@@ -127,8 +168,17 @@ fn format_code_line(line: &str, profile: AppProfile, repo_filenames: &[String]) 
             continue;
         }
 
-        // 4. `@filename` grounded mention in `IdeCode` (e.g. `at live app dot rs` -> `@live_app.rs`).
-        if profile == AppProfile::IdeCode
+        // 4. Spoken slash commands: `slash plan` -> `/plan`, `slash compact` -> `/compact`,
+        //    `slash goal` -> `/goal`, plus repo-discovered `.claude/commands/*.md` skills.
+        if let Some((cmd, consumed)) = try_parse_slash_command(&tokens[i..], repo_slash_commands) {
+            out.push(cmd);
+            i += consumed;
+            continue;
+        }
+
+        // 5. `@filename` grounded mention in `IdeCode` and `AgentPrompt`
+        //    (e.g. `at live app dot rs` -> `@live_app.rs`).
+        if matches!(profile, AppProfile::IdeCode | AppProfile::AgentPrompt)
             && !repo_filenames.is_empty()
             && let Some((mention, consumed)) = try_parse_at_filename(&tokens[i..], repo_filenames)
         {
@@ -137,9 +187,9 @@ fn format_code_line(line: &str, profile: AppProfile, repo_filenames: &[String]) 
             continue;
         }
 
-        // 5. Canonical tech acronym casing (`api` -> `API`, `macos` -> `macOS`, `grpc` -> `gRPC`).
-        //    In `Terminal`, skip lowercasing CLI binaries by only fixing acronyms after token 0.
-        if profile == AppProfile::IdeCode || i > 0 {
+        // 6. Canonical tech acronym casing (`api` -> `API`, `macos` -> `macOS`, `grpc` -> `gRPC`).
+        //    In `Terminal`, skip altering CLI binaries by only fixing acronyms after token 0.
+        if matches!(profile, AppProfile::IdeCode | AppProfile::AgentPrompt) || i > 0 {
             out.push(apply_tech_acronym(tok));
         } else {
             out.push(tok.to_owned());
@@ -347,6 +397,64 @@ fn try_parse_spoken_path(tokens: &[&str]) -> Option<(String, usize)> {
     }
     path.push_str(&trailing_punct);
     Some((path, idx))
+}
+
+fn try_parse_slash_command(
+    tokens: &[&str],
+    repo_slash_commands: &[String],
+) -> Option<(String, usize)> {
+    if tokens.len() < 2 || clean_alpha_lower(tokens[0]) != "slash" {
+        return None;
+    }
+    // Try two-word hyphenated slash command first (e.g. `slash grill me` -> `/grill-me`,
+    // `slash ship release` -> `/ship-release`).
+    if tokens.len() >= 3 {
+        let p1 = trailing_punct_slice(tokens[1]);
+        if p1.is_empty() {
+            let w1 = tokens[1].to_ascii_lowercase();
+            let p2 = trailing_punct_slice(tokens[2]);
+            let w2 = tokens[2][..tokens[2].len() - p2.len()].to_ascii_lowercase();
+            if !w1.is_empty() && !w2.is_empty() {
+                let candidate_hyphen = format!("{w1}-{w2}");
+                if let Some(matched) =
+                    find_matching_slash_command(&candidate_hyphen, repo_slash_commands)
+                {
+                    return Some((format!("/{matched}{p2}"), 3));
+                }
+                let candidate_colon = format!("{w1}:{w2}");
+                if let Some(matched) =
+                    find_matching_slash_command(&candidate_colon, repo_slash_commands)
+                {
+                    return Some((format!("/{matched}{p2}"), 3));
+                }
+            }
+        }
+    }
+
+    // Single-word slash command (e.g. `slash plan` -> `/plan`, `slash compact` -> `/compact`).
+    let raw = tokens[1];
+    let punct = trailing_punct_slice(raw);
+    let core = raw[..raw.len() - punct.len()].to_ascii_lowercase();
+    if let Some(matched) = find_matching_slash_command(&core, repo_slash_commands) {
+        return Some((format!("/{matched}{punct}"), 2));
+    }
+    None
+}
+
+fn find_matching_slash_command(candidate: &str, repo_slash_commands: &[String]) -> Option<String> {
+    if candidate.is_empty() {
+        return None;
+    }
+    if let Some(&builtin) = BUILTIN_SLASH_COMMANDS
+        .iter()
+        .find(|cmd| cmd.eq_ignore_ascii_case(candidate))
+    {
+        return Some(builtin.to_owned());
+    }
+    repo_slash_commands.iter().find_map(|raw| {
+        let clean = raw.trim().trim_start_matches('/');
+        (!clean.is_empty() && clean.eq_ignore_ascii_case(candidate)).then(|| clean.to_owned())
+    })
 }
 
 fn try_parse_at_filename(tokens: &[&str], repo_filenames: &[String]) -> Option<(String, usize)> {

@@ -4,9 +4,12 @@
 //! upward to `.git` with strict symlink/traversal bounds, and de-compounds symbols via
 //! `owo_dictation::decompound_identifier` (`RULE-027`).
 
-use std::collections::HashSet;
-use std::fs;
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use owo_dictation::decompound_identifier;
 use serde::{Deserialize, Serialize};
@@ -23,6 +26,16 @@ pub const MAX_REPO_SCAN_DEPTH: usize = 5;
 pub const MAX_EXTRACTED_SYMBOLS: usize = 256;
 /// Maximum active source file size read for symbol extraction (`256 KiB`).
 pub const MAX_ACTIVE_FILE_BYTES: u64 = 256 * 1024;
+/// Maximum byte size read from `.git/HEAD` or `.git` gitdir files (`4 KiB`).
+const MAX_GIT_HEAD_BYTES: u64 = 4 * 1024;
+/// Maximum number of workspace crates/packages collected under `crates/` and `packages/`.
+pub const MAX_WORKSPACE_PACKAGES: usize = 64;
+/// Maximum number of repo slash commands collected under `.claude/commands/`.
+pub const MAX_REPO_SLASH_COMMANDS: usize = 64;
+/// Maximum accepted age (strictly `< 15s`) for the optional OwO Mux `active-pane.json` beacon.
+pub const ACTIVE_PANE_MAX_AGE_SECS: u64 = 15;
+/// Maximum accepted file size for `active-pane.json` (`8 KiB`).
+pub const MAX_ACTIVE_PANE_BYTES: u64 = 8 * 1024;
 /// Maximum character length for a single extracted symbol identifier.
 const MAX_SYMBOL_IDENT_CHARS: usize = 128;
 
@@ -76,10 +89,210 @@ pub struct RepoSymbol {
 pub struct RepoContext {
     /// Canonical path of the discovered repository root containing `.git`.
     pub repo_root: PathBuf,
+    /// Repository directory basename (e.g. `owo-speak`) for `{{repo}}` snippets.
+    #[serde(default)]
+    pub repo_name: Option<String>,
+    /// Active source file path relative to `repo_root` (when dictating inside a file) for `{{active_file}}`.
+    #[serde(default)]
+    pub active_file: Option<String>,
+    /// Current git branch from `.git/HEAD` (or 8-char detached SHA) for `{{branch}}` & hotwords.
+    #[serde(default)]
+    pub git_branch: Option<String>,
+    /// Workspace crate and package names discovered under `crates/` and `packages/`.
+    #[serde(default)]
+    pub workspace_packages: Vec<String>,
+    /// Repo-local slash commands discovered under `.claude/commands/*.md` (without leading `/`).
+    #[serde(default)]
+    pub slash_commands: Vec<String>,
     /// Bounded repository filenames (stems + filenames) for contextual biasing.
     pub filenames: Vec<String>,
     /// Bounded de-compounded declaration symbols from the active source file (if any).
     pub symbols: Vec<RepoSymbol>,
+}
+
+impl RepoContext {
+    /// Priority-ranks personal dictionary terms and live repository intelligence cleanly within
+    /// `budget` (e.g. 100-term `HotwordHints` cap):
+    /// 1. Personal dictionary terms (explicit user vocabulary)
+    /// 2. Live repo intelligence: git branch, workspace crates/packages, repo slash commands
+    /// 3. Active/recent declaration symbols
+    /// 4. Repository filenames
+    #[must_use]
+    pub fn ranked_hotword_terms(
+        &self,
+        personal_dictionary: &[String],
+        budget: usize,
+    ) -> Vec<String> {
+        if budget == 0 {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::with_capacity(budget.min(128));
+
+        let mut push_term = |raw: &str| {
+            if out.len() >= budget {
+                return;
+            }
+            let trimmed = raw.trim();
+            if trimmed.len() < 2 || trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+                return;
+            }
+            if seen.insert(trimmed.to_ascii_lowercase()) {
+                out.push(trimmed.to_owned());
+            }
+        };
+
+        // Tier 1: Personal dictionary terms always win budget first.
+        for term in personal_dictionary {
+            push_term(term);
+        }
+
+        // Tier 2: Live repo branch, workspace crates/packages, and repo slash commands.
+        if let Some(branch) = self.git_branch.as_deref() {
+            push_term(branch);
+            for part in branch.split(['/', '-', '_']) {
+                if part.len() >= 3 && !part.bytes().all(|b| b.is_ascii_digit()) {
+                    push_term(part);
+                }
+            }
+        }
+        for pkg in &self.workspace_packages {
+            push_term(pkg);
+        }
+        for cmd in &self.slash_commands {
+            push_term(&format!("/{cmd}"));
+            push_term(cmd);
+        }
+
+        // Tier 3: Active / recent source declaration symbols.
+        for sym in &self.symbols {
+            push_term(&sym.canonical);
+        }
+
+        // Tier 4: Repository filenames fill remaining slots up to `budget`.
+        for fname in &self.filenames {
+            push_term(fname);
+        }
+
+        out
+    }
+}
+
+/// Optional focused-pane beacon written by OwO Mux (`active-pane.json`, mode `0600`, age `< 15s`)
+/// to resolve multi-pane terminal CWD ambiguity while keeping OwO Speak 100% standalone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivePaneBeacon {
+    /// Canonical working directory of the currently focused terminal pane.
+    pub cwd: PathBuf,
+    /// Optional foreground child PID running inside the focused pane.
+    #[serde(default)]
+    pub pid: Option<i32>,
+    /// Optional foreground process name running inside the focused pane (e.g. `claude`).
+    #[serde(default)]
+    pub process_name: Option<String>,
+    /// Optional wall-clock Unix epoch timestamp in milliseconds when the beacon was written.
+    #[serde(default)]
+    pub updated_at_unix_ms: Option<u64>,
+}
+
+/// Returns candidate default paths for OwO Mux's optional `active-pane.json` beacon.
+#[must_use]
+pub fn default_active_pane_beacon_paths() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let app_support = home.join("Library").join("Application Support");
+    vec![
+        app_support.join("owo").join("mux").join("active-pane.json"),
+        app_support.join("owo-mux").join("active-pane.json"),
+    ]
+}
+
+/// Reads and validates an optional `active-pane.json` focused-pane beacon in fail-closed mode.
+///
+/// Rejects symlinks (`O_NOFOLLOW`), non-regular files, files not owned by the current effective
+/// UID, permissions looser than `0600`, files larger than [`MAX_ACTIVE_PANE_BYTES`], stale files
+/// with age `>= 15s`, malformed JSON, and non-absolute or `..`-containing `cwd` paths.
+#[must_use]
+pub fn read_active_pane_beacon(path: &Path, now_unix_ms: u64) -> Option<ActivePaneBeacon> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+
+    // SAFETY: `libc::geteuid()` takes no arguments and is always safe to call.
+    let current_uid = unsafe { libc::geteuid() };
+    if meta.uid() != current_uid {
+        return None;
+    }
+    if (meta.mode() & 0o777) != 0o600 {
+        return None;
+    }
+    if meta.len() == 0 || meta.len() > MAX_ACTIVE_PANE_BYTES {
+        return None;
+    }
+
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_ACTIVE_PANE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.is_empty() || (buf.len() as u64) > MAX_ACTIVE_PANE_BYTES {
+        return None;
+    }
+
+    let mut beacon: ActivePaneBeacon = serde_json::from_slice(&buf).ok()?;
+    let max_age_ms = ACTIVE_PANE_MAX_AGE_SECS * 1_000;
+    let beacon_ts_ms = match beacon.updated_at_unix_ms {
+        Some(ts) => ts,
+        None => meta
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_millis()
+            .try_into()
+            .ok()?,
+    };
+    if now_unix_ms >= beacon_ts_ms {
+        if now_unix_ms - beacon_ts_ms >= max_age_ms {
+            return None;
+        }
+    } else if beacon_ts_ms - now_unix_ms > 5_000 {
+        return None;
+    }
+
+    let raw_cwd = beacon.cwd.to_str()?;
+    beacon.cwd = validate_clean_absolute_path(raw_cwd, "read_active_pane_beacon").ok()?;
+    Some(beacon)
+}
+
+/// Parses a `.git/HEAD` file payload into a branch name (e.g. `main`, `const/issue-57`)
+/// or an 8-character lowercase detached HEAD SHA.
+#[must_use]
+pub fn parse_git_head(content: &str) -> Option<String> {
+    let line = content.lines().next()?.trim();
+    if line.is_empty() || line.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(branch) = line.strip_prefix("ref: refs/heads/") {
+        let trimmed = branch.trim();
+        return (!trimmed.is_empty() && trimmed.len() <= 128).then(|| trimmed.to_owned());
+    }
+    if let Some(reference) = line.strip_prefix("ref: ") {
+        let trimmed = reference.trim().trim_start_matches("refs/");
+        return (!trimmed.is_empty() && trimmed.len() <= 128).then(|| trimmed.to_owned());
+    }
+    if (7..=64).contains(&line.len()) && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let short_len = line.len().min(8);
+        return Some(line[..short_len].to_ascii_lowercase());
+    }
+    None
 }
 
 /// Decodes a local `file://` URL (such as `kAXDocumentAttribute`) into a validated absolute
@@ -187,6 +400,23 @@ pub fn collect_repo_context(active_path: &Path) -> MacOsResult<Option<RepoContex
         });
     }
 
+    let repo_name = repo_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned);
+    let active_file = if canonical_active.is_file() {
+        canonical_active
+            .strip_prefix(&repo_root)
+            .ok()
+            .and_then(|rel| rel.to_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let git_branch = read_git_branch(&repo_root);
+    let workspace_packages = collect_workspace_packages(&repo_root);
+    let slash_commands = collect_repo_slash_commands(&repo_root);
+
     let mut filenames = Vec::new();
     let mut seen_names = HashSet::new();
     collect_bounded_filenames(&repo_root, &repo_root, 0, &mut filenames, &mut seen_names);
@@ -199,9 +429,143 @@ pub fn collect_repo_context(active_path: &Path) -> MacOsResult<Option<RepoContex
 
     Ok(Some(RepoContext {
         repo_root,
+        repo_name,
+        active_file,
+        git_branch,
+        workspace_packages,
+        slash_commands,
         filenames,
         symbols,
     }))
+}
+
+/// Reads the current git branch or detached short SHA from `<repo_root>/.git/HEAD`,
+/// supporting both standard `.git/` directories and git worktree `.git` gitdir pointer files.
+fn read_git_branch(repo_root: &Path) -> Option<String> {
+    let dot_git = repo_root.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+
+    let head_path = if meta.is_dir() {
+        dot_git.join("HEAD")
+    } else if meta.is_file() {
+        if meta.len() > MAX_GIT_HEAD_BYTES {
+            return None;
+        }
+        let pointer = fs::read_to_string(&dot_git).ok()?;
+        let raw_gitdir = pointer
+            .lines()
+            .next()?
+            .trim()
+            .strip_prefix("gitdir:")?
+            .trim();
+        if raw_gitdir.is_empty() || raw_gitdir.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+            return None;
+        }
+        let gitdir_path = PathBuf::from(raw_gitdir);
+        let resolved = if gitdir_path.is_absolute() {
+            gitdir_path
+        } else {
+            repo_root.join(gitdir_path)
+        };
+        resolved.join("HEAD")
+    } else {
+        return None;
+    };
+
+    let head_meta = fs::symlink_metadata(&head_path).ok()?;
+    if !head_meta.is_file() || head_meta.len() > MAX_GIT_HEAD_BYTES {
+        return None;
+    }
+    let content = fs::read_to_string(&head_path).ok()?;
+    parse_git_head(&content)
+}
+
+/// Collects sorted workspace crate/package names from `<repo_root>/crates/` and `<repo_root>/packages/`.
+fn collect_workspace_packages(repo_root: &Path) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for subdir in ["crates", "packages"] {
+        let dir = repo_root.join(subdir);
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if names.len() >= MAX_WORKSPACE_PACKAGES {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') || SKIPPED_DIRS.contains(&name_str) {
+                continue;
+            }
+            names.insert(name_str.to_owned());
+        }
+    }
+    names.into_iter().take(MAX_WORKSPACE_PACKAGES).collect()
+}
+
+/// Collects repo-local slash commands from `<repo_root>/.claude/commands/*.md` (sorted stems).
+fn collect_repo_slash_commands(repo_root: &Path) -> Vec<String> {
+    let commands_dir = repo_root.join(".claude").join("commands");
+    let Ok(meta) = fs::symlink_metadata(&commands_dir) else {
+        return Vec::new();
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&commands_dir) else {
+        return Vec::new();
+    };
+    let mut commands = BTreeSet::new();
+    for entry in entries.flatten() {
+        if commands.len() >= MAX_REPO_SLASH_COMMANDS {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() || ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.is_empty()
+            || stem.eq_ignore_ascii_case("readme")
+            || stem.len() > 64
+            || !stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+        {
+            continue;
+        }
+        commands.insert(stem.to_owned());
+    }
+    commands.into_iter().take(MAX_REPO_SLASH_COMMANDS).collect()
 }
 
 /// Visibility and modifier prefixes permitted before a declaration keyword at line start.

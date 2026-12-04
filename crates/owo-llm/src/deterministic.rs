@@ -187,10 +187,21 @@ impl CleanupBackend for DeterministicCleanupBackend {
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1_000.0;
 
         let decode_start = Instant::now();
-        let cleaned = clean_transcript_deterministic_with_candidates(
-            request.raw_asr_transcript(),
-            request.phonetic_candidates(),
-        );
+        let cleaned = if let Some((selected, instruction)) =
+            extract_command_mode_sections(request.user_turn())
+        {
+            apply_deterministic_command_transform(selected, instruction).unwrap_or_else(|| {
+                clean_transcript_deterministic_with_candidates(
+                    selected,
+                    request.phonetic_candidates(),
+                )
+            })
+        } else {
+            clean_transcript_deterministic_with_candidates(
+                request.raw_asr_transcript(),
+                request.phonetic_candidates(),
+            )
+        };
         let decode_tokens = cleaned.split_whitespace().count();
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1_000.0;
 
@@ -247,6 +258,264 @@ impl CleanupBackend for DeterministicCleanupBackend {
     fn backend_name(&self) -> &'static str {
         "deterministic"
     }
+}
+
+/// Applies deterministic Command Mode transforms (`bullets`, `numbered list`, `snake_case`,
+/// `camelCase`, `code block`) to `source_text` when `instruction` matches a known transform.
+///
+/// Returns `None` when `instruction` does not match a deterministic transform so callers can
+/// fall back to local LLM or standard deterministic cleanup.
+#[must_use]
+pub fn apply_deterministic_command_transform(
+    source_text: &str,
+    instruction: &str,
+) -> Option<Zeroizing<String>> {
+    let source = source_text.trim();
+    let instr_lower = instruction.trim().to_ascii_lowercase();
+    if source.is_empty() || instr_lower.is_empty() {
+        return None;
+    }
+
+    if instr_lower.contains("snake_case") || instr_lower.contains("snake case") {
+        let words = split_identifier_words(source);
+        if words.is_empty() {
+            return None;
+        }
+        return Some(Zeroizing::new(words.join("_")));
+    }
+
+    if instr_lower.contains("camelcase") || instr_lower.contains("camel case") {
+        let words = split_identifier_words(source);
+        if words.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        for (idx, word) in words.iter().enumerate() {
+            if idx == 0 {
+                out.push_str(word);
+            } else {
+                out.push_str(&capitalize_word_ascii(word));
+            }
+        }
+        return Some(Zeroizing::new(out));
+    }
+
+    if instr_lower.contains("code block")
+        || instr_lower.contains("codeblock")
+        || instr_lower.contains("fenced code")
+    {
+        if source.starts_with("```") && source.ends_with("```") {
+            return Some(Zeroizing::new(source.to_owned()));
+        }
+        let lang = detect_code_block_language(&instr_lower).unwrap_or("");
+        return Some(Zeroizing::new(format!("```{lang}\n{source}\n```")));
+    }
+
+    if instr_lower.contains("numbered list")
+        || instr_lower.contains("numbered item")
+        || instr_lower.contains("number list")
+        || instr_lower == "numbered"
+    {
+        let items = split_list_items(source);
+        if items.is_empty() {
+            return None;
+        }
+        let formatted = items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| format!("{}. {item}", idx + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(Zeroizing::new(formatted));
+    }
+
+    if instr_lower.contains("bullet") {
+        let items = split_list_items(source);
+        if items.is_empty() {
+            return None;
+        }
+        let formatted = items
+            .iter()
+            .map(|item| format!("- {item}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(Zeroizing::new(formatted));
+    }
+
+    None
+}
+
+/// Extracts `(<SELECTED_TEXT_*>, <INSTRUCTION_*>)` sections from a spotlighted Command Mode user turn.
+fn extract_command_mode_sections(user_turn: &str) -> Option<(&str, &str)> {
+    let selected = extract_prefixed_xml_section(user_turn, "SELECTED_TEXT_")?;
+    let instruction = extract_prefixed_xml_section(user_turn, "INSTRUCTION_")?;
+    Some((selected, instruction))
+}
+
+fn extract_prefixed_xml_section<'a>(text: &'a str, tag_prefix: &str) -> Option<&'a str> {
+    let open_needle = format!("<{tag_prefix}");
+    let start_idx = text.find(&open_needle)?;
+    let after_lt = &text[start_idx + 1..];
+    let close_bracket = after_lt.find('>')?;
+    let tag_name = &after_lt[..close_bracket];
+    let body_start = start_idx + 1 + close_bracket + 1;
+    let close_tag = format!("</{tag_name}>");
+    let body_end_rel = text[body_start..].find(&close_tag)?;
+    Some(text[body_start..body_start + body_end_rel].trim())
+}
+
+fn split_identifier_words(source: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut prev_was_lower = false;
+
+    for ch in source.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_was_lower && !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            current.push(ch.to_ascii_lowercase());
+            prev_was_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        } else if !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+            prev_was_lower = false;
+        } else {
+            prev_was_lower = false;
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn capitalize_word_ascii(word: &str) -> String {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(word.len());
+    for up in first.to_uppercase() {
+        out.push(up);
+    }
+    out.push_str(chars.as_str());
+    out
+}
+
+fn detect_code_block_language(instr_lower: &str) -> Option<&'static str> {
+    const LANGS: &[&str] = &[
+        "rust",
+        "python",
+        "typescript",
+        "javascript",
+        "bash",
+        "zsh",
+        "json",
+        "toml",
+        "yaml",
+        "sql",
+        "swift",
+        "go",
+        "html",
+        "css",
+        "diff",
+        "markdown",
+        "metal",
+    ];
+    for word in instr_lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(&lang) = LANGS.iter().find(|&&l| l == word) {
+            return Some(lang);
+        }
+    }
+    None
+}
+
+fn split_list_items(source: &str) -> Vec<String> {
+    let raw_parts: Vec<String> = if source.contains('\n') {
+        source.lines().map(str::to_owned).collect()
+    } else if source.contains(';') {
+        source.split(';').map(str::to_owned).collect()
+    } else if source.contains(". ") || source.contains("! ") || source.contains("? ") {
+        let mut parts = Vec::new();
+        let mut current = String::new();
+        let chars: Vec<char> = source.chars().collect();
+        for i in 0..chars.len() {
+            let ch = chars[i];
+            if matches!(ch, '.' | '!' | '?') && chars.get(i + 1) == Some(&' ') {
+                if !current.trim().is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                }
+            } else {
+                current.push(ch);
+            }
+        }
+        if !current.trim().is_empty() {
+            parts.push(current);
+        }
+        parts
+    } else if source.contains(',') {
+        source.split(',').map(str::to_owned).collect()
+    } else if source.to_ascii_lowercase().contains(" and ") {
+        split_on_case_insensitive_and(source)
+    } else {
+        vec![source.to_owned()]
+    };
+
+    let mut items = Vec::with_capacity(raw_parts.len());
+    for part in raw_parts {
+        let stripped = strip_list_marker(part.trim());
+        let without_and = strip_leading_conjunction_and(stripped);
+        let cleaned = without_and.trim().trim_end_matches(['.', ',', ';']).trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let mut item = cleaned.to_owned();
+        capitalize_leading_prose(&mut item);
+        items.push(item);
+    }
+    items
+}
+
+fn strip_list_marker(s: &str) -> &str {
+    if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+    {
+        return rest.trim_start();
+    }
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0
+        && digits <= 3
+        && let Some(after) = s[digits..]
+            .strip_prefix(". ")
+            .or_else(|| s[digits..].strip_prefix(") "))
+    {
+        return after.trim_start();
+    }
+    s
+}
+
+fn strip_leading_conjunction_and(s: &str) -> &str {
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("and ") {
+        s[4..].trim_start()
+    } else {
+        s
+    }
+}
+
+fn split_on_case_insensitive_and(source: &str) -> Vec<String> {
+    let lower = source.to_ascii_lowercase();
+    let mut parts = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(" and ") {
+        let split_at = cursor + rel;
+        parts.push(source[cursor..split_at].to_owned());
+        cursor = split_at + 5;
+    }
+    parts.push(source[cursor..].to_owned());
+    parts
 }
 
 /// Applies deterministic filler stripping (2-sided contextual `"like"`, `"you know"`, `"i mean"`,
