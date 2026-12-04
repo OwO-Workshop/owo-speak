@@ -58,8 +58,8 @@ pub use event_tap::{
 pub use hotkey::{
     CG_EVENT_TAP_DISABLED_BY_TIMEOUT, CG_EVENT_TAP_DISABLED_BY_USER_INPUT,
     DEFAULT_DOUBLE_TAP_WINDOW_NS, DEFAULT_HOLD_THRESHOLD_NS, HotkeyAction, HotkeyConfig,
-    HotkeyState, HotkeyStateMachine, KVK_ESCAPE, KVK_FUNCTION, KVK_RIGHT_OPTION, ModifierFlags,
-    RawTapEvent, TapDisableReason, TriggerKey,
+    HotkeyState, HotkeyStateMachine, KVK_ANSI_O, KVK_ESCAPE, KVK_FUNCTION, KVK_RIGHT_OPTION,
+    ModifierFlags, RawTapEvent, TapDisableReason, TriggerKey, is_command_o_modifiers,
 };
 pub use hud::{
     BackdropKind, DEFAULT_COMMIT_FLASH_NS, DEFAULT_ERROR_DISPLAY_NS, DEFAULT_PILL_BOTTOM_MARGIN_PT,

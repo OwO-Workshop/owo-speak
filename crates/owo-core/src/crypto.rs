@@ -562,8 +562,19 @@ mod keychain_ffi {
         }
     }
 
-    /// Builds the common Data Protection Keychain query dictionary for `(service, account)`.
-    fn build_base_query(service: &str, account: &str) -> OwoResult<CfOwned> {
+    /// Returns `true` ONLY when macOS Data Protection Keychain returns `errSecMissingEntitlement`
+    /// (`-34018`, expected on ad-hoc signed local builds) so we can fall back to the standard
+    /// macOS Login Keychain while preserving `WhenUnlockedThisDeviceOnly` and zero iCloud sync.
+    pub(super) const fn should_fallback_to_login_keychain(status: OsStatus) -> bool {
+        status == ERR_SEC_MISSING_ENTITLEMENT
+    }
+
+    /// Builds the common Keychain query dictionary for `(service, account)`.
+    fn build_base_query(
+        service: &str,
+        account: &str,
+        use_data_protection: bool,
+    ) -> OwoResult<CfOwned> {
         // SAFETY: `kCFTypeDictionaryKeyCallBacks` and `kCFTypeDictionaryValueCallBacks` are
         // immutable static callback tables exported by CoreFoundation.
         let dict_ptr = unsafe {
@@ -584,24 +595,46 @@ mod keychain_ffi {
             CFDictionarySetValue(dict.as_mut_ptr(), kSecClass, kSecClassGenericPassword);
             CFDictionarySetValue(dict.as_mut_ptr(), kSecAttrService, cf_service.as_ptr());
             CFDictionarySetValue(dict.as_mut_ptr(), kSecAttrAccount, cf_account.as_ptr());
-            CFDictionarySetValue(
-                dict.as_mut_ptr(),
-                kSecUseDataProtectionKeychain,
-                kCFBooleanTrue,
-            );
+            if use_data_protection {
+                CFDictionarySetValue(
+                    dict.as_mut_ptr(),
+                    kSecUseDataProtectionKeychain,
+                    kCFBooleanTrue,
+                );
+            }
             CFDictionarySetValue(dict.as_mut_ptr(), kSecAttrSynchronizable, kCFBooleanFalse);
         }
 
         Ok(dict)
     }
 
-    /// Stores `key_bytes` in the Data Protection Keychain (`WhenUnlockedThisDeviceOnly`).
+    /// Stores `key_bytes` in the macOS Keychain (`WhenUnlockedThisDeviceOnly`), preferring Data
+    /// Protection Keychain and falling back to Login Keychain only on `-34018`.
     pub(super) fn add_generic_password(
         service: &str,
         account: &str,
         key_bytes: &[u8; MASTER_KEY_LEN],
     ) -> OwoResult<()> {
-        let query = build_base_query(service, account)?;
+        let status = add_generic_password_with_mode(service, account, key_bytes, true)?;
+        let final_status = if should_fallback_to_login_keychain(status) {
+            add_generic_password_with_mode(service, account, key_bytes, false)?
+        } else {
+            status
+        };
+        if final_status == ERR_SEC_SUCCESS {
+            Ok(())
+        } else {
+            Err(map_osstatus("SecItemAdd", final_status))
+        }
+    }
+
+    fn add_generic_password_with_mode(
+        service: &str,
+        account: &str,
+        key_bytes: &[u8; MASTER_KEY_LEN],
+        use_data_protection: bool,
+    ) -> OwoResult<OsStatus> {
+        let query = build_base_query(service, account, use_data_protection)?;
         let cf_data = create_cf_mutable_data(key_bytes)?;
 
         // SAFETY: `query` is a valid mutable `CFDictionary`; keys and values are valid
@@ -621,27 +654,19 @@ mod keychain_ffi {
         zeroize_cf_mutable_data(&cf_data);
         drop(cf_data);
 
-        if status == ERR_SEC_SUCCESS {
-            Ok(())
-        } else {
-            Err(map_osstatus("SecItemAdd", status))
-        }
+        Ok(status)
     }
 
-    /// Loads the stored 256-bit key from the Data Protection Keychain, returning `Ok(None)` if absent.
+    /// Loads the stored 256-bit key from the macOS Keychain, returning `Ok(None)` if absent.
     pub(super) fn copy_generic_password(
         service: &str,
         account: &str,
     ) -> OwoResult<Option<MasterKey>> {
-        let query = build_base_query(service, account)?;
-        let mut result: CfTypeRef = std::ptr::null();
-
-        // SAFETY: `query` is a valid mutable `CFDictionary` and `result` is a valid out-pointer.
-        // On `ERR_SEC_SUCCESS`, Security.framework transfers ownership of a retained `CFDataRef`.
-        let status = unsafe {
-            CFDictionarySetValue(query.as_mut_ptr(), kSecReturnData, kCFBooleanTrue);
-            CFDictionarySetValue(query.as_mut_ptr(), kSecMatchLimit, kSecMatchLimitOne);
-            SecItemCopyMatching(query.as_ptr(), &raw mut result)
+        let (status, result) = copy_generic_password_with_mode(service, account, true)?;
+        let (status, result) = if should_fallback_to_login_keychain(status) {
+            copy_generic_password_with_mode(service, account, false)?
+        } else {
+            (status, result)
         };
 
         if status == ERR_SEC_ITEM_NOT_FOUND {
@@ -685,15 +710,40 @@ mod keychain_ffi {
         Ok(Some(key))
     }
 
-    /// Deletes the stored key from the Data Protection Keychain (idempotent when absent).
+    fn copy_generic_password_with_mode(
+        service: &str,
+        account: &str,
+        use_data_protection: bool,
+    ) -> OwoResult<(OsStatus, CfTypeRef)> {
+        let query = build_base_query(service, account, use_data_protection)?;
+        let mut result: CfTypeRef = std::ptr::null();
+
+        // SAFETY: `query` is a valid mutable `CFDictionary` and `result` is a valid out-pointer.
+        // On `ERR_SEC_SUCCESS`, Security.framework transfers ownership of a retained `CFDataRef`.
+        let status = unsafe {
+            CFDictionarySetValue(query.as_mut_ptr(), kSecReturnData, kCFBooleanTrue);
+            CFDictionarySetValue(query.as_mut_ptr(), kSecMatchLimit, kSecMatchLimitOne);
+            SecItemCopyMatching(query.as_ptr(), &raw mut result)
+        };
+        Ok((status, result))
+    }
+
+    /// Deletes the stored key from the macOS Keychain (idempotent when absent).
     pub(super) fn delete_generic_password(service: &str, account: &str) -> OwoResult<()> {
-        let query = build_base_query(service, account)?;
+        let query = build_base_query(service, account, true)?;
         // SAFETY: `query` is a valid immutable view of our mutable `CFDictionary`.
         let status = unsafe { SecItemDelete(query.as_ptr()) };
-        if status == ERR_SEC_SUCCESS || status == ERR_SEC_ITEM_NOT_FOUND {
+        let final_status = if should_fallback_to_login_keychain(status) {
+            let fallback_query = build_base_query(service, account, false)?;
+            // SAFETY: `fallback_query` is a valid immutable view of our mutable `CFDictionary`.
+            unsafe { SecItemDelete(fallback_query.as_ptr()) }
+        } else {
+            status
+        };
+        if final_status == ERR_SEC_SUCCESS || final_status == ERR_SEC_ITEM_NOT_FOUND {
             Ok(())
         } else {
-            Err(map_osstatus("SecItemDelete", status))
+            Err(map_osstatus("SecItemDelete", final_status))
         }
     }
 
@@ -744,6 +794,20 @@ mod keychain_ffi {
                     status: Some(ERR_SEC_DUPLICATE_ITEM),
                 }
             ));
+        }
+
+        #[test]
+        fn login_keychain_fallback_triggers_only_on_missing_entitlement() {
+            assert!(should_fallback_to_login_keychain(
+                ERR_SEC_MISSING_ENTITLEMENT
+            ));
+            assert!(!should_fallback_to_login_keychain(ERR_SEC_SUCCESS));
+            assert!(!should_fallback_to_login_keychain(ERR_SEC_ITEM_NOT_FOUND));
+            assert!(!should_fallback_to_login_keychain(ERR_SEC_DUPLICATE_ITEM));
+            assert!(!should_fallback_to_login_keychain(
+                ERR_SEC_INTERACTION_NOT_ALLOWED
+            ));
+            assert!(!should_fallback_to_login_keychain(-25293));
         }
     }
 }

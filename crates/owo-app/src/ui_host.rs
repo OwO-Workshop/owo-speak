@@ -11,19 +11,41 @@ use owo_core_xpc::{
     XpcClientConnection, XpcCoreClient, XpcPeerAuthPolicy,
 };
 use owo_macos::{
-    AudioCaptureTccStatus, DictationDisplayState, HotkeyConfig, HotkeyStateMachine, HudConfig,
-    HudStateMachine, MenuBarState, MicrophoneTccStatus, TccPermissionsState, TriggerKey,
+    AudioCaptureTccStatus, DictationDisplayState, HotkeyConfig, HotkeyStateMachine, HotkeySummary,
+    HudConfig, HudStateMachine, MenuBarState, MicrophoneTccStatus, TccPermissionsState, TriggerKey,
     accessibility_status, build_menu_model, check_fn_conflict, status_bar_title,
 };
 
 use crate::error::AppResult;
+
+/// Parses a trigger key override from `OWO_SPEAK_TRIGGER` (`fn`, `right-option`, or `cmd-o`).
+#[must_use]
+pub fn parse_trigger_key(raw: &str) -> Option<TriggerKey> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fn" | "globe" => Some(TriggerKey::Fn),
+        "right-option" | "right_option" | "option" => Some(TriggerKey::RightOption),
+        "cmd-o" | "cmd_o" | "command-o" | "command_o" => Some(TriggerKey::CommandO),
+        _ => None,
+    }
+}
+
+/// Resolves the active `owo-ui` dictation trigger from `OWO_SPEAK_TRIGGER`, defaulting to `Cmd+O`.
+#[must_use]
+pub fn resolve_trigger_from_env() -> TriggerKey {
+    // shortcut: Cmd+O is the temporary live-testing default to avoid conflicting with existing Fn dictation tools; flip fallback to TriggerKey::Fn once Fn cutover is ready.
+    std::env::var("OWO_SPEAK_TRIGGER")
+        .ok()
+        .as_deref()
+        .and_then(parse_trigger_key)
+        .unwrap_or(TriggerKey::CommandO)
+}
 
 /// Immutable runtime configuration for the thin `owo-ui` host.
 #[derive(Debug, Clone)]
 pub struct UiHostConfig {
     /// Target embedded XPC service identifier.
     pub xpc_service_id: String,
-    /// Hotkey state-machine configuration (`Fn` hold / double-tap).
+    /// Hotkey state-machine configuration (`Cmd+O`, `Fn`, or `RightOption` hold / double-tap).
     pub hotkey: HotkeyConfig,
     /// Floating `OwO Pill` HUD configuration.
     pub hud: HudConfig,
@@ -33,7 +55,10 @@ impl Default for UiHostConfig {
     fn default() -> Self {
         Self {
             xpc_service_id: OWO_CORE_XPC_SERVICE_ID.to_owned(),
-            hotkey: HotkeyConfig::default(),
+            hotkey: HotkeyConfig {
+                trigger: resolve_trigger_from_env(),
+                ..HotkeyConfig::default()
+            },
             hud: HudConfig::default(),
         }
     }
@@ -76,7 +101,8 @@ impl UiHostController {
         let hud_sm = HudStateMachine::new(config.hud)?;
         let menu_state = MenuBarState {
             dictation: DictationDisplayState::Idle,
-            fn_conflict: check_fn_conflict(TriggerKey::Fn),
+            hotkey: HotkeySummary::from_trigger(config.hotkey.trigger, false),
+            fn_conflict: check_fn_conflict(config.hotkey.trigger),
             permissions: TccPermissionsState {
                 accessibility: accessibility_status(),
                 microphone: MicrophoneTccStatus::NotDetermined,

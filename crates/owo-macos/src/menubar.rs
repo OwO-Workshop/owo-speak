@@ -69,6 +69,8 @@ pub enum HotkeySummary {
     DoubleTapFn,
     /// Hold Right-Option fallback for third-party keyboards.
     RightOption,
+    /// Hold / Double-tap `Cmd+O` temporary or custom chord.
+    CommandO,
 }
 
 impl HotkeySummary {
@@ -78,6 +80,7 @@ impl HotkeySummary {
             TriggerKey::Fn if hands_free_primary => Self::DoubleTapFn,
             TriggerKey::Fn => Self::HoldFn,
             TriggerKey::RightOption => Self::RightOption,
+            TriggerKey::CommandO => Self::CommandO,
         }
     }
 
@@ -87,6 +90,7 @@ impl HotkeySummary {
             Self::HoldFn => "Hold Fn",
             Self::DoubleTapFn => "Double-tap Fn",
             Self::RightOption => "Right-Option",
+            Self::CommandO => "Hold / Double-tap ⌘O",
         }
     }
 
