@@ -162,7 +162,7 @@ where
         let stored = StoredTranscript::new(
             record,
             now_ms,
-            None,
+            derive_dictation_title(clean_text),
             Some(TranscriptAppContext {
                 bundle_id: app_context.bundle_id.clone(),
                 app_name: app_context.app_name.clone(),
@@ -463,7 +463,7 @@ where
             let stored = StoredTranscript::new(
                 record,
                 now_ms,
-                None,
+                derive_dictation_title(clean_text.as_str()),
                 Some(TranscriptAppContext {
                     bundle_id: app_context.bundle_id.clone(),
                     app_name: app_context.app_name.clone(),
@@ -596,8 +596,67 @@ fn error_code(err: &XpcCoreError) -> &'static str {
     }
 }
 
+/// Maximum character length for an auto-derived single-line dictation title (`<= MAX_TITLE_CHARS`).
+const AUTO_DICTATION_TITLE_MAX_CHARS: usize = 72;
+
+/// Derives a sanitized single-line title (~72 chars, word-boundary trimmed) from cleaned dictation
+/// text so `list_transcripts` summaries are immediately readable without decrypting `.owot` files.
+#[must_use]
+pub fn derive_dictation_title(clean_text: &str) -> Option<String> {
+    let mut collapsed = String::new();
+    let mut prev_ws = false;
+    for ch in clean_text.chars() {
+        if ch.is_whitespace() {
+            if !collapsed.is_empty() && !prev_ws {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else if !ch.is_control() {
+            collapsed.push(ch);
+            prev_ws = false;
+        }
+    }
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= AUTO_DICTATION_TITLE_MAX_CHARS {
+        return Some(trimmed.to_owned());
+    }
+
+    let cutoff: String = trimmed
+        .chars()
+        .take(AUTO_DICTATION_TITLE_MAX_CHARS - 1)
+        .collect();
+    let word_trimmed = match cutoff.rfind(' ') {
+        Some(idx) if idx >= AUTO_DICTATION_TITLE_MAX_CHARS / 2 => cutoff[..idx].trim_end(),
+        _ => cutoff.trim_end(),
+    };
+    Some(format!("{word_trimmed}…"))
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::derive_dictation_title;
+
+    #[test]
+    fn derive_dictation_title_handles_short_multiline_long_and_empty_text() {
+        assert_eq!(derive_dictation_title("   \n\t  "), None);
+        assert_eq!(
+            derive_dictation_title("Hi Sarah,\n\nThanks for sending the deck."),
+            Some("Hi Sarah, Thanks for sending the deck.".to_owned())
+        );
+
+        let long = "We need to benchmark the cold start latency across Apple Silicon unified memory before cutting the release tag tomorrow afternoon.";
+        let title = derive_dictation_title(long).unwrap_or_default();
+        assert!(title.chars().count() <= 72, "title too long: {title}");
+        assert!(title.ends_with('…'));
+        assert!(title.starts_with("We need to benchmark"));
+    }
 }

@@ -118,6 +118,9 @@ pub struct StatusResponse {
     pub transcript_count: usize,
     /// Always `true`: transcripts and index metadata are AEAD-encrypted at rest.
     pub encrypted: bool,
+    /// Maximum `updated_at_unix_ms` across `index.enc` (`0` when store is empty).
+    #[serde(default)]
+    pub latest_updated_at_unix_ms: u64,
 }
 
 /// Response payload for `{ "op": "get_transcript", "id": ... }`.
@@ -235,13 +238,14 @@ pub fn handle_raw_request<K: KeyProvider>(
     };
 
     match request {
-        ControlRequest::Status => match store.transcript_count() {
-            Ok(transcript_count) => encode_ok_line(&StatusResponse {
+        ControlRequest::Status => match store.status_stats() {
+            Ok((transcript_count, latest_updated_at_unix_ms)) => encode_ok_line(&StatusResponse {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 protocol_version: CONTROL_PROTOCOL_VERSION,
                 standalone: true,
                 transcript_count,
                 encrypted: true,
+                latest_updated_at_unix_ms,
             }),
             Err(err) => encode_store_error_line(&err),
         },

@@ -266,6 +266,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
                 standalone: true,
                 transcript_count: 2,
                 encrypted: true,
+                latest_updated_at_unix_ms: 2_000,
             }
         }
     );
