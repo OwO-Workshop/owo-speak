@@ -1378,3 +1378,233 @@ fn test_misaligned_safetensors_rejected_cleanly() {
     assert_eq!((8 + header_len) % 16, 0);
     let _ = rt;
 }
+
+#[test]
+fn test_bf16_weights_cow_conversion_and_quantization_config_alias() {
+    let Some(rt) = get_runtime_or_skip() else {
+        return;
+    };
+
+    let dir = create_private_test_dir("bf16_cow_alias");
+    let cfg_res = Qwen3Config::synthetic_for_tests(1, 128, 256, 4, 2, 64, 128, 64, QuantBits::Q4);
+    assert!(cfg_res.is_ok());
+    let Ok(cfg) = cfg_res else { return };
+    let max_ctx = 64_usize;
+
+    let fixture_res = SyntheticModelFixture::generate(
+        &dir,
+        cfg.clone(),
+        QuantBits::Q4,
+        QuantBits::Q4,
+        max_ctx,
+        None,
+        5150,
+    );
+    assert!(fixture_res.is_ok());
+    let Ok(fixture) = fixture_res else { return };
+
+    // Rewrite every F16 tensor in the synthetic safetensors file to BF16 to mirror upstream
+    // `mlx-community/Qwen3-*-4bit` checkpoints.
+    let orig_path = fixture.model_root.join(&fixture.weights_rel);
+    let orig_bytes_res = std::fs::read(&orig_path);
+    assert!(orig_bytes_res.is_ok());
+    let Ok(orig_bytes) = orig_bytes_res else {
+        return;
+    };
+    let st_res = safetensors::SafeTensors::deserialize(&orig_bytes);
+    assert!(st_res.is_ok());
+    let Ok(st) = st_res else { return };
+
+    let mut owned_tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+    for (name, view) in st.tensors() {
+        let shape = view.shape().to_vec();
+        match view.dtype() {
+            safetensors::Dtype::U32 => {
+                owned_tensors.push((name, "U32", shape, view.data().to_vec()));
+            }
+            safetensors::Dtype::F16 => {
+                let mut bf16_bytes = Vec::with_capacity(view.data().len());
+                for chunk in view.data().as_chunks::<2>().0 {
+                    let f16 = u16::from_le_bytes(*chunk);
+                    let val = owo_qwen3_metal::f16_bits_to_f32(f16);
+                    let bf16 = (val.to_bits() >> 16) as u16;
+                    bf16_bytes.extend_from_slice(&bf16.to_le_bytes());
+                }
+                owned_tensors.push((name, "BF16", shape, bf16_bytes));
+            }
+            other => {
+                assert!(
+                    matches!(other, safetensors::Dtype::U32 | safetensors::Dtype::F16),
+                    "unexpected dtype {other:?}"
+                );
+            }
+        }
+    }
+    let borrowed: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = owned_tensors
+        .iter()
+        .map(|(n, dt, sh, data)| (n.as_str(), *dt, sh.clone(), data.clone()))
+        .collect();
+    let bf16_st_res = serialize_aligned_safetensors(&borrowed);
+    assert!(bf16_st_res.is_ok());
+    let Ok(bf16_st_bytes) = bf16_st_res else {
+        return;
+    };
+
+    let bf16_rel = std::path::PathBuf::from("model_bf16.safetensors");
+    let bf16_path = fixture.model_root.join(&bf16_rel);
+    assert!(std::fs::write(&bf16_path, &bf16_st_bytes).is_ok());
+
+    // Write config.json using `quantization_config` alias instead of `quantization`.
+    let cfg_json = format!(
+        r#"{{
+            "num_hidden_layers": {},
+            "hidden_size": {},
+            "intermediate_size": {},
+            "num_attention_heads": {},
+            "num_key_value_heads": {},
+            "head_dim": {},
+            "attention_bias": false,
+            "rms_norm_eps": {},
+            "rope_theta": {},
+            "hidden_act": "silu",
+            "tie_word_embeddings": true,
+            "vocab_size": {},
+            "quantization_config": {{"group_size": 64, "bits": 4}}
+        }}"#,
+        cfg.num_hidden_layers,
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+        cfg.rms_norm_eps,
+        cfg.rope_theta,
+        cfg.vocab_size,
+    );
+    let cfg_rel = std::path::PathBuf::from("config_alias.json");
+    assert!(std::fs::write(fixture.model_root.join(&cfg_rel), cfg_json).is_ok());
+
+    let mut engine_cfg =
+        Qwen3MetalConfig::production(fixture.model_root.clone(), cfg_rel, bf16_rel);
+    engine_cfg.require_production_config = false;
+    engine_cfg.max_ctx = max_ctx;
+    engine_cfg.max_batch = 16;
+
+    let Ok(tok) = ByteFallbackTokenizer::new(cfg.vocab_size, vec![127]) else {
+        return;
+    };
+    let eng_res = Qwen3MetalEngine::load(Arc::clone(&rt), engine_cfg, Box::new(tok));
+    assert!(eng_res.is_ok(), "BF16 engine load failed: {eng_res:?}");
+    let Ok(mut engine) = eng_res else { return };
+
+    // Verify BF16 forward produces close logits vs the F16 engine.
+    let f16_cfg = Qwen3MetalConfig::synthetic(
+        fixture.model_root.clone(),
+        fixture.weights_rel.clone(),
+        cfg.clone(),
+        max_ctx,
+    );
+    let Ok(tok2) = ByteFallbackTokenizer::new(cfg.vocab_size, vec![127]) else {
+        return;
+    };
+    let f16_res = Qwen3MetalEngine::load(Arc::clone(&rt), f16_cfg, Box::new(tok2));
+    assert!(f16_res.is_ok());
+    let Ok(mut f16_engine) = f16_res else { return };
+
+    let prompt = [1_u32, 7, 19, 42];
+    let bf16_out = engine.forward_batch_logits(&prompt, 0);
+    let f16_out = f16_engine.forward_batch_logits(&prompt, 0);
+    assert!(bf16_out.is_ok() && f16_out.is_ok());
+    let (Ok((bf16_logits, _)), Ok((f16_logits, _))) = (bf16_out, f16_out) else {
+        return;
+    };
+    let diff = max_abs_diff(&bf16_logits, &f16_logits);
+    assert!(
+        diff < 0.25,
+        "BF16->F16 logits diverged too far from F16: {diff}"
+    );
+
+    // Verify disk file was never mutated by COW conversion.
+    let on_disk_after = std::fs::read(&bf16_path);
+    assert!(on_disk_after.is_ok());
+    if let Ok(bytes_after) = on_disk_after {
+        assert_eq!(bytes_after, bf16_st_bytes);
+    }
+
+    fixture.cleanup();
+}
+
+#[test]
+fn test_logits_mode_prefill_parity_and_dispatch_reduction() {
+    let Some(rt) = get_runtime_or_skip() else {
+        return;
+    };
+
+    let dir = create_private_test_dir("logits_mode_prefill");
+    let cfg_res = Qwen3Config::synthetic_for_tests(2, 128, 256, 4, 2, 64, 128, 64, QuantBits::Q4);
+    assert!(cfg_res.is_ok());
+    let Ok(cfg) = cfg_res else { return };
+    let max_ctx = 64_usize;
+
+    let fixture_res = SyntheticModelFixture::generate(
+        &dir,
+        cfg.clone(),
+        QuantBits::Q4,
+        QuantBits::Q4,
+        max_ctx,
+        None,
+        7777,
+    );
+    assert!(fixture_res.is_ok());
+    let Ok(fixture) = fixture_res else { return };
+
+    let mut engine_cfg = Qwen3MetalConfig::synthetic(
+        fixture.model_root.clone(),
+        fixture.weights_rel.clone(),
+        cfg.clone(),
+        max_ctx,
+    );
+    engine_cfg.max_batch = 8;
+
+    let Ok(tok) = ByteFallbackTokenizer::new(cfg.vocab_size, vec![127]) else {
+        return;
+    };
+    let eng_res = Qwen3MetalEngine::load(Arc::clone(&rt), engine_cfg, Box::new(tok));
+    assert!(eng_res.is_ok());
+    let Ok(mut engine) = eng_res else { return };
+
+    let prompt: Vec<u32> = (0..13).map(|i| (i * 7 + 5) % 120).collect();
+
+    // Baseline: full AllRows argmax across both chunks.
+    let all_rows = engine.eval_batch_argmax(&prompt, 0);
+    assert!(all_rows.is_ok());
+    let Ok(all_preds) = all_rows else { return };
+    let expected_first = all_preds.last().copied();
+    let all_rows_dispatches = engine.last_step_stats().dispatches;
+    let baseline_kv = engine.read_kv_slot_bytes(0, 0, prompt.len());
+    assert!(baseline_kv.is_ok());
+    let Ok(baseline_kv) = baseline_kv else { return };
+
+    // Fast path: LogitsMode::None on chunk 0 + LogitsMode::LastRowOnly on chunk 1.
+    assert!(engine.zero_kv_cache().is_ok());
+    let last_only = engine.eval_prefill_last_argmax(&prompt, 0);
+    assert!(last_only.is_ok());
+    let Ok(fast_first) = last_only else { return };
+    assert_eq!(fast_first, expected_first);
+    let fast_kv = engine.read_kv_slot_bytes(0, 0, prompt.len());
+    assert!(fast_kv.is_ok());
+    let Ok(fast_kv) = fast_kv else { return };
+    assert_eq!(fast_kv, baseline_kv);
+
+    // LogitsMode::None skips final RMSNorm + lm_head + 2-stage argmax (4 fewer dispatches).
+    assert!(engine.zero_kv_cache().is_ok());
+    assert!(engine.eval_prefill_kv_only(&prompt[..5], 0).is_ok());
+    let kv_only_dispatches = engine.last_step_stats().dispatches;
+    assert_eq!(
+        kv_only_dispatches + 4,
+        all_rows_dispatches,
+        "LogitsMode::None should skip exactly 4 tail dispatches"
+    );
+
+    fixture.cleanup();
+}

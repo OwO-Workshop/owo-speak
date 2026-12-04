@@ -95,6 +95,19 @@ impl Qwen3Tokenizer for ByteFallbackTokenizer {
     }
 }
 
+/// Controls how many output rows of final RMSNorm + tied `lm_head` + argmax are evaluated in a
+/// single-encoder forward chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogitsMode {
+    /// Populate the KV cache only; skip final RMSNorm, tied `lm_head`, and argmax completely.
+    None,
+    /// Evaluate final RMSNorm, tied `lm_head`, and argmax for the final token row (`m - 1`) only.
+    LastRowOnly,
+    /// Evaluate final RMSNorm, tied `lm_head`, and argmax for all `M` token rows (PLD verify /
+    /// parity tests).
+    AllRows,
+}
+
 /// Dispatch telemetry captured from the most recent forward step for single-encoder verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StepDispatchStats {
@@ -442,13 +455,67 @@ impl Qwen3MetalEngine {
         tokens: &[u32],
         start_pos: usize,
     ) -> MetalResult<(Vec<f32>, Vec<u32>)> {
-        let pairs = self.run_single_encoder_chunk(tokens, start_pos)?;
+        let pairs = self.run_single_encoder_chunk(tokens, start_pos, LogitsMode::AllRows)?;
         let active = self.active_ref()?;
         let v_size = self.model_config.vocab_size;
         let count = tokens.len() * v_size;
         let logits_f32 = f16_bits_slice_to_f32(&active.scratch.logits_buf.as_slice()[..count]);
         let argmax_ids = pairs.into_iter().map(|p| p.token_id).collect();
         Ok((logits_f32, argmax_ids))
+    }
+
+    /// Prefills `tokens` starting at `start_pos`, skipping tied `lm_head`/argmax on intermediate
+    /// chunks ([`LogitsMode::None`]) and evaluating only the final token row
+    /// ([`LogitsMode::LastRowOnly`]) on the final chunk.
+    pub fn eval_prefill_last_argmax(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> MetalResult<Option<u32>> {
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let max_batch = self.config.max_batch;
+        let total_chunks = tokens.len().div_ceil(max_batch);
+        let mut pos = start_pos;
+        let mut last_token = None;
+
+        for (chunk_idx, chunk) in tokens.chunks(max_batch).enumerate() {
+            let mode = if chunk_idx + 1 == total_chunks {
+                LogitsMode::LastRowOnly
+            } else {
+                LogitsMode::None
+            };
+            let pairs = self.run_single_encoder_chunk(chunk, pos, mode)?;
+            if let Some(pair) = pairs.last() {
+                last_token = Some(pair.token_id);
+            }
+            pos = pos
+                .checked_add(chunk.len())
+                .ok_or(MetalEngineError::ArithmeticOverflow {
+                    context: "eval_prefill_last_argmax pos",
+                })?;
+        }
+        Ok(last_token)
+    }
+
+    /// Prefills `tokens` into the KV cache starting at `start_pos` without dispatching final
+    /// RMSNorm, tied `lm_head`, or argmax ([`LogitsMode::None`]).
+    pub fn eval_prefill_kv_only(&mut self, tokens: &[u32], start_pos: usize) -> MetalResult<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let max_batch = self.config.max_batch;
+        let mut pos = start_pos;
+        for chunk in tokens.chunks(max_batch) {
+            let _ = self.run_single_encoder_chunk(chunk, pos, LogitsMode::None)?;
+            pos = pos
+                .checked_add(chunk.len())
+                .ok_or(MetalEngineError::ArithmeticOverflow {
+                    context: "eval_prefill_kv_only pos",
+                })?;
+        }
+        Ok(())
     }
 
     /// Explicitly dispatches the GPU `kv_zero_range` kernel across `[start_pos, end_pos)` for all
@@ -545,12 +612,14 @@ impl Qwen3MetalEngine {
             })
     }
 
-    /// Encodes all Transformer layers + final norm + tied `lm_head` + 2-stage on-GPU argmax into
-    /// **one** `MTLCommandBuffer` and **one** `MTLComputeCommandEncoder`.
+    /// Encodes all Transformer layers plus optional final norm + tied `lm_head` + 2-stage on-GPU
+    /// argmax (controlled by `logits_mode`) into **one** `MTLCommandBuffer` and **one**
+    /// `MTLComputeCommandEncoder`.
     fn run_single_encoder_chunk(
         &mut self,
         tokens: &[u32],
         start_pos: usize,
+        logits_mode: LogitsMode,
     ) -> MetalResult<Vec<ArgmaxPair>> {
         let m = tokens.len();
         if m == 0 {
@@ -958,69 +1027,90 @@ impl Qwen3MetalEngine {
             );
         }
 
-        // 3. Final fused residual add + final RMSNorm
-        {
-            let rms_params = RmsNormParams {
-                m: m as u32,
-                hidden_size: h as u32,
-                eps,
+        // 3-5. Optional final RMSNorm + tied `lm_head` + 2-stage on-GPU argmax.
+        let out_m = match logits_mode {
+            LogitsMode::None => 0,
+            LogitsMode::LastRowOnly => 1,
+            LogitsMode::AllRows => m,
+        };
+        if out_m > 0 {
+            let row_byte_offset = match logits_mode {
+                LogitsMode::LastRowOnly => (m - 1) * h * 2,
+                LogitsMode::AllRows | LogitsMode::None => 0,
             };
-            encoder.setComputePipelineState(&pipelines.add_rms_norm);
-            bind_buffer(&encoder, scratch.hidden.mtl_buffer(), 0, 0);
-            bind_buffer(&encoder, scratch.ffn_out.mtl_buffer(), 0, 1);
-            bind_buffer(&encoder, weight_buf, weights.final_norm.offset, 2);
-            bind_buffer(&encoder, scratch.norm_buf.mtl_buffer(), 0, 3);
-            bind_bytes(&encoder, &rms_params, 4);
-            encoder
-                .dispatchThreadgroups_threadsPerThreadgroup(mtl_size(m, 1, 1), mtl_size(256, 1, 1));
-            dispatches += 1;
-        }
 
-        // 4. Tied `lm_head` projection reusing `embed_tokens` quantized weights -> logits_buf [M, V]
-        encode_quant_proj(
-            &encoder,
-            pipelines,
-            scratch.norm_buf.mtl_buffer(),
-            weight_buf,
-            &weights.embed_tokens,
-            scratch.logits_buf.mtl_buffer(),
-            m,
-        );
-        dispatches += 1;
+            // 3. Final fused residual add + final RMSNorm
+            {
+                let rms_params = RmsNormParams {
+                    m: out_m as u32,
+                    hidden_size: h as u32,
+                    eps,
+                };
+                encoder.setComputePipelineState(&pipelines.add_rms_norm);
+                bind_buffer(&encoder, scratch.hidden.mtl_buffer(), row_byte_offset, 0);
+                bind_buffer(&encoder, scratch.ffn_out.mtl_buffer(), row_byte_offset, 1);
+                bind_buffer(&encoder, weight_buf, weights.final_norm.offset, 2);
+                bind_buffer(&encoder, scratch.norm_buf.mtl_buffer(), 0, 3);
+                bind_bytes(&encoder, &rms_params, 4);
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size(out_m, 1, 1),
+                    mtl_size(256, 1, 1),
+                );
+                dispatches += 1;
+            }
 
-        // 5. 2-stage on-GPU argmax writing ONLY `M * 8` bytes to shared `argmax_out`.
-        {
-            let stage1 = ArgmaxStage1Params {
-                m: m as u32,
-                vocab_size: vocab_size as u32,
-                num_chunks: scratch.argmax_chunks as u32,
-            };
-            encoder.setComputePipelineState(&pipelines.argmax_stage1);
-            bind_buffer(&encoder, scratch.logits_buf.mtl_buffer(), 0, 0);
-            bind_buffer(&encoder, scratch.argmax_partials.mtl_buffer(), 0, 1);
-            bind_bytes(&encoder, &stage1, 2);
-            encoder.dispatchThreadgroups_threadsPerThreadgroup(
-                mtl_size(scratch.argmax_chunks, m, 1),
-                mtl_size(256, 1, 1),
+            // 4. Tied `lm_head` projection reusing `embed_tokens` quantized weights -> logits_buf [out_m, V]
+            encode_quant_proj(
+                &encoder,
+                pipelines,
+                scratch.norm_buf.mtl_buffer(),
+                weight_buf,
+                &weights.embed_tokens,
+                scratch.logits_buf.mtl_buffer(),
+                out_m,
             );
+            dispatches += 1;
 
-            let stage2 = ArgmaxStage2Params {
-                m: m as u32,
-                num_chunks: scratch.argmax_chunks as u32,
-            };
-            encoder.setComputePipelineState(&pipelines.argmax_stage2);
-            bind_buffer(&encoder, scratch.argmax_partials.mtl_buffer(), 0, 0);
-            bind_buffer(&encoder, scratch.argmax_out.mtl_buffer(), 0, 1);
-            bind_bytes(&encoder, &stage2, 2);
-            encoder
-                .dispatchThreadgroups_threadsPerThreadgroup(mtl_size(m, 1, 1), mtl_size(256, 1, 1));
-            dispatches += 2;
+            // 5. 2-stage on-GPU argmax writing ONLY `out_m * 8` bytes to shared `argmax_out`.
+            {
+                let stage1 = ArgmaxStage1Params {
+                    m: out_m as u32,
+                    vocab_size: vocab_size as u32,
+                    num_chunks: scratch.argmax_chunks as u32,
+                };
+                encoder.setComputePipelineState(&pipelines.argmax_stage1);
+                bind_buffer(&encoder, scratch.logits_buf.mtl_buffer(), 0, 0);
+                bind_buffer(&encoder, scratch.argmax_partials.mtl_buffer(), 0, 1);
+                bind_bytes(&encoder, &stage1, 2);
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size(scratch.argmax_chunks, out_m, 1),
+                    mtl_size(256, 1, 1),
+                );
+
+                let stage2 = ArgmaxStage2Params {
+                    m: out_m as u32,
+                    num_chunks: scratch.argmax_chunks as u32,
+                };
+                encoder.setComputePipelineState(&pipelines.argmax_stage2);
+                bind_buffer(&encoder, scratch.argmax_partials.mtl_buffer(), 0, 0);
+                bind_buffer(&encoder, scratch.argmax_out.mtl_buffer(), 0, 1);
+                bind_bytes(&encoder, &stage2, 2);
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size(out_m, 1, 1),
+                    mtl_size(256, 1, 1),
+                );
+                dispatches += 2;
+            }
         }
 
         end_encoding(&encoder);
         self.runtime.commit_and_wait(cmd_buf, "qwen3_forward")?;
 
-        let results = self.active_ref()?.scratch.argmax_out.as_slice()[..m].to_vec();
+        let results = if out_m > 0 {
+            self.active_ref()?.scratch.argmax_out.as_slice()[..out_m].to_vec()
+        } else {
+            Vec::new()
+        };
         self.kv_pos = end_pos;
         self.high_water_kv_pos = self.high_water_kv_pos.max(end_pos);
         self.last_step_stats = StepDispatchStats {
@@ -1052,7 +1142,7 @@ impl TokenStepBackend for Qwen3MetalEngine {
         let mut pos = start_pos;
 
         for chunk in tokens.chunks(max_batch) {
-            let pairs = self.run_single_encoder_chunk(chunk, pos)?;
+            let pairs = self.run_single_encoder_chunk(chunk, pos, LogitsMode::AllRows)?;
             all_preds.extend(pairs.into_iter().map(|p| p.token_id));
             pos = pos
                 .checked_add(chunk.len())
@@ -1102,7 +1192,7 @@ impl CleanupBackend for Qwen3MetalEngine {
         self.high_water_kv_pos = 0;
 
         if !tokens.is_empty() {
-            let _ = self.eval_batch_argmax(&tokens, 0)?;
+            self.eval_prefill_kv_only(&tokens, 0)?;
         }
         self.static_prefix_len = tokens.len();
         Ok(PrefixHandle {
@@ -1161,10 +1251,11 @@ impl CleanupBackend for Qwen3MetalEngine {
         // Run prefill + PLD decode, then ALWAYS wipe user-turn KV slots on GPU (even on error).
         let run_result: LlmResult<(f64, f64, owo_llm::PldOutput)> = (|| {
             let prefill_start = Instant::now();
-            let prefill_preds = self.eval_batch_argmax(&dynamic_tokens, self.static_prefix_len)?;
+            let first_token =
+                self.eval_prefill_last_argmax(&dynamic_tokens, self.static_prefix_len)?;
             let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
 
-            let Some(&first_token) = prefill_preds.last() else {
+            let Some(first_token) = first_token else {
                 return Err(LlmError::InferenceFailed {
                     context: "qwen3 prefill",
                     detail: "prefill returned no argmax token".to_owned(),

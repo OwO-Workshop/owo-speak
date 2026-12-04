@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{MetalEngineError, MetalResult};
+use crate::fp16::convert_bf16_bytes_to_f16_in_place;
 use crate::metal_runtime::InFlightCommandTracker;
 
 /// Canonical Qwen3 layer count (`28` for both `0.6B` and `1.7B`).
@@ -132,7 +133,7 @@ pub struct Qwen3Config {
     /// Vocabulary size (`151,936`).
     pub vocab_size: usize,
     /// Optional MLX quantization metadata (`group_size in {32, 64}`, `bits in {4, 8}`).
-    #[serde(default)]
+    #[serde(default, alias = "quantization_config")]
     pub quantization: Option<QuantizationSpec>,
 }
 
@@ -561,6 +562,14 @@ fn verify_manifest_pin(path: &Path, file_len: u64, pin: &ModelManifestPin) -> Me
     Ok(())
 }
 
+/// Validated byte span of a `Dtype::BF16` tensor inside a `safetensors` payload that must be
+/// converted in place to `F16` on a private Copy-on-Write mapping before GPU dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Bf16Span {
+    offset: usize,
+    byte_len: usize,
+}
+
 /// RAII owner of a read-only 16 KB page-aligned `mmap(MAP_PRIVATE)` mapping.
 pub struct MmapOwner {
     ptr: NonNull<u8>,
@@ -615,6 +624,99 @@ impl MmapOwner {
             aligned_len,
             file_len,
         })
+    }
+
+    /// Maps `file` Copy-on-Write (`MAP_PRIVATE`), converts only the validated `BF16` tensor byte
+    /// spans in place to IEEE-754 `F16` (preserving exact tensor offsets and keeping untouched
+    /// weight pages clean file-backed zero-copy), then restores `PROT_READ` immutability.
+    fn map_private_cow_bf16_to_f16(
+        file: &File,
+        file_len: usize,
+        spans: &[Bf16Span],
+    ) -> MetalResult<Self> {
+        let aligned_len = align_up_to_apple_page(file_len)?;
+        // SAFETY: `fd` is an open, valid regular file descriptor; `MAP_PRIVATE` guarantees disk
+        // files are never mutated; `aligned_len` is a non-zero 16 KB page multiple.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                aligned_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(MetalEngineError::Io {
+                context: "mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE) for BF16 conversion",
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        let ptr =
+            NonNull::new(raw.cast::<u8>()).ok_or(MetalEngineError::BufferAllocationFailed {
+                context: "mmap COW returned null",
+                bytes: aligned_len,
+            })?;
+        if !(ptr.as_ptr() as usize).is_multiple_of(APPLE_SILICON_PAGE_SIZE) {
+            // SAFETY: `raw` came directly from `mmap(..., aligned_len, ...)` above.
+            let _ = unsafe { libc::munmap(raw, aligned_len) };
+            return Err(MetalEngineError::BufferAllocationFailed {
+                context: "mmap COW not 16 KB page-aligned",
+                bytes: aligned_len,
+            });
+        }
+
+        let owner = Self {
+            ptr,
+            aligned_len,
+            file_len,
+        };
+
+        // SAFETY: `owner` exclusively owns this writable `MAP_PRIVATE` region `[0..file_len]`
+        // and no `MTLBuffer` or external reference exists yet.
+        let mutable_bytes =
+            unsafe { std::slice::from_raw_parts_mut(owner.ptr.as_ptr(), owner.file_len) };
+        for span in spans {
+            let end = span.offset.checked_add(span.byte_len).ok_or(
+                MetalEngineError::ArithmeticOverflow {
+                    context: "bf16 span end",
+                },
+            )?;
+            if end > mutable_bytes.len() {
+                return Err(MetalEngineError::InvalidWeights {
+                    context: "bf16 conversion bounds",
+                    detail: format!(
+                        "BF16 span [{}, {end}) exceeds file length {}",
+                        span.offset,
+                        mutable_bytes.len()
+                    ),
+                });
+            }
+            if !convert_bf16_bytes_to_f16_in_place(&mut mutable_bytes[span.offset..end]) {
+                return Err(MetalEngineError::InvalidWeights {
+                    context: "bf16 conversion alignment",
+                    detail: format!("BF16 span length {} is not even", span.byte_len),
+                });
+            }
+        }
+
+        // SAFETY: `owner.ptr` is 16 KB page-aligned and `owner.aligned_len` spans this private
+        // mapping exclusively; downgrading to `PROT_READ` restores immutable read-only invariants.
+        let rc = unsafe {
+            libc::mprotect(
+                owner.ptr.as_ptr().cast::<c_void>(),
+                owner.aligned_len,
+                libc::PROT_READ,
+            )
+        };
+        if rc != 0 {
+            return Err(MetalEngineError::Io {
+                context: "mprotect(PROT_READ) after BF16 conversion",
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(owner)
     }
 
     /// Returns the base non-null pointer (`16,384`-byte aligned).
@@ -714,7 +816,17 @@ impl MappedWeightBuffer {
                 context: "weight file length to usize",
             })?;
         let mmap_owner = MmapOwner::map_readonly(&file, file_len)?;
+        Self::from_mmap(device, in_flight, canonical_path, mmap_owner)
+    }
 
+    /// Wraps an already-validated 16 KB page-aligned read-only [`MmapOwner`] zero-copy into one
+    /// `StorageModeShared` `MTLBuffer`.
+    pub fn from_mmap(
+        device: &ProtocolObject<dyn MTLDevice>,
+        in_flight: Arc<InFlightCommandTracker>,
+        canonical_path: PathBuf,
+        mmap_owner: MmapOwner,
+    ) -> MetalResult<Self> {
         // SAFETY:
         // - `mmap_owner.as_non_null()` is valid, readable, and strictly 16,384-byte aligned.
         // - `mmap_owner.aligned_len()` is a non-zero multiple of Apple Silicon's 16,384-byte
@@ -998,90 +1110,116 @@ impl LoraAdapterWeights {
             verify_manifest_pin(&canonical, meta.len(), pin)?;
         }
 
-        let buffer = MappedWeightBuffer::map_file(device, in_flight, canonical)?;
-        let bytes = buffer.as_file_bytes();
-        let data_base = parse_safetensors_data_offset(bytes)?;
-        let st =
-            SafeTensors::deserialize(bytes).map_err(|err| MetalEngineError::InvalidWeights {
-                context: "deserialize lora safetensors",
-                detail: err.to_string(),
+        let file = open_regular_readonly(&canonical, "open lora safetensors")?;
+        let meta = file.metadata().map_err(|source| MetalEngineError::Io {
+            context: "stat lora safetensors",
+            source,
+        })?;
+        let file_len =
+            usize::try_from(meta.len()).map_err(|_| MetalEngineError::ArithmeticOverflow {
+                context: "lora file length to usize",
+            })?;
+        let mut mmap_owner = MmapOwner::map_readonly(&file, file_len)?;
+        let mut bf16_spans = Vec::new();
+        let layers = {
+            let bytes = mmap_owner.as_file_bytes();
+            let data_base = parse_safetensors_data_offset(bytes)?;
+            let st = SafeTensors::deserialize(bytes).map_err(|err| {
+                MetalEngineError::InvalidWeights {
+                    context: "deserialize lora safetensors",
+                    detail: err.to_string(),
+                }
             })?;
 
-        let h = config.hidden_size;
-        let i_dim = config.intermediate_size;
-        let q_out = config.q_proj_out_dim();
-        let kv_out = config.kv_proj_out_dim();
+            let h = config.hidden_size;
+            let i_dim = config.intermediate_size;
+            let q_out = config.q_proj_out_dim();
+            let kv_out = config.kv_proj_out_dim();
 
-        let mut layers = Vec::with_capacity(config.num_hidden_layers);
-        for layer_idx in 0..config.num_hidden_layers {
-            let prefix = format!("model.layers.{layer_idx}");
-            let layer = LoraLayerRefs {
-                q_proj: parse_optional_lora_pair(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{prefix}.self_attn.q_proj"),
-                    rank,
-                    h,
-                    q_out,
-                )?,
-                k_proj: parse_optional_lora_pair(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{prefix}.self_attn.k_proj"),
-                    rank,
-                    h,
-                    kv_out,
-                )?,
-                v_proj: parse_optional_lora_pair(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{prefix}.self_attn.v_proj"),
-                    rank,
-                    h,
-                    kv_out,
-                )?,
-                o_proj: parse_optional_lora_pair(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{prefix}.self_attn.o_proj"),
-                    rank,
-                    q_out,
-                    h,
-                )?,
-                gate_proj: parse_optional_lora_pair(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{prefix}.mlp.gate_proj"),
-                    rank,
-                    h,
-                    i_dim,
-                )?,
-                up_proj: parse_optional_lora_pair(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{prefix}.mlp.up_proj"),
-                    rank,
-                    h,
-                    i_dim,
-                )?,
-                down_proj: parse_optional_lora_pair(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{prefix}.mlp.down_proj"),
-                    rank,
-                    i_dim,
-                    h,
-                )?,
-            };
-            layers.push(layer);
+            let mut layers = Vec::with_capacity(config.num_hidden_layers);
+            for layer_idx in 0..config.num_hidden_layers {
+                let prefix = format!("model.layers.{layer_idx}");
+                let layer = LoraLayerRefs {
+                    q_proj: parse_optional_lora_pair(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{prefix}.self_attn.q_proj"),
+                        rank,
+                        h,
+                        q_out,
+                        &mut bf16_spans,
+                    )?,
+                    k_proj: parse_optional_lora_pair(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{prefix}.self_attn.k_proj"),
+                        rank,
+                        h,
+                        kv_out,
+                        &mut bf16_spans,
+                    )?,
+                    v_proj: parse_optional_lora_pair(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{prefix}.self_attn.v_proj"),
+                        rank,
+                        h,
+                        kv_out,
+                        &mut bf16_spans,
+                    )?,
+                    o_proj: parse_optional_lora_pair(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{prefix}.self_attn.o_proj"),
+                        rank,
+                        q_out,
+                        h,
+                        &mut bf16_spans,
+                    )?,
+                    gate_proj: parse_optional_lora_pair(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{prefix}.mlp.gate_proj"),
+                        rank,
+                        h,
+                        i_dim,
+                        &mut bf16_spans,
+                    )?,
+                    up_proj: parse_optional_lora_pair(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{prefix}.mlp.up_proj"),
+                        rank,
+                        h,
+                        i_dim,
+                        &mut bf16_spans,
+                    )?,
+                    down_proj: parse_optional_lora_pair(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{prefix}.mlp.down_proj"),
+                        rank,
+                        i_dim,
+                        h,
+                        &mut bf16_spans,
+                    )?,
+                };
+                layers.push(layer);
+            }
+            layers
+        };
+
+        if !bf16_spans.is_empty() {
+            mmap_owner = MmapOwner::map_private_cow_bf16_to_f16(&file, file_len, &bf16_spans)?;
         }
+        let buffer = MappedWeightBuffer::from_mmap(device, in_flight, canonical, mmap_owner)?;
 
         Ok(Self {
             buffer,
@@ -1115,131 +1253,169 @@ impl LoadedQwen3Weights {
             verify_manifest_pin(&canonical, meta.len(), pin)?;
         }
 
-        let buffer = MappedWeightBuffer::map_file(device, in_flight, canonical)?;
-        let bytes = buffer.as_file_bytes();
-        let data_base = parse_safetensors_data_offset(bytes)?;
-        let st =
-            SafeTensors::deserialize(bytes).map_err(|err| MetalEngineError::InvalidWeights {
-                context: "deserialize model safetensors",
-                detail: err.to_string(),
+        let file = open_regular_readonly(&canonical, "open safetensors weight file")?;
+        let meta = file.metadata().map_err(|source| MetalEngineError::Io {
+            context: "stat safetensors weight file",
+            source,
+        })?;
+        let file_len =
+            usize::try_from(meta.len()).map_err(|_| MetalEngineError::ArithmeticOverflow {
+                context: "weight file length to usize",
+            })?;
+        let mut mmap_owner = MmapOwner::map_readonly(&file, file_len)?;
+        let mut bf16_spans = Vec::new();
+        let (embed_tokens, final_norm, layers) = {
+            let bytes = mmap_owner.as_file_bytes();
+            let data_base = parse_safetensors_data_offset(bytes)?;
+            let st = SafeTensors::deserialize(bytes).map_err(|err| {
+                MetalEngineError::InvalidWeights {
+                    context: "deserialize model safetensors",
+                    detail: err.to_string(),
+                }
             })?;
 
-        let h = config.hidden_size;
-        let i_dim = config.intermediate_size;
-        let q_out = config.q_proj_out_dim();
-        let kv_out = config.kv_proj_out_dim();
-        let d = config.head_dim;
-        let g = config.group_size();
+            let h = config.hidden_size;
+            let i_dim = config.intermediate_size;
+            let q_out = config.q_proj_out_dim();
+            let kv_out = config.kv_proj_out_dim();
+            let d = config.head_dim;
+            let g = config.group_size();
 
-        let embed_tokens = parse_quantized_tensor(
-            &st,
-            bytes,
-            data_base,
-            "model.embed_tokens",
-            config.vocab_size,
-            h,
-            g,
-        )?;
-        let final_norm = parse_fp16_1d(&st, bytes, data_base, "model.norm.weight", h)?;
+            let embed_tokens = parse_quantized_tensor(
+                &st,
+                bytes,
+                data_base,
+                "model.embed_tokens",
+                config.vocab_size,
+                h,
+                g,
+                &mut bf16_spans,
+            )?;
+            let final_norm = parse_fp16_1d(
+                &st,
+                bytes,
+                data_base,
+                "model.norm.weight",
+                h,
+                &mut bf16_spans,
+            )?;
 
-        let mut layers = Vec::with_capacity(config.num_hidden_layers);
-        for layer_idx in 0..config.num_hidden_layers {
-            let p = format!("model.layers.{layer_idx}");
-            let layer = LayerWeightRefs {
-                input_layernorm: parse_fp16_1d(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{p}.input_layernorm.weight"),
-                    h,
-                )?,
-                post_attention_layernorm: parse_fp16_1d(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{p}.post_attention_layernorm.weight"),
-                    h,
-                )?,
-                q_proj: parse_quantized_tensor(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{p}.self_attn.q_proj"),
-                    q_out,
-                    h,
-                    g,
-                )?,
-                k_proj: parse_quantized_tensor(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{p}.self_attn.k_proj"),
-                    kv_out,
-                    h,
-                    g,
-                )?,
-                v_proj: parse_quantized_tensor(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{p}.self_attn.v_proj"),
-                    kv_out,
-                    h,
-                    g,
-                )?,
-                o_proj: parse_quantized_tensor(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{p}.self_attn.o_proj"),
-                    h,
-                    q_out,
-                    g,
-                )?,
-                q_norm: parse_fp16_1d(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{p}.self_attn.q_norm.weight"),
-                    d,
-                )?,
-                k_norm: parse_fp16_1d(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{p}.self_attn.k_norm.weight"),
-                    d,
-                )?,
-                gate_proj: parse_quantized_tensor(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{p}.mlp.gate_proj"),
-                    i_dim,
-                    h,
-                    g,
-                )?,
-                up_proj: parse_quantized_tensor(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{p}.mlp.up_proj"),
-                    i_dim,
-                    h,
-                    g,
-                )?,
-                down_proj: parse_quantized_tensor(
-                    &st,
-                    bytes,
-                    data_base,
-                    &format!("{p}.mlp.down_proj"),
-                    h,
-                    i_dim,
-                    g,
-                )?,
-            };
-            layers.push(layer);
+            let mut layers = Vec::with_capacity(config.num_hidden_layers);
+            for layer_idx in 0..config.num_hidden_layers {
+                let p = format!("model.layers.{layer_idx}");
+                let layer = LayerWeightRefs {
+                    input_layernorm: parse_fp16_1d(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{p}.input_layernorm.weight"),
+                        h,
+                        &mut bf16_spans,
+                    )?,
+                    post_attention_layernorm: parse_fp16_1d(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{p}.post_attention_layernorm.weight"),
+                        h,
+                        &mut bf16_spans,
+                    )?,
+                    q_proj: parse_quantized_tensor(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{p}.self_attn.q_proj"),
+                        q_out,
+                        h,
+                        g,
+                        &mut bf16_spans,
+                    )?,
+                    k_proj: parse_quantized_tensor(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{p}.self_attn.k_proj"),
+                        kv_out,
+                        h,
+                        g,
+                        &mut bf16_spans,
+                    )?,
+                    v_proj: parse_quantized_tensor(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{p}.self_attn.v_proj"),
+                        kv_out,
+                        h,
+                        g,
+                        &mut bf16_spans,
+                    )?,
+                    o_proj: parse_quantized_tensor(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{p}.self_attn.o_proj"),
+                        h,
+                        q_out,
+                        g,
+                        &mut bf16_spans,
+                    )?,
+                    q_norm: parse_fp16_1d(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{p}.self_attn.q_norm.weight"),
+                        d,
+                        &mut bf16_spans,
+                    )?,
+                    k_norm: parse_fp16_1d(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{p}.self_attn.k_norm.weight"),
+                        d,
+                        &mut bf16_spans,
+                    )?,
+                    gate_proj: parse_quantized_tensor(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{p}.mlp.gate_proj"),
+                        i_dim,
+                        h,
+                        g,
+                        &mut bf16_spans,
+                    )?,
+                    up_proj: parse_quantized_tensor(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{p}.mlp.up_proj"),
+                        i_dim,
+                        h,
+                        g,
+                        &mut bf16_spans,
+                    )?,
+                    down_proj: parse_quantized_tensor(
+                        &st,
+                        bytes,
+                        data_base,
+                        &format!("{p}.mlp.down_proj"),
+                        h,
+                        i_dim,
+                        g,
+                        &mut bf16_spans,
+                    )?,
+                };
+                layers.push(layer);
+            }
+            (embed_tokens, final_norm, layers)
+        };
+
+        if !bf16_spans.is_empty() {
+            mmap_owner = MmapOwner::map_private_cow_bf16_to_f16(&file, file_len, &bf16_spans)?;
         }
+        let buffer = MappedWeightBuffer::from_mmap(device, in_flight, canonical, mmap_owner)?;
 
         Ok(Self {
             config,
@@ -1339,6 +1515,7 @@ fn parse_fp16_1d(
     data_base: usize,
     name: &str,
     expected_len: usize,
+    bf16_spans: &mut Vec<Bf16Span>,
 ) -> MetalResult<Fp16TensorRef> {
     let view = st
         .tensor(name)
@@ -1346,10 +1523,11 @@ fn parse_fp16_1d(
             context: "missing FP16 tensor",
             detail: format!("required tensor `{name}` not found"),
         })?;
-    if view.dtype() != Dtype::F16 {
+    let dtype = view.dtype();
+    if dtype != Dtype::F16 && dtype != Dtype::BF16 {
         return Err(MetalEngineError::InvalidWeights {
             context: "FP16 tensor dtype",
-            detail: format!("tensor `{name}` expected F16, got {:?}", view.dtype()),
+            detail: format!("tensor `{name}` expected F16 or BF16, got {dtype:?}"),
         });
     }
     if view.shape() != [expected_len] {
@@ -1362,12 +1540,19 @@ fn parse_fp16_1d(
         });
     }
     let offset = tensor_file_offset(file_bytes, data_base, view.data(), name, 2)?;
+    if dtype == Dtype::BF16 {
+        bf16_spans.push(Bf16Span {
+            offset,
+            byte_len: view.data().len(),
+        });
+    }
     Ok(Fp16TensorRef {
         offset,
         num_elems: expected_len,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_quantized_tensor(
     st: &SafeTensors<'_>,
     file_bytes: &[u8],
@@ -1376,6 +1561,7 @@ fn parse_quantized_tensor(
     out_dim: usize,
     in_dim: usize,
     group_size: usize,
+    bf16_spans: &mut Vec<Bf16Span>,
 ) -> MetalResult<QuantizedTensorRef> {
     let w_name = format!("{prefix}.weight");
     let s_name = format!("{prefix}.scales");
@@ -1406,16 +1592,22 @@ fn parse_quantized_tensor(
             detail: format!("tensor `{w_name}` expected U32, got {:?}", w_view.dtype()),
         });
     }
-    if s_view.dtype() != Dtype::F16 {
+    if s_view.dtype() != Dtype::F16 && s_view.dtype() != Dtype::BF16 {
         return Err(MetalEngineError::InvalidWeights {
             context: "quantized scales dtype",
-            detail: format!("tensor `{s_name}` expected F16, got {:?}", s_view.dtype()),
+            detail: format!(
+                "tensor `{s_name}` expected F16 or BF16, got {:?}",
+                s_view.dtype()
+            ),
         });
     }
-    if b_view.dtype() != Dtype::F16 {
+    if b_view.dtype() != Dtype::F16 && b_view.dtype() != Dtype::BF16 {
         return Err(MetalEngineError::InvalidWeights {
             context: "quantized biases dtype",
-            detail: format!("tensor `{b_name}` expected F16, got {:?}", b_view.dtype()),
+            detail: format!(
+                "tensor `{b_name}` expected F16 or BF16, got {:?}",
+                b_view.dtype()
+            ),
         });
     }
 
@@ -1458,6 +1650,18 @@ fn parse_quantized_tensor(
     let weight_offset = tensor_file_offset(file_bytes, data_base, w_view.data(), &w_name, 4)?;
     let scales_offset = tensor_file_offset(file_bytes, data_base, s_view.data(), &s_name, 2)?;
     let biases_offset = tensor_file_offset(file_bytes, data_base, b_view.data(), &b_name, 2)?;
+    if s_view.dtype() == Dtype::BF16 {
+        bf16_spans.push(Bf16Span {
+            offset: scales_offset,
+            byte_len: s_view.data().len(),
+        });
+    }
+    if b_view.dtype() == Dtype::BF16 {
+        bf16_spans.push(Bf16Span {
+            offset: biases_offset,
+            byte_len: b_view.data().len(),
+        });
+    }
 
     Ok(QuantizedTensorRef {
         weight_offset,
@@ -1470,6 +1674,7 @@ fn parse_quantized_tensor(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_optional_lora_pair(
     st: &SafeTensors<'_>,
     file_bytes: &[u8],
@@ -1478,6 +1683,7 @@ fn parse_optional_lora_pair(
     rank: usize,
     in_dim: usize,
     out_dim: usize,
+    bf16_spans: &mut Vec<Bf16Span>,
 ) -> MetalResult<Option<LoraProjectionRef>> {
     let a_name = format!("{prefix}.lora_a");
     let b_name = format!("{prefix}.lora_b");
@@ -1506,11 +1712,13 @@ fn parse_optional_lora_pair(
             detail: err.to_string(),
         })?;
 
-    if a_view.dtype() != Dtype::F16 || b_view.dtype() != Dtype::F16 {
+    let a_ok = a_view.dtype() == Dtype::F16 || a_view.dtype() == Dtype::BF16;
+    let b_ok = b_view.dtype() == Dtype::F16 || b_view.dtype() == Dtype::BF16;
+    if !a_ok || !b_ok {
         return Err(MetalEngineError::InvalidWeights {
             context: "LoRA dtype",
             detail: format!(
-                "LoRA `{prefix}` requires F16 tensors, got A={:?} B={:?}",
+                "LoRA `{prefix}` requires F16 or BF16 tensors, got A={:?} B={:?}",
                 a_view.dtype(),
                 b_view.dtype()
             ),
@@ -1537,6 +1745,18 @@ fn parse_optional_lora_pair(
 
     let a_offset = tensor_file_offset(file_bytes, data_base, a_view.data(), &a_name, 2)?;
     let b_offset = tensor_file_offset(file_bytes, data_base, b_view.data(), &b_name, 2)?;
+    if a_view.dtype() == Dtype::BF16 {
+        bf16_spans.push(Bf16Span {
+            offset: a_offset,
+            byte_len: a_view.data().len(),
+        });
+    }
+    if b_view.dtype() == Dtype::BF16 {
+        bf16_spans.push(Bf16Span {
+            offset: b_offset,
+            byte_len: b_view.data().len(),
+        });
+    }
 
     Ok(Some(LoraProjectionRef {
         lora_a: Fp16TensorRef {
