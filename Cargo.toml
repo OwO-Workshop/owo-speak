@@ -8,6 +8,7 @@ members = [
     "crates/owo-eval",
     "crates/owo-llm",
     "crates/owo-macos",
+    "crates/owo-meeting",
     "crates/owo-store",
 ]
 exclude = [
