@@ -102,6 +102,78 @@ where
         &self.store
     }
 
+    /// Replaces the active [`DictationPipeline`] (e.g. after dictionary/snippet hot-reload).
+    pub fn set_dictation_pipeline(&mut self, dictation: DictationPipeline) {
+        self.dictation = dictation;
+    }
+
+    /// Returns the underlying cleanup backend's current [`owo_llm::RamState`].
+    #[must_use]
+    pub fn ram_state(&self) -> owo_llm::RamState {
+        self.llm.ram_state()
+    }
+
+    /// Transitions the cleanup backend to [`owo_llm::RamState::Standby`].
+    pub fn enter_standby(&mut self) -> XpcCoreResult<()> {
+        self.llm.enter_standby()?;
+        Ok(())
+    }
+
+    /// Transitions the cleanup backend to [`owo_llm::RamState::DeepSleep`] and invalidates the
+    /// warmed static KV prefix length so the next turn re-warms cleanly.
+    pub fn enter_deep_sleep(&mut self) -> XpcCoreResult<()> {
+        self.static_prefix_len = None;
+        self.llm.enter_deep_sleep()?;
+        Ok(())
+    }
+
+    /// Ensures the cleanup backend weights are resident and active before dictation.
+    pub fn ensure_active(&mut self) -> XpcCoreResult<()> {
+        self.llm.ensure_active()?;
+        Ok(())
+    }
+
+    /// Persists an already-formatted dictation transcript (e.g. assembled progressively during
+    /// VAD pauses) directly into the encrypted [`TranscriptStore`].
+    pub fn save_preformatted_dictation(
+        &self,
+        record_id: &str,
+        clean_text: &str,
+        app_context: &AppContext,
+    ) -> XpcCoreResult<()> {
+        validate_transcript_id(record_id)?;
+        if clean_text.trim().is_empty() {
+            return Ok(());
+        }
+        let now_ms = now_unix_ms();
+        let record = TranscriptRecord {
+            record_id: record_id.to_owned(),
+            mode: SessionMode::Dictation,
+            created_at_unix_ms: now_ms,
+            host_time_ns: 0,
+            segments: vec![TranscriptSegment {
+                speaker: SpeakerLabel::Me,
+                start_ms: 0,
+                end_ms: 1_000,
+                host_time_ns: 0,
+                text: clean_text.to_owned(),
+            }],
+        };
+        let stored = StoredTranscript::new(
+            record,
+            now_ms,
+            None,
+            Some(TranscriptAppContext {
+                bundle_id: app_context.bundle_id.clone(),
+                app_name: app_context.app_name.clone(),
+                tone: app_context.tone,
+            }),
+            clean_text,
+        )?;
+        self.store.save(&stored)?;
+        Ok(())
+    }
+
     /// Handles a raw JSON-encoded IPC request frame and returns a bounded JSON reply frame.
     pub fn handle_raw_frame(&mut self, request_bytes: &[u8]) -> Vec<u8> {
         let response = match decode_request(request_bytes) {

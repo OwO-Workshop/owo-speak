@@ -38,10 +38,13 @@ impl fmt::Display for ModelRole {
 
 /// On-disk weight artifact format permitted by OwO Speak (pickle formats are never representable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ModelFormat {
     /// Precompiled Apple CoreML `.mlmodelc` directory bundle (distributed as `.tar.gz`/`.tar`).
     Mlmodelc,
+    /// Multi-file MLX weight bundle directory (`config.json` + `model.safetensors` + `tokenizer.json`,
+    /// distributed as `.tar.gz`/`.tar`).
+    MlxBundle,
     /// Hugging Face / MLX safe tensor archive (`.safetensors`).
     Safetensors,
     /// Quantized llama.cpp / Metal GGUF weights (`.gguf`).
@@ -52,6 +55,7 @@ impl fmt::Display for ModelFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Mlmodelc => f.write_str("mlmodelc"),
+            Self::MlxBundle => f.write_str("mlx_bundle"),
             Self::Safetensors => f.write_str("safetensors"),
             Self::Gguf => f.write_str("gguf"),
         }
@@ -93,10 +97,11 @@ pub struct ModelEntry {
 }
 
 impl ModelEntry {
-    /// Returns the canonical filename or `.mlmodelc` bundle directory name inside `<dest>`.
+    /// Returns the canonical filename or bundle directory name inside `<dest>`.
     pub fn installed_name(&self) -> String {
         match self.format {
             ModelFormat::Mlmodelc => format!("{}.mlmodelc", self.id),
+            ModelFormat::MlxBundle => self.id.clone(),
             ModelFormat::Safetensors => format!("{}.safetensors", self.id),
             ModelFormat::Gguf => format!("{}.gguf", self.id),
         }
@@ -104,7 +109,7 @@ impl ModelEntry {
 
     /// Returns `true` when the downloadable payload is a `.tar.gz` or `.tar` archive bundle.
     pub fn is_archive_download(&self) -> bool {
-        self.format == ModelFormat::Mlmodelc
+        matches!(self.format, ModelFormat::Mlmodelc | ModelFormat::MlxBundle)
     }
 
     /// Returns the expected `(byte_size, sha256)` for the installed on-disk artifact.
@@ -205,15 +210,17 @@ fn validate_entry(entry: &ModelEntry, seen_ids: &mut BTreeSet<String>) -> FetchR
     }
 
     let validated_url = policy::validate_download_url(&entry.url)?;
-    if entry.format == ModelFormat::Mlmodelc
+    if entry.is_archive_download()
         && !validated_url.path().ends_with(".tar.gz")
         && !validated_url.path().ends_with(".tar")
     {
         return Err(FetchError::ManifestValidation {
             model_id: entry.id.clone(),
             field: "url",
-            reason: "mlmodelc manifest download URL must point to a .tar.gz or .tar bundle"
-                .to_owned(),
+            reason: format!(
+                "{} manifest download URL must point to a .tar.gz or .tar bundle",
+                entry.format
+            ),
         });
     }
 
@@ -395,5 +402,40 @@ optional = false
             ModelManifest::parse_and_validate(&dup),
             Err(FetchError::ManifestValidation { field: "id", .. })
         ));
+    }
+
+    #[test]
+    fn mlx_bundle_format_validates_archive_url_and_directory_name() -> FetchResult<()> {
+        let mlx_toml = r#"
+schema_version = 1
+
+[[models]]
+id = "qwen3-0.6b-mlx"
+display_name = "Qwen3 0.6B MLX 4-bit Bundle"
+role = "cleanup"
+format = "mlx_bundle"
+url = "https://github.com/OwO-Workshop/owo-speak/releases/download/models-v0.1.0/qwen3-0.6b-mlx.tar.gz"
+byte_size = 367001600
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+extracted_byte_size = 370000000
+extracted_sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+license_spdx = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+attribution = "Qwen3-0.6B by Alibaba Cloud Qwen Team (Apache-2.0)."
+optional = true
+"#;
+        let manifest = ModelManifest::parse_and_validate(mlx_toml)?;
+        let entry = manifest.find("qwen3-0.6b-mlx")?;
+        assert_eq!(entry.format, ModelFormat::MlxBundle);
+        assert_eq!(entry.format.to_string(), "mlx_bundle");
+        assert_eq!(entry.installed_name(), "qwen3-0.6b-mlx");
+        assert!(entry.is_archive_download());
+
+        let bad_url = mlx_toml.replace("qwen3-0.6b-mlx.tar.gz", "model.safetensors");
+        assert!(matches!(
+            ModelManifest::parse_and_validate(&bad_url),
+            Err(FetchError::ManifestValidation { field: "url", .. })
+        ));
+        Ok(())
     }
 }

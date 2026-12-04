@@ -74,6 +74,11 @@ impl TranscriptFeedModel {
         }
     }
 
+    /// Removes any entry matching `id` (used to clear live streaming preview rows on commit/cancel).
+    pub fn remove_entry(&mut self, id: &str) {
+        self.entries.retain(|existing| existing.id != id);
+    }
+
     /// Replaces the feed with preloaded startup entries (newest first).
     pub fn set_initial_entries(&mut self, mut entries: Vec<TranscriptEntry>) {
         if entries.len() > MAX_FEED_ENTRIES {

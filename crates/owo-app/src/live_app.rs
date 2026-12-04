@@ -10,12 +10,13 @@
 //!   `EventTapHandle`.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
 use objc2::runtime::NSObject;
@@ -24,16 +25,19 @@ use objc2_app_kit::NSApplication;
 use objc2_foundation::{NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSTimer};
 use owo_asr::{
     AppleSpeechBackend, AppleSpeechConfig, ApprovedModelRoot, AsrBackend, AsrRequest,
-    CoreMlParakeetBackend, CoreMlParakeetConfig, FixtureAsrBackend, ProgressiveAsrSession,
-    ProgressiveConfig,
+    CoreMlParakeetBackend, CoreMlParakeetConfig, FixtureAsrBackend, HotwordEntry, HotwordHints,
+    ProgressiveAsrSession, ProgressiveConfig,
 };
 use owo_audio::{
     AudioConfig, AudioSupervisor, AudioTransferConsumer, AuhalCaptureFactory, CaptureMode,
     CoreAudioHardware, DspWorker, EarshotVad, HostTimeBase, VadDecision,
 };
-use owo_core::{AppContext, KeychainKeyProvider, ToneProfile, disable_core_dumps};
-use owo_core_xpc::{CoreEngine, CoreRequest, CoreResponse, CoreTransport, InProcessCoreTransport};
-use owo_llm::DeterministicCleanupBackend;
+use owo_core::{AppContext, KeychainKeyProvider, SpeakConfig, ToneProfile, disable_core_dumps};
+use owo_core_xpc::{
+    CoreEngine, LiveCleanupBackend, OWO_CORE_XPC_SERVICE_ID, open_live_cleanup_backend,
+};
+use owo_dictation::{ProfileSignalsOwned, ProgressiveClauseFormatter, stitch_at_caret};
+use owo_llm::{LifecycleConfig, RamState};
 use owo_macos::{
     AccessibilityStatus, AudioCaptureTccStatus, CarbonHotKeyHandle, ContextExtractError,
     ContextExtractor, ContextExtractorConfig, ContextWorker, DictationDisplayState, EventTapHandle,
@@ -51,9 +55,9 @@ use owo_meeting::{
     CoreAudioProcessTap, MeetingConfig, MeetingError, MeetingEvent, MeetingResult, MeetingSession,
     MicAudioSource, TapMode,
 };
-use owo_store::TranscriptStore;
+use owo_store::{TranscriptStore, VocabLoadMode, load_dictionary};
 
-use crate::commands::{AppPaths, build_dictation_pipeline};
+use crate::commands::{AppPaths, build_dictation_pipeline, load_speak_config};
 use crate::error::{AppError, AppResult};
 use crate::transcript_window::{
     TranscriptEntry, TranscriptFeedModel, TranscriptWindow, TranscriptWindowAction,
@@ -183,6 +187,13 @@ pub enum WorkerEvent {
     MicrophoneActive {
         /// Session identifier that opened the microphone.
         session_id: u64,
+    },
+    /// Real-time pause-formatted preview updated while dictation is still in progress.
+    DictationPartial {
+        /// Active session identifier.
+        session_id: u64,
+        /// Live formatted clause text (fillers stripped, ITN/casing applied on pauses).
+        live_text: String,
     },
     /// Dictation finalized and pasted/copied cleanly.
     DictationCommitted {
@@ -506,9 +517,26 @@ impl LiveDesktopCoordinator {
                 if self.active_dictation_id == Some(session_id) {
                     self.menu_state.permissions.microphone = MicrophoneTccStatus::Granted;
                     self.feed.set_delivery(
-                        "Listening to microphone… release hotkey to transcribe.".to_owned(),
+                        "Listening to microphone… pauses format live, release hotkey to paste."
+                            .to_owned(),
                     );
                     self.refresh_feed_status();
+                    out.push(DesktopCommand::SyncUi);
+                }
+            }
+            WorkerEvent::DictationPartial {
+                session_id,
+                live_text,
+            } => {
+                if self.active_dictation_id == Some(session_id) && !live_text.trim().is_empty() {
+                    self.feed.push_entry(TranscriptEntry {
+                        id: format!("live-{session_id}"),
+                        label: "Live (formatting…)".to_owned(),
+                        text: live_text,
+                        delivery: "Formatting clauses on pauses…".to_owned(),
+                    });
+                    self.feed
+                        .set_delivery("Listening — clauses formatted live on pauses…".to_owned());
                     out.push(DesktopCommand::SyncUi);
                 }
             }
@@ -522,6 +550,7 @@ impl LiveDesktopCoordinator {
                     return out;
                 }
                 self.active_dictation_id = None;
+                self.feed.remove_entry(&format!("live-{session_id}"));
                 self.menu_state.dictation = DictationDisplayState::Idle;
                 let entry_id = record_id
                     .clone()
@@ -548,6 +577,7 @@ impl LiveDesktopCoordinator {
                     return out;
                 }
                 self.active_dictation_id = None;
+                self.feed.remove_entry(&format!("live-{session_id}"));
                 self.menu_state.dictation = DictationDisplayState::Idle;
                 self.feed.set_delivery(
                     "Last: No speech recognized (check mic input / hold slightly longer)"
@@ -562,6 +592,7 @@ impl LiveDesktopCoordinator {
                     return out;
                 }
                 self.active_dictation_id = None;
+                self.feed.remove_entry(&format!("live-{session_id}"));
                 self.menu_state.dictation = DictationDisplayState::Idle;
                 self.feed.set_delivery(format!("Last: Aborted ({reason})"));
                 self.refresh_feed_status();
@@ -573,6 +604,7 @@ impl LiveDesktopCoordinator {
                     return out;
                 }
                 self.active_dictation_id = None;
+                self.feed.remove_entry(&format!("live-{session_id}"));
                 self.menu_state.dictation = DictationDisplayState::Idle;
                 if reason.to_ascii_lowercase().contains("microphone") {
                     self.menu_state.permissions.microphone = MicrophoneTccStatus::Denied;
@@ -710,6 +742,7 @@ impl LiveDesktopCoordinator {
         let Some(session_id) = self.active_dictation_id.take() else {
             return;
         };
+        self.feed.remove_entry(&format!("live-{session_id}"));
         self.menu_state.dictation = DictationDisplayState::Idle;
         self.refresh_feed_status();
         let _ = self.hud_sm.handle_event(HudEvent::Hide);
@@ -779,7 +812,8 @@ fn try_open_coreml_parakeet(models_dir: &Path) -> Option<Box<dyn AsrBackend>> {
     Some(Box::new(backend))
 }
 
-/// Discovers the local models directory from `OWO_SPEAK_MODELS_DIR` or Application Support.
+/// Discovers the local models directory from `OWO_SPEAK_MODELS_DIR`, the sandboxed XPC
+/// container models directory, or Application Support.
 #[must_use]
 pub fn discover_models_dir() -> Option<PathBuf> {
     if let Some(override_dir) = std::env::var_os("OWO_SPEAK_MODELS_DIR") {
@@ -788,13 +822,22 @@ pub fn discover_models_dir() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let home = std::env::var_os("HOME")?;
-    let candidate = PathBuf::from(home)
-        .join("Library")
-        .join("Application Support")
-        .join("owo-speak")
-        .join("models");
-    candidate.is_dir().then_some(candidate)
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let candidates = [
+        home.join("Library")
+            .join("Containers")
+            .join(OWO_CORE_XPC_SERVICE_ID)
+            .join("Data")
+            .join("Library")
+            .join("Application Support")
+            .join("owo-speak")
+            .join("models"),
+        home.join("Library")
+            .join("Application Support")
+            .join("owo-speak")
+            .join("models"),
+    ];
+    candidates.into_iter().find(|p| p.is_dir())
 }
 
 enum WorkerCommand {
@@ -817,6 +860,13 @@ struct ActiveDictationRun {
     asr_session: ProgressiveAsrSession,
     extracted_context: Option<ExtractedContext>,
     fallback_focus: Option<FocusSnapshot>,
+    app_context: AppContext,
+    code_symbols: Vec<String>,
+    profile_signals: ProfileSignalsOwned,
+    cursor_before: Option<String>,
+    cursor_after: Option<String>,
+    clause_formatter: ProgressiveClauseFormatter,
+    progressive_enabled: bool,
     command_mode: bool,
     started_unix_ms: u64,
 }
@@ -942,6 +992,206 @@ impl Drop for LivePipelineWorker {
     }
 }
 
+type PersistentCoreEngine = CoreEngine<FixtureAsrBackend, LiveCleanupBackend, KeychainKeyProvider>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct VocabMtimeStamp {
+    config_mtime: Option<SystemTime>,
+    dict_toml_mtime: Option<SystemTime>,
+    dict_enc_mtime: Option<SystemTime>,
+    snip_toml_mtime: Option<SystemTime>,
+    snip_enc_mtime: Option<SystemTime>,
+}
+
+impl VocabMtimeStamp {
+    fn capture(paths: &AppPaths) -> Self {
+        let mtime = |p: PathBuf| std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
+        Self {
+            config_mtime: mtime(paths.config_path.clone()),
+            dict_toml_mtime: mtime(paths.vocab_dir.join("dictionary.toml")),
+            dict_enc_mtime: mtime(paths.vocab_dir.join("dictionary.enc")),
+            snip_toml_mtime: mtime(paths.vocab_dir.join("snippets.toml")),
+            snip_enc_mtime: mtime(paths.vocab_dir.join("snippets.enc")),
+        }
+    }
+}
+
+struct PersistentWorkerState {
+    key_provider: KeychainKeyProvider,
+    speak_config: SpeakConfig,
+    dictionary_terms: Vec<String>,
+    vocab_stamp: VocabMtimeStamp,
+    engine: Option<PersistentCoreEngine>,
+    last_activity: Instant,
+    lifecycle: LifecycleConfig,
+}
+
+impl PersistentWorkerState {
+    fn init(paths: &AppPaths) -> Self {
+        let key_provider = KeychainKeyProvider::default_speak();
+        let speak_config = load_speak_config(&paths.config_path).unwrap_or_default();
+        let vocab_stamp = VocabMtimeStamp::capture(paths);
+        let dictionary_terms = load_dictionary_terms(paths, &key_provider);
+        let engine = build_persistent_engine(paths, &key_provider, &speak_config);
+        Self {
+            key_provider,
+            speak_config,
+            dictionary_terms,
+            vocab_stamp,
+            engine,
+            last_activity: Instant::now(),
+            lifecycle: LifecycleConfig::default(),
+        }
+    }
+
+    fn refresh_if_changed(&mut self, paths: &AppPaths) {
+        let current_stamp = VocabMtimeStamp::capture(paths);
+        if current_stamp == self.vocab_stamp && self.engine.is_some() {
+            return;
+        }
+        let next_config = load_speak_config(&paths.config_path).unwrap_or_default();
+        let provider_changed = next_config.dictation.cleanup_provider
+            != self.speak_config.dictation.cleanup_provider
+            || next_config.models.cleanup_model_id != self.speak_config.models.cleanup_model_id;
+        self.speak_config = next_config;
+        self.dictionary_terms = load_dictionary_terms(paths, &self.key_provider);
+        self.vocab_stamp = current_stamp;
+
+        if self.engine.is_none() || provider_changed {
+            self.engine = build_persistent_engine(paths, &self.key_provider, &self.speak_config);
+        } else if let Some(engine) = self.engine.as_mut()
+            && let Ok(pipeline) = build_dictation_pipeline(paths, &self.key_provider)
+        {
+            engine.set_dictation_pipeline(pipeline);
+        }
+    }
+
+    fn wake_for_dictation(&mut self) {
+        self.last_activity = Instant::now();
+        if let Some(engine) = self.engine.as_mut() {
+            let _ = engine.ensure_active();
+        }
+    }
+
+    fn record_activity(&mut self) {
+        self.last_activity = Instant::now();
+    }
+
+    fn poll_idle_ram_lifecycle(&mut self) {
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        let idle_ms = u64::try_from(self.last_activity.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if idle_ms >= self.lifecycle.deep_sleep_after_ms {
+            if engine.ram_state() != RamState::DeepSleep {
+                let _ = engine.enter_deep_sleep();
+            }
+        } else if idle_ms >= self.lifecycle.standby_after_ms
+            && engine.ram_state() == RamState::Active
+        {
+            let _ = engine.enter_standby();
+        }
+    }
+}
+
+fn load_dictionary_terms(paths: &AppPaths, key_provider: &KeychainKeyProvider) -> Vec<String> {
+    load_dictionary(
+        &paths.vocab_dir,
+        Some(key_provider),
+        VocabLoadMode::EncryptedPreferred,
+    )
+    .map(|entries| entries.into_iter().map(|e| e.canonical).collect())
+    .unwrap_or_default()
+}
+
+fn build_persistent_engine(
+    paths: &AppPaths,
+    key_provider: &KeychainKeyProvider,
+    speak_config: &SpeakConfig,
+) -> Option<PersistentCoreEngine> {
+    let store = TranscriptStore::open(&paths.store_dir, key_provider.clone()).ok()?;
+    let pipeline = build_dictation_pipeline(paths, key_provider).ok()?;
+    let models_dir = discover_models_dir();
+    let (cleanup_backend, _label) = open_live_cleanup_backend(
+        models_dir.as_deref(),
+        speak_config.dictation.cleanup_provider,
+        &speak_config.models.cleanup_model_id,
+    );
+    Some(CoreEngine::new(
+        FixtureAsrBackend::new(Vec::new()),
+        cleanup_backend,
+        pipeline,
+        store,
+        disable_core_dumps().is_ok(),
+    ))
+}
+
+/// Maximum hotword hints passed to live ASR backends (matches Apple Speech 100-term cap).
+pub const MAX_LIVE_HOTWORDS: usize = 100;
+
+/// Builds bounded [`HotwordHints`] (`<= MAX_LIVE_HOTWORDS`) combining personal dictionary terms
+/// and extracted IDE/terminal repo symbols and filenames for Parakeet/Apple Speech biasing.
+#[must_use]
+pub fn build_hotword_hints(
+    dictionary_terms: &[String],
+    code_symbols: &[String],
+) -> Option<HotwordHints> {
+    let mut seen = BTreeSet::new();
+    let mut entries = Vec::new();
+    for raw in dictionary_terms.iter().chain(code_symbols.iter()) {
+        let trimmed = raw.trim();
+        if trimmed.len() < 2 || trimmed.len() > 64 {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase())
+            && let Ok(entry) = HotwordEntry::new(trimmed.to_owned(), Vec::<String>::new())
+        {
+            entries.push(entry);
+            if entries.len() >= MAX_LIVE_HOTWORDS {
+                break;
+            }
+        }
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        HotwordHints::new(entries).ok()
+    }
+}
+
+fn format_clause_with_engine(
+    engine: Option<&mut PersistentCoreEngine>,
+    session_id: u64,
+    clause_seq: u64,
+    raw_clause: &str,
+    app_context: &AppContext,
+    profile_signals: &ProfileSignalsOwned,
+    code_symbols: &[String],
+) -> String {
+    let trimmed = raw_clause.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Some(engine) = engine else {
+        return trimmed.to_owned();
+    };
+    let scratch_id = format!("live-{session_id}-{clause_seq}");
+    match engine.run_dictation_text_with_context(
+        &scratch_id,
+        trimmed,
+        app_context,
+        profile_signals,
+        None,
+        None,
+        code_symbols,
+        false,
+        false,
+    ) {
+        Ok(reply) if !reply.clean_text.trim().is_empty() => reply.clean_text.trim().to_owned(),
+        _ => trimmed.to_owned(),
+    }
+}
+
 fn run_pipeline_worker_loop(
     paths: AppPaths,
     shared_meter: Arc<SharedMeterBuffer>,
@@ -952,6 +1202,8 @@ fn run_pipeline_worker_loop(
         ContextExtractor::new(RealContextBackend, ContextExtractorConfig::default())
             .ok()
             .and_then(|ex| ContextWorker::spawn(ex).ok());
+
+    let mut worker_state = PersistentWorkerState::init(&paths);
 
     let initial_entries = load_recent_transcript_entries(&paths, 20);
     if !initial_entries.is_empty() {
@@ -972,9 +1224,13 @@ fn run_pipeline_worker_loop(
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
         } else {
-            match cmd_rx.recv() {
+            match cmd_rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(cmd) => Some(cmd),
-                Err(_) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    worker_state.poll_idle_ram_lifecycle();
+                    None
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         };
 
@@ -988,7 +1244,18 @@ fn run_pipeline_worker_loop(
                         let _ = old.supervisor.stop();
                         old.asr_session.cancel();
                     }
-                    match begin_live_dictation(session_id, context_worker.as_ref(), command_mode) {
+                    worker_state.refresh_if_changed(&paths);
+                    worker_state.wake_for_dictation();
+                    match begin_live_dictation(
+                        session_id,
+                        context_worker.as_ref(),
+                        &worker_state.dictionary_terms,
+                        worker_state
+                            .speak_config
+                            .dictation
+                            .progressive_pause_cleanup,
+                        command_mode,
+                    ) {
                         Ok(run) => {
                             active_dictation = Some(run);
                             let _ = event_tx.send(WorkerEvent::MicrophoneActive { session_id });
@@ -1018,7 +1285,9 @@ fn run_pipeline_worker_loop(
                         && let Some(run) = active_dictation.take()
                     {
                         shared_meter.clear();
-                        let outcome = finish_live_dictation(run, &paths);
+                        worker_state.refresh_if_changed(&paths);
+                        worker_state.record_activity();
+                        let outcome = finish_live_dictation(run, &mut worker_state, &paths);
                         let _ = event_tx.send(outcome);
                     }
                 }
@@ -1092,6 +1361,38 @@ fn run_pipeline_worker_loop(
                     .asr_session
                     .push_frame(out_16k, decision, run.dsp.last_host_time());
             }
+
+            // Real-time on-the-fly pause clause formatting: as soon as a VAD pause (>=250ms)
+            // completes a clause, format it immediately so filler words disappear live!
+            if !run.command_mode && run.progressive_enabled {
+                let committed_clauses = run.asr_session.committed_clauses_snapshot();
+                for (seq, raw_clause) in committed_clauses {
+                    let session_id = run.session_id;
+                    let app_ctx = &run.app_context;
+                    let signals = &run.profile_signals;
+                    let symbols = &run.code_symbols;
+                    if let Some(live_text) =
+                        run.clause_formatter.push_clause(seq, &raw_clause, |chunk| {
+                            format_clause_with_engine(
+                                worker_state.engine.as_mut(),
+                                session_id,
+                                seq,
+                                chunk,
+                                app_ctx,
+                                signals,
+                                symbols,
+                            )
+                        })
+                        && !live_text.is_empty()
+                    {
+                        worker_state.record_activity();
+                        let _ = event_tx.send(WorkerEvent::DictationPartial {
+                            session_id,
+                            live_text,
+                        });
+                    }
+                }
+            }
         }
 
         if let Some(session) = active_meeting.as_mut()
@@ -1118,6 +1419,8 @@ enum DictationStartError {
 fn begin_live_dictation(
     session_id: u64,
     context_worker: Option<&ContextWorker>,
+    dictionary_terms: &[String],
+    progressive_enabled: bool,
     command_mode: bool,
 ) -> Result<ActiveDictationRun, DictationStartError> {
     let now_ms = now_unix_ms();
@@ -1140,6 +1443,48 @@ fn begin_live_dictation(
     } else {
         None
     };
+
+    let app_context = extracted_context
+        .as_ref()
+        .map(|ctx| ctx.app_context.clone())
+        .unwrap_or_else(|| AppContext {
+            bundle_id: "com.apple.TextEdit".to_owned(),
+            app_name: "Unknown".to_owned(),
+            tone: ToneProfile::Structured,
+            selected_text: None,
+            surrounding_context: None,
+            is_secure_field: false,
+        });
+
+    let mut code_symbols: Vec<String> = Vec::new();
+    if let Some(repo) = extracted_context
+        .as_ref()
+        .and_then(|ctx| ctx.repo_context.as_ref())
+    {
+        for sym in &repo.symbols {
+            code_symbols.push(sym.canonical.clone());
+        }
+        for fname in &repo.filenames {
+            code_symbols.push(fname.clone());
+        }
+    }
+
+    let profile_signals = extracted_context
+        .as_ref()
+        .map(|ctx| ProfileSignalsOwned {
+            browser_host: ctx.browser_host.clone(),
+            ax_subrole: ctx.subrole.clone(),
+            ax_placeholder: ctx.placeholder.as_ref().map(|p| p.expose().to_owned()),
+        })
+        .unwrap_or_default();
+    let cursor_before = extracted_context
+        .as_ref()
+        .and_then(|ctx| ctx.cursor_before.as_ref())
+        .map(|s| s.expose().to_owned());
+    let cursor_after = extracted_context
+        .as_ref()
+        .and_then(|ctx| ctx.cursor_after.as_ref())
+        .map(|s| s.expose().to_owned());
 
     let models_dir = discover_models_dir();
     let (asr_backend, _flavor) = open_live_asr_backend(models_dir.as_deref())
@@ -1167,7 +1512,11 @@ fn begin_live_dictation(
     )
     .map_err(|err| DictationStartError::Failed(format!("DSP worker init failed: {err}")))?;
 
-    let asr_session = ProgressiveAsrSession::start(asr_backend, ProgressiveConfig::default())
+    let progressive_cfg = ProgressiveConfig {
+        hotwords: build_hotword_hints(dictionary_terms, &code_symbols),
+        ..ProgressiveConfig::default()
+    };
+    let asr_session = ProgressiveAsrSession::start(asr_backend, progressive_cfg)
         .map_err(|err| DictationStartError::Failed(format!("ASR session init failed: {err}")))?;
 
     Ok(ActiveDictationRun {
@@ -1178,12 +1527,23 @@ fn begin_live_dictation(
         asr_session,
         extracted_context,
         fallback_focus,
+        app_context,
+        code_symbols,
+        profile_signals,
+        cursor_before,
+        cursor_after,
+        clause_formatter: ProgressiveClauseFormatter::new(),
+        progressive_enabled,
         command_mode,
         started_unix_ms: now_ms,
     })
 }
 
-fn finish_live_dictation(mut run: ActiveDictationRun, paths: &AppPaths) -> WorkerEvent {
+fn finish_live_dictation(
+    mut run: ActiveDictationRun,
+    worker_state: &mut PersistentWorkerState,
+    paths: &AppPaths,
+) -> WorkerEvent {
     let session_id = run.session_id;
     let _ = run.supervisor.end_dictation();
     let _ = run.supervisor.stop();
@@ -1227,111 +1587,80 @@ fn finish_live_dictation(mut run: ActiveDictationRun, paths: &AppPaths) -> Worke
         return WorkerEvent::DictationEmpty { session_id };
     }
 
-    let key_provider = KeychainKeyProvider::default_speak();
-    let store = match TranscriptStore::open(&paths.store_dir, key_provider.clone()) {
-        Ok(s) => s,
-        Err(err) => {
-            return WorkerEvent::DictationFailed {
-                session_id,
-                reason: format!("encrypted transcript store open failed: {err}"),
-            };
-        }
-    };
-    let pipeline = match build_dictation_pipeline(paths, &key_provider) {
-        Ok(p) => p,
-        Err(err) => {
-            return WorkerEvent::DictationFailed {
-                session_id,
-                reason: format!("dictation pipeline init failed: {err}"),
-            };
-        }
-    };
-
-    let app_context = run
-        .extracted_context
-        .as_ref()
-        .map(|ctx| ctx.app_context.clone())
-        .unwrap_or_else(|| AppContext {
-            bundle_id: "com.apple.TextEdit".to_owned(),
-            app_name: "Unknown".to_owned(),
-            tone: ToneProfile::Structured,
-            selected_text: None,
-            surrounding_context: None,
-            is_secure_field: false,
-        });
-
-    let mut code_symbols: Vec<String> = Vec::new();
-    if let Some(repo) = run
-        .extracted_context
-        .as_ref()
-        .and_then(|ctx| ctx.repo_context.as_ref())
-    {
-        for sym in &repo.symbols {
-            code_symbols.push(sym.canonical.clone());
-        }
-        for fname in &repo.filenames {
-            code_symbols.push(fname.clone());
-        }
+    if worker_state.engine.is_none() {
+        worker_state.engine = build_persistent_engine(
+            paths,
+            &worker_state.key_provider,
+            &worker_state.speak_config,
+        );
     }
-
-    let profile_signals = run
-        .extracted_context
-        .as_ref()
-        .map(|ctx| owo_dictation::ProfileSignalsOwned {
-            browser_host: ctx.browser_host.clone(),
-            ax_subrole: ctx.subrole.clone(),
-            ax_placeholder: ctx.placeholder.as_ref().map(|p| p.expose().to_owned()),
-        })
-        .unwrap_or_default();
-    let cursor_before = run
-        .extracted_context
-        .as_ref()
-        .and_then(|ctx| ctx.cursor_before.as_ref())
-        .map(|s| s.expose().to_owned());
-    let cursor_after = run
-        .extracted_context
-        .as_ref()
-        .and_then(|ctx| ctx.cursor_after.as_ref())
-        .map(|s| s.expose().to_owned());
+    let Some(engine) = worker_state.engine.as_mut() else {
+        return WorkerEvent::DictationFailed {
+            session_id,
+            reason: "encrypted transcript store or dictation pipeline unavailable".to_owned(),
+        };
+    };
 
     let record_id = format!("dict-{}", run.started_unix_ms);
-    let engine = CoreEngine::new(
-        FixtureAsrBackend::new(Vec::new()),
-        DeterministicCleanupBackend::new(),
-        pipeline,
-        store,
-        disable_core_dumps().is_ok(),
-    );
-    let mut transport = InProcessCoreTransport::new(engine);
-    let response = match transport.call(&CoreRequest::DictateText {
-        record_id: record_id.clone(),
-        raw_asr: raw_text,
-        app_context: app_context.clone(),
-        code_symbols,
-        profile_signals,
-        cursor_before,
-        cursor_after,
-        is_command_mode: run.command_mode,
-        persist: true,
-    }) {
-        Ok(resp) => resp,
-        Err(err) => {
-            return WorkerEvent::DictationFailed {
-                session_id,
-                reason: format!("dictation cleanup failed: {err}"),
-            };
-        }
-    };
 
-    let final_text = match response {
-        CoreResponse::Dictation(reply) => reply.clean_text.trim().to_owned(),
-        CoreResponse::Error { message, .. } => {
+    let final_text = if !run.command_mode
+        && run.progressive_enabled
+        && run.clause_formatter.ingested_count() > 0
+    {
+        let app_ctx = &run.app_context;
+        let signals = &run.profile_signals;
+        let symbols = &run.code_symbols;
+        let combined = run.clause_formatter.finalize_tail(&raw_text, |tail| {
+            format_clause_with_engine(
+                Some(engine),
+                session_id,
+                u64::MAX,
+                tail,
+                app_ctx,
+                signals,
+                symbols,
+            )
+        });
+        let stitched = if run.cursor_before.is_some() || run.cursor_after.is_some() {
+            stitch_at_caret(
+                &combined,
+                run.cursor_before.as_deref(),
+                run.cursor_after.as_deref(),
+            )
+        } else {
+            combined
+        };
+        let trimmed = stitched.trim().to_owned();
+        if !trimmed.is_empty()
+            && let Err(err) =
+                engine.save_preformatted_dictation(&record_id, &trimmed, &run.app_context)
+        {
             return WorkerEvent::DictationFailed {
                 session_id,
-                reason: message,
+                reason: format!("encrypted transcript save failed: {err}"),
             };
         }
-        _ => String::new(),
+        trimmed
+    } else {
+        match engine.run_dictation_text_with_context(
+            &record_id,
+            &raw_text,
+            &run.app_context,
+            &run.profile_signals,
+            run.cursor_before.as_deref(),
+            run.cursor_after.as_deref(),
+            &run.code_symbols,
+            run.command_mode,
+            true,
+        ) {
+            Ok(reply) => reply.clean_text.trim().to_owned(),
+            Err(err) => {
+                return WorkerEvent::DictationFailed {
+                    session_id,
+                    reason: format!("dictation cleanup failed: {err}"),
+                };
+            }
+        }
     };
     if final_text.is_empty() {
         return WorkerEvent::DictationEmpty { session_id };
