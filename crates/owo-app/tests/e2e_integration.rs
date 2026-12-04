@@ -581,7 +581,7 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     assert!(!coord.is_tap_armed());
     assert_eq!(coord.trigger_key(), TriggerKey::CommandO);
     assert_eq!(coord.menu_state().hotkey, HotkeySummary::CommandO);
-    assert_eq!(coord.hud_state(), HudState::Hidden);
+    assert_eq!(coord.hud_state(), HudState::Resting);
 
     // Tick after 2s retries arming the event tap when Accessibility isn't granted yet.
     let retry_cmds = coord.on_tick(2_500_000_000);
@@ -666,6 +666,16 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
         session_id: 1,
         command_mode: false,
     }));
+    assert_eq!(fn_coord.hud_state(), HudState::Listening);
+
+    // Mid-press Fn+Cmd upgrades HUD to CommandListening (Satin Brass).
+    let fn_cmd_upgrade = fn_coord.on_tap_event(RawTapEvent::FlagsChanged {
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::SECONDARY_FN.union(ModifierFlags::COMMAND),
+        timestamp_ns: 1_100_000_000,
+    });
+    assert!(fn_cmd_upgrade.contains(&DesktopCommand::UpgradeToCommandMode { session_id: 1 }));
+    assert_eq!(fn_coord.hud_state(), HudState::CommandListening);
 
     // Double-tap Cmd+O: stale abort from tap 1 must NOT clobber active tap 2 hands-free session.
     let tap1_down = coord.on_tap_event(RawTapEvent::KeyDown {
@@ -710,12 +720,12 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     assert!(stale_abort.is_empty());
     assert_eq!(coord.hud_state(), HudState::Listening);
 
-    // Pill cancel button (`×`) cancels active hands-free session 3 cleanly.
+    // Pill cancel button (`×`) cancels active hands-free session 3 cleanly back to Resting.
     let cancel_cmds = coord.on_hud_action(HudAction::Cancel, 5_200_000_000);
     assert!(cancel_cmds.contains(&DesktopCommand::CancelDictation { session_id: 3 }));
-    assert_eq!(coord.hud_state(), HudState::Hidden);
+    assert_eq!(coord.hud_state(), HudState::Resting);
 
-    // Solitary accidental short tap hides cleanly once the double-tap window elapses.
+    // Solitary accidental short tap collapses cleanly back to Resting once double-tap window elapses.
     let _ = coord.on_tap_event(RawTapEvent::KeyDown {
         keycode: KVK_ANSI_O,
         flags: ModifierFlags::COMMAND,
@@ -729,7 +739,7 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     });
     assert_eq!(coord.hud_state(), HudState::Listening);
     let _ = coord.on_tick(6_450_000_000);
-    assert_eq!(coord.hud_state(), HudState::Hidden);
+    assert_eq!(coord.hud_state(), HudState::Resting);
 
     // Menu Bar Meeting Mode start -> timer advances -> silent-zero alert -> stop.
     let mtg_start = coord.on_menu_action(MenuBarAction::StartMeeting, 10_000_000_000);

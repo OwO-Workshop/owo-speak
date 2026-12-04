@@ -61,7 +61,7 @@ fragment float4 owo_pill_fragment(
     VertexOut in [[stage_in]],
     constant OwoPillUniforms& u [[buffer(0)]]
 ) {
-    if (u.mode == 0u) {
+    if (u.mode == 0u || u.mode == 8u) {
         return float4(0.0f);
     }
 

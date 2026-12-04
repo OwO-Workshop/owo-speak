@@ -12,11 +12,12 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSBezierPath,
-    NSButton, NSColor, NSControl, NSEvent, NSGlassEffectView, NSGlassEffectViewStyle, NSImage,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSApplication,
+    NSApplicationActivationPolicy, NSBackingStoreType, NSBezelStyle, NSBezierPath, NSButton,
+    NSColor, NSControl, NSEvent, NSGlassEffectView, NSGlassEffectViewStyle, NSImage,
     NSLineCapStyle, NSLineJoinStyle, NSPanel, NSResponder, NSScreen, NSStatusWindowLevel, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString};
@@ -24,15 +25,22 @@ use owo_audio::meter::{HUD_BAND_COUNT, MeterConsumer, MeterFrame};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MacOsError, MacOsResult};
+use crate::theme::UnifiedTheme;
 
-/// Default commit-confirmation flash duration (`150 ms`) before auto-hiding.
+/// Default commit-confirmation flash duration (`150 ms`) before returning to idle.
 pub const DEFAULT_COMMIT_FLASH_NS: u64 = 150_000_000;
-/// Default alert error display duration (`2_500 ms`) before auto-hiding.
+/// Default alert error display duration (`2_500 ms`) before returning to idle.
 pub const DEFAULT_ERROR_DISPLAY_NS: u64 = 2_500_000_000;
-/// Default OwO Pill logical width in points.
+/// Default active OwO Pill logical width in points.
 pub const DEFAULT_PILL_WIDTH_PT: f64 = 148.0;
-/// Default OwO Pill logical height in points.
+/// Default active OwO Pill logical height in points.
 pub const DEFAULT_PILL_HEIGHT_PT: f64 = 32.0;
+/// Default condensed `0 Hz` resting capsule logical width in points.
+pub const DEFAULT_RESTING_PILL_WIDTH_PT: f64 = 56.0;
+/// Default condensed `0 Hz` resting capsule logical height in points (`cornerRadius = 6 pt`).
+pub const DEFAULT_RESTING_PILL_HEIGHT_PT: f64 = 12.0;
+/// Smooth CoreAnimation resize duration (seconds) between resting (`56×12`) and active (`148×32`).
+pub const DEFAULT_PILL_RESIZE_DURATION_SECS: f64 = 0.16;
 /// Default bottom clearance above the active screen's visible frame (Dock-safe) in points.
 pub const DEFAULT_PILL_BOTTOM_MARGIN_PT: f64 = 18.0;
 /// Default minimum horizontal inset from visible screen edges in points.
@@ -168,8 +176,12 @@ pub enum HudState {
     /// Pill is hidden; `CAMetalDisplayLink` MUST be paused (`0 Hz / 0 mW`).
     #[default]
     Hidden,
+    /// Condensed persistent idle capsule (`56 × 12 pt`); `CAMetalDisplayLink` MUST stay paused (`0 Hz / 0 mW`).
+    Resting,
     /// Active microphone listening / dictation recording (`#39C5CF` Telemetry Cyan).
     Listening,
+    /// Active `Fn+Cmd` Command Mode listening (`#C8A86B` Satin Brass accent and border).
+    CommandListening,
     /// ASR / local LLM cleanup in progress (`#E3B341` Working Amber pulse).
     Processing,
     /// Dual-channel Meeting Mode recording (`#39C5CF` Telemetry Cyan + Satin Brass hairline).
@@ -183,9 +195,22 @@ pub enum HudState {
 }
 
 impl HudState {
-    /// Returns `true` when the floating pill is visible and should drive the display link.
+    /// Returns `true` when the floating pill panel is shown on screen (including [`HudState::Resting`]).
     pub const fn is_visible(self) -> bool {
         !matches!(self, Self::Hidden)
+    }
+
+    /// Returns `true` when 120 Hz Metal waveform animation should run.
+    ///
+    /// Strictly `false` for both [`HudState::Hidden`] and [`HudState::Resting`] so
+    /// `CAMetalDisplayLink` stays paused at `0 Hz / 0 mW` whenever dictation is idle.
+    pub const fn is_animating(self) -> bool {
+        !matches!(self, Self::Hidden | Self::Resting)
+    }
+
+    /// Returns `true` when the pill is in its condensed `0 Hz` resting capsule state.
+    pub const fn is_resting(self) -> bool {
+        matches!(self, Self::Resting)
     }
 
     /// Returns the numeric shader mode discriminant matching `shaders/owo_pill.metal`.
@@ -198,62 +223,14 @@ impl HudState {
             Self::Committed => 4,
             Self::Error => 5,
             Self::Sleeping => 6,
+            Self::CommandListening => 7,
+            Self::Resting => 8,
         }
     }
 
-    /// Resolves the exact OwO Line color theme for this HUD state.
+    /// Resolves the canonical OwO Line color theme for this HUD state.
     pub fn theme(self) -> HudTheme {
-        let (accent, border, glass_tint) = match self {
-            Self::Hidden => (
-                OwOTokens::IDLE_VIOLET,
-                OwOTokens::HAIRLINE_STRONG,
-                OwOTokens::ANODIZED.with_alpha(0.92),
-            ),
-            Self::Listening => (
-                OwOTokens::TELEMETRY_CYAN,
-                OwOTokens::HAIRLINE_STRONG,
-                blend_tint(OwOTokens::ANODIZED, OwOTokens::TELEMETRY_CYAN, 0.05, 0.92),
-            ),
-            Self::Processing => (
-                OwOTokens::WORKING_AMBER,
-                OwOTokens::BRASS_SUBTLE,
-                blend_tint(OwOTokens::ANODIZED, OwOTokens::WORKING_AMBER, 0.07, 0.92),
-            ),
-            Self::MeetingRecording => (
-                OwOTokens::TELEMETRY_CYAN,
-                OwOTokens::SATIN_BRASS.with_alpha(0.55),
-                blend_tint(OwOTokens::ANODIZED, OwOTokens::TELEMETRY_CYAN, 0.08, 0.93),
-            ),
-            Self::Committed => (
-                OwOTokens::STATUS_GREEN,
-                OwOTokens::STATUS_GREEN.with_alpha(0.45),
-                blend_tint(OwOTokens::ANODIZED, OwOTokens::STATUS_GREEN, 0.08, 0.92),
-            ),
-            Self::Error => (
-                OwOTokens::ALERT_CORAL,
-                OwOTokens::ALERT_CORAL.with_alpha(0.65),
-                blend_tint(OwOTokens::ANODIZED, OwOTokens::ALERT_CORAL, 0.10, 0.93),
-            ),
-            Self::Sleeping => (
-                OwOTokens::SLEEPING_INDIGO,
-                OwOTokens::IDLE_VIOLET.with_alpha(0.32),
-                blend_tint(OwOTokens::ANODIZED, OwOTokens::SLEEPING_INDIGO, 0.14, 0.88),
-            ),
-        };
-
-        HudTheme {
-            surface: OwOTokens::ANODIZED,
-            glass_tint,
-            accent,
-            secondary_ink: OwOTokens::WARM_INK,
-            border,
-            cancel_surface: OwOTokens::MILLED,
-            cancel_surface_pressed: OwOTokens::RECESSED,
-            cancel_glyph: OwOTokens::MUTED,
-            cancel_glyph_muted: OwOTokens::MUTED,
-            commit_surface: OwOTokens::ELEVATED,
-            commit_glyph: OwOTokens::WARM_INK,
-        }
+        UnifiedTheme::default().hud_theme_for_state(self)
     }
 }
 
@@ -302,6 +279,11 @@ pub enum HudEvent {
         /// Monotonic nanosecond timestamp.
         timestamp_ns: u64,
     },
+    /// Enter active `Fn+Cmd` Command Mode listening state (`#C8A86B` Satin Brass).
+    StartCommandListening {
+        /// Monotonic nanosecond timestamp.
+        timestamp_ns: u64,
+    },
     /// Enter ASR/LLM processing state.
     StartProcessing {
         /// Monotonic nanosecond timestamp.
@@ -312,12 +294,12 @@ pub enum HudEvent {
         /// Monotonic nanosecond timestamp.
         timestamp_ns: u64,
     },
-    /// Show brief commit confirmation flash (auto-hides after `commit_flash_ns`).
+    /// Show brief commit confirmation flash (returns to idle after `commit_flash_ns`).
     CommitSuccess {
         /// Monotonic nanosecond timestamp.
         timestamp_ns: u64,
     },
-    /// Show non-blocking error alert (auto-hides after `error_display_ns`).
+    /// Show non-blocking error alert (returns to idle after `error_display_ns`).
     ShowError {
         /// Monotonic nanosecond timestamp.
         timestamp_ns: u64,
@@ -327,7 +309,10 @@ pub enum HudEvent {
         /// Monotonic nanosecond timestamp.
         timestamp_ns: u64,
     },
-    /// Hide the pill immediately and pause display link (`0 Hz / 0 mW`).
+    /// Return to configured idle state (`Resting` when `resting_pill_enabled`, else `Hidden`),
+    /// pausing the display link (`0 Hz / 0 mW`).
+    ReturnToIdle,
+    /// Explicitly hide the pill completely (`HudState::Hidden`) and pause display link (`0 Hz / 0 mW`).
     Hide,
     /// User clicked the left `×` or right `✓` pill button.
     ButtonClicked {
@@ -345,7 +330,7 @@ pub struct HudTransition {
     pub previous: HudState,
     /// Resulting HUD state after the event or tick.
     pub current: HudState,
-    /// Whether the 120 Hz `CAMetalDisplayLink` must be paused (`true` when `Hidden`).
+    /// Whether the 120 Hz `CAMetalDisplayLink` must be paused (`true` in `Hidden` and `Resting`).
     pub display_link_paused: bool,
     /// Optional user action to dispatch upstream to the dictation/meeting controller.
     pub action: Option<HudAction>,
@@ -354,15 +339,21 @@ pub struct HudTransition {
 /// Validated configuration for the floating OwO Pill HUD.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HudConfig {
-    /// Pill width in logical points.
+    /// Active three-segment pill width in logical points.
     pub width_pt: f64,
-    /// Pill height in logical points.
+    /// Active three-segment pill height in logical points.
     pub height_pt: f64,
+    /// Condensed resting capsule width in logical points (`56 pt`).
+    pub resting_width_pt: f64,
+    /// Condensed resting capsule height in logical points (`12 pt`).
+    pub resting_height_pt: f64,
+    /// Keep the condensed `0 Hz` resting capsule visible above the Dock while idle (default `true`).
+    pub resting_pill_enabled: bool,
     /// Vertical clearance above the active screen's visible frame bottom (points).
     pub bottom_margin_pt: f64,
     /// Minimum horizontal inset from visible screen edges (points).
     pub edge_inset_pt: f64,
-    /// Duration of the `Committed` Status Green flash (`0` disables flash and hides immediately).
+    /// Duration of the `Committed` Status Green flash (`0` disables flash and returns to idle immediately).
     pub commit_flash_ns: u64,
     /// Duration of the `Error` Alert Coral banner before auto-dismissing (`0` = manual dismiss).
     pub error_display_ns: u64,
@@ -373,6 +364,9 @@ impl Default for HudConfig {
         Self {
             width_pt: DEFAULT_PILL_WIDTH_PT,
             height_pt: DEFAULT_PILL_HEIGHT_PT,
+            resting_width_pt: DEFAULT_RESTING_PILL_WIDTH_PT,
+            resting_height_pt: DEFAULT_RESTING_PILL_HEIGHT_PT,
+            resting_pill_enabled: true,
             bottom_margin_pt: DEFAULT_PILL_BOTTOM_MARGIN_PT,
             edge_inset_pt: DEFAULT_PILL_EDGE_INSET_PT,
             commit_flash_ns: DEFAULT_COMMIT_FLASH_NS,
@@ -382,7 +376,16 @@ impl Default for HudConfig {
 }
 
 impl HudConfig {
-    /// Validates geometry bounds so the three-segment capsule never collapses or overflows.
+    /// Returns the idle [`HudState`] (`Resting` when `resting_pill_enabled`, otherwise `Hidden`).
+    pub const fn idle_state(self) -> HudState {
+        if self.resting_pill_enabled {
+            HudState::Resting
+        } else {
+            HudState::Hidden
+        }
+    }
+
+    /// Validates geometry bounds so the active and resting capsules never collapse or overflow.
     pub fn validate(&self) -> MacOsResult<()> {
         if !self.width_pt.is_finite() || self.width_pt < 120.0 || self.width_pt > 640.0 {
             return Err(MacOsError::InvalidConfig {
@@ -407,6 +410,38 @@ impl HudConfig {
                 field: "hud.width_pt",
                 reason: "pill width must be at least 2.8x height to fit left/center/right segments"
                     .to_owned(),
+            });
+        }
+        if !self.resting_width_pt.is_finite()
+            || self.resting_width_pt < 24.0
+            || self.resting_width_pt > 160.0
+            || self.resting_width_pt > self.width_pt
+        {
+            return Err(MacOsError::InvalidConfig {
+                field: "hud.resting_width_pt",
+                reason: format!(
+                    "expected finite resting width in 24..=160 pt (<= active width), got {}",
+                    self.resting_width_pt
+                ),
+            });
+        }
+        if !self.resting_height_pt.is_finite()
+            || self.resting_height_pt < 6.0
+            || self.resting_height_pt > 32.0
+            || self.resting_height_pt > self.height_pt
+        {
+            return Err(MacOsError::InvalidConfig {
+                field: "hud.resting_height_pt",
+                reason: format!(
+                    "expected finite resting height in 6..=32 pt (<= active height), got {}",
+                    self.resting_height_pt
+                ),
+            });
+        }
+        if self.resting_width_pt < self.resting_height_pt * 2.0 {
+            return Err(MacOsError::InvalidConfig {
+                field: "hud.resting_width_pt",
+                reason: "resting capsule width must be at least 2.0x resting height".to_owned(),
             });
         }
         if !self.bottom_margin_pt.is_finite() || self.bottom_margin_pt < 0.0 {
@@ -435,12 +470,13 @@ pub struct HudStateMachine {
 }
 
 impl HudStateMachine {
-    /// Constructs a new HUD state machine starting in [`HudState::Hidden`] (paused).
+    /// Constructs a new HUD state machine starting in `config.idle_state()` (`Resting` or `Hidden`,
+    /// both strictly paused at `0 Hz / 0 mW`).
     pub fn new(config: HudConfig) -> MacOsResult<Self> {
         config.validate()?;
         Ok(Self {
             config,
-            state: HudState::Hidden,
+            state: config.idle_state(),
             state_entered_ns: 0,
             auto_hide_deadline_ns: None,
         })
@@ -453,7 +489,7 @@ impl HudStateMachine {
 
     /// Returns `true` when the `CAMetalDisplayLink` must be paused (`0 Hz / 0 mW`).
     pub const fn is_display_link_paused(&self) -> bool {
-        !self.state.is_visible()
+        !self.state.is_animating()
     }
 
     /// Returns the active [`HudTheme`] for the current state.
@@ -475,6 +511,9 @@ impl HudStateMachine {
             HudEvent::StartListening { timestamp_ns } => {
                 self.enter(HudState::Listening, timestamp_ns, None);
             }
+            HudEvent::StartCommandListening { timestamp_ns } => {
+                self.enter(HudState::CommandListening, timestamp_ns, None);
+            }
             HudEvent::StartProcessing { timestamp_ns } => {
                 self.enter(HudState::Processing, timestamp_ns, None);
             }
@@ -483,7 +522,7 @@ impl HudStateMachine {
             }
             HudEvent::CommitSuccess { timestamp_ns } => {
                 if self.config.commit_flash_ns == 0 {
-                    self.enter(HudState::Hidden, timestamp_ns, None);
+                    self.enter(self.config.idle_state(), timestamp_ns, None);
                 } else {
                     let deadline = timestamp_ns.saturating_add(self.config.commit_flash_ns);
                     self.enter(HudState::Committed, timestamp_ns, Some(deadline));
@@ -500,6 +539,9 @@ impl HudStateMachine {
             HudEvent::EnterSleep { timestamp_ns } => {
                 self.enter(HudState::Sleeping, timestamp_ns, None);
             }
+            HudEvent::ReturnToIdle => {
+                self.enter(self.config.idle_state(), self.state_entered_ns, None);
+            }
             HudEvent::Hide => {
                 self.enter(HudState::Hidden, self.state_entered_ns, None);
             }
@@ -508,13 +550,18 @@ impl HudStateMachine {
                 timestamp_ns,
             } => match clicked {
                 HudAction::Cancel => {
-                    if self.state.is_visible() {
+                    if self.state.is_animating() {
                         action = Some(HudAction::Cancel);
-                        self.enter(HudState::Hidden, timestamp_ns, None);
+                        self.enter(self.config.idle_state(), timestamp_ns, None);
                     }
                 }
                 HudAction::Commit => {
-                    if matches!(self.state, HudState::Listening | HudState::MeetingRecording) {
+                    if matches!(
+                        self.state,
+                        HudState::Listening
+                            | HudState::CommandListening
+                            | HudState::MeetingRecording
+                    ) {
                         action = Some(HudAction::Commit);
                         self.enter(HudState::Processing, timestamp_ns, None);
                     }
@@ -536,7 +583,7 @@ impl HudStateMachine {
         if let Some(deadline_ns) = self.auto_hide_deadline_ns
             && now_ns >= deadline_ns
         {
-            self.enter(HudState::Hidden, now_ns, None);
+            self.enter(self.config.idle_state(), now_ns, None);
         }
 
         HudTransition {
@@ -832,9 +879,29 @@ impl PillLayout {
     }
 }
 
-/// Anchors the OwO Pill bottom-center inside `screen.visible_frame`, respecting Dock/menu-bar
+/// Returns the logical capsule dimensions for `state` (`56 × 12 pt` in [`HudState::Resting`],
+/// `148 × 32 pt` for active three-segment states).
+pub const fn pill_size_for_state(config: HudConfig, state: HudState) -> Size {
+    match state {
+        HudState::Resting => Size {
+            width: config.resting_width_pt,
+            height: config.resting_height_pt,
+        },
+        _ => Size {
+            width: config.width_pt,
+            height: config.height_pt,
+        },
+    }
+}
+
+/// Anchors the OwO Pill bottom-center inside `screen.visible_frame` for `state` (`Resting`
+/// `56 × 12 pt` capsule or active `148 × 32 pt` three-segment pill), respecting Dock/menu-bar
 /// insets, narrow display clamping, and Retina pixel alignment.
-pub fn anchor_pill_frame(config: HudConfig, screen: ScreenGeometry) -> MacOsResult<Rect> {
+pub fn anchor_pill_frame_for_state(
+    config: HudConfig,
+    screen: ScreenGeometry,
+    state: HudState,
+) -> MacOsResult<Rect> {
     config.validate()?;
     let scale = if screen.scale_factor.is_finite() && screen.scale_factor >= 1.0 {
         screen.scale_factor
@@ -842,11 +909,12 @@ pub fn anchor_pill_frame(config: HudConfig, screen: ScreenGeometry) -> MacOsResu
         1.0
     };
 
+    let target = pill_size_for_state(config, state);
     let vf = screen.visible_frame;
     let max_width = (vf.size.width - config.edge_inset_pt * 2.0).max(1.0);
-    let width = config.width_pt.min(max_width);
+    let width = target.width.min(max_width);
     let max_height = (vf.size.height - config.edge_inset_pt * 2.0).max(1.0);
-    let height = config.height_pt.min(max_height);
+    let height = target.height.min(max_height);
 
     let centered_x = vf.origin.x + (vf.size.width - width) * 0.5;
     let min_x = vf.origin.x + config.edge_inset_pt;
@@ -858,6 +926,12 @@ pub fn anchor_pill_frame(config: HudConfig, screen: ScreenGeometry) -> MacOsResu
     let y = pixel_align(desired_y.clamp(vf.origin.y, max_y), scale);
 
     Ok(Rect::new(x, y, width, height))
+}
+
+/// Anchors the active OwO Pill bottom-center inside `screen.visible_frame`, respecting Dock/menu-bar
+/// insets, narrow display clamping, and Retina pixel alignment.
+pub fn anchor_pill_frame(config: HudConfig, screen: ScreenGeometry) -> MacOsResult<Rect> {
+    anchor_pill_frame_for_state(config, screen, HudState::Listening)
 }
 
 /// Snaps a logical coordinate to the nearest physical pixel boundary for `scale` DPI.
@@ -1274,16 +1348,23 @@ enum NativeBackdrop {
     VisualEffect(Retained<NSVisualEffectView>),
 }
 
-/// Native AppKit floating OwO Pill shell hosting the three-segment capsule (cancel `×`, center
-/// waveform container ready for `CAMetalLayer`, and `✓` commit button).
+/// Native AppKit floating OwO Pill shell hosting the condensed resting capsule (`56 × 12 pt`)
+/// and active three-segment capsule (`148 × 32 pt`: cancel `×`, center `CAMetalLayer` waveform,
+/// and `✓` commit button).
 pub struct OwOPillWindow {
     panel: Retained<OwOPillPanel>,
+    root_container: Retained<NSView>,
+    content_root: Retained<NSView>,
     backdrop: NativeBackdrop,
     backdrop_kind: BackdropKind,
+    cancel_btn: Retained<NSButton>,
     waveform_host_view: Retained<NSView>,
+    commit_btn: Retained<NSButton>,
     _button_target: Retained<OwOPillButtonTarget>,
     layout: PillLayout,
     config: HudConfig,
+    palette: RefCell<UnifiedTheme>,
+    last_screen: Cell<ScreenGeometry>,
     last_applied_state: Cell<Option<HudState>>,
     last_panel_frame: Cell<Option<Rect>>,
 }
@@ -1320,17 +1401,24 @@ impl OwOPillWindow {
     ) -> MacOsResult<Self> {
         config.validate()?;
         let layout = PillLayout::from_config(config)?;
-        let panel_frame = anchor_pill_frame(config, initial_screen)?;
+        let initial_state = config.idle_state();
+        let panel_frame = anchor_pill_frame_for_state(config, initial_screen, initial_state)?;
+        let initial_local = Rect::new(0.0, 0.0, panel_frame.size.width, panel_frame.size.height);
+        let initial_radius = panel_frame.size.height * 0.5;
         let panel = OwOPillPanel::new(panel_frame, mtm);
 
-        let root_container = NSView::initWithFrame(NSView::alloc(mtm), layout.capsule.to_ns_rect());
+        let root_container = NSView::initWithFrame(NSView::alloc(mtm), initial_local.to_ns_rect());
         root_container.setWantsLayer(true);
 
-        let content_root = NSView::initWithFrame(NSView::alloc(mtm), layout.capsule.to_ns_rect());
+        let content_root = NSView::initWithFrame(NSView::alloc(mtm), initial_local.to_ns_rect());
         content_root.setWantsLayer(true);
+        // Keep active button and waveform subview frames pinned to `layout` (`148 × 32`) while
+        // `content_root` collapses to `56 × 12` during `HudState::Resting` (with subviews hidden).
+        content_root.setAutoresizesSubviews(false);
 
         let button_target = OwOPillButtonTarget::new(on_action, mtm);
-        let theme = HudState::Listening.theme();
+        let palette = UnifiedTheme::default();
+        let theme = palette.hud_theme_for_state(initial_state);
 
         let cancel_btn = build_circular_pill_button(
             layout.cancel_button,
@@ -1359,13 +1447,18 @@ impl OwOPillWindow {
         );
         content_root.addSubview(&commit_btn);
 
+        let hide_controls = initial_state == HudState::Resting;
+        cancel_btn.setHidden(hide_controls);
+        commit_btn.setHidden(hide_controls);
+        waveform_host_view.setHidden(hide_controls);
+
         let (backdrop_kind, backdrop) = match detect_preferred_backdrop() {
             BackdropKind::LiquidGlass => {
                 let glass = NSGlassEffectView::initWithFrame(
                     NSGlassEffectView::alloc(mtm),
-                    layout.capsule.to_ns_rect(),
+                    initial_local.to_ns_rect(),
                 );
-                glass.setCornerRadius(layout.corner_radius);
+                glass.setCornerRadius(initial_radius);
                 glass.setStyle(NSGlassEffectViewStyle::Regular);
                 glass.setTintColor(Some(&theme.glass_tint.to_ns_color()));
                 // AppKit SDK requirement: attach pill content strictly via `setContentView`.
@@ -1381,18 +1474,18 @@ impl OwOPillWindow {
             BackdropKind::VisualEffect => {
                 let effect = NSVisualEffectView::initWithFrame(
                     NSVisualEffectView::alloc(mtm),
-                    layout.capsule.to_ns_rect(),
+                    initial_local.to_ns_rect(),
                 );
                 // UnderWindowBackground + capsule maskImage clips behind-window vibrancy cleanly
                 // to the pill silhouette without HUDWindow's hard rectangular 1px bezel box.
                 effect.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
                 effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
                 effect.setState(NSVisualEffectState::Active);
-                let mask = build_capsule_mask_image(layout.capsule.size, layout.corner_radius);
+                let mask = build_capsule_mask_image(panel_frame.size, initial_radius);
                 effect.setMaskImage(Some(&mask));
                 effect.setWantsLayer(true);
                 if let Some(layer) = effect.layer() {
-                    layer.setCornerRadius(layout.corner_radius);
+                    layer.setCornerRadius(initial_radius);
                     layer.setMasksToBounds(true);
                     layer.setBorderWidth(1.0);
                     let bg_cg = theme.glass_tint.to_ns_color().CGColor();
@@ -1412,12 +1505,18 @@ impl OwOPillWindow {
 
         Ok(Self {
             panel,
+            root_container,
+            content_root,
             backdrop,
             backdrop_kind,
+            cancel_btn,
             waveform_host_view,
+            commit_btn,
             _button_target: button_target,
             layout,
             config,
+            palette: RefCell::new(palette),
+            last_screen: Cell::new(initial_screen),
             last_applied_state: Cell::new(None),
             last_panel_frame: Cell::new(Some(panel_frame)),
         })
@@ -1433,22 +1532,90 @@ impl OwOPillWindow {
         &self.waveform_host_view
     }
 
-    /// Returns the computed three-segment [`PillLayout`].
+    /// Returns the computed active three-segment [`PillLayout`].
     pub const fn layout(&self) -> PillLayout {
         self.layout
     }
 
-    /// Applies state tinting and shows or hides the panel without ever stealing focus.
+    /// Updates the resolved [`UnifiedTheme`] (from `~/.config/owo/owo.toml` hot-reload) and
+    /// re-applies backdrop and button colors immediately without restarting the app.
+    pub fn apply_theme(&self, unified: UnifiedTheme) {
+        if *self.palette.borrow() == unified {
+            return;
+        }
+        *self.palette.borrow_mut() = unified;
+
+        let active_state = self
+            .last_applied_state
+            .get()
+            .unwrap_or_else(|| self.config.idle_state());
+        let theme = self.palette.borrow().hud_theme_for_state(active_state);
+        self.apply_backdrop_colors(&theme);
+        style_circular_pill_button(
+            &self.cancel_btn,
+            self.layout.cancel_button.size,
+            theme.cancel_surface,
+            theme.cancel_glyph,
+            PillButtonGlyph::Cancel,
+        );
+        style_circular_pill_button(
+            &self.commit_btn,
+            self.layout.commit_button.size,
+            theme.commit_surface,
+            theme.commit_glyph,
+            PillButtonGlyph::Commit,
+        );
+    }
+
+    /// Applies state tinting, resting <-> active geometry transitions, and non-activating
+    /// panel visibility without ever stealing focus.
     ///
     /// Idempotent across unchanged states so steady-state `SyncUi` ticks never re-order or
     /// re-tint the backdrop (eliminating visual flicker).
     pub fn apply_state(&self, state: HudState) {
-        if !should_apply_hud_state(self.last_applied_state.get(), state) {
+        let previous = self.last_applied_state.get();
+        if !should_apply_hud_state(previous, state) {
             return;
         }
         self.last_applied_state.set(Some(state));
 
-        let theme = state.theme();
+        let theme = self.palette.borrow().hud_theme_for_state(state);
+        self.apply_backdrop_colors(&theme);
+
+        if state.is_visible() {
+            let hide_controls = state == HudState::Resting;
+            self.cancel_btn.setHidden(hide_controls);
+            self.commit_btn.setHidden(hide_controls);
+            self.waveform_host_view.setHidden(hide_controls);
+
+            if let Ok(target_frame) =
+                anchor_pill_frame_for_state(self.config, self.last_screen.get(), state)
+            {
+                let animate = previous.is_some_and(HudState::is_visible);
+                self.update_capsule_frame(target_frame, animate);
+            }
+            self.panel.show_non_activating();
+        } else {
+            self.panel.hide();
+        }
+    }
+
+    /// Repositions the floating pill to the bottom-center of `screen` only when geometry changed.
+    pub fn reanchor_to_screen(&self, screen: ScreenGeometry) -> MacOsResult<()> {
+        self.last_screen.set(screen);
+        let state = self
+            .last_applied_state
+            .get()
+            .unwrap_or_else(|| self.config.idle_state());
+        let frame = anchor_pill_frame_for_state(self.config, screen, state)?;
+        if !should_reanchor_frame(self.last_panel_frame.get(), frame) {
+            return Ok(());
+        }
+        self.update_capsule_frame(frame, false);
+        Ok(())
+    }
+
+    fn apply_backdrop_colors(&self, theme: &HudTheme) {
         match &self.backdrop {
             NativeBackdrop::LiquidGlass(glass) => {
                 glass.setTintColor(Some(&theme.glass_tint.to_ns_color()));
@@ -1462,23 +1629,57 @@ impl OwOPillWindow {
                 }
             }
         }
-
-        if state.is_visible() {
-            self.panel.show_non_activating();
-        } else {
-            self.panel.hide();
-        }
     }
 
-    /// Repositions the floating pill to the bottom-center of `screen` only when geometry changed.
-    pub fn reanchor_to_screen(&self, screen: ScreenGeometry) -> MacOsResult<()> {
-        let frame = anchor_pill_frame(self.config, screen)?;
-        if !should_reanchor_frame(self.last_panel_frame.get(), frame) {
-            return Ok(());
+    fn update_capsule_frame(&self, target_frame: Rect, animate: bool) {
+        let prev_frame = self.last_panel_frame.get();
+        if !should_reanchor_frame(prev_frame, target_frame) {
+            return;
         }
-        self.last_panel_frame.set(Some(frame));
-        self.panel.setFrame_display(frame.to_ns_rect(), false);
-        Ok(())
+        let size_changed = prev_frame.is_none_or(|p| {
+            (p.size.width - target_frame.size.width).abs() > 0.25
+                || (p.size.height - target_frame.size.height).abs() > 0.25
+        });
+        self.last_panel_frame.set(Some(target_frame));
+
+        let local =
+            Rect::new(0.0, 0.0, target_frame.size.width, target_frame.size.height).to_ns_rect();
+        let corner_radius = target_frame.size.height * 0.5;
+
+        if size_changed {
+            self.root_container.setFrame(local);
+            self.content_root.setFrame(local);
+            match &self.backdrop {
+                NativeBackdrop::LiquidGlass(glass) => {
+                    glass.setFrame(local);
+                    glass.setCornerRadius(corner_radius);
+                }
+                NativeBackdrop::VisualEffect(effect) => {
+                    effect.setFrame(local);
+                    let mask = build_capsule_mask_image(target_frame.size, corner_radius);
+                    effect.setMaskImage(Some(&mask));
+                    if let Some(layer) = effect.layer() {
+                        layer.setCornerRadius(corner_radius);
+                        layer.setMasksToBounds(true);
+                    }
+                }
+            }
+        }
+
+        if animate {
+            NSAnimationContext::beginGrouping();
+            let ctx = NSAnimationContext::currentContext();
+            ctx.setDuration(DEFAULT_PILL_RESIZE_DURATION_SECS);
+            ctx.setAllowsImplicitAnimation(true);
+            let window: &NSWindow = &self.panel;
+            window
+                .animator()
+                .setFrame_display(target_frame.to_ns_rect(), true);
+            NSAnimationContext::endGrouping();
+        } else {
+            self.panel
+                .setFrame_display(target_frame.to_ns_rect(), size_changed);
+        }
     }
 }
 
@@ -1523,15 +1724,7 @@ fn build_circular_pill_button(
     button.setBezelStyle(NSBezelStyle::Circular);
     button.setTitle(&NSString::from_str(""));
     button.setWantsLayer(true);
-    if let Some(layer) = button.layer() {
-        layer.setCornerRadius(frame.size.height * 0.5);
-        layer.setMasksToBounds(true);
-        let fill_cg = fill.to_ns_color().CGColor();
-        layer.setBackgroundColor(Some(&fill_cg));
-    }
-
-    let icon = render_vector_button_glyph(frame.size, glyph, glyph_color);
-    button.setImage(Some(&icon));
+    style_circular_pill_button(&button, frame.size, fill, glyph_color, glyph);
 
     // SAFETY: `target` outlives the button inside `OwOPillWindow` and implements `action`.
     unsafe {
@@ -1541,6 +1734,23 @@ fn build_circular_pill_button(
     }
 
     button
+}
+
+fn style_circular_pill_button(
+    button: &NSButton,
+    size: Size,
+    fill: OwOColor,
+    glyph_color: OwOColor,
+    glyph: PillButtonGlyph,
+) {
+    if let Some(layer) = button.layer() {
+        layer.setCornerRadius(size.height * 0.5);
+        layer.setMasksToBounds(true);
+        let fill_cg = fill.to_ns_color().CGColor();
+        layer.setBackgroundColor(Some(&fill_cg));
+    }
+    let icon = render_vector_button_glyph(size, glyph, glyph_color);
+    button.setImage(Some(&icon));
 }
 
 /// Draws crisp procedural vector `×` or `✓` glyphs via `NSBezierPath` (zero proprietary assets).
@@ -1585,7 +1795,7 @@ fn render_vector_button_glyph(
 }
 
 /// Linearly blends `base` toward `accent` by `weight`, assigning `alpha`.
-fn blend_tint(base: OwOColor, accent: OwOColor, weight: f32, alpha: f32) -> OwOColor {
+pub(crate) fn blend_tint(base: OwOColor, accent: OwOColor, weight: f32, alpha: f32) -> OwOColor {
     let w = clamp_unit(weight);
     let inv = 1.0 - w;
     let mix_u8 = |a: u8, b: u8| -> u8 {
@@ -1685,6 +1895,14 @@ mod tests {
             OwOTokens::TELEMETRY_CYAN
         );
         assert_eq!(
+            HudState::CommandListening.theme().accent,
+            OwOTokens::SATIN_BRASS
+        );
+        assert_eq!(
+            HudState::CommandListening.theme().border.to_hex(),
+            OwOTokens::SATIN_BRASS.to_hex()
+        );
+        assert_eq!(
             HudState::Processing.theme().accent,
             OwOTokens::WORKING_AMBER
         );
@@ -1694,15 +1912,24 @@ mod tests {
             HudState::Sleeping.theme().accent,
             OwOTokens::SLEEPING_INDIGO
         );
+        assert!(HudState::Resting.is_visible());
+        assert!(!HudState::Resting.is_animating());
+        assert!(!HudState::Hidden.is_visible());
+        assert!(!HudState::Hidden.is_animating());
+        assert!(HudState::CommandListening.is_visible());
+        assert!(HudState::CommandListening.is_animating());
         Ok(())
     }
 
     #[test]
     fn state_machine_and_display_link_enforce_zero_hz_idle_pause()
     -> Result<(), Box<dyn std::error::Error>> {
+        // Default config has resting_pill_enabled = true -> starts in Resting at strictly 0 Hz / 0 mW.
         let mut ctrl =
             HudDisplayLinkController::new(HudConfig::default(), MockDisplayLink::default())?;
-        assert_eq!(ctrl.state(), HudState::Hidden);
+        assert_eq!(ctrl.state(), HudState::Resting);
+        assert!(ctrl.state().is_visible());
+        assert!(!ctrl.state().is_animating());
         assert!(ctrl.backend().is_paused());
         assert_eq!(ctrl.backend().pause_calls, vec![true]);
 
@@ -1723,7 +1950,7 @@ mod tests {
         assert_eq!(t2.current, HudState::Processing);
         assert!(!ctrl.backend().is_paused());
 
-        // CommitSuccess shows brief 150 ms Status Green flash, then auto-pauses to 0 Hz.
+        // CommitSuccess shows brief 150 ms Status Green flash, then collapses to 0 Hz Resting.
         let t3 = ctrl.handle_event(HudEvent::CommitSuccess {
             timestamp_ns: 3_000_000,
         });
@@ -1735,11 +1962,25 @@ mod tests {
         assert!(!ctrl.backend().is_paused());
 
         let at_deadline = ctrl.tick(3_000_000 + DEFAULT_COMMIT_FLASH_NS);
-        assert_eq!(at_deadline.current, HudState::Hidden);
+        assert_eq!(at_deadline.current, HudState::Resting);
         assert!(at_deadline.display_link_paused);
         assert!(ctrl.backend().is_paused());
 
-        // Cancel during MeetingRecording immediately hides and pauses display link.
+        // CommandListening wakes 120 Hz Metal with Satin Brass accent and supports Commit.
+        let cmd_t = ctrl.handle_event(HudEvent::StartCommandListening {
+            timestamp_ns: 400_000_000,
+        });
+        assert_eq!(cmd_t.current, HudState::CommandListening);
+        assert!(!cmd_t.display_link_paused);
+        assert!(!ctrl.backend().is_paused());
+        let cmd_commit = ctrl.handle_event(HudEvent::ButtonClicked {
+            action: HudAction::Commit,
+            timestamp_ns: 450_000_000,
+        });
+        assert_eq!(cmd_commit.action, Some(HudAction::Commit));
+        assert_eq!(cmd_commit.current, HudState::Processing);
+
+        // Cancel during MeetingRecording collapses to Resting and pauses display link (0 Hz).
         ctrl.handle_event(HudEvent::StartMeeting {
             timestamp_ns: 500_000_000,
         });
@@ -1749,8 +1990,34 @@ mod tests {
             timestamp_ns: 600_000_000,
         });
         assert_eq!(cancelled.action, Some(HudAction::Cancel));
-        assert_eq!(cancelled.current, HudState::Hidden);
+        assert_eq!(cancelled.current, HudState::Resting);
         assert!(ctrl.backend().is_paused());
+
+        // Clicking Cancel while already Resting is a no-op and keeps 0 Hz pause.
+        let noop_cancel = ctrl.handle_event(HudEvent::ButtonClicked {
+            action: HudAction::Cancel,
+            timestamp_ns: 650_000_000,
+        });
+        assert_eq!(noop_cancel.action, None);
+        assert_eq!(noop_cancel.current, HudState::Resting);
+        assert!(ctrl.backend().is_paused());
+
+        // Explicit resting_pill_enabled = false starts in and returns to Hidden (also 0 Hz).
+        let mut hidden_ctrl = HudDisplayLinkController::new(
+            HudConfig {
+                resting_pill_enabled: false,
+                ..HudConfig::default()
+            },
+            MockDisplayLink::default(),
+        )?;
+        assert_eq!(hidden_ctrl.state(), HudState::Hidden);
+        assert!(hidden_ctrl.backend().is_paused());
+        hidden_ctrl.handle_event(HudEvent::StartListening { timestamp_ns: 10 });
+        assert!(!hidden_ctrl.backend().is_paused());
+        let back = hidden_ctrl.handle_event(HudEvent::ReturnToIdle);
+        assert_eq!(back.current, HudState::Hidden);
+        assert!(back.display_link_paused);
+        assert!(hidden_ctrl.backend().is_paused());
 
         // Display migration between 120 Hz ProMotion and 60 Hz external monitor.
         let ext = ctrl.update_display_max_fps(60.0);
@@ -1797,6 +2064,17 @@ mod tests {
         assert_eq!(frame.origin.y, 72.0 + cfg.bottom_margin_pt);
         assert_eq!(frame.size.width, cfg.width_pt);
         assert_eq!(frame.size.height, cfg.height_pt);
+
+        // Condensed resting capsule (56x12) shares exact bottom edge and horizontal center above Dock.
+        let resting_frame = anchor_pill_frame_for_state(cfg, screen, HudState::Resting)?;
+        assert_eq!(resting_frame.size.width, DEFAULT_RESTING_PILL_WIDTH_PT);
+        assert_eq!(resting_frame.size.height, DEFAULT_RESTING_PILL_HEIGHT_PT);
+        assert_eq!(resting_frame.origin.y, frame.origin.y);
+        assert!((resting_frame.center().x - frame.center().x).abs() < 1e-6);
+
+        // Active CommandListening expands smoothly to 148x32 at the same bottom-center anchor.
+        let cmd_frame = anchor_pill_frame_for_state(cfg, screen, HudState::CommandListening)?;
+        assert_eq!(cmd_frame, frame);
 
         // Narrow display clamps cleanly inside visible bounds.
         let narrow = ScreenGeometry {
@@ -1906,13 +2184,25 @@ mod tests {
 
     #[test]
     fn hud_apply_state_and_reanchor_are_idempotent_to_prevent_flicker() {
-        assert!(should_apply_hud_state(None, HudState::Listening));
+        assert!(should_apply_hud_state(None, HudState::Resting));
+        assert!(!should_apply_hud_state(
+            Some(HudState::Resting),
+            HudState::Resting
+        ));
+        assert!(should_apply_hud_state(
+            Some(HudState::Resting),
+            HudState::Listening
+        ));
         assert!(!should_apply_hud_state(
             Some(HudState::Listening),
             HudState::Listening
         ));
         assert!(should_apply_hud_state(
             Some(HudState::Listening),
+            HudState::CommandListening
+        ));
+        assert!(should_apply_hud_state(
+            Some(HudState::CommandListening),
             HudState::Processing
         ));
         assert!(should_apply_hud_state(

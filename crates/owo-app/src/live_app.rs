@@ -47,10 +47,10 @@ use owo_macos::{
     MenuBarState, MetalWaveformRenderer, MicrophoneTccStatus, NativeMenuBarController,
     OwOPillWindow, PasteboardBackend, RawTapEvent, RealContextBackend, RealDirectAxBackend,
     RealFocusProbeBackend, RealKeyEventBackend, RealPasteboardBackend, Rect, ScreenGeometry,
-    SharedMeterBuffer, SystemSettingsPane, TccPermissionsState, TextInjector, ThreadSleeper,
-    TransientMarkers, TriggerKey, accessibility_status, active_screen_geometry, check_fn_conflict,
-    configure_accessory_activation_policy, open_system_settings_pane,
-    request_accessibility_trust_prompt,
+    SharedMeterBuffer, SystemSettingsPane, TccPermissionsState, TextInjector, ThemePaths,
+    ThemeWatcher, ThreadSleeper, TransientMarkers, TriggerKey, accessibility_status,
+    active_screen_geometry, check_fn_conflict, configure_accessory_activation_policy,
+    open_system_settings_pane, request_accessibility_trust_prompt,
 };
 use owo_meeting::{
     CoreAudioProcessTap, MeetingConfig, MeetingError, MeetingEvent, MeetingResult, MeetingSession,
@@ -69,6 +69,8 @@ use crate::ui_host::UiHostConfig;
 const UI_TICK_INTERVAL_SECS: f64 = 0.016;
 /// Retry interval when Accessibility TCC trust is not yet granted (`2 s`).
 const ACCESSIBILITY_RETRY_INTERVAL_NS: u64 = 2_000_000_000;
+/// Hot-reload poll cadence for `~/.config/owo/owo.toml` theme changes (`500 ms`).
+const THEME_POLL_INTERVAL_NS: u64 = 500_000_000;
 /// Audio/DSP worker sleep between empty SPSC polls (`8 ms`).
 const AUDIO_POLL_SLEEP: Duration = Duration::from_millis(8);
 /// Pre-roll snapshot window captured at hotkey press (`350 ms`).
@@ -464,7 +466,7 @@ impl LiveDesktopCoordinator {
                 if self.menu_state.meeting.active {
                     self.menu_state.meeting.active = false;
                     self.meeting_started_ns = None;
-                    let _ = self.hud_sm.handle_event(HudEvent::Hide);
+                    let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
                     out.push(DesktopCommand::StopMeeting);
                     out.push(DesktopCommand::SyncUi);
                 }
@@ -609,7 +611,7 @@ impl LiveDesktopCoordinator {
                         .to_owned(),
                 );
                 self.refresh_feed_status();
-                let _ = self.hud_sm.handle_event(HudEvent::Hide);
+                let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
                 out.push(DesktopCommand::SyncUi);
             }
             WorkerEvent::DictationAborted { session_id, reason } => {
@@ -621,7 +623,7 @@ impl LiveDesktopCoordinator {
                 self.menu_state.dictation = DictationDisplayState::Idle;
                 self.feed.set_delivery(format!("Last: Aborted ({reason})"));
                 self.refresh_feed_status();
-                let _ = self.hud_sm.handle_event(HudEvent::Hide);
+                let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
                 out.push(DesktopCommand::SyncUi);
             }
             WorkerEvent::DictationFailed { session_id, reason } => {
@@ -658,7 +660,7 @@ impl LiveDesktopCoordinator {
                 self.meeting_started_ns = None;
                 self.last_transcript_id = Some(record_id);
                 self.menu_state.has_last_transcript = true;
-                let _ = self.hud_sm.handle_event(HudEvent::Hide);
+                let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
                 out.push(DesktopCommand::SyncUi);
             }
             WorkerEvent::MeetingFailed { .. } => {
@@ -686,7 +688,7 @@ impl LiveDesktopCoordinator {
         {
             self.pending_short_tap_hide_deadline_ns = None;
             if self.active_dictation_id.is_none() && !self.menu_state.meeting.active {
-                let _ = self.hud_sm.handle_event(HudEvent::Hide);
+                let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
             }
         }
         let _ = self.hud_sm.tick(now_ns);
@@ -733,9 +735,13 @@ impl LiveDesktopCoordinator {
         self.pending_short_tap_hide_deadline_ns = None;
         if let Some(session_id) = self.active_dictation_id {
             if command_mode {
+                self.menu_state.dictation = DictationDisplayState::CommandMode;
                 self.feed
                     .set_delivery("Command Mode active — speak rewrite instruction…".to_owned());
                 self.refresh_feed_status();
+                let _ = self.hud_sm.handle_event(HudEvent::StartCommandListening {
+                    timestamp_ns: now_ns,
+                });
                 out.push(DesktopCommand::UpgradeToCommandMode { session_id });
                 out.push(DesktopCommand::SyncUi);
             }
@@ -744,12 +750,23 @@ impl LiveDesktopCoordinator {
         let session_id = self.next_dictation_id;
         self.next_dictation_id = self.next_dictation_id.saturating_add(1);
         self.active_dictation_id = Some(session_id);
-        self.menu_state.dictation = DictationDisplayState::Listening;
+        self.menu_state.dictation = if command_mode {
+            DictationDisplayState::CommandMode
+        } else {
+            DictationDisplayState::Listening
+        };
         self.feed.set_delivery("Opening microphone…".to_owned());
         self.refresh_feed_status();
-        let _ = self.hud_sm.handle_event(HudEvent::StartListening {
-            timestamp_ns: now_ns,
-        });
+        let hud_event = if command_mode {
+            HudEvent::StartCommandListening {
+                timestamp_ns: now_ns,
+            }
+        } else {
+            HudEvent::StartListening {
+                timestamp_ns: now_ns,
+            }
+        };
+        let _ = self.hud_sm.handle_event(hud_event);
         out.push(DesktopCommand::StartDictation {
             session_id,
             command_mode,
@@ -781,7 +798,7 @@ impl LiveDesktopCoordinator {
         let Some(session_id) = self.active_dictation_id.take() else {
             if !defer_hud_hide_for_double_tap {
                 self.pending_short_tap_hide_deadline_ns = None;
-                let _ = self.hud_sm.handle_event(HudEvent::Hide);
+                let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
             }
             return;
         };
@@ -790,12 +807,12 @@ impl LiveDesktopCoordinator {
         self.refresh_feed_status();
         if defer_hud_hide_for_double_tap {
             // Keep the pill smoothly visible across the double-tap window so Tap 1 -> Tap 2
-            // never strobes the HUD off and back on; `on_tick` hides cleanly if no Tap 2 arrives.
+            // never strobes the HUD off and back on; `on_tick` returns to idle if no Tap 2 arrives.
             self.pending_short_tap_hide_deadline_ns =
                 Some(now_ns.saturating_add(self.hotkey_sm.config().double_tap_window_ns));
         } else {
             self.pending_short_tap_hide_deadline_ns = None;
-            let _ = self.hud_sm.handle_event(HudEvent::Hide);
+            let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
         }
         out.push(DesktopCommand::CancelDictation { session_id });
         out.push(DesktopCommand::SyncUi);
@@ -2036,6 +2053,8 @@ struct LiveLoopState {
     pill: OwOPillWindow,
     transcript_window: TranscriptWindow,
     waveform: Option<MetalWaveformRenderer>,
+    theme_watcher: Option<ThemeWatcher>,
+    last_theme_poll_ns: u64,
     menubar: NativeMenuBarController,
     worker: LivePipelineWorker,
     shutting_down: Arc<AtomicBool>,
@@ -2214,6 +2233,18 @@ define_class!(
                 }
             }
 
+            if now_ns.saturating_sub(state.last_theme_poll_ns) >= THEME_POLL_INTERVAL_NS {
+                state.last_theme_poll_ns = now_ns;
+                if let Some(watcher) = state.theme_watcher.as_mut()
+                    && let Some(updated_theme) = watcher.poll_reload().cloned()
+                {
+                    state.pill.apply_theme(updated_theme.clone());
+                    if let Some(wf) = state.waveform.as_mut() {
+                        wf.set_theme(updated_theme);
+                    }
+                }
+            }
+
             if need_sync {
                 let hud_state = state.coordinator.hud_state();
                 state.pill.apply_state(hud_state);
@@ -2306,6 +2337,10 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         }
     };
 
+    let speak_cfg = load_speak_config(&paths.config_path).unwrap_or_default();
+    let mut config = config;
+    config.hud.resting_pill_enabled = speak_cfg.hud.resting_pill_enabled;
+
     let mut coordinator = LiveDesktopCoordinator::new(
         &config,
         menu_paths,
@@ -2313,7 +2348,6 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         tap_armed,
         ax_status,
     )?;
-    let speak_cfg = load_speak_config(&paths.config_path).unwrap_or_default();
     coordinator.set_control_socket_enabled(speak_cfg.mux_control_socket_enabled);
     let mut control_socket_helper = ControlSocketHelper::new();
     if speak_cfg.mux_control_socket_enabled {
@@ -2346,13 +2380,29 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     transcript_window.show(false);
 
     let shared_meter = Arc::new(SharedMeterBuffer::new());
-    let waveform = MetalWaveformRenderer::attach_to_view(
+    let mut waveform = MetalWaveformRenderer::attach_to_view(
         pill.waveform_host_view(),
         Arc::clone(&shared_meter),
         initial_screen.scale_factor,
         mtm,
     )
     .ok();
+
+    let theme_watcher = ThemePaths::default_paths().map(ThemeWatcher::new);
+    if let Some(watcher) = theme_watcher.as_ref() {
+        let initial_theme = watcher.current().clone();
+        pill.apply_theme(initial_theme.clone());
+        if let Some(wf) = waveform.as_mut() {
+            wf.set_theme(initial_theme);
+        }
+    }
+
+    // Apply initial HUD state immediately so the 0 Hz resting capsule appears above the Dock on launch.
+    let initial_hud_state = coordinator.hud_state();
+    pill.apply_state(initial_hud_state);
+    if let Some(wf) = waveform.as_mut() {
+        wf.set_hud_state(initial_hud_state);
+    }
 
     let menubar = NativeMenuBarController::new(
         coordinator.menu_state(),
@@ -2365,6 +2415,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     let config_path = paths.config_path.clone();
     let worker = LivePipelineWorker::spawn(paths, shared_meter)?;
     let shutting_down = Arc::new(AtomicBool::new(false));
+    let last_theme_poll_ns = monotonic_uptime_ns();
 
     let tick_target = LiveTickTarget::new(
         LiveLoopState {
@@ -2379,6 +2430,8 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
             pill,
             transcript_window,
             waveform,
+            theme_watcher,
+            last_theme_poll_ns,
             menubar,
             worker,
             shutting_down,
