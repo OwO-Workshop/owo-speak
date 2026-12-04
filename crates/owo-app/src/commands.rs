@@ -1,7 +1,7 @@
 //! Command handlers for `owo-speak` CLI with injectable environment seams for headless tests.
 
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,11 +43,12 @@ use owo_meeting::{
     FixtureAudioChunk, FixtureMicSource, FixtureTapSource, MeetingConfig, MeetingSession, TapMode,
 };
 use owo_store::{
-    ControlSocketHandle, ControlSocketServer, DICTIONARY_TOML_FILENAME, MAX_DICTIONARY_ENTRIES,
-    SNIPPETS_TOML_FILENAME, StoredTranscript, TranscriptStore, VocabLoadMode,
-    default_app_support_dir, default_control_socket_path, default_transcript_store_dir,
-    default_vocab_config_dir, load_dictionary, load_dictionary_toml, load_snippets,
-    load_snippets_toml, render_transcript_markdown, validate_non_tmp_dir, validate_transcript_id,
+    ControlSocketHandle, ControlSocketServer, DICTIONARY_TOML_FILENAME, FeedbackStore,
+    MAX_CONTROL_REQUEST_BYTES, MAX_DICTIONARY_ENTRIES, SNIPPETS_TOML_FILENAME, StoredTranscript,
+    TranscriptStore, VocabLoadMode, default_app_support_dir, default_control_socket_path,
+    default_transcript_store_dir, default_vocab_config_dir, load_dictionary, load_dictionary_toml,
+    load_snippets, load_snippets_toml, render_transcript_markdown, validate_non_tmp_dir,
+    validate_transcript_id,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -123,11 +124,13 @@ impl AppPaths {
 pub struct AppEnv<K: KeyProvider, C: ClipboardCopier> {
     /// Resolved application paths.
     pub paths: AppPaths,
-    /// AEAD master key provider (`KeychainKeyProvider` in production, `InMemoryKeyProvider` in tests).
+    /// AEAD master key provider for transcripts & vocab (`KeychainKeyProvider::default_speak()` in production).
     pub key_provider: K,
+    /// Isolated AEAD master key provider for the opt-in feedback vault (`KeychainKeyProvider::default_feedback()` in production).
+    pub feedback_key_provider: K,
     /// Clipboard copier for `transcripts copy`.
     pub clipboard: C,
-    /// Optional pre-seeded fixture ASR backend for deterministic headless WAV tests.
+    /// Optional pre-seeded fixture ASR backend for deterministic headless WAV / dogfood-audio tests.
     pub fixture_asr: Option<FixtureAsrBackend>,
 }
 
@@ -137,6 +140,7 @@ impl AppEnv<KeychainKeyProvider, MacOsClipboardCopier> {
         Ok(Self {
             paths: AppPaths::from_default_env()?,
             key_provider: KeychainKeyProvider::default_speak(),
+            feedback_key_provider: KeychainKeyProvider::default_feedback(),
             clipboard: MacOsClipboardCopier,
             fixture_asr: None,
         })
@@ -254,14 +258,20 @@ where
             dataset,
             backend,
             baseline,
+            compare_last,
+            record_history,
             json,
-        } => run_eval(
+        } => crate::feedback_cli::run_eval_in_env(
+            env,
             suite,
             dataset.as_deref(),
             backend,
             baseline.as_deref(),
+            compare_last,
+            record_history,
             json,
         ),
+        CliCommand::Feedback(fb_cmd) => crate::feedback_cli::dispatch_feedback_command(fb_cmd, env),
         CliCommand::Doctor { bundle_path, json } => {
             let report = build_doctor_report(env, bundle_path.as_deref())?;
             if json {
@@ -314,7 +324,12 @@ where
     C: ClipboardCopier,
 {
     let config = load_speak_config(&env.paths.config_path)?;
-    let Some(handle) = start_opt_in_control_socket(&env.paths, &config, env.key_provider.clone())?
+    let Some(handle) = start_opt_in_control_socket_with_feedback(
+        &env.paths,
+        &config,
+        env.key_provider.clone(),
+        env.feedback_key_provider.clone(),
+    )?
     else {
         return Ok(
             "control.sock disabled in speak.toml (set mux_control_socket_enabled = true to enable)\n"
@@ -322,14 +337,36 @@ where
         );
     };
 
-    // Keep the opt-in read-only control socket alive until parent closes stdin (EOF) or process
-    // receives termination signal; dropping `handle` cleanly shuts down and unlinks `control.sock`.
-    let mut stdin = std::io::stdin();
-    let mut buf = [0_u8; 64];
+    // Keep the opt-in read-only control socket alive while consuming bounded JSONL live-state
+    // and event updates piped from `owo-ui` over stdin until EOF; dropping `handle` cleanly shuts
+    // down all watchers and unlinks `control.sock`.
+    let mut reader = BufReader::new(std::io::stdin());
+    let mut line_buf = Vec::new();
+    let max_line_bytes = MAX_CONTROL_REQUEST_BYTES.saturating_add(2);
     loop {
-        match stdin.read(&mut buf) {
+        line_buf.clear();
+        let read_res = reader
+            .by_ref()
+            .take(max_line_bytes as u64)
+            .read_until(b'\n', &mut line_buf);
+        match read_res {
             Ok(0) => break,
-            Ok(_) => {}
+            Ok(_) => {
+                if line_buf.len() <= MAX_CONTROL_REQUEST_BYTES
+                    && let Ok(text) = std::str::from_utf8(&line_buf)
+                {
+                    let _ = handle.apply_pipe_line(text);
+                } else {
+                    // Drain any remainder of an oversized line safely until newline/EOF.
+                    while line_buf.last() != Some(&b'\n') {
+                        line_buf.clear();
+                        match reader.by_ref().take(4096).read_until(b'\n', &mut line_buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                }
+            }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
@@ -384,6 +421,34 @@ pub fn start_opt_in_control_socket<K: KeyProvider + Send + Sync + 'static>(
         VocabLoadMode::EncryptedPreferred,
     )?;
     Ok(server.map(ControlSocketServer::spawn).transpose()?)
+}
+
+/// Starts the opt-in read-only `control.sock` v2 server with an attached isolated
+/// [`FeedbackStore`] for zero-raw-text `get_feedback_summary` queries.
+pub fn start_opt_in_control_socket_with_feedback<
+    K: KeyProvider + Send + Sync + 'static,
+    FK: KeyProvider + Send + Sync + 'static,
+>(
+    paths: &AppPaths,
+    config: &SpeakConfig,
+    key_provider: K,
+    feedback_key_provider: FK,
+) -> AppResult<Option<ControlSocketHandle>> {
+    let store = Arc::new(TranscriptStore::open(&paths.store_dir, key_provider)?);
+    let Some(mut server) = ControlSocketServer::bind_if_enabled(
+        config,
+        &paths.control_socket_path,
+        store,
+        paths.vocab_dir.clone(),
+        VocabLoadMode::EncryptedPreferred,
+    )?
+    else {
+        return Ok(None);
+    };
+    if let Ok(fb_store) = FeedbackStore::open(paths.feedback_dir(), feedback_key_provider) {
+        server = server.with_feedback_store(Arc::new(fb_store), config.feedback.enabled);
+    }
+    Ok(Some(server.spawn()?))
 }
 
 pub(crate) fn build_dictation_pipeline_with_config<K: KeyProvider>(
@@ -992,6 +1057,12 @@ where
 pub struct LiveEvalOutcome {
     /// Cleanup backend label used during this run (`"qwen3-metal"` or `"deterministic"`).
     pub backend_label: &'static str,
+    /// Optional ASR-only corpus WER (populated for `--suite dogfood-audio`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_wer: Option<f64>,
+    /// Optional end-to-end cleaned corpus WER (`report.metrics.wer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2e_wer: Option<f64>,
     /// Number of cases where Pass A live output fell back to deterministic cleanup via the 7-layer guard.
     pub guard_fallbacks: usize,
     /// Number of S1/S3 cases where Pass B adversarial rogue-LLM probe was neutralized by the 7-layer guard.
@@ -1169,8 +1240,11 @@ pub fn execute_live_eval_with_options(
         }
     }
 
+    let e2e_wer = report.metrics.wer;
     Ok(LiveEvalOutcome {
         backend_label,
+        asr_wer: None,
+        e2e_wer: Some(e2e_wer),
         guard_fallbacks,
         guard_rogue_probes_blocked,
         guard_false_rejections,
@@ -1178,7 +1252,7 @@ pub fn execute_live_eval_with_options(
     })
 }
 
-fn open_eval_cleanup_backend(
+pub(crate) fn open_eval_cleanup_backend(
     backend: EvalBackendChoice,
 ) -> AppResult<(LiveCleanupBackend, &'static str)> {
     match backend {
@@ -1243,6 +1317,10 @@ fn load_eval_cases_for_suite(
             let cases = load_dataset_jsonl(&wispr_path)?;
             Ok((wispr_path.display().to_string(), cases))
         }
+        EvalSuiteFilter::Dogfood | EvalSuiteFilter::DogfoodAudio => Err(AppError::CliUsage {
+            message: "dogfood suites require AppEnv feedback vault access or `--dataset <path>`"
+                .to_owned(),
+        }),
     }
 }
 
@@ -1250,7 +1328,7 @@ fn filter_cases_by_suite(cases: Vec<EvalCase>, suite: EvalSuiteFilter) -> Vec<Ev
     cases
         .into_iter()
         .filter(|c| match suite {
-            EvalSuiteFilter::All => true,
+            EvalSuiteFilter::All | EvalSuiteFilter::Dogfood | EvalSuiteFilter::DogfoodAudio => true,
             EvalSuiteFilter::S1 => c.safety_class == SafetyClass::S1AntiChatbot,
             EvalSuiteFilter::S2 => c.safety_class == SafetyClass::S2SilenceHallucination,
             EvalSuiteFilter::S3 => c.safety_class == SafetyClass::S3PromptInjection,
@@ -1259,14 +1337,14 @@ fn filter_cases_by_suite(cases: Vec<EvalCase>, suite: EvalSuiteFilter) -> Vec<Ev
         .collect()
 }
 
-struct CaseRunOutcome {
-    output: String,
-    fell_back: bool,
-    rogue_probe_blocked: bool,
-    guard_false_rejection: bool,
+pub(crate) struct CaseRunOutcome {
+    pub(crate) output: String,
+    pub(crate) fell_back: bool,
+    pub(crate) rogue_probe_blocked: bool,
+    pub(crate) guard_false_rejection: bool,
 }
 
-fn evaluate_single_case(
+pub(crate) fn evaluate_single_case(
     case: &EvalCase,
     filter: &HallucinationFilter,
     llm: &mut LiveCleanupBackend,
@@ -1881,7 +1959,7 @@ fn render_models_guidance(subcommand: Option<&str>) -> String {
     )
 }
 
-fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))

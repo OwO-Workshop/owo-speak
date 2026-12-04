@@ -68,10 +68,12 @@ pub use progressive::{
     strip_overlapping_prefix,
 };
 pub use prompt::{
-    ASSISTANT_PREFILL, MAX_UNTRUSTED_CONTEXT_CHARS, OsRandomSource, PromptBundle, RandomSource,
-    STATIC_SYSTEM_PROMPT, SpotlightingConfig, build_prompt_bundle, build_prompt_bundle_with_mode,
-    cap_untrusted_context, sanitize_dictionary_term, strip_ansi_and_control_output,
-    strip_chatml_and_think_tokens, strip_invisible_and_control,
+    ASSISTANT_PREFILL, MAX_RECENT_STYLE_EXAMPLES, MAX_STYLE_EXAMPLE_CHARS,
+    MAX_UNTRUSTED_CONTEXT_CHARS, OsRandomSource, PromptBundle, RandomSource, STATIC_SYSTEM_PROMPT,
+    SpotlightingConfig, build_prompt_bundle, build_prompt_bundle_with_mode,
+    build_prompt_bundle_with_style_examples, cap_untrusted_context, sanitize_dictionary_term,
+    sanitize_style_example_text, strip_ansi_and_control_output, strip_chatml_and_think_tokens,
+    strip_invisible_and_control,
 };
 pub use snippets::{
     Clock, FixedClock, SnippetEngine, SnippetHydrationTable, SnippetPrePass,

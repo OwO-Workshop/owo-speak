@@ -9,6 +9,8 @@ pub mod cli;
 pub mod commands;
 /// Typed errors for `owo-app`.
 pub mod error;
+/// `owo-speak feedback` CLI, ADR-0002 privacy scanner/redactor, and gold dogfood evals.
+pub mod feedback_cli;
 /// Live persistent AppKit `NSApplication` desktop runloop and coordinator for `OwO Speak.app`.
 pub mod live_app;
 /// Native dark AppKit Live Transcripts & Status window for `OwO Speak.app`.
@@ -18,15 +20,22 @@ pub mod ui_host;
 /// Bounded RIFF/WAVE reader & writer for headless audio dictation and meeting fixtures.
 pub mod wav;
 
-pub use cli::{CLI_HELP, CliCommand, EvalBackendChoice, EvalSuiteFilter, ExportFormat, parse_args};
+pub use cli::{
+    CLI_HELP, CliCommand, DictSuggestionsCommand, EvalBackendChoice, EvalSuiteFilter, ExportFormat,
+    FeedbackCommand, FeedbackExportFormat, parse_args,
+};
 pub use commands::{
     AppEnv, AppPaths, ClipboardCopier, DoctorBackendStatus, DoctorCheck, DoctorReport,
     LiveEvalOutcome, MacOsClipboardCopier, add_dictionary_entry, build_doctor_report,
     dispatch_command, execute_live_eval, execute_live_eval_detailed,
     execute_live_eval_with_options, load_speak_config, remove_dictionary_entry, run_eval,
-    save_speak_config, start_opt_in_control_socket,
+    save_speak_config, start_opt_in_control_socket, start_opt_in_control_socket_with_feedback,
 };
 pub use error::{AppError, AppResult};
+pub use feedback_cli::{
+    LeakKind, dispatch_feedback_command, parse_since_window_ms, redact_pii_and_adr0002,
+    run_eval_in_env, scan_adr0002_leaks,
+};
 pub use live_app::{
     DesktopCommand, FocusMismatchRecovery, LastInjection, LiveAsrFlavor, LiveAsrProbe,
     LiveDesktopCoordinator, POST_RELEASE_SILENCE_STOP_MS, POST_RELEASE_TAIL_GRACE_MS,

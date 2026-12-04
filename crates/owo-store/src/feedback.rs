@@ -370,6 +370,12 @@ pub struct FeedbackTrace {
     /// Whether an encrypted `audio/<id>.owoa` recording exists for this trace.
     #[serde(default)]
     pub has_audio: bool,
+    /// Optional user-assigned gold target text (via `owo-speak feedback label`).
+    #[serde(default)]
+    pub gold_label: Option<String>,
+    /// Optional user-assigned tags (via `owo-speak feedback label`).
+    #[serde(default)]
+    pub label_tags: Vec<String>,
 }
 
 impl FeedbackTrace {
@@ -413,6 +419,7 @@ impl FeedbackTrace {
                 .map_or(PostPasteOutcomeKind::Pending, |p| p.outcome),
             flagged: self.flagged,
             has_audio: self.has_audio,
+            has_gold_label: self.gold_label.is_some(),
             guard_violation_count: self.guard_violations.len(),
             total_release_to_paste_ms: self.latencies_ms.total_release_to_paste_ms,
         }
@@ -444,6 +451,8 @@ impl fmt::Debug for FeedbackTrace {
             .field("post_paste", &self.post_paste)
             .field("flagged", &self.flagged)
             .field("has_audio", &self.has_audio)
+            .field("gold_label", &self.gold_label.as_ref().map(|_| REDACTED))
+            .field("label_tags", &self.label_tags)
             .finish()
     }
 }
@@ -460,6 +469,12 @@ impl Drop for FeedbackTrace {
         self.final_text.zeroize();
         if let Some(note) = &mut self.flag_note {
             note.zeroize();
+        }
+        if let Some(gold) = &mut self.gold_label {
+            gold.zeroize();
+        }
+        for tag in &mut self.label_tags {
+            tag.zeroize();
         }
     }
 }
@@ -486,6 +501,9 @@ pub struct FeedbackTraceSummary {
     pub flagged: bool,
     /// Whether compressed audio `.owoa` is stored.
     pub has_audio: bool,
+    /// Whether an explicit gold label has been assigned.
+    #[serde(default)]
+    pub has_gold_label: bool,
     /// Guard violation count.
     pub guard_violation_count: usize,
     /// End-to-end release-to-paste latency in ms.
@@ -607,6 +625,12 @@ pub struct EvalHistoryEntry {
     /// Optional word error rate or accuracy metric.
     #[serde(default)]
     pub word_error_rate: Option<f64>,
+    /// Optional ASR-only Word Error Rate (populated for `dogfood-audio` runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_wer: Option<f64>,
+    /// Optional composite Formatting Match Score (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formatting_match_score: Option<f64>,
 }
 
 /// Bounded encrypted eval history persisted as `eval_history.enc`.
@@ -826,6 +850,60 @@ impl<K: KeyProvider> FeedbackStore<K> {
         } else {
             Ok(None)
         }
+    }
+
+    /// Assigns an explicit gold label, optional tags, and/or note to trace `id` and updates `index.enc`.
+    pub fn label_trace(
+        &self,
+        id: &str,
+        gold_label: Option<String>,
+        tags: Vec<String>,
+        note: Option<String>,
+    ) -> StoreResult<bool> {
+        validate_transcript_id(id)?;
+        let _guard = self.io_lock.lock().map_err(|_| StoreError::LockPoisoned {
+            context: "FeedbackStore::label_trace",
+        })?;
+        let Some(mut trace) = self.load_trace_locked(id)? else {
+            return Ok(false);
+        };
+        if let Some(gold) = gold_label {
+            trace.gold_label = Some(gold);
+        }
+        if !tags.is_empty() {
+            for tag in tags {
+                let clean = tag.trim();
+                if !clean.is_empty()
+                    && !trace
+                        .label_tags
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(clean))
+                {
+                    trace.label_tags.push(clean.to_owned());
+                }
+            }
+        }
+        if note.is_some() {
+            trace.flag_note = note;
+        }
+        let key = self
+            .key_provider
+            .load_key()?
+            .ok_or(StoreError::MissingMasterKey)?;
+        self.write_trace_locked(&key, &trace)?;
+
+        let mut index = self.load_index_locked()?;
+        index.upsert(trace.summary());
+        self.write_index_locked(&key, &index)?;
+        Ok(true)
+    }
+
+    /// Returns total on-disk bytes currently occupied by encrypted files in the feedback vault.
+    pub fn vault_disk_bytes(&self) -> StoreResult<u64> {
+        let _guard = self.io_lock.lock().map_err(|_| StoreError::LockPoisoned {
+            context: "FeedbackStore::vault_disk_bytes",
+        })?;
+        self.total_disk_bytes_locked()
     }
 
     /// Attaches an asynchronous post-paste AX edit observation to trace `id` and updates counters.

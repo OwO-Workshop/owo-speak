@@ -8,28 +8,33 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use owo_core::{
-    KeyProvider, OwoError, PRIVATE_FILE_MODE, SnippetEntry, SpeakConfig, TranscriptRecord,
-    ensure_private_dir, validate_safe_subpath,
+    DictionaryEntry, KeyProvider, OwoError, PRIVATE_FILE_MODE, SessionMode, SnippetEntry,
+    SpeakConfig, TranscriptRecord, ensure_private_dir, validate_safe_subpath,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{StoreError, StoreResult};
+use crate::feedback::FeedbackStore;
 use crate::model::{
-    DEFAULT_PAGE_LIMIT, TranscriptAppContext, render_transcript_markdown, validate_non_tmp_dir,
-    validate_transcript_id,
+    DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, TranscriptAppContext, render_transcript_markdown,
+    validate_non_tmp_dir, validate_transcript_id,
 };
 use crate::store::TranscriptStore;
-use crate::vocab::{VocabLoadMode, load_snippets};
+use crate::vocab::{VocabLoadMode, load_dictionary, load_snippets};
 
-/// Protocol schema version advertised by the `status` operation.
-pub const CONTROL_PROTOCOL_VERSION: u16 = 1;
+/// Protocol schema version advertised by the `status` operation (`v2` backwards-compatible).
+pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
+/// Maximum concurrent `getpeereid()`-authenticated `watch_events` NDJSON streaming clients.
+pub const MAX_WATCH_EVENT_CLIENTS: usize = 4;
+/// Bounded per-client event queue depth for `watch_events` subscribers.
+pub const MAX_WATCH_EVENT_QUEUE: usize = 64;
 /// Strict maximum byte size for a single incoming JSON request frame (16 KiB).
 pub const MAX_CONTROL_REQUEST_BYTES: usize = 16 * 1024;
 /// Maximum byte size accepted by the thin client when reading a JSON response (16 MiB).
@@ -72,6 +77,98 @@ pub enum ControlRequest {
     },
     /// Returns validated Sentinel Snippet entries for OwO Mux display/copy.
     ListSnippets,
+    /// Returns the most recently persisted dictation transcript (if any).
+    GetLatestDictation,
+    /// Returns validated personal dictionary entries for OwO Mux display.
+    ListDictionary,
+    /// Returns local feedback vault counts & metrics ONLY (zero raw transcript text).
+    GetFeedbackSummary,
+    /// Subscribes to a bounded real-time NDJSON event stream (max 4 `getpeereid()` clients).
+    WatchEvents,
+}
+
+/// Optional live desktop runtime metadata pushed over the `owo-ui -> owo-speak` stdin JSONL pipe.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ControlLiveState {
+    /// Current live dictation/meeting state (`idle`, `listening`, `processing`, `command_mode`, `meeting`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_state: Option<String>,
+    /// Active application profile label (e.g. `chat`, `ide_code`, `email`, `terminal`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
+    /// Active local ASR runtime flavor (`coreml-parakeet-ane` or `apple-on-device-speech`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_flavor: Option<String>,
+    /// Active local cleanup backend (`qwen3-metal` or `deterministic`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_backend: Option<String>,
+    /// Active git repository name (basename only, never full local filesystem path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_repo: Option<String>,
+}
+
+/// Read-only real-time event frame streamed as NDJSON to `watch_events` subscribers.
+///
+/// Carries only state/metadata identifiers — never raw dictated text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlEvent {
+    /// Live runtime state snapshot updated (emitted immediately on subscribe and on transitions).
+    StateChanged {
+        /// Wall-clock timestamp in Unix epoch milliseconds (`0` for initial snapshot if unknown).
+        timestamp_unix_ms: u64,
+        /// Current live runtime state fields.
+        state: ControlLiveState,
+    },
+    /// A dictation completed and persisted (clients may query `get_latest_dictation` if needed).
+    DictationCommitted {
+        /// Wall-clock timestamp in Unix epoch milliseconds.
+        timestamp_unix_ms: u64,
+        /// Encrypted transcript record ID if persisted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record_id: Option<String>,
+        /// Classified application profile label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_profile: Option<String>,
+    },
+    /// Dual-channel Meeting Mode started or stopped.
+    MeetingStateChanged {
+        /// Wall-clock timestamp in Unix epoch milliseconds.
+        timestamp_unix_ms: u64,
+        /// Whether a meeting recording is currently active.
+        active: bool,
+        /// Associated encrypted transcript record ID, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record_id: Option<String>,
+    },
+    /// User flagged the latest dictation in the local encrypted feedback vault.
+    FeedbackFlagged {
+        /// Wall-clock timestamp in Unix epoch milliseconds.
+        timestamp_unix_ms: u64,
+        /// Flagged feedback trace ID, if present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace_id: Option<String>,
+    },
+}
+
+/// JSONL message written by `owo-ui` into `owo-speak control-socket serve` stdin pipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "pipe_op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlPipeMessage {
+    /// Replaces the live runtime state snapshot and broadcasts a `StateChanged` event.
+    StateUpdate {
+        /// Wall-clock timestamp in Unix epoch milliseconds.
+        #[serde(default)]
+        timestamp_unix_ms: u64,
+        /// Updated live state fields.
+        state: ControlLiveState,
+    },
+    /// Broadcasts a typed [`ControlEvent`] to all active `watch_events` subscribers.
+    Event {
+        /// Event payload to fan out.
+        event: ControlEvent,
+    },
 }
 
 /// Structured error body returned inside `{ "ok": false, "error": ... }`.
@@ -121,6 +218,21 @@ pub struct StatusResponse {
     /// Maximum `updated_at_unix_ms` across `index.enc` (`0` when store is empty).
     #[serde(default)]
     pub latest_updated_at_unix_ms: u64,
+    /// Optional live dictation/meeting state fed over the `owo-ui` stdin pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_state: Option<String>,
+    /// Optional active app profile label fed over the `owo-ui` stdin pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
+    /// Optional active local ASR flavor fed over the `owo-ui` stdin pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_flavor: Option<String>,
+    /// Optional active local cleanup backend fed over the `owo-ui` stdin pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_backend: Option<String>,
+    /// Optional active repository basename fed over the `owo-ui` stdin pipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_repo: Option<String>,
 }
 
 /// Response payload for `{ "op": "get_transcript", "id": ... }`.
@@ -176,6 +288,93 @@ pub struct SnippetsResponse {
     pub snippets: Vec<SnippetEntry>,
 }
 
+/// Response payload for `{ "op": "get_latest_dictation" }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatestDictationResponse {
+    /// Most recent persisted dictation transcript, or `None` when none exist.
+    pub dictation: Option<TranscriptViewResponse>,
+}
+
+/// Response payload for `{ "op": "list_dictionary" }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DictionaryResponse {
+    /// Validated personal dictionary entries.
+    pub entries: Vec<DictionaryEntry>,
+}
+
+/// Response payload for `{ "op": "get_feedback_summary" }` (counts & metrics ONLY — zero raw text).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FeedbackSummaryResponse {
+    /// Whether the opt-in encrypted feedback vault is enabled in `speak.toml`.
+    pub enabled: bool,
+    /// Number of traces currently indexed in `feedback/index.enc`.
+    pub trace_count: usize,
+    /// Number of indexed traces with encrypted `.owoa` audio.
+    pub audio_count: usize,
+    /// Total user-flagged dictations.
+    pub flagged_count: u64,
+    /// Total real paste/injection delivery attempts.
+    pub delivery_attempts: u64,
+    /// Total automatic cursor delivery successes.
+    pub auto_paste_successes: u64,
+    /// Auto-Paste Success Rate in `0.0..=1.0` (`None` when zero attempts).
+    pub auto_paste_success_rate: Option<f64>,
+    /// Total 7-layer guard fallback turns.
+    pub guard_fallbacks: u64,
+    /// Total post-paste `Accepted` outcomes.
+    pub post_paste_accepted: u64,
+    /// Total post-paste `Reverted` (`Cmd+Z`) outcomes.
+    pub post_paste_reverted: u64,
+    /// Total post-paste `Edited` outcomes.
+    pub post_paste_edited: u64,
+    /// Total post-paste `MajorRewrite` outcomes.
+    pub post_paste_major_rewrites: u64,
+    /// Count of non-promoted, non-dismissed dictionary candidates awaiting review.
+    pub pending_dict_suggestions: usize,
+    /// Number of stored evaluation snapshots in encrypted `eval_history.enc`.
+    pub eval_history_count: usize,
+}
+
+/// Callback supplying non-text aggregate feedback metrics to `control.sock`.
+pub type FeedbackSummaryProvider =
+    Arc<dyn Fn() -> StoreResult<FeedbackSummaryResponse> + Send + Sync>;
+
+/// Computes a zero-raw-text [`FeedbackSummaryResponse`] from an encrypted [`FeedbackStore`].
+pub fn build_feedback_summary<K: KeyProvider>(
+    store: &FeedbackStore<K>,
+    enabled: bool,
+) -> StoreResult<FeedbackSummaryResponse> {
+    let traces = store.list_traces()?;
+    let telemetry = store.load_telemetry()?;
+    let ledger = store.load_dict_candidates()?;
+    let history = store.load_eval_history()?;
+    let audio_count = traces.iter().filter(|t| t.has_audio).count();
+    let pending_dict_suggestions = ledger
+        .candidates
+        .iter()
+        .filter(|c| !c.promoted && !c.dismissed)
+        .count();
+    Ok(FeedbackSummaryResponse {
+        enabled,
+        trace_count: traces.len(),
+        audio_count,
+        flagged_count: telemetry.flagged_count,
+        delivery_attempts: telemetry.delivery_attempts,
+        auto_paste_successes: telemetry.auto_paste_successes,
+        auto_paste_success_rate: telemetry.auto_paste_success_rate(),
+        guard_fallbacks: telemetry.guard_fallbacks,
+        post_paste_accepted: telemetry.post_paste_accepted,
+        post_paste_reverted: telemetry.post_paste_reverted,
+        post_paste_edited: telemetry.post_paste_edited,
+        post_paste_major_rewrites: telemetry.post_paste_major_rewrites,
+        pending_dict_suggestions,
+        eval_history_count: history.entries.len(),
+    })
+}
+
 /// Pure effective-UID match check used by [`verify_peer_credentials`].
 pub fn check_peer_euid(peer_euid: u32, expected_euid: u32) -> StoreResult<()> {
     if peer_euid != expected_euid {
@@ -214,6 +413,25 @@ pub fn handle_raw_request<K: KeyProvider>(
     vocab_mode: VocabLoadMode,
     raw: &[u8],
 ) -> Zeroizing<Vec<u8>> {
+    handle_raw_request_with_context(
+        store,
+        config_dir,
+        vocab_mode,
+        raw,
+        &ControlLiveState::default(),
+        None,
+    )
+}
+
+/// Dispatches a single raw JSON request frame with optional live state and feedback metrics provider.
+pub fn handle_raw_request_with_context<K: KeyProvider>(
+    store: &TranscriptStore<K>,
+    config_dir: &Path,
+    vocab_mode: VocabLoadMode,
+    raw: &[u8],
+    live_state: &ControlLiveState,
+    feedback_provider: Option<&FeedbackSummaryProvider>,
+) -> Zeroizing<Vec<u8>> {
     if raw.len() > MAX_CONTROL_REQUEST_BYTES {
         return encode_error_line(
             "request_too_large",
@@ -237,6 +455,24 @@ pub fn handle_raw_request<K: KeyProvider>(
         }
     };
 
+    dispatch_parsed_request(
+        store,
+        config_dir,
+        vocab_mode,
+        request,
+        live_state,
+        feedback_provider,
+    )
+}
+
+fn dispatch_parsed_request<K: KeyProvider>(
+    store: &TranscriptStore<K>,
+    config_dir: &Path,
+    vocab_mode: VocabLoadMode,
+    request: ControlRequest,
+    live_state: &ControlLiveState,
+    feedback_provider: Option<&FeedbackSummaryProvider>,
+) -> Zeroizing<Vec<u8>> {
     match request {
         ControlRequest::Status => match store.status_stats() {
             Ok((transcript_count, latest_updated_at_unix_ms)) => encode_ok_line(&StatusResponse {
@@ -246,6 +482,11 @@ pub fn handle_raw_request<K: KeyProvider>(
                 transcript_count,
                 encrypted: true,
                 latest_updated_at_unix_ms,
+                live_state: live_state.live_state.clone(),
+                active_profile: live_state.active_profile.clone(),
+                asr_flavor: live_state.asr_flavor.clone(),
+                cleanup_backend: live_state.cleanup_backend.clone(),
+                active_repo: live_state.active_repo.clone(),
             }),
             Err(err) => encode_store_error_line(&err),
         },
@@ -258,18 +499,7 @@ pub fn handle_raw_request<K: KeyProvider>(
                 return encode_store_error_line(&err);
             }
             match store.load(&id) {
-                Ok(Some(transcript)) => {
-                    let markdown = render_transcript_markdown(&transcript);
-                    let view = TranscriptViewResponse {
-                        record: transcript.record.clone(),
-                        updated_at_unix_ms: transcript.updated_at_unix_ms,
-                        title: transcript.title.clone(),
-                        app_context: transcript.app_context.clone(),
-                        clean_text: transcript.clean_text.clone(),
-                        markdown: (*markdown).clone(),
-                    };
-                    encode_ok_line(&view)
-                }
+                Ok(Some(transcript)) => encode_ok_line(&transcript_to_view(&transcript)),
                 Ok(None) => encode_error_line("not_found", format!("transcript `{id}` not found")),
                 Err(err) => encode_store_error_line(&err),
             }
@@ -280,16 +510,150 @@ pub fn handle_raw_request<K: KeyProvider>(
                 Err(err) => encode_store_error_line(&err),
             }
         }
+        ControlRequest::GetLatestDictation => match find_latest_dictation(store) {
+            Ok(dictation) => encode_ok_line(&LatestDictationResponse { dictation }),
+            Err(err) => encode_store_error_line(&err),
+        },
+        ControlRequest::ListDictionary => {
+            match load_dictionary(config_dir, Some(store.key_provider()), vocab_mode) {
+                Ok(entries) => encode_ok_line(&DictionaryResponse { entries }),
+                Err(err) => encode_store_error_line(&err),
+            }
+        }
+        ControlRequest::GetFeedbackSummary => match feedback_provider {
+            Some(provider) => match provider() {
+                Ok(summary) => encode_ok_line(&summary),
+                Err(err) => encode_store_error_line(&err),
+            },
+            None => encode_ok_line(&FeedbackSummaryResponse::default()),
+        },
+        ControlRequest::WatchEvents => encode_error_line(
+            "stream_required",
+            "watch_events requires an active streaming control socket connection".to_owned(),
+        ),
     }
 }
 
-/// Hardened opt-in Unix domain socket server exposing read-only transcript/snippet queries.
+fn transcript_to_view(transcript: &crate::model::StoredTranscript) -> TranscriptViewResponse {
+    let markdown = render_transcript_markdown(transcript);
+    TranscriptViewResponse {
+        record: transcript.record.clone(),
+        updated_at_unix_ms: transcript.updated_at_unix_ms,
+        title: transcript.title.clone(),
+        app_context: transcript.app_context.clone(),
+        clean_text: transcript.clean_text.clone(),
+        markdown: (*markdown).clone(),
+    }
+}
+
+fn find_latest_dictation<K: KeyProvider>(
+    store: &TranscriptStore<K>,
+) -> StoreResult<Option<TranscriptViewResponse>> {
+    let mut offset = 0_usize;
+    loop {
+        let page = store.list(offset, MAX_PAGE_LIMIT)?;
+        for summary in &page.transcripts {
+            if summary.mode == SessionMode::Dictation
+                && let Some(transcript) = store.load(&summary.id)?
+            {
+                return Ok(Some(transcript_to_view(&transcript)));
+            }
+        }
+        offset = offset.saturating_add(page.transcripts.len());
+        if page.transcripts.is_empty() || offset >= page.total {
+            return Ok(None);
+        }
+    }
+}
+
+struct WatcherSlot {
+    id: u64,
+    tx: mpsc::SyncSender<ControlEvent>,
+}
+
+struct ControlRuntimeState {
+    live_state: Mutex<ControlLiveState>,
+    feedback_provider: Option<FeedbackSummaryProvider>,
+    watchers: Mutex<Vec<WatcherSlot>>,
+    watcher_threads: Mutex<Vec<JoinHandle<()>>>,
+    next_watcher_id: AtomicU64,
+}
+
+impl ControlRuntimeState {
+    fn new(feedback_provider: Option<FeedbackSummaryProvider>) -> Self {
+        Self {
+            live_state: Mutex::new(ControlLiveState::default()),
+            feedback_provider,
+            watchers: Mutex::new(Vec::new()),
+            watcher_threads: Mutex::new(Vec::new()),
+            next_watcher_id: AtomicU64::new(1),
+        }
+    }
+
+    fn snapshot_live_state(&self) -> ControlLiveState {
+        self.live_state
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    fn update_live_state(&self, state: ControlLiveState, timestamp_unix_ms: u64) {
+        if let Ok(mut guard) = self.live_state.lock() {
+            *guard = state.clone();
+        }
+        self.publish_event(ControlEvent::StateChanged {
+            timestamp_unix_ms,
+            state,
+        });
+    }
+
+    fn publish_event(&self, event: ControlEvent) {
+        if let Ok(mut slots) = self.watchers.lock() {
+            slots.retain(|slot| match slot.tx.try_send(event.clone()) {
+                Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
+                Err(mpsc::TrySendError::Disconnected(_)) => false,
+            });
+        }
+    }
+
+    fn register_watcher(&self) -> Option<(u64, mpsc::Receiver<ControlEvent>)> {
+        let mut slots = self.watchers.lock().ok()?;
+        if slots.len() >= MAX_WATCH_EVENT_CLIENTS {
+            return None;
+        }
+        let id = self.next_watcher_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(MAX_WATCH_EVENT_QUEUE);
+        slots.push(WatcherSlot { id, tx });
+        Some((id, rx))
+    }
+
+    fn unregister_watcher(&self, id: u64) {
+        if let Ok(mut slots) = self.watchers.lock() {
+            slots.retain(|slot| slot.id != id);
+        }
+    }
+
+    fn clear_watchers_and_join(&self) {
+        if let Ok(mut slots) = self.watchers.lock() {
+            slots.clear();
+        }
+        if let Ok(mut handles) = self.watcher_threads.lock() {
+            for handle in handles.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// Hardened opt-in Unix domain socket server exposing read-only transcript/snippet/feedback queries
+/// and bounded `watch_events` NDJSON streaming.
 pub struct ControlSocketServer<K: KeyProvider> {
     listener: Option<UnixListener>,
     socket_path: PathBuf,
     store: Arc<TranscriptStore<K>>,
     config_dir: PathBuf,
     vocab_mode: VocabLoadMode,
+    feedback_provider: Option<FeedbackSummaryProvider>,
     owns_socket_file: bool,
 }
 
@@ -337,7 +701,27 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
             store,
             config_dir,
             vocab_mode,
+            feedback_provider: None,
             owns_socket_file: true,
+        }))
+    }
+
+    /// Attaches a custom zero-raw-text [`FeedbackSummaryProvider`] for `get_feedback_summary`.
+    #[must_use]
+    pub fn with_feedback_summary_provider(mut self, provider: FeedbackSummaryProvider) -> Self {
+        self.feedback_provider = Some(provider);
+        self
+    }
+
+    /// Attaches an encrypted [`FeedbackStore`] for `get_feedback_summary` (counts/metrics only).
+    #[must_use]
+    pub fn with_feedback_store<FK: KeyProvider + Send + Sync + 'static>(
+        self,
+        feedback_store: Arc<FeedbackStore<FK>>,
+        enabled: bool,
+    ) -> Self {
+        self.with_feedback_summary_provider(Arc::new(move || {
+            build_feedback_summary(&feedback_store, enabled)
         }))
     }
 
@@ -356,7 +740,16 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
             context: "accept control socket connection",
             source,
         })?;
-        serve_connection(stream, &self.store, &self.config_dir, self.vocab_mode)
+        let runtime = Arc::new(ControlRuntimeState::new(self.feedback_provider.clone()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        serve_connection(
+            stream,
+            &self.store,
+            &self.config_dir,
+            self.vocab_mode,
+            &runtime,
+            &stop_flag,
+        )
     }
 
     /// Spawns a background accept loop until [`ControlSocketHandle::shutdown`] is called.
@@ -371,6 +764,8 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
         let store = Arc::clone(&self.store);
         let config_dir = self.config_dir.clone();
         let vocab_mode = self.vocab_mode;
+        let runtime = Arc::new(ControlRuntimeState::new(self.feedback_provider.take()));
+        let worker_runtime = Arc::clone(&runtime);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop_flag);
 
@@ -383,7 +778,14 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
                     }
                     match incoming {
                         Ok(stream) => {
-                            let _ = serve_connection(stream, &store, &config_dir, vocab_mode);
+                            let _ = serve_connection(
+                                stream,
+                                &store,
+                                &config_dir,
+                                vocab_mode,
+                                &worker_runtime,
+                                &worker_stop,
+                            );
                         }
                         Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                         Err(_) => {
@@ -402,6 +804,7 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
         Ok(ControlSocketHandle {
             socket_path,
             stop_flag,
+            runtime,
             worker: Some(worker),
         })
     }
@@ -420,6 +823,7 @@ impl<K: KeyProvider> Drop for ControlSocketServer<K> {
 pub struct ControlSocketHandle {
     socket_path: PathBuf,
     stop_flag: Arc<AtomicBool>,
+    runtime: Arc<ControlRuntimeState>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -429,7 +833,55 @@ impl ControlSocketHandle {
         &self.socket_path
     }
 
-    /// Signals the accept loop to stop, joins the worker thread, and removes the socket file.
+    /// Updates the live desktop state snapshot surfaced in `status` and broadcasts `StateChanged`.
+    pub fn update_live_state(&self, state: ControlLiveState, timestamp_unix_ms: u64) {
+        self.runtime.update_live_state(state, timestamp_unix_ms);
+    }
+
+    /// Publishes a typed [`ControlEvent`] to all connected `watch_events` NDJSON clients.
+    pub fn publish_event(&self, event: ControlEvent) {
+        self.runtime.publish_event(event);
+    }
+
+    /// Parses one JSONL line from the `owo-ui -> owo-speak control-socket serve` stdin pipe
+    /// and applies it to the live state snapshot and event subscribers.
+    ///
+    /// Returns `Ok(true)` when a valid message was applied, `Ok(false)` for blank lines,
+    /// and `Err` for malformed or oversized frames.
+    pub fn apply_pipe_line(&self, line: &str) -> StoreResult<bool> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        if trimmed.len() > MAX_CONTROL_REQUEST_BYTES {
+            return Err(StoreError::RequestTooLarge {
+                actual_bytes: trimmed.len(),
+                max_bytes: MAX_CONTROL_REQUEST_BYTES,
+            });
+        }
+        let msg: ControlPipeMessage =
+            serde_json::from_str(trimmed).map_err(|err| StoreError::Deserialization {
+                context: "control.sock stdin pipe JSONL",
+                message: err.to_string(),
+            })?;
+        match msg {
+            ControlPipeMessage::StateUpdate {
+                timestamp_unix_ms,
+                state,
+            } => self.update_live_state(state, timestamp_unix_ms),
+            ControlPipeMessage::Event { event } => {
+                if let ControlEvent::StateChanged { ref state, .. } = event
+                    && let Ok(mut guard) = self.runtime.live_state.lock()
+                {
+                    *guard = state.clone();
+                }
+                self.publish_event(event);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Signals the accept loop and all `watch_events` streams to stop, joins threads, and unlinks `control.sock`.
     pub fn shutdown(mut self) -> StoreResult<()> {
         self.stop_worker()?;
         remove_socket_file_best_effort(&self.socket_path);
@@ -445,6 +897,7 @@ impl ControlSocketHandle {
                 context: "ControlSocketHandle::shutdown join",
             })?;
         }
+        self.runtime.clear_watchers_and_join();
         Ok(())
     }
 }
@@ -557,6 +1010,61 @@ impl ControlSocketClient {
         })?;
         payload.push(b'\n');
         Self::send_raw(socket_path, &payload)
+    }
+
+    /// Opens a streaming `watch_events` NDJSON connection to `socket_path` (validated non-`/tmp`,
+    /// non-symlink Unix socket) and sends the `{"op":"watch_events"}\n` subscribe frame.
+    pub fn subscribe_events(socket_path: &Path) -> StoreResult<UnixStream> {
+        validate_non_tmp_dir(socket_path)?;
+        if let Some(parent) = socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            validate_non_tmp_dir(parent)?;
+            if let Ok(canonical_parent) = fs::canonicalize(parent) {
+                validate_non_tmp_dir(&canonical_parent)?;
+            }
+        }
+        let meta = fs::symlink_metadata(socket_path).map_err(|source| StoreError::Io {
+            context: "inspect control socket path before subscribe",
+            source,
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(StoreError::Core(OwoError::SymlinkRejected {
+                path: socket_path.to_path_buf(),
+            }));
+        }
+        if !meta.file_type().is_socket() {
+            return Err(StoreError::Core(OwoError::UnsafePath {
+                reason: format!("expected Unix socket at `{}`", socket_path.display()),
+            }));
+        }
+        let mut stream = UnixStream::connect(socket_path).map_err(|source| StoreError::Io {
+            context: "connect to control socket for watch_events",
+            source,
+        })?;
+        stream
+            .set_read_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT))
+            .map_err(|source| StoreError::Io {
+                context: "set control watch_events read timeout",
+                source,
+            })?;
+        stream
+            .set_write_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT))
+            .map_err(|source| StoreError::Io {
+                context: "set control watch_events write timeout",
+                source,
+            })?;
+        stream
+            .write_all(b"{\"op\":\"watch_events\"}\n")
+            .map_err(|source| StoreError::Io {
+                context: "write watch_events subscribe frame",
+                source,
+            })?;
+        stream.flush().map_err(|source| StoreError::Io {
+            context: "flush watch_events subscribe frame",
+            source,
+        })?;
+        Ok(stream)
     }
 }
 
@@ -682,12 +1190,15 @@ fn remove_socket_file_best_effort(socket_path: &Path) {
 }
 
 /// Authenticates an accepted peer via `getpeereid()` BEFORE reading payload bytes,
-/// reads one bounded request frame, and writes the structured JSON response.
+/// reads one bounded request frame, and either writes a structured JSON response or
+/// upgrades the connection into a bounded `watch_events` NDJSON stream (max 4 clients).
 fn serve_connection<K: KeyProvider>(
     mut stream: UnixStream,
     store: &TranscriptStore<K>,
     config_dir: &Path,
     vocab_mode: VocabLoadMode,
+    runtime: &Arc<ControlRuntimeState>,
+    stop_flag: &Arc<AtomicBool>,
 ) -> StoreResult<()> {
     stream
         .set_read_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT))
@@ -705,20 +1216,44 @@ fn serve_connection<K: KeyProvider>(
     // Mandatory peer authentication BEFORE reading any payload bytes.
     verify_peer_credentials(&stream)?;
 
-    let response = match read_bounded_request_frame(&mut stream) {
-        Ok(frame) => handle_raw_request(store, config_dir, vocab_mode, &frame),
+    let frame = match read_bounded_request_frame(&mut stream) {
+        Ok(frame) => frame,
         Err(StoreError::RequestTooLarge {
             actual_bytes,
             max_bytes,
-        }) => encode_error_line(
-            "request_too_large",
-            format!("request frame size {actual_bytes} exceeds maximum {max_bytes} bytes"),
-        ),
+        }) => {
+            let response = encode_error_line(
+                "request_too_large",
+                format!("request frame size {actual_bytes} exceeds maximum {max_bytes} bytes"),
+            );
+            write_and_close(stream, &response)?;
+            return Ok(());
+        }
         Err(err) => return Err(err),
     };
 
+    let trimmed = trim_frame_line_endings(&frame);
+    if !trimmed.is_empty()
+        && let Ok(ControlRequest::WatchEvents) = serde_json::from_slice::<ControlRequest>(trimmed)
+    {
+        return attach_watch_events_client(stream, runtime, stop_flag);
+    }
+
+    let live_snapshot = runtime.snapshot_live_state();
+    let response = handle_raw_request_with_context(
+        store,
+        config_dir,
+        vocab_mode,
+        &frame,
+        &live_snapshot,
+        runtime.feedback_provider.as_ref(),
+    );
+    write_and_close(stream, &response)
+}
+
+fn write_and_close(mut stream: UnixStream, response: &[u8]) -> StoreResult<()> {
     stream
-        .write_all(&response)
+        .write_all(response)
         .map_err(|source| StoreError::Io {
             context: "write control socket response",
             source,
@@ -729,6 +1264,95 @@ fn serve_connection<K: KeyProvider>(
     })?;
     let _ = stream.shutdown(Shutdown::Both);
     Ok(())
+}
+
+fn attach_watch_events_client(
+    mut stream: UnixStream,
+    runtime: &Arc<ControlRuntimeState>,
+    stop_flag: &Arc<AtomicBool>,
+) -> StoreResult<()> {
+    let Some((watcher_id, rx)) = runtime.register_watcher() else {
+        let err = encode_error_line(
+            "too_many_clients",
+            format!("maximum {MAX_WATCH_EVENT_CLIENTS} concurrent watch_events clients reached"),
+        );
+        return write_and_close(stream, &err);
+    };
+
+    let initial_snapshot = ControlEvent::StateChanged {
+        timestamp_unix_ms: 0,
+        state: runtime.snapshot_live_state(),
+    };
+    let initial_frame = encode_ok_line(&initial_snapshot);
+    if stream.write_all(&initial_frame).is_err() || stream.flush().is_err() {
+        runtime.unregister_watcher(watcher_id);
+        let _ = stream.shutdown(Shutdown::Both);
+        return Ok(());
+    }
+
+    let rt = Arc::clone(runtime);
+    let stop = Arc::clone(stop_flag);
+    let spawned = thread::Builder::new()
+        .name(format!("owo-ctrl-watch-{watcher_id}"))
+        .spawn(move || {
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(event) => {
+                        let line = encode_ok_line(&event);
+                        if stream.write_all(&line).is_err() || stream.flush().is_err() {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if peer_closed_nonblocking(&stream) {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            rt.unregister_watcher(watcher_id);
+            let _ = stream.shutdown(Shutdown::Both);
+        });
+
+    match spawned {
+        Ok(handle) => {
+            if let Ok(mut threads) = runtime.watcher_threads.lock() {
+                threads.retain(|h| !h.is_finished());
+                threads.push(handle);
+            }
+        }
+        Err(_) => {
+            runtime.unregister_watcher(watcher_id);
+        }
+    }
+    Ok(())
+}
+
+/// Non-blocking 1-byte `MSG_PEEK` probe detecting closed `watch_events` peers promptly so
+/// bounded client slots (`MAX_WATCH_EVENT_CLIENTS = 4`) are reclaimed without waiting for writes.
+fn peer_closed_nonblocking(stream: &UnixStream) -> bool {
+    let mut byte: u8 = 0;
+    // SAFETY: `stream.as_raw_fd()` is a live Unix domain socket and `&mut byte` is a valid 1-byte buffer.
+    let rc = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            (&raw mut byte).cast::<libc::c_void>(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if rc == 0 {
+        return true;
+    }
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        return !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted);
+    }
+    false
 }
 
 /// Reads at most `MAX_CONTROL_REQUEST_BYTES` bytes (stopping at `\n` or EOF) into a zeroizing buffer.

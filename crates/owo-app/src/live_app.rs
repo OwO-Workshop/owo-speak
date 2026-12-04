@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,7 +47,7 @@ use owo_core_xpc::{
 use owo_dictation::{
     AppProfile, ProfileSignalsOwned, ProgressiveClauseFormatter, UndoStrategy, VoiceCommand,
     classify_profile_with_agent, extract_dictionary_candidates, parse_voice_command,
-    select_undo_strategy, stitch_at_caret,
+    profiles::classify_from_context, select_undo_strategy, stitch_at_caret,
 };
 use owo_llm::{LifecycleConfig, RamState};
 use owo_macos::{
@@ -69,11 +70,11 @@ use owo_meeting::{
     MicAudioSource, TapMode,
 };
 use owo_store::{
-    DICTIONARY_ENCRYPTED_FILENAME, FEEDBACK_AUDIO_SAMPLE_RATE_HZ, FEEDBACK_SCHEMA_VERSION,
-    FeedbackSecurityContext, FeedbackStore, FeedbackTrace, InjectionOutcomeKind,
-    MAX_FEEDBACK_AUDIO_SAMPLES, PostPasteEditRecord, PostPasteOutcomeKind, ProgressiveClauseTrace,
-    SNIPPETS_ENCRYPTED_FILENAME, SaveTraceOutcome, StageLatenciesMs, TranscriptStore,
-    VocabLoadMode, load_dictionary,
+    ControlEvent, ControlLiveState, ControlPipeMessage, DICTIONARY_ENCRYPTED_FILENAME,
+    FEEDBACK_AUDIO_SAMPLE_RATE_HZ, FEEDBACK_SCHEMA_VERSION, FeedbackSecurityContext, FeedbackStore,
+    FeedbackTrace, InjectionOutcomeKind, MAX_FEEDBACK_AUDIO_SAMPLES, PostPasteEditRecord,
+    PostPasteOutcomeKind, ProgressiveClauseTrace, SNIPPETS_ENCRYPTED_FILENAME, SaveTraceOutcome,
+    StageLatenciesMs, TranscriptStore, VocabLoadMode, load_dictionary,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -422,6 +423,13 @@ pub enum WorkerEvent {
         /// Trace ID that was flagged, if one existed.
         trace_id: Option<String>,
     },
+    /// Active frontmost app profile & repository basename observed at dictation start.
+    ContextObserved {
+        /// Classified application profile label (`chat`, `ide_code`, `email`, etc.).
+        active_profile: Option<String>,
+        /// Active git repository basename (never full filesystem path).
+        active_repo: Option<String>,
+    },
 }
 
 /// Pure, clock-injected desktop coordinator testable headlessly without an AppKit window server.
@@ -431,6 +439,8 @@ pub struct LiveDesktopCoordinator {
     hud_sm: HudStateMachine,
     menu_state: MenuBarState,
     backends: RuntimeBackendStatus,
+    active_profile: Option<String>,
+    active_repo: Option<String>,
     feed: TranscriptFeedModel,
     paths: MenuBarPaths,
     config_path: PathBuf,
@@ -473,6 +483,8 @@ impl LiveDesktopCoordinator {
             hud_sm,
             menu_state,
             backends,
+            active_profile: None,
+            active_repo: None,
             feed: TranscriptFeedModel::with_trigger(status_line, config.hotkey.trigger),
             paths,
             config_path,
@@ -490,6 +502,28 @@ impl LiveDesktopCoordinator {
     #[must_use]
     pub const fn runtime_backends(&self) -> &RuntimeBackendStatus {
         &self.backends
+    }
+
+    /// Snapshot of live desktop runtime metadata piped as JSONL into `owo-speak control-socket serve`.
+    #[must_use]
+    pub fn control_live_state(&self) -> ControlLiveState {
+        let live_state = if self.menu_state.meeting.active {
+            "meeting"
+        } else {
+            match self.menu_state.dictation {
+                DictationDisplayState::Idle => "idle",
+                DictationDisplayState::Listening => "listening",
+                DictationDisplayState::Transcribing => "transcribing",
+                DictationDisplayState::CommandMode => "command_mode",
+            }
+        };
+        ControlLiveState {
+            live_state: Some(live_state.to_owned()),
+            active_profile: self.active_profile.clone(),
+            asr_flavor: Some(self.backends.asr_flavor.label().to_owned()),
+            cleanup_backend: Some(self.backends.cleanup_backend.clone()),
+            active_repo: self.active_repo.clone(),
+        }
     }
 
     /// Current live transcript feed model backing [`TranscriptWindow`].
@@ -958,6 +992,14 @@ impl LiveDesktopCoordinator {
                     self.feed
                         .set_delivery("No recorded feedback trace available to flag.".to_owned());
                 }
+                out.push(DesktopCommand::SyncUi);
+            }
+            WorkerEvent::ContextObserved {
+                active_profile,
+                active_repo,
+            } => {
+                self.active_profile = active_profile;
+                self.active_repo = active_repo;
                 out.push(DesktopCommand::SyncUi);
             }
         }
@@ -2763,6 +2805,24 @@ fn run_pipeline_worker_loop(
                                     status: worker_state.backend_status.clone(),
                                 });
                             }
+                            let observed_profile = Some(
+                                app_profile_label(classify_from_context(
+                                    &run.app_context,
+                                    &run.profile_signals.as_borrowed(),
+                                ))
+                                .to_owned(),
+                            );
+                            let observed_repo = run
+                                .extracted_context
+                                .as_ref()
+                                .and_then(|c| c.repo_context.as_ref())
+                                .and_then(|r| r.repo_root.file_name())
+                                .and_then(|n| n.to_str())
+                                .map(ToOwned::to_owned);
+                            let _ = event_tx.send(WorkerEvent::ContextObserved {
+                                active_profile: observed_profile,
+                                active_repo: observed_repo,
+                            });
                             active_dictation = Some(run);
                             let _ = event_tx.send(WorkerEvent::MicrophoneActive { session_id });
                         }
@@ -3627,6 +3687,8 @@ fn finish_live_dictation(
             flagged: false,
             flag_note: None,
             has_audio: false,
+            gold_label: None,
+            label_tags: Vec::new(),
         };
         feedback_worker.send(FeedbackJob::RecordAndWatch(Box::new(RecordFeedbackJob {
             feedback_dir: paths.feedback_dir(),
@@ -3837,16 +3899,35 @@ fn export_transcript_markdown(paths: &AppPaths, record_id: &str) -> AppResult<Pa
     Ok(written)
 }
 
+fn app_profile_label(profile: AppProfile) -> &'static str {
+    match profile {
+        AppProfile::Chat => "chat",
+        AppProfile::EmailBody => "email_body",
+        AppProfile::EmailSubject => "email_subject",
+        AppProfile::NotesDocs => "notes_docs",
+        AppProfile::IdeCode => "ide_code",
+        AppProfile::Terminal => "terminal",
+        AppProfile::AgentPrompt => "agent_prompt",
+        AppProfile::AiPrompt => "ai_prompt",
+        AppProfile::Search => "search",
+        AppProfile::Default => "default",
+    }
+}
+
 /// Manages the isolated sibling `owo-speak control-socket serve` helper process so `owo-ui`
 /// itself retains zero `_socket`/`_connect` symbols (`audit-zero-net.sh`) while serving the
-/// opt-in `0600` `control.sock` whenever enabled in `~/.config/owo/speak.toml`.
+/// opt-in `0600` `control.sock` v2 whenever enabled in `~/.config/owo/speak.toml`.
 struct ControlSocketHelper {
     child: Option<Child>,
+    last_sent_state: Option<ControlLiveState>,
 }
 
 impl ControlSocketHelper {
     fn new() -> Self {
-        Self { child: None }
+        Self {
+            child: None,
+            last_sent_state: None,
+        }
     }
 
     fn start(&mut self) {
@@ -3867,6 +3948,7 @@ impl ControlSocketHelper {
         {
             Ok(child) => {
                 self.child = Some(child);
+                self.last_sent_state = None;
             }
             Err(err) => {
                 eprintln!(
@@ -3877,7 +3959,39 @@ impl ControlSocketHelper {
         }
     }
 
+    fn sync_state(&mut self, state: ControlLiveState) {
+        if self.last_sent_state.as_ref() == Some(&state) {
+            return;
+        }
+        let msg = ControlPipeMessage::StateUpdate {
+            timestamp_unix_ms: now_unix_ms(),
+            state: state.clone(),
+        };
+        if self.send_pipe_message(&msg) {
+            self.last_sent_state = Some(state);
+        }
+    }
+
+    fn send_event(&mut self, event: ControlEvent) {
+        let _ = self.send_pipe_message(&ControlPipeMessage::Event { event });
+    }
+
+    fn send_pipe_message(&mut self, msg: &ControlPipeMessage) -> bool {
+        let Some(child) = self.child.as_mut() else {
+            return false;
+        };
+        let Some(stdin) = child.stdin.as_mut() else {
+            return false;
+        };
+        let Ok(mut line) = serde_json::to_string(msg) else {
+            return false;
+        };
+        line.push('\n');
+        stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok()
+    }
+
     fn stop(&mut self) {
+        self.last_sent_state = None;
         let Some(mut child) = self.child.take() else {
             return;
         };
@@ -3991,6 +4105,44 @@ define_class!(
                 commands.extend(state.coordinator.on_window_action(win_action, now_ns));
             }
             while let Some(worker_ev) = state.worker.try_recv_event() {
+                match &worker_ev {
+                    WorkerEvent::DictationCommitted { record_id, .. } => {
+                        state.control_socket_helper.send_event(
+                            ControlEvent::DictationCommitted {
+                                timestamp_unix_ms: now_unix_ms(),
+                                record_id: record_id.clone(),
+                                active_profile: state.coordinator.control_live_state().active_profile,
+                            },
+                        );
+                    }
+                    WorkerEvent::MeetingStarted { record_id } => {
+                        state.control_socket_helper.send_event(
+                            ControlEvent::MeetingStateChanged {
+                                timestamp_unix_ms: now_unix_ms(),
+                                active: true,
+                                record_id: Some(record_id.clone()),
+                            },
+                        );
+                    }
+                    WorkerEvent::MeetingStopped { record_id } => {
+                        state.control_socket_helper.send_event(
+                            ControlEvent::MeetingStateChanged {
+                                timestamp_unix_ms: now_unix_ms(),
+                                active: false,
+                                record_id: Some(record_id.clone()),
+                            },
+                        );
+                    }
+                    WorkerEvent::FeedbackFlagged { trace_id } => {
+                        state.control_socket_helper.send_event(
+                            ControlEvent::FeedbackFlagged {
+                                timestamp_unix_ms: now_unix_ms(),
+                                trace_id: trace_id.clone(),
+                            },
+                        );
+                    }
+                    _ => {}
+                }
                 commands.extend(state.coordinator.on_worker_event(worker_ev, now_ns));
             }
             commands.extend(state.coordinator.on_tick(now_ns));
@@ -4142,6 +4294,9 @@ define_class!(
                         }
                         if enabled {
                             state.control_socket_helper.start();
+                            state
+                                .control_socket_helper
+                                .sync_state(state.coordinator.control_live_state());
                         } else {
                             state.control_socket_helper.stop();
                         }
@@ -4174,6 +4329,9 @@ define_class!(
                 state
                     .transcript_window
                     .update(state.coordinator.feed_model());
+                state
+                    .control_socket_helper
+                    .sync_state(state.coordinator.control_live_state());
             }
 
             if should_quit {
@@ -4314,6 +4472,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     let mut control_socket_helper = ControlSocketHelper::new();
     if speak_cfg.mux_control_socket_enabled {
         control_socket_helper.start();
+        control_socket_helper.sync_state(coordinator.control_live_state());
     }
     let (hud_tx, hud_rx) = mpsc::channel::<HudAction>();
     let (menu_tx, menu_rx) = mpsc::channel::<MenuBarAction>();
