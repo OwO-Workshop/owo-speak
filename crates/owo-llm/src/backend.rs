@@ -325,6 +325,11 @@ pub trait CleanupBackend: Send {
 
     /// Ensures weights are loaded and ready in [`RamState::Active`].
     fn ensure_active(&mut self) -> LlmResult<()>;
+
+    /// Returns a human-readable non-PII backend identifier (e.g. `"qwen3-metal"` or `"deterministic"`).
+    fn backend_name(&self) -> &'static str {
+        "unknown"
+    }
 }
 
 /// Low-level token-step inference seam shared by both `--features llama-metal` and the

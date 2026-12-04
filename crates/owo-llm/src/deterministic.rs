@@ -243,6 +243,10 @@ impl CleanupBackend for DeterministicCleanupBackend {
         self.ram_state = RamState::Active;
         Ok(())
     }
+
+    fn backend_name(&self) -> &'static str {
+        "deterministic"
+    }
 }
 
 /// Applies deterministic filler stripping (2-sided contextual `"like"`, `"you know"`, `"i mean"`,

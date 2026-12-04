@@ -1343,3 +1343,195 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
 
     Ok(())
 }
+
+fn write_fake_mlmodelc(dir: &Path) -> TestResult {
+    fs::create_dir_all(dir.join("weights"))?;
+    fs::write(dir.join("coremldata.bin"), b"coreml-program")?;
+    fs::write(dir.join("weights/weight.bin"), b"coreml-weights")?;
+    Ok(())
+}
+
+fn populate_parakeet_layout(target_dir: &Path, with_ctc_spotter: bool) -> TestResult {
+    write_fake_mlmodelc(&target_dir.join("preprocessor.mlmodelc"))?;
+    write_fake_mlmodelc(&target_dir.join("encoder.mlmodelc"))?;
+    write_fake_mlmodelc(&target_dir.join("decoder_joint.mlmodelc"))?;
+    if with_ctc_spotter {
+        write_fake_mlmodelc(&target_dir.join("ctc_spotter.mlmodelc"))?;
+    }
+    fs::write(target_dir.join("vocab.txt"), "▁hello\n▁world\n")?;
+    Ok(())
+}
+
+#[test]
+fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_levels() -> TestResult
+{
+    use owo_app::{
+        LiveAsrFlavor, LiveDesktopCoordinator, RuntimeBackendStatus, UiHostConfig, WorkerEvent,
+        approved_model_root_for, discover_coreml_parakeet_config, probe_live_asr_backend,
+        save_speak_config,
+    };
+    use owo_asr::ApprovedModelRoot;
+    use owo_core::{CleanupLevel, SpeakConfig, StylePreset};
+    use owo_macos::{AccessibilityStatus, MenuBarPaths};
+
+    // 1. ApprovedModelRoot classification maps Library -> XpcContainerLibrary, custom -> SecurityScopedDirectory.
+    assert!(matches!(
+        approved_model_root_for(Path::new("/Library/Application Support/owo-speak/models")),
+        ApprovedModelRoot::XpcContainerLibrary(_)
+    ));
+    assert!(matches!(
+        approved_model_root_for(Path::new(
+            "/Applications/OwO Speak.app/Contents/Resources/models"
+        )),
+        ApprovedModelRoot::AppBundle(_)
+    ));
+    assert!(matches!(
+        approved_model_root_for(Path::new("/var/empty/custom-models")),
+        ApprovedModelRoot::SecurityScopedDirectory(_)
+    ));
+
+    // 2. Flat & nested Parakeet layouts under a `Library/.../models` root validate cleanly.
+    let root = fresh_test_root("parakeet-layouts")?;
+    let flat_models = root.join("Library/Application Support/owo-speak/models-flat");
+    fs::create_dir_all(&flat_models)?;
+    populate_parakeet_layout(&flat_models, false)?;
+    let flat_cfg = discover_coreml_parakeet_config(&flat_models, None)?
+        .ok_or("expected flat Parakeet config")?;
+    assert!(matches!(
+        flat_cfg.approved_root,
+        ApprovedModelRoot::XpcContainerLibrary(_)
+    ));
+    assert_eq!(
+        flat_cfg.preprocessor_rel,
+        PathBuf::from("preprocessor.mlmodelc")
+    );
+    assert!(flat_cfg.ctc_spotter_rel.is_none());
+
+    let nested_models = root.join("Library/Application Support/owo-speak/models-nested");
+    let v3_dir = nested_models.join("parakeet-tdt-0.6b-v3.mlmodelc");
+    populate_parakeet_layout(&v3_dir, true)?;
+    let nested_cfg = discover_coreml_parakeet_config(&nested_models, None)?
+        .ok_or("expected nested v3 Parakeet config")?;
+    assert!(matches!(
+        nested_cfg.approved_root,
+        ApprovedModelRoot::XpcContainerLibrary(_)
+    ));
+    assert_eq!(
+        nested_cfg.encoder_rel,
+        PathBuf::from("parakeet-tdt-0.6b-v3.mlmodelc/encoder.mlmodelc")
+    );
+    assert_eq!(
+        nested_cfg.ctc_spotter_rel,
+        Some(PathBuf::from(
+            "parakeet-tdt-0.6b-v3.mlmodelc/ctc_spotter.mlmodelc"
+        ))
+    );
+
+    // 3. Partial/corrupt bundle fails loud (never silently returns Ok(None)).
+    let broken_models = root.join("models-broken");
+    fs::create_dir_all(broken_models.join("parakeet-tdt-0.6b-v2.mlmodelc/preprocessor.mlmodelc"))?;
+    let broken_res = discover_coreml_parakeet_config(&broken_models, None);
+    assert!(
+        broken_res.is_err(),
+        "expected loud error on partial Parakeet layout, got {broken_res:?}"
+    );
+    let broken_probe = probe_live_asr_backend(Some(&broken_models), None);
+    assert_eq!(broken_probe.flavor, LiveAsrFlavor::AppleOnDeviceSpeech);
+    assert!(
+        broken_probe
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("incomplete CoreML Parakeet layout")),
+        "expected loud fallback reason, got {:?}",
+        broken_probe.fallback_reason
+    );
+
+    // 4. `owo-speak doctor --json` surfaces active ASR flavor, cleanup backend, and fallback reasons.
+    let (mut env, _clipboard) = test_env(&root);
+    env.paths.models_dir = nested_models.clone();
+    let json_out = dispatch_command(parse_args(["doctor", "--json"])?, &mut env)?;
+    let parsed: serde_json::Value = serde_json::from_str(&json_out)?;
+    assert_eq!(parsed["backends"]["asr"], "coreml-parakeet-ane");
+    assert_eq!(parsed["backends"]["cleanup"], "deterministic");
+    assert!(
+        parsed["backends"]["cleanup_fallback_reason"]
+            .as_str()
+            .is_some(),
+        "doctor --json should expose why qwen3-metal fell back to deterministic"
+    );
+
+    // Switch to empty models dir -> doctor reports apple-on-device-speech + explicit fallback reason.
+    env.paths.models_dir = root.join("empty-models");
+    let json_empty = dispatch_command(parse_args(["doctor", "--json"])?, &mut env)?;
+    let parsed_empty: serde_json::Value = serde_json::from_str(&json_empty)?;
+    assert_eq!(parsed_empty["backends"]["asr"], "apple-on-device-speech");
+    assert!(
+        parsed_empty["backends"]["asr_fallback_reason"]
+            .as_str()
+            .is_some()
+    );
+
+    // 5. Runtime status in LiveDesktopCoordinator surfaces active ASR & Cleanup backends + LoRA.
+    let menu_paths = MenuBarPaths {
+        transcripts_dir: root.join("transcripts"),
+        snippets_path: root.join("vocab/snippets.toml"),
+        dictionary_path: root.join("vocab/dictionary.toml"),
+        control_socket_path: root.join("control.sock"),
+    };
+    let mut coord = LiveDesktopCoordinator::new(
+        &UiHostConfig::default(),
+        menu_paths,
+        env.paths.config_path.clone(),
+        true,
+        AccessibilityStatus::Trusted,
+    )?;
+    let _ = coord.on_worker_event(
+        WorkerEvent::BackendsUpdated {
+            status: RuntimeBackendStatus {
+                asr_flavor: LiveAsrFlavor::CoreMlParakeetAne,
+                cleanup_backend: "qwen3-metal".to_owned(),
+                lora_adapter: Some(PathBuf::from("adapters/dictation.safetensors")),
+                asr_fallback_reason: None,
+                cleanup_fallback_reason: None,
+            },
+        },
+        1_000_000,
+    );
+    assert_eq!(
+        coord.runtime_backends().asr_flavor,
+        LiveAsrFlavor::CoreMlParakeetAne
+    );
+    assert_eq!(coord.runtime_backends().cleanup_backend, "qwen3-metal");
+    let status_line = coord.feed_model().status_line();
+    assert!(
+        status_line.contains("ASR: coreml-parakeet-ane"),
+        "{status_line}"
+    );
+    assert!(
+        status_line.contains("Cleanup: qwen3-metal + LoRA"),
+        "{status_line}"
+    );
+
+    // 6. CLI `dictate --fixture` honors SpeakConfig.dictation.cleanup_level & [style] presets.
+    let mut verbatim_cfg = SpeakConfig::default();
+    verbatim_cfg.dictation.cleanup_level = CleanupLevel::Verbatim;
+    save_speak_config(&env.paths.config_path, &verbatim_cfg)?;
+    let verbatim_out = dispatch_command(
+        parse_args(["dictate", "--fixture", "um hello hello world", "--no-save"])?,
+        &mut env,
+    )?;
+    assert_eq!(verbatim_out.trim(), "um hello hello world");
+
+    let mut light_cfg = SpeakConfig::default();
+    light_cfg.dictation.cleanup_level = CleanupLevel::Light;
+    light_cfg.style.default_preset = StylePreset::VeryCasual;
+    save_speak_config(&env.paths.config_path, &light_cfg)?;
+    let light_out = dispatch_command(
+        parse_args(["dictate", "--fixture", "um sounds sounds good", "--no-save"])?,
+        &mut env,
+    )?;
+    assert_eq!(light_out.trim(), "sounds good");
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

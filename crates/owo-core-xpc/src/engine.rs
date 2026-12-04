@@ -13,7 +13,8 @@ use owo_audio::{
     VadEngine,
 };
 use owo_core::{
-    AppContext, KeyProvider, SessionMode, SpeakerLabel, TranscriptRecord, TranscriptSegment,
+    AppContext, CleanupLevel, KeyProvider, SessionMode, SpeakConfig, SpeakerLabel, StyleSettings,
+    TranscriptRecord, TranscriptSegment,
 };
 use owo_dictation::{
     DictationPipeline, ExecutionPath, PreparedTurn, ProfileSignals, ProfileSignalsOwned,
@@ -105,6 +106,45 @@ where
     /// Replaces the active [`DictationPipeline`] (e.g. after dictionary/snippet hot-reload).
     pub fn set_dictation_pipeline(&mut self, dictation: DictationPipeline) {
         self.dictation = dictation;
+    }
+
+    /// Returns the active ASR backend identifier.
+    #[must_use]
+    pub fn asr_backend_name(&self) -> &'static str {
+        self.asr.backend_name()
+    }
+
+    /// Returns the active cleanup backend identifier (`"qwen3-metal"` or `"deterministic"`).
+    #[must_use]
+    pub fn cleanup_backend_name(&self) -> &'static str {
+        self.llm.backend_name()
+    }
+
+    /// Returns the active dictation [`CleanupLevel`].
+    #[must_use]
+    pub fn cleanup_level(&self) -> CleanupLevel {
+        self.dictation.config().cleanup_level
+    }
+
+    /// Updates the active dictation [`CleanupLevel`] (`Verbatim`, `Light`, or `Medium`).
+    pub fn set_cleanup_level(&mut self, cleanup_level: CleanupLevel) {
+        self.dictation.set_cleanup_level(cleanup_level);
+    }
+
+    /// Returns the active [`StyleSettings`] applied via `apply_style_preset()`.
+    #[must_use]
+    pub fn style_settings(&self) -> &StyleSettings {
+        &self.dictation.config().style
+    }
+
+    /// Updates the active [`StyleSettings`] presets and per-app overrides.
+    pub fn set_style_settings(&mut self, style: StyleSettings) {
+        self.dictation.set_style_settings(style);
+    }
+
+    /// Applies `dictation.cleanup_level` and `style` from a validated [`SpeakConfig`].
+    pub fn apply_speak_config(&mut self, speak_config: &SpeakConfig) {
+        self.dictation.apply_speak_config(speak_config);
     }
 
     /// Returns the underlying cleanup backend's current [`owo_llm::RamState`].
@@ -203,6 +243,8 @@ where
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 core_dumps_disabled: self.core_dumps_disabled,
                 kv_cache_clears: self.kv_cache_clears,
+                asr_backend: Some(self.asr.backend_name().to_owned()),
+                cleanup_backend: Some(self.llm.backend_name().to_owned()),
             }),
             CoreRequest::DictateText {
                 record_id,

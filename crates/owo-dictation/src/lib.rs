@@ -50,7 +50,7 @@ pub use pipeline::{
 };
 pub use profiles::{
     AppProfile, ProfileSignals, ProfileSignalsOwned, apply_post_rules, apply_style_preset,
-    classify_profile, stitch_at_caret,
+    classify_profile, resolve_style_preset, stitch_at_caret,
 };
 pub use progressive::{
     ProgressiveClauseFormatter, is_cross_clause_repair, join_dedup_clauses,

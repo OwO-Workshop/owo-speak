@@ -504,3 +504,46 @@ fn speak_config_hud_resting_pill_defaults_true_and_round_trips_toml()
     ));
     Ok(())
 }
+
+#[test]
+fn speak_config_validates_optional_lora_adapter_path() -> Result<(), Box<dyn std::error::Error>> {
+    let default_cfg = SpeakConfig::from_toml_str("")?;
+    assert_eq!(default_cfg.models.lora_adapter_path, None);
+
+    let rel_cfg = SpeakConfig::from_toml_str(
+        "[models]\nlora_adapter_path = \"adapters/dictation.safetensors\"\n",
+    )?;
+    assert_eq!(
+        rel_cfg.models.lora_adapter_path.as_deref(),
+        Some(std::path::Path::new("adapters/dictation.safetensors"))
+    );
+
+    let abs_cfg = SpeakConfig::from_toml_str(
+        "[models]\nlora_adapter_path = \"/Library/Application Support/owo-speak/adapters/lora\"\n",
+    )?;
+    assert_eq!(
+        abs_cfg.models.lora_adapter_path.as_deref(),
+        Some(std::path::Path::new(
+            "/Library/Application Support/owo-speak/adapters/lora"
+        ))
+    );
+
+    for bad_toml in [
+        "[models]\nlora_adapter_path = \"\"\n",
+        "[models]\nlora_adapter_path = \"../escape/adapters.safetensors\"\n",
+        "[models]\nlora_adapter_path = \"/tmp/adapters.safetensors\"\n",
+        "[models]\nlora_adapter_path = \"/private/tmp/adapters.safetensors\"\n",
+    ] {
+        assert!(
+            matches!(
+                SpeakConfig::from_toml_str(bad_toml),
+                Err(OwoError::ConfigValidation {
+                    field: "models.lora_adapter_path",
+                    ..
+                })
+            ),
+            "expected ConfigValidation error for: {bad_toml}"
+        );
+    }
+    Ok(())
+}

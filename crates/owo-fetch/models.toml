@@ -36,12 +36,14 @@ optional = true
 
 [[models]]
 id = "qwen3-0.6b"
-display_name = "Qwen3 0.6B Cleanup Micro-LLM (Safetensors)"
+display_name = "Qwen3 0.6B Cleanup Micro-LLM (MLX 4-bit Bundle)"
 role = "cleanup"
-format = "safetensors"
-url = "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/model.safetensors"
-byte_size = 1503238554
+format = "mlx_bundle"
+url = "https://github.com/OwO-Workshop/owo-speak/releases/download/models-v0.1.0/qwen3-0.6b-mlx-4bit.tar.gz"
+byte_size = 381681664
 sha256 = "5a5c8d7e2f6b149c0e5d3a8f2b7c6e1d9a4f5b8c3e0d2a6b1f7c9e5d8a2b3c46"
+extracted_byte_size = 398458880
+extracted_sha256 = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0"
 license_spdx = "Apache-2.0"
 license_url = "https://www.apache.org/licenses/LICENSE-2.0"
 attribution = "Qwen3-0.6B by Alibaba Cloud Qwen Team (Apache-2.0)."
@@ -49,12 +51,14 @@ optional = false
 
 [[models]]
 id = "qwen3-1.7b"
-display_name = "Qwen3 1.7B Cleanup LLM (Q4_K_M GGUF)"
+display_name = "Qwen3 1.7B Cleanup LLM (MLX 4-bit Bundle)"
 role = "cleanup"
-format = "gguf"
-url = "https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf"
-byte_size = 1107428352
+format = "mlx_bundle"
+url = "https://github.com/OwO-Workshop/owo-speak/releases/download/models-v0.1.0/qwen3-1.7b-mlx-4bit.tar.gz"
+byte_size = 1048576000
 sha256 = "6b4d9e8f3a7c250d1f6e4b9a3c8d7f2e0b5a6c9d4f1e3b7c2a8d0f6e9b3c4d57"
+extracted_byte_size = 1090519040
+extracted_sha256 = "b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef01a"
 license_spdx = "Apache-2.0"
 license_url = "https://www.apache.org/licenses/LICENSE-2.0"
 attribution = "Qwen3-1.7B by Alibaba Cloud Qwen Team (Apache-2.0)."

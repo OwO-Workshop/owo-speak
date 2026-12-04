@@ -20,7 +20,7 @@ use owo_core::{
 };
 use owo_core_xpc::{
     CoreEngine, CoreRequest, CoreResponse, CoreTransport, InProcessCoreTransport,
-    LiveCleanupBackend, open_live_cleanup_backend,
+    LiveCleanupBackend, open_live_cleanup_backend, resolve_live_cleanup_backend,
 };
 use owo_dictation::{
     DictationPipeline, ExecutionPath, FixedClock, OsRandomSource, PhoneticEntry, PhoneticIndex,
@@ -147,11 +147,31 @@ pub struct DoctorCheck {
     pub detail: String,
 }
 
+/// Structured active backend summary emitted by `owo-speak doctor --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorBackendStatus {
+    /// Active local ASR flavor (`"coreml-parakeet-ane"` or `"apple-on-device-speech"`).
+    pub asr: String,
+    /// Optional explicit reason why CoreML ANE Parakeet was not selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_fallback_reason: Option<String>,
+    /// Active local cleanup backend (`"qwen3-metal"` or `"deterministic"`).
+    pub cleanup: String,
+    /// Optional explicit reason why local Metal Qwen3 cleanup was not selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_fallback_reason: Option<String>,
+    /// Active LoRA adapter path attached to `qwen3-metal`, if configured and loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lora_adapter: Option<String>,
+}
+
 /// Structured output emitted by `owo-speak doctor`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
     /// Overall pass flag (no `fail` checks).
     pub healthy: bool,
+    /// Active local ASR & cleanup backend summary with explicit fallback reasons.
+    pub backends: DoctorBackendStatus,
     /// Ordered list of diagnostic checks.
     pub checks: Vec<DoctorCheck>,
 }
@@ -345,9 +365,10 @@ pub fn start_opt_in_control_socket<K: KeyProvider + Send + Sync + 'static>(
     Ok(server.map(ControlSocketServer::spawn).transpose()?)
 }
 
-pub(crate) fn build_dictation_pipeline<K: KeyProvider>(
+pub(crate) fn build_dictation_pipeline_with_config<K: KeyProvider>(
     paths: &AppPaths,
     key_provider: &K,
+    speak_config: &SpeakConfig,
 ) -> AppResult<DictationPipeline> {
     let snippets = load_snippets(
         &paths.vocab_dir,
@@ -368,7 +389,7 @@ pub(crate) fn build_dictation_pipeline<K: KeyProvider>(
     Ok(DictationPipeline::new(
         snippet_engine,
         phonetic_index,
-        PipelineConfig::default(),
+        PipelineConfig::from_speak_config(speak_config),
     ))
 }
 
@@ -408,7 +429,7 @@ where
     };
 
     let store = TranscriptStore::open(&env.paths.store_dir, env.key_provider.clone())?;
-    let pipeline = build_dictation_pipeline(&env.paths, &env.key_provider)?;
+    let pipeline = build_dictation_pipeline_with_config(&env.paths, &env.key_provider, &config)?;
     let asr = env
         .fixture_asr
         .take()
@@ -1442,8 +1463,100 @@ where
     // 10. Installed model SHA-256 verification.
     checks.push(inspect_installed_models(&env.paths.models_dir));
 
+    // 11. Active ASR & Cleanup backend visibility (fail loud on validation/load errors).
+    let asr_probe = crate::live_app::probe_live_asr_backend(
+        Some(&env.paths.models_dir),
+        Some(&cfg.models.asr_model_id),
+    );
+    let asr_label = asr_probe.flavor.label().to_owned();
+    let asr_check = match (&asr_probe.bundle_path, &asr_probe.fallback_reason) {
+        (Some(bundle), None) => DoctorCheck {
+            name: "asr_backend".to_owned(),
+            status: "ok".to_owned(),
+            detail: format!(
+                "active={asr_label} (bundle={}, ctc_spotter={})",
+                bundle.display(),
+                asr_probe.has_ctc_spotter
+            ),
+        },
+        (_, Some(reason)) => {
+            let is_not_installed =
+                reason.contains("does not exist") || reason.contains("no CoreML Parakeet");
+            DoctorCheck {
+                name: "asr_backend".to_owned(),
+                status: if is_not_installed { "info" } else { "warn" }.to_owned(),
+                detail: format!("active={asr_label} (fallback: {reason})"),
+            }
+        }
+        (None, None) => DoctorCheck {
+            name: "asr_backend".to_owned(),
+            status: "info".to_owned(),
+            detail: format!("active={asr_label}"),
+        },
+    };
+    checks.push(asr_check);
+
+    let cleanup_res = resolve_live_cleanup_backend(
+        Some(&env.paths.models_dir),
+        cfg.dictation.cleanup_provider,
+        &cfg.models.cleanup_model_id,
+        cfg.models.lora_adapter_path.as_deref(),
+    );
+    let cleanup_label = cleanup_res.label.to_owned();
+    let lora_display = cleanup_res
+        .lora_adapter
+        .as_ref()
+        .map(|p| p.display().to_string());
+    let cleanup_check = if cleanup_label == "qwen3-metal" {
+        DoctorCheck {
+            name: "cleanup_backend".to_owned(),
+            status: "ok".to_owned(),
+            detail: match (&cleanup_res.model_dir, &lora_display) {
+                (Some(dir), Some(lora)) => {
+                    format!(
+                        "active={cleanup_label} (model={}, lora={lora})",
+                        dir.display()
+                    )
+                }
+                (Some(dir), None) => format!("active={cleanup_label} (model={})", dir.display()),
+                _ => format!("active={cleanup_label}"),
+            },
+        }
+    } else if cfg.dictation.cleanup_provider == CleanupProvider::Deterministic {
+        DoctorCheck {
+            name: "cleanup_backend".to_owned(),
+            status: "ok".to_owned(),
+            detail: format!("active={cleanup_label} (configured via speak.toml)"),
+        }
+    } else {
+        let reason = cleanup_res
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("qwen3-metal unavailable");
+        let is_not_installed = cfg.dictation.cleanup_provider == CleanupProvider::Auto
+            && (reason.contains("does not exist") || reason.contains("no valid Qwen3 MLX bundle"));
+        DoctorCheck {
+            name: "cleanup_backend".to_owned(),
+            status: if is_not_installed { "info" } else { "warn" }.to_owned(),
+            detail: format!("active={cleanup_label} (fallback: {reason})"),
+        }
+    };
+    checks.push(cleanup_check);
+
+    let backends = DoctorBackendStatus {
+        asr: asr_label,
+        asr_fallback_reason: asr_probe.fallback_reason,
+        cleanup: cleanup_label,
+        cleanup_fallback_reason: cleanup_res.fallback_reason,
+        lora_adapter: lora_display,
+    };
+
     let healthy = !checks.iter().any(|c| c.status == "fail");
-    Ok(DoctorReport { healthy, checks })
+    Ok(DoctorReport {
+        healthy,
+        backends,
+        checks,
+    })
 }
 
 fn inspect_private_dir_perms(name: &str, dir: &Path) -> DoctorCheck {
@@ -1566,6 +1679,17 @@ fn read_macos_version() -> String {
 
 fn render_doctor_text(report: &DoctorReport) -> String {
     let mut out = String::from("OwO Speak Doctor\n");
+    out.push_str(&format!(
+        "  Backends: asr={}, cleanup={}{}\n",
+        report.backends.asr,
+        report.backends.cleanup,
+        report
+            .backends
+            .lora_adapter
+            .as_deref()
+            .map(|p| format!(", lora={p}"))
+            .unwrap_or_default()
+    ));
     for check in &report.checks {
         out.push_str(&format!(
             "  [{}] {}: {}\n",

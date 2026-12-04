@@ -53,11 +53,11 @@ pub use tokenizer::{
 };
 pub use weights::{
     Fp16TensorRef, LayerWeightRefs, LoadedQwen3Weights, LoraAdapterWeights, LoraLayerRefs,
-    LoraProjection, LoraProjectionRef, MAX_CONFIG_JSON_BYTES, MAX_SAFETENSORS_HEADER_BYTES,
-    MappedWeightBuffer, MmapOwner, QWEN3_0_6B_HIDDEN_SIZE, QWEN3_0_6B_INTERMEDIATE_SIZE,
-    QWEN3_1_7B_HIDDEN_SIZE, QWEN3_1_7B_INTERMEDIATE_SIZE, QWEN3_HEAD_DIM,
-    QWEN3_NUM_ATTENTION_HEADS, QWEN3_NUM_HIDDEN_LAYERS, QWEN3_NUM_KEY_VALUE_HEADS,
+    LoraProjection, LoraProjectionRef, LoraWeightLayout, MAX_CONFIG_JSON_BYTES,
+    MAX_SAFETENSORS_HEADER_BYTES, MappedWeightBuffer, MmapOwner, QWEN3_0_6B_HIDDEN_SIZE,
+    QWEN3_0_6B_INTERMEDIATE_SIZE, QWEN3_1_7B_HIDDEN_SIZE, QWEN3_1_7B_INTERMEDIATE_SIZE,
+    QWEN3_HEAD_DIM, QWEN3_NUM_ATTENTION_HEADS, QWEN3_NUM_HIDDEN_LAYERS, QWEN3_NUM_KEY_VALUE_HEADS,
     QWEN3_RMS_NORM_EPS, QWEN3_ROPE_THETA, QWEN3_VOCAB_SIZE, QuantBits, QuantizationSpec,
     QuantizedTensorRef, Qwen3Config, SUPPORTED_LORA_RANKS, align_up_to_apple_page,
-    reject_banned_weight_extension,
+    read_lora_adapter_metadata, reject_banned_weight_extension,
 };

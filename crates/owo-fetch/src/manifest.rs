@@ -315,6 +315,16 @@ mod tests {
             assert!(policy::is_allowed_license_spdx(&entry.license_spdx));
         }
 
+        let qwen06 = manifest.find("qwen3-0.6b")?;
+        assert_eq!(qwen06.format, ModelFormat::MlxBundle);
+        assert_eq!(qwen06.installed_name(), "qwen3-0.6b");
+        assert!(qwen06.is_archive_download());
+
+        let qwen17 = manifest.find("qwen3-1.7b")?;
+        assert_eq!(qwen17.format, ModelFormat::MlxBundle);
+        assert_eq!(qwen17.installed_name(), "qwen3-1.7b");
+        assert!(qwen17.is_archive_download());
+
         let s1 = manifest.find("superwhisper-s1-mini")?;
         assert!(s1.optional);
         assert!(s1.attribution.contains("\"S1-mini\""));

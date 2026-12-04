@@ -11,6 +11,7 @@ use owo_llm::{
 };
 use owo_qwen3_metal::{
     MetalRuntime, Qwen3BpeTokenizer, Qwen3Config, Qwen3MetalConfig, Qwen3MetalEngine,
+    read_lora_adapter_metadata,
 };
 
 /// Live cleanup backend hosted persistently by `owo-core-xpc` and `owo-ui`.
@@ -89,6 +90,26 @@ impl CleanupBackend for LiveCleanupBackend {
             Self::Deterministic(det) => det.ensure_active(),
         }
     }
+
+    fn backend_name(&self) -> &'static str {
+        self.label()
+    }
+}
+
+/// Complete outcome of resolving a local cleanup backend, including explicit fallback diagnostics
+/// and optional attached LoRA adapter path (never silently swallowing errors).
+#[derive(Debug)]
+pub struct LiveCleanupResolution {
+    /// Active local cleanup backend instance (`qwen3-metal` or `deterministic`).
+    pub backend: LiveCleanupBackend,
+    /// Stable non-PII backend label (`"qwen3-metal"` or `"deterministic"`).
+    pub label: &'static str,
+    /// Resolved Qwen3 bundle directory when `qwen3-metal` was loaded.
+    pub model_dir: Option<PathBuf>,
+    /// Attached LoRA adapter file path when loaded onto `qwen3-metal`.
+    pub lora_adapter: Option<PathBuf>,
+    /// Explicit diagnostic reason when falling back from `qwen3-metal` to `deterministic`.
+    pub fallback_reason: Option<String>,
 }
 
 /// Checks whether `dir` contains a complete local Qwen3 MLX bundle (`config.json`,
@@ -142,46 +163,230 @@ pub fn discover_qwen3_model_dir(models_dir: Option<&Path>, model_id: &str) -> Op
 /// Opens the best available 100% local cleanup backend according to `provider` (`Auto`,
 /// `LocalQwen3`, or `Deterministic`), falling back fail-closed to [`DeterministicCleanupBackend`]
 /// when no valid local Qwen3 MLX bundle is present or Metal initialization fails.
+///
+/// Logs any discovery, validation, LoRA, or Metal load error rather than swallowing it silently.
 #[must_use]
 pub fn open_live_cleanup_backend(
     models_dir: Option<&Path>,
     provider: CleanupProvider,
     model_id: &str,
 ) -> (LiveCleanupBackend, &'static str) {
+    let resolved = resolve_live_cleanup_backend(models_dir, provider, model_id, None);
+    (resolved.backend, resolved.label)
+}
+
+/// Resolves the best available 100% local cleanup backend with optional LoRA adapter wiring and
+/// full structured diagnostics (`fallback_reason` is populated whenever `qwen3-metal` was not
+/// selected for `Auto`/`LocalQwen3`).
+#[must_use]
+pub fn resolve_live_cleanup_backend(
+    models_dir: Option<&Path>,
+    provider: CleanupProvider,
+    model_id: &str,
+    lora_adapter_path: Option<&Path>,
+) -> LiveCleanupResolution {
     if provider == CleanupProvider::Deterministic {
         let det = LiveCleanupBackend::Deterministic(DeterministicCleanupBackend::new());
         let label = det.label();
-        return (det, label);
+        return LiveCleanupResolution {
+            backend: det,
+            label,
+            model_dir: None,
+            lora_adapter: None,
+            fallback_reason: None,
+        };
     }
 
-    if let Some(bundle_dir) = discover_qwen3_model_dir(models_dir, model_id)
-        && let Some(engine) = try_open_qwen3_metal(&bundle_dir)
-    {
-        let backend = LiveCleanupBackend::Qwen3Metal(Box::new(engine));
-        let label = backend.label();
-        return (backend, label);
-    }
+    let bundle_dir = match discover_qwen3_model_dir_checked(models_dir, model_id) {
+        Ok(dir) => dir,
+        Err(reason) => {
+            eprintln!(
+                "owo-speak: qwen3-metal unavailable ({reason}); falling back to deterministic cleanup"
+            );
+            let det = LiveCleanupBackend::Deterministic(DeterministicCleanupBackend::new());
+            let label = det.label();
+            return LiveCleanupResolution {
+                backend: det,
+                label,
+                model_dir: None,
+                lora_adapter: None,
+                fallback_reason: Some(reason),
+            };
+        }
+    };
 
-    let det = LiveCleanupBackend::Deterministic(DeterministicCleanupBackend::new());
-    let label = det.label();
-    (det, label)
+    match try_open_qwen3_metal(&bundle_dir, lora_adapter_path) {
+        Ok((engine, lora_adapter)) => {
+            let backend = LiveCleanupBackend::Qwen3Metal(Box::new(engine));
+            let label = backend.label();
+            LiveCleanupResolution {
+                backend,
+                label,
+                model_dir: Some(bundle_dir),
+                lora_adapter,
+                fallback_reason: None,
+            }
+        }
+        Err(reason) => {
+            eprintln!(
+                "owo-speak: qwen3-metal load failed for `{}` ({reason}); falling back to deterministic cleanup",
+                bundle_dir.display()
+            );
+            let det = LiveCleanupBackend::Deterministic(DeterministicCleanupBackend::new());
+            let label = det.label();
+            LiveCleanupResolution {
+                backend: det,
+                label,
+                model_dir: None,
+                lora_adapter: None,
+                fallback_reason: Some(reason),
+            }
+        }
+    }
 }
 
-fn try_open_qwen3_metal(bundle_dir: &Path) -> Option<Qwen3MetalEngine> {
+fn discover_qwen3_model_dir_checked(
+    models_dir: Option<&Path>,
+    model_id: &str,
+) -> Result<PathBuf, String> {
+    if let Some(override_path) = std::env::var_os("OWO_SPEAK_CLEANUP_MODEL") {
+        let p = PathBuf::from(override_path);
+        if is_valid_qwen3_bundle_dir(&p) {
+            return Ok(p);
+        }
+        return Err(format!(
+            "OWO_SPEAK_CLEANUP_MODEL `{}` is missing config.json, model.safetensors, or tokenizer.json",
+            p.display()
+        ));
+    }
+
+    if let Some(found) = discover_qwen3_model_dir(models_dir, model_id) {
+        return Ok(found);
+    }
+
+    match models_dir {
+        Some(root) if root.is_dir() => Err(format!(
+            "no valid Qwen3 MLX bundle (config.json + model.safetensors + tokenizer.json) found under `{}` for model_id `{model_id}`",
+            root.display()
+        )),
+        Some(root) => Err(format!(
+            "models directory `{}` does not exist",
+            root.display()
+        )),
+        None => Err("no local models directory configured or discovered".to_owned()),
+    }
+}
+
+/// Resolves an explicit or env-configured (`OWO_SPEAK_LORA_ADAPTER`) LoRA adapter path into
+/// `(adapter_root, relative_safetensors_path)` suitable for `Qwen3MetalEngine::attach_lora_from_root`.
+fn resolve_lora_adapter_input(
+    bundle_dir: &Path,
+    explicit_path: Option<&Path>,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let env_override = std::env::var_os("OWO_SPEAK_LORA_ADAPTER")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let candidate = match (explicit_path, env_override.as_deref()) {
+        (Some(p), _) => p.to_path_buf(),
+        (None, Some(p)) => p.to_path_buf(),
+        (None, None) => return Ok(None),
+    };
+
+    if candidate.as_os_str().is_empty() {
+        return Err("LoRA adapter path must not be empty".to_owned());
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "LoRA adapter path `{}` must not contain `..` traversal",
+            candidate.display()
+        ));
+    }
+
+    if candidate.is_absolute() {
+        if candidate.is_dir() {
+            let file_name = pick_adapter_filename_in_dir(&candidate)?;
+            return Ok(Some((candidate, PathBuf::from(file_name))));
+        }
+        let parent = candidate.parent().ok_or_else(|| {
+            format!(
+                "LoRA adapter path `{}` has no parent directory",
+                candidate.display()
+            )
+        })?;
+        let file_name = candidate.file_name().ok_or_else(|| {
+            format!(
+                "LoRA adapter path `{}` has no filename",
+                candidate.display()
+            )
+        })?;
+        return Ok(Some((parent.to_path_buf(), PathBuf::from(file_name))));
+    }
+
+    let joined = bundle_dir.join(&candidate);
+    if joined.is_dir() {
+        let file_name = pick_adapter_filename_in_dir(&joined)?;
+        return Ok(Some((bundle_dir.to_path_buf(), candidate.join(file_name))));
+    }
+    Ok(Some((bundle_dir.to_path_buf(), candidate)))
+}
+
+fn pick_adapter_filename_in_dir(dir: &Path) -> Result<&'static str, String> {
+    for candidate in ["adapters.safetensors", "adapter_model.safetensors"] {
+        if dir.join(candidate).is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "LoRA adapter directory `{}` contains neither `adapters.safetensors` nor `adapter_model.safetensors`",
+        dir.display()
+    ))
+}
+
+fn try_open_qwen3_metal(
+    bundle_dir: &Path,
+    lora_adapter_path: Option<&Path>,
+) -> Result<(Qwen3MetalEngine, Option<PathBuf>), String> {
     let config_path = Path::new("config.json");
     let weights_path = Path::new("model.safetensors");
     let tokenizer_path = Path::new("tokenizer.json");
 
-    let qwen_cfg = Qwen3Config::load_production_from_json(bundle_dir, config_path).ok()?;
-    let tokenizer =
-        Qwen3BpeTokenizer::load(bundle_dir, tokenizer_path, qwen_cfg.vocab_size).ok()?;
-    let runtime = Arc::new(MetalRuntime::new().ok()?);
+    let qwen_cfg = Qwen3Config::load_production_from_json(bundle_dir, config_path)
+        .map_err(|err| format!("invalid Qwen3 config.json: {err}"))?;
+    let tokenizer = Qwen3BpeTokenizer::load(bundle_dir, tokenizer_path, qwen_cfg.vocab_size)
+        .map_err(|err| format!("failed to load Qwen3 tokenizer.json: {err}"))?;
+    let runtime = Arc::new(
+        MetalRuntime::new().map_err(|err| format!("Metal GPU runtime init failed: {err}"))?,
+    );
     let metal_cfg = Qwen3MetalConfig::production(
         bundle_dir.to_path_buf(),
         config_path.to_path_buf(),
         weights_path.to_path_buf(),
     );
-    Qwen3MetalEngine::load(runtime, metal_cfg, Box::new(tokenizer)).ok()
+    let mut engine = Qwen3MetalEngine::load(runtime, metal_cfg, Box::new(tokenizer))
+        .map_err(|err| format!("failed to load Qwen3 Metal weights: {err}"))?;
+
+    let attached_lora = if let Some((adapter_root, rel_file)) =
+        resolve_lora_adapter_input(bundle_dir, lora_adapter_path)?
+    {
+        let (rank, alpha) = read_lora_adapter_metadata(&adapter_root, &rel_file)
+            .map_err(|err| format!("invalid LoRA adapter metadata: {err}"))?;
+        engine
+            .attach_lora_from_root(adapter_root.clone(), rel_file.clone(), rank, alpha, None)
+            .map_err(|err| {
+                format!(
+                    "failed to attach LoRA adapter `{}`: {err}",
+                    rel_file.display()
+                )
+            })?;
+        Some(adapter_root.join(rel_file))
+    } else {
+        None
+    };
+
+    Ok((engine, attached_lora))
 }
 
 #[cfg(test)]
@@ -190,19 +395,45 @@ mod tests {
 
     #[test]
     fn deterministic_provider_always_selects_deterministic_backend() {
-        let (backend, label) =
-            open_live_cleanup_backend(None, CleanupProvider::Deterministic, "qwen3-0.6b");
-        assert_eq!(label, "deterministic");
-        assert_eq!(backend.label(), "deterministic");
-        assert_eq!(backend.ram_state(), RamState::Active);
+        let resolved =
+            resolve_live_cleanup_backend(None, CleanupProvider::Deterministic, "qwen3-0.6b", None);
+        assert_eq!(resolved.label, "deterministic");
+        assert_eq!(resolved.backend.label(), "deterministic");
+        assert_eq!(resolved.backend.backend_name(), "deterministic");
+        assert_eq!(resolved.backend.ram_state(), RamState::Active);
+        assert!(resolved.fallback_reason.is_none());
     }
 
     #[test]
-    fn auto_provider_falls_back_cleanly_when_no_model_bundle_installed() {
+    fn auto_provider_falls_back_loudly_with_reason_when_no_model_bundle_installed() {
         let empty = Path::new("/nonexistent/owo-speak-models");
-        let (backend, label) =
-            open_live_cleanup_backend(Some(empty), CleanupProvider::Auto, "qwen3-0.6b");
-        assert_eq!(label, "deterministic");
-        assert_eq!(backend.label(), "deterministic");
+        let resolved =
+            resolve_live_cleanup_backend(Some(empty), CleanupProvider::Auto, "qwen3-0.6b", None);
+        assert_eq!(resolved.label, "deterministic");
+        assert_eq!(resolved.backend.label(), "deterministic");
+        assert!(
+            resolved
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("does not exist")),
+            "expected explicit fallback reason, got {:?}",
+            resolved.fallback_reason
+        );
+    }
+
+    #[test]
+    fn resolve_lora_adapter_input_supports_relative_and_directory_and_rejects_traversal() {
+        let bundle = Path::new("/var/empty/qwen3-0.6b");
+        let rel =
+            resolve_lora_adapter_input(bundle, Some(Path::new("adapters/custom.safetensors")));
+        assert!(rel.is_ok());
+        if let Ok(Some((root, rel_path))) = rel {
+            assert_eq!(root, bundle);
+            assert_eq!(rel_path, Path::new("adapters/custom.safetensors"));
+        }
+
+        let traversal =
+            resolve_lora_adapter_input(bundle, Some(Path::new("../escape.safetensors")));
+        assert!(traversal.is_err());
     }
 }

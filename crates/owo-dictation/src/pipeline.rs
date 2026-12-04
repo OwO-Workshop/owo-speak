@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use owo_core::{AppContext, SensitiveText};
+use owo_core::{AppContext, CleanupLevel, SensitiveText, SpeakConfig, StylePreset, StyleSettings};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::code_format::format_code_mode;
@@ -15,7 +15,10 @@ use crate::phonetic_rag::{
     DEFAULT_MAX_PHONETIC_CANDIDATES, DEFAULT_MIN_PHONETIC_SCORE, PhoneticIndex, PhoneticRetrieval,
     RetrievedCandidate,
 };
-use crate::profiles::{AppProfile, ProfileSignals, apply_post_rules, classify_from_context};
+use crate::profiles::{
+    AppProfile, ProfileSignals, apply_post_rules, apply_style_preset, classify_from_context,
+    resolve_style_preset,
+};
 use crate::prompt::{
     OsRandomSource, PromptBundle, RandomSource, SpotlightingConfig, build_prompt_bundle_with_mode,
     strip_chatml_and_think_tokens, strip_invisible_and_control,
@@ -31,7 +34,7 @@ pub const MAX_LLM_OUTPUT_CHARS: usize = 32_768;
 const REDACTED: &str = "[REDACTED]";
 
 /// Configuration tuning `DictationPipeline` thresholds and safety options.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PipelineConfig {
     /// Maximum retrieved phonetic candidates injected into the user turn (`<= 12`).
     pub max_phonetic_candidates: usize,
@@ -43,6 +46,10 @@ pub struct PipelineConfig {
     pub guard: GuardConfig,
     /// Whether `Terminal` profile bypasses prose LLM by default (`true`).
     pub bypass_llm_for_terminal: bool,
+    /// Cleanup aggressiveness level (`Verbatim`, `Light`, or `Medium`).
+    pub cleanup_level: CleanupLevel,
+    /// Context-aware style presets and per-app overrides from `[style]` in `speak.toml`.
+    pub style: StyleSettings,
 }
 
 impl Default for PipelineConfig {
@@ -53,6 +60,20 @@ impl Default for PipelineConfig {
             spotlighting: SpotlightingConfig::default(),
             guard: GuardConfig::default(),
             bypass_llm_for_terminal: true,
+            cleanup_level: CleanupLevel::Medium,
+            style: StyleSettings::default(),
+        }
+    }
+}
+
+impl PipelineConfig {
+    /// Derives a [`PipelineConfig`] honoring `cleanup_level` and `[style]` presets from [`SpeakConfig`].
+    #[must_use]
+    pub fn from_speak_config(speak_config: &SpeakConfig) -> Self {
+        Self {
+            cleanup_level: speak_config.dictation.cleanup_level,
+            style: speak_config.style.clone(),
+            ..Self::default()
         }
     }
 }
@@ -124,6 +145,8 @@ pub struct LlmTurn {
     pub(crate) surrounding_context: Option<Zeroizing<String>>,
     /// Whether Command Mode was active.
     pub(crate) is_command_mode: bool,
+    /// Resolved user [`StylePreset`] applied during [`DictationPipeline::finalize_turn`].
+    pub(crate) style_preset: StylePreset,
 }
 
 impl ZeroizeOnDrop for LlmTurn {}
@@ -195,6 +218,28 @@ impl DictationPipeline {
         }
     }
 
+    /// Returns the active [`PipelineConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &PipelineConfig {
+        &self.config
+    }
+
+    /// Updates the active [`CleanupLevel`] (`Verbatim`, `Light`, or `Medium`).
+    pub fn set_cleanup_level(&mut self, cleanup_level: CleanupLevel) {
+        self.config.cleanup_level = cleanup_level;
+    }
+
+    /// Updates the active [`StyleSettings`] presets and per-app overrides.
+    pub fn set_style_settings(&mut self, style: StyleSettings) {
+        self.config.style = style;
+    }
+
+    /// Applies `cleanup_level` and `style` from a validated [`SpeakConfig`].
+    pub fn apply_speak_config(&mut self, speak_config: &SpeakConfig) {
+        self.config.cleanup_level = speak_config.dictation.cleanup_level;
+        self.config.style = speak_config.style.clone();
+    }
+
     /// Runs deterministic pre-pass (snippets, profile classification, phonetic RAG, fast-path,
     /// and spotlighted prompt assembly).
     pub fn prepare_turn(&self, raw_asr: &str, ctx: &AppContext) -> DictationResult<PreparedTurn> {
@@ -222,6 +267,12 @@ impl DictationPipeline {
         ctx.validate()?;
 
         let profile = classify_from_context(ctx, signals);
+        let style_preset = resolve_style_preset(
+            &self.config.style,
+            &ctx.bundle_id,
+            profile,
+            signals.browser_host,
+        );
         let sanitized_raw = Zeroizing::new(strip_chatml_and_think_tokens(
             &strip_invisible_and_control(raw_asr),
         ));
@@ -246,6 +297,50 @@ impl DictationPipeline {
             }
             SnippetPrePass::InlineSubstituted { text, table } => (text, table),
         };
+
+        // 1b. Honor `CleanupLevel::Verbatim` and `CleanupLevel::Light` for Dictation Mode
+        //     (Command Mode rewrite instructions always route through the cleanup LLM).
+        if !is_command_mode {
+            match self.config.cleanup_level {
+                CleanupLevel::Verbatim => {
+                    let hydrated = self.snippets.hydrate(
+                        post_sentinel_asr.as_str(),
+                        &snippet_table,
+                        self.clock.as_ref(),
+                    );
+                    let final_text = if profile == AppProfile::Terminal {
+                        apply_post_rules(profile, hydrated.as_str())
+                    } else {
+                        hydrated.as_str().trim().to_owned()
+                    };
+                    return Ok(PreparedTurn::Bypassed(FinalizedUtterance {
+                        text: SensitiveText::new(final_text),
+                        path: ExecutionPath::ProfileBypass,
+                        profile,
+                        violations: Vec::new(),
+                    }));
+                }
+                CleanupLevel::Light => {
+                    let light_cleaned = apply_light_cleanup(post_sentinel_asr.as_str(), profile);
+                    let styled = apply_style_preset(style_preset, profile, &light_cleaned);
+                    let hydrated =
+                        self.snippets
+                            .hydrate(&styled, &snippet_table, self.clock.as_ref());
+                    let final_text = if profile == AppProfile::Terminal {
+                        apply_post_rules(profile, hydrated.as_str())
+                    } else {
+                        hydrated.as_str().to_owned()
+                    };
+                    return Ok(PreparedTurn::Bypassed(FinalizedUtterance {
+                        text: SensitiveText::new(final_text),
+                        path: ExecutionPath::CleanFastPath,
+                        profile,
+                        violations: Vec::new(),
+                    }));
+                }
+                CleanupLevel::Medium => {}
+            }
+        }
 
         // 2. Sub-millisecond Phonetic RAG over personal dictionary + active IDE code symbols.
         let phonetic = self.phonetic.retrieve(
@@ -295,12 +390,17 @@ impl DictationPipeline {
         if classify_fast_path(&normalized_for_llm, profile, &phonetic, is_command_mode)
             == FastPathDecision::Bypass
         {
-            let hydrated =
-                self.snippets
-                    .hydrate(&normalized_for_llm, &snippet_table, self.clock.as_ref());
-            let ruled = apply_post_rules(profile, hydrated.as_str());
+            let styled = apply_style_preset(style_preset, profile, &normalized_for_llm);
+            let hydrated = self
+                .snippets
+                .hydrate(&styled, &snippet_table, self.clock.as_ref());
+            let final_text = if profile == AppProfile::Terminal {
+                apply_post_rules(profile, hydrated.as_str())
+            } else {
+                hydrated.as_str().to_owned()
+            };
             return Ok(PreparedTurn::Bypassed(FinalizedUtterance {
-                text: SensitiveText::new(ruled),
+                text: SensitiveText::new(final_text),
                 path: ExecutionPath::CleanFastPath,
                 profile,
                 violations: Vec::new(),
@@ -334,6 +434,7 @@ impl DictationPipeline {
                 .as_ref()
                 .map(|s| Zeroizing::new(strip_invisible_and_control(s))),
             is_command_mode,
+            style_preset,
         })))
     }
 
@@ -383,9 +484,10 @@ impl DictationPipeline {
                 }
             };
 
-        // Apply deterministic app-profile post-rules before hydration so snippet payloads
-        // (e.g. multi-line signatures or URLs) stay exact, while Terminal ALWAYS re-strips newlines.
-        let ruled = apply_post_rules(turn.profile, verified_text.as_str());
+        // Apply deterministic app-profile post-rules and user style preset before hydration so
+        // snippet payloads (e.g. multi-line signatures or URLs) stay exact, while Terminal ALWAYS
+        // re-strips newlines.
+        let ruled = apply_style_preset(turn.style_preset, turn.profile, verified_text.as_str());
         let hydrated = self
             .snippets
             .hydrate(&ruled, &turn.snippet_table, self.clock.as_ref());
@@ -402,4 +504,76 @@ impl DictationPipeline {
             violations,
         })
     }
+}
+
+/// Hard filled-pause tokens stripped in [`CleanupLevel::Light`] mode.
+const LIGHT_FILLED_PAUSES: &[&str] = &["um", "uh", "er", "erm", "ah", "hmm", "uhh", "umm"];
+
+/// Applies [`CleanupLevel::Light`] polish: strips filled pauses and immediate single-word stutters,
+/// and fixes leading capitalization and terminal punctuation for prose profiles while preserving
+/// `«SNIP_N»` sentinels verbatim and avoiding ITN or self-repair rewrites.
+fn apply_light_cleanup(raw: &str, profile: AppProfile) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut out_tokens: Vec<&str> = Vec::new();
+    let mut prev_norm: Option<String> = None;
+
+    for token in trimmed.split_whitespace() {
+        if token.starts_with('«') && token.ends_with('»') {
+            out_tokens.push(token);
+            prev_norm = None;
+            continue;
+        }
+        let norm = token
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+            .to_ascii_lowercase();
+        if LIGHT_FILLED_PAUSES.contains(&norm.as_str()) {
+            continue;
+        }
+        if !norm.is_empty() && prev_norm.as_deref() == Some(norm.as_str()) {
+            continue;
+        }
+        prev_norm = if norm.is_empty() { None } else { Some(norm) };
+        out_tokens.push(token);
+    }
+
+    let mut joined = out_tokens.join(" ");
+    if joined.is_empty()
+        || matches!(
+            profile,
+            AppProfile::Terminal | AppProfile::Search | AppProfile::IdeCode
+        )
+    {
+        return joined;
+    }
+
+    // Capitalize first alphabetic character unless the utterance begins with a sentinel.
+    if !joined.starts_with('«') {
+        let mut cap = String::with_capacity(joined.len());
+        let mut done = false;
+        for ch in joined.chars() {
+            if !done && ch.is_alphabetic() {
+                for up in ch.to_uppercase() {
+                    cap.push(up);
+                }
+                done = true;
+            } else {
+                cap.push(ch);
+            }
+        }
+        joined = cap;
+    }
+
+    // Ensure terminal punctuation on prose profiles.
+    if !joined
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '.' | '?' | '!' | ':' | ';' | '»'))
+    {
+        joined.push('.');
+    }
+    joined
 }

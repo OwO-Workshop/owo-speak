@@ -271,6 +271,11 @@ pub struct ModelSelection {
     pub spotter_model_id: String,
     /// Local Metal GPU cleanup LLM identifier.
     pub cleanup_model_id: String,
+    /// Optional path to an FP16/BF16 LoRA adapter (`.safetensors` file or adapter directory
+    /// containing `adapters.safetensors` and optional `adapter_config.json`), relative to the
+    /// active Qwen3 model bundle or an absolute non-`/tmp` path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lora_adapter_path: Option<PathBuf>,
 }
 
 impl Default for ModelSelection {
@@ -279,6 +284,7 @@ impl Default for ModelSelection {
             asr_model_id: "parakeet-tdt-0.6b-v2".to_owned(),
             spotter_model_id: "parakeet-ctc-110m".to_owned(),
             cleanup_model_id: "qwen3-0.6b-q4-k-m".to_owned(),
+            lora_adapter_path: None,
         }
     }
 }
@@ -419,9 +425,12 @@ impl SpeakConfig {
             MAX_MODEL_ID_CHARS,
             true,
         )?;
+        if let Some(adapter_path) = &self.models.lora_adapter_path {
+            validate_config_path_override("models.lora_adapter_path", adapter_path, false)?;
+        }
 
         if let Some(dir) = &self.transcript_store_dir {
-            validate_config_dir_override("transcript_store_dir", dir)?;
+            validate_config_path_override("transcript_store_dir", dir, true)?;
         }
 
         if self.style.per_app_overrides.len() > MAX_STYLE_OVERRIDES {
@@ -882,9 +891,14 @@ fn validate_safe_slug(field: &'static str, value: &str, max_len: usize) -> OwoRe
     Ok(())
 }
 
-/// Validates an optional directory path override inside `SpeakConfig`.
-/// Requires an absolute path, rejects `/tmp` and `/private/tmp`, control chars, and `..`.
-fn validate_config_dir_override(field: &'static str, path: &Path) -> OwoResult<()> {
+/// Validates an optional filesystem path override inside `SpeakConfig`.
+/// Rejects empty/whitespace paths, control chars, `..`, and `/tmp` / `/var/tmp` subtrees;
+/// optionally requires an absolute path.
+fn validate_config_path_override(
+    field: &'static str,
+    path: &Path,
+    require_absolute: bool,
+) -> OwoResult<()> {
     let raw = path.as_os_str().as_encoded_bytes();
     if raw.is_empty() {
         return Err(OwoError::ConfigValidation {
@@ -915,7 +929,7 @@ fn validate_config_dir_override(field: &'static str, path: &Path) -> OwoResult<(
             });
         }
     }
-    if !path.is_absolute() {
+    if require_absolute && !path.is_absolute() {
         return Err(OwoError::ConfigValidation {
             field,
             reason: "path override must be an absolute path".to_owned(),
@@ -927,11 +941,15 @@ fn validate_config_dir_override(field: &'static str, path: &Path) -> OwoResult<(
             reason: "path override must not contain `..` traversal components".to_owned(),
         });
     }
-    // Reject `/tmp` and `/private/tmp` per `.owo-spec/policies/security.md` §6.
-    if path.starts_with(Path::new("/tmp")) || path.starts_with(Path::new("/private/tmp")) {
+    // Reject `/tmp`, `/private/tmp`, `/var/tmp`, and `/private/var/tmp` per security policy §6.
+    if path.starts_with(Path::new("/tmp"))
+        || path.starts_with(Path::new("/private/tmp"))
+        || path.starts_with(Path::new("/var/tmp"))
+        || path.starts_with(Path::new("/private/var/tmp"))
+    {
         return Err(OwoError::ConfigValidation {
             field,
-            reason: "path override must not point inside /tmp or /private/tmp".to_owned(),
+            reason: "path override must not point inside /tmp or /var/tmp".to_owned(),
         });
     }
     Ok(())

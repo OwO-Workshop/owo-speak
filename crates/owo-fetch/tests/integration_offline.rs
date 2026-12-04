@@ -765,5 +765,118 @@ fn mlx_bundle_import_and_verify_enforces_required_files() -> TestResult {
         import_local_model(&manifest, "qwen3-0.6b-mlx", &bad_src, &dest2, true),
         Err(FetchError::InvalidDestination { .. })
     ));
+
+    // CoreML binary blobs (`coremldata.bin`) must NOT be permitted inside an MLX bundle.
+    let poisoned_mlx = ws.path().join("poisoned-mlx");
+    fs::create_dir_all(&poisoned_mlx)?;
+    fs::write(poisoned_mlx.join("config.json"), b"{}")?;
+    fs::write(poisoned_mlx.join("model.safetensors"), b"bytes")?;
+    fs::write(poisoned_mlx.join("tokenizer.json"), b"{}")?;
+    fs::write(poisoned_mlx.join("coremldata.bin"), b"not-allowed-in-mlx")?;
+    assert!(matches!(
+        import_local_model(&manifest, "qwen3-0.6b-mlx", &poisoned_mlx, &dest2, true),
+        Err(FetchError::BannedPickleArtifact { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn mlmodelc_archive_allows_coreml_binary_blobs_and_still_bans_pickle() -> TestResult {
+    let ws = TempWorkspace::new("mlmodelc-blobs")?;
+    let dest = ws.path().join("models");
+
+    // Build a realistic nested Parakeet `.mlmodelc` bundle containing `coremldata.bin` + `weight.bin`.
+    let src_bundle = ws.path().join("parakeet-src.mlmodelc");
+    fs::create_dir_all(src_bundle.join("encoder.mlmodelc/weights"))?;
+    fs::write(
+        src_bundle.join("coremldata.bin"),
+        b"compiled-coreml-program",
+    )?;
+    fs::write(
+        src_bundle.join("encoder.mlmodelc/coremldata.bin"),
+        b"encoder-coreml-data",
+    )?;
+    fs::write(
+        src_bundle.join("encoder.mlmodelc/weights/weight.bin"),
+        b"encoder-weight-blob",
+    )?;
+
+    let (tree_bytes, tree_sha) = hash_directory_tree(&src_bundle, false)?;
+    let archive_bytes = build_tar_gz_bytes(&[
+        ("coremldata.bin", b"compiled-coreml-program" as &[u8]),
+        ("encoder.mlmodelc/coremldata.bin", b"encoder-coreml-data"),
+        (
+            "encoder.mlmodelc/weights/weight.bin",
+            b"encoder-weight-blob",
+        ),
+    ])?;
+    let archive_sha = sha256_hex(&archive_bytes);
+    let url = "https://github.com/OwO-Workshop/owo-speak/releases/download/models-v0.1.0/parakeet-tdt-0.6b-v2.mlmodelc.tar.gz";
+
+    let manifest = ModelManifest {
+        schema_version: 1,
+        models: vec![ModelEntry {
+            id: "parakeet-tdt-0.6b-v2".to_owned(),
+            display_name: "Parakeet TDT 0.6B v2".to_owned(),
+            role: ModelRole::Asr,
+            format: ModelFormat::Mlmodelc,
+            url: url.to_owned(),
+            byte_size: archive_bytes.len() as u64,
+            sha256: archive_sha,
+            extracted_byte_size: Some(tree_bytes),
+            extracted_sha256: Some(tree_sha),
+            license_spdx: "CC-BY-4.0".to_owned(),
+            license_url: "https://creativecommons.org/licenses/by/4.0/".to_owned(),
+            attribution: "NVIDIA (CC-BY-4.0).".to_owned(),
+            optional: false,
+        }],
+    };
+    manifest.validate()?;
+
+    let transport = MockTransport::new().with_ok(url, archive_bytes);
+    let report = download_model(&manifest, "parakeet-tdt-0.6b-v2", &dest, &transport)?;
+    assert_eq!(
+        report.installed_path,
+        fs::canonicalize(&dest)?.join("parakeet-tdt-0.6b-v2.mlmodelc")
+    );
+    let verify = verify_models_dir(&manifest, &dest)?;
+    assert_eq!(verify.models.len(), 1);
+
+    // Non-allowlisted `.bin` or `.pkl` inside a `.mlmodelc` archive must still fail closed.
+    for bad_name in ["pytorch_model.bin", "weights/evil.pkl", "model.pt"] {
+        let bad_archive = build_tar_gz_bytes(&[
+            ("coremldata.bin", b"compiled-coreml-program" as &[u8]),
+            (bad_name, b"pickle-payload"),
+        ])?;
+        let bad_manifest = ModelManifest {
+            schema_version: 1,
+            models: vec![ModelEntry {
+                id: "parakeet-tdt-0.6b-v2".to_owned(),
+                display_name: "Parakeet Bad".to_owned(),
+                role: ModelRole::Asr,
+                format: ModelFormat::Mlmodelc,
+                url: url.to_owned(),
+                byte_size: bad_archive.len() as u64,
+                sha256: sha256_hex(&bad_archive),
+                extracted_byte_size: None,
+                extracted_sha256: None,
+                license_spdx: "CC-BY-4.0".to_owned(),
+                license_url: "https://creativecommons.org/licenses/by/4.0/".to_owned(),
+                attribution: "NVIDIA (CC-BY-4.0).".to_owned(),
+                optional: false,
+            }],
+        };
+        let dest_bad = ws
+            .path()
+            .join(format!("bad-{}", bad_name.replace('/', "_")));
+        let t_bad = MockTransport::new().with_ok(url, bad_archive);
+        assert!(
+            matches!(
+                download_model(&bad_manifest, "parakeet-tdt-0.6b-v2", &dest_bad, &t_bad),
+                Err(FetchError::BannedPickleArtifact { .. })
+            ),
+            "expected `{bad_name}` inside .mlmodelc archive to be rejected"
+        );
+    }
     Ok(())
 }

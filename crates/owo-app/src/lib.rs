@@ -20,19 +20,21 @@ pub mod wav;
 
 pub use cli::{CLI_HELP, CliCommand, EvalBackendChoice, EvalSuiteFilter, ExportFormat, parse_args};
 pub use commands::{
-    AppEnv, AppPaths, ClipboardCopier, DoctorCheck, DoctorReport, LiveEvalOutcome,
-    MacOsClipboardCopier, build_doctor_report, dispatch_command, execute_live_eval,
-    execute_live_eval_detailed, execute_live_eval_with_options, load_speak_config, run_eval,
-    save_speak_config, start_opt_in_control_socket,
+    AppEnv, AppPaths, ClipboardCopier, DoctorBackendStatus, DoctorCheck, DoctorReport,
+    LiveEvalOutcome, MacOsClipboardCopier, build_doctor_report, dispatch_command,
+    execute_live_eval, execute_live_eval_detailed, execute_live_eval_with_options,
+    load_speak_config, run_eval, save_speak_config, start_opt_in_control_socket,
 };
 pub use error::{AppError, AppResult};
 pub use live_app::{
-    DesktopCommand, FocusMismatchRecovery, LiveAsrFlavor, LiveDesktopCoordinator,
-    POST_RELEASE_SILENCE_STOP_MS, POST_RELEASE_TAIL_GRACE_MS, SharedAsrBackend, VocabMtimeStamp,
-    WHOLE_UTTERANCE_WORD_LIMIT, WorkerEvent, build_hotword_hints, build_progressive_config,
-    capture_post_release_tail, clamp_preroll_ms, classify_focus_mismatch, discover_models_dir,
-    drain_dsp_frames_into_asr, inject_preroll_snapshot_into_asr, open_live_asr_backend,
-    run_live_desktop_app, should_use_progressive_tail_finalize,
+    DesktopCommand, FocusMismatchRecovery, LiveAsrFlavor, LiveAsrProbe, LiveDesktopCoordinator,
+    POST_RELEASE_SILENCE_STOP_MS, POST_RELEASE_TAIL_GRACE_MS, RuntimeBackendStatus,
+    SharedAsrBackend, VocabMtimeStamp, WHOLE_UTTERANCE_WORD_LIMIT, WorkerEvent,
+    approved_model_root_for, build_hotword_hints, build_progressive_config,
+    capture_post_release_tail, clamp_preroll_ms, classify_focus_mismatch,
+    discover_coreml_parakeet_config, discover_models_dir, drain_dsp_frames_into_asr,
+    inject_preroll_snapshot_into_asr, open_live_asr_backend, open_live_asr_backend_for_model,
+    probe_live_asr_backend, run_live_desktop_app, should_use_progressive_tail_finalize,
 };
 pub use transcript_window::{
     MAX_FEED_ENTRIES, TranscriptEntry, TranscriptFeedModel, TranscriptWindow,

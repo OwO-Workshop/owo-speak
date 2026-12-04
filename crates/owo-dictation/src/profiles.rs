@@ -1,6 +1,6 @@
 //! Frontmost application classification, compact `STYLE:` headers, and deterministic post-rules.
 
-use owo_core::{AppContext, StylePreset, ToneProfile};
+use owo_core::{AppContext, StylePreset, StyleSettings, ToneProfile};
 use serde::{Deserialize, Serialize};
 
 /// Known terminal emulator bundle identifiers (unconditional newline stripping).
@@ -341,13 +341,60 @@ pub fn classify_from_context(ctx: &AppContext, signals: &ProfileSignals<'_>) -> 
     }
 }
 
+/// Work chat bundle identifiers routed to [`StyleSettings::work_chat`].
+const WORK_CHAT_BUNDLE_IDS: &[&str] = &["com.tinyspeck.slackmacgap", "com.microsoft.teams2"];
+
+/// Work chat web hostnames routed to [`StyleSettings::work_chat`].
+const WORK_CHAT_HOSTS: &[&str] = &["app.slack.com", "teams.microsoft.com"];
+
+/// Resolves the effective [`StylePreset`] for `(bundle_id, profile, browser_host)` from
+/// user-configured [`StyleSettings`]:
+/// 1. Explicit `per_app_overrides` match (case-insensitive bundle ID);
+/// 2. Email profiles -> `style.email`;
+/// 3. Work chat bundles/hosts -> `style.work_chat`, other chat -> `style.personal_chat`;
+/// 4. Everything else -> `style.default_preset`.
+#[must_use]
+pub fn resolve_style_preset(
+    style: &StyleSettings,
+    bundle_id: &str,
+    profile: AppProfile,
+    browser_host: Option<&str>,
+) -> StylePreset {
+    let trimmed = bundle_id.trim();
+    if let Some((_, &preset)) = style
+        .per_app_overrides
+        .iter()
+        .find(|(id, _)| id.trim().eq_ignore_ascii_case(trimmed))
+    {
+        return preset;
+    }
+    match profile {
+        AppProfile::EmailBody | AppProfile::EmailSubject => style.email,
+        AppProfile::Chat => {
+            let is_work = matches_bundle(trimmed, WORK_CHAT_BUNDLE_IDS)
+                || browser_host.is_some_and(|h| matches_host(normalize_host(h), WORK_CHAT_HOSTS));
+            if is_work {
+                style.work_chat
+            } else {
+                style.personal_chat
+            }
+        }
+        AppProfile::Terminal
+        | AppProfile::Search
+        | AppProfile::IdeCode
+        | AppProfile::NotesDocs
+        | AppProfile::AiPrompt
+        | AppProfile::Default => style.default_preset,
+    }
+}
+
 /// Applies a user-selected [`StylePreset`] on top of [`apply_post_rules`].
 #[must_use]
 pub fn apply_style_preset(preset: StylePreset, profile: AppProfile, text: &str) -> String {
     let base = apply_post_rules(profile, text);
     if matches!(
         profile,
-        AppProfile::Terminal | AppProfile::Search | AppProfile::IdeCode
+        AppProfile::Terminal | AppProfile::Search | AppProfile::IdeCode | AppProfile::EmailSubject
     ) || base.is_empty()
     {
         return base;
