@@ -193,8 +193,123 @@ private func runDictationTranscriber(
 }
 #endif
 
-/// Checks whether macOS 26 `DictationTranscriber` is supported on this OS and whether
-/// local assets for `localeCstr` are already installed (never downloads assets).
+private func make16kMonoBuffer(samples: [Float]) -> AVAudioPCMBuffer? {
+    guard let sourceFormat = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: 16_000.0,
+        channels: 1,
+        interleaved: false
+    ) else {
+        return nil
+    }
+    guard let frameCapacity = AVAudioFrameCount(exactly: samples.count),
+          let pcmBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: frameCapacity)
+    else {
+        return nil
+    }
+    pcmBuffer.frameLength = frameCapacity
+    guard let channelData = pcmBuffer.floatChannelData else {
+        return nil
+    }
+    samples.withUnsafeBufferPointer { src in
+        if let base = src.baseAddress {
+            channelData[0].update(from: base, count: samples.count)
+        }
+    }
+    return pcmBuffer
+}
+
+/// Strict on-device `SFSpeechRecognizer` fallback for macOS 15 Sequoia (and macOS 26 when
+/// `DictationTranscriber` assets aren't installed). Enforces `supportsOnDeviceRecognition == true`
+/// and `requiresOnDeviceRecognition = true` so audio NEVER leaves the Mac.
+private func isLegacyOnDeviceAvailable(localeId: String) -> Bool {
+    guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)) else {
+        return false
+    }
+    return recognizer.supportsOnDeviceRecognition
+}
+
+private func runLegacyOnDeviceSpeechRecognizer(
+    localeId: String,
+    samples: [Float],
+    contextualTerms: [String]
+) -> (Int32, String, String) {
+    guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)) else {
+        return (kSpeechAssetMissing, "", "SFSpeechRecognizer unavailable for locale \(localeId)")
+    }
+    guard recognizer.supportsOnDeviceRecognition else {
+        return (
+            kSpeechAssetMissing,
+            "",
+            "on-device SFSpeechRecognizer is not available locally for locale \(localeId)"
+        )
+    }
+
+    var authStatus = SFSpeechRecognizer.authorizationStatus()
+    if authStatus == .notDetermined {
+        let authSem = DispatchSemaphore(value: 0)
+        let authBox = BoxedResult<SFSpeechRecognizerAuthorizationStatus>(.notDetermined)
+        SFSpeechRecognizer.requestAuthorization { status in
+            authBox.set(status)
+            authSem.signal()
+        }
+        let _ = authSem.wait(timeout: .now() + .seconds(15))
+        authStatus = authBox.get()
+    }
+    guard authStatus == .authorized else {
+        return (
+            kSpeechAssetMissing,
+            "",
+            "macOS Speech Recognition permission not granted (grant in System Settings -> Privacy & Security -> Speech Recognition)"
+        )
+    }
+
+    guard let pcmBuffer = make16kMonoBuffer(samples: samples) else {
+        return (kSpeechInvalidArg, "", "failed to allocate 16 kHz mono AVAudioPCMBuffer")
+    }
+
+    let request = SFSpeechAudioBufferRecognitionRequest()
+    request.requiresOnDeviceRecognition = true
+    request.shouldReportPartialResults = false
+    request.addsPunctuation = true
+    if contextualTerms.isEmpty == false {
+        request.contextualStrings = Array(contextualTerms.prefix(kMaxContextualStrings))
+    }
+    request.append(pcmBuffer)
+    request.endAudio()
+
+    let doneSem = DispatchSemaphore(value: 0)
+    let outcomeBox = BoxedResult<(Int32, String, String)>((kSpeechInferenceFailed, "", "speech recognition timed out"))
+    let finishedBox = BoxedResult<Bool>(false)
+
+    let task = recognizer.recognitionTask(with: request) { result, error in
+        if finishedBox.get() {
+            return
+        }
+        if let error {
+            finishedBox.set(true)
+            outcomeBox.set((kSpeechInferenceFailed, "", "on-device SFSpeechRecognizer failed: \(error.localizedDescription)"))
+            doneSem.signal()
+            return
+        }
+        if let result, result.isFinal {
+            finishedBox.set(true)
+            let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+            outcomeBox.set((kSpeechOk, text, ""))
+            doneSem.signal()
+        }
+    }
+
+    let waitResult = doneSem.wait(timeout: .now() + .seconds(12))
+    if waitResult == .timedOut {
+        finishedBox.set(true)
+        task.cancel()
+    }
+    return outcomeBox.get()
+}
+
+/// Checks whether on-device Apple Speech (`DictationTranscriber` on macOS 26+ or strict on-device
+/// `SFSpeechRecognizer` on macOS 15+) is available for `localeCstr` (never downloads assets).
 @_cdecl("owo_apple_speech_is_available")
 public func owo_apple_speech_is_available(localeCstr: UnsafePointer<CChar>?) -> Int32 {
     guard let localeCstr else { return kSpeechInvalidArg }
@@ -210,17 +325,17 @@ public func owo_apple_speech_is_available(localeCstr: UnsafePointer<CChar>?) -> 
             semaphore.signal()
         }
         semaphore.wait()
-        return statusBox.get()
+        if statusBox.get() == kSpeechOk {
+            return kSpeechOk
+        }
     }
-    return kSpeechOsUnsupported
-    #else
-    let _ = localeId
-    return kSpeechOsUnsupported
     #endif
+
+    return isLegacyOnDeviceAvailable(localeId: localeId) ? kSpeechOk : kSpeechAssetMissing
 }
 
-/// Transcribes a validated 16 kHz mono PCM segment via macOS 26 `DictationTranscriber`
-/// with `AnalysisContext.contextualStrings[.general]` (capped at 100 terms).
+/// Transcribes a validated 16 kHz mono PCM segment via macOS 26 `DictationTranscriber` or
+/// macOS 15+ strict on-device `SFSpeechRecognizer` (`requiresOnDeviceRecognition = true`).
 @_cdecl("owo_apple_speech_transcribe")
 public func owo_apple_speech_transcribe(
     localeCstr: UnsafePointer<CChar>?,
@@ -261,9 +376,10 @@ public func owo_apple_speech_transcribe(
         }
     }
 
+    let samples = Array(UnsafeBufferPointer(start: samplesPtr, count: sampleCount))
+
     #if OWO_MACOS26_SPEECH_SDK
     if #available(macOS 26.0, *) {
-        let samples = Array(UnsafeBufferPointer(start: samplesPtr, count: sampleCount))
         let semaphore = DispatchSemaphore(value: 0)
         let outcomeBox = BoxedResult<(Int32, String, String)>((kSpeechInferenceFailed, "", ""))
         let capturedTerms = terms
@@ -282,25 +398,24 @@ public func owo_apple_speech_transcribe(
             outTextLen.pointee = writeUtf8(text, buffer: outTextBuf, capacity: outTextCap)
             return kSpeechOk
         }
-        outTextLen.pointee = 0
-        let _ = writeUtf8(errMsg, buffer: errBuf, capacity: errBufLen)
-        return status
+        if status != kSpeechAssetMissing {
+            outTextLen.pointee = 0
+            let _ = writeUtf8(errMsg, buffer: errBuf, capacity: errBufLen)
+            return status
+        }
     }
-    let _ = writeUtf8(
-        "apple-speech-macos26 requires macOS 26.0 or newer",
-        buffer: errBuf,
-        capacity: errBufLen
-    )
-    outTextLen.pointee = 0
-    return kSpeechOsUnsupported
-    #else
-    let _ = (localeId, samplesPtr, sampleCount, terms)
-    let _ = writeUtf8(
-        "apple-speech-macos26 compiled against macOS < 26 SDK; backend unavailable",
-        buffer: errBuf,
-        capacity: errBufLen
-    )
-    outTextLen.pointee = 0
-    return kSpeechOsUnsupported
     #endif
+
+    let (status, text, errMsg) = runLegacyOnDeviceSpeechRecognizer(
+        localeId: localeId,
+        samples: samples,
+        contextualTerms: terms
+    )
+    if status == kSpeechOk {
+        outTextLen.pointee = writeUtf8(text, buffer: outTextBuf, capacity: outTextCap)
+        return kSpeechOk
+    }
+    outTextLen.pointee = 0
+    let _ = writeUtf8(errMsg, buffer: errBuf, capacity: errBufLen)
+    return status
 }

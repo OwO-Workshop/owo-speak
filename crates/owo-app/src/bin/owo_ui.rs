@@ -9,6 +9,7 @@ compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exc
 
 use std::process::ExitCode;
 
+use owo_app::live_app::run_live_desktop_app;
 use owo_app::ui_host::{UiHostConfig, UiHostController};
 use owo_core::disable_core_dumps;
 
@@ -16,15 +17,14 @@ fn main() -> ExitCode {
     let _ = disable_core_dumps();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let controller = match UiHostController::initialize(UiHostConfig::default()) {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("owo-ui initialization failed: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     if args.iter().any(|arg| arg == "--smoke-check") {
+        let controller = match UiHostController::initialize(UiHostConfig::default()) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("owo-ui initialization failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
         let report = controller.smoke_report();
         println!(
             "{{\"binary\":\"owo-ui\",\"core_dumps_disabled\":{},\"shmem_ring_bytes\":{},\"status_title\":\"{}\",\"menu_items\":{},\"hud_state\":\"{}\"}}",
@@ -38,10 +38,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Attempt XPC handshake when launched inside `OwO Speak.app`; exit cleanly if headless.
-    if let Err(err) = controller.connect_and_ping_xpc() {
-        eprintln!("owo-ui: XPC core service handshake note: {err}");
+    if let Err(err) = run_live_desktop_app(UiHostConfig::default()) {
+        eprintln!("owo-ui live runloop exited with error: {err}");
+        return ExitCode::FAILURE;
     }
-    controller.stop_audio_session();
     ExitCode::SUCCESS
 }

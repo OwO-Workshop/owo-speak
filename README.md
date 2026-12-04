@@ -6,7 +6,7 @@ Part of [**The OwO Line**](https://github.com/OwO-Workshop/owo-spec) by [`constd
 
 ## What It Does
 
-- **Wispr-Style Local Dictation:** Hold `Fn` (push-to-talk) or double-tap `Fn` (hands-free toggle). Speaks through a sleek floating `#101113` non-activating **OwO Pill** (`×` cancel · 120 Hz `o w o` waveform · `✓` commit) and pastes polished text at your cursor in ~150–275 ms — zero cloud uploads.
+- **Wispr-Style Local Dictation:** Hold `Cmd+O` (push-to-talk) or double-tap `Cmd+O` (hands-free toggle) during live side-by-side testing — or switch to `Fn` / `Right-Option` via `OWO_SPEAK_TRIGGER=fn|right-option|cmd-o`. Speaks through a sleek floating `#101113` non-activating **OwO Pill** (`×` cancel · 120 Hz `o w o` waveform · `✓` commit) and pastes polished text at your cursor in ~150–275 ms — zero cloud uploads.
 - **Smart Local Cleanup (No Chatbot Drift):** Strips fillers (`um`/`uh`), resolves mid-sentence self-corrections (*"meet at 3, wait no 4:30"*), formats lists/numbers/dates, respects your personal dictionary and voice snippets, and adapts to the active app — guarded by a 7-layer anti-chatbot & prompt-injection defense.
 - **Raw Meeting Transcription (No Summaries):** Start/stop a meeting to capture both local microphone (`Me`) and remote system audio (`Others`) via native macOS **Core Audio Process Taps** (zero Screen Recording permission, zero virtual audio drivers) into clean, timestamped local transcripts.
 - **Three-Fabric Apple Silicon Architecture:** CPU (`objc2-core-audio` AUHAL + `vDSP` + `earshot` VAD) + Apple Neural Engine (CoreML Parakeet TDT 0.6B + 110M CTC spotter) + Metal GPU (`Qwen3` cleanup + Prompt Lookup Decoding).

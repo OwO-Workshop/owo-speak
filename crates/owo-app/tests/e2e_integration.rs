@@ -505,3 +505,181 @@ fn e2e_doctor_models_meeting_lifecycle_and_ui_host_smoke() -> TestResult {
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
+
+#[test]
+fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_app::{DesktopCommand, LiveDesktopCoordinator, WorkerEvent, parse_trigger_key};
+    use owo_macos::{
+        AccessibilityStatus, AudioCaptureTccStatus, HotkeyConfig, HotkeySummary, HudAction,
+        HudState, KVK_ANSI_O, KVK_FUNCTION, MenuBarAction, MenuBarPaths, ModifierFlags,
+        RawTapEvent, TriggerKey,
+    };
+
+    assert_eq!(parse_trigger_key("fn"), Some(TriggerKey::Fn));
+    assert_eq!(
+        parse_trigger_key("right-option"),
+        Some(TriggerKey::RightOption)
+    );
+    assert_eq!(parse_trigger_key("cmd-o"), Some(TriggerKey::CommandO));
+    assert_eq!(parse_trigger_key("unknown"), None);
+
+    let paths = MenuBarPaths {
+        transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
+        snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
+        dictionary_path: PathBuf::from("/nonexistent/dictionary.toml"),
+        control_socket_path: PathBuf::from("/nonexistent/control.sock"),
+    };
+
+    let cmd_o_cfg = UiHostConfig {
+        hotkey: HotkeyConfig {
+            trigger: TriggerKey::CommandO,
+            ..HotkeyConfig::default()
+        },
+        ..UiHostConfig::default()
+    };
+    let mut coord = LiveDesktopCoordinator::new(
+        &cmd_o_cfg,
+        paths.clone(),
+        PathBuf::from("/nonexistent/speak.toml"),
+        false,
+        AccessibilityStatus::NotTrusted,
+    )?;
+    assert!(!coord.is_tap_armed());
+    assert_eq!(coord.trigger_key(), TriggerKey::CommandO);
+    assert_eq!(coord.menu_state().hotkey, HotkeySummary::CommandO);
+    assert_eq!(coord.hud_state(), HudState::Hidden);
+
+    // Tick after 2s retries arming the event tap when Accessibility isn't granted yet.
+    let retry_cmds = coord.on_tick(2_500_000_000);
+    assert!(retry_cmds.contains(&DesktopCommand::RetryEventTap));
+    assert!(coord.set_tap_status(true, AccessibilityStatus::Trusted));
+    assert!(coord.is_tap_armed());
+
+    // Hold Cmd+O (>250ms) -> Listening -> release -> Processing -> WorkerEvent::DictationCommitted -> Committed.
+    let press_cmds = coord.on_tap_event(RawTapEvent::KeyDown {
+        keycode: KVK_ANSI_O,
+        flags: ModifierFlags::COMMAND,
+        timestamp_ns: 3_000_000_000,
+    });
+    assert!(press_cmds.contains(&DesktopCommand::StartDictation {
+        session_id: 1,
+        command_mode: false,
+    }));
+    assert_eq!(coord.hud_state(), HudState::Listening);
+
+    let release_cmds = coord.on_tap_event(RawTapEvent::KeyUp {
+        keycode: KVK_ANSI_O,
+        flags: ModifierFlags::COMMAND,
+        timestamp_ns: 3_500_000_000,
+    });
+    assert!(release_cmds.contains(&DesktopCommand::CommitDictation { session_id: 1 }));
+    assert_eq!(coord.hud_state(), HudState::Processing);
+
+    let done_cmds = coord.on_worker_event(
+        WorkerEvent::DictationCommitted {
+            session_id: 1,
+            record_id: Some("dictation-42".to_owned()),
+        },
+        3_700_000_000,
+    );
+    assert!(done_cmds.contains(&DesktopCommand::SyncUi));
+    assert_eq!(coord.hud_state(), HudState::Committed);
+    assert_eq!(coord.last_transcript_id(), Some("dictation-42"));
+
+    // Verify Fn trigger config still operates identically when OWO_SPEAK_TRIGGER=fn is selected.
+    let fn_cfg = UiHostConfig {
+        hotkey: HotkeyConfig {
+            trigger: TriggerKey::Fn,
+            ..HotkeyConfig::default()
+        },
+        ..UiHostConfig::default()
+    };
+    let mut fn_coord = LiveDesktopCoordinator::new(
+        &fn_cfg,
+        paths,
+        PathBuf::from("/nonexistent/speak.toml"),
+        true,
+        AccessibilityStatus::Trusted,
+    )?;
+    assert_eq!(fn_coord.menu_state().hotkey, HotkeySummary::HoldFn);
+    let fn_press = fn_coord.on_tap_event(RawTapEvent::FlagsChanged {
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::SECONDARY_FN,
+        timestamp_ns: 1_000_000_000,
+    });
+    assert!(fn_press.contains(&DesktopCommand::StartDictation {
+        session_id: 1,
+        command_mode: false,
+    }));
+
+    // Double-tap Cmd+O: stale abort from tap 1 must NOT clobber active tap 2 hands-free session.
+    let tap1_down = coord.on_tap_event(RawTapEvent::KeyDown {
+        keycode: KVK_ANSI_O,
+        flags: ModifierFlags::COMMAND,
+        timestamp_ns: 4_000_000_000,
+    });
+    assert!(tap1_down.contains(&DesktopCommand::StartDictation {
+        session_id: 2,
+        command_mode: false,
+    }));
+    let tap1_up = coord.on_tap_event(RawTapEvent::KeyUp {
+        keycode: KVK_ANSI_O,
+        flags: ModifierFlags::COMMAND,
+        timestamp_ns: 4_060_000_000,
+    });
+    assert!(tap1_up.contains(&DesktopCommand::CancelDictation { session_id: 2 }));
+    let tap2_down = coord.on_tap_event(RawTapEvent::KeyDown {
+        keycode: KVK_ANSI_O,
+        flags: ModifierFlags::COMMAND,
+        timestamp_ns: 4_160_000_000,
+    });
+    assert!(tap2_down.contains(&DesktopCommand::StartDictation {
+        session_id: 3,
+        command_mode: false,
+    }));
+    let _ = coord.on_tap_event(RawTapEvent::KeyUp {
+        keycode: KVK_ANSI_O,
+        flags: ModifierFlags::COMMAND,
+        timestamp_ns: 4_220_000_000,
+    });
+    let stale_abort = coord.on_worker_event(
+        WorkerEvent::DictationAborted {
+            session_id: 2,
+            reason: "stale".to_owned(),
+        },
+        4_230_000_000,
+    );
+    assert!(stale_abort.is_empty());
+    assert_eq!(coord.hud_state(), HudState::Listening);
+
+    // Pill cancel button (`×`) cancels active hands-free session 3 cleanly.
+    let cancel_cmds = coord.on_hud_action(HudAction::Cancel, 5_200_000_000);
+    assert!(cancel_cmds.contains(&DesktopCommand::CancelDictation { session_id: 3 }));
+    assert_eq!(coord.hud_state(), HudState::Hidden);
+
+    // Menu Bar Meeting Mode start -> timer advances -> silent-zero alert -> stop.
+    let mtg_start = coord.on_menu_action(MenuBarAction::StartMeeting, 10_000_000_000);
+    assert!(mtg_start.contains(&DesktopCommand::StartMeeting));
+    assert_eq!(coord.hud_state(), HudState::MeetingRecording);
+    let tick_mtg = coord.on_tick(15_000_000_000);
+    assert!(tick_mtg.contains(&DesktopCommand::SyncUi));
+    assert_eq!(coord.menu_state().meeting.elapsed_secs, 5);
+
+    let _ = coord.on_worker_event(WorkerEvent::MeetingAudioCaptureDenied, 16_000_000_000);
+    assert_eq!(
+        coord.menu_state().permissions.audio_capture,
+        AudioCaptureTccStatus::SilentZeroDetected
+    );
+    let mtg_stop = coord.on_menu_action(MenuBarAction::StopMeeting, 17_000_000_000);
+    assert!(mtg_stop.contains(&DesktopCommand::StopMeeting));
+    assert!(!coord.menu_state().meeting.active);
+
+    // Quit emits DesktopCommand::Quit.
+    assert_eq!(
+        coord.on_menu_action(MenuBarAction::Quit, 18_000_000_000),
+        vec![DesktopCommand::Quit]
+    );
+
+    Ok(())
+}

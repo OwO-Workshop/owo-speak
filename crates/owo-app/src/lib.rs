@@ -9,6 +9,8 @@ pub mod cli;
 pub mod commands;
 /// Typed errors for `owo-app`.
 pub mod error;
+/// Live persistent AppKit `NSApplication` desktop runloop and coordinator for `OwO Speak.app`.
+pub mod live_app;
 /// Thin non-sandboxed, zero-network macOS GUI host (`owo-ui`).
 pub mod ui_host;
 /// Bounded RIFF/WAVE reader & writer for headless audio dictation and meeting fixtures.
@@ -21,5 +23,11 @@ pub use commands::{
     start_opt_in_control_socket,
 };
 pub use error::{AppError, AppResult};
-pub use ui_host::{UiHostConfig, UiHostController, UiSmokeReport};
+pub use live_app::{
+    DesktopCommand, LiveAsrFlavor, LiveDesktopCoordinator, WorkerEvent, discover_models_dir,
+    open_live_asr_backend, run_live_desktop_app,
+};
+pub use ui_host::{
+    UiHostConfig, UiHostController, UiSmokeReport, parse_trigger_key, resolve_trigger_from_env,
+};
 pub use wav::{DecodedWav, MAX_WAV_BYTES, decode_wav_bytes, encode_wav_pcm16, read_wav_mono_f32};

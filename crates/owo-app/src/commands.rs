@@ -270,7 +270,7 @@ pub fn start_opt_in_control_socket<K: KeyProvider + Send + Sync + 'static>(
     Ok(server.map(ControlSocketServer::spawn).transpose()?)
 }
 
-fn build_dictation_pipeline<K: KeyProvider>(
+pub(crate) fn build_dictation_pipeline<K: KeyProvider>(
     paths: &AppPaths,
     key_provider: &K,
 ) -> AppResult<DictationPipeline> {

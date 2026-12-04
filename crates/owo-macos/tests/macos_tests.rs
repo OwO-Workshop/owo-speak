@@ -16,8 +16,8 @@ use owo_macos::context::{
 use owo_macos::error::{ContextAbort, FnConflictStatus, MacOsResult};
 use owo_macos::hotkey::{
     DEFAULT_DOUBLE_TAP_WINDOW_NS, DEFAULT_HOLD_THRESHOLD_NS, HotkeyAction, HotkeyConfig,
-    HotkeyState, HotkeyStateMachine, KVK_ESCAPE, KVK_FUNCTION, KVK_RIGHT_OPTION, ModifierFlags,
-    RawTapEvent, TapDisableReason, TriggerKey,
+    HotkeyState, HotkeyStateMachine, KVK_ANSI_O, KVK_ESCAPE, KVK_FUNCTION, KVK_RIGHT_OPTION,
+    ModifierFlags, RawTapEvent, TapDisableReason, TriggerKey, is_command_o_modifiers,
 };
 use owo_macos::injection::{
     DEFAULT_RESTORE_DELAY_MS, DirectAxBackend, DirectAxOutcome, FocusProbeBackend, InjectionConfig,
@@ -305,6 +305,195 @@ fn right_option_fallback_supports_hold_and_ignores_fn() -> MacOsResult<()> {
         }),
         vec![HotkeyAction::CommitDictation {
             timestamp_ns: 400 * MS
+        }]
+    );
+    assert_eq!(sm.state(), HotkeyState::Idle);
+    Ok(())
+}
+
+#[test]
+fn cmd_o_supports_hold_with_key_repeats_double_tap_hands_free_and_escape_cancel() -> MacOsResult<()>
+{
+    let mut sm = HotkeyStateMachine::new(HotkeyConfig {
+        trigger: TriggerKey::CommandO,
+        ..HotkeyConfig::default()
+    })?;
+
+    // Plain `o` and `Cmd+Shift+O` are ignored completely.
+    assert!(!is_command_o_modifiers(ModifierFlags::empty()));
+    assert!(!is_command_o_modifiers(
+        ModifierFlags::COMMAND.union(ModifierFlags::SHIFT)
+    ));
+    assert!(is_command_o_modifiers(ModifierFlags::COMMAND));
+    assert!(
+        sm.handle_event(RawTapEvent::KeyDown {
+            timestamp_ns: 10 * MS,
+            keycode: KVK_ANSI_O,
+            flags: ModifierFlags::COMMAND.union(ModifierFlags::SHIFT),
+        })
+        .is_empty()
+    );
+    assert_eq!(sm.state(), HotkeyState::Idle);
+
+    // Hold Cmd+O past threshold with macOS key-repeats ignored, then release O to commit.
+    assert_eq!(
+        sm.handle_event(RawTapEvent::KeyDown {
+            timestamp_ns: 100 * MS,
+            keycode: KVK_ANSI_O,
+            flags: ModifierFlags::COMMAND,
+        }),
+        vec![HotkeyAction::CaptureStart {
+            timestamp_ns: 100 * MS
+        }]
+    );
+    assert!(
+        sm.handle_event(RawTapEvent::KeyDown {
+            timestamp_ns: 220 * MS,
+            keycode: KVK_ANSI_O,
+            flags: ModifierFlags::COMMAND,
+        })
+        .is_empty()
+    );
+    assert!(
+        sm.handle_event(RawTapEvent::Tick {
+            timestamp_ns: 100 * MS + DEFAULT_HOLD_THRESHOLD_NS,
+        })
+        .is_empty()
+    );
+    assert_eq!(sm.state(), HotkeyState::HoldingPushToTalk);
+    assert_eq!(
+        sm.handle_event(RawTapEvent::KeyUp {
+            timestamp_ns: 450 * MS,
+            keycode: KVK_ANSI_O,
+            flags: ModifierFlags::COMMAND,
+        }),
+        vec![HotkeyAction::CommitDictation {
+            timestamp_ns: 450 * MS
+        }]
+    );
+    assert_eq!(sm.state(), HotkeyState::Idle);
+
+    // Holding Cmd+O and releasing Cmd before O also commits cleanly; subsequent KeyUp is ignored.
+    assert_eq!(
+        sm.handle_event(RawTapEvent::KeyDown {
+            timestamp_ns: 1_000 * MS,
+            keycode: KVK_ANSI_O,
+            flags: ModifierFlags::COMMAND,
+        }),
+        vec![HotkeyAction::CaptureStart {
+            timestamp_ns: 1_000 * MS
+        }]
+    );
+    assert_eq!(
+        sm.handle_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 1_350 * MS,
+            keycode: 55,
+            flags: ModifierFlags::empty(),
+        }),
+        vec![HotkeyAction::CommitDictation {
+            timestamp_ns: 1_350 * MS
+        }]
+    );
+    assert!(
+        sm.handle_event(RawTapEvent::KeyUp {
+            timestamp_ns: 1_380 * MS,
+            keycode: KVK_ANSI_O,
+            flags: ModifierFlags::empty(),
+        })
+        .is_empty()
+    );
+    assert_eq!(sm.state(), HotkeyState::Idle);
+
+    // Double-tap Cmd+O enters HandsFreeActive; releasing Cmd afterwards stays HandsFreeActive;
+    // third Cmd+O tap commits.
+    assert_eq!(
+        sm.handle_event(RawTapEvent::KeyDown {
+            timestamp_ns: 2_000 * MS,
+            keycode: KVK_ANSI_O,
+            flags: ModifierFlags::COMMAND,
+        }),
+        vec![HotkeyAction::CaptureStart {
+            timestamp_ns: 2_000 * MS
+        }]
+    );
+    assert_eq!(
+        sm.handle_event(RawTapEvent::KeyUp {
+            timestamp_ns: 2_070 * MS,
+            keycode: KVK_ANSI_O,
+            flags: ModifierFlags::COMMAND,
+        }),
+        vec![HotkeyAction::CancelDictation {
+            timestamp_ns: 2_070 * MS
+        }]
+    );
+    assert_eq!(
+        sm.handle_event(RawTapEvent::KeyDown {
+            timestamp_ns: 2_180 * MS,
+            keycode: KVK_ANSI_O,
+            flags: ModifierFlags::COMMAND,
+        }),
+        vec![HotkeyAction::CaptureStart {
+            timestamp_ns: 2_180 * MS
+        }]
+    );
+    assert_eq!(
+        sm.handle_event(RawTapEvent::KeyUp {
+            timestamp_ns: 2_250 * MS,
+            keycode: KVK_ANSI_O,
+            flags: ModifierFlags::COMMAND,
+        }),
+        vec![HotkeyAction::EnterHandsFree {
+            timestamp_ns: 2_250 * MS
+        }]
+    );
+    assert_eq!(sm.state(), HotkeyState::HandsFreeActive);
+
+    // Releasing Command after double-tap keeps HandsFreeActive running.
+    assert!(
+        sm.handle_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 2_280 * MS,
+            keycode: 55,
+            flags: ModifierFlags::empty(),
+        })
+        .is_empty()
+    );
+    assert_eq!(sm.state(), HotkeyState::HandsFreeActive);
+
+    // Third Cmd+O tap commits hands-free dictation.
+    assert!(
+        sm.handle_event(RawTapEvent::KeyDown {
+            timestamp_ns: 4_000 * MS,
+            keycode: KVK_ANSI_O,
+            flags: ModifierFlags::COMMAND,
+        })
+        .is_empty()
+    );
+    assert_eq!(
+        sm.handle_event(RawTapEvent::KeyUp {
+            timestamp_ns: 4_060 * MS,
+            keycode: KVK_ANSI_O,
+            flags: ModifierFlags::COMMAND,
+        }),
+        vec![HotkeyAction::CommitDictation {
+            timestamp_ns: 4_060 * MS
+        }]
+    );
+    assert_eq!(sm.state(), HotkeyState::Idle);
+
+    // Escape cancels active Cmd+O dictation cleanly.
+    sm.handle_event(RawTapEvent::KeyDown {
+        timestamp_ns: 5_000 * MS,
+        keycode: KVK_ANSI_O,
+        flags: ModifierFlags::COMMAND,
+    });
+    assert_eq!(
+        sm.handle_event(RawTapEvent::KeyDown {
+            timestamp_ns: 5_050 * MS,
+            keycode: KVK_ESCAPE,
+            flags: ModifierFlags::empty(),
+        }),
+        vec![HotkeyAction::CancelDictation {
+            timestamp_ns: 5_050 * MS
         }]
     );
     assert_eq!(sm.state(), HotkeyState::Idle);

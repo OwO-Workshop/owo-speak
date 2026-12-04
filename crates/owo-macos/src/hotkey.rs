@@ -9,6 +9,8 @@ use crate::error::{MacOsError, MacOsResult};
 pub const KVK_FUNCTION: u16 = 63;
 /// macOS virtual keycode for Right Option (`kVK_RightOption = 61` / `0x3D`).
 pub const KVK_RIGHT_OPTION: u16 = 61;
+/// macOS virtual keycode for ANSI `O` (`kVK_ANSI_O = 31` / `0x1F`) used by `Cmd+O`.
+pub const KVK_ANSI_O: u16 = 31;
 /// macOS virtual keycode for Escape (`kVK_Escape = 53` / `0x35`).
 pub const KVK_ESCAPE: u16 = 53;
 /// Default hold threshold separating a push-to-talk hold from a quick tap (`250 ms`).
@@ -84,6 +86,8 @@ pub enum TriggerKey {
     Fn,
     /// Third-party / mechanical keyboard fallback (`kVK_RightOption = 61`, `MaskAlternate`).
     RightOption,
+    /// `Cmd+O` chord (`kVK_ANSI_O = 31` + `MaskCommand`, swallowed by `CGEventTap`).
+    CommandO,
 }
 
 impl TriggerKey {
@@ -92,6 +96,7 @@ impl TriggerKey {
         match self {
             Self::Fn => KVK_FUNCTION,
             Self::RightOption => KVK_RIGHT_OPTION,
+            Self::CommandO => KVK_ANSI_O,
         }
     }
 
@@ -100,8 +105,17 @@ impl TriggerKey {
         match self {
             Self::Fn => ModifierFlags::SECONDARY_FN,
             Self::RightOption => ModifierFlags::ALTERNATE,
+            Self::CommandO => ModifierFlags::COMMAND,
         }
     }
+}
+
+/// Returns `true` when `flags` carries `Command` without `Shift`, `Control`, or `Option`.
+pub const fn is_command_o_modifiers(flags: ModifierFlags) -> bool {
+    flags.contains(ModifierFlags::COMMAND)
+        && !flags.contains(ModifierFlags::SHIFT)
+        && !flags.contains(ModifierFlags::CONTROL)
+        && !flags.contains(ModifierFlags::ALTERNATE)
 }
 
 /// Configuration for [`HotkeyStateMachine`].
@@ -193,7 +207,7 @@ pub enum RawTapEvent {
         /// Current modifier mask.
         flags: ModifierFlags,
     },
-    /// Key press (`kCGEventKeyDown` — only forwarded for `Escape` to avoid keylogging).
+    /// Key press (`kCGEventKeyDown` — only forwarded for `Escape` and, when active, `Cmd+O`).
     KeyDown {
         /// Monotonic timestamp in nanoseconds.
         timestamp_ns: u64,
@@ -279,6 +293,7 @@ pub struct HotkeyStateMachine {
     last_short_tap_release_ns: Option<u64>,
     second_tap_candidate: bool,
     hands_free_stop_pressed: bool,
+    cmd_o_held: bool,
 }
 
 impl HotkeyStateMachine {
@@ -292,6 +307,7 @@ impl HotkeyStateMachine {
             last_short_tap_release_ns: None,
             second_tap_candidate: false,
             hands_free_stop_pressed: false,
+            cmd_o_held: false,
         })
     }
 
@@ -327,9 +343,13 @@ impl HotkeyStateMachine {
             RawTapEvent::KeyDown {
                 timestamp_ns,
                 keycode,
+                flags,
+            } => self.handle_key_down(timestamp_ns, keycode, flags),
+            RawTapEvent::KeyUp {
+                timestamp_ns,
+                keycode,
                 ..
-            } => self.handle_key_down(timestamp_ns, keycode),
-            RawTapEvent::KeyUp { .. } => Vec::new(),
+            } => self.handle_key_up(timestamp_ns, keycode),
             RawTapEvent::FlagsChanged {
                 timestamp_ns,
                 keycode,
@@ -348,15 +368,38 @@ impl HotkeyStateMachine {
         }
     }
 
-    fn handle_key_down(&mut self, timestamp_ns: u64, keycode: u16) -> Vec<HotkeyAction> {
-        if keycode != KVK_ESCAPE {
-            return Vec::new();
+    fn handle_key_down(
+        &mut self,
+        timestamp_ns: u64,
+        keycode: u16,
+        flags: ModifierFlags,
+    ) -> Vec<HotkeyAction> {
+        if keycode == KVK_ESCAPE {
+            if self.state == HotkeyState::Idle {
+                return Vec::new();
+            }
+            self.reset_to_idle();
+            return vec![HotkeyAction::CancelDictation { timestamp_ns }];
         }
-        if self.state == HotkeyState::Idle {
-            return Vec::new();
+        if self.config.trigger == TriggerKey::CommandO
+            && keycode == KVK_ANSI_O
+            && is_command_o_modifiers(flags)
+        {
+            if self.cmd_o_held {
+                return Vec::new();
+            }
+            self.cmd_o_held = true;
+            return self.handle_trigger_press(timestamp_ns, false);
         }
-        self.reset_to_idle();
-        vec![HotkeyAction::CancelDictation { timestamp_ns }]
+        Vec::new()
+    }
+
+    fn handle_key_up(&mut self, timestamp_ns: u64, keycode: u16) -> Vec<HotkeyAction> {
+        if self.config.trigger == TriggerKey::CommandO && keycode == KVK_ANSI_O && self.cmd_o_held {
+            self.cmd_o_held = false;
+            return self.handle_trigger_release(timestamp_ns);
+        }
+        Vec::new()
     }
 
     fn handle_flags_changed(
@@ -365,6 +408,14 @@ impl HotkeyStateMachine {
         keycode: u16,
         flags: ModifierFlags,
     ) -> Vec<HotkeyAction> {
+        if self.config.trigger == TriggerKey::CommandO {
+            if self.cmd_o_held && !flags.contains(ModifierFlags::COMMAND) {
+                self.cmd_o_held = false;
+                return self.handle_trigger_release(timestamp_ns);
+            }
+            return Vec::new();
+        }
+
         let trigger_flag = self.config.trigger.flag();
         let trigger_keycode = self.config.trigger.keycode();
         let trigger_down = flags.contains(trigger_flag);
@@ -378,6 +429,48 @@ impl HotkeyStateMachine {
                 if !is_trigger_key || !trigger_down {
                     return Vec::new();
                 }
+                self.handle_trigger_press(timestamp_ns, is_fn_cmd_chord)
+            }
+
+            HotkeyState::PendingTapOrHold => {
+                if is_fn_cmd_chord {
+                    self.state = HotkeyState::CommandModeActive;
+                    self.second_tap_candidate = false;
+                    self.last_short_tap_release_ns = None;
+                    return vec![HotkeyAction::StartCommandMode { timestamp_ns }];
+                }
+                if trigger_down {
+                    return Vec::new();
+                }
+                self.handle_trigger_release(timestamp_ns)
+            }
+
+            HotkeyState::HoldingPushToTalk | HotkeyState::CommandModeActive => {
+                if !trigger_down {
+                    return self.handle_trigger_release(timestamp_ns);
+                }
+                Vec::new()
+            }
+
+            HotkeyState::HandsFreeActive => {
+                if is_trigger_key && trigger_down {
+                    return self.handle_trigger_press(timestamp_ns, false);
+                }
+                if self.hands_free_stop_pressed && !trigger_down {
+                    return self.handle_trigger_release(timestamp_ns);
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn handle_trigger_press(
+        &mut self,
+        timestamp_ns: u64,
+        is_fn_cmd_chord: bool,
+    ) -> Vec<HotkeyAction> {
+        match self.state {
+            HotkeyState::Idle => {
                 if is_fn_cmd_chord {
                     self.state = HotkeyState::CommandModeActive;
                     self.press_started_ns = Some(timestamp_ns);
@@ -395,19 +488,20 @@ impl HotkeyStateMachine {
                 self.second_tap_candidate = within_double_tap;
                 vec![HotkeyAction::CaptureStart { timestamp_ns }]
             }
+            HotkeyState::HandsFreeActive => {
+                self.hands_free_stop_pressed = true;
+                Vec::new()
+            }
+            HotkeyState::PendingTapOrHold
+            | HotkeyState::HoldingPushToTalk
+            | HotkeyState::CommandModeActive => Vec::new(),
+        }
+    }
 
+    fn handle_trigger_release(&mut self, timestamp_ns: u64) -> Vec<HotkeyAction> {
+        match self.state {
+            HotkeyState::Idle => Vec::new(),
             HotkeyState::PendingTapOrHold => {
-                if is_fn_cmd_chord {
-                    self.state = HotkeyState::CommandModeActive;
-                    self.second_tap_candidate = false;
-                    self.last_short_tap_release_ns = None;
-                    return vec![HotkeyAction::StartCommandMode { timestamp_ns }];
-                }
-                if trigger_down {
-                    return Vec::new();
-                }
-
-                // Trigger released while still in PendingTapOrHold.
                 let held_ns = self
                     .press_started_ns
                     .map_or(0, |press_ns| elapsed_ns(timestamp_ns, press_ns));
@@ -430,33 +524,20 @@ impl HotkeyStateMachine {
                 self.last_short_tap_release_ns = Some(timestamp_ns);
                 vec![HotkeyAction::CancelDictation { timestamp_ns }]
             }
-
             HotkeyState::HoldingPushToTalk => {
-                if !trigger_down {
-                    self.reset_to_idle();
-                    return vec![HotkeyAction::CommitDictation { timestamp_ns }];
-                }
-                Vec::new()
+                self.reset_to_idle();
+                vec![HotkeyAction::CommitDictation { timestamp_ns }]
             }
-
             HotkeyState::HandsFreeActive => {
-                if is_trigger_key && trigger_down {
-                    self.hands_free_stop_pressed = true;
-                    return Vec::new();
-                }
-                if self.hands_free_stop_pressed && !trigger_down {
+                if self.hands_free_stop_pressed {
                     self.reset_to_idle();
                     return vec![HotkeyAction::CommitDictation { timestamp_ns }];
                 }
                 Vec::new()
             }
-
             HotkeyState::CommandModeActive => {
-                if !trigger_down {
-                    self.reset_to_idle();
-                    return vec![HotkeyAction::CommitCommandMode { timestamp_ns }];
-                }
-                Vec::new()
+                self.reset_to_idle();
+                vec![HotkeyAction::CommitCommandMode { timestamp_ns }]
             }
         }
     }
@@ -467,6 +548,7 @@ impl HotkeyStateMachine {
         self.last_short_tap_release_ns = None;
         self.second_tap_candidate = false;
         self.hands_free_stop_pressed = false;
+        self.cmd_o_held = false;
     }
 }
 

@@ -21,7 +21,10 @@ path = "src/bin/owo_ui.rs"
 
 [dependencies]
 libc.workspace = true
-owo-asr = { version = "=0.1.0", path = "../owo-asr" }
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSApplication"] }
+objc2-foundation = { workspace = true, features = ["NSRunLoop", "NSTimer"] }
+owo-asr = { version = "=0.1.0", path = "../owo-asr", features = ["coreml-ane", "apple-speech-macos26"] }
 owo-audio = { version = "=0.1.0", path = "../owo-audio" }
 owo-core.workspace = true
 owo-core-xpc = { version = "=0.1.0", path = "../owo-core-xpc" }

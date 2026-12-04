@@ -50,6 +50,7 @@ pub struct DspWorker {
     meter_producer: MeterProducer,
     input_scratch: Zeroizing<Box<[f32]>>,
     output_scratch: Zeroizing<Box<[f32]>>,
+    last_output_len: usize,
     timebase: HostTimeBase,
     last_host_time: u64,
     last_speech: bool,
@@ -98,6 +99,7 @@ impl DspWorker {
             meter_producer,
             input_scratch: Zeroizing::new(vec![0.0_f32; DSP_POLL_CHUNK_SAMPLES].into_boxed_slice()),
             output_scratch: Zeroizing::new(vec![0.0_f32; out_cap].into_boxed_slice()),
+            last_output_len: 0,
             timebase,
             last_host_time: 0,
             last_speech: false,
@@ -117,6 +119,7 @@ impl DspWorker {
     /// VAD -> 120 Hz HUD meter publishing, returning a summary of processed frames.
     pub fn poll_once(&mut self) -> AudioResult<DspStepReport> {
         let mut report = DspStepReport::default();
+        self.last_output_len = 0;
         let (drained, anchor) = self.consumer.pop_chunk(&mut self.input_scratch);
         if drained == 0 {
             return Ok(report);
@@ -151,6 +154,7 @@ impl DspWorker {
         self.hpf.process_in_place(in_slice)?;
 
         let out_count = self.resampler.process(in_slice, &mut self.output_scratch)?;
+        self.last_output_len = out_count;
         report.output_samples_16k = out_count;
 
         if out_count == 0 {
@@ -227,6 +231,16 @@ impl DspWorker {
         self.preroll.len()
     }
 
+    /// Returns the resampled 16 kHz mono samples produced by the most recent [`Self::poll_once`] call.
+    pub fn last_output_16k(&self) -> &[f32] {
+        &self.output_scratch[..self.last_output_len]
+    }
+
+    /// Returns the latest monotonic `mHostTime` cursor observed by the DSP worker.
+    pub fn last_host_time(&self) -> u64 {
+        self.last_host_time
+    }
+
     /// Zeroizes all PCM buffers (pre-roll ring, VAD accumulator, scratch buffers) and resets DSP/VAD.
     pub fn reset(&mut self) {
         self.preroll.reset();
@@ -237,6 +251,7 @@ impl DspWorker {
         self.vad_accum_len = 0;
         self.input_scratch.zeroize();
         self.output_scratch.zeroize();
+        self.last_output_len = 0;
         self.meter_analyzer.reset();
         self.last_speech = false;
     }

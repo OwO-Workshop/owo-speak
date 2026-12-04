@@ -22,8 +22,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::error::{AccessibilityStatus, FnConflictStatus, MacOsError, MacOsResult};
 use crate::hotkey::{
-    CG_EVENT_TAP_DISABLED_BY_TIMEOUT, CG_EVENT_TAP_DISABLED_BY_USER_INPUT, KVK_ESCAPE,
-    ModifierFlags, RawTapEvent, TriggerKey,
+    CG_EVENT_TAP_DISABLED_BY_TIMEOUT, CG_EVENT_TAP_DISABLED_BY_USER_INPUT, KVK_ANSI_O, KVK_ESCAPE,
+    ModifierFlags, RawTapEvent, TriggerKey, is_command_o_modifiers,
 };
 use crate::security::parse_apple_fn_usage_type;
 
@@ -75,6 +75,8 @@ struct TapCallbackContext {
     producer: Producer<RawTapEvent>,
     tap_port: AtomicPtr<CFMachPort>,
     counters: Arc<SharedCounters>,
+    capture_cmd_o: bool,
+    swallowing_cmd_o: bool,
 }
 
 /// Wrapper sending a `CFRetained<CFRunLoop>` back to the owning handle strictly to invoke
@@ -100,16 +102,24 @@ impl EventTapHandle {
     /// Surfaces [`AccessibilityStatus::TapUnavailable`] when `AXIsProcessTrusted()` returns
     /// `true` yet `CGEventTapCreate` returns `NULL` (stale TCC trust on macOS 15/26).
     pub fn start() -> MacOsResult<Self> {
+        Self::start_for_trigger(TriggerKey::Fn)
+    }
+
+    /// Starts a `CGEventTap` (`kCGEventTapOptionDefault` — Accessibility TCC only) configured for
+    /// `trigger`. When `trigger` is [`TriggerKey::CommandO`], `Cmd+O` key events are intercepted
+    /// and swallowed so focused apps do not open file dialogs.
+    pub fn start_for_trigger(trigger: TriggerKey) -> MacOsResult<Self> {
         let (producer, consumer) = RingBuffer::<RawTapEvent>::new(EVENT_TAP_RING_CAPACITY);
         let counters = Arc::new(SharedCounters::new());
         let counters_for_thread = Arc::clone(&counters);
+        let capture_cmd_o = trigger == TriggerKey::CommandO;
 
         let (ready_tx, ready_rx) = mpsc::sync_channel::<MacOsResult<SendRunLoop>>(1);
 
         let join = thread::Builder::new()
             .name("owo-macos-event-tap".to_owned())
             .spawn(move || {
-                run_event_tap_thread(producer, counters_for_thread, ready_tx);
+                run_event_tap_thread(producer, counters_for_thread, capture_cmd_o, ready_tx);
             })
             .map_err(|err| MacOsError::Worker {
                 worker: "owo-macos-event-tap",
@@ -184,23 +194,26 @@ pub fn read_apple_fn_usage_type() -> FnConflictStatus {
     parse_apple_fn_usage_type(raw)
 }
 
-/// Returns [`FnConflictStatus`] for `trigger` (`FnConflictStatus::None` when `RightOption` is used).
+/// Returns [`FnConflictStatus`] for `trigger` (`FnConflictStatus::None` for non-`Fn` triggers).
 pub fn check_fn_conflict(trigger: TriggerKey) -> FnConflictStatus {
     match trigger {
         TriggerKey::Fn => read_apple_fn_usage_type(),
-        TriggerKey::RightOption => FnConflictStatus::None,
+        TriggerKey::RightOption | TriggerKey::CommandO => FnConflictStatus::None,
     }
 }
 
 fn run_event_tap_thread(
     producer: Producer<RawTapEvent>,
     counters: Arc<SharedCounters>,
+    capture_cmd_o: bool,
     ready_tx: mpsc::SyncSender<MacOsResult<SendRunLoop>>,
 ) {
     let mut ctx_box = Box::new(TapCallbackContext {
         producer,
         tap_port: AtomicPtr::new(ptr::null_mut()),
         counters,
+        capture_cmd_o,
+        swallowing_cmd_o: false,
     });
     let ctx_ptr: *mut c_void = (&mut *ctx_box as *mut TapCallbackContext).cast();
 
@@ -292,6 +305,7 @@ unsafe extern "C-unwind" fn tap_callback(
     if event_type.0 == CG_EVENT_TAP_DISABLED_BY_TIMEOUT
         || event_type.0 == CG_EVENT_TAP_DISABLED_BY_USER_INPUT
     {
+        ctx.swallowing_cmd_o = false;
         let tap_ptr = ctx.tap_port.load(Ordering::Acquire);
         if !tap_ptr.is_null() {
             // SAFETY: `tap_ptr` points to the live `CFRetained<CFMachPort>` on the run-loop thread.
@@ -324,13 +338,14 @@ unsafe extern "C-unwind" fn tap_callback(
     let keycode = u16::try_from(raw_keycode).unwrap_or(u16::MAX);
     let flags = ModifierFlags::from_bits_truncate(CGEvent::flags(Some(event_ref)).0);
 
+    let mut swallow_event = false;
     let maybe_event = match event_type {
         CGEventType::FlagsChanged => Some(RawTapEvent::FlagsChanged {
             timestamp_ns,
             keycode,
             flags,
         }),
-        // Never forward arbitrary keystrokes (zero keylogging); only observe Escape for cancel.
+        // Never forward arbitrary keystrokes (zero keylogging); only observe Escape and active Cmd+O.
         CGEventType::KeyDown if keycode == KVK_ESCAPE => Some(RawTapEvent::KeyDown {
             timestamp_ns,
             keycode,
@@ -341,6 +356,31 @@ unsafe extern "C-unwind" fn tap_callback(
             keycode,
             flags,
         }),
+        CGEventType::KeyDown if ctx.capture_cmd_o && keycode == KVK_ANSI_O => {
+            if is_command_o_modifiers(flags) {
+                ctx.swallowing_cmd_o = true;
+                swallow_event = true;
+                Some(RawTapEvent::KeyDown {
+                    timestamp_ns,
+                    keycode,
+                    flags,
+                })
+            } else {
+                ctx.swallowing_cmd_o = false;
+                None
+            }
+        }
+        CGEventType::KeyUp
+            if ctx.capture_cmd_o && keycode == KVK_ANSI_O && ctx.swallowing_cmd_o =>
+        {
+            ctx.swallowing_cmd_o = false;
+            swallow_event = true;
+            Some(RawTapEvent::KeyUp {
+                timestamp_ns,
+                keycode,
+                flags,
+            })
+        }
         _ => None,
     };
 
@@ -350,7 +390,11 @@ unsafe extern "C-unwind" fn tap_callback(
         ctx.counters.dropped_events.fetch_add(1, Ordering::Relaxed);
     }
 
-    event.as_ptr()
+    if swallow_event {
+        ptr::null_mut()
+    } else {
+        event.as_ptr()
+    }
 }
 
 fn monotonic_uptime_ns() -> u64 {

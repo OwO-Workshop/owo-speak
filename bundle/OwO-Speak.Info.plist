@@ -28,6 +28,8 @@
 	<string>OwO Speak uses your microphone exclusively for 100% local on-device voice dictation and meeting transcription on Apple Silicon. Audio never leaves your Mac and zero network access is enabled.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>OwO Speak uses Core Audio Process Taps to capture remote meeting audio locally for dual-channel Me/Others transcription without Screen Recording access or virtual audio drivers. Audio never leaves your Mac.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>OwO Speak uses Apple on-device speech recognition exclusively when no local CoreML Parakeet model is installed. On-device recognition is strictly enforced and audio never leaves your Mac.</string>
 	<key>OwOComponent</key>
 	<dict>
 		<key>ProductID</key>
