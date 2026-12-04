@@ -1,0 +1,53 @@
+# Scoped cargo-deny configuration for `owo-fetch` (OwO-Workshop/owo-speak).
+# `owo-fetch` is the SOLE crate in OwO Speak permitted to link a minimal
+# TLS 1.3-only `rustls` HTTPS client (`ureq`). Core workspace crates continue
+# to enforce 100% zero-network bans via the root `deny.toml`.
+
+[graph]
+targets = ["aarch64-apple-darwin"]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+# Ban all heavy/native/C-OpenSSL/async HTTP stacks even inside `owo-fetch`.
+# Only `ureq` + `rustls` (ring + webpki-roots) is permitted.
+deny = [
+    { crate = "reqwest", reason = "owo-fetch uses minimal synchronous ureq + rustls only" },
+    { crate = "hyper", reason = "owo-fetch uses minimal synchronous ureq + rustls only" },
+    { crate = "curl", reason = "libcurl bindings are banned across OwO Speak" },
+    { crate = "curl-sys", reason = "libcurl C bindings are banned across OwO Speak" },
+    { crate = "native-tls", reason = "native-tls is banned; use rustls TLS 1.3 only" },
+    { crate = "openssl-sys", reason = "OpenSSL C bindings are banned across OwO Speak" },
+    { crate = "tokio-rustls", reason = "async TLS runtimes are unnecessary in ephemeral owo-fetch" },
+    { crate = "h2", reason = "HTTP/2 stacks are banned in owo-fetch" },
+    { crate = "quinn", reason = "QUIC stacks are banned in owo-fetch" },
+    { crate = "tungstenite", reason = "WebSocket stacks are banned in owo-fetch" },
+    { crate = "surf", reason = "alternate HTTP clients are banned in owo-fetch" },
+    { crate = "isahc", reason = "alternate HTTP clients are banned in owo-fetch" },
+    { crate = "attohttpc", reason = "alternate HTTP clients are banned in owo-fetch" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

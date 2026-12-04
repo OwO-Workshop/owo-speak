@@ -1,0 +1,42 @@
+[package]
+name = "owo-fetch"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/OwO-Workshop/owo-speak"
+homepage = "https://github.com/OwO-Workshop/owo-speak"
+description = "Isolated, ephemeral, zero-TCC model fetcher and SHA-256 verifier for OwO Speak."
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[dependencies]
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+libc = "=0.2.191"
+owo-core = { version = "=0.1.0", path = "../owo-core" }
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "=1.16.0"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+sha2 = "=0.11.3"
+tar = "=0.4.46"
+thiserror = "=2.0.21"
+toml = "=1.2.3"
+ureq = { version = "=3.5.2", default-features = false }
+webpki-roots = "=1.0.12"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

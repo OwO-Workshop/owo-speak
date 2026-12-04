@@ -36,4 +36,20 @@ if [ -f "Cargo.toml" ]; then
   fi
 fi
 
+if [ -f "crates/owo-fetch/Cargo.toml" ]; then
+  echo "==> Running cargo fmt --check (owo-fetch)"
+  cargo fmt --manifest-path crates/owo-fetch/Cargo.toml -- --check
+
+  echo "==> Running cargo clippy (owo-fetch)"
+  cargo clippy --manifest-path crates/owo-fetch/Cargo.toml --all-targets -- -D warnings
+
+  echo "==> Running cargo test (owo-fetch)"
+  cargo test --manifest-path crates/owo-fetch/Cargo.toml --locked
+
+  echo "==> Verifying scoped cargo-deny policy (owo-fetch)"
+  if command -v cargo-deny >/dev/null 2>&1 && [ -f "crates/owo-fetch/deny.toml" ]; then
+    cargo deny --manifest-path crates/owo-fetch/Cargo.toml --config crates/owo-fetch/deny.toml check bans licenses sources
+  fi
+fi
+
 echo "==> All CI checks passed"
