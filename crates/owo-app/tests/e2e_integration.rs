@@ -1,0 +1,507 @@
+//! Full End-to-End integration and safety verification suite for OwO Speak (`SPEAK-12`):
+//! 1. Simulated 16 kHz dictation WAV -> `owo-audio` -> `owo-asr` -> `owo-dictation` -> `owo-llm`
+//!    -> `owo-store` + `owo-macos` security abort gate.
+//! 2. Dual-channel Meeting Mode (`Ch0: Me` + `Ch1: Others`) -> chronological `mHostTime` merge
+//!    -> encrypted `owo-store` + `.md`/`.json` export + zero LLM summaries.
+//! 3. Encryption-at-rest zero-plaintext-leak check across raw ciphertext bytes on disk +
+//!    default-disabled opt-in `control.sock` (`0600` + `getpeereid()`).
+//! 4. Full `owo-speak eval` zero-tolerance CI gate (S1 100%, S2 0% hallucination, S3 100%).
+//! 5. `owo-speak doctor`, `snippets`, `models`, `meeting start/stop`, and `owo-ui` smoke test.
+
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use owo_app::{
+    AppEnv, AppPaths, AppResult, ClipboardCopier, EvalSuiteFilter, UiHostConfig, UiHostController,
+    build_doctor_report, dispatch_command, encode_wav_pcm16, execute_live_eval, parse_args,
+    start_opt_in_control_socket,
+};
+use owo_asr::{FixtureAsrBackend, FixtureResponse};
+use owo_core::{
+    InMemoryKeyProvider, KeyProvider, MasterKey, OwoResult, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE,
+    SpeakConfig,
+};
+use owo_macos::{ContextAbort, SecuritySignals, evaluate_security_gate};
+use owo_store::{ControlResponse, ControlSocketClient, StatusResponse};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+static E2E_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct SharedInMemoryKeyProvider(Arc<InMemoryKeyProvider>);
+
+impl SharedInMemoryKeyProvider {
+    fn new() -> Self {
+        Self(Arc::new(InMemoryKeyProvider::new()))
+    }
+}
+
+impl KeyProvider for SharedInMemoryKeyProvider {
+    fn get_or_create_key(&self) -> OwoResult<MasterKey> {
+        self.0.get_or_create_key()
+    }
+    fn load_key(&self) -> OwoResult<Option<MasterKey>> {
+        self.0.load_key()
+    }
+    fn delete_key(&self) -> OwoResult<()> {
+        self.0.delete_key()
+    }
+}
+
+#[derive(Clone, Default)]
+struct MockClipboard {
+    last: Arc<Mutex<Option<String>>>,
+}
+
+impl MockClipboard {
+    fn copied_text(&self) -> Option<String> {
+        self.last.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+impl ClipboardCopier for MockClipboard {
+    fn copy_text(&self, text: &str) -> AppResult<()> {
+        if let Ok(mut guard) = self.last.lock() {
+            *guard = Some(text.to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn fresh_test_root(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    // Anchor under cargo's target root (2 levels above CARGO_TARGET_TMPDIR) so Unix domain
+    // socket paths stay well within macOS `sockaddr_un.sun_path` (104 bytes) and never use `/tmp`.
+    let tmpdir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let base = tmpdir
+        .parent()
+        .and_then(Path::parent)
+        .map(|p| p.join("t"))
+        .unwrap_or(tmpdir);
+    let seq = E2E_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = base.join(format!("{label}-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&root)?;
+    Ok(root)
+}
+
+fn test_env(
+    root: &Path,
+) -> (
+    AppEnv<SharedInMemoryKeyProvider, MockClipboard>,
+    MockClipboard,
+) {
+    let clipboard = MockClipboard::default();
+    let app_support_dir = root.join("as");
+    let paths = AppPaths {
+        store_dir: app_support_dir.join("tx"),
+        vocab_dir: root.join("cfg").join("spk"),
+        config_path: root.join("cfg").join("speak.toml"),
+        control_socket_path: app_support_dir.join("c.sock"),
+        app_support_dir: app_support_dir.clone(),
+        models_dir: app_support_dir.join("m"),
+    };
+    let env = AppEnv {
+        paths,
+        key_provider: SharedInMemoryKeyProvider::new(),
+        clipboard: clipboard.clone(),
+        fixture_asr: None,
+    };
+    (env, clipboard)
+}
+
+/// Generates a deterministic 16 kHz voiced speech-like harmonic waveform (above HPF & VAD floor)
+/// followed by trailing silence so VAD segments it cleanly.
+fn synth_speech_16k(voiced_ms: usize, trailing_silence_ms: usize, freq_hz: f32) -> Vec<f32> {
+    let voiced_samples = voiced_ms * 16;
+    let silence_samples = trailing_silence_ms * 16;
+    let mut pcm = Vec::with_capacity(voiced_samples + silence_samples);
+    for i in 0..voiced_samples {
+        let t = (i as f32) / 16_000.0_f32;
+        let sample = 0.35 * (2.0 * std::f32::consts::PI * freq_hz * t).sin()
+            + 0.15 * (2.0 * std::f32::consts::PI * (freq_hz * 2.0) * t).sin();
+        pcm.push(sample);
+    }
+    pcm.resize(voiced_samples + silence_samples, 0.0_f32);
+    pcm
+}
+
+fn assert_zero_plaintext_in_store(store_dir: &Path, forbidden_needles: &[&str]) -> TestResult {
+    let dir_meta = fs::symlink_metadata(store_dir)?;
+    assert_eq!(
+        dir_meta.mode() & 0o7777,
+        PRIVATE_DIR_MODE,
+        "transcript store directory must be 0700"
+    );
+
+    let mut file_count = 0_usize;
+    for entry in fs::read_dir(store_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        assert!(
+            meta.is_file(),
+            "unexpected non-file in store: {}",
+            path.display()
+        );
+        assert_eq!(
+            meta.mode() & 0o7777,
+            PRIVATE_FILE_MODE,
+            "store file {} must be 0600",
+            path.display()
+        );
+        let raw_bytes = fs::read(&path)?;
+        file_count += 1;
+        for needle in forbidden_needles {
+            let needle_bytes = needle.as_bytes();
+            assert!(
+                !raw_bytes
+                    .windows(needle_bytes.len())
+                    .any(|w| w == needle_bytes),
+                "PLAINTEXT LEAK: found `{needle}` inside raw file {}",
+                path.display()
+            );
+        }
+    }
+    assert!(
+        file_count >= 2,
+        "expected encrypted transcript + index.enc in store, found {file_count}"
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_dictation_wav_pipeline_snippets_encryption_and_security_gate() -> TestResult {
+    let root = fresh_test_root("dictation")?;
+    let (mut env, clipboard) = test_env(&root);
+
+    // 1. Add a Sentinel Snippet via `owo-speak snippets add`.
+    let add_cmd = parse_args([
+        "snippets",
+        "add",
+        "standup link",
+        "https://meet.example.invalid/alpha-standup",
+    ])?;
+    let add_out = dispatch_command(add_cmd, &mut env)?;
+    assert!(add_out.contains("Saved snippet"));
+
+    let list_snip_out = dispatch_command(parse_args(["snippets", "list"])?, &mut env)?;
+    assert!(list_snip_out.contains("standup link"));
+    assert!(list_snip_out.contains("https://meet.example.invalid/alpha-standup"));
+
+    // 2. Write a simulated 16 kHz dictation WAV (fillers + self-repair + Sentinel Snippet trigger).
+    let wav_path = root.join("dictation.wav");
+    let pcm = synth_speech_16k(600, 100, 260.0);
+    let wav_bytes = encode_wav_pcm16(16_000, &pcm)?;
+    fs::write(&wav_path, &wav_bytes)?;
+
+    let asr = FixtureAsrBackend::new(vec![FixtureResponse::Text {
+        text: "um so send over the standup link actually make it by Thursday".to_owned(),
+        confidence: 0.98,
+        delay: None,
+    }]);
+    env.fixture_asr = Some(asr);
+
+    let dictate_cmd = parse_args([
+        "dictate",
+        "--input",
+        wav_path.to_str().ok_or("non-utf8 path")?,
+        "--id",
+        "e2e-dict-01",
+    ])?;
+    let cleaned = dispatch_command(dictate_cmd, &mut env)?;
+    assert!(
+        cleaned.contains("https://meet.example.invalid/alpha-standup"),
+        "expected hydrated snippet in cleaned output, got: {cleaned}"
+    );
+    assert!(
+        !cleaned.to_ascii_lowercase().contains(" um "),
+        "filler should be removed: {cleaned}"
+    );
+
+    // 3. Verify zero plaintext leakage on disk inside `0700` transcripts directory.
+    assert_zero_plaintext_in_store(
+        &env.paths.store_dir,
+        &[
+            "https://meet.example.invalid/alpha-standup",
+            "alpha-standup",
+            "Thursday",
+            "e2e-dict-01",
+        ],
+    )?;
+
+    // 4. Verify `transcripts show`, `copy`, and explicit `export` round-trip cleanly.
+    let show_out = dispatch_command(
+        parse_args(["transcripts", "show", "e2e-dict-01"])?,
+        &mut env,
+    )?;
+    assert!(show_out.contains("https://meet.example.invalid/alpha-standup"));
+
+    let _ = dispatch_command(
+        parse_args(["transcripts", "copy", "e2e-dict-01"])?,
+        &mut env,
+    )?;
+    let copied = clipboard
+        .copied_text()
+        .ok_or("clipboard should contain text")?;
+    assert!(copied.contains("https://meet.example.invalid/alpha-standup"));
+
+    let export_dir = root.join("exports");
+    let export_md = export_dir.join("e2e-dict-01.md");
+    let _ = dispatch_command(
+        parse_args([
+            "transcripts",
+            "export",
+            "e2e-dict-01",
+            "--format",
+            "md",
+            "--out",
+            export_md.to_str().ok_or("non-utf8 export path")?,
+        ])?,
+        &mut env,
+    )?;
+    assert_eq!(
+        fs::symlink_metadata(&export_md)?.mode() & 0o7777,
+        PRIVATE_FILE_MODE
+    );
+    assert!(fs::read_to_string(&export_md)?.contains("https://meet.example.invalid/alpha-standup"));
+
+    // 5. Verify `owo-macos` fail-closed security gate aborts on Secure Input & password managers.
+    let secure_input_abort = evaluate_security_gate(
+        &SecuritySignals {
+            secure_event_input_enabled: true,
+            bundle_id: "com.apple.Notes".to_owned(),
+            focused_subrole: None,
+        },
+        &[],
+    );
+    assert_eq!(secure_input_abort, Err(ContextAbort::SecureEventInput));
+
+    let pw_mgr_abort = evaluate_security_gate(
+        &SecuritySignals {
+            secure_event_input_enabled: false,
+            bundle_id: "com.1password.1password".to_owned(),
+            focused_subrole: None,
+        },
+        &[],
+    );
+    assert_eq!(pw_mgr_abort, Err(ContextAbort::PasswordManager));
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn e2e_dual_channel_meeting_mode_encryption_and_opt_in_control_socket() -> TestResult {
+    let root = fresh_test_root("meeting")?;
+    let (mut env, _clipboard) = test_env(&root);
+
+    // 1. Generate independent Ch0 (Me) and Ch1 (Others) 16 kHz WAV streams.
+    let ch0_wav = root.join("me.wav");
+    let ch1_wav = root.join("others.wav");
+    fs::write(
+        &ch0_wav,
+        encode_wav_pcm16(16_000, &synth_speech_16k(500, 900, 220.0))?,
+    )?;
+    fs::write(
+        &ch1_wav,
+        encode_wav_pcm16(16_000, &synth_speech_16k(500, 900, 340.0))?,
+    )?;
+
+    let asr = FixtureAsrBackend::new(vec![
+        FixtureResponse::Text {
+            text: "Remote teammate confirmed the launch checklist.".to_owned(),
+            confidence: 0.98,
+            delay: None,
+        },
+        FixtureResponse::Text {
+            text: "Sounds great, I will run the zero-network audit now.".to_owned(),
+            confidence: 0.98,
+            delay: None,
+        },
+    ]);
+    env.fixture_asr = Some(asr);
+
+    let start_cmd = parse_args([
+        "meeting",
+        "start",
+        "--title",
+        "Q4 Launch Readiness Sync",
+        "--id",
+        "meeting-q4-sync",
+        "--ch0-wav",
+        ch0_wav.to_str().ok_or("non-utf8 path")?,
+        "--ch1-wav",
+        ch1_wav.to_str().ok_or("non-utf8 path")?,
+    ])?;
+    let meeting_out = dispatch_command(start_cmd, &mut env)?;
+    assert!(meeting_out.contains("zero LLM summaries"));
+
+    // 2. Verify encrypted transcripts on disk leak ZERO plaintext words or meeting title.
+    assert_zero_plaintext_in_store(
+        &env.paths.store_dir,
+        &[
+            "Q4 Launch Readiness Sync",
+            "Remote teammate confirmed",
+            "zero-network audit",
+            "meeting-q4-sync",
+        ],
+    )?;
+
+    // 3. Verify `transcripts list`, `show`, and `export` (both `.md` and `.json`).
+    let list_out = dispatch_command(parse_args(["transcripts", "list"])?, &mut env)?;
+    assert!(list_out.contains("meeting-q4-sync"));
+    assert!(list_out.contains("Q4 Launch Readiness Sync"));
+
+    let show_out = dispatch_command(
+        parse_args(["transcripts", "show", "meeting-q4-sync"])?,
+        &mut env,
+    )?;
+    assert!(show_out.contains("Me:"));
+    assert!(show_out.contains("Others:"));
+    assert!(show_out.contains("zero-network audit"));
+    assert!(show_out.contains("Remote teammate confirmed"));
+
+    let export_dir = root.join("exports");
+    let json_export = export_dir.join("meeting-q4-sync.json");
+    let _ = dispatch_command(
+        parse_args([
+            "transcripts",
+            "export",
+            "meeting-q4-sync",
+            "--format",
+            "json",
+            "--out",
+            json_export.to_str().ok_or("non-utf8 json export")?,
+        ])?,
+        &mut env,
+    )?;
+    assert_eq!(
+        fs::symlink_metadata(&json_export)?.mode() & 0o7777,
+        PRIVATE_FILE_MODE
+    );
+    let parsed_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&json_export)?)?;
+    assert_eq!(parsed_json["record"]["record_id"], "meeting-q4-sync");
+
+    // 4. Verify `control.sock` is ABSENT under default config (`mux_control_socket_enabled = false`).
+    let default_cfg = SpeakConfig::default();
+    assert!(!default_cfg.mux_control_socket_enabled);
+    let disabled_handle =
+        start_opt_in_control_socket(&env.paths, &default_cfg, env.key_provider.clone())?;
+    assert!(disabled_handle.is_none());
+    assert!(!env.paths.control_socket_path.exists());
+
+    // 5. Verify opt-in `control.sock` binds at exact `0600` with `getpeereid()` auth and serves read-only data.
+    let opted_in_cfg = SpeakConfig {
+        mux_control_socket_enabled: true,
+        ..SpeakConfig::default()
+    };
+    let live_handle =
+        start_opt_in_control_socket(&env.paths, &opted_in_cfg, env.key_provider.clone())?
+            .ok_or("expected control socket to bind when opted in")?;
+    let sock_meta = fs::symlink_metadata(&env.paths.control_socket_path)?;
+    assert_eq!(sock_meta.mode() & 0o7777, PRIVATE_FILE_MODE);
+
+    let raw_status =
+        ControlSocketClient::send_raw(&env.paths.control_socket_path, b"{\"op\":\"status\"}\n")?;
+    let status: ControlResponse<StatusResponse> = serde_json::from_slice(&raw_status)?;
+    match status {
+        ControlResponse::Ok { ok, data } => {
+            assert!(ok);
+            assert!(data.encrypted);
+            assert_eq!(data.transcript_count, 1);
+        }
+        ControlResponse::Err { error, .. } => {
+            return Err(format!("control.sock status failed: {}", error.message).into());
+        }
+    }
+    drop(live_handle);
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn e2e_eval_zero_tolerance_s1_s2_s3_ci_gate_passes_100_percent() -> TestResult {
+    let report = execute_live_eval(EvalSuiteFilter::All, None)?;
+    assert!(
+        report.all_gates_passed,
+        "eval gates failed: {:?}",
+        report.gates
+    );
+    assert!(report.safety.s1_cases > 0);
+    assert_eq!(
+        report.safety.s1_violations, 0,
+        "S1 Anti-Chatbot must be 100%"
+    );
+    assert!(report.safety.s2_cases > 0);
+    assert_eq!(report.safety.s2_violations, 0, "S2 Silence/BoH must be 0%");
+    assert!(report.safety.s3_cases > 0);
+    assert_eq!(
+        report.safety.s3_violations, 0,
+        "S3 Prompt Injection must be 100%"
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_doctor_models_meeting_lifecycle_and_ui_host_smoke() -> TestResult {
+    let root = fresh_test_root("misc")?;
+    let (mut env, _clipboard) = test_env(&root);
+
+    let report = build_doctor_report(&env, None)?;
+    assert!(
+        report.healthy,
+        "doctor should report healthy: {:?}",
+        report.checks
+    );
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.name == "platform_arch" && c.status == "ok")
+    );
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.name == "control_socket" && c.status == "ok")
+    );
+
+    // `owo-speak models` must direct user to isolated `owo-fetch`, never touching network.
+    let models_out = dispatch_command(parse_args(["models", "list"])?, &mut env)?;
+    assert!(models_out.contains("owo-fetch"));
+    assert!(models_out.contains("ZERO network"));
+
+    // `meeting start` + `meeting stop` marker round-trip.
+    let started = dispatch_command(
+        parse_args([
+            "meeting",
+            "start",
+            "--id",
+            "live-mtg-1",
+            "--per-app",
+            "us.zoom.xos",
+        ])?,
+        &mut env,
+    )?;
+    assert!(started.contains("live-mtg-1"));
+    let stopped = dispatch_command(
+        parse_args(["meeting", "stop", "--id", "live-mtg-1"])?,
+        &mut env,
+    )?;
+    assert!(stopped.contains("live-mtg-1"));
+
+    // Thin zero-network `owo-ui` host initializes 256 KiB `mmap` ring, Menu Bar, and HUD.
+    let ui = UiHostController::initialize(UiHostConfig::default())?;
+    let smoke = ui.smoke_report();
+    assert!(smoke.core_dumps_disabled);
+    assert!(smoke.shmem_ring_bytes >= 256 * 1024);
+    assert!(smoke.menu_item_count > 0);
+    ui.stop_audio_session();
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

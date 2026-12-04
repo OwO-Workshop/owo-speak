@@ -1,9 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/owo-app",
     "crates/owo-asr",
     "crates/owo-audio",
     "crates/owo-core",
+    "crates/owo-core-xpc",
     "crates/owo-dictation",
     "crates/owo-eval",
     "crates/owo-llm",

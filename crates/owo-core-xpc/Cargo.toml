@@ -1,0 +1,29 @@
+[package]
+name = "owo-core-xpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "App-Sandboxed zero-network XPC core engine and mmap xpc_shmem PCM ring for OwO Speak"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "owo-core-xpc"
+path = "src/main.rs"
+
+[dependencies]
+libc.workspace = true
+owo-asr = { version = "=0.1.0", path = "../owo-asr" }
+owo-audio = { version = "=0.1.0", path = "../owo-audio" }
+owo-core.workspace = true
+owo-dictation.workspace = true
+owo-llm = { version = "=0.1.0", path = "../owo-llm" }
+owo-meeting = { version = "=0.1.0", path = "../owo-meeting" }
+owo-store = { version = "=0.1.0", path = "../owo-store" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
