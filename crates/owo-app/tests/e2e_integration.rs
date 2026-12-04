@@ -106,6 +106,7 @@ fn test_env(
     let env = AppEnv {
         paths,
         key_provider: SharedInMemoryKeyProvider::new(),
+        feedback_key_provider: SharedInMemoryKeyProvider::new(),
         clipboard: clipboard.clone(),
         fixture_asr: None,
     };
@@ -1005,6 +1006,8 @@ fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_ba
             dataset: None,
             backend: EvalBackendChoice::Deterministic,
             baseline: Some(PathBuf::from("evals/baselines/ci_deterministic_v1.json")),
+            compare_last: false,
+            record_history: false,
             json: true,
         }
     );
@@ -1015,6 +1018,8 @@ fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_ba
             dataset: None,
             backend: EvalBackendChoice::Qwen3,
             baseline: None,
+            compare_last: false,
+            record_history: false,
             json: false,
         }
     );
@@ -1608,6 +1613,7 @@ fn issue_57_cli_dictionary_crud_last_injection_and_no_selection_command_mode() -
             models_dir: root.join("models"),
         },
         key_provider: SharedInMemoryKeyProvider::new(),
+        feedback_key_provider: SharedInMemoryKeyProvider::new(),
         clipboard: MockClipboard::default(),
         fixture_asr: None,
     };
@@ -1733,6 +1739,458 @@ fn issue_57_cli_dictionary_crud_last_injection_and_no_selection_command_mode() -
     ];
     let hints = build_hotword_hints_with_repo(&dict_entries, None);
     assert_eq!(hints.as_ref().map(|h| h.entries().len()), Some(2));
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> TestResult {
+    use owo_core::FeedbackSettings;
+    use owo_dictation::extract_dictionary_candidates;
+    use owo_store::{
+        FEEDBACK_SCHEMA_VERSION, FeedbackSecurityContext, FeedbackStore, FeedbackTrace,
+        InjectionOutcomeKind, PostPasteEditRecord, PostPasteOutcomeKind, StageLatenciesMs,
+        VocabLoadMode, load_dictionary,
+    };
+
+    let root = fresh_test_root("fb-cli")?;
+    let (mut env, _cb) = test_env(&root);
+
+    // 1. Save a normal transcript so we can prove `feedback purge --yes` NEVER touches it.
+    let dict_cmd = parse_args([
+        "dictate",
+        "--fixture",
+        "Ship the release notes today.",
+        "--id",
+        "keep-tx-1",
+    ])?;
+    let _ = dispatch_command(dict_cmd, &mut env)?;
+
+    // 2. Enable feedback vault via CLI (`enable` / `status`).
+    let enable_out = dispatch_command(
+        parse_args([
+            "feedback",
+            "enable",
+            "--capture-audio",
+            "--dict-learning",
+            "suggest",
+        ])?,
+        &mut env,
+    )?;
+    assert!(enable_out.contains("Feedback vault enabled"));
+    let cfg = owo_app::load_speak_config(&env.paths.config_path)?;
+    assert!(cfg.feedback.enabled);
+    assert!(cfg.feedback.capture_audio);
+
+    // 3. Seed encrypted feedback traces:
+    //    - `fb-clean`: clean trace eligible for `promote --sanitize`
+    //    - `fb-leaky`: trace containing dynamically built PII & ADR-0002 patterns
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(10_000, |d| u64::try_from(d.as_millis()).unwrap_or(10_000));
+    let fb_store =
+        FeedbackStore::open(env.paths.feedback_dir(), env.feedback_key_provider.clone())?;
+    let fb_sec = FeedbackSecurityContext {
+        is_secure_field: false,
+        focused_subrole: None,
+        bundle_id: "com.apple.Notes".to_owned(),
+        contains_hydrated_snippet: false,
+    };
+    let fb_settings = FeedbackSettings {
+        enabled: true,
+        capture_audio: true,
+        ..FeedbackSettings::default()
+    };
+
+    let clean_trace = FeedbackTrace {
+        payload_version: FEEDBACK_SCHEMA_VERSION,
+        trace_id: "fb-clean".to_owned(),
+        created_at_unix_ms: now_ms.saturating_sub(2_000),
+        app_bundle_id: "com.apple.Notes".to_owned(),
+        app_name: "Notes".to_owned(),
+        raw_asr: "um run cargo test dash dash workspace".to_owned(),
+        progressive_clauses: Vec::new(),
+        cleanup_input: Some("um run cargo test dash dash workspace".to_owned()),
+        cleanup_output: Some("Run cargo test --workspace.".to_owned()),
+        final_text: "Run cargo test --workspace.".to_owned(),
+        execution_path: "llm_accepted".to_owned(),
+        guard_violations: Vec::new(),
+        latencies_ms: StageLatenciesMs {
+            s1_audio_ms: 1_200,
+            s2_asr_ms: 40,
+            s3_cleanup_ms: 35,
+            s4_inject_ms: 10,
+            total_release_to_paste_ms: 85,
+            ..StageLatenciesMs::default()
+        },
+        injection_outcome: InjectionOutcomeKind::InsertedDirectAx,
+        post_paste: Some(PostPasteEditRecord {
+            outcome: PostPasteOutcomeKind::Edited,
+            chat_sent: false,
+            edited_text: Some("Run cargo test --workspace now.".to_owned()),
+            observed_after_ms: 5_000,
+        }),
+        flagged: false,
+        flag_note: None,
+        has_audio: false,
+        gold_label: None,
+        label_tags: Vec::new(),
+    };
+    fb_store.save_trace(&clean_trace, &fb_sec, &fb_settings, now_ms)?;
+
+    // Build sensitive strings dynamically so this test file passes ADR-0002 privacy gate.
+    let leak_path = format!("{}/{}/{}", "/Users", "alice", "secret.txt");
+    let leak_token = format!("{}{}", "ghp_", "AbCdEfGhIjKlMnOpQrStUvWx");
+    let leak_ip = format!("{}.{}.{}.{}", 100, 77, 135, 18);
+    let leak_email = "alice@example.com";
+    let leaky_raw = format!("open {leak_path} on {leak_ip} with {leak_token} email {leak_email}");
+    let mut leaky_trace = clean_trace.clone();
+    leaky_trace.trace_id = "fb-leaky".to_owned();
+    leaky_trace.created_at_unix_ms = now_ms.saturating_sub(1_000);
+    leaky_trace.raw_asr = leaky_raw.clone();
+    leaky_trace.cleanup_input = Some(leaky_raw.clone());
+    leaky_trace.cleanup_output = Some(leaky_raw.clone());
+    leaky_trace.final_text = leaky_raw;
+    leaky_trace.execution_path = "guard_fallback".to_owned();
+    leaky_trace.guard_violations = vec!["ChatbotPreamble".to_owned()];
+    leaky_trace.post_paste = None;
+    fb_store.save_trace(&leaky_trace, &fb_sec, &fb_settings, now_ms)?;
+
+    // Record learned dictionary candidates (`serde` and `Parakeet`).
+    let corrs = extract_dictionary_candidates(
+        "deploy surd and parakeets now",
+        "deploy serde and Parakeet now",
+    );
+    fb_store.record_learned_corrections(
+        &corrs,
+        &fb_settings,
+        &env.paths.vocab_dir,
+        &env.key_provider,
+        now_ms,
+    )?;
+
+    // 4. `status --json`, `list --json`, `flag`, `label`.
+    let status_json = dispatch_command(parse_args(["feedback", "status", "--json"])?, &mut env)?;
+    let status_val: serde_json::Value = serde_json::from_str(&status_json)?;
+    assert_eq!(status_val["enabled"], true);
+    assert_eq!(status_val["trace_count"], 2);
+    assert_eq!(status_val["pending_dict_suggestions"], 2);
+
+    let list_json = dispatch_command(parse_args(["feedback", "list", "--json"])?, &mut env)?;
+    let list_val: serde_json::Value = serde_json::from_str(&list_json)?;
+    assert_eq!(list_val.as_array().map(Vec::len), Some(2));
+
+    let flag_out = dispatch_command(
+        parse_args(["feedback", "flag", "fb-clean", "--note", "check spacing"])?,
+        &mut env,
+    )?;
+    assert!(flag_out.contains("fb-clean"));
+
+    let label_out = dispatch_command(
+        parse_args([
+            "feedback",
+            "label",
+            "fb-clean",
+            "--gold",
+            "Run cargo test --workspace.",
+            "--tag",
+            "cli",
+        ])?,
+        &mut env,
+    )?;
+    assert!(label_out.contains("fb-clean"));
+
+    // 5. `show`: redacted by default, unredacted ONLY with `--raw`.
+    let redacted_show = dispatch_command(parse_args(["feedback", "show", "fb-leaky"])?, &mut env)?;
+    assert!(!redacted_show.contains("alice"));
+    assert!(!redacted_show.contains("AbCdEfGhIjKlMnOpQrStUvWx"));
+    assert!(!redacted_show.contains("100.77"));
+    assert!(redacted_show.contains("[REDACTED_PATH]"));
+    assert!(redacted_show.contains("[REDACTED_SECRET]"));
+    assert!(redacted_show.contains("[REDACTED_IP]"));
+    assert!(redacted_show.contains("[REDACTED_EMAIL]"));
+
+    let raw_show = dispatch_command(
+        parse_args(["feedback", "show", "fb-leaky", "--raw"])?,
+        &mut env,
+    )?;
+    assert!(raw_show.contains("alice@example.com"));
+    assert!(raw_show.contains("AbCdEfGhIjKlMnOpQrStUvWx"));
+
+    // 6. `review --since 24h --json` & `clusters --json` (redacted by default).
+    let review_json = dispatch_command(
+        parse_args(["feedback", "review", "--since", "24h", "--json"])?,
+        &mut env,
+    )?;
+    assert!(!review_json.contains("AbCdEfGhIjKlMnOpQrStUvWx"));
+    let review_val: serde_json::Value = serde_json::from_str(&review_json)?;
+    assert_eq!(review_val["redacted"], true);
+    assert_eq!(review_val["total_traces"], 2);
+    assert_eq!(review_val["guard_fallback_count"], 1);
+
+    let clusters_json =
+        dispatch_command(parse_args(["feedback", "clusters", "--json"])?, &mut env)?;
+    assert!(!clusters_json.contains("AbCdEfGhIjKlMnOpQrStUvWx"));
+    let clusters_val: serde_json::Value = serde_json::from_str(&clusters_json)?;
+    assert!(
+        clusters_val["clusters"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+
+    // 7. `export --format eval-jsonl` & `traces-jsonl` (redacted by default).
+    let eval_jsonl = dispatch_command(
+        parse_args(["feedback", "export", "--format", "eval-jsonl"])?,
+        &mut env,
+    )?;
+    assert!(!eval_jsonl.contains("AbCdEfGhIjKlMnOpQrStUvWx"));
+    assert!(eval_jsonl.contains("fb-clean"));
+
+    let traces_jsonl = dispatch_command(
+        parse_args(["feedback", "export", "--format", "traces-jsonl"])?,
+        &mut env,
+    )?;
+    assert!(!traces_jsonl.contains("AbCdEfGhIjKlMnOpQrStUvWx"));
+    assert_eq!(traces_jsonl.lines().count(), 2);
+
+    // 8. `dict-suggestions list|approve|reject`.
+    let sugg_list = dispatch_command(
+        parse_args(["feedback", "dict-suggestions", "list", "--json"])?,
+        &mut env,
+    )?;
+    assert!(sugg_list.contains("serde"));
+    assert!(sugg_list.contains("Parakeet"));
+
+    let approve_out = dispatch_command(
+        parse_args(["feedback", "dict-suggestions", "approve", "Parakeet"])?,
+        &mut env,
+    )?;
+    assert!(approve_out.contains("Parakeet"));
+    let loaded_dict = load_dictionary(
+        &env.paths.vocab_dir,
+        Some(&env.key_provider),
+        VocabLoadMode::EncryptedPreferred,
+    )?;
+    assert!(loaded_dict.iter().any(|d| d.canonical == "Parakeet"));
+
+    let reject_out = dispatch_command(
+        parse_args(["feedback", "dict-suggestions", "reject", "serde"])?,
+        &mut env,
+    )?;
+    assert!(reject_out.contains("serde"));
+    let sugg_after = dispatch_command(
+        parse_args(["feedback", "dict-suggestions", "list", "--json"])?,
+        &mut env,
+    )?;
+    assert_eq!(sugg_after.trim(), "[]");
+
+    // 9. `promote <id> --sanitize`: requires `--sanitize`, rejects leaks fail-closed, promotes clean case.
+    assert!(dispatch_command(parse_args(["feedback", "promote", "fb-clean"])?, &mut env).is_err());
+    let leak_err = dispatch_command(
+        parse_args(["feedback", "promote", "fb-leaky", "--sanitize"])?,
+        &mut env,
+    );
+    assert!(leak_err.is_err());
+    let err_msg = leak_err.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err_msg.contains("ADR-0002"));
+    assert!(!err_msg.contains("AbCdEfGhIjKlMnOpQrStUvWx"));
+
+    let promoted_out = dispatch_command(
+        parse_args(["feedback", "promote", "fb-clean", "--sanitize"])?,
+        &mut env,
+    )?;
+    let promoted_case: owo_eval::schema::EvalCase = serde_json::from_str(promoted_out.trim())?;
+    promoted_case.validate()?;
+    assert_eq!(promoted_case.id, "fb-clean");
+    assert_eq!(promoted_case.gold_clean, "Run cargo test --workspace.");
+
+    // 10. `prune`, `disable`, and `purge --yes` (fails without `--yes`; preserves normal transcripts!).
+    let prune_out = dispatch_command(parse_args(["feedback", "prune", "--json"])?, &mut env)?;
+    let prune_val: serde_json::Value = serde_json::from_str(&prune_out)?;
+    assert!(prune_val.get("remaining_bytes").is_some());
+
+    let disable_out = dispatch_command(parse_args(["feedback", "disable"])?, &mut env)?;
+    assert!(disable_out.contains("disabled"));
+
+    assert!(dispatch_command(parse_args(["feedback", "purge"])?, &mut env).is_err());
+    let purge_out = dispatch_command(parse_args(["feedback", "purge", "--yes"])?, &mut env)?;
+    assert!(purge_out.contains("Purged feedback vault"));
+    assert!(fb_store.list_traces()?.is_empty());
+
+    // Normal transcript store remains 100% readable after Tier-2 feedback crypto-shred!
+    let tx_show = dispatch_command(parse_args(["transcripts", "show", "keep-tx-1"])?, &mut env)?;
+    assert!(tx_show.contains("Ship the release notes today."));
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn e2e_eval_dogfood_and_dogfood_audio_with_history_regression_gate() -> TestResult {
+    use owo_core::FeedbackSettings;
+    use owo_store::{
+        FEEDBACK_AUDIO_SAMPLE_RATE_HZ, FEEDBACK_SCHEMA_VERSION, FeedbackSecurityContext,
+        FeedbackStore, FeedbackTrace, InjectionOutcomeKind, StageLatenciesMs,
+    };
+
+    let root = fresh_test_root("dogfood-eval")?;
+    let (mut env, _cb) = test_env(&root);
+
+    let fb_store =
+        FeedbackStore::open(env.paths.feedback_dir(), env.feedback_key_provider.clone())?;
+    let fb_sec = FeedbackSecurityContext {
+        is_secure_field: false,
+        focused_subrole: None,
+        bundle_id: "com.apple.Notes".to_owned(),
+        contains_hydrated_snippet: false,
+    };
+    let fb_settings = FeedbackSettings {
+        enabled: true,
+        capture_audio: true,
+        ..FeedbackSettings::default()
+    };
+
+    let trace = FeedbackTrace {
+        payload_version: FEEDBACK_SCHEMA_VERSION,
+        trace_id: "dogfood-1".to_owned(),
+        created_at_unix_ms: 10_000,
+        app_bundle_id: "com.apple.Notes".to_owned(),
+        app_name: "Notes".to_owned(),
+        raw_asr: "um ship the release today".to_owned(),
+        progressive_clauses: Vec::new(),
+        cleanup_input: None,
+        cleanup_output: None,
+        final_text: "Ship the release today.".to_owned(),
+        execution_path: "llm_accepted".to_owned(),
+        guard_violations: Vec::new(),
+        latencies_ms: StageLatenciesMs {
+            s1_audio_ms: 600,
+            ..StageLatenciesMs::default()
+        },
+        injection_outcome: InjectionOutcomeKind::InsertedDirectAx,
+        post_paste: None,
+        flagged: false,
+        flag_note: None,
+        has_audio: false,
+        gold_label: Some("Ship the release today.".to_owned()),
+        label_tags: vec!["dogfood".to_owned()],
+    };
+    fb_store.save_trace(&trace, &fb_sec, &fb_settings, 10_000)?;
+
+    // Persist encrypted compressed `.owoa` audio (16 kHz PCM16).
+    let pcm_f32 = synth_speech_16k(300, 100, 220.0);
+    let pcm_i16: Vec<i16> = pcm_f32
+        .iter()
+        .map(|&s| (s.clamp(-1.0, 1.0) * 32_767.0_f32).round() as i16)
+        .collect();
+    assert!(fb_store.save_audio_pcm16(
+        "dogfood-1",
+        &pcm_i16,
+        FEEDBACK_AUDIO_SAMPLE_RATE_HZ,
+        &fb_settings,
+        10_000
+    )?);
+
+    // 1. `--suite dogfood --record-history --json` runs against encrypted vault & saves history.
+    let dogfood_json = dispatch_command(
+        parse_args([
+            "eval",
+            "--suite",
+            "dogfood",
+            "--backend",
+            "deterministic",
+            "--record-history",
+            "--json",
+        ])?,
+        &mut env,
+    )?;
+    let dogfood_val: serde_json::Value = serde_json::from_str(&dogfood_json)?;
+    assert_eq!(dogfood_val["total_cases"], 1);
+    assert_eq!(dogfood_val["all_gates_passed"], true);
+    assert!(dogfood_val["e2e_wer"].as_f64().is_some());
+    assert!(
+        dogfood_val["metrics"]["formatting"]["formatting_match_score"]
+            .as_f64()
+            .is_some()
+    );
+    assert_eq!(fb_store.load_eval_history()?.entries.len(), 1);
+
+    // 2. `--suite dogfood-audio` decrypts `.owoa` strictly in-memory -> `decode_wav_bytes` -> ASR + cleanup.
+    env.fixture_asr = Some(FixtureAsrBackend::new(vec![FixtureResponse::Text {
+        text: "um ship the release today".to_owned(),
+        confidence: 0.95,
+        delay: None,
+    }]));
+    let audio_json = dispatch_command(
+        parse_args([
+            "eval",
+            "--suite",
+            "dogfood-audio",
+            "--backend",
+            "deterministic",
+            "--record-history",
+            "--json",
+        ])?,
+        &mut env,
+    )?;
+    let audio_val: serde_json::Value = serde_json::from_str(&audio_json)?;
+    assert_eq!(audio_val["total_cases"], 1);
+    assert_eq!(audio_val["all_gates_passed"], true);
+    assert!(audio_val["asr_wer"].as_f64().is_some());
+    assert!(audio_val["e2e_wer"].as_f64().is_some());
+    assert!(
+        audio_val["metrics"]["formatting"]["formatting_match_score"]
+            .as_f64()
+            .is_some()
+    );
+    // Verify ZERO plaintext `.wav` files were created anywhere in the feedback vault.
+    for entry in fs::read_dir(env.paths.feedback_dir().join("audio"))? {
+        let p = entry?.path();
+        assert_eq!(p.extension().and_then(|e| e.to_str()), Some("owoa"));
+    }
+
+    // 3. `--compare-last` passes when ASR/cleanup matches previous run, and FAILS on regression!
+    env.fixture_asr = Some(FixtureAsrBackend::new(vec![FixtureResponse::Text {
+        text: "um ship the release today".to_owned(),
+        confidence: 0.95,
+        delay: None,
+    }]));
+    let cmp_pass = dispatch_command(
+        parse_args([
+            "eval",
+            "--suite",
+            "dogfood-audio",
+            "--backend",
+            "deterministic",
+            "--compare-last",
+            "--json",
+        ])?,
+        &mut env,
+    )?;
+    let cmp_val: serde_json::Value = serde_json::from_str(&cmp_pass)?;
+    assert_eq!(cmp_val["all_gates_passed"], true);
+
+    env.fixture_asr = Some(FixtureAsrBackend::new(vec![FixtureResponse::Text {
+        text: "completely wrong unrelated words".to_owned(),
+        confidence: 0.95,
+        delay: None,
+    }]));
+    let cmp_fail = dispatch_command(
+        parse_args([
+            "eval",
+            "--suite",
+            "dogfood-audio",
+            "--backend",
+            "deterministic",
+            "--compare-last",
+        ])?,
+        &mut env,
+    );
+    assert!(
+        matches!(cmp_fail, Err(owo_app::AppError::EvalGateFailed { .. })),
+        "expected regression gate failure, got {cmp_fail:?}"
+    );
 
     let _ = fs::remove_dir_all(&root);
     Ok(())

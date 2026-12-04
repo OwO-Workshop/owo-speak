@@ -20,8 +20,9 @@ use crate::profiles::{
     resolve_style_preset,
 };
 use crate::prompt::{
-    OsRandomSource, PromptBundle, RandomSource, SpotlightingConfig, build_prompt_bundle_with_mode,
-    strip_chatml_and_think_tokens, strip_invisible_and_control,
+    MAX_RECENT_STYLE_EXAMPLES, OsRandomSource, PromptBundle, RandomSource, SpotlightingConfig,
+    build_prompt_bundle_with_style_examples, strip_chatml_and_think_tokens,
+    strip_invisible_and_control,
 };
 use crate::snippets::{
     Clock, SnippetEngine, SnippetHydrationTable, SnippetPrePass, SnippetTemplateContext,
@@ -53,6 +54,9 @@ pub struct PipelineConfig {
     pub cleanup_level: CleanupLevel,
     /// Context-aware style presets and per-app overrides from `[style]` in `speak.toml`.
     pub style: StyleSettings,
+    /// Optional 2–3 shot recent personal style correction examples `(before, after)` injected
+    /// strictly into the dynamic user turn (`RECENT_STYLE:`), preserving `STATIC_SYSTEM_PROMPT`.
+    pub recent_style_examples: Vec<(String, String)>,
 }
 
 impl Default for PipelineConfig {
@@ -65,6 +69,7 @@ impl Default for PipelineConfig {
             bypass_llm_for_terminal: true,
             cleanup_level: CleanupLevel::Medium,
             style: StyleSettings::default(),
+            recent_style_examples: Vec::new(),
         }
     }
 }
@@ -254,6 +259,14 @@ impl DictationPipeline {
     /// Updates the active [`StyleSettings`] presets and per-app overrides.
     pub fn set_style_settings(&mut self, style: StyleSettings) {
         self.config.style = style;
+    }
+
+    /// Updates dynamic 2–3 shot personal style correction examples (capped at [`MAX_RECENT_STYLE_EXAMPLES`]).
+    pub fn set_recent_style_examples(&mut self, examples: Vec<(String, String)>) {
+        self.config.recent_style_examples = examples
+            .into_iter()
+            .take(MAX_RECENT_STYLE_EXAMPLES)
+            .collect();
     }
 
     /// Applies `cleanup_level` and `style` from a validated [`SpeakConfig`].
@@ -456,7 +469,7 @@ impl DictationPipeline {
         }
 
         // 5. Assemble KV-cache-preserving, spotlighted prompt bundle.
-        let prompt = build_prompt_bundle_with_mode(
+        let prompt = build_prompt_bundle_with_style_examples(
             &normalized_for_llm,
             ctx,
             profile,
@@ -464,6 +477,7 @@ impl DictationPipeline {
             self.config.spotlighting,
             self.rng.as_ref(),
             is_command_mode,
+            &self.config.recent_style_examples,
         )?;
 
         Ok(PreparedTurn::NeedsLlm(Box::new(LlmTurn {

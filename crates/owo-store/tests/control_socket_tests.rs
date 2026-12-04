@@ -267,6 +267,11 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
                 transcript_count: 2,
                 encrypted: true,
                 latest_updated_at_unix_ms: 2_000,
+                live_state: None,
+                active_profile: None,
+                asr_flavor: None,
+                cleanup_backend: None,
+                active_repo: None,
             }
         }
     );
@@ -449,5 +454,267 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
     drop(sync_server);
     assert!(!cleanup_path.exists());
 
+    Ok(())
+}
+
+#[test]
+fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader};
+    use std::time::Duration;
+
+    use owo_core::{DictionaryEntry, FeedbackSettings};
+    use owo_store::{
+        ControlEvent, ControlLiveState, ControlPipeMessage, DictionaryResponse,
+        FEEDBACK_SCHEMA_VERSION, FeedbackSecurityContext, FeedbackStore, FeedbackSummaryResponse,
+        FeedbackTrace, InjectionOutcomeKind, LatestDictationResponse, MAX_WATCH_EVENT_CLIENTS,
+        StageLatenciesMs, save_dictionary_encrypted,
+    };
+
+    let fixture = ShortTestDir::new("v2")?;
+    let store_dir = fixture.path().join("t");
+    let cfg_dir = fixture.path().join("c");
+    let fb_dir = fixture.path().join("fb");
+    let sock_path = fixture.path().join("v2.sock");
+
+    let store = Arc::new(TranscriptStore::open(
+        &store_dir,
+        InMemoryKeyProvider::new(),
+    )?);
+    // Persist a newer meeting and an older dictation -> get_latest_dictation must pick dictation!
+    let dict_record = TranscriptRecord {
+        record_id: "dict-100".to_owned(),
+        mode: SessionMode::Dictation,
+        created_at_unix_ms: 1_500,
+        host_time_ns: 1_500_000,
+        segments: vec![TranscriptSegment {
+            speaker: SpeakerLabel::Me,
+            start_ms: 0,
+            end_ms: 800,
+            host_time_ns: 1_500_000,
+            text: "Latest dictation payload.".to_owned(),
+        }],
+    };
+    store.save(&StoredTranscript::new(
+        dict_record,
+        1_500,
+        Some("Latest dictation".to_owned()),
+        None,
+        "Latest dictation payload.",
+    )?)?;
+    store.save(&sample_transcript("meet-200", 2_500, "Newer meeting")?)?;
+
+    // Persist encrypted personal dictionary.
+    save_dictionary_encrypted(
+        &cfg_dir,
+        store.key_provider(),
+        &[DictionaryEntry::new(
+            "CoreAudio",
+            vec!["core audio".to_owned()],
+            true,
+        )?],
+    )?;
+
+    // Persist one encrypted feedback trace with secret-ish raw text that MUST NOT leak in summary.
+    let fb_store = Arc::new(FeedbackStore::open(&fb_dir, InMemoryKeyProvider::new())?);
+    let fb_settings = FeedbackSettings {
+        enabled: true,
+        ..FeedbackSettings::default()
+    };
+    let trace = FeedbackTrace {
+        payload_version: FEEDBACK_SCHEMA_VERSION,
+        trace_id: "fb-1".to_owned(),
+        created_at_unix_ms: 3_000,
+        app_bundle_id: "com.apple.Notes".to_owned(),
+        app_name: "Notes".to_owned(),
+        raw_asr: "RAW_SECRET_PHRASE_NEVER_IN_SUMMARY".to_owned(),
+        progressive_clauses: Vec::new(),
+        cleanup_input: None,
+        cleanup_output: None,
+        final_text: "CLEAN_SECRET_PHRASE_NEVER_IN_SUMMARY".to_owned(),
+        execution_path: "llm_accepted".to_owned(),
+        guard_violations: Vec::new(),
+        latencies_ms: StageLatenciesMs::default(),
+        injection_outcome: InjectionOutcomeKind::InsertedDirectAx,
+        post_paste: None,
+        flagged: true,
+        flag_note: None,
+        has_audio: false,
+        gold_label: None,
+        label_tags: Vec::new(),
+    };
+    fb_store.save_trace(
+        &trace,
+        &FeedbackSecurityContext {
+            is_secure_field: false,
+            focused_subrole: None,
+            bundle_id: "com.apple.Notes".to_owned(),
+            contains_hydrated_snippet: false,
+        },
+        &fb_settings,
+        3_000,
+    )?;
+
+    let cfg = SpeakConfig {
+        mux_control_socket_enabled: true,
+        ..SpeakConfig::default()
+    };
+    let server = ControlSocketServer::bind_if_enabled(
+        &cfg,
+        &sock_path,
+        Arc::clone(&store),
+        cfg_dir,
+        VocabLoadMode::EncryptedPreferred,
+    )?
+    .ok_or("expected enabled server")?
+    .with_feedback_store(Arc::clone(&fb_store), true);
+    let handle = server.spawn()?;
+    let bound_path = handle.socket_path().to_path_buf();
+
+    // 1. Apply JSONL stdin-pipe state update and verify extended backwards-compatible `status`.
+    let pipe_line = serde_json::to_string(&ControlPipeMessage::StateUpdate {
+        timestamp_unix_ms: 4_000,
+        state: ControlLiveState {
+            live_state: Some("listening".to_owned()),
+            active_profile: Some("ide_code".to_owned()),
+            asr_flavor: Some("coreml-parakeet-ane".to_owned()),
+            cleanup_backend: Some("qwen3-metal".to_owned()),
+            active_repo: Some("owo-speak".to_owned()),
+        },
+    })?;
+    assert!(handle.apply_pipe_line(&pipe_line)?);
+
+    let raw_status = ControlSocketClient::request(&bound_path, &ControlRequest::Status)?;
+    let status_resp: ControlResponse<StatusResponse> = serde_json::from_slice(&raw_status)?;
+    match status_resp {
+        ControlResponse::Ok { ok: true, data } => {
+            assert_eq!(data.protocol_version, 2);
+            assert_eq!(data.live_state.as_deref(), Some("listening"));
+            assert_eq!(data.active_profile.as_deref(), Some("ide_code"));
+            assert_eq!(data.asr_flavor.as_deref(), Some("coreml-parakeet-ane"));
+            assert_eq!(data.cleanup_backend.as_deref(), Some("qwen3-metal"));
+            assert_eq!(data.active_repo.as_deref(), Some("owo-speak"));
+        }
+        other => return Err(format!("unexpected status response: {other:?}").into()),
+    }
+
+    // 2. get_latest_dictation returns newest Dictation record (skipping newer Meeting).
+    let raw_latest =
+        ControlSocketClient::request(&bound_path, &ControlRequest::GetLatestDictation)?;
+    let latest_resp: ControlResponse<LatestDictationResponse> =
+        serde_json::from_slice(&raw_latest)?;
+    match latest_resp {
+        ControlResponse::Ok { ok: true, data } => {
+            let dict = data.dictation.ok_or("expected dictation")?;
+            assert_eq!(dict.record.record_id, "dict-100");
+            assert_eq!(dict.clean_text, "Latest dictation payload.");
+        }
+        other => return Err(format!("unexpected get_latest_dictation: {other:?}").into()),
+    }
+
+    // 3. list_dictionary returns encrypted dictionary entries.
+    let raw_dict = ControlSocketClient::request(&bound_path, &ControlRequest::ListDictionary)?;
+    let dict_resp: ControlResponse<DictionaryResponse> = serde_json::from_slice(&raw_dict)?;
+    match dict_resp {
+        ControlResponse::Ok { ok: true, data } => {
+            assert_eq!(data.entries.len(), 1);
+            assert_eq!(data.entries[0].canonical, "CoreAudio");
+        }
+        other => return Err(format!("unexpected list_dictionary: {other:?}").into()),
+    }
+
+    // 4. get_feedback_summary returns counts/metrics ONLY (zero raw text).
+    let raw_fb = ControlSocketClient::request(&bound_path, &ControlRequest::GetFeedbackSummary)?;
+    let raw_fb_str = std::str::from_utf8(&raw_fb)?;
+    assert!(!raw_fb_str.contains("RAW_SECRET_PHRASE"));
+    assert!(!raw_fb_str.contains("CLEAN_SECRET_PHRASE"));
+    let fb_resp: ControlResponse<FeedbackSummaryResponse> = serde_json::from_slice(&raw_fb)?;
+    match fb_resp {
+        ControlResponse::Ok { ok: true, data } => {
+            assert!(data.enabled);
+            assert_eq!(data.trace_count, 1);
+            assert_eq!(data.flagged_count, 1);
+            assert_eq!(data.delivery_attempts, 1);
+            assert_eq!(data.auto_paste_successes, 1);
+        }
+        other => return Err(format!("unexpected get_feedback_summary: {other:?}").into()),
+    }
+
+    // 5. watch_events: up to MAX_WATCH_EVENT_CLIENTS (4) concurrent subscribers succeed,
+    //    receive initial snapshot + live events, and the 5th is rejected with `too_many_clients`.
+    let mut readers = Vec::new();
+    for _ in 0..MAX_WATCH_EVENT_CLIENTS {
+        let stream = ControlSocketClient::subscribe_events(&bound_path)?;
+        let mut reader = BufReader::new(stream);
+        let mut first_line = String::new();
+        reader.read_line(&mut first_line)?;
+        let snap: ControlResponse<ControlEvent> = serde_json::from_str(&first_line)?;
+        assert!(matches!(
+            snap,
+            ControlResponse::Ok {
+                ok: true,
+                data: ControlEvent::StateChanged { .. }
+            }
+        ));
+        readers.push(reader);
+    }
+
+    // 5th concurrent watcher must be rejected immediately with `too_many_clients`.
+    let fifth = ControlSocketClient::subscribe_events(&bound_path)?;
+    let mut fifth_reader = BufReader::new(fifth);
+    let mut fifth_line = String::new();
+    fifth_reader.read_line(&mut fifth_line)?;
+    let fifth_resp: ControlResponse<serde_json::Value> = serde_json::from_str(&fifth_line)?;
+    assert!(
+        matches!(
+            fifth_resp,
+            ControlResponse::Err {
+                ok: false,
+                ref error
+            } if error.code == "too_many_clients"
+        ),
+        "expected too_many_clients for 5th watcher, got {fifth_resp:?}"
+    );
+
+    // Publish an event over the stdin pipe -> all 4 watchers receive it!
+    let ev_line = serde_json::to_string(&ControlPipeMessage::Event {
+        event: ControlEvent::DictationCommitted {
+            timestamp_unix_ms: 5_000,
+            record_id: Some("dict-101".to_owned()),
+            active_profile: Some("chat".to_owned()),
+        },
+    })?;
+    assert!(handle.apply_pipe_line(&ev_line)?);
+
+    for reader in &mut readers {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let ev: ControlResponse<ControlEvent> = serde_json::from_str(&line)?;
+        assert!(matches!(
+            ev,
+            ControlResponse::Ok {
+                ok: true,
+                data: ControlEvent::DictationCommitted {
+                    timestamp_unix_ms: 5_000,
+                    ..
+                }
+            }
+        ));
+    }
+
+    // Drop one watcher -> slot is reclaimed so a new client can subscribe cleanly.
+    drop(readers.pop());
+    std::thread::sleep(Duration::from_millis(120));
+    let replacement = ControlSocketClient::subscribe_events(&bound_path)?;
+    let mut rep_reader = BufReader::new(replacement);
+    let mut rep_line = String::new();
+    rep_reader.read_line(&mut rep_line)?;
+    let rep_resp: ControlResponse<ControlEvent> = serde_json::from_str(&rep_line)?;
+    assert!(matches!(rep_resp, ControlResponse::Ok { ok: true, .. }));
+
+    drop(readers);
+    drop(rep_reader);
+    handle.shutdown()?;
+    assert!(!bound_path.exists());
     Ok(())
 }

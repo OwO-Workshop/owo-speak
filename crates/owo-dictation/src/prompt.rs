@@ -10,6 +10,10 @@ use crate::profiles::AppProfile;
 
 /// Maximum untrusted UI/selected context characters admitted into a prompt (`1,024`).
 pub const MAX_UNTRUSTED_CONTEXT_CHARS: usize = MAX_CONTEXT_CHARS;
+/// Maximum number of recent personal style correction examples injected per turn (`3`).
+pub const MAX_RECENT_STYLE_EXAMPLES: usize = 3;
+/// Maximum character length per side (`before` or `after`) of a `RECENT_STYLE` example (`160`).
+pub const MAX_STYLE_EXAMPLE_CHARS: usize = 160;
 
 /// Assistant response prefill locking the output inside `<cleaned>...</cleaned>`.
 pub const ASSISTANT_PREFILL: &str = "<cleaned>";
@@ -254,6 +258,23 @@ pub fn cap_untrusted_context(text: &str, limit: usize) -> String {
         .collect()
 }
 
+/// Sanitizes one side of a personal style correction example against XML/ChatML breakout,
+/// invisible Unicode, newlines, and excessive length.
+pub fn sanitize_style_example_text(text: &str) -> String {
+    let stripped = strip_untrusted_xml_breakouts(&strip_chatml_and_think_tokens(
+        &strip_invisible_and_control(text),
+    ));
+    let mut no_angles = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if matches!(ch, '<' | '>') {
+            continue;
+        }
+        no_angles.push(ch);
+    }
+    let collapsed = no_angles.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(MAX_STYLE_EXAMPLE_CHARS).collect()
+}
+
 /// Builds a KV-cache-preserving, spotlighted [`PromptBundle`] for one dictation turn.
 pub fn build_prompt_bundle(
     post_sentinel_asr: &str,
@@ -263,7 +284,7 @@ pub fn build_prompt_bundle(
     config: SpotlightingConfig,
     rng: &dyn RandomSource,
 ) -> DictationResult<PromptBundle> {
-    build_prompt_bundle_with_mode(
+    build_prompt_bundle_with_style_examples(
         post_sentinel_asr,
         ctx,
         profile,
@@ -271,6 +292,7 @@ pub fn build_prompt_bundle(
         config,
         rng,
         false,
+        &[],
     )
 }
 
@@ -286,6 +308,33 @@ pub fn build_prompt_bundle_with_mode(
     config: SpotlightingConfig,
     rng: &dyn RandomSource,
     is_command_mode: bool,
+) -> DictationResult<PromptBundle> {
+    build_prompt_bundle_with_style_examples(
+        post_sentinel_asr,
+        ctx,
+        profile,
+        phonetic,
+        config,
+        rng,
+        is_command_mode,
+        &[],
+    )
+}
+
+/// Builds a KV-cache-preserving, spotlighted [`PromptBundle`] with optional dynamic 2–3 shot
+/// personal style correction examples injected strictly into the user turn (`RECENT_STYLE:`).
+///
+/// Keeps [`STATIC_SYSTEM_PROMPT`] 100% byte-invariant so local LLM KV prefix caching stays `0 ms`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_prompt_bundle_with_style_examples(
+    post_sentinel_asr: &str,
+    ctx: &AppContext,
+    profile: AppProfile,
+    phonetic: &PhoneticRetrieval,
+    config: SpotlightingConfig,
+    rng: &dyn RandomSource,
+    is_command_mode: bool,
+    recent_style_examples: &[(String, String)],
 ) -> DictationResult<PromptBundle> {
     let sanitized_asr =
         strip_chatml_and_think_tokens(&strip_invisible_and_control(post_sentinel_asr));
@@ -345,6 +394,45 @@ pub fn build_prompt_bundle_with_mode(
             user_turn.push_str("CODE_SYMBOLS: ");
             user_turn.push_str(&symbols.join(", "));
             user_turn.push('\n');
+        }
+    }
+
+    // 2b. Optional dynamic 2–3 shot personal style correction examples strictly in user turn
+    //     so `STATIC_SYSTEM_PROMPT` stays byte-invariant for 0 ms KV prefix caching.
+    if !recent_style_examples.is_empty() {
+        let sanitized_pairs: Vec<(String, String)> = recent_style_examples
+            .iter()
+            .filter_map(|(before, after)| {
+                let clean_before = strip_delimiter_collisions(
+                    &sanitize_style_example_text(before),
+                    &transcript_tag,
+                );
+                let clean_after = strip_delimiter_collisions(
+                    &sanitize_style_example_text(after),
+                    &transcript_tag,
+                );
+                if clean_before.is_empty()
+                    || clean_after.is_empty()
+                    || clean_before == clean_after
+                    || crate::dict_learn::looks_like_secret(&clean_before)
+                    || crate::dict_learn::looks_like_secret(&clean_after)
+                {
+                    None
+                } else {
+                    Some((clean_before, clean_after))
+                }
+            })
+            .take(MAX_RECENT_STYLE_EXAMPLES)
+            .collect();
+        if !sanitized_pairs.is_empty() {
+            user_turn.push_str("RECENT_STYLE:\n");
+            for (before, after) in &sanitized_pairs {
+                user_turn.push_str("- ");
+                user_turn.push_str(before);
+                user_turn.push_str(" => ");
+                user_turn.push_str(after);
+                user_turn.push('\n');
+            }
         }
     }
 

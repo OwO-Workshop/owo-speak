@@ -18,10 +18,13 @@ pub mod store;
 pub mod vocab;
 
 pub use control_socket::{
-    CONTROL_PROTOCOL_VERSION, CONTROL_SOCKET_IO_TIMEOUT, ControlErrorBody, ControlRequest,
-    ControlResponse, ControlSocketClient, ControlSocketHandle, ControlSocketServer,
-    MAX_CONTROL_REQUEST_BYTES, MAX_CONTROL_RESPONSE_BYTES, SnippetsResponse, StatusResponse,
-    TranscriptViewResponse, check_peer_euid, handle_raw_request, verify_peer_credentials,
+    CONTROL_PROTOCOL_VERSION, CONTROL_SOCKET_IO_TIMEOUT, ControlErrorBody, ControlEvent,
+    ControlLiveState, ControlPipeMessage, ControlRequest, ControlResponse, ControlSocketClient,
+    ControlSocketHandle, ControlSocketServer, DictionaryResponse, FeedbackSummaryProvider,
+    FeedbackSummaryResponse, LatestDictationResponse, MAX_CONTROL_REQUEST_BYTES,
+    MAX_CONTROL_RESPONSE_BYTES, MAX_WATCH_EVENT_CLIENTS, MAX_WATCH_EVENT_QUEUE, SnippetsResponse,
+    StatusResponse, TranscriptViewResponse, build_feedback_summary, check_peer_euid,
+    handle_raw_request, handle_raw_request_with_context, verify_peer_credentials,
 };
 pub use error::{StoreError, StoreResult};
 pub use feedback::{

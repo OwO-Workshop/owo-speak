@@ -85,6 +85,8 @@ fn sample_trace(id: &str, created_at_unix_ms: u64, raw: &str, clean: &str) -> Fe
         flagged: false,
         flag_note: None,
         has_audio: false,
+        gold_label: None,
+        label_tags: Vec::new(),
     }
 }
 
@@ -369,6 +371,8 @@ fn feedback_purge_crypto_shreds_isolated_key_without_affecting_transcripts()
         total_cases: 12,
         passed: true,
         word_error_rate: Some(0.02),
+        asr_wer: None,
+        formatting_match_score: None,
     })?;
     assert_eq!(feedback_store.load_eval_history()?.entries.len(), 1);
 
