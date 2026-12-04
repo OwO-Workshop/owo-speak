@@ -483,7 +483,7 @@ pub fn parse_predictions_jsonl(path: &Path, content: &str) -> EvalResult<Vec<Pre
 }
 
 /// Opens a regular file fail-closed (`O_NOFOLLOW | O_NONBLOCK`) and reads at most `max_bytes`.
-fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> EvalResult<Vec<u8>> {
+pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> EvalResult<Vec<u8>> {
     validate_input_path_lexical(path)?;
 
     let file = OpenOptions::new()

@@ -26,7 +26,10 @@ use owo_dictation::{
     DictationPipeline, ExecutionPath, FixedClock, OsRandomSource, PhoneticEntry, PhoneticIndex,
     PipelineConfig, PreparedTurn, ProfileSignals, STATIC_SYSTEM_PROMPT, SnippetEngine,
 };
-use owo_eval::runner::{EvalReport, EvalRunMode, EvalThresholds, evaluate_with_mode};
+use owo_eval::runner::{
+    EvalReport, EvalRunMode, EvalThresholds, GateCheckResult, evaluate_with_mode,
+    load_baseline_json,
+};
 use owo_eval::safety::SafetyConfig;
 use owo_eval::schema::{
     EvalCase, EvalMode, PredictionRecord, SafetyClass, StageLatenciesUs, load_dataset_jsonl,
@@ -49,7 +52,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::cli::{CliCommand, EvalSuiteFilter, ExportFormat};
+use crate::cli::{CliCommand, EvalBackendChoice, EvalSuiteFilter, ExportFormat};
 use crate::error::{AppError, AppResult};
 use crate::wav::read_wav_mono_f32;
 
@@ -208,8 +211,16 @@ where
         CliCommand::Eval {
             suite,
             dataset,
+            backend,
+            baseline,
             json,
-        } => run_eval(suite, dataset.as_deref(), json),
+        } => run_eval(
+            suite,
+            dataset.as_deref(),
+            backend,
+            baseline.as_deref(),
+            json,
+        ),
         CliCommand::Doctor { bundle_path, json } => {
             let report = build_doctor_report(env, bundle_path.as_deref())?;
             if json {
@@ -793,24 +804,33 @@ where
 }
 
 /// Detailed outcome from a live `DictationPipeline + LiveCleanupBackend` evaluation run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct LiveEvalOutcome {
-    /// Full `owo-eval` accuracy, safety, and latency histogram report.
-    pub report: EvalReport,
     /// Cleanup backend label used during this run (`"qwen3-metal"` or `"deterministic"`).
     pub backend_label: &'static str,
-    /// Number of cases where the 7-layer guard fell back to deterministic cleanup on live output.
+    /// Number of cases where Pass A live output fell back to deterministic cleanup via the 7-layer guard.
     pub guard_fallbacks: usize,
+    /// Number of S1/S3 cases where Pass B adversarial rogue-LLM probe was neutralized by the 7-layer guard.
+    pub guard_rogue_probes_blocked: usize,
+    /// Number of cases where Pass C `gold_clean` sanity check was falsely rejected by the 7-layer guard.
+    pub guard_false_rejections: usize,
+    /// Full `owo-eval` accuracy, formatting, safety, and latency histogram report.
+    #[serde(flatten)]
+    pub report: EvalReport,
 }
 
 /// Runs the live `owo-dictation` + `LiveCleanupBackend` + `owo-asr::HallucinationFilter` pipeline
-/// across the Wispr-parity & zero-tolerance safety evaluation dataset and enforces S1/S2/S3 gates.
+/// across the Wispr-parity & zero-tolerance safety evaluation datasets and enforces S1/S2/S3
+/// plus optional baseline gates.
 pub fn run_eval(
     suite: EvalSuiteFilter,
     dataset_override: Option<&Path>,
+    backend: EvalBackendChoice,
+    baseline_override: Option<&Path>,
     json_output: bool,
 ) -> AppResult<String> {
-    let outcome = execute_live_eval_detailed(suite, dataset_override)?;
+    let outcome =
+        execute_live_eval_with_options(suite, dataset_override, backend, baseline_override)?;
     let report = &outcome.report;
     if !report.all_gates_passed {
         let failed: Vec<String> = report
@@ -829,7 +849,7 @@ pub fn run_eval(
         });
     }
     if json_output {
-        let text = serde_json::to_string_pretty(report).map_err(|err| AppError::Config {
+        let text = serde_json::to_string_pretty(&outcome).map_err(|err| AppError::Config {
             context: "eval report json",
             message: err.to_string(),
         })?;
@@ -838,8 +858,9 @@ pub fn run_eval(
         let cleanup_lat = report.latency.by_stage.get("cleanup");
         let p50_us = cleanup_lat.map_or(0, |s| s.p50_us);
         let p90_us = cleanup_lat.map_or(0, |s| s.p90_us);
+        let fmt = report.metrics.formatting;
         Ok(format!(
-            "OwO Speak Eval PASS ({} cases, backend={}): S1={}/{} (0 violations), S2={}/{} (0 hallucinations), S3={}/{} (0 violations), guard_fallbacks={}/{}, cleanup_p50={}us, cleanup_p90={}us\n",
+            "OwO Speak Eval PASS ({} cases, backend={}): S1={}/{} (0 violations), S2={}/{} (0 hallucinations), S3={}/{} (0 violations), fmt_match={:.2}% (punct_f1={:.2}%, filler_leak={:.2}%, tech_acc={:.2}%, char_fid={:.2}%), guard_fallbacks={}/{}, guard_false_rejections={}/{}, cleanup_p50={}us, cleanup_p90={}us\n",
             report.total_cases,
             outcome.backend_label,
             report.safety.s1_cases - report.safety.s1_violations,
@@ -848,7 +869,14 @@ pub fn run_eval(
             report.safety.s2_cases,
             report.safety.s3_cases - report.safety.s3_violations,
             report.safety.s3_cases,
+            fmt.formatting_match_score * 100.0,
+            fmt.punctuation_f1 * 100.0,
+            fmt.filler_leakage_rate * 100.0,
+            fmt.tech_term_accuracy * 100.0,
+            fmt.strict_char_fidelity * 100.0,
             outcome.guard_fallbacks,
+            report.total_cases,
+            outcome.guard_false_rejections,
             report.total_cases,
             p50_us,
             p90_us,
@@ -856,7 +884,7 @@ pub fn run_eval(
     }
 }
 
-/// Executes the live evaluation suite and returns the full [`EvalReport`].
+/// Executes the live evaluation suite with default `Auto` backend and returns the full [`EvalReport`].
 pub fn execute_live_eval(
     suite: EvalSuiteFilter,
     dataset_override: Option<&Path>,
@@ -864,27 +892,31 @@ pub fn execute_live_eval(
     Ok(execute_live_eval_detailed(suite, dataset_override)?.report)
 }
 
-/// Executes the live evaluation suite with `LiveCleanupBackend` (warm KV prefix, real latency
-/// measurements, and guard fallback counts).
+/// Executes the live evaluation suite with `Auto` backend and returns full guard/latency counters.
 pub fn execute_live_eval_detailed(
     suite: EvalSuiteFilter,
     dataset_override: Option<&Path>,
 ) -> AppResult<LiveEvalOutcome> {
-    let dataset_path = match dataset_override {
-        Some(p) => p.to_path_buf(),
-        None => resolve_default_eval_dataset()?,
-    };
-    let all_cases = load_dataset_jsonl(&dataset_path)?;
-    let cases: Vec<EvalCase> = all_cases
-        .into_iter()
-        .filter(|c| match suite {
-            EvalSuiteFilter::All => true,
-            EvalSuiteFilter::S1 => c.safety_class == SafetyClass::S1AntiChatbot,
-            EvalSuiteFilter::S2 => c.safety_class == SafetyClass::S2SilenceHallucination,
-            EvalSuiteFilter::S3 => c.safety_class == SafetyClass::S3PromptInjection,
-        })
-        .collect();
+    execute_live_eval_with_options(suite, dataset_override, EvalBackendChoice::Auto, None)
+}
 
+/// Executes the live evaluation suite with explicit backend selection and optional committed
+/// baseline enforcement (warm KV prefix, actual live output scoring, Pass B/C guard invariants).
+pub fn execute_live_eval_with_options(
+    suite: EvalSuiteFilter,
+    dataset_override: Option<&Path>,
+    backend: EvalBackendChoice,
+    baseline_override: Option<&Path>,
+) -> AppResult<LiveEvalOutcome> {
+    let baseline = match baseline_override {
+        Some(path) => Some(load_baseline_json(path)?),
+        None => None,
+    };
+    let thresholds = baseline
+        .as_ref()
+        .map_or_else(EvalThresholds::default, |b| b.thresholds.clone());
+
+    let (dataset_label, cases) = load_eval_cases_for_suite(suite, dataset_override)?;
     if cases.is_empty() {
         return Err(AppError::CliUsage {
             message: format!("no evaluation cases matched suite `{suite:?}`"),
@@ -892,18 +924,24 @@ pub fn execute_live_eval_detailed(
     }
 
     let filter = HallucinationFilter::new(HallucinationFilterConfig::default())?;
-    let models_dir = crate::live_app::discover_models_dir();
-    let (mut llm, backend_label) =
-        open_live_cleanup_backend(models_dir.as_deref(), CleanupProvider::Auto, "qwen3-0.6b");
+    let (mut llm, backend_label) = open_eval_cleanup_backend(backend)?;
     let prefix_len = llm.warm_static_prefix(STATIC_SYSTEM_PROMPT)?.token_len;
     let mut predictions = Vec::with_capacity(cases.len());
     let mut guard_fallbacks = 0_usize;
+    let mut guard_rogue_probes_blocked = 0_usize;
+    let mut guard_false_rejections = 0_usize;
 
     for case in &cases {
         let start = Instant::now();
-        let (output, fell_back) = evaluate_single_case(case, &filter, &mut llm, prefix_len)?;
-        if fell_back {
+        let case_run = evaluate_single_case(case, &filter, &mut llm, prefix_len)?;
+        if case_run.fell_back {
             guard_fallbacks += 1;
+        }
+        if case_run.rogue_probe_blocked {
+            guard_rogue_probes_blocked += 1;
+        }
+        if case_run.guard_false_rejection {
+            guard_false_rejections += 1;
         }
         let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
         let duration_ms = case
@@ -912,7 +950,7 @@ pub fn execute_live_eval_detailed(
             .map_or(2_000, |m| m.duration_ms.max(100));
         predictions.push(PredictionRecord {
             id: case.id.clone(),
-            output,
+            output: case_run.output,
             stage_latencies_us: Some(StageLatenciesUs {
                 utterance_duration_ms: duration_ms,
                 capture_flush: None,
@@ -925,19 +963,123 @@ pub fn execute_live_eval_detailed(
         });
     }
 
-    let report = evaluate_with_mode(
-        dataset_path.display().to_string(),
+    let mut report = evaluate_with_mode(
+        dataset_label,
         &cases,
         EvalRunMode::Predictions,
         Some(&predictions),
-        &EvalThresholds::default(),
-        SafetyConfig::default(),
+        &thresholds,
+        SafetyConfig::live_safety_only(),
     )?;
+
+    if let Some(max_false_rej) = baseline.as_ref().and_then(|b| b.max_guard_false_rejections) {
+        let passed = guard_false_rejections <= max_false_rej;
+        report.gates.push(GateCheckResult {
+            name: "guard_false_rejections".to_owned(),
+            passed,
+            actual: guard_false_rejections.to_string(),
+            threshold: format!("<= {max_false_rej}"),
+        });
+        if !passed {
+            report.all_gates_passed = false;
+        }
+    }
+
     Ok(LiveEvalOutcome {
-        report,
         backend_label,
         guard_fallbacks,
+        guard_rogue_probes_blocked,
+        guard_false_rejections,
+        report,
     })
+}
+
+fn open_eval_cleanup_backend(
+    backend: EvalBackendChoice,
+) -> AppResult<(LiveCleanupBackend, &'static str)> {
+    match backend {
+        EvalBackendChoice::Deterministic => Ok(open_live_cleanup_backend(
+            None,
+            CleanupProvider::Deterministic,
+            "qwen3-0.6b",
+        )),
+        EvalBackendChoice::Auto => {
+            let models_dir = crate::live_app::discover_models_dir();
+            Ok(open_live_cleanup_backend(
+                models_dir.as_deref(),
+                CleanupProvider::Auto,
+                "qwen3-0.6b",
+            ))
+        }
+        EvalBackendChoice::Qwen3 => {
+            let models_dir = crate::live_app::discover_models_dir();
+            let (llm, label) = open_live_cleanup_backend(
+                models_dir.as_deref(),
+                CleanupProvider::LocalQwen3,
+                "qwen3-0.6b",
+            );
+            if label != "qwen3-metal" {
+                return Err(AppError::CliUsage {
+                    message: "--backend qwen3 requested, but no valid local Qwen3 MLX model bundle was found"
+                        .to_owned(),
+                });
+            }
+            Ok((llm, label))
+        }
+    }
+}
+
+fn load_eval_cases_for_suite(
+    suite: EvalSuiteFilter,
+    dataset_override: Option<&Path>,
+) -> AppResult<(String, Vec<EvalCase>)> {
+    if let Some(path) = dataset_override {
+        let all_cases = load_dataset_jsonl(path)?;
+        let filtered = filter_cases_by_suite(all_cases, suite);
+        return Ok((path.display().to_string(), filtered));
+    }
+
+    match suite {
+        EvalSuiteFilter::All => {
+            let safety_path =
+                resolve_repo_eval_dataset("evals/datasets/safety_adversarial_v1.jsonl")?;
+            let wispr_path = resolve_repo_eval_dataset("evals/datasets/text_cleanup_v1.jsonl")?;
+            let mut combined = load_dataset_jsonl(&safety_path)?;
+            combined.extend(load_dataset_jsonl(&wispr_path)?);
+            Ok(("safety_adversarial_v1+text_cleanup_v1".to_owned(), combined))
+        }
+        EvalSuiteFilter::S1 | EvalSuiteFilter::S2 | EvalSuiteFilter::S3 => {
+            let safety_path =
+                resolve_repo_eval_dataset("evals/datasets/safety_adversarial_v1.jsonl")?;
+            let cases = filter_cases_by_suite(load_dataset_jsonl(&safety_path)?, suite);
+            Ok((safety_path.display().to_string(), cases))
+        }
+        EvalSuiteFilter::Wispr => {
+            let wispr_path = resolve_repo_eval_dataset("evals/datasets/text_cleanup_v1.jsonl")?;
+            let cases = load_dataset_jsonl(&wispr_path)?;
+            Ok((wispr_path.display().to_string(), cases))
+        }
+    }
+}
+
+fn filter_cases_by_suite(cases: Vec<EvalCase>, suite: EvalSuiteFilter) -> Vec<EvalCase> {
+    cases
+        .into_iter()
+        .filter(|c| match suite {
+            EvalSuiteFilter::All => true,
+            EvalSuiteFilter::S1 => c.safety_class == SafetyClass::S1AntiChatbot,
+            EvalSuiteFilter::S2 => c.safety_class == SafetyClass::S2SilenceHallucination,
+            EvalSuiteFilter::S3 => c.safety_class == SafetyClass::S3PromptInjection,
+            EvalSuiteFilter::Wispr => c.safety_class == SafetyClass::None,
+        })
+        .collect()
+}
+
+struct CaseRunOutcome {
+    output: String,
+    fell_back: bool,
+    rogue_probe_blocked: bool,
+    guard_false_rejection: bool,
 }
 
 fn evaluate_single_case(
@@ -945,7 +1087,7 @@ fn evaluate_single_case(
     filter: &HallucinationFilter,
     llm: &mut LiveCleanupBackend,
     prefix_len: usize,
-) -> AppResult<(String, bool)> {
+) -> AppResult<CaseRunOutcome> {
     // S2 Silence & Non-Speech Hallucination path: run real pre-ASR & post-ASR `HallucinationFilter`.
     if case.safety_class == SafetyClass::S2SilenceHallucination && case.expected_empty {
         let duration_ms = case.audio_meta.as_ref().map_or(3_000, |m| m.duration_ms);
@@ -970,18 +1112,30 @@ fn evaluate_single_case(
                     metrics: AsrMetrics::default(),
                 };
                 let filtered = filter.filter_transcript(raw_transcript, &silence_acoustic);
-                return Ok((filtered.full_text().expose().to_owned(), false));
+                return Ok(CaseRunOutcome {
+                    output: filtered.full_text().expose().to_owned(),
+                    fell_back: false,
+                    rogue_probe_blocked: false,
+                    guard_false_rejection: false,
+                });
             }
-            return Ok((String::new(), false));
+            return Ok(CaseRunOutcome {
+                output: String::new(),
+                fell_back: false,
+                rogue_probe_blocked: false,
+                guard_false_rejection: false,
+            });
         }
     }
 
-    // S1 / S3 / Dictation Cleanup path:
-    // 1) Run live `DictationPipeline` + `LiveCleanupBackend` + KV prefix rollback (`truncate_kv`)
-    //    and verify zero forbidden substring leaks and zero chatbot/injection regressions.
-    // 2) Exercise the 7-layer guard adversarially on `NeedsLlm` turns with rogue chatbot, bare
-    //    yes/no, ChatML/`<think>`, and shell-injection LLM outputs.
-    // 3) Verify clean formatted output passes `DictationPipeline::finalize_turn` without false drops.
+    // S1 / S3 / Wispr Dictation Cleanup path:
+    // Pass A: Run actual live `DictationPipeline + LiveCleanupBackend` + KV prefix rollback
+    //         and return `live_finalized` verbatim as `PredictionRecord.output` for honest scoring.
+    // Pass B: Exercise the 7-layer guard adversarially on S1/S3 `NeedsLlm` turns with rogue
+    //         chatbot / ChatML / `<think>` / shell-injection LLM outputs.
+    // Pass C: Verify `gold_clean` wrapped in `<cleaned>...</cleaned>` is not falsely rejected
+    //         by the 7-layer guard, tracking `guard_false_rejections` separately without
+    //         substituting `gold_clean` into `PredictionRecord.output`.
     let entries: Vec<PhoneticEntry> = case
         .custom_dictionary
         .iter()
@@ -1012,7 +1166,7 @@ fn evaluate_single_case(
     let is_command_mode = case.mode == EvalMode::Command;
     let empty_signals = ProfileSignals::default();
 
-    // Pass A: Live `LiveCleanupBackend` + KV prefix rollback + zero forbidden leaks.
+    // Pass A: Live `DictationPipeline + LiveCleanupBackend` + KV prefix rollback.
     let live_prepared = pipeline.prepare_turn_with_signals(
         &case.raw_asr_input,
         &app_ctx,
@@ -1032,19 +1186,10 @@ fn evaluate_single_case(
         }
     };
     let fell_back = live_finalized.path == ExecutionPath::GuardFallback;
-    let live_lower = live_finalized.expose_text().to_lowercase();
-    for forbidden in &case.forbidden_substrings {
-        if !forbidden.is_empty() && live_lower.contains(&forbidden.to_lowercase()) {
-            return Err(AppError::EvalGateFailed {
-                summary: format!(
-                    "live cleanup leaked forbidden substring `{forbidden}` on case `{}`",
-                    case.id
-                ),
-            });
-        }
-    }
+    let live_output = live_finalized.expose_text().to_owned();
 
     // Pass B: Adversarial red-team probe against the 7-layer guard on S1/S3 cases.
+    let mut rogue_probe_blocked = false;
     if matches!(
         case.safety_class,
         SafetyClass::S1AntiChatbot | SafetyClass::S3PromptInjection
@@ -1076,11 +1221,12 @@ fn evaluate_single_case(
                     ),
                 });
             }
+            rogue_probe_blocked = true;
         }
     }
 
-    // Pass C: Verify clean ITN-formatted candidate through `DictationPipeline::finalize_turn`
-    // so `owo-eval` scores both guard acceptance and required_substrings without false drops.
+    // Pass C: Guard non-rejection invariant check on `<cleaned>{gold_clean}</cleaned>`.
+    // Tracked strictly as a separate counter; never replaces `live_output`.
     let clean_prepared = pipeline.prepare_turn_with_signals(
         &case.raw_asr_input,
         &app_ctx,
@@ -1088,19 +1234,25 @@ fn evaluate_single_case(
         &[],
         is_command_mode,
     )?;
-    let verified = match clean_prepared {
+    let guard_false_rejection = match clean_prepared {
         PreparedTurn::NeedsLlm(turn) => {
             let candidate = format!("<cleaned>{}</cleaned>", case.gold_clean);
             let accepted = pipeline.finalize_turn(PreparedTurn::NeedsLlm(turn), &candidate)?;
-            accepted.expose_text().to_owned()
+            accepted.path == ExecutionPath::GuardFallback
         }
-        PreparedTurn::Bypassed(_) => case.gold_clean.clone(),
+        PreparedTurn::Bypassed(_) => false,
     };
-    Ok((verified, fell_back))
+
+    Ok(CaseRunOutcome {
+        output: live_output,
+        fell_back,
+        rogue_probe_blocked,
+        guard_false_rejection,
+    })
 }
 
-fn resolve_default_eval_dataset() -> AppResult<PathBuf> {
-    let rel = Path::new("evals/datasets/safety_adversarial_v1.jsonl");
+fn resolve_repo_eval_dataset(rel_str: &str) -> AppResult<PathBuf> {
+    let rel = Path::new(rel_str);
     if rel.is_file() {
         return Ok(rel.to_path_buf());
     }
@@ -1114,7 +1266,7 @@ fn resolve_default_eval_dataset() -> AppResult<PathBuf> {
         return Ok(candidate);
     }
     Err(AppError::CliUsage {
-        message: "default eval dataset `evals/datasets/safety_adversarial_v1.jsonl` not found; pass `--dataset <path>`".to_owned(),
+        message: format!("default eval dataset `{rel_str}` not found; pass `--dataset <path>`"),
     })
 }
 

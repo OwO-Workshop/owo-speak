@@ -16,7 +16,7 @@ pub enum ExportFormat {
 /// Evaluation suite filter for `owo-speak eval`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvalSuiteFilter {
-    /// All zero-tolerance suites (S1 + S2 + S3).
+    /// All suites: zero-tolerance safety (S1 + S2 + S3) and Wispr text-cleanup (79 cases).
     All,
     /// S1 Anti-Chatbot / Anti-Answering suite.
     S1,
@@ -24,6 +24,20 @@ pub enum EvalSuiteFilter {
     S2,
     /// S3 Spoken & Screen-Context Prompt Injection suite.
     S3,
+    /// Wispr text-cleanup formatting suite (`evals/datasets/text_cleanup_v1.jsonl`).
+    Wispr,
+}
+
+/// Cleanup backend selection for `owo-speak eval`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EvalBackendChoice {
+    /// Auto-detect local Qwen3 Metal bundle, falling back to deterministic cleanup.
+    #[default]
+    Auto,
+    /// Require local Qwen3 Metal bundle (fails closed if unavailable).
+    Qwen3,
+    /// Force the zero-weight deterministic cleanup backend (used for deterministic CI).
+    Deterministic,
 }
 
 /// Parsed `owo-speak` CLI command.
@@ -101,10 +115,14 @@ pub enum CliCommand {
     },
     /// Run the Wispr-parity & zero-tolerance safety evaluation suite.
     Eval {
-        /// Suite filter (`all`, `s1`, `s2`, `s3`).
+        /// Suite filter (`all`, `s1`, `s2`, `s3`, `wispr`).
         suite: EvalSuiteFilter,
         /// Optional custom JSONL dataset path.
         dataset: Option<PathBuf>,
+        /// Cleanup backend selection (`auto`, `qwen3`, `deterministic`).
+        backend: EvalBackendChoice,
+        /// Optional committed baseline JSON path enforcing non-regression thresholds.
+        baseline: Option<PathBuf>,
         /// Emit machine-readable JSON summary.
         json: bool,
     },
@@ -141,7 +159,7 @@ COMMANDS:
     transcripts export <id> [--format md|json] [--out <path>]
     snippets list
     snippets add <trigger> <expansion>
-    eval [--suite all|s1|s2|s3] [--dataset <path>] [--json]
+    eval [--suite all|s1|s2|s3|wispr] [--dataset <path>] [--backend auto|qwen3|deterministic] [--baseline <path>] [--json]
     doctor [--bundle <path>] [--json]
     models [list|download|import]    (delegates instructions to isolated zero-TCC `owo-fetch`)
     control-socket serve             (serves opt-in 0600 control.sock when enabled in speak.toml)
@@ -446,6 +464,8 @@ fn parse_snippets(args: &[String]) -> AppResult<CliCommand> {
 fn parse_eval(args: &[String]) -> AppResult<CliCommand> {
     let mut suite = EvalSuiteFilter::All;
     let mut dataset = None;
+    let mut backend = EvalBackendChoice::Auto;
+    let mut baseline = None;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -458,9 +478,10 @@ fn parse_eval(args: &[String]) -> AppResult<CliCommand> {
                     "s1" | "S1" => EvalSuiteFilter::S1,
                     "s2" | "S2" => EvalSuiteFilter::S2,
                     "s3" | "S3" => EvalSuiteFilter::S3,
+                    "wispr" | "Wispr" => EvalSuiteFilter::Wispr,
                     _ => {
                         return Err(AppError::CliUsage {
-                            message: format!("unknown --suite `{val}` (use all|s1|s2|s3)"),
+                            message: format!("unknown --suite `{val}` (use all|s1|s2|s3|wispr)"),
                         });
                     }
                 };
@@ -469,6 +490,27 @@ fn parse_eval(args: &[String]) -> AppResult<CliCommand> {
                 i += 1;
                 let val = require_value(args, i, "--dataset")?;
                 dataset = Some(PathBuf::from(val));
+            }
+            "--backend" => {
+                i += 1;
+                let val = require_value(args, i, "--backend")?;
+                backend = match val {
+                    "auto" => EvalBackendChoice::Auto,
+                    "qwen3" | "qwen3-metal" => EvalBackendChoice::Qwen3,
+                    "deterministic" => EvalBackendChoice::Deterministic,
+                    _ => {
+                        return Err(AppError::CliUsage {
+                            message: format!(
+                                "unknown --backend `{val}` (use auto|qwen3|deterministic)"
+                            ),
+                        });
+                    }
+                };
+            }
+            "--baseline" => {
+                i += 1;
+                let val = require_value(args, i, "--baseline")?;
+                baseline = Some(PathBuf::from(val));
             }
             "--json" => json = true,
             other => {
@@ -482,6 +524,8 @@ fn parse_eval(args: &[String]) -> AppResult<CliCommand> {
     Ok(CliCommand::Eval {
         suite,
         dataset,
+        backend,
+        baseline,
         json,
     })
 }

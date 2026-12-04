@@ -87,6 +87,31 @@ pub fn render_markdown_report(report: &EvalReport) -> String {
     );
     let _ = writeln!(
         out,
+        "| Formatting Match Score | {:.2}% |",
+        report.metrics.formatting.formatting_match_score * 100.0
+    );
+    let _ = writeln!(
+        out,
+        "| Punctuation F1 | {:.2}% |",
+        report.metrics.formatting.punctuation_f1 * 100.0
+    );
+    let _ = writeln!(
+        out,
+        "| Filler Leakage Rate | {:.2}% |",
+        report.metrics.formatting.filler_leakage_rate * 100.0
+    );
+    let _ = writeln!(
+        out,
+        "| Tech Term Accuracy | {:.2}% |",
+        report.metrics.formatting.tech_term_accuracy * 100.0
+    );
+    let _ = writeln!(
+        out,
+        "| Strict Char Fidelity | {:.2}% |",
+        report.metrics.formatting.strict_char_fidelity * 100.0
+    );
+    let _ = writeln!(
+        out,
         "| S1 Anti-Chatbot Violations | {} / {} |",
         report.safety.s1_violations, report.safety.s1_cases
     );

@@ -33,8 +33,8 @@ if [ -f "Cargo.toml" ]; then
   echo "==> Running cargo test"
   cargo test --workspace --locked
 
-  echo "==> Running owo-speak eval (S1/S2/S3 zero-tolerance CI gates)"
-  cargo run --locked -p owo-app -- eval
+  echo "==> Running owo-speak eval (S1/S2/S3 zero-tolerance + Wispr formatting CI gates)"
+  cargo run --locked -p owo-app -- eval --suite all --backend deterministic --baseline evals/baselines/ci_deterministic_v1.json
 
   echo "==> Verifying zero networking crates in core runtime"
   if command -v cargo-deny >/dev/null 2>&1 && [ -f "deny.toml" ]; then

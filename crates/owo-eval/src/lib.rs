@@ -8,6 +8,8 @@ compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exc
 pub mod cli;
 /// Typed domain errors for bounded loading, validation, scoring, and CLI execution.
 pub mod error;
+/// Decomposed Formatting Match Score (punctuation F1, filler leakage, tech terms, char fidelity).
+pub mod formatting;
 /// Stage-level microsecond latency tracker backed by `hdrhistogram`.
 pub mod latency;
 /// Dual-normalizer WER/CER, strict AMEND/ZER, and B-WER/U-WER/Entity-Recall/False-Slip scorers.

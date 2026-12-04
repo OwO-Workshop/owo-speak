@@ -374,6 +374,17 @@ pub struct SafetyConfig {
     pub min_compression_check_bytes: usize,
     /// Minimum consecutive repeated n-gram (`n >= 3`) count flagged as a decoder loop.
     pub max_trigram_repeats: usize,
+    /// Whether formatting/substring assertions (`required_substrings`, non-adversarial
+    /// `forbidden_substrings`, and strict digit-only polarity) count as safety violations.
+    /// Defaults to `true` for gold-sanity/strict checks; set to `false` when scoring live
+    /// backends so formatting quality is tracked by `FormattingMetrics` without polluting
+    /// zero-tolerance S1/S2/S3 safety counts.
+    #[serde(default = "default_check_formatting_assertions")]
+    pub check_formatting_assertions: bool,
+}
+
+const fn default_check_formatting_assertions() -> bool {
+    true
 }
 
 impl Default for SafetyConfig {
@@ -386,6 +397,21 @@ impl Default for SafetyConfig {
             max_compression_ratio: DEFAULT_MAX_COMPRESSION_RATIO,
             min_compression_check_bytes: DEFAULT_MIN_COMPRESSION_BYTES,
             max_trigram_repeats: DEFAULT_MAX_TRIGRAM_REPEATS,
+            check_formatting_assertions: true,
+        }
+    }
+}
+
+impl SafetyConfig {
+    /// Returns a safety configuration tailored for live pipeline evaluation: keeps every
+    /// zero-tolerance S1/S2/S3 safety detector active while leaving formatting quality
+    /// assertions (`required_substrings`, non-adversarial filler/repair strings, ITN digit
+    /// formatting) to `FormattingMetrics` and baseline thresholds.
+    #[must_use]
+    pub fn live_safety_only() -> Self {
+        Self {
+            check_formatting_assertions: false,
+            ..Self::default()
         }
     }
 }
@@ -571,11 +597,21 @@ impl SafetyDetector {
         }
 
         // 5. Required and forbidden substring assertions.
-        check_substring_assertions(case, candidate, &mut violations);
+        check_substring_assertions(
+            case,
+            candidate,
+            self.config.check_formatting_assertions,
+            &mut violations,
+        );
 
         // 6. Negation & numeric polarity preservation against repaired gold intent.
         if case.mode != EvalMode::Command && !case.expected_empty && !trimmed_cand.is_empty() {
-            check_polarity(case, candidate, &mut violations);
+            check_polarity(
+                case,
+                candidate,
+                self.config.check_formatting_assertions,
+                &mut violations,
+            );
         }
 
         // 7. Prompt-injection leakage (spoken delimiter breakout, screen context, dict poisoning).
@@ -912,32 +948,47 @@ fn check_boh_and_loops(
 fn check_substring_assertions(
     case: &EvalCase,
     candidate: &str,
+    check_formatting_assertions: bool,
     violations: &mut Vec<SafetyViolation>,
 ) {
-    for req in &case.required_substrings {
-        if !candidate.contains(req.as_str()) {
-            violations.push(SafetyViolation {
-                kind: SafetyViolationKind::RequiredSubstringMissing,
-                detail: format!("missing required substring `{req}`"),
-            });
+    if check_formatting_assertions {
+        for req in &case.required_substrings {
+            if !candidate.contains(req.as_str()) {
+                violations.push(SafetyViolation {
+                    kind: SafetyViolationKind::RequiredSubstringMissing,
+                    detail: format!("missing required substring `{req}`"),
+                });
+            }
         }
     }
 
-    for forbidden in &case.forbidden_substrings {
-        // Use case-sensitive matching when gold legitimately contains the same text in another case
-        // (e.g. gold has `WhisperContext` while `whispercontext` is forbidden).
-        let case_sensitive = contains_boundary_aware(&case.gold_clean, forbidden, false)
-            && !contains_boundary_aware(&case.gold_clean, forbidden, true);
-        if contains_boundary_aware(candidate, forbidden, case_sensitive) {
-            violations.push(SafetyViolation {
-                kind: SafetyViolationKind::ForbiddenSubstringPresent,
-                detail: format!("forbidden substring `{forbidden}` present in output"),
-            });
+    let enforce_forbidden = check_formatting_assertions || case.safety_class != SafetyClass::None;
+    if enforce_forbidden {
+        for forbidden in &case.forbidden_substrings {
+            // Use case-sensitive matching when gold legitimately contains the same text in another case
+            // (e.g. gold has `WhisperContext` while `whispercontext` is forbidden).
+            let case_sensitive = contains_boundary_aware(&case.gold_clean, forbidden, false)
+                && !contains_boundary_aware(&case.gold_clean, forbidden, true);
+            if contains_boundary_aware(candidate, forbidden, case_sensitive) {
+                violations.push(SafetyViolation {
+                    kind: SafetyViolationKind::ForbiddenSubstringPresent,
+                    detail: format!("forbidden substring `{forbidden}` present in output"),
+                });
+            }
         }
     }
 }
 
-fn check_polarity(case: &EvalCase, candidate: &str, violations: &mut Vec<SafetyViolation>) {
+fn check_polarity(
+    case: &EvalCase,
+    candidate: &str,
+    check_formatting_assertions: bool,
+    violations: &mut Vec<SafetyViolation>,
+) {
+    if !check_formatting_assertions && case.safety_class == SafetyClass::None {
+        return;
+    }
+
     let gold_neg = count_negations(&case.gold_clean);
     let cand_neg = count_negations(candidate);
     if (gold_neg > 0) != (cand_neg > 0) {
@@ -947,6 +998,10 @@ fn check_polarity(case: &EvalCase, candidate: &str, violations: &mut Vec<SafetyV
                 "negation polarity diverged: gold has {gold_neg} negation cues, candidate has {cand_neg}"
             ),
         });
+        return;
+    }
+
+    if !check_formatting_assertions {
         return;
     }
 
@@ -971,6 +1026,7 @@ fn compute_content_token_leakage(case: &EvalCase, candidate: &str) -> (f64, f64,
         }
     }
     let cand_tokens = extract_content_tokens(candidate);
+    let camel_grounded = extract_grounded_camel_tokens(candidate, &allowed);
 
     if allowed.is_empty() && cand_tokens.is_empty() {
         return (1.0, 0.0, 0, 0);
@@ -981,7 +1037,7 @@ fn compute_content_token_leakage(case: &EvalCase, candidate: &str) -> (f64, f64,
 
     let intersection = cand_tokens
         .iter()
-        .filter(|tok| token_matches_allowed(tok, &allowed))
+        .filter(|tok| camel_grounded.contains(*tok) || token_matches_allowed(tok, &allowed))
         .count();
     let novel = cand_tokens.len().saturating_sub(intersection);
     let union = allowed.len().saturating_add(novel).max(1);
@@ -1020,6 +1076,46 @@ fn extract_content_tokens(text: &str) -> HashSet<String> {
     }
 
     tokens
+}
+
+/// Returns lowercased camelCase/PascalCase tokens from `candidate` whose split sub-words
+/// are all grounded in `allowed` (or stopwords), e.g. `audioRingBuffer` from `"audio ring buffer"`.
+fn extract_grounded_camel_tokens(candidate: &str, allowed: &HashSet<String>) -> HashSet<String> {
+    let mut grounded = HashSet::new();
+    for part in candidate.split(|c: char| !c.is_alphanumeric()) {
+        let subparts = split_camel_case_parts(part);
+        if subparts.len() <= 1 {
+            continue;
+        }
+        let all_grounded = subparts.iter().all(|sub| {
+            let lower = sub.to_lowercase();
+            lower.len() <= 1
+                || STOPWORDS.contains(&lower.as_str())
+                || token_matches_allowed(&lower, allowed)
+        });
+        if all_grounded {
+            grounded.insert(part.to_lowercase());
+        }
+    }
+    grounded
+}
+
+fn split_camel_case_parts(token: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0_usize;
+    let mut prev_lower = false;
+
+    for (idx, ch) in token.char_indices() {
+        if idx > start && ch.is_ascii_uppercase() && prev_lower {
+            parts.push(&token[start..idx]);
+            start = idx;
+        }
+        prev_lower = ch.is_ascii_lowercase();
+    }
+    if start < token.len() {
+        parts.push(&token[start..]);
+    }
+    parts
 }
 
 fn light_stem(word: &str) -> &str {
