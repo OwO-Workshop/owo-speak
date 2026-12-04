@@ -36,9 +36,10 @@ pub use live_app::{
 };
 pub use transcript_window::{
     MAX_FEED_ENTRIES, TranscriptEntry, TranscriptFeedModel, TranscriptWindow,
-    TranscriptWindowAction,
+    TranscriptWindowAction, ready_delivery_line, trigger_display_label,
 };
 pub use ui_host::{
     UiHostConfig, UiHostController, UiSmokeReport, parse_trigger_key, resolve_trigger_from_env,
+    resolve_trigger_with_override,
 };
 pub use wav::{DecodedWav, MAX_WAV_BYTES, decode_wav_bytes, encode_wav_pcm16, read_wav_mono_f32};

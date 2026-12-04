@@ -9,16 +9,26 @@ compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exc
 
 use std::process::ExitCode;
 
+use owo_app::commands::{AppPaths, load_speak_config};
 use owo_app::live_app::run_live_desktop_app;
 use owo_app::ui_host::{UiHostConfig, UiHostController};
 use owo_core::disable_core_dumps;
 
+fn load_host_config() -> UiHostConfig {
+    let speak_cfg = AppPaths::from_default_env()
+        .ok()
+        .and_then(|paths| load_speak_config(&paths.config_path).ok())
+        .unwrap_or_default();
+    UiHostConfig::from_speak_config(&speak_cfg)
+}
+
 fn main() -> ExitCode {
     let _ = disable_core_dumps();
 
+    let host_config = load_host_config();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--smoke-check") {
-        let controller = match UiHostController::initialize(UiHostConfig::default()) {
+        let controller = match UiHostController::initialize(host_config) {
             Ok(c) => c,
             Err(err) => {
                 eprintln!("owo-ui initialization failed: {err}");
@@ -38,7 +48,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if let Err(err) = run_live_desktop_app(UiHostConfig::default()) {
+    if let Err(err) = run_live_desktop_app(host_config) {
         eprintln!("owo-ui live runloop exited with error: {err}");
         return ExitCode::FAILURE;
     }

@@ -9,6 +9,13 @@ OUT_ROOT="${OWO_BUNDLE_OUT_DIR:-$ROOT_DIR/target/bundle}"
 APP_NAME="OwO Speak.app"
 XPC_NAME="dev.constdecimalserrno.owo-speak.core.xpc"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+CODESIGN_EXTRA_ARGS=()
+if [ "$SIGN_IDENTITY" != "-" ]; then
+  case "$SIGN_IDENTITY" in
+    "Developer ID"*) ;;
+    *) CODESIGN_EXTRA_ARGS+=(--timestamp=none) ;;
+  esac
+fi
 
 echo "==> Validating Info.plist and entitlement plists with plutil -lint"
 plutil -lint \
@@ -67,6 +74,7 @@ echo "==> Signing embedded App-Sandboxed zero-network XPC service ($SIGN_IDENTIT
 codesign \
   --force \
   --options runtime \
+  ${CODESIGN_EXTRA_ARGS[@]+"${CODESIGN_EXTRA_ARGS[@]}"} \
   --entitlements "$ROOT_DIR/entitlements/owo-core-xpc.entitlements" \
   --sign "$SIGN_IDENTITY" \
   "$STAGED_XPC"
@@ -75,6 +83,7 @@ echo "==> Signing sibling owo-speak helper binary ($SIGN_IDENTITY)"
 codesign \
   --force \
   --options runtime \
+  ${CODESIGN_EXTRA_ARGS[@]+"${CODESIGN_EXTRA_ARGS[@]}"} \
   --entitlements "$ROOT_DIR/entitlements/owo-ui.entitlements" \
   --sign "$SIGN_IDENTITY" \
   "$STAGED_APP/Contents/MacOS/owo-speak"
@@ -83,6 +92,7 @@ echo "==> Signing outer OwO Speak.app bundle ($SIGN_IDENTITY)"
 codesign \
   --force \
   --options runtime \
+  ${CODESIGN_EXTRA_ARGS[@]+"${CODESIGN_EXTRA_ARGS[@]}"} \
   --entitlements "$ROOT_DIR/entitlements/owo-ui.entitlements" \
   --sign "$SIGN_IDENTITY" \
   "$STAGED_APP"

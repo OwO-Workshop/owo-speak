@@ -45,16 +45,17 @@ use owo_llm::{LifecycleConfig, RamState};
 use owo_macos::{
     AccessibilityStatus, AudioCaptureTccStatus, CarbonHotKeyHandle, ContextExtractError,
     ContextExtractor, ContextExtractorConfig, ContextWorker, DictationDisplayState, EventTapHandle,
-    ExtractedContext, FocusMismatch, FocusProbeBackend, FocusSnapshot, HotkeyAction,
-    HotkeyStateMachine, HotkeySummary, HudAction, HudEvent, HudState, HudStateMachine,
-    InjectionConfig, InjectionResult, KVK_ESCAPE, MacOsError, MenuBarAction, MenuBarPaths,
-    MenuBarState, MetalWaveformRenderer, MicrophoneTccStatus, NativeMenuBarController,
-    OwOPillWindow, PasteboardBackend, RawTapEvent, RealContextBackend, RealDirectAxBackend,
-    RealFocusProbeBackend, RealKeyEventBackend, RealPasteboardBackend, Rect, RepoSymbol,
-    ScreenGeometry, SharedMeterBuffer, SystemSettingsPane, TccPermissionsState, TextInjector,
-    ThemePaths, ThemeWatcher, ThreadSleeper, TransientMarkers, TriggerKey, accessibility_status,
-    active_screen_geometry, check_fn_conflict, configure_accessory_activation_policy,
-    open_system_settings_pane, request_accessibility_trust_prompt,
+    ExtractedContext, FnConflictStatus, FocusMismatch, FocusProbeBackend, FocusSnapshot,
+    HotkeyAction, HotkeyStateMachine, HotkeySummary, HudAction, HudEvent, HudState,
+    HudStateMachine, InjectionConfig, InjectionResult, KVK_ESCAPE, MacOsError, MenuBarAction,
+    MenuBarPaths, MenuBarState, MetalWaveformRenderer, MicrophoneTccStatus,
+    NativeMenuBarController, OwOPillWindow, PasteboardBackend, RawTapEvent, RealContextBackend,
+    RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend, RealPasteboardBackend, Rect,
+    RepoSymbol, ScreenGeometry, SharedMeterBuffer, SystemSettingsPane, TccPermissionsState,
+    TextInjector, ThemePaths, ThemeWatcher, ThreadSleeper, TransientMarkers, TriggerKey,
+    accessibility_status, active_screen_geometry, check_fn_conflict,
+    configure_accessory_activation_policy, open_system_settings_pane,
+    request_accessibility_trust_prompt,
 };
 use owo_meeting::{
     CoreAudioProcessTap, MeetingConfig, MeetingError, MeetingEvent, MeetingResult, MeetingSession,
@@ -69,6 +70,7 @@ use crate::commands::{AppPaths, build_dictation_pipeline, load_speak_config, sav
 use crate::error::{AppError, AppResult};
 use crate::transcript_window::{
     TranscriptEntry, TranscriptFeedModel, TranscriptWindow, TranscriptWindowAction,
+    ready_delivery_line,
 };
 use crate::ui_host::UiHostConfig;
 
@@ -76,6 +78,8 @@ use crate::ui_host::UiHostConfig;
 const UI_TICK_INTERVAL_SECS: f64 = 0.016;
 /// Retry interval when Accessibility TCC trust is not yet granted (`2 s`).
 const ACCESSIBILITY_RETRY_INTERVAL_NS: u64 = 2_000_000_000;
+/// Periodic live `CGEventTap` health & `AppleFnUsageType` conflict poll cadence (`2 s`).
+const TAP_HEALTH_CHECK_INTERVAL_NS: u64 = 2_000_000_000;
 /// Hot-reload poll cadence for `~/.config/owo/owo.toml` theme changes (`500 ms`).
 const THEME_POLL_INTERVAL_NS: u64 = 500_000_000;
 /// Audio/DSP worker sleep between empty SPSC polls while dictating (`8 ms`).
@@ -264,6 +268,7 @@ pub enum WorkerEvent {
 /// Pure, clock-injected desktop coordinator testable headlessly without an AppKit window server.
 pub struct LiveDesktopCoordinator {
     hotkey_sm: HotkeyStateMachine,
+    desired_trigger: TriggerKey,
     hud_sm: HudStateMachine,
     menu_state: MenuBarState,
     feed: TranscriptFeedModel,
@@ -303,9 +308,10 @@ impl LiveDesktopCoordinator {
         let status_line = format_status_line(&menu_state);
         Ok(Self {
             hotkey_sm,
+            desired_trigger: config.hotkey.trigger,
             hud_sm,
             menu_state,
-            feed: TranscriptFeedModel::new(status_line),
+            feed: TranscriptFeedModel::with_trigger(status_line, config.hotkey.trigger),
             paths,
             config_path,
             tap_armed,
@@ -324,10 +330,72 @@ impl LiveDesktopCoordinator {
         &self.feed
     }
 
-    /// Active physical trigger key (`Cmd+O`, `Fn`, or `RightOption`).
+    /// Active physical trigger key (`Fn`, `RightOption`, or `Cmd+O`).
     #[must_use]
     pub fn trigger_key(&self) -> TriggerKey {
         self.hotkey_sm.config().trigger
+    }
+
+    /// User-configured desired trigger key (differs from [`Self::trigger_key`] only while a
+    /// temporary Carbon `Cmd+O` fallback is active awaiting Accessibility TCC for `Fn`).
+    #[must_use]
+    pub const fn desired_trigger(&self) -> TriggerKey {
+        self.desired_trigger
+    }
+
+    /// Switches the active [`HotkeyStateMachine`], Menu Bar summary, and Live Transcripts copy
+    /// to `trigger` (used for temporary Carbon `Cmd+O` fallback and promotion back to `Fn`).
+    pub fn set_active_trigger(&mut self, trigger: TriggerKey) -> AppResult<bool> {
+        if self.hotkey_sm.config().trigger == trigger {
+            return Ok(false);
+        }
+        let mut next_cfg = self.hotkey_sm.config();
+        next_cfg.trigger = trigger;
+        self.hotkey_sm = HotkeyStateMachine::new(next_cfg)?;
+        self.menu_state.hotkey = HotkeySummary::from_trigger(trigger, false);
+        self.menu_state.fn_conflict = check_fn_conflict(trigger);
+        self.feed.set_trigger(trigger);
+        if self.active_dictation_id.is_none() {
+            self.feed.set_delivery(ready_delivery_line(trigger));
+        }
+        self.refresh_feed_status();
+        Ok(true)
+    }
+
+    /// Applies periodic `EventTapHandle::is_healthy()` and live `check_fn_conflict()` probe
+    /// results, scheduling immediate tap recreation when a post-sleep dead tap or TCC revocation
+    /// is detected and refreshing the `Fn` conflict banner without requiring a restart.
+    pub fn on_tap_health_check(
+        &mut self,
+        tap_healthy: bool,
+        ax_status: AccessibilityStatus,
+        fn_conflict: FnConflictStatus,
+    ) -> Vec<DesktopCommand> {
+        let mut out = Vec::new();
+        let mut changed = false;
+
+        if self.menu_state.fn_conflict != fn_conflict {
+            self.menu_state.fn_conflict = fn_conflict;
+            changed = true;
+        }
+
+        if self.tap_armed && !tap_healthy {
+            self.tap_armed = false;
+            let reported = if ax_status == AccessibilityStatus::Trusted {
+                AccessibilityStatus::TapUnavailable
+            } else {
+                ax_status
+            };
+            self.menu_state.permissions.accessibility = reported;
+            self.refresh_feed_status();
+            changed = true;
+            out.push(DesktopCommand::RetryEventTap);
+        }
+
+        if changed {
+            out.push(DesktopCommand::SyncUi);
+        }
+        out
     }
 
     /// Current HUD state (`Hidden`, `Listening`, `Processing`, `MeetingRecording`, `Committed`, `Error`).
@@ -401,12 +469,12 @@ impl LiveDesktopCoordinator {
 
     /// Feeds one raw `CGEventTap` event through [`HotkeyStateMachine`] and maps actions to commands.
     pub fn on_tap_event(&mut self, event: RawTapEvent) -> Vec<DesktopCommand> {
-        let is_escape_cancel = matches!(
+        let immediate_cancel = matches!(
             event,
             RawTapEvent::KeyDown {
                 keycode: KVK_ESCAPE,
                 ..
-            }
+            } | RawTapEvent::OtherKeyPressed { .. }
         );
         let actions = self.hotkey_sm.handle_event(event);
         let mut out = Vec::new();
@@ -423,7 +491,7 @@ impl LiveDesktopCoordinator {
                     self.commit_dictation_transition(timestamp_ns, &mut out);
                 }
                 HotkeyAction::CancelDictation { timestamp_ns } => {
-                    self.cancel_dictation_transition(timestamp_ns, !is_escape_cancel, &mut out);
+                    self.cancel_dictation_transition(timestamp_ns, !immediate_cancel, &mut out);
                 }
                 HotkeyAction::EnterHandsFree { .. } | HotkeyAction::TapReenabled { .. } => {}
             }
@@ -566,7 +634,10 @@ impl LiveDesktopCoordinator {
                 session_id,
                 live_text,
             } => {
-                if self.active_dictation_id == Some(session_id) && !live_text.trim().is_empty() {
+                if self.active_dictation_id == Some(session_id)
+                    && self.menu_state.dictation != DictationDisplayState::CommandMode
+                    && !live_text.trim().is_empty()
+                {
                     self.feed.push_entry(TranscriptEntry {
                         id: format!("live-{session_id}"),
                         label: "Live (formatting…)".to_owned(),
@@ -746,6 +817,7 @@ impl LiveDesktopCoordinator {
         self.pending_short_tap_hide_deadline_ns = None;
         if let Some(session_id) = self.active_dictation_id {
             if command_mode {
+                self.feed.remove_entry(&format!("live-{session_id}"));
                 self.menu_state.dictation = DictationDisplayState::CommandMode;
                 self.feed
                     .set_delivery("Command Mode active — speak rewrite instruction…".to_owned());
@@ -1724,6 +1796,7 @@ fn run_pipeline_worker_loop(
                         && run.session_id == session_id
                     {
                         run.command_mode = true;
+                        run.clause_formatter = ProgressiveClauseFormatter::new();
                     }
                 }
                 WorkerCommand::CommitDictation { session_id } => {
@@ -2482,6 +2555,7 @@ struct LiveLoopState {
     waveform: Option<MetalWaveformRenderer>,
     theme_watcher: Option<ThemeWatcher>,
     last_theme_poll_ns: u64,
+    last_health_check_ns: u64,
     menubar: NativeMenuBarController,
     worker: LivePipelineWorker,
     shutting_down: Arc<AtomicBool>,
@@ -2540,6 +2614,24 @@ define_class!(
             }
             commands.extend(state.coordinator.on_tick(now_ns));
 
+            if now_ns.saturating_sub(state.last_health_check_ns) >= TAP_HEALTH_CHECK_INTERVAL_NS {
+                state.last_health_check_ns = now_ns;
+                let tap_healthy = state
+                    .event_tap
+                    .as_ref()
+                    .is_some_and(EventTapHandle::is_healthy);
+                if !tap_healthy && let Some(mut dead_tap) = state.event_tap.take() {
+                    dead_tap.stop();
+                }
+                let ax = accessibility_status();
+                let fn_conflict = check_fn_conflict(state.coordinator.trigger_key());
+                commands.extend(
+                    state
+                        .coordinator
+                        .on_tap_health_check(tap_healthy, ax, fn_conflict),
+                );
+            }
+
             let mut need_sync = false;
             let mut should_quit = false;
 
@@ -2587,18 +2679,31 @@ define_class!(
                     DesktopCommand::RetryEventTap => {
                         let ax = accessibility_status();
                         if ax == AccessibilityStatus::Trusted {
-                            let tap_trigger = if state.carbon_hotkey.is_some() {
-                                TriggerKey::Fn
-                            } else {
-                                state.coordinator.trigger_key()
-                            };
+                            let desired = state.coordinator.desired_trigger();
+                            let promoting_from_fallback =
+                                desired != TriggerKey::CommandO && state.carbon_hotkey.is_some();
+                            let tap_trigger =
+                                if desired == TriggerKey::CommandO && state.carbon_hotkey.is_some() {
+                                    TriggerKey::Fn
+                                } else {
+                                    desired
+                                };
                             match EventTapHandle::start_for_trigger(tap_trigger) {
                                 Ok(handle) => {
-                                    state.event_tap = Some(handle);
-                                    if state
-                                        .coordinator
-                                        .set_tap_status(true, AccessibilityStatus::Trusted)
+                                    if promoting_from_fallback
+                                        && let Some(mut carbon) = state.carbon_hotkey.take()
                                     {
+                                        carbon.stop();
+                                    }
+                                    state.event_tap = Some(handle);
+                                    let trigger_changed = state
+                                        .coordinator
+                                        .set_active_trigger(desired)
+                                        .unwrap_or(false);
+                                    let tap_changed = state
+                                        .coordinator
+                                        .set_tap_status(true, AccessibilityStatus::Trusted);
+                                    if trigger_changed || tap_changed {
                                         need_sync = true;
                                     }
                                 }
@@ -2724,6 +2829,10 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     configure_accessory_activation_policy(mtm);
 
     let paths = AppPaths::from_default_env()?;
+    let speak_cfg = load_speak_config(&paths.config_path).unwrap_or_default();
+    let mut config = config;
+    config.hud.resting_pill_enabled = speak_cfg.hud.resting_pill_enabled;
+
     let menu_paths = MenuBarPaths {
         transcripts_dir: paths.store_dir.clone(),
         snippets_path: paths.vocab_dir.join("snippets.toml"),
@@ -2731,42 +2840,63 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         control_socket_path: paths.control_socket_path.clone(),
     };
 
-    let carbon_hotkey = if config.hotkey.trigger == TriggerKey::CommandO {
-        match CarbonHotKeyHandle::register_cmd_o(mtm) {
+    let (carbon_hotkey, event_tap, tap_armed, ax_status) = if config.hotkey.trigger
+        == TriggerKey::CommandO
+    {
+        let carbon = match CarbonHotKeyHandle::register_cmd_o(mtm) {
             Ok(handle) => Some(handle),
             Err(err) => {
                 eprintln!("owo-ui: Carbon Cmd+O hotkey registration failed: {err}");
                 None
             }
+        };
+        // When Carbon handles Cmd+O directly, keep CGEventTap in non-Cmd+O mode so Escape
+        // cancel works without duplicate Cmd+O events.
+        let tap_trigger = if carbon.is_some() {
+            TriggerKey::Fn
+        } else {
+            TriggerKey::CommandO
+        };
+        match EventTapHandle::start_for_trigger(tap_trigger) {
+            Ok(handle) => (carbon, Some(handle), true, AccessibilityStatus::Trusted),
+            Err(_) => {
+                let status = accessibility_status();
+                let reported = if status == AccessibilityStatus::Trusted {
+                    AccessibilityStatus::TapUnavailable
+                } else {
+                    status
+                };
+                (carbon, None, false, reported)
+            }
         }
     } else {
-        None
-    };
-
-    // When Carbon handles Cmd+O directly, keep CGEventTap in non-Cmd+O mode so Escape cancel
-    // works without duplicate Cmd+O events.
-    let tap_trigger = if carbon_hotkey.is_some() {
-        TriggerKey::Fn
-    } else {
-        config.hotkey.trigger
-    };
-
-    let (event_tap, tap_armed, ax_status) = match EventTapHandle::start_for_trigger(tap_trigger) {
-        Ok(handle) => (Some(handle), true, AccessibilityStatus::Trusted),
-        Err(_) => {
-            let status = accessibility_status();
-            let reported = if status == AccessibilityStatus::Trusted {
-                AccessibilityStatus::TapUnavailable
-            } else {
-                status
-            };
-            (None, false, reported)
+        match EventTapHandle::start_for_trigger(config.hotkey.trigger) {
+            Ok(handle) => (None, Some(handle), true, AccessibilityStatus::Trusted),
+            Err(_) => {
+                let status = accessibility_status();
+                let reported = if status == AccessibilityStatus::Trusted {
+                    AccessibilityStatus::TapUnavailable
+                } else {
+                    status
+                };
+                let fallback_carbon = if config.hotkey.trigger == TriggerKey::Fn {
+                    prompt_accessibility_once();
+                    match CarbonHotKeyHandle::register_cmd_o(mtm) {
+                        Ok(handle) => Some(handle),
+                        Err(err) => {
+                            eprintln!(
+                                "owo-ui: temporary Carbon Cmd+O fallback registration failed: {err}"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                (fallback_carbon, None, false, reported)
+            }
         }
     };
-
-    let speak_cfg = load_speak_config(&paths.config_path).unwrap_or_default();
-    let mut config = config;
-    config.hud.resting_pill_enabled = speak_cfg.hud.resting_pill_enabled;
 
     let mut coordinator = LiveDesktopCoordinator::new(
         &config,
@@ -2775,6 +2905,9 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         tap_armed,
         ax_status,
     )?;
+    if config.hotkey.trigger == TriggerKey::Fn && !tap_armed && carbon_hotkey.is_some() {
+        let _ = coordinator.set_active_trigger(TriggerKey::CommandO);
+    }
     coordinator.set_control_socket_enabled(speak_cfg.mux_control_socket_enabled);
     let mut control_socket_helper = ControlSocketHelper::new();
     if speak_cfg.mux_control_socket_enabled {
@@ -2859,6 +2992,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
             waveform,
             theme_watcher,
             last_theme_poll_ns,
+            last_health_check_ns: last_theme_poll_ns,
             menubar,
             worker,
             shutting_down,

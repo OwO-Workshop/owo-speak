@@ -16,9 +16,27 @@ use objc2_app_kit::{
     NSScrollView, NSTextField, NSTextView, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use owo_macos::TriggerKey;
 
 /// Maximum number of decrypted transcript entries retained in the live viewer.
 pub const MAX_FEED_ENTRIES: usize = 50;
+
+/// Human-readable shortcut label shown in Live Transcripts hints for `trigger`.
+#[must_use]
+pub const fn trigger_display_label(trigger: TriggerKey) -> &'static str {
+    match trigger {
+        TriggerKey::Fn => "Fn",
+        TriggerKey::RightOption => "Right Option",
+        TriggerKey::CommandO => "Cmd+O",
+    }
+}
+
+/// Formats the idle ready hint line for `trigger`.
+#[must_use]
+pub fn ready_delivery_line(trigger: TriggerKey) -> String {
+    let key = trigger_display_label(trigger);
+    format!("Ready — hold {key} or double-tap {key} to dictate.")
+}
 
 /// One rendered transcript item shown in the Live Transcripts window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,20 +56,39 @@ pub struct TranscriptEntry {
 pub struct TranscriptFeedModel {
     status_line: String,
     delivery_line: String,
+    trigger: TriggerKey,
     dictation_active: bool,
     entries: Vec<TranscriptEntry>,
 }
 
 impl TranscriptFeedModel {
-    /// Creates a new model with an initial status header.
+    /// Creates a new model with an initial status header using the default [`TriggerKey::Fn`] copy.
     #[must_use]
     pub fn new(status_line: String) -> Self {
+        Self::with_trigger(status_line, TriggerKey::Fn)
+    }
+
+    /// Creates a new model with an initial status header and trigger-aware instructions.
+    #[must_use]
+    pub fn with_trigger(status_line: String, trigger: TriggerKey) -> Self {
         Self {
             status_line,
-            delivery_line: "Ready — hold Cmd+O or double-tap Cmd+O to dictate.".to_owned(),
+            delivery_line: ready_delivery_line(trigger),
+            trigger,
             dictation_active: false,
             entries: Vec::new(),
         }
+    }
+
+    /// Updates the active trigger reflected in empty-feed instructions.
+    pub fn set_trigger(&mut self, trigger: TriggerKey) {
+        self.trigger = trigger;
+    }
+
+    /// Returns the active trigger reflected by this feed model.
+    #[must_use]
+    pub const fn trigger(&self) -> TriggerKey {
+        self.trigger
     }
 
     /// Updates the top status line and whether dictation is currently active.
@@ -127,8 +164,10 @@ impl TranscriptFeedModel {
     #[must_use]
     pub fn render_feed_text(&self) -> String {
         if self.entries.is_empty() {
-            return "No transcripts yet.\n\nHold Cmd+O (push-to-talk) or Double-tap Cmd+O (hands-free) and speak, or click \"Start Dictation\" above.\n\nYour transcribed text appears here immediately and copies to your clipboard."
-                .to_owned();
+            let key = trigger_display_label(self.trigger);
+            return format!(
+                "No transcripts yet.\n\nHold {key} (push-to-talk) or Double-tap {key} (hands-free) and speak, or click \"Start Dictation\" above.\n\nYour transcribed text appears here immediately and copies to your clipboard."
+            );
         }
         let mut out = String::new();
         for (idx, entry) in self.entries.iter().enumerate() {

@@ -225,6 +225,13 @@ pub enum RawTapEvent {
         /// Current modifier mask.
         flags: ModifierFlags,
     },
+    /// Keycode-less signal that another non-Escape key was pressed while `Fn` was held
+    /// (e.g. `Fn+Backspace`, `Fn+Arrows`, `Fn+F1..12`), suppressing dictation without
+    /// ever recording or forwarding keycodes or characters (zero keylogging).
+    OtherKeyPressed {
+        /// Monotonic timestamp in nanoseconds.
+        timestamp_ns: u64,
+    },
     /// Tap auto-disabled by macOS due to callback timeout and re-enabled.
     TapDisabledByTimeout {
         /// Monotonic timestamp in nanoseconds when recovery fired.
@@ -352,11 +359,33 @@ impl HotkeyStateMachine {
                 keycode,
                 ..
             } => self.handle_key_up(timestamp_ns, keycode),
+            RawTapEvent::OtherKeyPressed { timestamp_ns } => {
+                self.handle_other_key_pressed(timestamp_ns)
+            }
             RawTapEvent::FlagsChanged {
                 timestamp_ns,
                 keycode,
                 flags,
             } => self.handle_flags_changed(timestamp_ns, keycode, flags),
+        }
+    }
+
+    fn handle_other_key_pressed(&mut self, timestamp_ns: u64) -> Vec<HotkeyAction> {
+        if self.config.trigger != TriggerKey::Fn {
+            return Vec::new();
+        }
+        match self.state {
+            HotkeyState::Idle => Vec::new(),
+            HotkeyState::PendingTapOrHold
+            | HotkeyState::HoldingPushToTalk
+            | HotkeyState::CommandModeActive => {
+                self.reset_to_idle();
+                vec![HotkeyAction::CancelDictation { timestamp_ns }]
+            }
+            HotkeyState::HandsFreeActive => {
+                self.hands_free_stop_pressed = false;
+                Vec::new()
+            }
         }
     }
 
@@ -447,7 +476,20 @@ impl HotkeyStateMachine {
                 self.handle_trigger_release(timestamp_ns)
             }
 
-            HotkeyState::HoldingPushToTalk | HotkeyState::CommandModeActive => {
+            HotkeyState::HoldingPushToTalk => {
+                if is_fn_cmd_chord {
+                    self.state = HotkeyState::CommandModeActive;
+                    self.second_tap_candidate = false;
+                    self.last_short_tap_release_ns = None;
+                    return vec![HotkeyAction::StartCommandMode { timestamp_ns }];
+                }
+                if !trigger_down {
+                    return self.handle_trigger_release(timestamp_ns);
+                }
+                Vec::new()
+            }
+
+            HotkeyState::CommandModeActive => {
                 if !trigger_down {
                     return self.handle_trigger_release(timestamp_ns);
                 }

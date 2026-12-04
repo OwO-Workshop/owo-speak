@@ -14,8 +14,8 @@ use objc2_application_services::{
     AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt,
 };
 use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFMachPort, CFNumber, CFPreferencesCopyAppValue, CFRetained,
-    CFRunLoop, CFString, kCFRunLoopCommonModes,
+    CFBoolean, CFDictionary, CFMachPort, CFNumber, CFPreferencesAppSynchronize,
+    CFPreferencesCopyAppValue, CFRetained, CFRunLoop, CFString, kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -80,6 +80,7 @@ struct TapCallbackContext {
     counters: Arc<SharedCounters>,
     capture_cmd_o: bool,
     swallowing_cmd_o: bool,
+    fn_held: bool,
 }
 
 /// Wrapper sending a `CFRetained<CFRunLoop>` back to the owning handle strictly to invoke
@@ -90,11 +91,25 @@ struct SendRunLoop(CFRetained<CFRunLoop>);
 // as thread-safe operations across threads on an owned retained `CFRunLoopRef`.
 unsafe impl Send for SendRunLoop {}
 
+/// Wrapper sending a `CFRetained<CFMachPort>` back to the owning handle strictly to run
+/// read-only health probes (`CFMachPortIsValid` and `CGEventTapIsEnabled`).
+struct SendMachPort(CFRetained<CFMachPort>);
+
+// SAFETY: CoreFoundation `CFRetain`/`CFRelease`, `CFMachPortIsValid`, and `CGEventTapIsEnabled`
+// are thread-safe read-only operations on an owned retained `CFMachPortRef`.
+unsafe impl Send for SendMachPort {}
+
+struct TapStartHandles {
+    run_loop: SendRunLoop,
+    tap_port: SendMachPort,
+}
+
 /// Handle to a running dedicated-thread `CGEventTap` and its wait-free event consumer.
 pub struct EventTapHandle {
     consumer: Consumer<RawTapEvent>,
     counters: Arc<SharedCounters>,
     run_loop: Option<SendRunLoop>,
+    tap_port: Option<SendMachPort>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -117,7 +132,7 @@ impl EventTapHandle {
         let counters_for_thread = Arc::clone(&counters);
         let capture_cmd_o = trigger == TriggerKey::CommandO;
 
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<MacOsResult<SendRunLoop>>(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<MacOsResult<TapStartHandles>>(1);
 
         let join = thread::Builder::new()
             .name("owo-macos-event-tap".to_owned())
@@ -130,10 +145,11 @@ impl EventTapHandle {
             })?;
 
         match ready_rx.recv() {
-            Ok(Ok(run_loop)) => Ok(Self {
+            Ok(Ok(handles)) => Ok(Self {
                 consumer,
                 counters,
-                run_loop: Some(run_loop),
+                run_loop: Some(handles.run_loop),
+                tap_port: Some(handles.tap_port),
                 join: Some(join),
             }),
             Ok(Err(err)) => {
@@ -160,6 +176,25 @@ impl EventTapHandle {
         self.counters.snapshot()
     }
 
+    /// Returns `true` when the dedicated tap thread is alive, its `CFMachPort` is valid and
+    /// enabled (`CGEventTapIsEnabled`), and Accessibility TCC trust (`AXIsProcessTrusted()`)
+    /// remains granted.
+    #[must_use]
+    pub fn is_healthy(&self) -> bool {
+        let thread_alive = self.join.as_ref().is_some_and(|join| !join.is_finished());
+        let (port_valid, tap_enabled) = self.tap_port.as_ref().map_or((false, false), |port| {
+            let valid = port.0.is_valid();
+            let enabled = valid && CGEvent::tap_is_enabled(&port.0);
+            (valid, enabled)
+        });
+        is_tap_healthy_from_probes(
+            thread_alive,
+            port_valid,
+            tap_enabled,
+            accessibility_status(),
+        )
+    }
+
     /// Stops the dedicated `CFRunLoop` thread cleanly and joins it.
     pub fn stop(&mut self) {
         if let Some(run_loop) = self.run_loop.take() {
@@ -168,6 +203,7 @@ impl EventTapHandle {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+        self.tap_port = None;
     }
 }
 
@@ -205,10 +241,12 @@ pub fn request_accessibility_trust_prompt() -> AccessibilityStatus {
 }
 
 /// Reads `com.apple.HIToolbox` → `AppleFnUsageType` via `CFPreferencesCopyAppValue` without
-/// ever mutating user preferences.
+/// ever mutating user preferences, synchronizing the read cache first so live System Settings
+/// changes take effect without restarting.
 pub fn read_apple_fn_usage_type() -> FnConflictStatus {
     let key = CFString::from_static_str(APPLE_FN_USAGE_TYPE_KEY);
     let domain = CFString::from_static_str(HITOOLBOX_DOMAIN);
+    let _ = CFPreferencesAppSynchronize(&domain);
     let raw = CFPreferencesCopyAppValue(&key, &domain)
         .and_then(|value| value.downcast_ref::<CFNumber>().and_then(CFNumber::as_i64));
     parse_apple_fn_usage_type(raw)
@@ -222,11 +260,20 @@ pub fn check_fn_conflict(trigger: TriggerKey) -> FnConflictStatus {
     }
 }
 
+fn is_tap_healthy_from_probes(
+    thread_alive: bool,
+    port_valid: bool,
+    tap_enabled: bool,
+    ax_status: AccessibilityStatus,
+) -> bool {
+    thread_alive && port_valid && tap_enabled && ax_status == AccessibilityStatus::Trusted
+}
+
 fn run_event_tap_thread(
     producer: Producer<RawTapEvent>,
     counters: Arc<SharedCounters>,
     capture_cmd_o: bool,
-    ready_tx: mpsc::SyncSender<MacOsResult<SendRunLoop>>,
+    ready_tx: mpsc::SyncSender<MacOsResult<TapStartHandles>>,
 ) {
     let mut ctx_box = Box::new(TapCallbackContext {
         producer,
@@ -234,6 +281,7 @@ fn run_event_tap_thread(
         counters,
         capture_cmd_o,
         swallowing_cmd_o: false,
+        fn_held: false,
     });
     let ctx_ptr: *mut c_void = (&mut *ctx_box as *mut TapCallbackContext).cast();
 
@@ -290,7 +338,13 @@ fn run_event_tap_thread(
     run_loop.add_source(Some(&source), common_modes);
     CGEvent::tap_enable(&tap, true);
 
-    if ready_tx.send(Ok(SendRunLoop(run_loop.clone()))).is_err() {
+    if ready_tx
+        .send(Ok(TapStartHandles {
+            run_loop: SendRunLoop(run_loop.clone()),
+            tap_port: SendMachPort(tap.clone()),
+        }))
+        .is_err()
+    {
         CGEvent::tap_enable(&tap, false);
         run_loop.remove_source(Some(&source), common_modes);
         tap.invalidate();
@@ -326,6 +380,7 @@ unsafe extern "C-unwind" fn tap_callback(
         || event_type.0 == CG_EVENT_TAP_DISABLED_BY_USER_INPUT
     {
         ctx.swallowing_cmd_o = false;
+        ctx.fn_held = false;
         let tap_ptr = ctx.tap_port.load(Ordering::Acquire);
         if !tap_ptr.is_null() {
             // SAFETY: `tap_ptr` points to the live `CFRetained<CFMachPort>` on the run-loop thread.
@@ -360,12 +415,16 @@ unsafe extern "C-unwind" fn tap_callback(
 
     let mut swallow_event = false;
     let maybe_event = match event_type {
-        CGEventType::FlagsChanged => Some(RawTapEvent::FlagsChanged {
-            timestamp_ns,
-            keycode,
-            flags,
-        }),
-        // Never forward arbitrary keystrokes (zero keylogging); only observe Escape and active Cmd+O.
+        CGEventType::FlagsChanged => {
+            ctx.fn_held = flags.contains(ModifierFlags::SECONDARY_FN);
+            Some(RawTapEvent::FlagsChanged {
+                timestamp_ns,
+                keycode,
+                flags,
+            })
+        }
+        // Never forward arbitrary keystrokes (zero keylogging); only observe Escape, active Cmd+O,
+        // and a keycode-less signal when another key is pressed while Fn is held.
         CGEventType::KeyDown if keycode == KVK_ESCAPE => Some(RawTapEvent::KeyDown {
             timestamp_ns,
             keycode,
@@ -400,6 +459,9 @@ unsafe extern "C-unwind" fn tap_callback(
                 keycode,
                 flags,
             })
+        }
+        CGEventType::KeyDown if ctx.fn_held && keycode != KVK_ESCAPE => {
+            Some(RawTapEvent::OtherKeyPressed { timestamp_ns })
         }
         _ => None,
     };
@@ -654,5 +716,50 @@ impl CarbonHotKeyHandle {
 impl Drop for CarbonHotKeyHandle {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tap_health_requires_live_thread_valid_enabled_port_and_ax_trust() {
+        assert!(is_tap_healthy_from_probes(
+            true,
+            true,
+            true,
+            AccessibilityStatus::Trusted
+        ));
+        assert!(!is_tap_healthy_from_probes(
+            false,
+            true,
+            true,
+            AccessibilityStatus::Trusted
+        ));
+        assert!(!is_tap_healthy_from_probes(
+            true,
+            false,
+            true,
+            AccessibilityStatus::Trusted
+        ));
+        assert!(!is_tap_healthy_from_probes(
+            true,
+            true,
+            false,
+            AccessibilityStatus::Trusted
+        ));
+        assert!(!is_tap_healthy_from_probes(
+            true,
+            true,
+            true,
+            AccessibilityStatus::NotTrusted
+        ));
+        assert!(!is_tap_healthy_from_probes(
+            true,
+            true,
+            true,
+            AccessibilityStatus::TapUnavailable
+        ));
     }
 }

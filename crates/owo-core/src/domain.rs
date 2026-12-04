@@ -86,9 +86,9 @@ const PASSWORD_MANAGER_BUNDLE_IDS: &[&str] = &[
 #[serde(rename_all = "snake_case")]
 pub enum HotkeyMode {
     /// Carbon `RegisterEventHotKey`: requires neither Input Monitoring nor Accessibility.
-    #[default]
     RegisterEventHotKey,
-    /// Explicit opt-in `CGEventTap` mode for bare modifier triggers (e.g. `Fn`).
+    /// `CGEventTap` mode for bare modifier triggers (e.g. `Fn`, `Fn+Cmd`).
+    #[default]
     EventTapOptIn,
 }
 
@@ -96,7 +96,7 @@ pub enum HotkeyMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HotkeyBinding {
-    /// Hotkey backend mode (defaults to non-Input-Monitoring `RegisterEventHotKey`).
+    /// Hotkey backend mode (defaults to `EventTapOptIn` for `Fn` / `Fn+Cmd`).
     pub mode: HotkeyMode,
     /// Shortcut string for Dictation Mode.
     pub dictation_shortcut: String,
@@ -109,9 +109,9 @@ pub struct HotkeyBinding {
 impl Default for HotkeyBinding {
     fn default() -> Self {
         Self {
-            mode: HotkeyMode::RegisterEventHotKey,
-            dictation_shortcut: "Cmd+Shift+Space".to_owned(),
-            command_shortcut: "Cmd+Shift+K".to_owned(),
+            mode: HotkeyMode::EventTapOptIn,
+            dictation_shortcut: "Fn".to_owned(),
+            command_shortcut: "Fn+Cmd".to_owned(),
             meeting_shortcut: "Cmd+Shift+M".to_owned(),
         }
     }
