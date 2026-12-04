@@ -854,7 +854,13 @@ mod tests {
     fn fresh_dir(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(Path::parent)
+                    .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")))
+                    .join("target")
+            });
         let seq = THEME_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = base.join(format!(
             "owo-theme-test-{label}-{}-{seq}",

@@ -1826,14 +1826,21 @@ mod tests {
         fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
             let base = std::env::var_os("CARGO_TARGET_DIR")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+                .unwrap_or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .parent()
+                        .and_then(Path::parent)
+                        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")))
+                        .join("target")
+                });
             let seq = MCP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let root = base.join(format!("owo-mcp-test-{label}-{}-{seq}", std::process::id()));
-            if root.exists() {
-                let _ = fs::remove_dir_all(&root);
+            let raw_root = base.join(format!("owo-mcp-test-{label}-{}-{seq}", std::process::id()));
+            if raw_root.exists() {
+                let _ = fs::remove_dir_all(&raw_root);
             }
-            fs::create_dir_all(&root)?;
-            fs::set_permissions(&root, Permissions::from_mode(PRIVATE_DIR_MODE))?;
+            fs::create_dir_all(&raw_root)?;
+            fs::set_permissions(&raw_root, Permissions::from_mode(PRIVATE_DIR_MODE))?;
+            let root = fs::canonicalize(&raw_root)?;
 
             let cfg_root = root.join("cfg");
             fs::create_dir_all(&cfg_root)?;
