@@ -1,0 +1,399 @@
+//! Declarative pinned model manifest (`models.toml`) parser and validator.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{FetchError, FetchResult};
+use crate::policy;
+
+/// Embedded pinned model manifest shipped inside the `owo-fetch` binary.
+pub const EMBEDDED_MANIFEST_TOML: &str = include_str!("../models.toml");
+
+/// Supported schema version for `models.toml`.
+pub const SUPPORTED_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// Functional role of a model in the OwO Speak pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelRole {
+    /// Automatic speech recognition model (Parakeet TDT on ANE).
+    Asr,
+    /// Post-ASR transcript cleanup micro-LLM (Qwen3 / optional S1-mini).
+    Cleanup,
+    /// On-demand Meeting Mode speaker diarization model (Sortformer).
+    Diarizer,
+}
+
+impl fmt::Display for ModelRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Asr => f.write_str("asr"),
+            Self::Cleanup => f.write_str("cleanup"),
+            Self::Diarizer => f.write_str("diarizer"),
+        }
+    }
+}
+
+/// On-disk weight artifact format permitted by OwO Speak (pickle formats are never representable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelFormat {
+    /// Precompiled Apple CoreML `.mlmodelc` directory bundle (distributed as `.tar.gz`/`.tar`).
+    Mlmodelc,
+    /// Hugging Face / MLX safe tensor archive (`.safetensors`).
+    Safetensors,
+    /// Quantized llama.cpp / Metal GGUF weights (`.gguf`).
+    Gguf,
+}
+
+impl fmt::Display for ModelFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mlmodelc => f.write_str("mlmodelc"),
+            Self::Safetensors => f.write_str("safetensors"),
+            Self::Gguf => f.write_str("gguf"),
+        }
+    }
+}
+
+/// Single declarative pinned model entry in `models.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelEntry {
+    /// Canonical stable model identifier (e.g. `parakeet-tdt-0.6b-v2`).
+    pub id: String,
+    /// Human-readable display title.
+    pub display_name: String,
+    /// Pipeline role (`asr`, `cleanup`, `diarizer`).
+    pub role: ModelRole,
+    /// Safe weight container format (`mlmodelc`, `safetensors`, `gguf`).
+    pub format: ModelFormat,
+    /// Pinned HTTPS URL on an allowlisted host.
+    pub url: String,
+    /// Exact pinned byte size of the downloadable artifact.
+    pub byte_size: u64,
+    /// Exact pinned lowercase 64-hex SHA-256 digest of the downloadable artifact.
+    pub sha256: String,
+    /// Optional exact total byte size of extracted regular files for `.mlmodelc` directory bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_byte_size: Option<u64>,
+    /// Optional deterministic tree SHA-256 of extracted `.mlmodelc` directory bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_sha256: Option<String>,
+    /// OSI-permissive or CC-BY-4.0 SPDX license identifier.
+    pub license_spdx: String,
+    /// HTTPS link to the upstream license text.
+    pub license_url: String,
+    /// Required human-readable attribution notice.
+    pub attribution: String,
+    /// Whether the model is optional (absent optional models do not fail `--verify`).
+    pub optional: bool,
+}
+
+impl ModelEntry {
+    /// Returns the canonical filename or `.mlmodelc` bundle directory name inside `<dest>`.
+    pub fn installed_name(&self) -> String {
+        match self.format {
+            ModelFormat::Mlmodelc => format!("{}.mlmodelc", self.id),
+            ModelFormat::Safetensors => format!("{}.safetensors", self.id),
+            ModelFormat::Gguf => format!("{}.gguf", self.id),
+        }
+    }
+
+    /// Returns `true` when the downloadable payload is a `.tar.gz` or `.tar` archive bundle.
+    pub fn is_archive_download(&self) -> bool {
+        self.format == ModelFormat::Mlmodelc
+    }
+
+    /// Returns the expected `(byte_size, sha256)` for the installed on-disk artifact.
+    ///
+    /// For `.mlmodelc` bundles with pinned extracted tree hashes, returns the extracted pair;
+    /// otherwise falls back to the direct artifact `(byte_size, sha256)`.
+    pub fn expected_installed_pin(&self) -> (u64, &str) {
+        match (self.extracted_byte_size, self.extracted_sha256.as_deref()) {
+            (Some(size), Some(digest)) => (size, digest),
+            _ => (self.byte_size, self.sha256.as_str()),
+        }
+    }
+}
+
+/// Validated collection of pinned models loaded from `models.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelManifest {
+    /// Manifest schema version (must equal [`SUPPORTED_MANIFEST_SCHEMA_VERSION`]).
+    pub schema_version: u32,
+    /// Ordered list of pinned model entries.
+    pub models: Vec<ModelEntry>,
+}
+
+impl ModelManifest {
+    /// Loads and validates the embedded `models.toml` shipped with `owo-fetch`.
+    pub fn embedded() -> FetchResult<Self> {
+        Self::parse_and_validate(EMBEDDED_MANIFEST_TOML)
+    }
+
+    /// Parses and validates a `models.toml` document against every schema and security invariant.
+    pub fn parse_and_validate(toml_str: &str) -> FetchResult<Self> {
+        let manifest: Self = toml::from_str(toml_str).map_err(|err| FetchError::ManifestParse {
+            message: err.to_string(),
+        })?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Looks up a model entry by its canonical `id`.
+    pub fn find(&self, id: &str) -> FetchResult<&ModelEntry> {
+        self.models
+            .iter()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| FetchError::UnknownModelId { id: id.to_owned() })
+    }
+
+    /// Validates every invariant on this manifest.
+    pub fn validate(&self) -> FetchResult<()> {
+        if self.schema_version != SUPPORTED_MANIFEST_SCHEMA_VERSION {
+            return Err(FetchError::ManifestValidation {
+                model_id: "<manifest>".to_owned(),
+                field: "schema_version",
+                reason: format!(
+                    "expected schema_version {SUPPORTED_MANIFEST_SCHEMA_VERSION}, got {}",
+                    self.schema_version
+                ),
+            });
+        }
+        if self.models.is_empty() {
+            return Err(FetchError::ManifestValidation {
+                model_id: "<manifest>".to_owned(),
+                field: "models",
+                reason: "manifest must contain at least one model entry".to_owned(),
+            });
+        }
+
+        let mut seen_ids = BTreeSet::new();
+        for entry in &self.models {
+            validate_entry(entry, &mut seen_ids)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_entry(entry: &ModelEntry, seen_ids: &mut BTreeSet<String>) -> FetchResult<()> {
+    if !policy::validate_model_id(&entry.id) {
+        return Err(FetchError::ManifestValidation {
+            model_id: entry.id.clone(),
+            field: "id",
+            reason: "id must be 1..=64 ASCII [a-z0-9._-] characters without `..` or leading/trailing `.`"
+                .to_owned(),
+        });
+    }
+    if !seen_ids.insert(entry.id.clone()) {
+        return Err(FetchError::ManifestValidation {
+            model_id: entry.id.clone(),
+            field: "id",
+            reason: "duplicate model id in manifest".to_owned(),
+        });
+    }
+    if entry.display_name.trim().is_empty() || entry.display_name.chars().any(char::is_control) {
+        return Err(FetchError::ManifestValidation {
+            model_id: entry.id.clone(),
+            field: "display_name",
+            reason: "display_name must be non-empty single-line text".to_owned(),
+        });
+    }
+
+    let validated_url = policy::validate_download_url(&entry.url)?;
+    if entry.format == ModelFormat::Mlmodelc
+        && !validated_url.path().ends_with(".tar.gz")
+        && !validated_url.path().ends_with(".tar")
+    {
+        return Err(FetchError::ManifestValidation {
+            model_id: entry.id.clone(),
+            field: "url",
+            reason: "mlmodelc manifest download URL must point to a .tar.gz or .tar bundle"
+                .to_owned(),
+        });
+    }
+
+    if entry.byte_size == 0 {
+        return Err(FetchError::ManifestValidation {
+            model_id: entry.id.clone(),
+            field: "byte_size",
+            reason: "byte_size must be greater than zero".to_owned(),
+        });
+    }
+    if !policy::is_valid_sha256_hex(&entry.sha256) {
+        return Err(FetchError::ManifestValidation {
+            model_id: entry.id.clone(),
+            field: "sha256",
+            reason: "sha256 must be exactly 64 lowercase hexadecimal characters".to_owned(),
+        });
+    }
+
+    match (entry.extracted_byte_size, entry.extracted_sha256.as_deref()) {
+        (None, None) => {}
+        (Some(size), Some(digest)) => {
+            if size == 0 {
+                return Err(FetchError::ManifestValidation {
+                    model_id: entry.id.clone(),
+                    field: "extracted_byte_size",
+                    reason: "extracted_byte_size must be greater than zero".to_owned(),
+                });
+            }
+            if !policy::is_valid_sha256_hex(digest) {
+                return Err(FetchError::ManifestValidation {
+                    model_id: entry.id.clone(),
+                    field: "extracted_sha256",
+                    reason: "extracted_sha256 must be exactly 64 lowercase hexadecimal characters"
+                        .to_owned(),
+                });
+            }
+        }
+        _ => {
+            return Err(FetchError::ManifestValidation {
+                model_id: entry.id.clone(),
+                field: "extracted_sha256",
+                reason: "extracted_byte_size and extracted_sha256 must either both be set or both omitted"
+                    .to_owned(),
+            });
+        }
+    }
+
+    if !policy::is_allowed_license_spdx(&entry.license_spdx) {
+        return Err(FetchError::ManifestValidation {
+            model_id: entry.id.clone(),
+            field: "license_spdx",
+            reason: format!(
+                "license `{}` is not on the permissive OSI/CC-BY-4.0 allowlist",
+                entry.license_spdx
+            ),
+        });
+    }
+    policy::validate_license_url(&entry.license_url)?;
+
+    if entry.attribution.trim().is_empty() || entry.attribution.chars().any(char::is_control) {
+        return Err(FetchError::ManifestValidation {
+            model_id: entry.id.clone(),
+            field: "attribution",
+            reason: "attribution must be non-empty single-line text".to_owned(),
+        });
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_manifest_is_valid_and_contains_all_six_required_entries() -> FetchResult<()> {
+        let manifest = ModelManifest::embedded()?;
+        assert_eq!(manifest.schema_version, 1);
+        assert_eq!(manifest.models.len(), 6);
+
+        let expected_ids = [
+            "parakeet-tdt-0.6b-v2",
+            "parakeet-tdt-0.6b-v3",
+            "qwen3-0.6b",
+            "qwen3-1.7b",
+            "superwhisper-s1-mini",
+            "sortformer-diarizer",
+        ];
+        for id in expected_ids {
+            let entry = manifest.find(id)?;
+            assert!(!entry.attribution.is_empty());
+            assert!(policy::is_allowed_license_spdx(&entry.license_spdx));
+        }
+
+        let s1 = manifest.find("superwhisper-s1-mini")?;
+        assert!(s1.optional);
+        assert!(s1.attribution.contains("\"S1-mini\""));
+        assert!(s1.attribution.contains("\"Superwhisper\""));
+
+        let sortformer = manifest.find("sortformer-diarizer")?;
+        assert!(sortformer.optional);
+        assert_eq!(sortformer.role, ModelRole::Diarizer);
+        assert_eq!(sortformer.license_spdx, "CC-BY-4.0");
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_rejects_bad_hash_zero_size_non_osi_license_http_and_pickle() {
+        let base = r#"
+schema_version = 1
+
+[[models]]
+id = "test-model"
+display_name = "Test Model"
+role = "cleanup"
+format = "safetensors"
+url = "https://huggingface.co/org/repo/resolve/main/model.safetensors"
+byte_size = 1024
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+license_spdx = "Apache-2.0"
+license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+attribution = "Test Org (Apache-2.0)."
+optional = false
+"#;
+        assert!(ModelManifest::parse_and_validate(base).is_ok());
+
+        // Uppercase SHA-256 rejected
+        let bad_hash = base.replace(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        );
+        assert!(matches!(
+            ModelManifest::parse_and_validate(&bad_hash),
+            Err(FetchError::ManifestValidation {
+                field: "sha256",
+                ..
+            })
+        ));
+
+        // Zero byte_size rejected
+        let zero_size = base.replace("byte_size = 1024", "byte_size = 0");
+        assert!(matches!(
+            ModelManifest::parse_and_validate(&zero_size),
+            Err(FetchError::ManifestValidation {
+                field: "byte_size",
+                ..
+            })
+        ));
+
+        // Non-OSI license (e.g. Gemma/Llama proprietary) rejected
+        let bad_license = base.replace("Apache-2.0", "Gemma-Terms-of-Use");
+        assert!(matches!(
+            ModelManifest::parse_and_validate(&bad_license),
+            Err(FetchError::ManifestValidation {
+                field: "license_spdx",
+                ..
+            })
+        ));
+
+        // Plain HTTP rejected
+        let plain_http = base.replace("https://huggingface.co", "http://huggingface.co");
+        assert!(matches!(
+            ModelManifest::parse_and_validate(&plain_http),
+            Err(FetchError::DisallowedUrl { .. })
+        ));
+
+        // Pickle URL rejected
+        let pickle_url = base.replace("model.safetensors", "pytorch_model.bin");
+        assert!(matches!(
+            ModelManifest::parse_and_validate(&pickle_url),
+            Err(FetchError::BannedPickleArtifact { .. })
+        ));
+
+        // Duplicate model id rejected
+        let dup = format!(
+            "{base}\n[[models]]\nid = \"test-model\"\ndisplay_name = \"Dup\"\nrole = \"cleanup\"\nformat = \"gguf\"\nurl = \"https://huggingface.co/org/repo/resolve/main/m.gguf\"\nbyte_size = 10\nsha256 = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\nlicense_spdx = \"MIT\"\nlicense_url = \"https://opensource.org/license/mit\"\nattribution = \"Dup\"\noptional = true\n"
+        );
+        assert!(matches!(
+            ModelManifest::parse_and_validate(&dup),
+            Err(FetchError::ManifestValidation { field: "id", .. })
+        ));
+    }
+}
