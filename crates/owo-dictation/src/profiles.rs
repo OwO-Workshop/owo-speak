@@ -755,16 +755,12 @@ fn normalize_spaced_numbered_item(content: &str) -> String {
 
 fn should_preserve_leading_case(first_word: &str) -> bool {
     let clean = first_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '\'');
-    if clean.is_empty()
+    clean.is_empty()
         || first_word.starts_with('«')
         || clean == "I"
         || clean.starts_with("I'")
         || clean.contains('_')
         || clean.chars().skip(1).any(char::is_uppercase)
-    {
-        return true;
-    }
-    false
 }
 
 fn lowercase_single_sentence_start(text: &str) -> String {
