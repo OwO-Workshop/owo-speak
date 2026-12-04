@@ -1476,25 +1476,31 @@ impl OwOPillWindow {
                     NSVisualEffectView::alloc(mtm),
                     initial_local.to_ns_rect(),
                 );
-                // UnderWindowBackground + capsule maskImage clips behind-window vibrancy cleanly
-                // to the pill silhouette without HUDWindow's hard rectangular 1px bezel box.
+                // Keep NSVisualEffectView strictly for behind-window vibrancy + capsule mask;
+                // AppKit resets its backing layer cornerRadius to 0.0 when maskImage is active,
+                // so capsule clipping and the 1px hairline border live on plain NSViews.
                 effect.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
                 effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
                 effect.setState(NSVisualEffectState::Active);
                 let mask = build_capsule_mask_image(panel_frame.size, initial_radius);
                 effect.setMaskImage(Some(&mask));
-                effect.setWantsLayer(true);
-                if let Some(layer) = effect.layer() {
-                    layer.setCornerRadius(initial_radius);
-                    layer.setMasksToBounds(true);
-                    layer.setBorderWidth(1.0);
-                    let bg_cg = theme.glass_tint.to_ns_color().CGColor();
-                    layer.setBackgroundColor(Some(&bg_cg));
-                    let border_cg = theme.border.to_ns_color().CGColor();
-                    layer.setBorderColor(Some(&border_cg));
+
+                if let Some(root_layer) = root_container.layer() {
+                    root_layer.setCornerRadius(initial_radius);
+                    root_layer.setMasksToBounds(true);
                 }
-                effect.addSubview(&content_root);
+                if let Some(content_layer) = content_root.layer() {
+                    content_layer.setCornerRadius(initial_radius);
+                    content_layer.setMasksToBounds(true);
+                    content_layer.setBorderWidth(1.0);
+                    let bg_cg = theme.glass_tint.to_ns_color().CGColor();
+                    content_layer.setBackgroundColor(Some(&bg_cg));
+                    let border_cg = theme.border.to_ns_color().CGColor();
+                    content_layer.setBorderColor(Some(&border_cg));
+                }
+
                 root_container.addSubview(&effect);
+                root_container.addSubview(&content_root);
                 panel.setContentView(Some(&root_container));
                 (
                     BackdropKind::VisualEffect,
@@ -1620,12 +1626,12 @@ impl OwOPillWindow {
             NativeBackdrop::LiquidGlass(glass) => {
                 glass.setTintColor(Some(&theme.glass_tint.to_ns_color()));
             }
-            NativeBackdrop::VisualEffect(effect) => {
-                if let Some(layer) = effect.layer() {
+            NativeBackdrop::VisualEffect(_) => {
+                if let Some(content_layer) = self.content_root.layer() {
                     let bg_cg = theme.glass_tint.to_ns_color().CGColor();
-                    layer.setBackgroundColor(Some(&bg_cg));
+                    content_layer.setBackgroundColor(Some(&bg_cg));
                     let border_cg = theme.border.to_ns_color().CGColor();
-                    layer.setBorderColor(Some(&border_cg));
+                    content_layer.setBorderColor(Some(&border_cg));
                 }
             }
         }
@@ -1658,9 +1664,13 @@ impl OwOPillWindow {
                     effect.setFrame(local);
                     let mask = build_capsule_mask_image(target_frame.size, corner_radius);
                     effect.setMaskImage(Some(&mask));
-                    if let Some(layer) = effect.layer() {
-                        layer.setCornerRadius(corner_radius);
-                        layer.setMasksToBounds(true);
+                    if let Some(root_layer) = self.root_container.layer() {
+                        root_layer.setCornerRadius(corner_radius);
+                        root_layer.setMasksToBounds(true);
+                    }
+                    if let Some(content_layer) = self.content_root.layer() {
+                        content_layer.setCornerRadius(corner_radius);
+                        content_layer.setMasksToBounds(true);
                     }
                 }
             }
@@ -2180,6 +2190,33 @@ mod tests {
         assert!(code_only.contains("setContentView"));
         assert!(code_only.contains("setHasShadow(false)"));
         assert!(code_only.contains("setMaskImage"));
+    }
+
+    #[test]
+    fn visual_effect_backdrop_keeps_border_and_capsule_clip_off_effect_layer() {
+        let src = include_str!("hud.rs");
+        let code_only = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+        // macOS 15 AppKit resets NSVisualEffectView.layer().cornerRadius to 0 when maskImage is
+        // active; mutating effect.layer() (especially setBorderWidth) draws a sharp 1px rectangle.
+        assert!(
+            !code_only.contains("effect.layer()"),
+            "NSVisualEffectView.layer() must not be mutated (causes macOS 15 1px rectangular border)"
+        );
+        assert!(
+            !code_only.contains("effect.addSubview(&content_root)"),
+            "content_root must be stacked as a sibling in root_container above effect"
+        );
+
+        // Capsule clip + 1px hairline border must be applied on plain NSView layers instead.
+        assert!(code_only.contains("root_container.layer()"));
+        assert!(code_only.contains("content_root.layer()"));
+        assert!(code_only.contains("content_layer.setBorderWidth(1.0)"));
+        assert!(code_only.contains("content_layer.setBorderColor("));
+        assert!(code_only.contains("content_layer.setBackgroundColor("));
+        assert!(code_only.contains("root_container.addSubview(&content_root)"));
+        assert!(code_only.contains("self.root_container.layer()"));
+        assert!(code_only.contains("self.content_root.layer()"));
     }
 
     #[test]
