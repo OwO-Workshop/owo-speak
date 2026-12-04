@@ -16,11 +16,12 @@ use crate::types::{
 /// Default minimum fraction of VAD-active speech frames required before invoking ASR (`8%`).
 pub const DEFAULT_MIN_SPEECH_RATIO: f32 = 0.08;
 
-/// Default minimum RMS amplitude floor (~`-42 dBFS`) required to pass pre-ASR silence gate.
-pub const DEFAULT_MIN_RMS_FLOOR: f32 = 0.008;
+/// Default minimum voiced-frame RMS amplitude floor (~`-50 dBFS`) required to pass pre-ASR silence gate.
+pub const DEFAULT_MIN_RMS_FLOOR: f32 = 0.003;
 
-/// Default minimum cumulative speech duration (`80 ms`, 5 × 16 ms frames) to reject clicks/taps.
-pub const DEFAULT_MIN_SPEECH_MS: u64 = 80;
+/// Default minimum cumulative speech duration (`48 ms`, 3 × 16 ms frames) to reject clicks/taps
+/// while preserving crisp short monosyllabic utterances.
+pub const DEFAULT_MIN_SPEECH_MS: u64 = 48;
 
 /// Default short-clip duration ceiling (`4_000 ms`) where standalone ambiguous BoH phrases are gated.
 pub const DEFAULT_SHORT_CLIP_GATE_MS: u64 = 4_000;
@@ -105,6 +106,9 @@ pub struct AcousticSummary {
     pub speech_frames: usize,
     /// Segment RMS amplitude across all samples.
     pub rms: f32,
+    /// RMS amplitude computed strictly over VAD-active voiced frames so leading pre-speech
+    /// lookback and trailing silence padding do not dilute quiet speech energy.
+    pub voiced_rms: f32,
     /// Peak absolute sample amplitude across all samples.
     pub peak: f32,
     /// Total segment duration in milliseconds.
@@ -122,10 +126,36 @@ impl AcousticSummary {
         speech_frames: usize,
         speech_duration_ms: u64,
     ) -> Self {
+        let clamped_speech = speech_frames.min(total_frames);
+        let rms = rms_safe(samples_16k);
+        let voiced_rms = if clamped_speech > 0 { rms } else { 0.0 };
         Self {
             total_frames,
-            speech_frames: speech_frames.min(total_frames),
+            speech_frames: clamped_speech,
+            rms,
+            voiced_rms,
+            peak: peak_magnitude_safe(samples_16k),
+            duration_ms: samples_to_duration_ms(samples_16k.len()),
+            speech_duration_ms,
+        }
+    }
+
+    /// Computes an [`AcousticSummary`] from raw 16 kHz samples paired with an explicit
+    /// voiced-only RMS amplitude computed across VAD-active speech frames.
+    #[must_use]
+    pub fn from_samples_with_voiced_rms(
+        samples_16k: &[f32],
+        voiced_rms: f32,
+        total_frames: usize,
+        speech_frames: usize,
+        speech_duration_ms: u64,
+    ) -> Self {
+        let clamped_speech = speech_frames.min(total_frames);
+        Self {
+            total_frames,
+            speech_frames: clamped_speech,
             rms: rms_safe(samples_16k),
+            voiced_rms: if clamped_speech > 0 { voiced_rms } else { 0.0 },
             peak: peak_magnitude_safe(samples_16k),
             duration_ms: samples_to_duration_ms(samples_16k.len()),
             speech_duration_ms,
@@ -271,8 +301,8 @@ impl HallucinationFilter {
     pub fn check_pre_asr(&self, acoustic: &AcousticSummary) -> PreAsrGateDecision {
         if acoustic.total_frames == 0
             || acoustic.speech_frames == 0
-            || !acoustic.rms.is_finite()
-            || acoustic.rms < self.config.min_rms_floor
+            || !acoustic.voiced_rms.is_finite()
+            || acoustic.voiced_rms < self.config.min_rms_floor
         {
             return PreAsrGateDecision::Suppress(FilterDiagnosticFlag::SilenceGated);
         }

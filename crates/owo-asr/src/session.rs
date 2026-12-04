@@ -1,7 +1,7 @@
 //! Progressive VAD-segmented clause commit engine (`ProgressiveAsrSession`) keeping
 //! post-release ASR flush latency `< 100 ms` independent of total utterance length.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -44,9 +44,31 @@ pub const MAX_MAX_SPEECH_WINDOW_MS: u64 = 12_000;
 /// Default tail window (`1_500 ms`) searched for the lowest-energy split frame when capping at 10 s.
 pub const DEFAULT_SPLIT_SEARCH_WINDOW_MS: u64 = 1_500;
 
-/// Small trailing silence pad (`64 ms`) retained at the end of a pause-dispatched clause
+/// Rolling pre-speech onset lookback window (`200 ms` = `3_200` samples @ 16 kHz) prepended when
+/// speech begins so soft plosive/fricative/aspirated word onsets are never clipped.
+pub const DEFAULT_PRE_SPEECH_LOOKBACK_MS: u64 = 200;
+
+/// Pre-speech lookback capacity in 16 kHz mono samples (`3_200` samples = `200 ms`).
+const PRE_SPEECH_LOOKBACK_SAMPLES: usize =
+    ((DEFAULT_PRE_SPEECH_LOOKBACK_MS as usize) * (ASR_SAMPLE_RATE_HZ as usize)) / 1_000;
+
+/// Asymmetric VAD hysteresis speech-onset probability threshold (`0.42`).
+pub const VAD_START_THRESHOLD: f32 = 0.42;
+
+/// Asymmetric VAD hysteresis speech-continuation probability threshold (`0.30`).
+pub const VAD_CONTINUE_THRESHOLD: f32 = 0.30;
+
+/// Asymmetric VAD hysteresis hangover duration (`180 ms`) maintaining the lower continuation
+/// threshold across brief voiceless stop-consonant closures and breaths.
+pub const VAD_HANGOVER_MS: u64 = 180;
+
+/// Trailing silence pad (`160 ms`) retained at the end of a pause-dispatched clause
 /// so final plosive/fricative phonemes are never truncated.
-const TRAILING_SILENCE_PAD_MS: u64 = 64;
+pub const TRAILING_SILENCE_PAD_MS: u64 = 160;
+
+/// Audio overlap (`320 ms`) preserved across `max_window_ms` forced splits so words straddling
+/// the split boundary retain full acoustic context in both adjacent clauses.
+pub const MAX_WINDOW_SPLIT_OVERLAP_MS: u64 = 320;
 
 /// Maximum bounded queue depth of in-flight clauses awaiting serialized backend execution.
 const MAX_IN_FLIGHT_CLAUSES: usize = 32;
@@ -138,6 +160,13 @@ struct FrameRecord {
     host_time: u64,
 }
 
+struct LookbackFrame {
+    samples: Zeroizing<Vec<f32>>,
+    rms: f32,
+    duration_ms: u64,
+    host_time: u64,
+}
+
 struct WorkerJob {
     seq: u64,
     offset_ms: u64,
@@ -168,7 +197,10 @@ pub struct ProgressiveAsrSession {
 
     active_buffer: Zeroizing<Vec<f32>>,
     active_frames: Vec<FrameRecord>,
+    pre_speech_lookback: VecDeque<LookbackFrame>,
+    pre_speech_lookback_samples: usize,
     in_speech: bool,
+    hangover_remaining_ms: u64,
     trailing_silence_ms: u64,
     total_audio_ms: u64,
     clause_start_offset_ms: u64,
@@ -221,7 +253,10 @@ impl ProgressiveAsrSession {
             worker_handle: Some(worker_handle),
             active_buffer: Zeroizing::new(Vec::with_capacity(prealloc_samples)),
             active_frames: Vec::with_capacity(1_024),
+            pre_speech_lookback: VecDeque::with_capacity(16),
+            pre_speech_lookback_samples: 0,
             in_speech: false,
+            hangover_remaining_ms: 0,
             trailing_silence_ms: 0,
             total_audio_ms: 0,
             clause_start_offset_ms: 0,
@@ -279,32 +314,39 @@ impl ProgressiveAsrSession {
         let frame_ms = samples_to_duration_ms(samples_16k.len());
         let frame_rms = rms_safe(samples_16k);
 
-        if !self.in_speech {
-            if vad.is_speech {
-                self.in_speech = true;
-                self.clause_start_offset_ms = self.total_audio_ms;
-                self.clause_start_host_time = frame_start_host_time;
-                self.trailing_silence_ms = 0;
-                self.append_active_frame(
-                    samples_16k,
-                    frame_rms,
-                    true,
-                    frame_ms,
-                    frame_start_host_time,
-                );
+        let is_voiced = if !self.in_speech {
+            let speech_started = vad.is_speech || vad.probability >= VAD_START_THRESHOLD;
+            if !speech_started {
+                self.push_lookback_frame(samples_16k, frame_rms, frame_ms, frame_start_host_time);
+                self.total_audio_ms = self.total_audio_ms.saturating_add(frame_ms);
+                return Ok(());
             }
-            self.total_audio_ms = self.total_audio_ms.saturating_add(frame_ms);
-            return Ok(());
-        }
+            self.in_speech = true;
+            self.trailing_silence_ms = 0;
+            self.hangover_remaining_ms = VAD_HANGOVER_MS;
+            let lookback_ms = samples_to_duration_ms(self.pre_speech_lookback_samples);
+            self.clause_start_offset_ms = self.total_audio_ms.saturating_sub(lookback_ms);
+            self.clause_start_host_time = self
+                .pre_speech_lookback
+                .front()
+                .map_or(frame_start_host_time, |f| f.host_time);
+            self.drain_lookback_into_active();
+            true
+        } else if self.hangover_remaining_ms > 0 {
+            vad.is_speech || vad.probability >= VAD_CONTINUE_THRESHOLD
+        } else {
+            vad.is_speech || vad.probability >= VAD_START_THRESHOLD
+        };
 
         // Never allow `active_buffer` to exceed `MAX_SEGMENT_SAMPLES` before splitting.
         if self.active_buffer.len().saturating_add(samples_16k.len()) > MAX_SEGMENT_SAMPLES
             && !self.active_frames.is_empty()
         {
             let last_idx = self.active_frames.len() - 1;
-            self.dispatch_clause_prefix(last_idx, true)?;
-            if vad.is_speech {
+            self.dispatch_clause_prefix(last_idx, true, 0)?;
+            if is_voiced {
                 self.in_speech = true;
+                self.hangover_remaining_ms = VAD_HANGOVER_MS;
                 self.clause_start_offset_ms = self.total_audio_ms;
                 self.clause_start_host_time = frame_start_host_time;
             }
@@ -313,31 +355,34 @@ impl ProgressiveAsrSession {
         self.append_active_frame(
             samples_16k,
             frame_rms,
-            vad.is_speech,
+            is_voiced,
             frame_ms,
             frame_start_host_time,
         );
         self.total_audio_ms = self.total_audio_ms.saturating_add(frame_ms);
 
-        if vad.is_speech {
+        if is_voiced {
             self.trailing_silence_ms = 0;
+            self.hangover_remaining_ms = VAD_HANGOVER_MS;
         } else {
             self.trailing_silence_ms = self.trailing_silence_ms.saturating_add(frame_ms);
+            self.hangover_remaining_ms = self.hangover_remaining_ms.saturating_sub(frame_ms);
         }
 
         // Trigger 1: Inter-clause VAD silence pause >= pause_threshold_ms (250-320 ms).
         if self.trailing_silence_ms >= self.config.pause_threshold_ms {
             let cut_idx = self.frame_index_with_silence_pad();
-            self.dispatch_clause_prefix(cut_idx, true)?;
+            self.dispatch_clause_prefix(cut_idx, true, 0)?;
             return Ok(());
         }
 
         // Trigger 2: Continuous active speech reached max_window_ms (8-12 s);
-        // split cleanly at the lowest-energy frame boundary in the search tail.
+        // split cleanly at the lowest-energy frame boundary in the search tail, retaining
+        // `MAX_WINDOW_SPLIT_OVERLAP_MS` (320 ms) overlap into the next window.
         let active_ms = samples_to_duration_ms(self.active_buffer.len());
         if active_ms >= self.config.max_window_ms {
             let split_idx = self.find_lowest_energy_split_frame();
-            self.dispatch_clause_prefix(split_idx, false)?;
+            self.dispatch_clause_prefix(split_idx, false, MAX_WINDOW_SPLIT_OVERLAP_MS)?;
         }
 
         Ok(())
@@ -379,10 +424,11 @@ impl ProgressiveAsrSession {
 
         if self.in_speech && !self.active_frames.is_empty() {
             let last_idx = self.active_frames.len() - 1;
-            self.dispatch_clause_prefix(last_idx, true)?;
+            self.dispatch_clause_prefix(last_idx, true, 0)?;
         } else {
             self.clear_active_buffer();
         }
+        self.clear_lookback();
 
         // Close job channel so the worker terminates cleanly after completing in-flight clauses.
         self.job_tx.take();
@@ -408,6 +454,72 @@ impl ProgressiveAsrSession {
     /// Aborts any pending background work and zeroizes all audio and intermediate buffers.
     pub fn cancel(mut self) {
         self.abort_and_zeroize();
+    }
+
+    fn push_lookback_frame(
+        &mut self,
+        samples_16k: &[f32],
+        rms: f32,
+        duration_ms: u64,
+        host_time: u64,
+    ) {
+        if samples_16k.len() > PRE_SPEECH_LOOKBACK_SAMPLES {
+            self.clear_lookback();
+            let tail = &samples_16k[samples_16k.len() - PRE_SPEECH_LOOKBACK_SAMPLES..];
+            self.pre_speech_lookback.push_back(LookbackFrame {
+                samples: Zeroizing::new(tail.to_vec()),
+                rms: rms_safe(tail),
+                duration_ms: samples_to_duration_ms(tail.len()),
+                host_time,
+            });
+            self.pre_speech_lookback_samples = tail.len();
+            return;
+        }
+
+        self.pre_speech_lookback.push_back(LookbackFrame {
+            samples: Zeroizing::new(samples_16k.to_vec()),
+            rms,
+            duration_ms,
+            host_time,
+        });
+        self.pre_speech_lookback_samples = self
+            .pre_speech_lookback_samples
+            .saturating_add(samples_16k.len());
+
+        while self.pre_speech_lookback.len() > 1
+            && let Some(front) = self.pre_speech_lookback.front()
+            && self
+                .pre_speech_lookback_samples
+                .saturating_sub(front.samples.len())
+                >= PRE_SPEECH_LOOKBACK_SAMPLES
+        {
+            if let Some(removed) = self.pre_speech_lookback.pop_front() {
+                self.pre_speech_lookback_samples = self
+                    .pre_speech_lookback_samples
+                    .saturating_sub(removed.samples.len());
+            }
+        }
+    }
+
+    fn drain_lookback_into_active(&mut self) {
+        while let Some(frame) = self.pre_speech_lookback.pop_front() {
+            self.pre_speech_lookback_samples = self
+                .pre_speech_lookback_samples
+                .saturating_sub(frame.samples.len());
+            self.append_active_frame(
+                &frame.samples,
+                frame.rms,
+                false,
+                frame.duration_ms,
+                frame.host_time,
+            );
+        }
+        self.pre_speech_lookback_samples = 0;
+    }
+
+    fn clear_lookback(&mut self) {
+        self.pre_speech_lookback.clear();
+        self.pre_speech_lookback_samples = 0;
     }
 
     fn append_active_frame(
@@ -503,7 +615,12 @@ impl ProgressiveAsrSession {
         best_non_speech.map_or(best_overall.0, |(idx, _)| idx)
     }
 
-    fn dispatch_clause_prefix(&mut self, cut_frame_idx: usize, reset_all: bool) -> AsrResult<()> {
+    fn dispatch_clause_prefix(
+        &mut self,
+        cut_frame_idx: usize,
+        reset_all: bool,
+        overlap_ms: u64,
+    ) -> AsrResult<()> {
         if self.active_frames.is_empty() {
             self.clear_active_buffer();
             return Ok(());
@@ -521,8 +638,14 @@ impl ProgressiveAsrSession {
             .sum();
 
         let slice = &self.active_buffer[..split_sample];
-        let acoustic =
-            AcousticSummary::from_samples(slice, total_frames, speech_frames, speech_duration_ms);
+        let voiced_rms = compute_voiced_rms(slice, clause_frames);
+        let acoustic = AcousticSummary::from_samples_with_voiced_rms(
+            slice,
+            voiced_rms,
+            total_frames,
+            speech_frames,
+            speech_duration_ms,
+        );
         let clause_offset_ms = self.clause_start_offset_ms;
         let clause_host_time = self.clause_start_host_time;
 
@@ -530,31 +653,75 @@ impl ProgressiveAsrSession {
 
         // Advance/zeroize active buffer before blocking on channel send so memory stays bounded.
         if reset_all || clamped_idx + 1 >= self.active_frames.len() {
+            // Seed the rolling pre-speech onset lookback ring with any post-cut silence frames
+            // already observed after the pause pad so the next clause retains onset context.
+            self.clear_lookback();
+            if clamped_idx + 1 < self.active_frames.len() {
+                let mut prev_end = split_sample;
+                let tail_frames: Vec<(usize, usize, f32, u64, u64)> = self
+                    .active_frames
+                    .iter()
+                    .skip(clamped_idx + 1)
+                    .map(|f| {
+                        let start = prev_end;
+                        prev_end = f.end_sample;
+                        (start, f.end_sample, f.rms, f.duration_ms, f.host_time)
+                    })
+                    .collect();
+                for (start, end, rms, duration_ms, host_time) in tail_frames {
+                    if end > start && end <= self.active_buffer.len() {
+                        let frame_pcm = self.active_buffer[start..end].to_vec();
+                        self.push_lookback_frame(&frame_pcm, rms, duration_ms, host_time);
+                    }
+                }
+            }
             self.clear_active_buffer();
         } else {
-            let rem_start_frame = self.active_frames[clamped_idx + 1];
-            let dispatched_ms = samples_to_duration_ms(split_sample);
-            self.clause_start_offset_ms = self.clause_start_offset_ms.saturating_add(dispatched_ms);
+            let mut keep_start_idx = clamped_idx + 1;
+            if overlap_ms > 0 {
+                let mut retained_ms = 0_u64;
+                for idx in (1..=clamped_idx).rev() {
+                    keep_start_idx = idx;
+                    retained_ms = retained_ms.saturating_add(self.active_frames[idx].duration_ms);
+                    if retained_ms >= overlap_ms {
+                        break;
+                    }
+                }
+            }
+            let keep_start_sample = if keep_start_idx == 0 {
+                0
+            } else {
+                self.active_frames[keep_start_idx - 1].end_sample
+            };
+            let rem_start_frame = self.active_frames[keep_start_idx];
+            let advanced_ms = samples_to_duration_ms(keep_start_sample);
+            self.clause_start_offset_ms = self.clause_start_offset_ms.saturating_add(advanced_ms);
             self.clause_start_host_time = rem_start_frame.host_time;
 
             let total_len = self.active_buffer.len();
-            let rem_len = total_len - split_sample;
-            self.active_buffer.copy_within(split_sample..total_len, 0);
+            let rem_len = total_len - keep_start_sample;
+            self.active_buffer
+                .copy_within(keep_start_sample..total_len, 0);
             for slot in &mut self.active_buffer[rem_len..total_len] {
                 *slot = 0.0;
             }
             self.active_buffer.truncate(rem_len);
 
-            let mut next_frames = Vec::with_capacity(self.active_frames.len() - (clamped_idx + 1));
-            for frame in self.active_frames.iter().skip(clamped_idx + 1) {
+            let mut next_frames = Vec::with_capacity(self.active_frames.len() - keep_start_idx);
+            for frame in self.active_frames.iter().skip(keep_start_idx) {
                 next_frames.push(FrameRecord {
-                    end_sample: frame.end_sample - split_sample,
+                    end_sample: frame.end_sample - keep_start_sample,
                     ..*frame
                 });
             }
             self.active_frames = next_frames;
             self.trailing_silence_ms = compute_trailing_silence_ms(&self.active_frames);
             self.in_speech = self.active_frames.iter().any(|f| f.is_speech);
+            self.hangover_remaining_ms = if self.in_speech {
+                VAD_HANGOVER_MS.saturating_sub(self.trailing_silence_ms)
+            } else {
+                0
+            };
         }
 
         match self.filter.check_pre_asr(&acoustic) {
@@ -682,6 +849,7 @@ impl ProgressiveAsrSession {
         zeroize_f32_vec(&mut self.active_buffer);
         self.active_frames.clear();
         self.in_speech = false;
+        self.hangover_remaining_ms = 0;
         self.trailing_silence_ms = 0;
     }
 
@@ -692,6 +860,7 @@ impl ProgressiveAsrSession {
             let _ = handle.join();
         }
         self.clear_active_buffer();
+        self.clear_lookback();
         self.committed.clear();
         self.diagnostic_flags.clear();
     }
@@ -735,6 +904,30 @@ fn run_worker_loop(
         {
             break;
         }
+    }
+}
+
+fn compute_voiced_rms(slice: &[f32], frames: &[FrameRecord]) -> f32 {
+    let mut sum_sq = 0.0_f64;
+    let mut voiced_samples = 0_usize;
+    let mut start = 0_usize;
+    for frame in frames {
+        let end = frame.end_sample.min(slice.len());
+        if frame.is_speech && end > start {
+            for &sample in &slice[start..end] {
+                if sample.is_finite() {
+                    let s = f64::from(sample);
+                    sum_sq += s * s;
+                    voiced_samples += 1;
+                }
+            }
+        }
+        start = end;
+    }
+    if voiced_samples == 0 {
+        0.0
+    } else {
+        (sum_sq / (voiced_samples as f64)).sqrt() as f32
     }
 }
 

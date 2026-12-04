@@ -23,6 +23,28 @@ use crate::workgroup::{WorkgroupOps, WorkgroupStatus};
 /// Maximum input samples drained per `DspWorker::poll_once` iteration (fixed scratch capacity).
 const DSP_POLL_CHUNK_SAMPLES: usize = 2_048;
 
+/// One aligned 16 ms (`vad.frame_samples()`, typically 256-sample) 16 kHz mono audio frame
+/// paired with its exact [`VadDecision`] and interpolated start `mHostTime`.
+#[derive(Clone)]
+pub struct VadAudioFrame {
+    /// Chronological 16 kHz mono PCM samples evaluated by [`VadEngine`], zeroized on drop.
+    pub samples_16k: Zeroizing<Vec<f32>>,
+    /// Exact [`VadDecision`] computed over this frame.
+    pub decision: VadDecision,
+    /// Interpolated Mach `mHostTime` corresponding to `samples_16k[0]`.
+    pub start_host_time: u64,
+}
+
+impl std::fmt::Debug for VadAudioFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VadAudioFrame")
+            .field("sample_count", &self.samples_16k.len())
+            .field("decision", &self.decision)
+            .field("start_host_time", &self.start_host_time)
+            .finish()
+    }
+}
+
 /// Summary of one off-RT [`DspWorker::poll_once`] processing pass.
 #[derive(Debug, Clone, Default)]
 pub struct DspStepReport {
@@ -32,6 +54,8 @@ pub struct DspStepReport {
     pub output_samples_16k: usize,
     /// VAD decisions emitted for every completed 16 ms (256-sample) frame in this pass.
     pub vad_decisions: Vec<VadDecision>,
+    /// Aligned 16 ms `(samples_16k, VadDecision, start_host_time)` frames completed in this pass.
+    pub vad_frames: Vec<VadAudioFrame>,
     /// Number of 120 Hz HUD meter frames published (false drops are tracked in `MeterStats`).
     pub meter_frames_published: usize,
 }
@@ -83,7 +107,12 @@ impl DspWorker {
     ) -> AudioResult<Self> {
         let hpf = HighPassBiquad::new_80hz(input_sample_rate_hz)?;
         let resampler = AudioResampler::new(input_sample_rate_hz, DSP_POLL_CHUNK_SAMPLES)?;
-        let out_cap = resampler.max_output_len(DSP_POLL_CHUNK_SAMPLES).max(512);
+        // Add +16 headroom above initial `max_output_len` to cover worst-case streaming FIR/sinc
+        // phase residue across consecutive full `DSP_POLL_CHUNK_SAMPLES` drains (e.g. 2048 % 3 != 0).
+        let out_cap = resampler
+            .max_output_len(DSP_POLL_CHUNK_SAMPLES)
+            .saturating_add(16)
+            .max(512);
         let vad_frame_len = vad.frame_samples().max(1);
 
         Ok(Self {
@@ -184,21 +213,34 @@ impl DspWorker {
                 let decision = self.vad.process_frame(&self.vad_accum)?;
                 self.last_speech = decision.is_speech;
                 report.vad_decisions.push(decision);
-                self.vad_accum_len = 0;
 
-                // Publish synchronized meter frame per 16 ms VAD frame.
-                let frame_ticks = self
+                // Publish synchronized meter frame and aligned 16 ms VAD audio frame.
+                let frame_end_ticks = self
                     .timebase
                     .samples_to_ticks(offset as u64, TARGET_SAMPLE_RATE_HZ)?;
-                let frame_host_time = chunk_start_host_time.saturating_add(frame_ticks);
+                let frame_end_host_time = chunk_start_host_time.saturating_add(frame_end_ticks);
+                let frame_span_ticks = self
+                    .timebase
+                    .samples_to_ticks(frame_len as u64, TARGET_SAMPLE_RATE_HZ)?;
+                let frame_start_host_time = frame_end_host_time.saturating_sub(frame_span_ticks);
+
+                report.vad_frames.push(VadAudioFrame {
+                    samples_16k: Zeroizing::new(self.vad_accum.to_vec()),
+                    decision,
+                    start_host_time: frame_start_host_time,
+                });
+
                 let meter_frame = self.meter_analyzer.analyze(
                     &self.vad_accum,
-                    frame_host_time,
+                    frame_end_host_time,
                     decision.is_speech,
                 );
                 if self.meter_producer.publish(meter_frame) {
                     report.meter_frames_published += 1;
                 }
+
+                self.vad_accum.zeroize();
+                self.vad_accum_len = 0;
             }
         }
 
@@ -239,6 +281,52 @@ impl DspWorker {
     /// Returns the latest monotonic `mHostTime` cursor observed by the DSP worker.
     pub fn last_host_time(&self) -> u64 {
         self.last_host_time
+    }
+
+    /// Returns the number of trailing 16 kHz samples currently buffered inside `vad_accum`
+    /// awaiting completion of the next 16 ms (`vad.frame_samples()`) VAD frame.
+    pub fn pending_vad_samples(&self) -> usize {
+        self.vad_accum_len
+    }
+
+    /// Zeroizes any buffered sub-frame samples in `vad_accum` without wiping `PreRollRing`.
+    ///
+    /// Called immediately after taking a `PreRollSnapshot` at dictation start so samples already
+    /// included in the pre-roll snapshot are never emitted a second time by the next poll.
+    pub fn clear_vad_accum(&mut self) {
+        self.vad_accum.zeroize();
+        self.vad_accum_len = 0;
+    }
+
+    /// Flushes any trailing `< vad.frame_samples()` samples held in `vad_accum` at utterance end.
+    ///
+    /// Evaluates [`VadEngine::process_frame`] on a zero-padded full frame so the detector runs
+    /// cleanly, emits the exact unpadded trailing samples paired with that [`VadDecision`], and
+    /// zeroizes `vad_accum`. Returns `Ok(None)` when no partial tail is buffered.
+    pub fn flush_vad_tail(&mut self) -> AudioResult<Option<VadAudioFrame>> {
+        if self.vad_accum_len == 0 {
+            return Ok(None);
+        }
+        let tail_len = self.vad_accum_len;
+        for slot in &mut self.vad_accum[tail_len..] {
+            *slot = 0.0;
+        }
+        let decision = self.vad.process_frame(&self.vad_accum)?;
+        self.last_speech = decision.is_speech;
+        let samples_16k = Zeroizing::new(self.vad_accum[..tail_len].to_vec());
+        let span_ticks = self
+            .timebase
+            .samples_to_ticks(tail_len as u64, TARGET_SAMPLE_RATE_HZ)?;
+        let start_host_time = self.last_host_time.saturating_sub(span_ticks);
+
+        self.vad_accum.zeroize();
+        self.vad_accum_len = 0;
+
+        Ok(Some(VadAudioFrame {
+            samples_16k,
+            decision,
+            start_host_time,
+        }))
     }
 
     /// Zeroizes all PCM buffers (pre-roll ring, VAD accumulator, scratch buffers) and resets DSP/VAD.
@@ -851,6 +939,118 @@ mod tests {
         let snap = worker.snapshot_preroll(30)?;
         assert_eq!(snap.samples.len(), 480);
         assert_eq!(snap.start_host_time, t0);
+        Ok(())
+    }
+
+    #[test]
+    fn poll_once_emits_aligned_16ms_vad_frames_across_8ms_polls_and_flushes_tail() -> AudioResult<()>
+    {
+        struct SequenceVad {
+            decisions: Vec<VadDecision>,
+            idx: usize,
+        }
+        impl VadEngine for SequenceVad {
+            fn process_frame(&mut self, frame: &[f32]) -> AudioResult<VadDecision> {
+                assert_eq!(frame.len(), 256);
+                let dec = self
+                    .decisions
+                    .get(self.idx)
+                    .copied()
+                    .unwrap_or(VadDecision {
+                        is_speech: false,
+                        probability: 0.0,
+                    });
+                self.idx += 1;
+                Ok(dec)
+            }
+            fn frame_samples(&self) -> usize {
+                256
+            }
+            fn reset(&mut self) {
+                self.idx = 0;
+            }
+        }
+
+        let tb = HostTimeBase::NANOS_1TO1;
+        let (mut tx, rx) =
+            AudioTransferRing::channel(crate::config::DEFAULT_TRANSFER_RING_CAPACITY);
+        let (meter_tx, _meter_rx) = MeterRing::channel(32);
+        let expected_decisions = vec![
+            VadDecision {
+                is_speech: false,
+                probability: 0.12,
+            },
+            VadDecision {
+                is_speech: true,
+                probability: 0.88,
+            },
+            VadDecision {
+                is_speech: false,
+                probability: 0.09,
+            },
+            VadDecision {
+                is_speech: true,
+                probability: 0.77,
+            },
+        ];
+        let mut worker = DspWorker::with_timebase(
+            rx,
+            48_000,
+            Box::new(SequenceVad {
+                decisions: expected_decisions.clone(),
+                idx: 0,
+            }),
+            meter_tx,
+            tb,
+        )?;
+
+        let t0: u64 = 1_000_000_000;
+        let ms8_ticks = tb.samples_to_ticks(384, 48_000)?; // 8 ms @ 48 kHz = 128 samples @ 16 kHz
+
+        // First 8 ms poll (128 samples @ 16 kHz): accumulates in `vad_accum`, emits 0 aligned VAD frames.
+        tx.push_chunk(&[0.1_f32; 384], t0);
+        let r1 = worker.poll_once()?;
+        assert_eq!(r1.output_samples_16k, 128);
+        assert!(r1.vad_frames.is_empty());
+        assert!(r1.vad_decisions.is_empty());
+        assert_eq!(worker.pending_vad_samples(), 128);
+
+        // Second 8 ms poll completes frame 0 (256 samples @ 16 kHz) with exact start_host_time = t0.
+        tx.push_chunk(&[0.2_f32; 384], t0 + ms8_ticks);
+        let r2 = worker.poll_once()?;
+        assert_eq!(r2.output_samples_16k, 128);
+        assert_eq!(r2.vad_frames.len(), 1);
+        assert_eq!(r2.vad_frames[0].samples_16k.len(), 256);
+        assert_eq!(r2.vad_frames[0].decision, expected_decisions[0]);
+        assert_eq!(r2.vad_frames[0].start_host_time, t0);
+        assert_eq!(worker.pending_vad_samples(), 0);
+
+        // Multi-frame poll (2.5 frames = 640 samples @ 16 kHz = 1920 samples @ 48 kHz) emits
+        // TWO distinct aligned frames without collapsing to `.last()`, leaving 128 trailing samples.
+        tx.push_chunk(&[0.3_f32; 1_920], t0 + 2 * ms8_ticks);
+        let r3 = worker.poll_once()?;
+        assert_eq!(r3.output_samples_16k, 640);
+        assert_eq!(r3.vad_frames.len(), 2);
+        assert_eq!(r3.vad_frames[0].samples_16k.len(), 256);
+        assert_eq!(r3.vad_frames[0].decision, expected_decisions[1]);
+        assert_eq!(r3.vad_frames[0].start_host_time, t0 + 2 * ms8_ticks);
+        assert_eq!(r3.vad_frames[1].samples_16k.len(), 256);
+        assert_eq!(r3.vad_frames[1].decision, expected_decisions[2]);
+        assert_eq!(r3.vad_frames[1].start_host_time, t0 + 4 * ms8_ticks);
+        assert_eq!(worker.pending_vad_samples(), 128);
+
+        // `flush_vad_tail()` flushes the remaining 128 (<256) samples with a real VAD decision.
+        let tail = worker
+            .flush_vad_tail()?
+            .ok_or(AudioError::InvalidFrameLength {
+                expected: 128,
+                actual: 0,
+            })?;
+        assert_eq!(tail.samples_16k.len(), 128);
+        assert_eq!(tail.decision, expected_decisions[3]);
+        assert_eq!(tail.start_host_time, t0 + 6 * ms8_ticks);
+        assert_eq!(worker.pending_vad_samples(), 0);
+        assert!(worker.flush_vad_tail()?.is_none());
         Ok(())
     }
 }
