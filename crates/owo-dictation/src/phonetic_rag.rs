@@ -39,7 +39,7 @@ const WEIGHT_JARO_WINKLER: f32 = 0.3;
 const WEIGHT_CONTEXT_BOOST: f32 = 0.1;
 
 /// Common English stopwords skipped as standalone 1-gram queries.
-const STOPWORDS: &[&str] = &[
+pub(crate) const STOPWORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could", "did",
     "do", "does", "for", "from", "had", "has", "have", "he", "her", "here", "him", "his", "how",
     "i", "if", "in", "into", "is", "it", "its", "just", "me", "my", "no", "not", "now", "of", "on",
@@ -51,7 +51,7 @@ const STOPWORDS: &[&str] = &[
 
 /// Ordinary English words and common proper nouns guarded against fuzzy substitution by
 /// phonetically adjacent technical identifiers unless matched verbatim or via explicit alias.
-const COMMON_ENGLISH_TRAP_WORDS: &[&str] = &[
+pub(crate) const COMMON_ENGLISH_TRAP_WORDS: &[&str] = &[
     "certain",
     "certainly",
     "tokyo",
@@ -628,7 +628,7 @@ fn best_phoneme_edit_distance(qp: &str, qs: &str, cp: &str, cs: &str) -> usize {
 }
 
 /// Detects dictionary entries poisoned with XML delimiter breakout or prompt-injection payloads.
-fn is_poisoned_dictionary_entry(text: &str) -> bool {
+pub(crate) fn is_poisoned_dictionary_entry(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if text.contains('<') || text.contains('>') || text.contains('\n') || text.contains('\r') {
         return true;

@@ -193,6 +193,11 @@ fn core_engine_wipes_kv_cache_and_persists_encrypted_dictation() -> TestResult {
             .clean_text
             .contains("https://meet.example.invalid/standup")
     );
+    // Snippet-hydrated turns must mark `used_snippet_hydration = true` and keep cleanup trace
+    // input/output empty so personal snippet payloads never enter feedback traces.
+    assert!(reply.used_snippet_hydration);
+    assert!(reply.cleanup_input.is_none());
+    assert!(reply.cleanup_output.is_none());
 
     // Verify encrypted files exist on disk with zero plaintext leakage.
     let raw_owot = std::fs::read(store_dir.join("dict-001.owot"))?;
@@ -234,6 +239,10 @@ fn core_engine_wipes_kv_cache_and_persists_encrypted_dictation() -> TestResult {
         other => return Err(format!("unexpected turn-2 dictation response: {other:?}").into()),
     };
     assert!(reply2.kv_cache_cleared);
+    assert!(!reply2.used_snippet_hydration);
+    assert!(reply2.cleanup_input.is_some());
+    assert!(reply2.cleanup_output.is_some());
+    assert!(reply2.guard_violations.is_empty());
     assert!(
         reply2.clean_text.starts_with(" deploy"),
         "expected mid-sentence caret stitch with leading space & lowercase, got {:?}",

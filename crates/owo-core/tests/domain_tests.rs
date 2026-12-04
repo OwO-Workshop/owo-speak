@@ -547,3 +547,108 @@ fn speak_config_validates_optional_lora_adapter_path() -> Result<(), Box<dyn std
     }
     Ok(())
 }
+
+#[test]
+fn speak_config_feedback_defaults_fail_closed_and_round_trip_toml()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_core::{DictLearningMode, FeedbackSettings};
+
+    let default_cfg = SpeakConfig::from_toml_str("")?;
+    assert_eq!(default_cfg.feedback, FeedbackSettings::default());
+    assert!(!default_cfg.feedback.enabled);
+    assert!(!default_cfg.feedback.capture_audio);
+    assert!(default_cfg.feedback.watch_post_paste_edits);
+    assert_eq!(default_cfg.feedback.edit_sample_delays_secs, vec![5, 15]);
+    assert_eq!(default_cfg.feedback.retention_days, 14);
+    assert_eq!(default_cfg.feedback.max_traces, 500);
+    assert_eq!(default_cfg.feedback.max_disk_mb, 100);
+    assert_eq!(
+        default_cfg.feedback.dict_learning,
+        DictLearningMode::Suggest
+    );
+    assert_eq!(default_cfg.feedback.dict_promote_threshold, 2);
+    assert!(default_cfg.feedback.excluded_bundles.is_empty());
+
+    let custom_toml = r#"
+        [feedback]
+        enabled = true
+        capture_audio = true
+        watch_post_paste_edits = true
+        edit_sample_delays_secs = [3, 10, 30]
+        retention_days = 7
+        max_traces = 250
+        max_disk_mb = 50
+        dict_learning = "auto"
+        dict_promote_threshold = 3
+        excluded_bundles = ["com.example.secret", "org.example.private"]
+    "#;
+    let parsed = SpeakConfig::from_toml_str(custom_toml)?;
+    assert!(parsed.feedback.enabled);
+    assert!(parsed.feedback.capture_audio);
+    assert_eq!(parsed.feedback.edit_sample_delays_secs, vec![3, 10, 30]);
+    assert_eq!(parsed.feedback.retention_days, 7);
+    assert_eq!(parsed.feedback.max_traces, 250);
+    assert_eq!(parsed.feedback.max_disk_mb, 50);
+    assert_eq!(parsed.feedback.dict_learning, DictLearningMode::Auto);
+    assert_eq!(parsed.feedback.dict_promote_threshold, 3);
+    assert_eq!(
+        parsed.feedback.excluded_bundles,
+        vec![
+            "com.example.secret".to_owned(),
+            "org.example.private".to_owned()
+        ]
+    );
+
+    let serialized = toml::to_string_pretty(&parsed)?;
+    let round_tripped = SpeakConfig::from_toml_str(&serialized)?;
+    assert_eq!(round_tripped, parsed);
+
+    // Invalid ranges & non-monotonic sample delays fail closed.
+    assert!(matches!(
+        SpeakConfig::from_toml_str("[feedback]\nretention_days = 0\n"),
+        Err(OwoError::ConfigValidation {
+            field: "feedback.retention_days",
+            ..
+        })
+    ));
+    assert!(matches!(
+        SpeakConfig::from_toml_str("[feedback]\nmax_traces = 0\n"),
+        Err(OwoError::ConfigValidation {
+            field: "feedback.max_traces",
+            ..
+        })
+    ));
+    assert!(matches!(
+        SpeakConfig::from_toml_str("[feedback]\nmax_disk_mb = 0\n"),
+        Err(OwoError::ConfigValidation {
+            field: "feedback.max_disk_mb",
+            ..
+        })
+    ));
+    assert!(matches!(
+        SpeakConfig::from_toml_str("[feedback]\ndict_promote_threshold = 0\n"),
+        Err(OwoError::ConfigValidation {
+            field: "feedback.dict_promote_threshold",
+            ..
+        })
+    ));
+    assert!(matches!(
+        SpeakConfig::from_toml_str("[feedback]\nedit_sample_delays_secs = [15, 5]\n"),
+        Err(OwoError::ConfigValidation {
+            field: "feedback.edit_sample_delays_secs",
+            ..
+        })
+    ));
+    assert!(matches!(
+        SpeakConfig::from_toml_str("[feedback]\nedit_sample_delays_secs = [0, 5]\n"),
+        Err(OwoError::ConfigValidation {
+            field: "feedback.edit_sample_delays_secs",
+            ..
+        })
+    ));
+    assert!(matches!(
+        SpeakConfig::from_toml_str("[feedback]\nunknown_key = true\n"),
+        Err(OwoError::ConfigParse { .. })
+    ));
+    Ok(())
+}

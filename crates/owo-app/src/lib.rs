@@ -34,7 +34,8 @@ pub use live_app::{
     capture_post_release_tail, clamp_preroll_ms, classify_focus_mismatch,
     discover_coreml_parakeet_config, discover_models_dir, drain_dsp_frames_into_asr,
     inject_preroll_snapshot_into_asr, open_live_asr_backend, open_live_asr_backend_for_model,
-    probe_live_asr_backend, run_live_desktop_app, should_use_progressive_tail_finalize,
+    probe_live_asr_backend, run_live_desktop_app, should_register_flag_hotkey,
+    should_use_progressive_tail_finalize,
 };
 pub use transcript_window::{
     MAX_FEED_ENTRIES, TranscriptEntry, TranscriptFeedModel, TranscriptWindow,

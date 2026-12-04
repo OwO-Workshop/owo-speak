@@ -11,8 +11,10 @@ description = "Encrypted local Transcript Store, validated vocabulary/snippets l
 workspace = true
 
 [dependencies]
+flate2.workspace = true
 libc.workspace = true
 owo-core.workspace = true
+owo-dictation.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true

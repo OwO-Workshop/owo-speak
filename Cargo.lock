@@ -853,8 +853,10 @@ dependencies = [
 name = "owo-store"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "libc",
  "owo-core",
+ "owo-dictation",
  "secrecy",
  "serde",
  "serde_json",

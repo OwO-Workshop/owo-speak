@@ -5,7 +5,7 @@
 //! post-turn `zero_kv_cache()`), and `owo-store` AEAD encrypted persistence (`*.owot` + `index.enc`).
 
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use owo_asr::{AsrBackend, AsrRequest};
 use owo_audio::{
@@ -373,6 +373,11 @@ where
                 guard_violation_count: 0,
                 persisted: false,
                 kv_cache_cleared: false,
+                cleanup_input: None,
+                cleanup_output: None,
+                guard_violations: Vec::new(),
+                used_snippet_hydration: false,
+                cleanup_latency_ms: 0,
             });
         }
 
@@ -387,6 +392,11 @@ where
                 guard_violation_count: 0,
                 persisted: false,
                 kv_cache_cleared: false,
+                cleanup_input: None,
+                cleanup_output: None,
+                guard_violations: Vec::new(),
+                used_snippet_hydration: false,
+                cleanup_latency_ms: 0,
             });
         }
 
@@ -440,6 +450,7 @@ where
         persist: bool,
     ) -> XpcCoreResult<DictationReply> {
         validate_transcript_id(record_id)?;
+        let cleanup_started = Instant::now();
         let borrowed_signals: ProfileSignals<'_> = profile_signals.as_borrowed();
         let prepared = self.dictation.prepare_turn_with_signals(
             raw_asr,
@@ -449,9 +460,25 @@ where
             is_command_mode,
         )?;
 
-        let (finalized, kv_cache_cleared) = match prepared {
-            PreparedTurn::Bypassed(utterance) => (utterance, false),
+        let (finalized, kv_cache_cleared, cleanup_input, cleanup_output) = match prepared {
+            PreparedTurn::Bypassed(utterance) => {
+                let (in_text, out_text) = if utterance.used_snippet_hydration {
+                    (None, None)
+                } else {
+                    (
+                        Some(raw_asr.to_owned()),
+                        Some(utterance.expose_text().to_owned()),
+                    )
+                };
+                (utterance, false, in_text, out_text)
+            }
             PreparedTurn::NeedsLlm(turn) => {
+                let has_inline_snippets = turn.has_inline_snippets();
+                let post_sentinel_input = if has_inline_snippets {
+                    None
+                } else {
+                    Some(turn.post_sentinel_asr_str().to_owned())
+                };
                 let prefix_len = match self.static_prefix_len {
                     Some(len) => len,
                     None => {
@@ -473,12 +500,25 @@ where
                 self.kv_cache_clears = self.kv_cache_clears.saturating_add(1);
                 wipe_res?;
                 let llm_resp = llm_result?;
+                let raw_llm_out = if has_inline_snippets {
+                    None
+                } else {
+                    Some(llm_resp.text.as_str().to_owned())
+                };
                 let finalized = self
                     .dictation
                     .finalize_turn(PreparedTurn::NeedsLlm(turn), llm_resp.text.as_str())?;
-                (finalized, true)
+                (finalized, true, post_sentinel_input, raw_llm_out)
             }
         };
+        let cleanup_latency_ms =
+            u64::try_from(cleanup_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let guard_violations: Vec<String> = finalized
+            .violations
+            .iter()
+            .map(|v| format!("{v:?}"))
+            .collect();
+        let used_snippet_hydration = finalized.used_snippet_hydration;
 
         let raw_clean = finalized.expose_text();
         let clean_text = if !is_command_mode && (cursor_before.is_some() || cursor_after.is_some())
@@ -520,9 +560,14 @@ where
             record_id: record_id.to_owned(),
             clean_text,
             execution_path: execution_path_label(finalized.path).to_owned(),
-            guard_violation_count: finalized.violations.len(),
+            guard_violation_count: guard_violations.len(),
             persisted: persist && !finalized.expose_text().is_empty(),
             kv_cache_cleared,
+            cleanup_input,
+            cleanup_output,
+            guard_violations,
+            used_snippet_hydration,
+            cleanup_latency_ms,
         })
     }
 }

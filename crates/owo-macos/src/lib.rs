@@ -22,6 +22,8 @@ compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exc
 
 /// Screenshot-free `AXUIElement` context extractor and background worker.
 pub mod context;
+/// Wispr-style local post-paste macOS Accessibility edit watcher state machine.
+pub mod edit_watch;
 /// Typed domain errors and Accessibility/conflict status enums.
 pub mod error;
 /// Dedicated-thread `CGEventTap`, dead-tap detection, and `AppleFnUsageType` reader.
@@ -50,6 +52,11 @@ pub use context::{
     ContextExtractorConfig, ContextWorker, ExtractedContext, FrontmostApp, RawAxSnapshot,
     SystemContextBackend,
 };
+pub use edit_watch::{
+    AxEditProbeBackend, AxEditProbeSnapshot, DEFAULT_ANCHOR_DELAY_MS, EditOutcome, EditWatchConfig,
+    EditWatchSkipReason, MAX_ANCHOR_CONTEXT_CHARS, MAX_OBSERVED_EDIT_CHARS, PostPasteEditWatcher,
+    is_chat_composer_bundle,
+};
 pub use error::{
     AccessibilityStatus, ContextAbort, FnConflictStatus, FocusMismatch, MacOsError, MacOsResult,
 };
@@ -61,8 +68,9 @@ pub use event_tap::{
 pub use hotkey::{
     CG_EVENT_TAP_DISABLED_BY_TIMEOUT, CG_EVENT_TAP_DISABLED_BY_USER_INPUT,
     DEFAULT_DOUBLE_TAP_WINDOW_NS, DEFAULT_HOLD_THRESHOLD_NS, HotkeyAction, HotkeyConfig,
-    HotkeyState, HotkeyStateMachine, KVK_ANSI_O, KVK_ESCAPE, KVK_FUNCTION, KVK_RIGHT_OPTION,
-    ModifierFlags, RawTapEvent, TapDisableReason, TriggerKey, is_command_o_modifiers,
+    HotkeyState, HotkeyStateMachine, KVK_ANSI_B, KVK_ANSI_O, KVK_ESCAPE, KVK_FUNCTION,
+    KVK_RIGHT_OPTION, ModifierFlags, RawTapEvent, TapDisableReason, TriggerKey,
+    is_command_o_modifiers,
 };
 pub use hud::{
     BackdropKind, DEFAULT_COMMIT_FLASH_NS, DEFAULT_ERROR_DISPLAY_NS, DEFAULT_PILL_BOTTOM_MARGIN_PT,
@@ -87,9 +95,10 @@ pub use injection::{
     ThreadSleeper, TransientMarkers,
 };
 pub use macos_sys::{
-    RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend,
-    RealPasteboardBackend, invalidate_cached_v_keycode, is_secure_event_input_enabled,
-    query_frontmost_app, resolve_active_v_keycode, resolve_terminal_shell_cwd,
+    RealAxEditProbeBackend, RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend,
+    RealKeyEventBackend, RealPasteboardBackend, invalidate_cached_v_keycode,
+    is_secure_event_input_enabled, query_frontmost_app, resolve_active_v_keycode,
+    resolve_terminal_shell_cwd,
 };
 pub use menubar::{
     AudioCaptureTccStatus, DictationDisplayState, HotkeySummary, MeetingTimerState, MenuBarAction,

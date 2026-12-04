@@ -10,6 +10,8 @@ compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exc
 
 /// Pure-Rust Developer & Code Mode formatter (`IdeCode` / `Terminal` flags, paths, casing, `@file`).
 pub mod code_format;
+/// Local auto-dictionary learner from observed post-paste user corrections.
+pub mod dict_learn;
 /// Typed domain errors for dictation pre-pass, prompt assembly, and verification.
 pub mod error;
 /// Sub-millisecond deterministic clean-utterance LLM bypass classifier.
@@ -32,6 +34,12 @@ pub mod prompt;
 pub mod snippets;
 
 pub use code_format::format_code_mode;
+pub use dict_learn::{
+    DICT_CANDIDATE_LEDGER_VERSION, DictCandidateLedger, DictCandidateRecord, LearnedCorrection,
+    MAX_CANDIDATE_SPAN_WORDS, MAX_LCS_TOKENS, MAX_LEDGER_CANDIDATES, MIN_LEARN_HYBRID_SCORE,
+    MIN_LEARN_JARO_WINKLER, PromotionOutcome, WordSubstitution, diff_word_substitutions,
+    evaluate_substitution, extract_dictionary_candidates, looks_like_secret, merge_into_dictionary,
+};
 pub use error::{DictationError, DictationResult};
 pub use fast_path::{FastPathDecision, FastPathReason, MAX_FAST_PATH_WORDS, classify_fast_path};
 pub use guard::{

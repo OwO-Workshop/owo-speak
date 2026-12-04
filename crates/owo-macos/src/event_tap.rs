@@ -25,8 +25,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::error::{AccessibilityStatus, FnConflictStatus, MacOsError, MacOsResult};
 use crate::hotkey::{
-    CG_EVENT_TAP_DISABLED_BY_TIMEOUT, CG_EVENT_TAP_DISABLED_BY_USER_INPUT, KVK_ANSI_O, KVK_ESCAPE,
-    ModifierFlags, RawTapEvent, TriggerKey, is_command_o_modifiers,
+    CG_EVENT_TAP_DISABLED_BY_TIMEOUT, CG_EVENT_TAP_DISABLED_BY_USER_INPUT, KVK_ANSI_B, KVK_ANSI_O,
+    KVK_ESCAPE, ModifierFlags, RawTapEvent, TriggerKey, is_command_o_modifiers,
 };
 use crate::security::parse_apple_fn_usage_type;
 
@@ -496,8 +496,20 @@ const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
 const K_EVENT_HOT_KEY_RELEASED: u32 = 6;
 /// Carbon HIToolbox `cmdKey` modifier bit (`1 << 8 = 256`).
 const K_CARBON_CMD_KEY: u32 = 1 << 8;
+/// Carbon HIToolbox `shiftKey` modifier bit (`1 << 9 = 512`).
+const K_CARBON_SHIFT_KEY: u32 = 1 << 9;
+/// Carbon HIToolbox `kEventParamDirectObject` (`'----'`).
+const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+/// Carbon HIToolbox `typeEventHotKeyID` (`'hkid'`).
+const K_TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+/// Carbon HIToolbox `eventNotHandledErr` (`-9874`) so multiple Carbon hotkey handlers chain cleanly.
+const ERR_EVENT_NOT_HANDLED: i32 = -9874;
 /// FourCC signature identifying OwO Speak Carbon hotkeys (`'owos'`).
 const OWO_HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"owos");
+/// Hotkey ID for global `Cmd+O` dictation trigger.
+const OWO_HOTKEY_ID_DICTATION: u32 = 1;
+/// Hotkey ID for opt-in global `Cmd+Shift+B` "Flag Last Dictation" feedback trigger.
+const OWO_HOTKEY_ID_FLAG_FEEDBACK: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -532,6 +544,15 @@ unsafe extern "C" {
     ) -> i32;
     fn RemoveEventHandler(handler_ref: *mut c_void) -> i32;
     fn GetEventKind(event: *mut c_void) -> u32;
+    fn GetEventParameter(
+        in_event: *mut c_void,
+        in_name: u32,
+        in_desired_type: u32,
+        out_actual_type: *mut u32,
+        in_buffer_size: u32,
+        out_actual_size: *mut u32,
+        out_data: *mut c_void,
+    ) -> i32;
     fn RegisterEventHotKey(
         hot_key_code: u32,
         hot_key_modifiers: u32,
@@ -547,6 +568,7 @@ struct CarbonHotKeyContext {
     producer: Producer<RawTapEvent>,
     keycode: u16,
     flags: ModifierFlags,
+    expected_hotkey_id: u32,
 }
 
 unsafe extern "C-unwind" fn carbon_hotkey_handler(
@@ -555,11 +577,36 @@ unsafe extern "C-unwind" fn carbon_hotkey_handler(
     user_data: *mut c_void,
 ) -> i32 {
     if event.is_null() || user_data.is_null() {
-        return 0;
+        return ERR_EVENT_NOT_HANDLED;
     }
     // SAFETY: `user_data` points to the pinned `Box<CarbonHotKeyContext>` owned by
     // `CarbonHotKeyHandle`, which removes this handler before dropping the box.
     let ctx = unsafe { &mut *(user_data.cast::<CarbonHotKeyContext>()) };
+
+    let mut fired_id = EventHotKeyID {
+        signature: 0,
+        id: 0,
+    };
+    // SAFETY: `event` is a valid non-null `EventRef` from HIToolbox and `&mut fired_id` has
+    // exact byte size `size_of::<EventHotKeyID>()`.
+    let param_status = unsafe {
+        GetEventParameter(
+            event,
+            K_EVENT_PARAM_DIRECT_OBJECT,
+            K_TYPE_EVENT_HOT_KEY_ID,
+            ptr::null_mut(),
+            std::mem::size_of::<EventHotKeyID>() as u32,
+            ptr::null_mut(),
+            (&raw mut fired_id).cast(),
+        )
+    };
+    if param_status != 0
+        || fired_id.signature != OWO_HOTKEY_SIGNATURE
+        || fired_id.id != ctx.expected_hotkey_id
+    {
+        return ERR_EVENT_NOT_HANDLED;
+    }
+
     // SAFETY: `event` is a valid non-null `EventRef` provided by HIToolbox for this callback.
     let kind = unsafe { GetEventKind(event) };
     let timestamp_ns = monotonic_uptime_ns();
@@ -582,7 +629,7 @@ unsafe extern "C-unwind" fn carbon_hotkey_handler(
     0
 }
 
-/// Zero-TCC global macOS Carbon `RegisterEventHotKey` handle (`Cmd+O`).
+/// Zero-TCC global macOS Carbon `RegisterEventHotKey` handle (`Cmd+O` or opt-in `Cmd+Shift+B`).
 ///
 /// Works across all apps without Accessibility or Input Monitoring TCC, survives ad-hoc
 /// rebuilds cleanly, and automatically swallows the hotkey so focused apps never open dialogs.
@@ -595,12 +642,41 @@ pub struct CarbonHotKeyHandle {
 
 impl CarbonHotKeyHandle {
     /// Registers global `Cmd+O` (`kEventHotKeyPressed` + `kEventHotKeyReleased`) on the main thread.
-    pub fn register_cmd_o(_mtm: MainThreadMarker) -> MacOsResult<Self> {
+    pub fn register_cmd_o(mtm: MainThreadMarker) -> MacOsResult<Self> {
+        Self::register_chord(
+            mtm,
+            KVK_ANSI_O,
+            K_CARBON_CMD_KEY,
+            ModifierFlags::COMMAND,
+            OWO_HOTKEY_ID_DICTATION,
+        )
+    }
+
+    /// Registers opt-in global `Cmd+Shift+B` ("Flag Last Dictation") on the main thread with zero
+    /// additional TCC permissions. Callers must only invoke this when `feedback.enabled == true`.
+    pub fn register_flag_feedback(mtm: MainThreadMarker) -> MacOsResult<Self> {
+        Self::register_chord(
+            mtm,
+            KVK_ANSI_B,
+            K_CARBON_CMD_KEY | K_CARBON_SHIFT_KEY,
+            ModifierFlags::COMMAND.union(ModifierFlags::SHIFT),
+            OWO_HOTKEY_ID_FLAG_FEEDBACK,
+        )
+    }
+
+    fn register_chord(
+        _mtm: MainThreadMarker,
+        keycode: u16,
+        carbon_modifiers: u32,
+        flags: ModifierFlags,
+        id: u32,
+    ) -> MacOsResult<Self> {
         let (producer, consumer) = RingBuffer::<RawTapEvent>::new(EVENT_TAP_RING_CAPACITY);
         let ctx_ptr = Box::into_raw(Box::new(CarbonHotKeyContext {
             producer,
-            keycode: KVK_ANSI_O,
-            flags: ModifierFlags::COMMAND,
+            keycode,
+            flags,
+            expected_hotkey_id: id,
         }));
 
         let specs = [
@@ -652,13 +728,13 @@ impl CarbonHotKeyHandle {
 
         let hotkey_id = EventHotKeyID {
             signature: OWO_HOTKEY_SIGNATURE,
-            id: 1,
+            id,
         };
         // SAFETY: `target` and `&mut hotkey_ref` are valid main-thread pointers.
         let reg_status = unsafe {
             RegisterEventHotKey(
-                u32::from(KVK_ANSI_O),
-                K_CARBON_CMD_KEY,
+                u32::from(keycode),
+                carbon_modifiers,
                 hotkey_id,
                 target,
                 0,
