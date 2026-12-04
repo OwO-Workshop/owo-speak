@@ -110,6 +110,12 @@ impl AppPaths {
             models_dir,
         })
     }
+
+    /// Resolves the isolated encrypted feedback vault directory (`.../owo-speak/feedback`).
+    #[must_use]
+    pub fn feedback_dir(&self) -> PathBuf {
+        self.app_support_dir.join("feedback")
+    }
 }
 
 /// Injectable execution environment for `owo-speak` CLI subcommands.

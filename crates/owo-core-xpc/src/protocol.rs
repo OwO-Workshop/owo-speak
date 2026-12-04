@@ -194,6 +194,22 @@ pub struct DictationReply {
     pub persisted: bool,
     /// Whether the cleanup LLM's KV cache was explicitly wiped after this turn.
     pub kv_cache_cleared: bool,
+    /// Optional post-sentinel cleanup input (redacted in `Debug`, zeroized on drop, `None` when
+    /// hydrated snippet payloads are present).
+    #[serde(default)]
+    pub cleanup_input: Option<String>,
+    /// Optional raw cleanup LLM output before hydration (redacted in `Debug`, zeroized on drop).
+    #[serde(default)]
+    pub cleanup_output: Option<String>,
+    /// Names of any 7-layer guard violations recorded on this turn.
+    #[serde(default)]
+    pub guard_violations: Vec<String>,
+    /// Whether Sentinel Snippet hydration substituted a personal snippet payload.
+    #[serde(default)]
+    pub used_snippet_hydration: bool,
+    /// Cleanup stage (`S3`) latency in milliseconds.
+    #[serde(default)]
+    pub cleanup_latency_ms: u64,
 }
 
 impl ZeroizeOnDrop for DictationReply {}
@@ -201,6 +217,12 @@ impl ZeroizeOnDrop for DictationReply {}
 impl Drop for DictationReply {
     fn drop(&mut self) {
         self.clean_text.zeroize();
+        if let Some(s) = &mut self.cleanup_input {
+            s.zeroize();
+        }
+        if let Some(s) = &mut self.cleanup_output {
+            s.zeroize();
+        }
     }
 }
 
@@ -213,6 +235,17 @@ impl fmt::Debug for DictationReply {
             .field("guard_violation_count", &self.guard_violation_count)
             .field("persisted", &self.persisted)
             .field("kv_cache_cleared", &self.kv_cache_cleared)
+            .field(
+                "cleanup_input",
+                &self.cleanup_input.as_ref().map(|_| REDACTED),
+            )
+            .field(
+                "cleanup_output",
+                &self.cleanup_output.as_ref().map(|_| REDACTED),
+            )
+            .field("guard_violations", &self.guard_violations)
+            .field("used_snippet_hydration", &self.used_snippet_hydration)
+            .field("cleanup_latency_ms", &self.cleanup_latency_ms)
             .finish()
     }
 }

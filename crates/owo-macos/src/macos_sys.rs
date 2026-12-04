@@ -30,6 +30,7 @@ use owo_core::{MAX_CONTEXT_CHARS, SensitiveBytes, SensitiveText};
 use zeroize::Zeroizing;
 
 use crate::context::{AxQueryError, FrontmostApp, RawAxSnapshot, SystemContextBackend};
+use crate::edit_watch::{AxEditProbeBackend, AxEditProbeSnapshot};
 use crate::error::{AccessibilityStatus, MacOsError, MacOsResult};
 use crate::event_tap::accessibility_status;
 use crate::injection::{
@@ -475,6 +476,72 @@ impl SystemContextBackend for RealContextBackend {
 
     fn terminal_shell_cwd(&self, terminal_pid: i32) -> MacOsResult<Option<PathBuf>> {
         resolve_terminal_shell_cwd(terminal_pid)
+    }
+}
+
+/// Real macOS [`AxEditProbeBackend`] reading bounded focused field text via `AXUIElement`
+/// with a strict 250 ms messaging timeout (never called on terminals or secure fields).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealAxEditProbeBackend;
+
+impl AxEditProbeBackend for RealAxEditProbeBackend {
+    fn probe_focused_text(
+        &mut self,
+        expected_pid: i32,
+    ) -> Result<AxEditProbeSnapshot, AxQueryError> {
+        let secure_event_input_enabled = is_secure_event_input_enabled();
+        let app = query_frontmost_app().map_err(|_| AxQueryError::CannotComplete)?;
+        if app.pid != expected_pid {
+            return Ok(AxEditProbeSnapshot {
+                secure_event_input_enabled,
+                bundle_id: app.bundle_id,
+                pid: app.pid,
+                focused_element_hash: None,
+                focused_subrole: None,
+                field_value: None,
+            });
+        }
+
+        // SAFETY: `AXUIElement::new_application` takes a `pid_t` and returns a retained handle.
+        let app_elem = unsafe { AXUIElement::new_application(app.pid) };
+        // SAFETY: `app_elem` is valid; sets 250 ms timeout so post-paste reads never stall.
+        let timeout_err =
+            unsafe { app_elem.set_messaging_timeout(crate::context::AX_MESSAGING_TIMEOUT_SECS) };
+        if timeout_err == AXError::APIDisabled {
+            return Err(AxQueryError::ApiDisabled);
+        }
+
+        let focused = match copy_ax_element(&app_elem, "AXFocusedUIElement") {
+            Ok(elem) => Some(elem),
+            Err(AXError::CannotComplete) => return Err(AxQueryError::CannotComplete),
+            Err(AXError::APIDisabled) => return Err(AxQueryError::ApiDisabled),
+            Err(_) => None,
+        };
+        let focused_element_hash = focused.as_deref().map(cf_hash_element);
+        let focused_subrole = focused
+            .as_deref()
+            .and_then(|elem| copy_ax_string(elem, "AXSubrole").ok());
+
+        // Fail closed before reading any field text if secure input or AXSecureTextField is active.
+        let field_value = if secure_event_input_enabled
+            || focused_subrole.as_deref() == Some(crate::security::AX_SECURE_TEXT_FIELD_SUBROLE)
+        {
+            None
+        } else {
+            focused
+                .as_deref()
+                .and_then(|elem| copy_ax_string(elem, "AXValue").ok())
+                .map(SensitiveText::new)
+        };
+
+        Ok(AxEditProbeSnapshot {
+            secure_event_input_enabled,
+            bundle_id: app.bundle_id,
+            pid: app.pid,
+            focused_element_hash,
+            focused_subrole,
+            field_value,
+        })
     }
 }
 

@@ -280,6 +280,9 @@ pub struct MenuBarState {
     pub has_last_transcript: bool,
     /// Opt-in `OwO Mux` local `control.sock` toggle (strictly `false` / OFF by default).
     pub control_socket_enabled: bool,
+    /// Opt-in dogfood feedback vault enabled (`false` / OFF by default).
+    #[serde(default)]
+    pub feedback_enabled: bool,
     /// Live TCC permissions snapshot.
     pub permissions: TccPermissionsState,
 }
@@ -293,6 +296,7 @@ impl Default for MenuBarState {
             meeting: MeetingTimerState::default(),
             has_last_transcript: false,
             control_socket_enabled: false,
+            feedback_enabled: false,
             permissions: TccPermissionsState::default(),
         }
     }
@@ -335,6 +339,8 @@ pub enum MenuBarAction {
     OpenSystemSettings(SystemSettingsPane),
     /// Open OwO Speak preferences.
     OpenPreferences,
+    /// Flag the most recent dictation trace in the opt-in local feedback vault (`Cmd+Shift+B`).
+    FlagLastDictation,
     /// Cleanly shut down OwO Speak (releasing event taps, display links, and XPC sessions).
     Quit,
 }
@@ -359,6 +365,7 @@ impl MenuBarAction {
             Self::OpenSystemSettings(SystemSettingsPane::Keyboard) => 114,
             Self::OpenPreferences => 115,
             Self::ShowTranscriptsWindow => 116,
+            Self::FlagLastDictation => 117,
             Self::Quit => 199,
         }
     }
@@ -382,6 +389,7 @@ impl MenuBarAction {
             114 => Some(Self::OpenSystemSettings(SystemSettingsPane::Keyboard)),
             115 => Some(Self::OpenPreferences),
             116 => Some(Self::ShowTranscriptsWindow),
+            117 => Some(Self::FlagLastDictation),
             199 => Some(Self::Quit),
             _ => None,
         }
@@ -531,6 +539,15 @@ pub fn build_menu_model(state: &MenuBarState) -> Vec<MenuBarItem> {
         checked: None,
         key_equivalent: "",
     });
+    if state.feedback_enabled {
+        items.push(MenuBarItem::Action {
+            title: "Flag Last Dictation (⇧⌘B)".to_owned(),
+            action: MenuBarAction::FlagLastDictation,
+            enabled: state.has_last_transcript,
+            checked: None,
+            key_equivalent: "",
+        });
+    }
     items.push(MenuBarItem::Action {
         title: "Open Transcripts Folder".to_owned(),
         action: MenuBarAction::OpenTranscriptsFolder,
@@ -928,6 +945,7 @@ mod tests {
             },
             has_last_transcript: true,
             control_socket_enabled: true,
+            feedback_enabled: true,
             permissions: TccPermissionsState {
                 microphone: MicrophoneTccStatus::Granted,
                 accessibility: AccessibilityStatus::TapUnavailable,
@@ -999,6 +1017,7 @@ mod tests {
             MenuBarAction::OpenSystemSettings(SystemSettingsPane::AudioCapture),
             MenuBarAction::OpenSystemSettings(SystemSettingsPane::Keyboard),
             MenuBarAction::OpenPreferences,
+            MenuBarAction::FlagLastDictation,
             MenuBarAction::Quit,
         ];
 

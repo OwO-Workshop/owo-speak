@@ -51,6 +51,38 @@ pub const DEFAULT_VAD_PAUSE_MS: u32 = 500;
 
 /// Maximum number of per-app style override entries permitted in `[style]` (`64`).
 pub const MAX_STYLE_OVERRIDES: usize = 64;
+/// Default feedback vault retention period in days (`14`).
+pub const DEFAULT_FEEDBACK_RETENTION_DAYS: u16 = 14;
+/// Minimum allowed feedback vault retention period in days (`1`).
+pub const MIN_FEEDBACK_RETENTION_DAYS: u16 = 1;
+/// Maximum allowed feedback vault retention period in days (`365`).
+pub const MAX_FEEDBACK_RETENTION_DAYS: u16 = 365;
+/// Default maximum number of feedback traces retained (`500`).
+pub const DEFAULT_FEEDBACK_MAX_TRACES: usize = 500;
+/// Minimum allowed feedback trace cap (`1`).
+pub const MIN_FEEDBACK_MAX_TRACES: usize = 1;
+/// Maximum allowed feedback trace cap (`10_000`).
+pub const MAX_FEEDBACK_MAX_TRACES: usize = 10_000;
+/// Default feedback vault disk quota in MiB (`100`).
+pub const DEFAULT_FEEDBACK_MAX_DISK_MB: u32 = 100;
+/// Minimum allowed feedback vault disk quota in MiB (`1`).
+pub const MIN_FEEDBACK_MAX_DISK_MB: u32 = 1;
+/// Maximum allowed feedback vault disk quota in MiB (`2_048`).
+pub const MAX_FEEDBACK_MAX_DISK_MB: u32 = 2_048;
+/// Default repetition threshold before promoting a learned dictionary correction (`2`).
+pub const DEFAULT_FEEDBACK_DICT_PROMOTE_THRESHOLD: u8 = 2;
+/// Minimum allowed dictionary promotion threshold (`1`).
+pub const MIN_FEEDBACK_DICT_PROMOTE_THRESHOLD: u8 = 1;
+/// Maximum allowed dictionary promotion threshold (`20`).
+pub const MAX_FEEDBACK_DICT_PROMOTE_THRESHOLD: u8 = 20;
+/// Maximum number of post-paste AX sample delays permitted (`4`).
+pub const MAX_FEEDBACK_SAMPLE_DELAYS: usize = 4;
+/// Minimum allowed post-paste AX sample delay in seconds (`1`).
+pub const MIN_FEEDBACK_SAMPLE_DELAY_SECS: u16 = 1;
+/// Maximum allowed post-paste AX sample delay in seconds (`60`).
+pub const MAX_FEEDBACK_SAMPLE_DELAY_SECS: u16 = 60;
+/// Maximum number of user-excluded bundle identifiers permitted in `[feedback]` (`64`).
+pub const MAX_FEEDBACK_EXCLUDED_BUNDLES: usize = 64;
 /// Highest ASCII C0 control byte (`0x00..=0x1F`) rejected in paths and identifiers.
 pub(crate) const ASCII_CONTROL_MAX: u8 = 0x1F;
 /// ASCII DEL byte (`0x7F`) rejected in paths and identifiers.
@@ -305,6 +337,62 @@ impl Default for HudSettings {
     }
 }
 
+/// Automatic dictionary learning mode from observed local post-paste edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DictLearningMode {
+    /// Never extract or track dictionary candidates from post-paste edits.
+    Off,
+    /// Record repeated correction candidates in `dict-candidates.enc` for user review (default).
+    #[default]
+    Suggest,
+    /// Automatically promote candidates meeting `dict_promote_threshold` into `dictionary.owoc`.
+    Auto,
+}
+
+/// Local-only, fail-closed (OFF by default) dogfood feedback vault settings (`[feedback]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FeedbackSettings {
+    /// Master opt-in switch for recording encrypted local feedback traces (fail-closed `false`).
+    pub enabled: bool,
+    /// Opt-in flag to store `<= 60 s` deflate-compressed PCM16 audio alongside traces (fail-closed `false`).
+    pub capture_audio: bool,
+    /// Observe local post-paste Accessibility edits when feedback is enabled (`true`).
+    pub watch_post_paste_edits: bool,
+    /// Bounded post-paste AX sample delays in seconds (`[5, 15]` by default).
+    pub edit_sample_delays_secs: Vec<u16>,
+    /// Maximum age of stored feedback traces in days (`14` by default).
+    pub retention_days: u16,
+    /// Maximum number of stored feedback traces (`500` by default).
+    pub max_traces: usize,
+    /// Maximum on-disk feedback vault size in MiB (`100` by default).
+    pub max_disk_mb: u32,
+    /// Automatic dictionary learning mode (`off`, `suggest`, `auto`; defaults to `suggest`).
+    pub dict_learning: DictLearningMode,
+    /// Number of repeated corrections required before a candidate is eligible for promotion (`2`).
+    pub dict_promote_threshold: u8,
+    /// Additional macOS bundle identifiers excluded from feedback capture and AX edit watching.
+    pub excluded_bundles: Vec<String>,
+}
+
+impl Default for FeedbackSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            capture_audio: false,
+            watch_post_paste_edits: true,
+            edit_sample_delays_secs: vec![5, 15],
+            retention_days: DEFAULT_FEEDBACK_RETENTION_DAYS,
+            max_traces: DEFAULT_FEEDBACK_MAX_TRACES,
+            max_disk_mb: DEFAULT_FEEDBACK_MAX_DISK_MB,
+            dict_learning: DictLearningMode::Suggest,
+            dict_promote_threshold: DEFAULT_FEEDBACK_DICT_PROMOTE_THRESHOLD,
+            excluded_bundles: Vec::new(),
+        }
+    }
+}
+
 /// Top-level user configuration loaded from `~/.config/owo/speak.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -323,6 +411,8 @@ pub struct SpeakConfig {
     pub style: StyleSettings,
     /// Floating OwO Pill HUD preferences.
     pub hud: HudSettings,
+    /// Opt-in, fail-closed local dogfood feedback vault settings.
+    pub feedback: FeedbackSettings,
     /// Optional absolute directory override for the encrypted Transcript Store (never `/tmp`).
     pub transcript_store_dir: Option<PathBuf>,
     /// Opt-in flag enabling the read-only `control.sock` query socket for OwO Mux (fail-closed `false`).
@@ -451,6 +541,96 @@ impl SpeakConfig {
             )?;
         }
 
+        self.validate_feedback()?;
+
+        Ok(())
+    }
+
+    fn validate_feedback(&self) -> OwoResult<()> {
+        let fb = &self.feedback;
+        if !(MIN_FEEDBACK_RETENTION_DAYS..=MAX_FEEDBACK_RETENTION_DAYS).contains(&fb.retention_days)
+        {
+            return Err(OwoError::ConfigValidation {
+                field: "feedback.retention_days",
+                reason: format!(
+                    "value {} must be in {MIN_FEEDBACK_RETENTION_DAYS}..={MAX_FEEDBACK_RETENTION_DAYS}",
+                    fb.retention_days
+                ),
+            });
+        }
+        if !(MIN_FEEDBACK_MAX_TRACES..=MAX_FEEDBACK_MAX_TRACES).contains(&fb.max_traces) {
+            return Err(OwoError::ConfigValidation {
+                field: "feedback.max_traces",
+                reason: format!(
+                    "value {} must be in {MIN_FEEDBACK_MAX_TRACES}..={MAX_FEEDBACK_MAX_TRACES}",
+                    fb.max_traces
+                ),
+            });
+        }
+        if !(MIN_FEEDBACK_MAX_DISK_MB..=MAX_FEEDBACK_MAX_DISK_MB).contains(&fb.max_disk_mb) {
+            return Err(OwoError::ConfigValidation {
+                field: "feedback.max_disk_mb",
+                reason: format!(
+                    "value {} must be in {MIN_FEEDBACK_MAX_DISK_MB}..={MAX_FEEDBACK_MAX_DISK_MB}",
+                    fb.max_disk_mb
+                ),
+            });
+        }
+        if !(MIN_FEEDBACK_DICT_PROMOTE_THRESHOLD..=MAX_FEEDBACK_DICT_PROMOTE_THRESHOLD)
+            .contains(&fb.dict_promote_threshold)
+        {
+            return Err(OwoError::ConfigValidation {
+                field: "feedback.dict_promote_threshold",
+                reason: format!(
+                    "value {} must be in {MIN_FEEDBACK_DICT_PROMOTE_THRESHOLD}..={MAX_FEEDBACK_DICT_PROMOTE_THRESHOLD}",
+                    fb.dict_promote_threshold
+                ),
+            });
+        }
+        if fb.edit_sample_delays_secs.len() > MAX_FEEDBACK_SAMPLE_DELAYS {
+            return Err(OwoError::ConfigValidation {
+                field: "feedback.edit_sample_delays_secs",
+                reason: format!(
+                    "sample delay count {} exceeds maximum {MAX_FEEDBACK_SAMPLE_DELAYS}",
+                    fb.edit_sample_delays_secs.len()
+                ),
+            });
+        }
+        let mut prev_delay: Option<u16> = None;
+        for &delay in &fb.edit_sample_delays_secs {
+            if !(MIN_FEEDBACK_SAMPLE_DELAY_SECS..=MAX_FEEDBACK_SAMPLE_DELAY_SECS).contains(&delay) {
+                return Err(OwoError::ConfigValidation {
+                    field: "feedback.edit_sample_delays_secs",
+                    reason: format!(
+                        "delay {delay}s must be in {MIN_FEEDBACK_SAMPLE_DELAY_SECS}..={MAX_FEEDBACK_SAMPLE_DELAY_SECS}"
+                    ),
+                });
+            }
+            if prev_delay.is_some_and(|prev| delay <= prev) {
+                return Err(OwoError::ConfigValidation {
+                    field: "feedback.edit_sample_delays_secs",
+                    reason: "sample delays must be strictly increasing".to_owned(),
+                });
+            }
+            prev_delay = Some(delay);
+        }
+        if fb.excluded_bundles.len() > MAX_FEEDBACK_EXCLUDED_BUNDLES {
+            return Err(OwoError::ConfigValidation {
+                field: "feedback.excluded_bundles",
+                reason: format!(
+                    "excluded bundle count {} exceeds maximum {MAX_FEEDBACK_EXCLUDED_BUNDLES}",
+                    fb.excluded_bundles.len()
+                ),
+            });
+        }
+        for bundle_id in &fb.excluded_bundles {
+            validate_config_ident(
+                "feedback.excluded_bundles",
+                bundle_id,
+                MAX_APP_IDENTIFIER_CHARS,
+                true,
+            )?;
+        }
         Ok(())
     }
 }

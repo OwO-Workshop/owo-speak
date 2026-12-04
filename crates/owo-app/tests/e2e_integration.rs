@@ -1535,3 +1535,55 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
+
+#[test]
+fn e2e_feedback_flag_hotkey_and_menu_action_gate_strictly_on_feedback_enabled() -> TestResult {
+    use owo_app::{
+        DesktopCommand, LiveDesktopCoordinator, UiHostConfig, WorkerEvent,
+        should_register_flag_hotkey,
+    };
+    use owo_macos::{AccessibilityStatus, MenuBarAction, MenuBarPaths};
+
+    assert!(!should_register_flag_hotkey(false));
+    assert!(should_register_flag_hotkey(true));
+
+    let root = fresh_test_root("flag-gate")?;
+    let mut coord = LiveDesktopCoordinator::new(
+        &UiHostConfig::default(),
+        MenuBarPaths::from_home(&root),
+        root.join("speak.toml"),
+        true,
+        AccessibilityStatus::Trusted,
+    )?;
+
+    // Fail-closed OFF by default: flag hotkey & menu action emit nothing.
+    assert!(!coord.menu_state().feedback_enabled);
+    assert!(coord.on_flag_hotkey().is_empty());
+    assert!(
+        coord
+            .on_menu_action(MenuBarAction::FlagLastDictation, 1_000)
+            .is_empty()
+    );
+
+    // Opt-in enabled: both Cmd+Shift+B hotkey and Menu Bar item emit FlagLastDictation.
+    coord.set_feedback_enabled(true);
+    assert!(coord.menu_state().feedback_enabled);
+    let hk_cmds = coord.on_flag_hotkey();
+    assert!(hk_cmds.contains(&DesktopCommand::FlagLastDictation));
+    assert!(hk_cmds.contains(&DesktopCommand::SyncUi));
+
+    let menu_cmds = coord.on_menu_action(MenuBarAction::FlagLastDictation, 2_000);
+    assert!(menu_cmds.contains(&DesktopCommand::FlagLastDictation));
+    assert!(menu_cmds.contains(&DesktopCommand::SyncUi));
+
+    let flagged_cmds = coord.on_worker_event(
+        WorkerEvent::FeedbackFlagged {
+            trace_id: Some("dict-42".to_owned()),
+        },
+        3_000,
+    );
+    assert!(flagged_cmds.contains(&DesktopCommand::SyncUi));
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

@@ -296,6 +296,7 @@ fn pill_layout_and_menu_bar_end_to_end_dispatch_contract() -> MacOsResult<()> {
         },
         has_last_transcript: true,
         control_socket_enabled: false,
+        feedback_enabled: true,
         permissions: TccPermissionsState {
             microphone: MicrophoneTccStatus::Granted,
             accessibility: AccessibilityStatus::Trusted,
@@ -332,6 +333,23 @@ fn pill_layout_and_menu_bar_end_to_end_dispatch_contract() -> MacOsResult<()> {
         MenuBarItem::Action {
             action: MenuBarAction::ToggleControlSocket,
             checked: Some(false),
+            ..
+        }
+    )));
+    assert!(model.iter().any(|item| matches!(
+        item,
+        MenuBarItem::Action {
+            action: MenuBarAction::FlagLastDictation,
+            enabled: true,
+            ..
+        }
+    )));
+    // Flag Last Dictation is hidden when feedback_enabled is false (default fail-closed).
+    let default_model = build_menu_model(&MenuBarState::default());
+    assert!(!default_model.iter().any(|item| matches!(
+        item,
+        MenuBarItem::Action {
+            action: MenuBarAction::FlagLastDictation,
             ..
         }
     )));

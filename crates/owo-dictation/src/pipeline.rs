@@ -103,6 +103,8 @@ pub struct FinalizedUtterance {
     pub profile: AppProfile,
     /// Violations recorded if [`ExecutionPath::GuardFallback`] ran (empty otherwise).
     pub violations: Vec<GuardViolation>,
+    /// Whether Sentinel Snippet hydration substituted a personal snippet payload on this turn.
+    pub used_snippet_hydration: bool,
 }
 
 impl ZeroizeOnDrop for FinalizedUtterance {}
@@ -121,6 +123,7 @@ impl fmt::Debug for FinalizedUtterance {
             .field("path", &self.path)
             .field("profile", &self.profile)
             .field("violations", &self.violations)
+            .field("used_snippet_hydration", &self.used_snippet_hydration)
             .finish()
     }
 }
@@ -150,6 +153,20 @@ pub struct LlmTurn {
 }
 
 impl ZeroizeOnDrop for LlmTurn {}
+
+impl LlmTurn {
+    /// Returns the post-sentinel sanitized ASR input (guaranteed free of hydrated snippet payloads).
+    #[must_use]
+    pub fn post_sentinel_asr_str(&self) -> &str {
+        self.post_sentinel_asr.as_str()
+    }
+
+    /// Returns `true` when this turn contains inline Sentinel Snippet placeholders.
+    #[must_use]
+    pub fn has_inline_snippets(&self) -> bool {
+        !self.snippet_table.sentinels().is_empty()
+    }
+}
 
 impl fmt::Debug for LlmTurn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -293,6 +310,7 @@ impl DictationPipeline {
                     path: ExecutionPath::StandaloneSnippet,
                     profile,
                     violations: Vec::new(),
+                    used_snippet_hydration: true,
                 }));
             }
             SnippetPrePass::InlineSubstituted { text, table } => (text, table),
@@ -303,6 +321,7 @@ impl DictationPipeline {
         if !is_command_mode {
             match self.config.cleanup_level {
                 CleanupLevel::Verbatim => {
+                    let used_snippet_hydration = !snippet_table.sentinels().is_empty();
                     let hydrated = self.snippets.hydrate(
                         post_sentinel_asr.as_str(),
                         &snippet_table,
@@ -318,9 +337,11 @@ impl DictationPipeline {
                         path: ExecutionPath::ProfileBypass,
                         profile,
                         violations: Vec::new(),
+                        used_snippet_hydration,
                     }));
                 }
                 CleanupLevel::Light => {
+                    let used_snippet_hydration = !snippet_table.sentinels().is_empty();
                     let light_cleaned = apply_light_cleanup(post_sentinel_asr.as_str(), profile);
                     let styled = apply_style_preset(style_preset, profile, &light_cleaned);
                     let hydrated =
@@ -336,6 +357,7 @@ impl DictationPipeline {
                         path: ExecutionPath::CleanFastPath,
                         profile,
                         violations: Vec::new(),
+                        used_snippet_hydration,
                     }));
                 }
                 CleanupLevel::Medium => {}
@@ -365,6 +387,7 @@ impl DictationPipeline {
             } else {
                 post_sentinel_asr.as_str().to_owned()
             };
+            let used_snippet_hydration = !snippet_table.sentinels().is_empty();
             let hydrated = self
                 .snippets
                 .hydrate(&formatted, &snippet_table, self.clock.as_ref());
@@ -374,6 +397,7 @@ impl DictationPipeline {
                 path: ExecutionPath::ProfileBypass,
                 profile,
                 violations: Vec::new(),
+                used_snippet_hydration,
             }));
         }
 
@@ -390,6 +414,7 @@ impl DictationPipeline {
         if classify_fast_path(&normalized_for_llm, profile, &phonetic, is_command_mode)
             == FastPathDecision::Bypass
         {
+            let used_snippet_hydration = !snippet_table.sentinels().is_empty();
             let styled = apply_style_preset(style_preset, profile, &normalized_for_llm);
             let hydrated = self
                 .snippets
@@ -404,6 +429,7 @@ impl DictationPipeline {
                 path: ExecutionPath::CleanFastPath,
                 profile,
                 violations: Vec::new(),
+                used_snippet_hydration,
             }));
         }
 
@@ -484,6 +510,7 @@ impl DictationPipeline {
                 }
             };
 
+        let used_snippet_hydration = !expected_sentinels.is_empty();
         // Apply deterministic app-profile post-rules and user style preset before hydration so
         // snippet payloads (e.g. multi-line signatures or URLs) stay exact, while Terminal ALWAYS
         // re-strips newlines.
@@ -502,6 +529,7 @@ impl DictationPipeline {
             path,
             profile: turn.profile,
             violations,
+            used_snippet_hydration,
         })
     }
 }

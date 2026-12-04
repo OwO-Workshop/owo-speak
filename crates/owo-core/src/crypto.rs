@@ -37,6 +37,8 @@ pub const MIN_ENVELOPE_LEN: usize = ENVELOPE_HEADER_LEN + TAG_LEN;
 pub const DEFAULT_KEYCHAIN_SERVICE: &str = "dev.constdecimalserrno.owo-speak";
 /// Default macOS Keychain account identifier for the transcript master key.
 pub const DEFAULT_KEYCHAIN_ACCOUNT: &str = "transcript-master-key-v1";
+/// Default macOS Keychain account identifier for the isolated feedback vault master key.
+pub const DEFAULT_FEEDBACK_KEYCHAIN_ACCOUNT: &str = "feedback-master-key-v1";
 
 /// Maximum allowed byte length for a record ID bound into AEAD AAD (256 bytes accommodates
 /// namespaced store IDs like `transcript:<id>` or `index:v1`).
@@ -336,6 +338,17 @@ impl KeychainKeyProvider {
         Self {
             service: DEFAULT_KEYCHAIN_SERVICE.to_owned(),
             account: DEFAULT_KEYCHAIN_ACCOUNT.to_owned(),
+        }
+    }
+
+    /// Constructs the isolated OwO Speak feedback vault Keychain provider (`feedback-master-key-v1`).
+    ///
+    /// Isolating the feedback key from [`Self::default_speak`] ensures Tier-2 crypto-shredding
+    /// (`purge`) destroys feedback ciphertext without touching normal transcripts.
+    pub fn default_feedback() -> Self {
+        Self {
+            service: DEFAULT_KEYCHAIN_SERVICE.to_owned(),
+            account: DEFAULT_FEEDBACK_KEYCHAIN_ACCOUNT.to_owned(),
         }
     }
 

@@ -9,6 +9,8 @@ use crate::error::{MacOsError, MacOsResult};
 pub const KVK_FUNCTION: u16 = 63;
 /// macOS virtual keycode for Right Option (`kVK_RightOption = 61` / `0x3D`).
 pub const KVK_RIGHT_OPTION: u16 = 61;
+/// macOS virtual keycode for ANSI `B` (`kVK_ANSI_B = 11` / `0x0B`) used by opt-in `Cmd+Shift+B`.
+pub const KVK_ANSI_B: u16 = 11;
 /// macOS virtual keycode for ANSI `O` (`kVK_ANSI_O = 31` / `0x1F`) used by `Cmd+O`.
 pub const KVK_ANSI_O: u16 = 31;
 /// macOS virtual keycode for Escape (`kVK_Escape = 53` / `0x35`).

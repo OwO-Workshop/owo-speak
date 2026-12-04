@@ -183,6 +183,11 @@ fn keychain_key_provider_validates_identifiers_and_fails_closed_when_unentitled(
     assert_eq!(default_kc.service(), "dev.constdecimalserrno.owo-speak");
     assert_eq!(default_kc.account(), "transcript-master-key-v1");
 
+    let feedback_kc = KeychainKeyProvider::default_feedback();
+    assert_eq!(feedback_kc.service(), "dev.constdecimalserrno.owo-speak");
+    assert_eq!(feedback_kc.account(), "feedback-master-key-v1");
+    assert_ne!(default_kc.account(), feedback_kc.account());
+
     // In unsigned CI/test binaries, macOS Data Protection Keychain rejects access with
     // errSecMissingEntitlement (-34018), mapped to KeyProviderUnavailable.
     // On signed/entitled builds, load_key returns Ok(None) cleanly for a fresh account.

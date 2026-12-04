@@ -36,36 +36,43 @@ use owo_audio::{
     PreRollSnapshot, RouteHandlingOutcome, TARGET_SAMPLE_RATE_HZ, VadAudioFrame, VadEngine,
 };
 use owo_core::{
-    AppContext, DictionaryEntry, KeychainKeyProvider, SpeakConfig, ToneProfile, disable_core_dumps,
+    AppContext, DictionaryEntry, FeedbackSettings, KeychainKeyProvider, SpeakConfig, ToneProfile,
+    disable_core_dumps,
 };
 use owo_core_xpc::{
     CoreEngine, LiveCleanupBackend, OWO_CORE_XPC_SERVICE_ID, resolve_live_cleanup_backend,
 };
-use owo_dictation::{ProfileSignalsOwned, ProgressiveClauseFormatter, stitch_at_caret};
+use owo_dictation::{
+    ProfileSignalsOwned, ProgressiveClauseFormatter, extract_dictionary_candidates, stitch_at_caret,
+};
 use owo_llm::{LifecycleConfig, RamState};
 use owo_macos::{
     AccessibilityStatus, AudioCaptureTccStatus, CarbonHotKeyHandle, ContextExtractError,
-    ContextExtractor, ContextExtractorConfig, ContextWorker, DictationDisplayState, EventTapHandle,
-    ExtractedContext, FnConflictStatus, FocusMismatch, FocusProbeBackend, FocusSnapshot,
-    HotkeyAction, HotkeyStateMachine, HotkeySummary, HudAction, HudEvent, HudState,
-    HudStateMachine, InjectionConfig, InjectionResult, KVK_ESCAPE, MacOsError, MenuBarAction,
-    MenuBarPaths, MenuBarState, MetalWaveformRenderer, MicrophoneTccStatus,
-    NativeMenuBarController, OwOPillWindow, PasteboardBackend, RawTapEvent, RealContextBackend,
-    RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend, RealPasteboardBackend, Rect,
-    RepoSymbol, ScreenGeometry, SharedMeterBuffer, SystemSettingsPane, TccPermissionsState,
-    TextInjector, ThemePaths, ThemeWatcher, ThreadSleeper, TransientMarkers, TriggerKey,
-    accessibility_status, active_screen_geometry, check_fn_conflict,
-    configure_accessory_activation_policy, open_system_settings_pane,
-    request_accessibility_trust_prompt,
+    ContextExtractor, ContextExtractorConfig, ContextWorker, DictationDisplayState, EditOutcome,
+    EditWatchConfig, EventTapHandle, ExtractedContext, FnConflictStatus, FocusMismatch,
+    FocusProbeBackend, FocusSnapshot, HotkeyAction, HotkeyStateMachine, HotkeySummary, HudAction,
+    HudEvent, HudState, HudStateMachine, InjectionConfig, InjectionResult, KVK_ESCAPE, MacOsError,
+    MenuBarAction, MenuBarPaths, MenuBarState, MetalWaveformRenderer, MicrophoneTccStatus,
+    NativeMenuBarController, OwOPillWindow, PasteboardBackend, PostPasteEditWatcher, RawTapEvent,
+    RealAxEditProbeBackend, RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend,
+    RealKeyEventBackend, RealPasteboardBackend, Rect, RepoSymbol, ScreenGeometry,
+    SharedMeterBuffer, SystemSettingsPane, TccPermissionsState, TextInjector, ThemePaths,
+    ThemeWatcher, ThreadSleeper, TransientMarkers, TriggerKey, accessibility_status,
+    active_screen_geometry, check_fn_conflict, configure_accessory_activation_policy,
+    open_system_settings_pane, request_accessibility_trust_prompt,
 };
 use owo_meeting::{
     CoreAudioProcessTap, MeetingConfig, MeetingError, MeetingEvent, MeetingResult, MeetingSession,
     MicAudioSource, TapMode,
 };
 use owo_store::{
-    DICTIONARY_ENCRYPTED_FILENAME, SNIPPETS_ENCRYPTED_FILENAME, TranscriptStore, VocabLoadMode,
-    load_dictionary,
+    DICTIONARY_ENCRYPTED_FILENAME, FEEDBACK_AUDIO_SAMPLE_RATE_HZ, FEEDBACK_SCHEMA_VERSION,
+    FeedbackSecurityContext, FeedbackStore, FeedbackTrace, InjectionOutcomeKind,
+    MAX_FEEDBACK_AUDIO_SAMPLES, PostPasteEditRecord, PostPasteOutcomeKind, ProgressiveClauseTrace,
+    SNIPPETS_ENCRYPTED_FILENAME, SaveTraceOutcome, StageLatenciesMs, TranscriptStore,
+    VocabLoadMode, load_dictionary,
 };
+use zeroize::Zeroizing;
 
 use crate::commands::{
     AppPaths, build_dictation_pipeline_with_config, load_speak_config, save_speak_config,
@@ -100,6 +107,13 @@ const USER_COPY_MARKERS: TransientMarkers = TransientMarkers {
     auto_generated: false,
     concealed: false,
 };
+
+/// Returns `true` ONLY when `feedback.enabled == true` so the optional global Carbon
+/// `Cmd+Shift+B` flag hotkey is never registered while feedback is disabled.
+#[must_use]
+pub const fn should_register_flag_hotkey(feedback_enabled: bool) -> bool {
+    feedback_enabled
+}
 
 /// Recovery action when TOCTOU focus verification detects a focus delta at paste time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +246,8 @@ pub enum DesktopCommand {
     CopyLastTranscript,
     /// Export the most recent transcript to a timestamped Markdown file.
     ExportLastTranscript,
+    /// Flag the most recent dictation trace in the opt-in encrypted feedback vault (`Cmd+Shift+B`).
+    FlagLastDictation,
     /// Enable or disable the opt-in read-only local query socket (`control.sock`) in `speak.toml`
     /// and start/stop the isolated sibling `owo-speak control-socket serve` helper process.
     SetControlSocketEnabled(bool),
@@ -310,6 +326,11 @@ pub enum WorkerEvent {
     MeetingFailed {
         /// Short non-PII error message.
         reason: String,
+    },
+    /// Feedback flag action completed off the UI thread.
+    FeedbackFlagged {
+        /// Trace ID that was flagged, if one existed.
+        trace_id: Option<String>,
     },
 }
 
@@ -484,6 +505,21 @@ impl LiveDesktopCoordinator {
         self.menu_state.control_socket_enabled = enabled;
     }
 
+    /// Synchronizes the opt-in feedback vault flag (loaded from `speak.toml` at startup).
+    pub fn set_feedback_enabled(&mut self, enabled: bool) {
+        self.menu_state.feedback_enabled = enabled;
+    }
+
+    /// Handles the optional global Carbon `Cmd+Shift+B` hotkey press when `feedback.enabled == true`.
+    pub fn on_flag_hotkey(&mut self) -> Vec<DesktopCommand> {
+        if !self.menu_state.feedback_enabled {
+            return Vec::new();
+        }
+        self.feed
+            .set_delivery("Flagged last dictation in encrypted local feedback vault.".to_owned());
+        vec![DesktopCommand::FlagLastDictation, DesktopCommand::SyncUi]
+    }
+
     /// Updates `CGEventTap` armed status after an initial start or retry attempt.
     pub fn set_tap_status(&mut self, armed: bool, status: AccessibilityStatus) -> bool {
         let changed =
@@ -654,6 +690,15 @@ impl LiveDesktopCoordinator {
             MenuBarAction::OpenPreferences => {
                 out.push(DesktopCommand::OpenLocalPath(self.config_path.clone()));
             }
+            MenuBarAction::FlagLastDictation => {
+                if self.menu_state.feedback_enabled {
+                    self.feed.set_delivery(
+                        "Flagged last dictation in encrypted local feedback vault.".to_owned(),
+                    );
+                    out.push(DesktopCommand::FlagLastDictation);
+                    out.push(DesktopCommand::SyncUi);
+                }
+            }
             MenuBarAction::Quit => out.push(DesktopCommand::Quit),
         }
         out
@@ -813,6 +858,16 @@ impl LiveDesktopCoordinator {
                 let _ = self.hud_sm.handle_event(HudEvent::ShowError {
                     timestamp_ns: now_ns,
                 });
+                out.push(DesktopCommand::SyncUi);
+            }
+            WorkerEvent::FeedbackFlagged { trace_id } => {
+                if let Some(id) = trace_id {
+                    self.feed
+                        .set_delivery(format!("Flagged dictation `{id}` in feedback vault."));
+                } else {
+                    self.feed
+                        .set_delivery("No recorded feedback trace available to flag.".to_owned());
+                }
                 out.push(DesktopCommand::SyncUi);
             }
         }
@@ -1350,6 +1405,7 @@ enum WorkerCommand {
     StopMeeting,
     CopyLastTranscript { record_id: Option<String> },
     ExportLastTranscript { record_id: Option<String> },
+    FlagLastDictation { record_id: Option<String> },
     Shutdown,
 }
 
@@ -1621,6 +1677,270 @@ struct ActiveDictationRun {
     progressive_enabled: bool,
     command_mode: bool,
     started_unix_ms: u64,
+    started_instant: Instant,
+    s0_context_ms: u64,
+    progressive_clauses: Vec<ProgressiveClauseTrace>,
+    clause_trace_accum: ClauseTraceAccum,
+    captured_audio_16k: Option<Zeroizing<Vec<i16>>>,
+}
+
+#[derive(Default)]
+struct ClauseTraceAccum {
+    guard_violations: Vec<String>,
+    used_snippet_hydration: bool,
+}
+
+/// Payload for off-critical-path encrypted feedback trace recording + AX edit watching.
+struct RecordFeedbackJob {
+    feedback_dir: PathBuf,
+    vocab_dir: PathBuf,
+    settings: FeedbackSettings,
+    trace: FeedbackTrace,
+    security: FeedbackSecurityContext,
+    audio_pcm16: Option<Zeroizing<Vec<i16>>>,
+    focus: Option<FocusSnapshot>,
+    focused_subrole: Option<String>,
+    paste_completed_unix_ms: u64,
+}
+
+/// Jobs executed strictly off the paste critical path on the dedicated `"owo-ui-feedback"` thread.
+enum FeedbackJob {
+    RecordAndWatch(Box<RecordFeedbackJob>),
+    FlagLastDictation {
+        feedback_dir: PathBuf,
+        trace_id: Option<String>,
+        reply_tx: mpsc::Sender<WorkerEvent>,
+    },
+    Shutdown,
+}
+
+/// Off-critical-path background feedback recorder & post-paste AX edit watcher dispatcher.
+///
+/// Sending a [`FeedbackJob`] is a non-blocking channel push strictly after paste completes,
+/// adding `0 ms` to the dictation paste critical path.
+struct FeedbackRecorderWorker {
+    tx: mpsc::Sender<FeedbackJob>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl FeedbackRecorderWorker {
+    fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel::<FeedbackJob>();
+        let join = thread::Builder::new()
+            .name("owo-ui-feedback".to_owned())
+            .spawn(move || {
+                run_feedback_worker_loop(rx);
+            })
+            .ok();
+        Self { tx, join }
+    }
+
+    fn send(&self, job: FeedbackJob) {
+        let _ = self.tx.send(job);
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.tx.send(FeedbackJob::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for FeedbackRecorderWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
+    while let Ok(job) = rx.recv() {
+        match job {
+            FeedbackJob::RecordAndWatch(job) => {
+                let RecordFeedbackJob {
+                    feedback_dir,
+                    vocab_dir,
+                    settings,
+                    trace,
+                    security,
+                    audio_pcm16,
+                    focus,
+                    focused_subrole,
+                    paste_completed_unix_ms,
+                } = *job;
+                if !settings.enabled {
+                    continue;
+                }
+                let Ok(store) =
+                    FeedbackStore::open(&feedback_dir, KeychainKeyProvider::default_feedback())
+                else {
+                    continue;
+                };
+                let trace_id = trace.trace_id.clone();
+                let pasted_text = trace.final_text.clone();
+                let should_watch = settings.watch_post_paste_edits
+                    && trace.injection_outcome.is_auto_paste_success();
+
+                match store.save_trace(&trace, &security, &settings, paste_completed_unix_ms) {
+                    Ok(SaveTraceOutcome::Saved) => {}
+                    _ => continue,
+                }
+
+                if let Some(pcm16) = audio_pcm16
+                    && settings.capture_audio
+                {
+                    let _ = store.save_audio_pcm16(
+                        &trace_id,
+                        &pcm16,
+                        FEEDBACK_AUDIO_SAMPLE_RATE_HZ,
+                        &settings,
+                        paste_completed_unix_ms,
+                    );
+                }
+
+                if should_watch && let Some(focus_snap) = focus {
+                    let watch_cfg = EditWatchConfig::from_feedback_settings(
+                        &settings.edit_sample_delays_secs,
+                        settings.excluded_bundles.clone(),
+                    );
+                    let watcher = PostPasteEditWatcher::start(
+                        0,
+                        &pasted_text,
+                        &focus_snap,
+                        focused_subrole.as_deref(),
+                        watch_cfg,
+                    );
+                    if !watcher.is_finished() {
+                        // Spawn a short-lived background watcher thread so subsequent dictations'
+                        // trace saves are never delayed by the 5s/15s AX edit observation window.
+                        let _ = thread::Builder::new()
+                            .name("owo-ui-edit-watch".to_owned())
+                            .spawn(move || {
+                                let mut backend = RealAxEditProbeBackend;
+                                let mut sleeper = ThreadSleeper;
+                                let outcome = watcher.run_blocking(&mut backend, &mut sleeper);
+                                apply_post_paste_outcome(
+                                    &feedback_dir,
+                                    &vocab_dir,
+                                    &settings,
+                                    &trace_id,
+                                    &pasted_text,
+                                    outcome,
+                                );
+                            });
+                    }
+                }
+            }
+            FeedbackJob::FlagLastDictation {
+                feedback_dir,
+                trace_id,
+                reply_tx,
+            } => {
+                let flagged =
+                    FeedbackStore::open(&feedback_dir, KeychainKeyProvider::default_feedback())
+                        .ok()
+                        .and_then(|store| {
+                            if let Some(id) = trace_id
+                                && store.flag_trace(&id, None).unwrap_or(false)
+                            {
+                                return Some(id);
+                            }
+                            store.flag_latest_trace(None).ok().flatten()
+                        });
+                let _ = reply_tx.send(WorkerEvent::FeedbackFlagged { trace_id: flagged });
+            }
+            FeedbackJob::Shutdown => break,
+        }
+    }
+}
+
+fn apply_post_paste_outcome(
+    feedback_dir: &Path,
+    vocab_dir: &Path,
+    settings: &FeedbackSettings,
+    trace_id: &str,
+    pasted_text: &str,
+    outcome: EditOutcome,
+) {
+    let Ok(store) = FeedbackStore::open(feedback_dir, KeychainKeyProvider::default_feedback())
+    else {
+        return;
+    };
+    let (record, maybe_edited) = match outcome {
+        EditOutcome::Skipped(_) => (
+            PostPasteEditRecord {
+                outcome: PostPasteOutcomeKind::Skipped,
+                chat_sent: false,
+                edited_text: None,
+                observed_after_ms: 0,
+            },
+            None,
+        ),
+        EditOutcome::Accepted {
+            observed_after_ms,
+            chat_sent,
+        } => (
+            PostPasteEditRecord {
+                outcome: PostPasteOutcomeKind::Accepted,
+                chat_sent,
+                edited_text: None,
+                observed_after_ms,
+            },
+            None,
+        ),
+        EditOutcome::Reverted { observed_after_ms } => (
+            PostPasteEditRecord {
+                outcome: PostPasteOutcomeKind::Reverted,
+                chat_sent: false,
+                edited_text: None,
+                observed_after_ms,
+            },
+            None,
+        ),
+        EditOutcome::Edited {
+            edited_text,
+            observed_after_ms,
+        } => {
+            let owned = edited_text.expose().to_owned();
+            (
+                PostPasteEditRecord {
+                    outcome: PostPasteOutcomeKind::Edited,
+                    chat_sent: false,
+                    edited_text: Some(owned.clone()),
+                    observed_after_ms,
+                },
+                Some(owned),
+            )
+        }
+        EditOutcome::MajorRewrite {
+            edited_text,
+            observed_after_ms,
+        } => (
+            PostPasteEditRecord {
+                outcome: PostPasteOutcomeKind::MajorRewrite,
+                chat_sent: false,
+                edited_text: Some(edited_text.expose().to_owned()),
+                observed_after_ms,
+            },
+            None,
+        ),
+    };
+
+    let _ = store.attach_post_paste_edit(trace_id, record);
+
+    if let Some(edited) = maybe_edited {
+        let corrections = extract_dictionary_candidates(pasted_text, &edited);
+        if !corrections.is_empty() {
+            let vocab_kp = KeychainKeyProvider::default_speak();
+            let _ = store.record_learned_corrections(
+                &corrections,
+                settings,
+                vocab_dir,
+                &vocab_kp,
+                now_unix_ms(),
+            );
+        }
+    }
 }
 
 /// Adapter wrapping live CoreAudio AUHAL capture as `owo_meeting::MicAudioSource` (`Ch0: Me`).
@@ -2099,6 +2419,7 @@ pub fn build_hotword_hints(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_clause_with_engine(
     engine: Option<&mut PersistentCoreEngine>,
     session_id: u64,
@@ -2107,6 +2428,7 @@ fn format_clause_with_engine(
     app_context: &AppContext,
     profile_signals: &ProfileSignalsOwned,
     code_symbols: &[String],
+    accum: &mut ClauseTraceAccum,
 ) -> String {
     let trimmed = raw_clause.trim();
     if trimmed.is_empty() {
@@ -2127,8 +2449,27 @@ fn format_clause_with_engine(
         false,
         false,
     ) {
-        Ok(reply) => reply.clean_text.trim().to_owned(),
+        Ok(reply) => {
+            if reply.used_snippet_hydration {
+                accum.used_snippet_hydration = true;
+            }
+            accum
+                .guard_violations
+                .extend(reply.guard_violations.iter().cloned());
+            reply.clean_text.trim().to_owned()
+        }
         Err(_) => trimmed.to_owned(),
+    }
+}
+
+fn append_pcm_f32_clamped_i16(dst: &mut Vec<i16>, src: &[f32]) {
+    let remaining = MAX_FEEDBACK_AUDIO_SAMPLES.saturating_sub(dst.len());
+    if remaining == 0 {
+        return;
+    }
+    for &sample in src.iter().take(remaining) {
+        let clamped = sample.clamp(-1.0, 1.0);
+        dst.push((clamped * f32::from(i16::MAX)) as i16);
     }
 }
 
@@ -2147,6 +2488,7 @@ fn run_pipeline_worker_loop(
     let _ = event_tx.send(WorkerEvent::BackendsUpdated {
         status: worker_state.backend_status.clone(),
     });
+    let mut feedback_worker = FeedbackRecorderWorker::spawn();
 
     let initial_entries = load_recent_transcript_entries(&paths, 20);
     if !initial_entries.is_empty() {
@@ -2265,8 +2607,13 @@ fn run_pipeline_worker_loop(
                             });
                         }
                         worker_state.record_activity();
-                        let outcome =
-                            finish_live_dictation(run, &mut worker_state, &paths, &shared_meter);
+                        let outcome = finish_live_dictation(
+                            run,
+                            &mut worker_state,
+                            &paths,
+                            &shared_meter,
+                            &feedback_worker,
+                        );
                         let _ = event_tx.send(outcome);
                     }
                 }
@@ -2318,6 +2665,13 @@ fn run_pipeline_worker_loop(
                         let _ = export_transcript_markdown(&paths, &id);
                     }
                 }
+                WorkerCommand::FlagLastDictation { record_id } => {
+                    feedback_worker.send(FeedbackJob::FlagLastDictation {
+                        feedback_dir: paths.feedback_dir(),
+                        trace_id: record_id,
+                        reply_tx: event_tx.clone(),
+                    });
+                }
                 WorkerCommand::Shutdown => {
                     if let Some(mut run) = active_dictation.take() {
                         run.audio.stop();
@@ -2329,6 +2683,7 @@ fn run_pipeline_worker_loop(
                     if let Some(mut session) = active_meeting.take() {
                         let _ = session.stop();
                     }
+                    feedback_worker.shutdown();
                     break;
                 }
             }
@@ -2336,7 +2691,12 @@ fn run_pipeline_worker_loop(
 
         if let Some(run) = active_dictation.as_mut() {
             run.audio.handle_route_events();
-            let _ = drain_dsp_frames_into_asr(&mut run.audio.dsp, &mut run.asr_session, |_| {});
+            let captured_audio = &mut run.captured_audio_16k;
+            let _ = drain_dsp_frames_into_asr(&mut run.audio.dsp, &mut run.asr_session, |frame| {
+                if let Some(audio_buf) = captured_audio.as_mut() {
+                    append_pcm_f32_clamped_i16(audio_buf, &frame.samples_16k);
+                }
+            });
             let _ = shared_meter.publish_latest_from_consumer(&mut run.audio.meter_consumer);
 
             // Real-time on-the-fly pause clause formatting: as soon as a VAD pause (>=250ms)
@@ -2348,9 +2708,10 @@ fn run_pipeline_worker_loop(
                     let app_ctx = &run.app_context;
                     let signals = &run.profile_signals;
                     let symbols = &run.code_symbols;
+                    let mut clause_formatted_out: Option<String> = None;
                     if let Some(live_text) =
                         run.clause_formatter.push_clause(seq, &raw_clause, |chunk| {
-                            format_clause_with_engine(
+                            let formatted = format_clause_with_engine(
                                 worker_state.engine.as_mut(),
                                 session_id,
                                 seq,
@@ -2358,10 +2719,20 @@ fn run_pipeline_worker_loop(
                                 app_ctx,
                                 signals,
                                 symbols,
-                            )
+                                &mut run.clause_trace_accum,
+                            );
+                            clause_formatted_out = Some(formatted.clone());
+                            formatted
                         })
                         && !live_text.is_empty()
                     {
+                        if let Some(formatted_clause) = clause_formatted_out {
+                            run.progressive_clauses.push(ProgressiveClauseTrace {
+                                seq,
+                                raw_clause: raw_clause.clone(),
+                                formatted_clause,
+                            });
+                        }
                         worker_state.record_activity();
                         let _ = event_tx.send(WorkerEvent::DictationPartial {
                             session_id,
@@ -2405,6 +2776,8 @@ fn begin_live_dictation(
         .speak_config
         .dictation
         .progressive_pause_cleanup;
+    let capture_feedback_audio = worker_state.speak_config.feedback.enabled
+        && worker_state.speak_config.feedback.capture_audio;
 
     // 1. Ensure AUHAL capture is live BEFORE `ContextWorker::extract_at()` so speech spoken
     //    immediately on hotkey press is never clipped during Accessibility IPC.
@@ -2434,6 +2807,7 @@ fn begin_live_dictation(
 
     // 2. Extract focused window context concurrently while AUHAL buffers live audio into the
     //    32_768-sample Tier-1 transfer ring.
+    let s0_started = Instant::now();
     let extracted_context = if let Some(worker) = context_worker {
         match worker.extract_at(now_ms) {
             Ok(ctx) => Some(ctx),
@@ -2448,6 +2822,7 @@ fn begin_live_dictation(
     } else {
         None
     };
+    let s0_context_ms = u64::try_from(s0_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let fallback_focus = if extracted_context.is_none() {
         RealFocusProbeBackend
             .probe_security_and_focus()
@@ -2536,11 +2911,16 @@ fn begin_live_dictation(
         }
     };
 
+    let mut captured_audio_16k = capture_feedback_audio.then(|| Zeroizing::new(Vec::new()));
+
     // 4. Inject the `PreRollRing` snapshot at `StartDictation` in aligned 16 ms VAD frames,
     //    then immediately drain any live audio captured while context extraction ran.
     if let Some(ref preroll) = preroll_snapshot
         && !preroll.samples.is_empty()
     {
+        if let Some(audio_buf) = captured_audio_16k.as_mut() {
+            append_pcm_f32_clamped_i16(audio_buf, preroll.samples.expose());
+        }
         let mut preroll_vad = EarshotVad::new();
         let _ = inject_preroll_snapshot_into_asr(
             preroll,
@@ -2549,7 +2929,11 @@ fn begin_live_dictation(
             HostTimeBase::system(),
         );
     }
-    let _ = drain_dsp_frames_into_asr(&mut audio.dsp, &mut asr_session, |_| {});
+    let _ = drain_dsp_frames_into_asr(&mut audio.dsp, &mut asr_session, |frame| {
+        if let Some(audio_buf) = captured_audio_16k.as_mut() {
+            append_pcm_f32_clamped_i16(audio_buf, &frame.samples_16k);
+        }
+    });
 
     Ok((
         ActiveDictationRun {
@@ -2567,6 +2951,11 @@ fn begin_live_dictation(
             progressive_enabled,
             command_mode,
             started_unix_ms: now_ms,
+            started_instant: Instant::now(),
+            s0_context_ms,
+            progressive_clauses: Vec::new(),
+            clause_trace_accum: ClauseTraceAccum::default(),
+            captured_audio_16k,
         },
         asr_flavor,
         asr_fallback_reason,
@@ -2578,8 +2967,10 @@ fn finish_live_dictation(
     worker_state: &mut PersistentWorkerState,
     paths: &AppPaths,
     shared_meter: &SharedMeterBuffer,
+    feedback_worker: &FeedbackRecorderWorker,
 ) -> WorkerEvent {
     let session_id = run.session_id;
+    let s1_audio_ms = u64::try_from(run.started_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let _ = capture_post_release_tail(
         &mut run.audio.dsp,
@@ -2601,6 +2992,7 @@ fn finish_live_dictation(
     // Keep the `AlwaysWarm` audio pipeline hot for 0 ms wake on the next dictation session.
     worker_state.warm_audio = Some(run.audio);
 
+    let s2_started = Instant::now();
     let transcript = match run.asr_session.finalize() {
         Ok(t) => t,
         Err(err) => {
@@ -2610,6 +3002,7 @@ fn finish_live_dictation(
             };
         }
     };
+    let s2_asr_ms = u64::try_from(s2_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let raw_text = transcript.full_text().expose().trim().to_owned();
     if raw_text.is_empty() {
@@ -2637,7 +3030,15 @@ fn finish_live_dictation(
 
     let record_id = format!("dict-{}", run.started_unix_ms);
 
-    let final_text = if should_use_progressive_tail_finalize(
+    let s3_started = Instant::now();
+    let (
+        final_text,
+        cleanup_input,
+        cleanup_output,
+        execution_path,
+        guard_violations,
+        used_snippet_hydration,
+    ) = if should_use_progressive_tail_finalize(
         run.command_mode,
         run.progressive_enabled,
         run.clause_formatter.ingested_count(),
@@ -2655,6 +3056,7 @@ fn finish_live_dictation(
                 app_ctx,
                 signals,
                 symbols,
+                &mut run.clause_trace_accum,
             )
         });
         let stitched = if run.cursor_before.is_some() || run.cursor_after.is_some() {
@@ -2676,7 +3078,17 @@ fn finish_live_dictation(
                 reason: format!("encrypted transcript save failed: {err}"),
             };
         }
-        trimmed
+        let used_snip = run.clause_trace_accum.used_snippet_hydration;
+        let c_in = (!used_snip).then(|| raw_text.clone());
+        let c_out = (!used_snip).then(|| trimmed.clone());
+        (
+            trimmed,
+            c_in,
+            c_out,
+            "progressive_clauses".to_owned(),
+            std::mem::take(&mut run.clause_trace_accum.guard_violations),
+            used_snip,
+        )
     } else {
         match engine.run_dictation_text_with_context(
             &record_id,
@@ -2689,7 +3101,14 @@ fn finish_live_dictation(
             run.command_mode,
             true,
         ) {
-            Ok(reply) => reply.clean_text.trim().to_owned(),
+            Ok(reply) => (
+                reply.clean_text.trim().to_owned(),
+                reply.cleanup_input.clone(),
+                reply.cleanup_output.clone(),
+                reply.execution_path.clone(),
+                reply.guard_violations.clone(),
+                reply.used_snippet_hydration,
+            ),
             Err(err) => {
                 return WorkerEvent::DictationFailed {
                     session_id,
@@ -2698,6 +3117,7 @@ fn finish_live_dictation(
             }
         }
     };
+    let s3_cleanup_ms = u64::try_from(s3_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if final_text.is_empty() {
         return WorkerEvent::DictationEmpty { session_id };
     }
@@ -2713,7 +3133,14 @@ fn finish_live_dictation(
     };
 
     let mut delivery = "Saved locally".to_owned();
+    let mut injection_outcome = InjectionOutcomeKind::NothingToInject;
+    let mut resolved_focus: Option<FocusSnapshot> = None;
+    let focused_subrole = run
+        .extracted_context
+        .as_ref()
+        .and_then(|ctx| ctx.subrole.clone());
 
+    let s4_started = Instant::now();
     if let Ok(mut injector) = TextInjector::new(
         RealPasteboardBackend,
         RealKeyEventBackend,
@@ -2734,6 +3161,7 @@ fn finish_live_dictation(
                     .map(|live| live.focus)
             });
         if let Some(focus) = focus {
+            resolved_focus = Some(focus.clone());
             match injector.inject(&final_text, &focus) {
                 Ok(InjectionResult::Aborted(abort)) => {
                     return WorkerEvent::DictationAborted {
@@ -2742,6 +3170,7 @@ fn finish_live_dictation(
                     };
                 }
                 Ok(InjectionResult::InsertedDirectAx) => {
+                    injection_outcome = InjectionOutcomeKind::InsertedDirectAx;
                     if keep_on_clipboard {
                         let mut pb = RealPasteboardBackend;
                         let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
@@ -2751,9 +3180,11 @@ fn finish_live_dictation(
                     }
                 }
                 Ok(InjectionResult::PastedAndRestored) => {
+                    injection_outcome = InjectionOutcomeKind::PastedAndRestored;
                     delivery = "Pasted at cursor (Cmd+V, clipboard restored)".to_owned();
                 }
                 Ok(InjectionResult::PastedWithoutRestore { .. }) => {
+                    injection_outcome = InjectionOutcomeKind::PastedWithoutRestore;
                     if keep_on_clipboard {
                         let mut pb = RealPasteboardBackend;
                         let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
@@ -2761,6 +3192,7 @@ fn finish_live_dictation(
                     delivery = "Pasted at cursor (Cmd+V) + copied to clipboard".to_owned();
                 }
                 Ok(InjectionResult::TypedUnicodeChunks { .. }) => {
+                    injection_outcome = InjectionOutcomeKind::TypedUnicodeChunks;
                     if keep_on_clipboard {
                         let mut pb = RealPasteboardBackend;
                         let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
@@ -2768,12 +3200,14 @@ fn finish_live_dictation(
                     delivery = "Typed at cursor + copied to clipboard".to_owned();
                 }
                 Ok(InjectionResult::NothingToInject) => {
+                    injection_outcome = InjectionOutcomeKind::NothingToInject;
                     delivery = "Nothing to inject after sanitization".to_owned();
                 }
                 Ok(InjectionResult::FocusChanged(mismatch)) => {
                     match classify_focus_mismatch(&mismatch) {
                         FocusMismatchRecovery::RetrySameApp => {
                             if let Ok(live) = RealFocusProbeBackend.probe_security_and_focus() {
+                                resolved_focus = Some(live.focus.clone());
                                 match injector.inject(&final_text, &live.focus) {
                                     Ok(InjectionResult::Aborted(abort)) => {
                                         return WorkerEvent::DictationAborted {
@@ -2782,19 +3216,46 @@ fn finish_live_dictation(
                                         };
                                     }
                                     Err(MacOsError::Accessibility { .. }) => {
+                                        injection_outcome =
+                                            InjectionOutcomeKind::CopiedFallbackNoAccessibility;
                                         prompt_accessibility_once();
                                         let mut pb = RealPasteboardBackend;
                                         let _ = pb
                                             .write_transient_string(&final_text, USER_COPY_MARKERS);
                                         delivery = "Copied to clipboard — enable Accessibility for OwO Speak to auto-paste".to_owned();
                                     }
-                                    Ok(InjectionResult::FocusChanged(_)) | Err(_) => {
+                                    Ok(InjectionResult::FocusChanged(_)) => {
+                                        injection_outcome =
+                                            InjectionOutcomeKind::CopiedFallbackFocusChanged;
                                         let mut pb = RealPasteboardBackend;
                                         let _ = pb
                                             .write_transient_string(&final_text, USER_COPY_MARKERS);
                                         delivery = "Copied to clipboard".to_owned();
                                     }
-                                    Ok(_) => {
+                                    Err(_) => {
+                                        injection_outcome =
+                                            InjectionOutcomeKind::CopiedFallbackError;
+                                        let mut pb = RealPasteboardBackend;
+                                        let _ = pb
+                                            .write_transient_string(&final_text, USER_COPY_MARKERS);
+                                        delivery = "Copied to clipboard".to_owned();
+                                    }
+                                    Ok(retry_ok) => {
+                                        injection_outcome = match retry_ok {
+                                            InjectionResult::InsertedDirectAx => {
+                                                InjectionOutcomeKind::InsertedDirectAx
+                                            }
+                                            InjectionResult::PastedAndRestored => {
+                                                InjectionOutcomeKind::PastedAndRestored
+                                            }
+                                            InjectionResult::PastedWithoutRestore { .. } => {
+                                                InjectionOutcomeKind::PastedWithoutRestore
+                                            }
+                                            InjectionResult::TypedUnicodeChunks { .. } => {
+                                                InjectionOutcomeKind::TypedUnicodeChunks
+                                            }
+                                            _ => InjectionOutcomeKind::NothingToInject,
+                                        };
                                         if keep_on_clipboard {
                                             let mut pb = RealPasteboardBackend;
                                             let _ = pb.write_transient_string(
@@ -2809,12 +3270,14 @@ fn finish_live_dictation(
                                     }
                                 }
                             } else {
+                                injection_outcome = InjectionOutcomeKind::CopiedFallbackNoFocus;
                                 let mut pb = RealPasteboardBackend;
                                 let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
                                 delivery = "Copied to clipboard".to_owned();
                             }
                         }
                         FocusMismatchRecovery::CopyToClipboard => {
+                            injection_outcome = InjectionOutcomeKind::CopiedFallbackFocusChanged;
                             let mut pb = RealPasteboardBackend;
                             let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
                             delivery = "Copied to clipboard (focus changed)".to_owned();
@@ -2822,6 +3285,7 @@ fn finish_live_dictation(
                     }
                 }
                 Err(MacOsError::Accessibility { .. }) => {
+                    injection_outcome = InjectionOutcomeKind::CopiedFallbackNoAccessibility;
                     prompt_accessibility_once();
                     let mut pb = RealPasteboardBackend;
                     let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
@@ -2830,16 +3294,71 @@ fn finish_live_dictation(
                             .to_owned();
                 }
                 Err(err) => {
+                    injection_outcome = InjectionOutcomeKind::CopiedFallbackError;
                     let mut pb = RealPasteboardBackend;
                     let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
                     delivery = format!("Copied to clipboard (paste fallback: {err})");
                 }
             }
         } else {
+            injection_outcome = InjectionOutcomeKind::CopiedFallbackNoFocus;
             let mut pb = RealPasteboardBackend;
             let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
             delivery = "Copied to clipboard (no focused window)".to_owned();
         }
+    }
+    let s4_inject_ms = u64::try_from(s4_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    // Strictly off the paste critical path (0 ms added to paste latency): dispatch encrypted
+    // feedback trace persistence + optional post-paste AX edit watcher to background thread.
+    if worker_state.speak_config.feedback.enabled {
+        let paste_completed_unix_ms = now_unix_ms();
+        let security = FeedbackSecurityContext {
+            is_secure_field: run.app_context.is_secure_field,
+            focused_subrole: focused_subrole.clone(),
+            bundle_id: run.app_context.bundle_id.clone(),
+            contains_hydrated_snippet: used_snippet_hydration,
+        };
+        let trace = FeedbackTrace {
+            payload_version: FEEDBACK_SCHEMA_VERSION,
+            trace_id: record_id.clone(),
+            created_at_unix_ms: run.started_unix_ms,
+            app_bundle_id: run.app_context.bundle_id.clone(),
+            app_name: run.app_context.app_name.clone(),
+            raw_asr: raw_text,
+            progressive_clauses: run.progressive_clauses,
+            cleanup_input,
+            cleanup_output,
+            final_text: final_text.clone(),
+            execution_path,
+            guard_violations,
+            latencies_ms: StageLatenciesMs {
+                s0_context_ms: run.s0_context_ms,
+                s1_audio_ms,
+                s2_asr_ms,
+                s3_cleanup_ms,
+                s4_inject_ms,
+                total_release_to_paste_ms: s2_asr_ms
+                    .saturating_add(s3_cleanup_ms)
+                    .saturating_add(s4_inject_ms),
+            },
+            injection_outcome,
+            post_paste: None,
+            flagged: false,
+            flag_note: None,
+            has_audio: false,
+        };
+        feedback_worker.send(FeedbackJob::RecordAndWatch(Box::new(RecordFeedbackJob {
+            feedback_dir: paths.feedback_dir(),
+            vocab_dir: paths.vocab_dir.clone(),
+            settings: worker_state.speak_config.feedback.clone(),
+            trace,
+            security,
+            audio_pcm16: run.captured_audio_16k.take(),
+            focus: resolved_focus,
+            focused_subrole,
+            paste_completed_unix_ms,
+        })));
     }
 
     WorkerEvent::DictationCommitted {
@@ -3014,6 +3533,7 @@ struct LiveLoopState {
     config_path: PathBuf,
     control_socket_helper: ControlSocketHelper,
     carbon_hotkey: Option<CarbonHotKeyHandle>,
+    flag_hotkey: Option<CarbonHotKeyHandle>,
     event_tap: Option<EventTapHandle>,
     hud_rx: mpsc::Receiver<HudAction>,
     menu_rx: mpsc::Receiver<MenuBarAction>,
@@ -3061,6 +3581,13 @@ define_class!(
             if let Some(hotkey) = state.carbon_hotkey.as_mut() {
                 while let Some(ev) = hotkey.try_recv() {
                     commands.extend(state.coordinator.on_tap_event(ev));
+                }
+            }
+            if let Some(flag_hk) = state.flag_hotkey.as_mut() {
+                while let Some(ev) = flag_hk.try_recv() {
+                    if matches!(ev, RawTapEvent::KeyDown { .. }) {
+                        commands.extend(state.coordinator.on_flag_hotkey());
+                    }
                 }
             }
             if let Some(tap) = state.event_tap.as_mut() {
@@ -3214,6 +3741,12 @@ define_class!(
                             .worker
                             .send(WorkerCommand::ExportLastTranscript { record_id });
                     }
+                    DesktopCommand::FlagLastDictation => {
+                        let record_id = state.coordinator.last_transcript_id().map(ToOwned::to_owned);
+                        state
+                            .worker
+                            .send(WorkerCommand::FlagLastDictation { record_id });
+                    }
                     DesktopCommand::SetControlSocketEnabled(enabled) => {
                         let mut cfg =
                             load_speak_config(&state.config_path).unwrap_or_default();
@@ -3262,6 +3795,9 @@ define_class!(
                 state.control_socket_helper.stop();
                 if let Some(hotkey) = state.carbon_hotkey.as_mut() {
                     hotkey.stop();
+                }
+                if let Some(flag_hk) = state.flag_hotkey.as_mut() {
+                    flag_hk.stop();
                 }
                 if let Some(tap) = state.event_tap.as_mut() {
                     tap.stop();
@@ -3366,6 +3902,17 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         }
     };
 
+    let flag_hotkey = if should_register_flag_hotkey(speak_cfg.feedback.enabled) {
+        match CarbonHotKeyHandle::register_flag_feedback(mtm) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                eprintln!("owo-ui: Carbon Cmd+Shift+B flag hotkey registration failed: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut coordinator = LiveDesktopCoordinator::new(
         &config,
         menu_paths,
@@ -3377,6 +3924,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         let _ = coordinator.set_active_trigger(TriggerKey::CommandO);
     }
     coordinator.set_control_socket_enabled(speak_cfg.mux_control_socket_enabled);
+    coordinator.set_feedback_enabled(speak_cfg.feedback.enabled);
     let mut control_socket_helper = ControlSocketHelper::new();
     if speak_cfg.mux_control_socket_enabled {
         control_socket_helper.start();
@@ -3451,6 +3999,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
             config_path,
             control_socket_helper,
             carbon_hotkey,
+            flag_hotkey,
             event_tap,
             hud_rx,
             menu_rx,

@@ -8,6 +8,8 @@ compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exc
 pub mod control_socket;
 /// Typed domain and security errors for `owo-store`.
 pub mod error;
+/// AEAD-encrypted opt-in dogfood Feedback Vault (`FeedbackStore<K>`).
+pub mod feedback;
 /// Pure data models, validation rules, pagination helpers, and Markdown rendering.
 pub mod model;
 /// Encrypted-at-rest local Transcript Store (`*.owot` + `index.enc`) and explicit manual export.
@@ -22,6 +24,18 @@ pub use control_socket::{
     TranscriptViewResponse, check_peer_euid, handle_raw_request, verify_peer_credentials,
 };
 pub use error::{StoreError, StoreResult};
+pub use feedback::{
+    DICT_CANDIDATES_FILENAME, EVAL_HISTORY_FILENAME, EvalHistoryEntry, EvalHistoryStore,
+    FEEDBACK_AUDIO_DIR, FEEDBACK_AUDIO_EXTENSION, FEEDBACK_AUDIO_SAMPLE_RATE_HZ,
+    FEEDBACK_INDEX_FILENAME, FEEDBACK_SCHEMA_VERSION, FEEDBACK_TELEMETRY_FILENAME,
+    FEEDBACK_TRACE_EXTENSION, FEEDBACK_TRACES_DIR, FeedbackExclusionReason, FeedbackIndex,
+    FeedbackSecurityContext, FeedbackStore, FeedbackTelemetry, FeedbackTrace, FeedbackTraceSummary,
+    InjectionOutcomeKind, MAX_EVAL_HISTORY_ENTRIES, MAX_FEEDBACK_AUDIO_FILE_BYTES,
+    MAX_FEEDBACK_AUDIO_SAMPLES, MAX_FEEDBACK_AUDIO_SECS, MAX_FEEDBACK_META_FILE_BYTES,
+    MAX_FEEDBACK_TRACE_FILE_BYTES, PostPasteEditRecord, PostPasteOutcomeKind,
+    ProgressiveClauseTrace, PruneReport, SaveTraceOutcome, StageLatenciesMs,
+    default_feedback_store_dir, should_exclude_from_feedback,
+};
 pub use model::{
     DEFAULT_PAGE_LIMIT, INDEX_AAD_ID, INDEX_FILENAME, INDEX_SCHEMA_VERSION, MAX_CLEAN_TEXT_BYTES,
     MAX_INDEX_ENTRIES, MAX_INDEX_FILE_BYTES, MAX_PAGE_LIMIT, MAX_SEGMENTS_PER_TRANSCRIPT,
