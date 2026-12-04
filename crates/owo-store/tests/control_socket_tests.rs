@@ -8,15 +8,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_core::{
-    InMemoryKeyProvider, OwoError, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, SessionMode, SnippetEntry,
-    SpeakConfig, SpeakerLabel, ToneProfile, TranscriptRecord, TranscriptSegment,
+    DictionaryEntry, InMemoryKeyProvider, OwoError, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE,
+    SessionMode, SnippetEntry, SpeakConfig, SpeakerLabel, ToneProfile, TranscriptRecord,
+    TranscriptSegment, atomic_write_private,
 };
 use owo_store::{
     CONTROL_PROTOCOL_VERSION, ControlRequest, ControlResponse, ControlSocketClient,
-    ControlSocketServer, MAX_CONTROL_REQUEST_BYTES, SnippetsResponse, StatusResponse, StoreError,
-    StoredTranscript, TranscriptAppContext, TranscriptPage, TranscriptStore,
-    TranscriptViewResponse, VocabLoadMode, check_peer_euid, save_snippets_encrypted,
-    verify_peer_credentials,
+    ControlSocketServer, DictionaryResponse, MAX_CONTROL_REQUEST_BYTES, SettingsResponse,
+    SnippetsResponse, StatusResponse, StoreError, StoredTranscript, TranscriptAppContext,
+    TranscriptPage, TranscriptStore, TranscriptViewResponse, VocabLoadMode, check_peer_euid,
+    save_dictionary_encrypted, save_snippets_encrypted, verify_peer_credentials,
 };
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -230,11 +231,26 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
             "https://example.invalid/standup",
         )?],
     )?;
+    save_dictionary_encrypted(
+        &cfg_dir,
+        store.key_provider(),
+        &[DictionaryEntry::new(
+            "CoreML",
+            vec!["core ml".to_owned()],
+            true,
+        )?],
+    )?;
 
     let cfg = SpeakConfig {
         mux_control_socket_enabled: true,
         ..SpeakConfig::default()
     };
+    let speak_toml_bytes = toml::to_string_pretty(&cfg)?;
+    atomic_write_private(
+        fixture.path(),
+        Path::new("speak.toml"),
+        speak_toml_bytes.as_bytes(),
+    )?;
 
     let server = ControlSocketServer::bind_if_enabled(
         &cfg,
@@ -322,6 +338,30 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
             assert_eq!(data.snippets[0].payload, "https://example.invalid/standup");
         }
         other => return Err(format!("unexpected list_snippets response: {other:?}").into()),
+    }
+
+    // 4b. list_dictionary
+    let raw_dict = ControlSocketClient::request(&bound_path, &ControlRequest::ListDictionary)?;
+    let dict_resp: ControlResponse<DictionaryResponse> = serde_json::from_slice(&raw_dict)?;
+    match dict_resp {
+        ControlResponse::Ok { ok: true, data } => {
+            assert_eq!(data.entries.len(), 1);
+            assert_eq!(data.entries[0].canonical, "CoreML");
+            assert_eq!(data.entries[0].phonetic_aliases, vec!["core ml"]);
+            assert!(data.entries[0].case_sensitive);
+        }
+        other => return Err(format!("unexpected list_dictionary response: {other:?}").into()),
+    }
+
+    // 4c. get_settings
+    let raw_settings = ControlSocketClient::request(&bound_path, &ControlRequest::GetSettings)?;
+    let settings_resp: ControlResponse<SettingsResponse> = serde_json::from_slice(&raw_settings)?;
+    match settings_resp {
+        ControlResponse::Ok { ok: true, data } => {
+            assert!(data.config.mux_control_socket_enabled);
+            assert_eq!(data.config.hotkeys.dictation_shortcut, "Fn");
+        }
+        other => return Err(format!("unexpected get_settings response: {other:?}").into()),
     }
 
     // 5. Invalid transcript IDs (.., /, index, control chars) return structured error.

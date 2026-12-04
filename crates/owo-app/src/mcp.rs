@@ -1,0 +1,2302 @@
+//! Zero-network local MCP server (`owo-speak mcp`, JSON-RPC 2.0 over stdio) — Pillar 5
+//! 100% Agent-User Action Parity with fail-closed `mcp-policy.toml` trust-boundary gates.
+//!
+//! Runs strictly inside the `owo-speak` CLI binary over stdin/stdout (zero sockets, zero
+//! HTTP/TLS linkage, zero network symbols in `owo-ui` or `owo-core.xpc`).
+
+use std::fs::{self, File};
+use std::io::{BufRead, ErrorKind, Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use owo_core::{
+    CleanupLevel, CleanupProvider, DictionaryEntry, KeyProvider, MAX_CONFIG_BYTES, SnippetEntry,
+    StylePreset, atomic_write_private, ensure_private_dir,
+};
+use owo_macos::{ThemePaths, load_unified_theme};
+use owo_store::{
+    DEFAULT_PAGE_LIMIT, DICTIONARY_ENCRYPTED_FILENAME, DICTIONARY_TOML_FILENAME, FeedbackStore,
+    MAX_DICTIONARY_ENTRIES, MAX_SNIPPET_ENTRIES, SNIPPETS_ENCRYPTED_FILENAME,
+    SNIPPETS_TOML_FILENAME, TranscriptStore, VocabLoadMode, load_dictionary, load_snippets,
+    render_transcript_markdown, save_dictionary_encrypted, save_snippets_encrypted,
+    validate_non_tmp_dir, validate_transcript_id,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::commands::{
+    AppEnv, ClipboardCopier, build_doctor_report, load_speak_config, save_speak_config,
+};
+use crate::error::{AppError, AppResult};
+
+/// MCP protocol version advertised during `initialize`.
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Maximum accepted JSON-RPC 2.0 line frame size (`256 KiB`).
+pub const MAX_MCP_FRAME_BYTES: usize = 256 * 1024;
+/// Minimum allowed `max_window_bytes` per `.owo-spec/schemas/v1/mcp-policy.schema.json`.
+pub const MIN_TRANSCRIPT_WINDOW_BYTES: usize = 1024;
+/// Hard ceiling (`16 KiB`) on decrypted transcript text returned per MCP read window.
+pub const MAX_TRANSCRIPT_WINDOW_BYTES: usize = 16_384;
+/// Minimum allowed RAM-only transcript lease TTL in seconds.
+pub const MIN_LEASE_TTL_SECS: u64 = 60;
+/// Maximum allowed RAM-only transcript lease TTL in seconds (`10 minutes`).
+pub const MAX_LEASE_TTL_SECS: u64 = 600;
+/// Minimum byte length required for a verified human approval token.
+pub const MIN_APPROVAL_TOKEN_BYTES: usize = 16;
+/// Environment variable carrying an active human-issued approval token for sensitive MCP tools.
+pub const MCP_APPROVAL_TOKEN_ENV: &str = "OWO_SPEAK_MCP_APPROVAL_TOKEN";
+
+/// All 15 canonical `owo_speak_*` MCP wire tool names.
+pub const MCP_TOOL_NAMES: &[&str] = &[
+    "owo_speak_status",
+    "owo_speak_doctor",
+    "owo_speak_config_get",
+    "owo_speak_config_set",
+    "owo_speak_dictionary_list",
+    "owo_speak_dictionary_add",
+    "owo_speak_dictionary_remove",
+    "owo_speak_snippets_list",
+    "owo_speak_snippets_add",
+    "owo_speak_snippets_remove",
+    "owo_speak_feedback_summary",
+    "owo_speak_transcripts_list",
+    "owo_speak_transcripts_get",
+    "owo_speak_feedback_purge",
+    "owo_speak_security_config_set",
+];
+
+/// Fail-closed capability tier matching `.owo-spec/schemas/v1/mcp-policy.schema.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PolicyTier {
+    /// Service disabled; every tool call fails closed.
+    Off,
+    /// Read-only non-sensitive queries only.
+    ReadOnly,
+    /// Everyday safe tools execute directly; trust-boundary tools require explicit human approval.
+    PromptUser,
+    /// Everyday safe tools execute directly; trust-boundary tools still escalate to `prompt-user`.
+    Allow,
+}
+
+impl PolicyTier {
+    /// Canonical schema string label for this tier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::ReadOnly => "read-only",
+            Self::PromptUser => "prompt-user",
+            Self::Allow => "allow",
+        }
+    }
+}
+
+/// Resolved fail-closed MCP policy for `OwO Speak`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeakMcpPolicy {
+    /// Effective capability tier for `owo_speak_*`.
+    pub mode: PolicyTier,
+    /// Whether Touch ID / Micro-Approval Card confirmation is required on trust-boundary tools.
+    pub require_touch_id: bool,
+    /// Hard ceiling (`1024..=16384`) on decrypted transcript bytes per MCP read window.
+    pub max_window_bytes: usize,
+    /// Maximum lifetime (`60..=600` s) of a PID-scoped RAM-only transcript lease.
+    pub lease_ttl_secs: u64,
+    /// Optional explicit allowlist of wire tool names from an active profile.
+    pub tool_allowlist: Option<Vec<String>>,
+    /// Explicit denylist of wire tool names (always wins over allowlist).
+    pub tool_denylist: Vec<String>,
+    /// Optional fail-closed diagnostic reason when a policy file failed validation or permissions.
+    pub fail_closed_reason: Option<String>,
+}
+
+impl SpeakMcpPolicy {
+    /// Standalone default when `~/.config/owo/mcp-policy.toml` is not present:
+    /// everyday safe tools run directly while all trust-boundary tools enforce `prompt-user`.
+    #[must_use]
+    pub fn standalone_default() -> Self {
+        Self {
+            mode: PolicyTier::PromptUser,
+            require_touch_id: true,
+            max_window_bytes: MAX_TRANSCRIPT_WINDOW_BYTES,
+            lease_ttl_secs: MAX_LEASE_TTL_SECS,
+            tool_allowlist: None,
+            tool_denylist: Vec::new(),
+            fail_closed_reason: None,
+        }
+    }
+
+    /// Fail-closed `off` policy produced whenever `mcp-policy.toml` is malformed, invalid, or
+    /// exposes group/world permissions.
+    #[must_use]
+    pub fn fail_closed(reason: impl Into<String>) -> Self {
+        Self {
+            mode: PolicyTier::Off,
+            require_touch_id: true,
+            max_window_bytes: MAX_TRANSCRIPT_WINDOW_BYTES,
+            lease_ttl_secs: MAX_LEASE_TTL_SECS,
+            tool_allowlist: None,
+            tool_denylist: Vec::new(),
+            fail_closed_reason: Some(reason.into()),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMcpPolicyFile {
+    schema_version: u16,
+    default_action: PolicyTier,
+    #[serde(default = "default_true")]
+    fail_closed_on_invalid: bool,
+    #[serde(default = "default_true")]
+    immutable_via_mcp: bool,
+    #[serde(default)]
+    services: Option<RawPolicyServices>,
+    #[serde(default)]
+    profiles: Option<std::collections::BTreeMap<String, RawPolicyProfile>>,
+    #[serde(default)]
+    audit: Option<toml::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawPolicyServices {
+    #[serde(default)]
+    speak: Option<RawSpeakPolicy>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSpeakPolicy {
+    mode: PolicyTier,
+    #[serde(default = "default_true")]
+    require_touch_id: bool,
+    #[serde(default = "default_max_window_bytes")]
+    max_window_bytes: usize,
+    #[serde(default = "default_lease_ttl_secs")]
+    lease_ttl_secs: u64,
+    #[serde(default)]
+    expose_raw_audio: bool,
+    #[serde(default)]
+    expose_vault_keys: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawPolicyProfile {
+    #[serde(default)]
+    services: Option<RawProfileServices>,
+    #[serde(default)]
+    tool_allowlist: Option<Vec<String>>,
+    #[serde(default)]
+    tool_denylist: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawProfileServices {
+    #[serde(default)]
+    speak: Option<PolicyTier>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_max_window_bytes() -> usize {
+    MAX_TRANSCRIPT_WINDOW_BYTES
+}
+
+const fn default_lease_ttl_secs() -> u64 {
+    MAX_LEASE_TTL_SECS
+}
+
+/// Loads and validates `mcp-policy.toml` (mode `0600`, non-symlink, `<= 64 KiB`).
+///
+/// - When `explicit_path` is `None` and the default `~/.config/owo/mcp-policy.toml` does not
+///   exist yet, returns [`SpeakMcpPolicy::standalone_default`] (`prompt-user`).
+/// - Any missing explicit file, symlink, group/world permission bit (`mode & 0o077 != 0`),
+///   parse error, unknown profile, or violated schema invariant immediately fails closed to
+///   [`PolicyTier::Off`].
+pub fn load_speak_mcp_policy(
+    default_config_dir: &Path,
+    explicit_path: Option<&Path>,
+    profile: Option<&str>,
+) -> SpeakMcpPolicy {
+    let (policy_path, required_to_exist) = match explicit_path {
+        Some(path) => (path.to_path_buf(), true),
+        None => (default_config_dir.join("mcp-policy.toml"), false),
+    };
+
+    let meta = match fs::symlink_metadata(&policy_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound && !required_to_exist => {
+            return SpeakMcpPolicy::standalone_default();
+        }
+        Err(err) => {
+            return SpeakMcpPolicy::fail_closed(format!("cannot inspect mcp-policy.toml: {err}"));
+        }
+    };
+
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return SpeakMcpPolicy::fail_closed("mcp-policy.toml must be a regular non-symlink file");
+    }
+    let mode = meta.mode() & 0o7777;
+    if (mode & 0o077) != 0 {
+        return SpeakMcpPolicy::fail_closed(format!(
+            "mcp-policy.toml has insecure mode {mode:04o} (must have zero group/world bits)"
+        ));
+    }
+    if meta.len() > MAX_CONFIG_BYTES as u64 {
+        return SpeakMcpPolicy::fail_closed(format!(
+            "mcp-policy.toml exceeds maximum {} bytes",
+            MAX_CONFIG_BYTES
+        ));
+    }
+
+    let mut file = match File::open(&policy_path) {
+        Ok(f) => f,
+        Err(err) => {
+            return SpeakMcpPolicy::fail_closed(format!("failed to open mcp-policy.toml: {err}"));
+        }
+    };
+    let mut raw = Vec::new();
+    if let Err(err) = Read::by_ref(&mut file)
+        .take((MAX_CONFIG_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+    {
+        return SpeakMcpPolicy::fail_closed(format!("failed to read mcp-policy.toml: {err}"));
+    }
+    if raw.len() > MAX_CONFIG_BYTES {
+        return SpeakMcpPolicy::fail_closed(format!(
+            "mcp-policy.toml exceeds maximum {} bytes",
+            MAX_CONFIG_BYTES
+        ));
+    }
+    let text = match std::str::from_utf8(&raw) {
+        Ok(s) => s,
+        Err(err) => {
+            return SpeakMcpPolicy::fail_closed(format!(
+                "mcp-policy.toml is not valid UTF-8: {err}"
+            ));
+        }
+    };
+    let parsed: RawMcpPolicyFile = match toml::from_str(text) {
+        Ok(p) => p,
+        Err(err) => {
+            return SpeakMcpPolicy::fail_closed(format!("invalid mcp-policy.toml syntax: {err}"));
+        }
+    };
+    let _ = parsed.audit;
+
+    if parsed.schema_version != 1 {
+        return SpeakMcpPolicy::fail_closed(format!(
+            "unsupported mcp-policy.toml schema_version {} (expected 1)",
+            parsed.schema_version
+        ));
+    }
+    if !parsed.fail_closed_on_invalid || !parsed.immutable_via_mcp {
+        return SpeakMcpPolicy::fail_closed(
+            "fail_closed_on_invalid and immutable_via_mcp must remain true",
+        );
+    }
+
+    let speak_cfg = parsed.services.and_then(|s| s.speak);
+    let mut mode = speak_cfg.as_ref().map_or(parsed.default_action, |s| s.mode);
+    let mut require_touch_id = true;
+    let mut max_window_bytes = MAX_TRANSCRIPT_WINDOW_BYTES;
+    let mut lease_ttl_secs = MAX_LEASE_TTL_SECS;
+
+    if let Some(s) = speak_cfg {
+        if s.expose_raw_audio || s.expose_vault_keys {
+            return SpeakMcpPolicy::fail_closed(
+                "expose_raw_audio and expose_vault_keys must remain false",
+            );
+        }
+        if !(MIN_TRANSCRIPT_WINDOW_BYTES..=MAX_TRANSCRIPT_WINDOW_BYTES)
+            .contains(&s.max_window_bytes)
+        {
+            return SpeakMcpPolicy::fail_closed(format!(
+                "services.speak.max_window_bytes {} outside {}..={}",
+                s.max_window_bytes, MIN_TRANSCRIPT_WINDOW_BYTES, MAX_TRANSCRIPT_WINDOW_BYTES
+            ));
+        }
+        if !(MIN_LEASE_TTL_SECS..=MAX_LEASE_TTL_SECS).contains(&s.lease_ttl_secs) {
+            return SpeakMcpPolicy::fail_closed(format!(
+                "services.speak.lease_ttl_secs {} outside {}..={}",
+                s.lease_ttl_secs, MIN_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS
+            ));
+        }
+        require_touch_id = s.require_touch_id;
+        max_window_bytes = s.max_window_bytes;
+        lease_ttl_secs = s.lease_ttl_secs;
+    }
+
+    let mut tool_allowlist = None;
+    let mut tool_denylist = Vec::new();
+    if let Some(profile_name) = profile {
+        let Some(prof) = parsed
+            .profiles
+            .as_ref()
+            .and_then(|map| map.get(profile_name))
+        else {
+            return SpeakMcpPolicy::fail_closed(format!(
+                "unknown mcp-policy.toml profile `{profile_name}`"
+            ));
+        };
+        if let Some(tier) = prof.services.as_ref().and_then(|s| s.speak) {
+            mode = tier;
+        }
+        tool_allowlist = prof.tool_allowlist.clone();
+        tool_denylist = prof.tool_denylist.clone();
+    }
+
+    SpeakMcpPolicy {
+        mode,
+        require_touch_id,
+        max_window_bytes,
+        lease_ttl_secs,
+        tool_allowlist,
+        tool_denylist,
+        fail_closed_reason: None,
+    }
+}
+
+/// Runtime options for [`McpServer`].
+#[derive(Debug, Clone)]
+pub struct McpServerConfig {
+    /// Resolved fail-closed policy governing tool execution.
+    pub policy: SpeakMcpPolicy,
+    /// Optional active human-issued approval token enabling approved execution of trust-boundary
+    /// tools when presented in `arguments.approval_token`.
+    pub approval_token: Option<Zeroizing<String>>,
+    /// Optional theme paths override for deterministic testing.
+    pub theme_paths: Option<ThemePaths>,
+}
+
+impl McpServerConfig {
+    /// Loads policy from `policy_path` (or `~/.config/owo/mcp-policy.toml`) and reads any
+    /// externally issued approval token from [`MCP_APPROVAL_TOKEN_ENV`].
+    pub fn from_env(config_path: &Path, policy_path: Option<&Path>, profile: Option<&str>) -> Self {
+        let config_dir = config_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let policy = load_speak_mcp_policy(&config_dir, policy_path, profile);
+        let approval_token = std::env::var(MCP_APPROVAL_TOKEN_ENV)
+            .ok()
+            .map(|s| Zeroizing::new(s.trim().to_owned()))
+            .filter(|s| is_valid_approval_token(s));
+        Self {
+            policy,
+            approval_token,
+            theme_paths: ThemePaths::default_paths(),
+        }
+    }
+}
+
+/// Zero-network JSON-RPC 2.0 MCP server dispatching all 15 `owo_speak_*` tools.
+pub struct McpServer {
+    config: McpServerConfig,
+}
+
+impl McpServer {
+    /// Constructs a new [`McpServer`] with the given policy and approval configuration.
+    #[must_use]
+    pub const fn new(config: McpServerConfig) -> Self {
+        Self { config }
+    }
+
+    /// Returns the resolved [`SpeakMcpPolicy`].
+    #[must_use]
+    pub const fn policy(&self) -> &SpeakMcpPolicy {
+        &self.config.policy
+    }
+
+    /// Serves newline-delimited JSON-RPC 2.0 MCP requests from `reader` to `writer` until EOF.
+    pub fn serve_stdio<R, W, K, C>(
+        &self,
+        mut reader: R,
+        mut writer: W,
+        env: &mut AppEnv<K, C>,
+    ) -> AppResult<()>
+    where
+        R: BufRead,
+        W: Write,
+        K: KeyProvider + Clone + Send + Sync + 'static,
+        C: ClipboardCopier,
+    {
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let mut bounded = (&mut reader).take((MAX_MCP_FRAME_BYTES as u64).saturating_add(1));
+            let n = bounded
+                .read_until(b'\n', &mut line)
+                .map_err(|source| AppError::Io {
+                    context: "read MCP stdin frame",
+                    source,
+                })?;
+            if n == 0 {
+                break;
+            }
+            if line.len() > MAX_MCP_FRAME_BYTES {
+                // Drain remaining bytes of the oversized line until newline or EOF.
+                let mut discard = Vec::new();
+                while !line.ends_with(b"\n") {
+                    discard.clear();
+                    match reader.read_until(b'\n', &mut discard) {
+                        Ok(0) => break,
+                        Ok(_) if discard.ends_with(b"\n") => break,
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                let err_resp = jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    format!("MCP frame exceeds maximum {MAX_MCP_FRAME_BYTES} bytes"),
+                );
+                write_json_line(&mut writer, &err_resp)?;
+                continue;
+            }
+
+            let trimmed = trim_line_endings(&line);
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(response) = self.handle_raw_frame(trimmed, env) {
+                write_json_line(&mut writer, &response)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Parses and dispatches a single JSON-RPC 2.0 byte frame.
+    ///
+    /// Returns `None` for JSON-RPC notifications (messages without an `"id"` field).
+    pub fn handle_raw_frame<K, C>(&self, frame: &[u8], env: &mut AppEnv<K, C>) -> Option<Value>
+    where
+        K: KeyProvider + Clone + Send + Sync + 'static,
+        C: ClipboardCopier,
+    {
+        if frame.len() > MAX_MCP_FRAME_BYTES {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                format!("MCP frame exceeds maximum {MAX_MCP_FRAME_BYTES} bytes"),
+            ));
+        }
+        let parsed: Value = match serde_json::from_slice(frame) {
+            Ok(v) => v,
+            Err(err) => {
+                return Some(jsonrpc_error(
+                    Value::Null,
+                    -32700,
+                    format!("parse error: {err}"),
+                ));
+            }
+        };
+        self.handle_value(&parsed, env)
+    }
+
+    /// Dispatches a parsed JSON-RPC 2.0 request object.
+    pub fn handle_value<K, C>(&self, req: &Value, env: &mut AppEnv<K, C>) -> Option<Value>
+    where
+        K: KeyProvider + Clone + Send + Sync + 'static,
+        C: ClipboardCopier,
+    {
+        let Some(obj) = req.as_object() else {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "invalid JSON-RPC request object".to_owned(),
+            ));
+        };
+
+        let id = obj.get("id").cloned();
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            return id.map(|req_id| {
+                jsonrpc_error(req_id, -32600, "missing JSON-RPC `method`".to_owned())
+            });
+        };
+
+        // Notifications carry no `id` and must not emit a response.
+        if method.starts_with("notifications/") || id.is_none() {
+            return None;
+        }
+        let req_id = id.unwrap_or(Value::Null);
+        let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        match method {
+            "initialize" => Some(jsonrpc_ok(
+                req_id,
+                json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "owo-speak",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )),
+            "ping" => Some(jsonrpc_ok(req_id, json!({}))),
+            "tools/list" => Some(jsonrpc_ok(req_id, json!({ "tools": mcp_tool_catalog() }))),
+            "tools/call" => {
+                let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                    return Some(jsonrpc_error(
+                        req_id,
+                        -32602,
+                        "tools/call requires string `params.name`".to_owned(),
+                    ));
+                };
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if !args.is_object() {
+                    return Some(jsonrpc_error(
+                        req_id,
+                        -32602,
+                        "`params.arguments` must be a JSON object".to_owned(),
+                    ));
+                }
+                let result = self.call_tool(tool_name, &args, env);
+                Some(jsonrpc_ok(req_id, result))
+            }
+            other => Some(jsonrpc_error(
+                req_id,
+                -32601,
+                format!("method not found: `{other}`"),
+            )),
+        }
+    }
+
+    fn call_tool<K, C>(&self, name: &str, args: &Value, env: &mut AppEnv<K, C>) -> Value
+    where
+        K: KeyProvider + Clone + Send + Sync + 'static,
+        C: ClipboardCopier,
+    {
+        let Some(kind) = classify_tool(name) else {
+            return mcp_tool_error(json!({
+                "status": "unknown_tool",
+                "tool": name,
+                "message": format!("unknown OwO Speak MCP tool `{name}`")
+            }));
+        };
+
+        // 1. Enforce profile denylist / allowlist first (denylist always wins).
+        if self.config.policy.tool_denylist.iter().any(|t| t == name) {
+            return mcp_tool_error(json!({
+                "status": "policy_denied",
+                "tool": name,
+                "policy_tier": self.config.policy.mode.as_str(),
+                "reason": "tool explicitly blocked by mcp-policy.toml tool_denylist"
+            }));
+        }
+        if let Some(allowlist) = &self.config.policy.tool_allowlist
+            && !allowlist.iter().any(|t| t == name)
+        {
+            return mcp_tool_error(json!({
+                "status": "policy_denied",
+                "tool": name,
+                "policy_tier": self.config.policy.mode.as_str(),
+                "reason": "tool not present in active mcp-policy.toml tool_allowlist"
+            }));
+        }
+
+        // 2. Enforce service capability tier.
+        match self.config.policy.mode {
+            PolicyTier::Off => {
+                return mcp_tool_error(json!({
+                    "status": "policy_denied",
+                    "tool": name,
+                    "policy_tier": "off",
+                    "reason": self
+                        .config
+                        .policy
+                        .fail_closed_reason
+                        .as_deref()
+                        .unwrap_or("services.speak.mode is off in mcp-policy.toml")
+                }));
+            }
+            PolicyTier::ReadOnly if kind != ToolKind::SafeRead => {
+                return mcp_tool_error(json!({
+                    "status": "policy_denied",
+                    "tool": name,
+                    "policy_tier": "read-only",
+                    "reason": "services.speak.mode is read-only; mutations and sensitive vault access are denied"
+                }));
+            }
+            PolicyTier::ReadOnly | PolicyTier::PromptUser | PolicyTier::Allow => {}
+        }
+
+        // 3. Trust-boundary tools ALWAYS enforce fail-closed `prompt_user` approval gate.
+        if kind == ToolKind::TrustBoundary {
+            let presented = args.get("approval_token").and_then(Value::as_str);
+            if !self.is_approved(presented) {
+                return mcp_tool_ok(build_approval_required_payload(
+                    name,
+                    args,
+                    &self.config.policy,
+                ));
+            }
+        }
+
+        // 4. Execute validated tool implementation.
+        let outcome = match name {
+            "owo_speak_status" => self.tool_status(env),
+            "owo_speak_doctor" => tool_doctor(args, env),
+            "owo_speak_config_get" => tool_config_get(env),
+            "owo_speak_config_set" => tool_config_set(args, env),
+            "owo_speak_dictionary_list" => tool_dictionary_list(env),
+            "owo_speak_dictionary_add" => tool_dictionary_add(args, env),
+            "owo_speak_dictionary_remove" => tool_dictionary_remove(args, env),
+            "owo_speak_snippets_list" => tool_snippets_list(env),
+            "owo_speak_snippets_add" => tool_snippets_add(args, env),
+            "owo_speak_snippets_remove" => tool_snippets_remove(args, env),
+            "owo_speak_feedback_summary" => tool_feedback_summary(env),
+            "owo_speak_transcripts_list" => tool_transcripts_list(args, env),
+            "owo_speak_transcripts_get" => {
+                tool_transcripts_get(args, env, self.config.policy.max_window_bytes)
+            }
+            "owo_speak_feedback_purge" => tool_feedback_purge(env),
+            "owo_speak_security_config_set" => tool_security_config_set(args, env),
+            _ => Err(format!("unknown tool `{name}`")),
+        };
+
+        match outcome {
+            Ok(payload) => mcp_tool_ok(payload),
+            Err(message) => mcp_tool_error(json!({
+                "status": "error",
+                "tool": name,
+                "message": message
+            })),
+        }
+    }
+
+    fn is_approved(&self, presented: Option<&str>) -> bool {
+        let Some(expected) = self.config.approval_token.as_deref() else {
+            return false;
+        };
+        let Some(candidate) = presented.map(str::trim) else {
+            return false;
+        };
+        if !is_valid_approval_token(expected) || !is_valid_approval_token(candidate) {
+            return false;
+        }
+        ct_eq_bytes(expected.as_bytes(), candidate.as_bytes())
+    }
+
+    fn tool_status<K, C>(&self, env: &AppEnv<K, C>) -> Result<Value, String>
+    where
+        K: KeyProvider + Clone,
+        C: ClipboardCopier,
+    {
+        let cfg = load_speak_config(&env.paths.config_path).map_err(|e| e.to_string())?;
+        let (transcript_count, latest_updated_at_unix_ms) = if env.paths.store_dir.exists() {
+            let store = TranscriptStore::open(&env.paths.store_dir, env.key_provider.clone())
+                .map_err(|e| e.to_string())?;
+            store.status_stats().map_err(|e| e.to_string())?
+        } else {
+            (0, 0)
+        };
+        let dictionary_count = load_dictionary(
+            &env.paths.vocab_dir,
+            Some(&env.key_provider),
+            VocabLoadMode::EncryptedPreferred,
+        )
+        .map_err(|e| e.to_string())?
+        .len();
+        let snippet_count = load_snippets(
+            &env.paths.vocab_dir,
+            Some(&env.key_provider),
+            VocabLoadMode::EncryptedPreferred,
+        )
+        .map_err(|e| e.to_string())?
+        .len();
+        let active_theme = self
+            .config
+            .theme_paths
+            .as_ref()
+            .map(load_unified_theme)
+            .unwrap_or_default();
+
+        Ok(json!({
+            "product": "OwO Speak",
+            "version": env!("CARGO_PKG_VERSION"),
+            "standalone": true,
+            "zero_network_core": true,
+            "encrypted_at_rest": true,
+            "theme_preset": active_theme.preset_id,
+            "transcript_count": transcript_count,
+            "latest_updated_at_unix_ms": latest_updated_at_unix_ms,
+            "dictionary_count": dictionary_count,
+            "snippet_count": snippet_count,
+            "control_socket_enabled": cfg.mux_control_socket_enabled,
+            "control_socket_present": env.paths.control_socket_path.exists(),
+            "feedback_enabled": cfg.feedback.enabled,
+            "mcp_policy_tier": self.config.policy.mode.as_str()
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolKind {
+    SafeRead,
+    SafeWrite,
+    TrustBoundary,
+}
+
+fn classify_tool(name: &str) -> Option<ToolKind> {
+    match name {
+        "owo_speak_status"
+        | "owo_speak_doctor"
+        | "owo_speak_config_get"
+        | "owo_speak_dictionary_list"
+        | "owo_speak_snippets_list"
+        | "owo_speak_feedback_summary" => Some(ToolKind::SafeRead),
+        "owo_speak_config_set"
+        | "owo_speak_dictionary_add"
+        | "owo_speak_dictionary_remove"
+        | "owo_speak_snippets_add"
+        | "owo_speak_snippets_remove" => Some(ToolKind::SafeWrite),
+        "owo_speak_transcripts_list"
+        | "owo_speak_transcripts_get"
+        | "owo_speak_feedback_purge"
+        | "owo_speak_security_config_set" => Some(ToolKind::TrustBoundary),
+        _ => None,
+    }
+}
+
+fn build_approval_required_payload(name: &str, args: &Value, policy: &SpeakMcpPolicy) -> Value {
+    let (summary, scope, diff_preview) = match name {
+        "owo_speak_transcripts_list" => (
+            "List encrypted transcript metadata from index.enc".to_owned(),
+            "vault:transcripts:list",
+            vec![format!(
+                "Read bounded transcript index (offset={}, limit={})",
+                args.get("offset").and_then(Value::as_u64).unwrap_or(0),
+                args.get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_PAGE_LIMIT as u64)
+            )],
+        ),
+        "owo_speak_transcripts_get" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("<missing>");
+            (
+                format!("Decrypt bounded transcript window for `{id}`"),
+                "vault:transcripts:read",
+                vec![format!(
+                    "Decrypt transcript `{id}` capped at {} bytes (zero raw audio, zero vault keys)",
+                    policy.max_window_bytes
+                )],
+            )
+        }
+        "owo_speak_feedback_purge" => (
+            "Execute Tier-2 crypto-shredding of the isolated Feedback Vault".to_owned(),
+            "vault:feedback:purge",
+            vec![
+                "Delete isolated feedback-master-key-v1 Keychain key".to_owned(),
+                "Remove all encrypted feedback traces, audio, telemetry, and candidate files"
+                    .to_owned(),
+            ],
+        ),
+        "owo_speak_security_config_set" => {
+            let mut lines = Vec::new();
+            if let Some(map) = args.as_object() {
+                for (k, v) in map {
+                    if k != "approval_token" {
+                        lines.push(format!("set {k} = {v}"));
+                    }
+                }
+            }
+            if lines.is_empty() {
+                lines
+                    .push("Update security-boundary fields in ~/.config/owo/speak.toml".to_owned());
+            }
+            (
+                "Modify security-boundary settings in speak.toml".to_owned(),
+                "config:speak:security",
+                lines,
+            )
+        }
+        _ => (
+            format!("Execute trust-boundary tool `{name}`"),
+            "vault:restricted",
+            vec![],
+        ),
+    };
+
+    json!({
+        "status": "approval_required",
+        "policy_tier": "prompt-user",
+        "tool": name,
+        "require_touch_id": policy.require_touch_id,
+        "lease_ttl_secs": policy.lease_ttl_secs,
+        "max_window_bytes": policy.max_window_bytes,
+        "action_summary": summary,
+        "scope": scope,
+        "diff_preview": diff_preview,
+        "approval_hint": "Approve this action via the OwO UI Micro-Approval Card (owo ui speak) or supply a verified approval_token."
+    })
+}
+
+fn tool_doctor<K, C>(args: &Value, env: &AppEnv<K, C>) -> Result<Value, String>
+where
+    K: KeyProvider,
+    C: ClipboardCopier,
+{
+    let bundle_path = args
+        .get("bundle_path")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let report = build_doctor_report(env, bundle_path.as_deref()).map_err(|e| e.to_string())?;
+    serde_json::to_value(&report).map_err(|e| e.to_string())
+}
+
+fn tool_config_get<K, C>(env: &AppEnv<K, C>) -> Result<Value, String>
+where
+    K: KeyProvider,
+    C: ClipboardCopier,
+{
+    let cfg = load_speak_config(&env.paths.config_path).map_err(|e| e.to_string())?;
+    serde_json::to_value(&cfg).map_err(|e| e.to_string())
+}
+
+fn tool_config_set<K, C>(args: &Value, env: &AppEnv<K, C>) -> Result<Value, String>
+where
+    K: KeyProvider,
+    C: ClipboardCopier,
+{
+    let Some(map) = args.as_object() else {
+        return Err("arguments must be a JSON object".to_owned());
+    };
+    if map.is_empty() {
+        return Err("at least one non-security config field is required".to_owned());
+    }
+
+    let mut cfg = load_speak_config(&env.paths.config_path).map_err(|e| e.to_string())?;
+    let mut updated_fields = Vec::new();
+
+    for (key, val) in map {
+        match key.as_str() {
+            "mux_control_socket_enabled"
+            | "allow_accessibility_context"
+            | "retain_raw_audio"
+            | "feedback_enabled"
+            | "feedback_capture_audio"
+            | "feedback"
+            | "transcript_store_dir" => {
+                return Err(format!(
+                    "`{key}` is a security-boundary setting; use `owo_speak_security_config_set` (requires prompt-user approval)"
+                ));
+            }
+            "cleanup_level" => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| "`cleanup_level` must be a string".to_owned())?;
+                cfg.dictation.cleanup_level = parse_cleanup_level(s)?;
+                updated_fields.push(key.clone());
+            }
+            "cleanup_provider" => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| "`cleanup_provider` must be a string".to_owned())?;
+                cfg.dictation.cleanup_provider = parse_cleanup_provider(s)?;
+                updated_fields.push(key.clone());
+            }
+            "enable_llm_cleanup" => {
+                cfg.dictation.enable_llm_cleanup = val
+                    .as_bool()
+                    .ok_or_else(|| "`enable_llm_cleanup` must be a boolean".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            "progressive_pause_cleanup" => {
+                cfg.dictation.progressive_pause_cleanup = val
+                    .as_bool()
+                    .ok_or_else(|| "`progressive_pause_cleanup` must be a boolean".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            "pre_roll_ms" => {
+                let raw = val
+                    .as_u64()
+                    .ok_or_else(|| "`pre_roll_ms` must be an integer".to_owned())?;
+                cfg.dictation.pre_roll_ms =
+                    u32::try_from(raw).map_err(|_| "`pre_roll_ms` out of range".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            "vad_pause_ms" => {
+                let raw = val
+                    .as_u64()
+                    .ok_or_else(|| "`vad_pause_ms` must be an integer".to_owned())?;
+                cfg.dictation.vad_pause_ms =
+                    u32::try_from(raw).map_err(|_| "`vad_pause_ms` out of range".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            "default_style" => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| "`default_style` must be a string".to_owned())?;
+                cfg.style.default_preset = parse_style_preset(s)?;
+                updated_fields.push(key.clone());
+            }
+            "personal_chat_style" => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| "`personal_chat_style` must be a string".to_owned())?;
+                cfg.style.personal_chat = parse_style_preset(s)?;
+                updated_fields.push(key.clone());
+            }
+            "work_chat_style" => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| "`work_chat_style` must be a string".to_owned())?;
+                cfg.style.work_chat = parse_style_preset(s)?;
+                updated_fields.push(key.clone());
+            }
+            "email_style" => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| "`email_style` must be a string".to_owned())?;
+                cfg.style.email = parse_style_preset(s)?;
+                updated_fields.push(key.clone());
+            }
+            "dictation_shortcut" => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| "`dictation_shortcut` must be a string".to_owned())?;
+                cfg.hotkeys.dictation_shortcut = s.trim().to_owned();
+                updated_fields.push(key.clone());
+            }
+            "command_shortcut" => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| "`command_shortcut` must be a string".to_owned())?;
+                cfg.hotkeys.command_shortcut = s.trim().to_owned();
+                updated_fields.push(key.clone());
+            }
+            "meeting_shortcut" => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| "`meeting_shortcut` must be a string".to_owned())?;
+                cfg.hotkeys.meeting_shortcut = s.trim().to_owned();
+                updated_fields.push(key.clone());
+            }
+            "resting_pill_enabled" => {
+                cfg.hud.resting_pill_enabled = val
+                    .as_bool()
+                    .ok_or_else(|| "`resting_pill_enabled` must be a boolean".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            other => {
+                return Err(format!("unknown or unsupported config field `{other}`"));
+            }
+        }
+    }
+
+    save_speak_config(&env.paths.config_path, &cfg).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "status": "updated",
+        "updated_fields": updated_fields,
+        "config": cfg
+    }))
+}
+
+fn tool_security_config_set<K, C>(args: &Value, env: &AppEnv<K, C>) -> Result<Value, String>
+where
+    K: KeyProvider,
+    C: ClipboardCopier,
+{
+    let Some(map) = args.as_object() else {
+        return Err("arguments must be a JSON object".to_owned());
+    };
+    let mut cfg = load_speak_config(&env.paths.config_path).map_err(|e| e.to_string())?;
+    let mut updated_fields = Vec::new();
+
+    for (key, val) in map {
+        match key.as_str() {
+            "approval_token" => {}
+            "mux_control_socket_enabled" => {
+                cfg.mux_control_socket_enabled = val
+                    .as_bool()
+                    .ok_or_else(|| "`mux_control_socket_enabled` must be a boolean".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            "allow_accessibility_context" => {
+                cfg.command.allow_accessibility_context = val
+                    .as_bool()
+                    .ok_or_else(|| "`allow_accessibility_context` must be a boolean".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            "retain_raw_audio" => {
+                cfg.meeting.retain_raw_audio = val
+                    .as_bool()
+                    .ok_or_else(|| "`retain_raw_audio` must be a boolean".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            "feedback_enabled" => {
+                cfg.feedback.enabled = val
+                    .as_bool()
+                    .ok_or_else(|| "`feedback_enabled` must be a boolean".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            "feedback_capture_audio" => {
+                cfg.feedback.capture_audio = val
+                    .as_bool()
+                    .ok_or_else(|| "`feedback_capture_audio` must be a boolean".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            other => {
+                return Err(format!("unknown security config field `{other}`"));
+            }
+        }
+    }
+
+    if updated_fields.is_empty() {
+        return Err("at least one security config field must be supplied".to_owned());
+    }
+
+    save_speak_config(&env.paths.config_path, &cfg).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "status": "updated",
+        "updated_fields": updated_fields,
+        "security": {
+            "mux_control_socket_enabled": cfg.mux_control_socket_enabled,
+            "allow_accessibility_context": cfg.command.allow_accessibility_context,
+            "retain_raw_audio": cfg.meeting.retain_raw_audio,
+            "feedback_enabled": cfg.feedback.enabled,
+            "feedback_capture_audio": cfg.feedback.capture_audio
+        }
+    }))
+}
+
+fn tool_dictionary_list<K, C>(env: &AppEnv<K, C>) -> Result<Value, String>
+where
+    K: KeyProvider,
+    C: ClipboardCopier,
+{
+    let entries = load_dictionary(
+        &env.paths.vocab_dir,
+        Some(&env.key_provider),
+        VocabLoadMode::EncryptedPreferred,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "count": entries.len(),
+        "entries": entries
+    }))
+}
+
+fn tool_dictionary_add<K, C>(args: &Value, env: &AppEnv<K, C>) -> Result<Value, String>
+where
+    K: KeyProvider,
+    C: ClipboardCopier,
+{
+    let canonical = args
+        .get("canonical")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .ok_or_else(|| "`canonical` string is required".to_owned())?;
+    let aliases = match args.get("phonetic_aliases") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(|s| s.trim().to_owned())
+                    .ok_or_else(|| "`phonetic_aliases` items must be strings".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("`phonetic_aliases` must be an array of strings".to_owned()),
+    };
+    let case_sensitive = args
+        .get("case_sensitive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let entry =
+        DictionaryEntry::new(canonical, aliases, case_sensitive).map_err(|e| e.to_string())?;
+    let mut entries = load_dictionary(
+        &env.paths.vocab_dir,
+        Some(&env.key_provider),
+        VocabLoadMode::EncryptedPreferred,
+    )
+    .map_err(|e| e.to_string())?;
+
+    if let Some(existing) = entries
+        .iter_mut()
+        .find(|e| e.canonical.eq_ignore_ascii_case(&entry.canonical))
+    {
+        *existing = entry.clone();
+    } else {
+        if entries.len() >= MAX_DICTIONARY_ENTRIES {
+            return Err(format!(
+                "dictionary entry limit ({MAX_DICTIONARY_ENTRIES}) reached"
+            ));
+        }
+        entries.push(entry.clone());
+    }
+
+    persist_dictionary(&env.paths.vocab_dir, &env.key_provider, &entries)?;
+    Ok(json!({
+        "status": "saved",
+        "entry": entry,
+        "count": entries.len()
+    }))
+}
+
+fn tool_dictionary_remove<K, C>(args: &Value, env: &AppEnv<K, C>) -> Result<Value, String>
+where
+    K: KeyProvider,
+    C: ClipboardCopier,
+{
+    let canonical = args
+        .get("canonical")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "`canonical` string is required".to_owned())?;
+    let mut entries = load_dictionary(
+        &env.paths.vocab_dir,
+        Some(&env.key_provider),
+        VocabLoadMode::EncryptedPreferred,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let before = entries.len();
+    entries.retain(|e| !e.canonical.eq_ignore_ascii_case(canonical));
+    let removed = entries.len() < before;
+    if removed {
+        persist_dictionary(&env.paths.vocab_dir, &env.key_provider, &entries)?;
+    }
+
+    Ok(json!({
+        "status": if removed { "removed" } else { "not_found" },
+        "canonical": canonical,
+        "removed": removed,
+        "count": entries.len()
+    }))
+}
+
+fn tool_snippets_list<K, C>(env: &AppEnv<K, C>) -> Result<Value, String>
+where
+    K: KeyProvider,
+    C: ClipboardCopier,
+{
+    let snippets = load_snippets(
+        &env.paths.vocab_dir,
+        Some(&env.key_provider),
+        VocabLoadMode::EncryptedPreferred,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "count": snippets.len(),
+        "snippets": snippets
+    }))
+}
+
+fn tool_snippets_add<K, C>(args: &Value, env: &AppEnv<K, C>) -> Result<Value, String>
+where
+    K: KeyProvider,
+    C: ClipboardCopier,
+{
+    let trigger = args
+        .get("trigger")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .ok_or_else(|| "`trigger` string is required".to_owned())?;
+    let payload = args
+        .get("payload")
+        .or_else(|| args.get("expansion"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "`payload` (or `expansion`) string is required".to_owned())?;
+
+    let entry = SnippetEntry::new(trigger, payload).map_err(|e| e.to_string())?;
+    let mut entries = load_snippets(
+        &env.paths.vocab_dir,
+        Some(&env.key_provider),
+        VocabLoadMode::EncryptedPreferred,
+    )
+    .map_err(|e| e.to_string())?;
+
+    if let Some(existing) = entries
+        .iter_mut()
+        .find(|s| s.trigger.eq_ignore_ascii_case(&entry.trigger))
+    {
+        existing.payload.clone_from(&entry.payload);
+    } else {
+        if entries.len() >= MAX_SNIPPET_ENTRIES {
+            return Err(format!("snippet limit ({MAX_SNIPPET_ENTRIES}) reached"));
+        }
+        entries.push(entry.clone());
+    }
+
+    persist_snippets(&env.paths.vocab_dir, &env.key_provider, &entries)?;
+    Ok(json!({
+        "status": "saved",
+        "trigger": entry.trigger,
+        "count": entries.len()
+    }))
+}
+
+fn tool_snippets_remove<K, C>(args: &Value, env: &AppEnv<K, C>) -> Result<Value, String>
+where
+    K: KeyProvider,
+    C: ClipboardCopier,
+{
+    let trigger = args
+        .get("trigger")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "`trigger` string is required".to_owned())?;
+    let mut entries = load_snippets(
+        &env.paths.vocab_dir,
+        Some(&env.key_provider),
+        VocabLoadMode::EncryptedPreferred,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let before = entries.len();
+    entries.retain(|s| !s.trigger.eq_ignore_ascii_case(trigger));
+    let removed = entries.len() < before;
+    if removed {
+        persist_snippets(&env.paths.vocab_dir, &env.key_provider, &entries)?;
+    }
+
+    Ok(json!({
+        "status": if removed { "removed" } else { "not_found" },
+        "trigger": trigger,
+        "removed": removed,
+        "count": entries.len()
+    }))
+}
+
+fn tool_feedback_summary<K, C>(env: &AppEnv<K, C>) -> Result<Value, String>
+where
+    K: KeyProvider + Clone,
+    C: ClipboardCopier,
+{
+    let cfg = load_speak_config(&env.paths.config_path).map_err(|e| e.to_string())?;
+    let feedback_dir = env.paths.feedback_dir();
+    let (trace_count, telemetry, candidate_count) = if feedback_dir.exists() {
+        let store = FeedbackStore::open(&feedback_dir, env.feedback_key_provider.clone())
+            .map_err(|e| e.to_string())?;
+        let traces = store.list_traces().map_err(|e| e.to_string())?;
+        let telemetry = store.load_telemetry().map_err(|e| e.to_string())?;
+        let candidates = store.load_dict_candidates().map_err(|e| e.to_string())?;
+        (traces.len(), telemetry, candidates.candidates.len())
+    } else {
+        (0, owo_store::FeedbackTelemetry::default(), 0)
+    };
+
+    Ok(json!({
+        "enabled": cfg.feedback.enabled,
+        "capture_audio": cfg.feedback.capture_audio,
+        "dict_learning": cfg.feedback.dict_learning,
+        "retention_days": cfg.feedback.retention_days,
+        "trace_count": trace_count,
+        "dict_candidate_count": candidate_count,
+        "auto_paste_success_rate": telemetry.auto_paste_success_rate(),
+        "telemetry": telemetry
+    }))
+}
+
+fn tool_transcripts_list<K, C>(args: &Value, env: &AppEnv<K, C>) -> Result<Value, String>
+where
+    K: KeyProvider + Clone,
+    C: ClipboardCopier,
+{
+    let offset = args
+        .get("offset")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(DEFAULT_PAGE_LIMIT);
+
+    if !env.paths.store_dir.exists() {
+        return Ok(json!({
+            "total": 0,
+            "offset": offset,
+            "limit": limit,
+            "transcripts": []
+        }));
+    }
+    let store = TranscriptStore::open(&env.paths.store_dir, env.key_provider.clone())
+        .map_err(|e| e.to_string())?;
+    let page = store.list(offset, limit).map_err(|e| e.to_string())?;
+    serde_json::to_value(&page).map_err(|e| e.to_string())
+}
+
+fn tool_transcripts_get<K, C>(
+    args: &Value,
+    env: &AppEnv<K, C>,
+    max_window_bytes: usize,
+) -> Result<Value, String>
+where
+    K: KeyProvider + Clone,
+    C: ClipboardCopier,
+{
+    let id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "`id` string is required".to_owned())?;
+    validate_transcript_id(id).map_err(|e| e.to_string())?;
+
+    let store = TranscriptStore::open(&env.paths.store_dir, env.key_provider.clone())
+        .map_err(|e| e.to_string())?;
+    let transcript = store
+        .load(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("transcript `{id}` not found"))?;
+
+    let rendered = render_transcript_markdown(&transcript);
+    let cap = max_window_bytes.clamp(MIN_TRANSCRIPT_WINDOW_BYTES, MAX_TRANSCRIPT_WINDOW_BYTES);
+    let (bounded_markdown, truncated) = truncate_utf8_bytes(rendered.as_str(), cap);
+    let (bounded_clean, _) = truncate_utf8_bytes(&transcript.clean_text, cap);
+
+    Ok(json!({
+        "id": transcript.record.record_id,
+        "mode": transcript.record.mode,
+        "title": transcript.title,
+        "created_at_unix_ms": transcript.record.created_at_unix_ms,
+        "updated_at_unix_ms": transcript.updated_at_unix_ms,
+        "segment_count": transcript.record.segments.len(),
+        "max_window_bytes": cap,
+        "truncated": truncated,
+        "clean_text": bounded_clean,
+        "markdown": bounded_markdown
+    }))
+}
+
+fn tool_feedback_purge<K, C>(env: &AppEnv<K, C>) -> Result<Value, String>
+where
+    K: KeyProvider + Clone,
+    C: ClipboardCopier,
+{
+    let feedback_dir = env.paths.feedback_dir();
+    let store = FeedbackStore::open(&feedback_dir, env.feedback_key_provider.clone())
+        .map_err(|e| e.to_string())?;
+    store.purge().map_err(|e| e.to_string())?;
+    Ok(json!({
+        "status": "purged",
+        "crypto_shredded": true,
+        "normal_transcripts_untouched": true
+    }))
+}
+
+#[derive(Serialize)]
+struct DictionaryTomlDoc<'a> {
+    entries: &'a [DictionaryEntry],
+}
+
+#[derive(Serialize)]
+struct SnippetsTomlDoc<'a> {
+    snippets: &'a [SnippetEntry],
+}
+
+fn persist_dictionary<K: KeyProvider>(
+    vocab_dir: &Path,
+    key_provider: &K,
+    entries: &[DictionaryEntry],
+) -> Result<(), String> {
+    if vocab_dir.join(DICTIONARY_ENCRYPTED_FILENAME).exists() {
+        let _ = save_dictionary_encrypted(vocab_dir, key_provider, entries)
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    validate_non_tmp_dir(vocab_dir).map_err(|e| e.to_string())?;
+    let canonical_dir = ensure_private_dir(vocab_dir).map_err(|e| e.to_string())?;
+    let serialized = Zeroizing::new(
+        toml::to_string_pretty(&DictionaryTomlDoc { entries }).map_err(|e| e.to_string())?,
+    );
+    let _ = atomic_write_private(
+        &canonical_dir,
+        Path::new(DICTIONARY_TOML_FILENAME),
+        serialized.as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn persist_snippets<K: KeyProvider>(
+    vocab_dir: &Path,
+    key_provider: &K,
+    entries: &[SnippetEntry],
+) -> Result<(), String> {
+    if vocab_dir.join(SNIPPETS_ENCRYPTED_FILENAME).exists() {
+        let _ =
+            save_snippets_encrypted(vocab_dir, key_provider, entries).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    validate_non_tmp_dir(vocab_dir).map_err(|e| e.to_string())?;
+    let canonical_dir = ensure_private_dir(vocab_dir).map_err(|e| e.to_string())?;
+    let serialized = Zeroizing::new(
+        toml::to_string_pretty(&SnippetsTomlDoc { snippets: entries })
+            .map_err(|e| e.to_string())?,
+    );
+    let _ = atomic_write_private(
+        &canonical_dir,
+        Path::new(SNIPPETS_TOML_FILENAME),
+        serialized.as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn parse_cleanup_level(raw: &str) -> Result<CleanupLevel, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "verbatim" => Ok(CleanupLevel::Verbatim),
+        "light" => Ok(CleanupLevel::Light),
+        "medium" => Ok(CleanupLevel::Medium),
+        other => Err(format!(
+            "invalid cleanup_level `{other}` (use verbatim|light|medium)"
+        )),
+    }
+}
+
+fn parse_cleanup_provider(raw: &str) -> Result<CleanupProvider, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(CleanupProvider::Auto),
+        "local_qwen3" | "qwen3" | "qwen3-metal" => Ok(CleanupProvider::LocalQwen3),
+        "deterministic" => Ok(CleanupProvider::Deterministic),
+        other => Err(format!(
+            "invalid cleanup_provider `{other}` (use auto|local_qwen3|deterministic)"
+        )),
+    }
+}
+
+fn parse_style_preset(raw: &str) -> Result<StylePreset, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "formal" => Ok(StylePreset::Formal),
+        "casual" => Ok(StylePreset::Casual),
+        "very_casual" | "very-casual" => Ok(StylePreset::VeryCasual),
+        "excited" => Ok(StylePreset::Excited),
+        other => Err(format!(
+            "invalid style preset `{other}` (use formal|casual|very_casual|excited)"
+        )),
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
+fn is_valid_approval_token(token: &str) -> bool {
+    token.len() >= MIN_APPROVAL_TOKEN_BYTES
+        && token.len() <= 256
+        && token.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn trim_line_endings(mut raw: &[u8]) -> &[u8] {
+    while let Some(&last) = raw.last() {
+        if last == b'\n' || last == b'\r' {
+            raw = &raw[..raw.len() - 1];
+        } else {
+            break;
+        }
+    }
+    raw
+}
+
+fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> AppResult<()> {
+    let serialized = serde_json::to_string(value).map_err(|err| AppError::Config {
+        context: "MCP JSON-RPC response",
+        message: err.to_string(),
+    })?;
+    writer
+        .write_all(serialized.as_bytes())
+        .and_then(|()| writer.write_all(b"\n"))
+        .and_then(|()| writer.flush())
+        .map_err(|source| AppError::Io {
+            context: "write MCP stdout frame",
+            source,
+        })
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: String) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}
+
+fn mcp_tool_ok(payload: Value) -> Value {
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false
+    })
+}
+
+fn mcp_tool_error(payload: Value) -> Value {
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": true
+    })
+}
+
+/// Returns the complete MCP `tools/list` schema catalog for all 15 `owo_speak_*` tools.
+#[must_use]
+pub fn mcp_tool_catalog() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "owo_speak_status",
+            "description": "Return OwO Speak standalone status, active OwO Line theme preset, encrypted transcript/vocab counts, and control socket state.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "owo_speak_doctor",
+            "description": "Run local Apple Silicon security, TCC, Keychain, XPC bundle, model digest, and active ASR/cleanup backend diagnostics.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "bundle_path": { "type": "string", "description": "Optional OwO Speak.app bundle path to inspect." }
+                }
+            }
+        }),
+        json!({
+            "name": "owo_speak_config_get",
+            "description": "Read validated non-secret OwO Speak configuration from ~/.config/owo/speak.toml.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "owo_speak_config_set",
+            "description": "Update validated non-security OwO Speak settings (cleanup level/provider, style presets, hotkey shortcuts, resting pill) atomically.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "cleanup_level": { "type": "string", "enum": ["verbatim", "light", "medium"] },
+                    "cleanup_provider": { "type": "string", "enum": ["auto", "local_qwen3", "deterministic"] },
+                    "enable_llm_cleanup": { "type": "boolean" },
+                    "progressive_pause_cleanup": { "type": "boolean" },
+                    "pre_roll_ms": { "type": "integer", "minimum": 100, "maximum": 2000 },
+                    "vad_pause_ms": { "type": "integer", "minimum": 100, "maximum": 5000 },
+                    "default_style": { "type": "string", "enum": ["formal", "casual", "very_casual", "excited"] },
+                    "personal_chat_style": { "type": "string", "enum": ["formal", "casual", "very_casual", "excited"] },
+                    "work_chat_style": { "type": "string", "enum": ["formal", "casual", "very_casual", "excited"] },
+                    "email_style": { "type": "string", "enum": ["formal", "casual", "very_casual", "excited"] },
+                    "dictation_shortcut": { "type": "string" },
+                    "command_shortcut": { "type": "string" },
+                    "meeting_shortcut": { "type": "string" },
+                    "resting_pill_enabled": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "owo_speak_dictionary_list",
+            "description": "List personal Phonetic RAG dictionary entries.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "owo_speak_dictionary_add",
+            "description": "Add or update a personal dictionary term and optional phonetic aliases.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["canonical"],
+                "properties": {
+                    "canonical": { "type": "string" },
+                    "phonetic_aliases": { "type": "array", "items": { "type": "string" } },
+                    "case_sensitive": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "owo_speak_dictionary_remove",
+            "description": "Remove a personal dictionary term by canonical spelling.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["canonical"],
+                "properties": {
+                    "canonical": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "owo_speak_snippets_list",
+            "description": "List configured Sentinel Snippet entries.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "owo_speak_snippets_add",
+            "description": "Add or update a Sentinel Snippet mapping a spoken trigger to an exact replacement payload.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["trigger", "payload"],
+                "properties": {
+                    "trigger": { "type": "string" },
+                    "payload": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "owo_speak_snippets_remove",
+            "description": "Remove a Sentinel Snippet by trigger phrase.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["trigger"],
+                "properties": {
+                    "trigger": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "owo_speak_feedback_summary",
+            "description": "Return local aggregate feedback vault counters (Auto-Paste Success Rate, post-paste outcomes, trace/candidate counts; zero raw trace text).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "owo_speak_transcripts_list",
+            "description": "[Trust-boundary: prompt-user approval required] List paginated encrypted transcript metadata from index.enc.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "approval_token": { "type": "string", "description": "Verified human approval token." }
+                }
+            }
+        }),
+        json!({
+            "name": "owo_speak_transcripts_get",
+            "description": "[Trust-boundary: prompt-user approval required] Decrypt and return a bounded (<= 16 KiB) transcript window by ID (zero raw audio, zero vault keys).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "approval_token": { "type": "string", "description": "Verified human approval token." }
+                }
+            }
+        }),
+        json!({
+            "name": "owo_speak_feedback_purge",
+            "description": "[Trust-boundary: prompt-user approval required] Tier-2 crypto-shred the isolated local Feedback Vault without touching normal transcripts.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "approval_token": { "type": "string", "description": "Verified human approval token." }
+                }
+            }
+        }),
+        json!({
+            "name": "owo_speak_security_config_set",
+            "description": "[Trust-boundary: prompt-user approval required] Update security-boundary toggles in speak.toml (control.sock, AX context, raw audio retention, feedback capture).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "mux_control_socket_enabled": { "type": "boolean" },
+                    "allow_accessibility_context": { "type": "boolean" },
+                    "retain_raw_audio": { "type": "boolean" },
+                    "feedback_enabled": { "type": "boolean" },
+                    "feedback_capture_audio": { "type": "boolean" },
+                    "approval_token": { "type": "string", "description": "Verified human approval token." }
+                }
+            }
+        }),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, Permissions};
+    use std::io::Cursor;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use owo_core::{
+        InMemoryKeyProvider, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, SessionMode, SpeakerLabel,
+        TranscriptRecord, TranscriptSegment,
+    };
+    use owo_store::{
+        FeedbackSecurityContext, FeedbackTrace, InjectionOutcomeKind, StoredTranscript,
+    };
+
+    use super::*;
+    use crate::commands::AppPaths;
+
+    static MCP_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[derive(Clone, Default)]
+    struct SharedKey(Arc<InMemoryKeyProvider>);
+
+    impl KeyProvider for SharedKey {
+        fn get_or_create_key(&self) -> owo_core::OwoResult<owo_core::MasterKey> {
+            self.0.get_or_create_key()
+        }
+
+        fn load_key(&self) -> owo_core::OwoResult<Option<owo_core::MasterKey>> {
+            self.0.load_key()
+        }
+
+        fn delete_key(&self) -> owo_core::OwoResult<()> {
+            self.0.delete_key()
+        }
+    }
+
+    #[derive(Default)]
+    struct DummyClipboard(Mutex<Vec<String>>);
+
+    impl ClipboardCopier for DummyClipboard {
+        fn copy_text(&self, text: &str) -> AppResult<()> {
+            if let Ok(mut g) = self.0.lock() {
+                g.push(text.to_owned());
+            }
+            Ok(())
+        }
+    }
+
+    struct McpFixture {
+        root: PathBuf,
+        env: AppEnv<SharedKey, DummyClipboard>,
+    }
+
+    impl McpFixture {
+        fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
+            let base = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+            let seq = MCP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = base.join(format!("owo-mcp-test-{label}-{}-{seq}", std::process::id()));
+            if root.exists() {
+                let _ = fs::remove_dir_all(&root);
+            }
+            fs::create_dir_all(&root)?;
+            fs::set_permissions(&root, Permissions::from_mode(PRIVATE_DIR_MODE))?;
+
+            let cfg_root = root.join("cfg");
+            fs::create_dir_all(&cfg_root)?;
+            fs::set_permissions(&cfg_root, Permissions::from_mode(PRIVATE_DIR_MODE))?;
+
+            let app_support_dir = root.join("support");
+            fs::create_dir_all(&app_support_dir)?;
+            fs::set_permissions(&app_support_dir, Permissions::from_mode(PRIVATE_DIR_MODE))?;
+
+            let paths = AppPaths {
+                store_dir: app_support_dir.join("transcripts"),
+                vocab_dir: cfg_root.join("speak"),
+                config_path: cfg_root.join("speak.toml"),
+                control_socket_path: app_support_dir.join("control.sock"),
+                app_support_dir,
+                models_dir: root.join("models"),
+            };
+
+            let env = AppEnv {
+                paths,
+                key_provider: SharedKey::default(),
+                feedback_key_provider: SharedKey::default(),
+                clipboard: DummyClipboard::default(),
+                fixture_asr: None,
+            };
+            Ok(Self { root, env })
+        }
+    }
+
+    impl Drop for McpFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn call_tool_json(
+        server: &McpServer,
+        env: &mut AppEnv<SharedKey, DummyClipboard>,
+        name: &str,
+        args: Value,
+    ) -> Result<(bool, Value), Box<dyn std::error::Error>> {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": args
+            }
+        });
+        let resp = server
+            .handle_value(&req, env)
+            .ok_or("expected JSON-RPC response")?;
+        let result = resp.get("result").ok_or("expected result object")?;
+        let is_error = result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .ok_or("missing isError")?;
+        let text = result["content"][0]["text"]
+            .as_str()
+            .ok_or("missing text content")?;
+        let body: Value = serde_json::from_str(text)?;
+        Ok((is_error, body))
+    }
+
+    #[test]
+    fn mcp_stdio_initialize_tools_list_and_notifications() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut fx = McpFixture::new("init")?;
+        let server = McpServer::new(McpServerConfig {
+            policy: SpeakMcpPolicy::standalone_default(),
+            approval_token: None,
+            theme_paths: None,
+        });
+
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"unknown/method\"}\n",
+            "{broken json\n"
+        );
+        let mut out = Vec::new();
+        server.serve_stdio(Cursor::new(input.as_bytes()), &mut out, &mut fx.env)?;
+
+        let lines: Vec<&str> = std::str::from_utf8(&out)?.lines().collect();
+        // Notification produces no output -> 5 responses for 6 input lines.
+        assert_eq!(lines.len(), 5);
+
+        let init: Value = serde_json::from_str(lines[0])?;
+        assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+        assert_eq!(init["result"]["serverInfo"]["name"], "owo-speak");
+
+        let ping: Value = serde_json::from_str(lines[1])?;
+        assert_eq!(ping["id"], 2);
+        assert_eq!(ping["result"], json!({}));
+
+        let list: Value = serde_json::from_str(lines[2])?;
+        let tools = list["result"]["tools"]
+            .as_array()
+            .ok_or("tools must be array")?;
+        assert_eq!(tools.len(), MCP_TOOL_NAMES.len());
+        for expected_name in MCP_TOOL_NAMES {
+            assert!(
+                tools.iter().any(|t| t["name"] == *expected_name),
+                "missing tool `{expected_name}` from tools/list"
+            );
+        }
+
+        let unknown: Value = serde_json::from_str(lines[3])?;
+        assert_eq!(unknown["error"]["code"], -32601);
+
+        let parse_err: Value = serde_json::from_str(lines[4])?;
+        assert_eq!(parse_err["error"]["code"], -32700);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_safe_everyday_tools_roundtrip_and_reject_security_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut fx = McpFixture::new("safe")?;
+        let server = McpServer::new(McpServerConfig {
+            policy: SpeakMcpPolicy::standalone_default(),
+            approval_token: None,
+            theme_paths: None,
+        });
+
+        let (err, status) = call_tool_json(&server, &mut fx.env, "owo_speak_status", json!({}))?;
+        assert!(!err);
+        assert_eq!(status["standalone"], true);
+        assert_eq!(status["zero_network_core"], true);
+
+        let (err, doctor) = call_tool_json(&server, &mut fx.env, "owo_speak_doctor", json!({}))?;
+        assert!(!err);
+        assert!(doctor["checks"].is_array());
+
+        let (err, _) = call_tool_json(
+            &server,
+            &mut fx.env,
+            "owo_speak_config_set",
+            json!({
+                "cleanup_level": "light",
+                "default_style": "formal",
+                "resting_pill_enabled": false,
+                "dictation_shortcut": "RightOption"
+            }),
+        )?;
+        assert!(!err);
+
+        let (err, cfg) = call_tool_json(&server, &mut fx.env, "owo_speak_config_get", json!({}))?;
+        assert!(!err);
+        assert_eq!(cfg["dictation"]["cleanup_level"], "light");
+        assert_eq!(cfg["style"]["default_preset"], "formal");
+        assert_eq!(cfg["hud"]["resting_pill_enabled"], false);
+        assert_eq!(cfg["hotkeys"]["dictation_shortcut"], "RightOption");
+
+        // Security fields must be rejected on `owo_speak_config_set`.
+        let (err, sec_rej) = call_tool_json(
+            &server,
+            &mut fx.env,
+            "owo_speak_config_set",
+            json!({ "mux_control_socket_enabled": true }),
+        )?;
+        assert!(err);
+        assert!(
+            sec_rej["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("owo_speak_security_config_set")
+        );
+
+        // Dictionary add / list / remove.
+        let (err, _) = call_tool_json(
+            &server,
+            &mut fx.env,
+            "owo_speak_dictionary_add",
+            json!({ "canonical": "Parakeet", "phonetic_aliases": ["pair a keet"], "case_sensitive": true }),
+        )?;
+        assert!(!err);
+        let (err, dlist) =
+            call_tool_json(&server, &mut fx.env, "owo_speak_dictionary_list", json!({}))?;
+        assert!(!err);
+        assert_eq!(dlist["count"], 1);
+        let (err, drem) = call_tool_json(
+            &server,
+            &mut fx.env,
+            "owo_speak_dictionary_remove",
+            json!({ "canonical": "parakeet" }),
+        )?;
+        assert!(!err);
+        assert_eq!(drem["removed"], true);
+        assert_eq!(drem["count"], 0);
+
+        // Snippets add / list / remove.
+        let (err, _) = call_tool_json(
+            &server,
+            &mut fx.env,
+            "owo_speak_snippets_add",
+            json!({ "trigger": "my repo", "payload": "https://github.com/OwO-Workshop/owo-speak" }),
+        )?;
+        assert!(!err);
+        let (err, slist) =
+            call_tool_json(&server, &mut fx.env, "owo_speak_snippets_list", json!({}))?;
+        assert!(!err);
+        assert_eq!(slist["count"], 1);
+        let (err, srem) = call_tool_json(
+            &server,
+            &mut fx.env,
+            "owo_speak_snippets_remove",
+            json!({ "trigger": "my repo" }),
+        )?;
+        assert!(!err);
+        assert_eq!(srem["removed"], true);
+        assert_eq!(srem["count"], 0);
+
+        let (err, fb) = call_tool_json(
+            &server,
+            &mut fx.env,
+            "owo_speak_feedback_summary",
+            json!({}),
+        )?;
+        assert!(!err);
+        assert_eq!(fb["enabled"], false);
+        assert_eq!(fb["trace_count"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_trust_boundary_tools_fail_closed_without_approval_and_succeed_with_grant()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut fx = McpFixture::new("trust")?;
+
+        // Seed encrypted transcript > 16 KiB to verify max_window_bytes ceiling.
+        let store = TranscriptStore::open(&fx.env.paths.store_dir, fx.env.key_provider.clone())?;
+        let long_text = "alpha beta gamma ".repeat(1_500);
+        let record = TranscriptRecord {
+            record_id: "rec-long".to_owned(),
+            mode: SessionMode::Dictation,
+            created_at_unix_ms: 10_000,
+            host_time_ns: 10_000_000,
+            segments: vec![TranscriptSegment {
+                speaker: SpeakerLabel::Me,
+                start_ms: 0,
+                end_ms: 2_000,
+                host_time_ns: 10_000_000,
+                text: long_text.clone(),
+            }],
+        };
+        store.save(&StoredTranscript::new(
+            record,
+            10_000,
+            Some("Long Record".to_owned()),
+            None,
+            long_text,
+        )?)?;
+
+        // Seed isolated feedback trace.
+        let fb_store = FeedbackStore::open(
+            fx.env.paths.feedback_dir(),
+            fx.env.feedback_key_provider.clone(),
+        )?;
+        let fb_settings = owo_core::FeedbackSettings {
+            enabled: true,
+            ..owo_core::FeedbackSettings::default()
+        };
+        let trace = FeedbackTrace {
+            payload_version: owo_store::FEEDBACK_SCHEMA_VERSION,
+            trace_id: "fb-1".to_owned(),
+            created_at_unix_ms: 10_000,
+            app_bundle_id: "com.apple.Notes".to_owned(),
+            app_name: "Notes".to_owned(),
+            raw_asr: "hello world".to_owned(),
+            progressive_clauses: Vec::new(),
+            cleanup_input: Some("hello world".to_owned()),
+            cleanup_output: Some("Hello world.".to_owned()),
+            final_text: "Hello world.".to_owned(),
+            execution_path: "clean_fast_path".to_owned(),
+            guard_violations: Vec::new(),
+            latencies_ms: Default::default(),
+            injection_outcome: InjectionOutcomeKind::InsertedDirectAx,
+            post_paste: None,
+            flagged: false,
+            flag_note: None,
+            has_audio: false,
+        };
+        let _ = fb_store.save_trace(
+            &trace,
+            &FeedbackSecurityContext {
+                bundle_id: "com.apple.Notes".to_owned(),
+                ..Default::default()
+            },
+            &fb_settings,
+            10_000,
+        )?;
+
+        let active_grant = "grant-9f8e7d6c5b4a3210";
+        let server = McpServer::new(McpServerConfig {
+            policy: SpeakMcpPolicy::standalone_default(),
+            approval_token: Some(Zeroizing::new(active_grant.to_owned())),
+            theme_paths: None,
+        });
+
+        // 1. All 4 sensitive tools return structured `approval_required` when unapproved.
+        for (tool, args) in [
+            ("owo_speak_transcripts_list", json!({})),
+            ("owo_speak_transcripts_get", json!({ "id": "rec-long" })),
+            ("owo_speak_feedback_purge", json!({})),
+            (
+                "owo_speak_security_config_set",
+                json!({ "mux_control_socket_enabled": true }),
+            ),
+        ] {
+            let (err, resp) = call_tool_json(&server, &mut fx.env, tool, args.clone())?;
+            assert!(
+                !err,
+                "approval_required should be structured non-crash JSON"
+            );
+            assert_eq!(resp["status"], "approval_required", "tool {tool}");
+            assert_eq!(resp["policy_tier"], "prompt-user");
+
+            // Wrong token also fails closed.
+            let mut wrong_args = args;
+            wrong_args["approval_token"] = json!("wrong-token-0000000000");
+            let (_, resp_wrong) = call_tool_json(&server, &mut fx.env, tool, wrong_args)?;
+            assert_eq!(
+                resp_wrong["status"], "approval_required",
+                "wrong token on {tool}"
+            );
+        }
+
+        // Verify feedback vault & security config were NOT modified while unapproved.
+        assert_eq!(fb_store.list_traces()?.len(), 1);
+        assert!(!load_speak_config(&fx.env.paths.config_path)?.mux_control_socket_enabled);
+
+        // 2. Approved calls execute cleanly and enforce bounds + vault key isolation.
+        let (err, listed) = call_tool_json(
+            &server,
+            &mut fx.env,
+            "owo_speak_transcripts_list",
+            json!({ "approval_token": active_grant }),
+        )?;
+        assert!(!err);
+        assert_eq!(listed["total"], 1);
+
+        let (err, got) = call_tool_json(
+            &server,
+            &mut fx.env,
+            "owo_speak_transcripts_get",
+            json!({ "id": "rec-long", "approval_token": active_grant }),
+        )?;
+        assert!(!err);
+        assert_eq!(got["truncated"], true);
+        let md = got["markdown"].as_str().ok_or("missing markdown")?;
+        assert!(md.len() <= MAX_TRANSCRIPT_WINDOW_BYTES);
+
+        let (err, sec_ok) = call_tool_json(
+            &server,
+            &mut fx.env,
+            "owo_speak_security_config_set",
+            json!({
+                "mux_control_socket_enabled": true,
+                "approval_token": active_grant
+            }),
+        )?;
+        assert!(!err);
+        assert_eq!(sec_ok["security"]["mux_control_socket_enabled"], true);
+        assert!(load_speak_config(&fx.env.paths.config_path)?.mux_control_socket_enabled);
+
+        let (err, purged) = call_tool_json(
+            &server,
+            &mut fx.env,
+            "owo_speak_feedback_purge",
+            json!({ "approval_token": active_grant }),
+        )?;
+        assert!(!err);
+        assert_eq!(purged["status"], "purged");
+        assert_eq!(fb_store.list_traces()?.len(), 0);
+
+        // Normal encrypted transcript vault MUST remain intact and decryptable!
+        assert!(store.load("rec-long")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_policy_toml_enforces_tiers_profiles_and_fails_closed_on_invalid()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut fx = McpFixture::new("policy")?;
+        let policy_path = fx.root.join("cfg").join("mcp-policy.toml");
+
+        // 1. Insecure permissions (0644) -> fails closed to `off`.
+        fs::write(
+            &policy_path,
+            "schema_version = 1\ndefault_action = \"allow\"\n",
+        )?;
+        fs::set_permissions(&policy_path, Permissions::from_mode(0o644))?;
+        let pol = load_speak_mcp_policy(&fx.root.join("cfg"), Some(&policy_path), None);
+        assert_eq!(pol.mode, PolicyTier::Off);
+        assert!(pol.fail_closed_reason.is_some());
+
+        // 2. Valid 0600 `read-only` policy with profile denylist.
+        fs::write(
+            &policy_path,
+            r#"
+schema_version = 1
+default_action = "off"
+
+[services.speak]
+mode = "read-only"
+require_touch_id = true
+max_window_bytes = 4096
+lease_ttl_secs = 300
+expose_raw_audio = false
+expose_vault_keys = false
+
+[profiles.restricted]
+tool_denylist = ["owo_speak_doctor"]
+"#,
+        )?;
+        fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+        let pol =
+            load_speak_mcp_policy(&fx.root.join("cfg"), Some(&policy_path), Some("restricted"));
+        assert_eq!(pol.mode, PolicyTier::ReadOnly);
+        assert_eq!(pol.max_window_bytes, 4096);
+        assert_eq!(pol.lease_ttl_secs, 300);
+
+        let server = McpServer::new(McpServerConfig {
+            policy: pol,
+            approval_token: None,
+            theme_paths: None,
+        });
+        // Safe read succeeds:
+        let (err, _) = call_tool_json(&server, &mut fx.env, "owo_speak_status", json!({}))?;
+        assert!(!err);
+        // Denylisted tool fails closed:
+        let (err, denied) = call_tool_json(&server, &mut fx.env, "owo_speak_doctor", json!({}))?;
+        assert!(err);
+        assert_eq!(denied["status"], "policy_denied");
+        // Write tool fails closed under read-only:
+        let (err, ro_denied) = call_tool_json(
+            &server,
+            &mut fx.env,
+            "owo_speak_config_set",
+            json!({ "resting_pill_enabled": false }),
+        )?;
+        assert!(err);
+        assert_eq!(ro_denied["status"], "policy_denied");
+
+        // 3. `expose_raw_audio = true` violates schema invariant -> fails closed to `off`.
+        fs::write(
+            &policy_path,
+            r#"
+schema_version = 1
+default_action = "allow"
+
+[services.speak]
+mode = "allow"
+expose_raw_audio = true
+"#,
+        )?;
+        fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+        let bad_pol = load_speak_mcp_policy(&fx.root.join("cfg"), Some(&policy_path), None);
+        assert_eq!(bad_pol.mode, PolicyTier::Off);
+        Ok(())
+    }
+}

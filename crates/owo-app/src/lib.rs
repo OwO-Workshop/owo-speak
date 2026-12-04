@@ -13,10 +13,14 @@ pub mod error;
 pub mod feedback_cli;
 /// Live persistent AppKit `NSApplication` desktop runloop and coordinator for `OwO Speak.app`.
 pub mod live_app;
+/// Zero-network local MCP server (`owo-speak mcp`, JSON-RPC 2.0 over stdio).
+pub mod mcp;
 /// Native dark AppKit Live Transcripts & Status window for `OwO Speak.app`.
 pub mod transcript_window;
 /// Thin non-sandboxed, zero-network macOS GUI host (`owo-ui`).
 pub mod ui_host;
+/// Zero-network offline single-file HTML WebView exporter (`owo-speak ui-export`).
+pub mod ui_webview;
 /// Bounded RIFF/WAVE reader & writer for headless audio dictation and meeting fixtures.
 pub mod wav;
 
@@ -47,6 +51,12 @@ pub use live_app::{
     probe_live_asr_backend, resolve_no_selection_command_target, run_live_desktop_app,
     should_register_flag_hotkey, should_use_progressive_tail_finalize,
 };
+pub use mcp::{
+    MAX_LEASE_TTL_SECS, MAX_MCP_FRAME_BYTES, MAX_TRANSCRIPT_WINDOW_BYTES, MCP_APPROVAL_TOKEN_ENV,
+    MCP_PROTOCOL_VERSION, MCP_TOOL_NAMES, MIN_APPROVAL_TOKEN_BYTES, MIN_LEASE_TTL_SECS,
+    MIN_TRANSCRIPT_WINDOW_BYTES, McpServer, McpServerConfig, PolicyTier, SpeakMcpPolicy,
+    load_speak_mcp_policy, mcp_tool_catalog,
+};
 pub use transcript_window::{
     MAX_FEED_ENTRIES, TranscriptEntry, TranscriptFeedModel, TranscriptWindow,
     TranscriptWindowAction, ready_delivery_line, trigger_display_label,
@@ -54,5 +64,9 @@ pub use transcript_window::{
 pub use ui_host::{
     UiHostConfig, UiHostController, UiSmokeReport, parse_trigger_key, resolve_trigger_from_env,
     resolve_trigger_with_override,
+};
+pub use ui_webview::{
+    EMBEDDED_OWO_UI_CSS, EMBEDDED_OWO_UI_JS, EMBEDDED_THEMES_CSS, EMBEDDED_TOKENS_CSS,
+    SpeakWebViewSnapshot, render_speak_webview_html,
 };
 pub use wav::{DecodedWav, MAX_WAV_BYTES, decode_wav_bytes, encode_wav_pcm16, read_wav_mono_f32};

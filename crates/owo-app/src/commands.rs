@@ -287,6 +287,11 @@ where
         }
         CliCommand::Models { subcommand } => Ok(render_models_guidance(subcommand.as_deref())),
         CliCommand::ControlSocketServe => run_control_socket_serve(env),
+        CliCommand::Mcp {
+            policy_path,
+            profile,
+        } => run_mcp_stdio(env, policy_path.as_deref(), profile.as_deref()),
+        CliCommand::UiExport { out_path, theme } => run_ui_export(env, out_path, theme.as_deref()),
     }
 }
 
@@ -316,6 +321,58 @@ pub fn save_speak_config(config_path: &Path, config: &SpeakConfig) -> AppResult<
         serialized.as_bytes(),
     )?;
     Ok(written)
+}
+
+fn run_mcp_stdio<K, C>(
+    env: &mut AppEnv<K, C>,
+    policy_path: Option<&Path>,
+    profile: Option<&str>,
+) -> AppResult<String>
+where
+    K: KeyProvider + Clone + Send + Sync + 'static,
+    C: ClipboardCopier,
+{
+    let cfg = crate::mcp::McpServerConfig::from_env(&env.paths.config_path, policy_path, profile);
+    let server = crate::mcp::McpServer::new(cfg);
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    server.serve_stdio(stdin.lock(), stdout.lock(), env)?;
+    Ok(String::new())
+}
+
+fn run_ui_export<K, C>(
+    env: &AppEnv<K, C>,
+    out_path: Option<PathBuf>,
+    theme: Option<&str>,
+) -> AppResult<String>
+where
+    K: KeyProvider + Clone,
+    C: ClipboardCopier,
+{
+    let snapshot = crate::ui_webview::SpeakWebViewSnapshot::collect(env, theme, None)?;
+    let html = crate::ui_webview::render_speak_webview_html(&snapshot);
+    match out_path {
+        None => Ok(html),
+        Some(dest_file) => {
+            let parent = dest_file.parent().ok_or_else(|| AppError::CliUsage {
+                message: format!("invalid ui-export path `{}`", dest_file.display()),
+            })?;
+            let filename = dest_file.file_name().ok_or_else(|| AppError::CliUsage {
+                message: format!(
+                    "ui-export path `{}` must include a filename",
+                    dest_file.display()
+                ),
+            })?;
+            validate_non_tmp_dir(parent)?;
+            let canonical_dir = ensure_private_dir(parent)?;
+            let written =
+                atomic_write_private(&canonical_dir, Path::new(filename), html.as_bytes())?;
+            Ok(format!(
+                "Exported zero-network OwO Speak WebView to {} (0600)\n",
+                written.display()
+            ))
+        }
+    }
 }
 
 fn run_control_socket_serve<K, C>(env: &AppEnv<K, C>) -> AppResult<String>
