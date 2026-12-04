@@ -605,12 +605,33 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
         WorkerEvent::DictationCommitted {
             session_id: 1,
             record_id: Some("dictation-42".to_owned()),
+            clean_text: "Hello from OwO Speak.".to_owned(),
+            delivery: "Pasted at cursor + copied to clipboard".to_owned(),
         },
         3_700_000_000,
     );
     assert!(done_cmds.contains(&DesktopCommand::SyncUi));
     assert_eq!(coord.hud_state(), HudState::Committed);
     assert_eq!(coord.last_transcript_id(), Some("dictation-42"));
+    assert_eq!(
+        coord.feed_model().latest_text(),
+        Some("Hello from OwO Speak.")
+    );
+    assert!(
+        coord
+            .feed_model()
+            .render_feed_text()
+            .contains("Hello from OwO Speak.")
+    );
+    assert_eq!(
+        coord.on_menu_action(MenuBarAction::ShowTranscriptsWindow, 3_800_000_000),
+        vec![DesktopCommand::ShowTranscriptsWindow]
+    );
+    let copy_cmds =
+        coord.on_window_action(owo_app::TranscriptWindowAction::CopyLatest, 3_850_000_000);
+    assert!(copy_cmds.contains(&DesktopCommand::CopyTextNow(
+        "Hello from OwO Speak.".to_owned()
+    )));
 
     // Verify Fn trigger config still operates identically when OWO_SPEAK_TRIGGER=fn is selected.
     let fn_cfg = UiHostConfig {

@@ -11,6 +11,8 @@ pub mod commands;
 pub mod error;
 /// Live persistent AppKit `NSApplication` desktop runloop and coordinator for `OwO Speak.app`.
 pub mod live_app;
+/// Native dark AppKit Live Transcripts & Status window for `OwO Speak.app`.
+pub mod transcript_window;
 /// Thin non-sandboxed, zero-network macOS GUI host (`owo-ui`).
 pub mod ui_host;
 /// Bounded RIFF/WAVE reader & writer for headless audio dictation and meeting fixtures.
@@ -26,6 +28,10 @@ pub use error::{AppError, AppResult};
 pub use live_app::{
     DesktopCommand, FocusMismatchRecovery, LiveAsrFlavor, LiveDesktopCoordinator, WorkerEvent,
     classify_focus_mismatch, discover_models_dir, open_live_asr_backend, run_live_desktop_app,
+};
+pub use transcript_window::{
+    MAX_FEED_ENTRIES, TranscriptEntry, TranscriptFeedModel, TranscriptWindow,
+    TranscriptWindowAction,
 };
 pub use ui_host::{
     UiHostConfig, UiHostController, UiSmokeReport, parse_trigger_key, resolve_trigger_from_env,
