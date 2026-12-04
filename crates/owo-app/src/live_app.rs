@@ -35,16 +35,16 @@ use owo_core::{AppContext, KeychainKeyProvider, ToneProfile, disable_core_dumps}
 use owo_core_xpc::{CoreEngine, CoreRequest, CoreResponse, CoreTransport, InProcessCoreTransport};
 use owo_llm::DeterministicCleanupBackend;
 use owo_macos::{
-    AccessibilityStatus, AudioCaptureTccStatus, ContextExtractError, ContextExtractor,
-    ContextExtractorConfig, ContextWorker, DictationDisplayState, EventTapHandle, ExtractedContext,
-    FocusMismatch, FocusProbeBackend, FocusSnapshot, HotkeyAction, HotkeyStateMachine,
-    HotkeySummary, HudAction, HudEvent, HudState, HudStateMachine, InjectionConfig,
-    InjectionResult, MenuBarAction, MenuBarPaths, MenuBarState, MetalWaveformRenderer,
-    MicrophoneTccStatus, NativeMenuBarController, OwOPillWindow, PasteboardBackend, RawTapEvent,
-    RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend,
-    RealPasteboardBackend, Rect, ScreenGeometry, SharedMeterBuffer, SystemSettingsPane,
-    TccPermissionsState, TextInjector, ThreadSleeper, TransientMarkers, TriggerKey,
-    accessibility_status, active_screen_geometry, check_fn_conflict,
+    AccessibilityStatus, AudioCaptureTccStatus, CarbonHotKeyHandle, ContextExtractError,
+    ContextExtractor, ContextExtractorConfig, ContextWorker, DictationDisplayState, EventTapHandle,
+    ExtractedContext, FocusMismatch, FocusProbeBackend, FocusSnapshot, HotkeyAction,
+    HotkeyStateMachine, HotkeySummary, HudAction, HudEvent, HudState, HudStateMachine,
+    InjectionConfig, InjectionResult, MenuBarAction, MenuBarPaths, MenuBarState,
+    MetalWaveformRenderer, MicrophoneTccStatus, NativeMenuBarController, OwOPillWindow,
+    PasteboardBackend, RawTapEvent, RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend,
+    RealKeyEventBackend, RealPasteboardBackend, Rect, ScreenGeometry, SharedMeterBuffer,
+    SystemSettingsPane, TccPermissionsState, TextInjector, ThreadSleeper, TransientMarkers,
+    TriggerKey, accessibility_status, active_screen_geometry, check_fn_conflict,
     configure_accessory_activation_policy, open_system_settings_pane,
 };
 use owo_meeting::{
@@ -1503,6 +1503,7 @@ fn export_transcript_markdown(paths: &AppPaths, record_id: &str) -> AppResult<Pa
 
 struct LiveLoopState {
     coordinator: LiveDesktopCoordinator,
+    carbon_hotkey: Option<CarbonHotKeyHandle>,
     event_tap: Option<EventTapHandle>,
     hud_rx: mpsc::Receiver<HudAction>,
     menu_rx: mpsc::Receiver<MenuBarAction>,
@@ -1544,6 +1545,11 @@ define_class!(
             let now_ns = monotonic_uptime_ns();
             let mut commands: Vec<DesktopCommand> = Vec::new();
 
+            if let Some(hotkey) = state.carbon_hotkey.as_mut() {
+                while let Some(ev) = hotkey.try_recv() {
+                    commands.extend(state.coordinator.on_tap_event(ev));
+                }
+            }
             if let Some(tap) = state.event_tap.as_mut() {
                 while let Some(ev) = tap.try_recv() {
                     commands.extend(state.coordinator.on_tap_event(ev));
@@ -1605,7 +1611,12 @@ define_class!(
                     DesktopCommand::RetryEventTap => {
                         let ax = accessibility_status();
                         if ax == AccessibilityStatus::Trusted {
-                            match EventTapHandle::start_for_trigger(state.coordinator.trigger_key()) {
+                            let tap_trigger = if state.carbon_hotkey.is_some() {
+                                TriggerKey::Fn
+                            } else {
+                                state.coordinator.trigger_key()
+                            };
+                            match EventTapHandle::start_for_trigger(tap_trigger) {
                                 Ok(handle) => {
                                     state.event_tap = Some(handle);
                                     if state
@@ -1674,6 +1685,9 @@ define_class!(
 
             if should_quit {
                 state.shutting_down.store(true, Ordering::Relaxed);
+                if let Some(hotkey) = state.carbon_hotkey.as_mut() {
+                    hotkey.stop();
+                }
                 if let Some(tap) = state.event_tap.as_mut() {
                     tap.stop();
                 }
@@ -1715,19 +1729,38 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         control_socket_path: paths.control_socket_path.clone(),
     };
 
-    let (event_tap, tap_armed, ax_status) =
-        match EventTapHandle::start_for_trigger(config.hotkey.trigger) {
-            Ok(handle) => (Some(handle), true, AccessibilityStatus::Trusted),
-            Err(_) => {
-                let status = accessibility_status();
-                let reported = if status == AccessibilityStatus::Trusted {
-                    AccessibilityStatus::TapUnavailable
-                } else {
-                    status
-                };
-                (None, false, reported)
+    let carbon_hotkey = if config.hotkey.trigger == TriggerKey::CommandO {
+        match CarbonHotKeyHandle::register_cmd_o(mtm) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                eprintln!("owo-ui: Carbon Cmd+O hotkey registration failed: {err}");
+                None
             }
-        };
+        }
+    } else {
+        None
+    };
+
+    // When Carbon handles Cmd+O directly, keep CGEventTap in non-Cmd+O mode so Escape cancel
+    // works without duplicate Cmd+O events.
+    let tap_trigger = if carbon_hotkey.is_some() {
+        TriggerKey::Fn
+    } else {
+        config.hotkey.trigger
+    };
+
+    let (event_tap, tap_armed, ax_status) = match EventTapHandle::start_for_trigger(tap_trigger) {
+        Ok(handle) => (Some(handle), true, AccessibilityStatus::Trusted),
+        Err(_) => {
+            let status = accessibility_status();
+            let reported = if status == AccessibilityStatus::Trusted {
+                AccessibilityStatus::TapUnavailable
+            } else {
+                status
+            };
+            (None, false, reported)
+        }
+    };
 
     let coordinator = LiveDesktopCoordinator::new(
         &config,
@@ -1785,6 +1818,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     let tick_target = LiveTickTarget::new(
         LiveLoopState {
             coordinator,
+            carbon_hotkey,
             event_tap,
             hud_rx,
             menu_rx,

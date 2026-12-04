@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
+use objc2::MainThreadMarker;
 use objc2_application_services::AXIsProcessTrusted;
 use objc2_core_foundation::{
     CFMachPort, CFNumber, CFPreferencesCopyAppValue, CFRetained, CFRunLoop, CFString,
@@ -404,4 +405,235 @@ fn monotonic_uptime_ns() -> u64 {
     // SAFETY: `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` is an async-signal-safe Darwin libSystem
     // call returning monotonic uptime nanoseconds in the `mach_absolute_time()` domain.
     unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) }
+}
+
+/// Carbon HIToolbox `kEventClassKeyboard` (`'keyb'`).
+const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
+/// Carbon HIToolbox `kEventHotKeyPressed` (`5`).
+const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
+/// Carbon HIToolbox `kEventHotKeyReleased` (`6`).
+const K_EVENT_HOT_KEY_RELEASED: u32 = 6;
+/// Carbon HIToolbox `cmdKey` modifier bit (`1 << 8 = 256`).
+const K_CARBON_CMD_KEY: u32 = 1 << 8;
+/// FourCC signature identifying OwO Speak Carbon hotkeys (`'owos'`).
+const OWO_HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"owos");
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EventTypeSpec {
+    event_class: u32,
+    event_kind: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EventHotKeyID {
+    signature: u32,
+    id: u32,
+}
+
+type EventHandlerUPP = unsafe extern "C-unwind" fn(
+    next_handler: *mut c_void,
+    event: *mut c_void,
+    user_data: *mut c_void,
+) -> i32;
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn GetApplicationEventTarget() -> *mut c_void;
+    fn InstallEventHandler(
+        target: *mut c_void,
+        handler: EventHandlerUPP,
+        num_types: u32,
+        list: *const EventTypeSpec,
+        user_data: *mut c_void,
+        out_ref: *mut *mut c_void,
+    ) -> i32;
+    fn RemoveEventHandler(handler_ref: *mut c_void) -> i32;
+    fn GetEventKind(event: *mut c_void) -> u32;
+    fn RegisterEventHotKey(
+        hot_key_code: u32,
+        hot_key_modifiers: u32,
+        hot_key_id: EventHotKeyID,
+        target: *mut c_void,
+        options: u32,
+        out_ref: *mut *mut c_void,
+    ) -> i32;
+    fn UnregisterEventHotKey(hot_key_ref: *mut c_void) -> i32;
+}
+
+struct CarbonHotKeyContext {
+    producer: Producer<RawTapEvent>,
+    keycode: u16,
+    flags: ModifierFlags,
+}
+
+unsafe extern "C-unwind" fn carbon_hotkey_handler(
+    _next_handler: *mut c_void,
+    event: *mut c_void,
+    user_data: *mut c_void,
+) -> i32 {
+    if event.is_null() || user_data.is_null() {
+        return 0;
+    }
+    // SAFETY: `user_data` points to the pinned `Box<CarbonHotKeyContext>` owned by
+    // `CarbonHotKeyHandle`, which removes this handler before dropping the box.
+    let ctx = unsafe { &mut *(user_data.cast::<CarbonHotKeyContext>()) };
+    // SAFETY: `event` is a valid non-null `EventRef` provided by HIToolbox for this callback.
+    let kind = unsafe { GetEventKind(event) };
+    let timestamp_ns = monotonic_uptime_ns();
+    let raw_event = match kind {
+        K_EVENT_HOT_KEY_PRESSED => Some(RawTapEvent::KeyDown {
+            timestamp_ns,
+            keycode: ctx.keycode,
+            flags: ctx.flags,
+        }),
+        K_EVENT_HOT_KEY_RELEASED => Some(RawTapEvent::KeyUp {
+            timestamp_ns,
+            keycode: ctx.keycode,
+            flags: ctx.flags,
+        }),
+        _ => None,
+    };
+    if let Some(ev) = raw_event {
+        let _ = ctx.producer.push(ev);
+    }
+    0
+}
+
+/// Zero-TCC global macOS Carbon `RegisterEventHotKey` handle (`Cmd+O`).
+///
+/// Works across all apps without Accessibility or Input Monitoring TCC, survives ad-hoc
+/// rebuilds cleanly, and automatically swallows the hotkey so focused apps never open dialogs.
+pub struct CarbonHotKeyHandle {
+    consumer: Consumer<RawTapEvent>,
+    hotkey_ref: *mut c_void,
+    handler_ref: *mut c_void,
+    ctx_ptr: *mut CarbonHotKeyContext,
+}
+
+impl CarbonHotKeyHandle {
+    /// Registers global `Cmd+O` (`kEventHotKeyPressed` + `kEventHotKeyReleased`) on the main thread.
+    pub fn register_cmd_o(_mtm: MainThreadMarker) -> MacOsResult<Self> {
+        let (producer, consumer) = RingBuffer::<RawTapEvent>::new(EVENT_TAP_RING_CAPACITY);
+        let ctx_ptr = Box::into_raw(Box::new(CarbonHotKeyContext {
+            producer,
+            keycode: KVK_ANSI_O,
+            flags: ModifierFlags::COMMAND,
+        }));
+
+        let specs = [
+            EventTypeSpec {
+                event_class: K_EVENT_CLASS_KEYBOARD,
+                event_kind: K_EVENT_HOT_KEY_PRESSED,
+            },
+            EventTypeSpec {
+                event_class: K_EVENT_CLASS_KEYBOARD,
+                event_kind: K_EVENT_HOT_KEY_RELEASED,
+            },
+        ];
+
+        let mut handler_ref: *mut c_void = ptr::null_mut();
+        let mut hotkey_ref: *mut c_void = ptr::null_mut();
+
+        // SAFETY: Called on the macOS main thread (`MainThreadMarker`); `specs` is valid for
+        // `specs.len()` elements; `ctx_ptr` remains valid until `stop()` / `Drop` calls
+        // `RemoveEventHandler` and `UnregisterEventHotKey` before reclaiming the box.
+        let target = unsafe { GetApplicationEventTarget() };
+        if target.is_null() {
+            // SAFETY: `ctx_ptr` was just created with `Box::into_raw` and never registered.
+            unsafe { drop(Box::from_raw(ctx_ptr)) };
+            return Err(MacOsError::PlatformApi {
+                api: "GetApplicationEventTarget",
+                reason: "returned null event target".to_owned(),
+            });
+        }
+
+        // SAFETY: `target`, `specs`, `ctx_ptr`, and `&mut handler_ref` are valid main-thread pointers.
+        let install_status = unsafe {
+            InstallEventHandler(
+                target,
+                carbon_hotkey_handler,
+                specs.len() as u32,
+                specs.as_ptr(),
+                ctx_ptr.cast(),
+                &mut handler_ref,
+            )
+        };
+        if install_status != 0 {
+            // SAFETY: Handler installation failed so HIToolbox holds no reference to `ctx_ptr`.
+            unsafe { drop(Box::from_raw(ctx_ptr)) };
+            return Err(MacOsError::PlatformApi {
+                api: "InstallEventHandler",
+                reason: format!("OSStatus {install_status}"),
+            });
+        }
+
+        let hotkey_id = EventHotKeyID {
+            signature: OWO_HOTKEY_SIGNATURE,
+            id: 1,
+        };
+        // SAFETY: `target` and `&mut hotkey_ref` are valid main-thread pointers.
+        let reg_status = unsafe {
+            RegisterEventHotKey(
+                u32::from(KVK_ANSI_O),
+                K_CARBON_CMD_KEY,
+                hotkey_id,
+                target,
+                0,
+                &mut hotkey_ref,
+            )
+        };
+        if reg_status != 0 {
+            // SAFETY: Unregister the installed handler before freeing `ctx_ptr`.
+            unsafe {
+                if !handler_ref.is_null() {
+                    let _ = RemoveEventHandler(handler_ref);
+                }
+                drop(Box::from_raw(ctx_ptr));
+            }
+            return Err(MacOsError::PlatformApi {
+                api: "RegisterEventHotKey",
+                reason: format!("OSStatus {reg_status}"),
+            });
+        }
+
+        Ok(Self {
+            consumer,
+            hotkey_ref,
+            handler_ref,
+            ctx_ptr,
+        })
+    }
+
+    /// Pops the next hotkey event from the lock-free ring buffer without blocking.
+    pub fn try_recv(&mut self) -> Option<RawTapEvent> {
+        self.consumer.pop().ok()
+    }
+
+    /// Unregisters the Carbon hotkey and removes its handler cleanly.
+    pub fn stop(&mut self) {
+        // SAFETY: Unregistering the hotkey and removing the event handler guarantees HIToolbox
+        // will never invoke `carbon_hotkey_handler` again before `ctx_ptr` is reclaimed.
+        unsafe {
+            if !self.hotkey_ref.is_null() {
+                let _ = UnregisterEventHotKey(self.hotkey_ref);
+                self.hotkey_ref = ptr::null_mut();
+            }
+            if !self.handler_ref.is_null() {
+                let _ = RemoveEventHandler(self.handler_ref);
+                self.handler_ref = ptr::null_mut();
+            }
+            if !self.ctx_ptr.is_null() {
+                drop(Box::from_raw(self.ctx_ptr));
+                self.ctx_ptr = ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl Drop for CarbonHotKeyHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
