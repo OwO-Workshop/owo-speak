@@ -172,12 +172,12 @@ pub fn download_model(
     source: &dyn ByteStreamSource,
 ) -> FetchResult<InstallReport> {
     let entry = manifest.find(model_id)?;
-    policy::validate_download_url(&entry.url)?;
+    let validated_url = policy::validate_download_url(&entry.url)?;
 
     let canonical_dest = paths::prepare_destination_dir(dest_dir)?;
     let staging_root = ensure_staging_root(&canonical_dest)?;
     let _staging_root_guard = EmptyStagingRootGuard(staging_root.clone());
-    let mut stream = open_verified_download_stream(source, &entry.url)?;
+    let mut stream = open_verified_download_stream(source, validated_url.as_str())?;
 
     let (part_file, mut part_guard) = create_staged_part_file(&staging_root, &entry.id)?;
     let (streamed_bytes, streamed_sha256) = stream_and_verify_exact(
@@ -198,7 +198,7 @@ pub fn download_model(
                 reason: "staged .part file missing before extraction".to_owned(),
             })?
             .to_path_buf();
-        let is_gzip = entry.url.ends_with(".tar.gz");
+        let is_gzip = validated_url.path().ends_with(".tar.gz");
         let extraction_limit = entry
             .extracted_byte_size
             .unwrap_or(DEFAULT_MAX_EXTRACTION_BYTES);
@@ -245,7 +245,6 @@ pub fn download_model(
 
         atomic_install_directory(&staged_bundle, &final_path, &staging_root, &canonical_dest)?;
         bundle_guard.disarm();
-        cleanup_empty_staging_root(&staging_root);
 
         Ok(InstallReport {
             model_id: entry.id.clone(),
@@ -269,7 +268,6 @@ pub fn download_model(
         })?;
         part_guard.disarm();
         sync_directory(&canonical_dest)?;
-        cleanup_empty_staging_root(&staging_root);
 
         Ok(InstallReport {
             model_id: entry.id.clone(),
@@ -294,17 +292,18 @@ pub fn import_local_model(
     allow_unpinned: bool,
 ) -> FetchResult<InstallReport> {
     let entry = manifest.find(model_id)?;
+    let normalized_source = paths::strip_trailing_slashes(source_path);
 
     // Unconditionally reject banned pickle filenames before opening or creating anything (`PROG-064`).
-    policy::reject_banned_pickle_filename(source_path)?;
+    policy::reject_banned_pickle_filename(&normalized_source)?;
 
-    let src_meta = fs::symlink_metadata(source_path).map_err(|source| FetchError::Io {
+    let src_meta = fs::symlink_metadata(&normalized_source).map_err(|source| FetchError::Io {
         context: "inspect offline import source metadata",
         source,
     })?;
     if src_meta.file_type().is_symlink() {
         return Err(FetchError::Core(OwoError::SymlinkRejected {
-            path: source_path.to_path_buf(),
+            path: normalized_source,
         }));
     }
 
@@ -320,12 +319,12 @@ pub fn import_local_model(
                 return Err(FetchError::InvalidDestination {
                     reason: format!(
                         "import source `{}` must be a regular file for format `{}`",
-                        source_path.display(),
+                        normalized_source.display(),
                         entry.format
                     ),
                 });
             }
-            let mut src_file = open_regular_file_nofollow(source_path)?;
+            let mut src_file = open_regular_file_nofollow(&normalized_source)?;
             let (part_file, mut part_guard) = create_staged_part_file(&staging_root, &entry.id)?;
             let pinned = if allow_unpinned {
                 None
@@ -353,7 +352,6 @@ pub fn import_local_model(
             })?;
             part_guard.disarm();
             sync_directory(&canonical_dest)?;
-            cleanup_empty_staging_root(&staging_root);
 
             Ok(build_install_report(
                 entry,
@@ -378,7 +376,12 @@ pub fn import_local_model(
                 } else {
                     entry.expected_installed_pin().0
                 };
-                copy_directory_bundle_secure(source_path, &staged_bundle, &entry.id, max_bytes)?;
+                copy_directory_bundle_secure(
+                    &normalized_source,
+                    &staged_bundle,
+                    &entry.id,
+                    max_bytes,
+                )?;
 
                 let (bytes, sha256) = hash_directory_tree(&staged_bundle, true)?;
                 if !allow_unpinned {
@@ -399,7 +402,6 @@ pub fn import_local_model(
                     &canonical_dest,
                 )?;
                 bundle_guard.disarm();
-                cleanup_empty_staging_root(&staging_root);
 
                 Ok(build_install_report(
                     entry,
@@ -409,18 +411,18 @@ pub fn import_local_model(
                     allow_unpinned,
                 ))
             } else if src_meta.is_file() {
-                let source_name = source_path.to_string_lossy();
+                let source_name = normalized_source.to_string_lossy();
                 let is_gzip = source_name.ends_with(".tar.gz");
                 if !is_gzip && !source_name.ends_with(".tar") {
                     return Err(FetchError::InvalidDestination {
                         reason: format!(
                             "mlmodelc import source `{}` must be a .mlmodelc directory, .tar.gz, or .tar archive",
-                            source_path.display()
+                            normalized_source.display()
                         ),
                     });
                 }
 
-                let mut src_file = open_regular_file_nofollow(source_path)?;
+                let mut src_file = open_regular_file_nofollow(&normalized_source)?;
                 let (part_file, part_guard) = create_staged_part_file(&staging_root, &entry.id)?;
                 let pinned = if allow_unpinned {
                     None
@@ -479,7 +481,6 @@ pub fn import_local_model(
                     &canonical_dest,
                 )?;
                 bundle_guard.disarm();
-                cleanup_empty_staging_root(&staging_root);
 
                 Ok(build_install_report(
                     entry,
@@ -971,15 +972,22 @@ fn verify_exact_size_and_hash(
     Ok(())
 }
 
-fn hash_regular_file(path: &Path, max_read_bytes: u64) -> FetchResult<(u64, String)> {
+fn hash_regular_file(path: &Path, expected_size: u64) -> FetchResult<(u64, String)> {
     let mut file = open_regular_file_nofollow(path)?;
     let meta = file.metadata().map_err(|source| FetchError::Io {
         context: "fstat model file during verify",
         source,
     })?;
-    let reported_len = meta.len();
-    let cap = reported_len.max(max_read_bytes);
+    if meta.len() > expected_size {
+        return Err(FetchError::StreamOversized {
+            model_id: path.display().to_string(),
+            expected_bytes: expected_size,
+            observed_bytes: meta.len(),
+        });
+    }
 
+    // Cap reads at `expected_size + 1` so concurrently growing/tampered files fail fast.
+    let read_cap = expected_size.saturating_add(1);
     let mut hasher = Sha256::new();
     let mut total_bytes = 0_u64;
     let mut buf = [0_u8; STREAM_CHUNK_BYTES];
@@ -996,9 +1004,16 @@ fn hash_regular_file(path: &Path, max_read_bytes: u64) -> FetchResult<(u64, Stri
                 .checked_add(n as u64)
                 .ok_or_else(|| FetchError::StreamOversized {
                     model_id: path.display().to_string(),
-                    expected_bytes: cap,
+                    expected_bytes: expected_size,
                     observed_bytes: u64::MAX,
                 })?;
+        if total_bytes >= read_cap {
+            return Err(FetchError::StreamOversized {
+                model_id: path.display().to_string(),
+                expected_bytes: expected_size,
+                observed_bytes: total_bytes,
+            });
+        }
         hasher.update(&buf[..n]);
     }
     Ok((total_bytes, encode_lower_hex(&hasher.finalize())))
@@ -1277,11 +1292,6 @@ fn scan_dir_for_forbidden_entries(
 fn ensure_staging_root(canonical_dest: &Path) -> FetchResult<PathBuf> {
     let staging_root = canonical_dest.join(STAGING_DIR_NAME);
     Ok(ensure_private_dir(&staging_root)?)
-}
-
-fn cleanup_empty_staging_root(staging_root: &Path) {
-    // Best-effort remove only if empty; ignore non-empty or concurrent staging directories.
-    let _ = fs::remove_dir(staging_root);
 }
 
 fn create_staged_part_file(

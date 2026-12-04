@@ -672,3 +672,35 @@ fn cli_end_to_end_download_emits_ane_warning_when_dest_outside_xpc_container() -
     assert!(parsed["ane_sandbox_warning"].is_string());
     Ok(())
 }
+
+#[test]
+fn trailing_slash_symlink_is_rejected_on_verify_and_import() -> TestResult {
+    let ws = TempWorkspace::new("trailing-slash")?;
+    let real_dir = ws.path().join("real-models");
+    fs::create_dir_all(&real_dir)?;
+    fs::set_permissions(&real_dir, Permissions::from_mode(PRIVATE_DIR_MODE))?;
+
+    let link_dir = ws.path().join("link-models");
+    symlink(&real_dir, &link_dir)?;
+    let link_with_slash = PathBuf::from(format!("{}/", link_dir.display()));
+
+    let manifest = make_single_file_manifest(b"payload");
+    assert!(matches!(
+        verify_models_dir(&manifest, &link_with_slash),
+        Err(FetchError::Core(owo_core::OwoError::SymlinkRejected { .. }))
+    ));
+
+    let bundle_manifest = ModelManifest::embedded()?;
+    let dest = ws.path().join("dest-models");
+    assert!(matches!(
+        import_local_model(
+            &bundle_manifest,
+            "parakeet-tdt-0.6b-v2",
+            &link_with_slash,
+            &dest,
+            true
+        ),
+        Err(FetchError::Core(owo_core::OwoError::SymlinkRejected { .. }))
+    ));
+    Ok(())
+}

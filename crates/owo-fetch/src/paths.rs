@@ -1,8 +1,10 @@
 //! ANE-sandbox-compatible (`com.apple.aned.read-only`) destination path resolution
 //! and fail-closed parent/target directory validation.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -155,26 +157,28 @@ pub fn check_ane_sandbox_compatibility(path: &Path, home_dir: Option<&Path>) -> 
 /// to `0700` owned by the current user via [`owo_core::ensure_private_dir`].
 pub fn prepare_destination_dir(dest: &Path) -> FetchResult<PathBuf> {
     validate_destination_lexical(dest)?;
-    reject_unsafe_existing_parent(dest)?;
-    let canonical = ensure_private_dir(dest)?;
+    let normalized = strip_trailing_slashes(dest);
+    reject_unsafe_existing_parent(&normalized)?;
+    let canonical = ensure_private_dir(&normalized)?;
     Ok(canonical)
 }
 
 /// Validates an existing models directory for `--verify` without creating or modifying it.
 ///
-/// Rejects traversal, symlinks, group/world-writable parents (`mode & 0o022 != 0`),
-/// and insecure permissions on the target directory itself (`mode != 0o700`).
+/// Rejects traversal, symlinks (including trailing-slash symlinks on macOS), group/world-writable
+/// parents (`mode & 0o022 != 0`), wrong ownership, and insecure permissions (`mode != 0o700`).
 pub fn validate_existing_models_dir(dir: &Path) -> FetchResult<PathBuf> {
     validate_destination_lexical(dir)?;
-    reject_unsafe_existing_parent(dir)?;
+    let normalized = strip_trailing_slashes(dir);
+    reject_unsafe_existing_parent(&normalized)?;
 
-    let meta = fs::symlink_metadata(dir).map_err(|source| FetchError::Io {
+    let meta = fs::symlink_metadata(&normalized).map_err(|source| FetchError::Io {
         context: "inspect models directory metadata",
         source,
     })?;
     if meta.file_type().is_symlink() {
         return Err(FetchError::Core(OwoError::SymlinkRejected {
-            path: dir.to_path_buf(),
+            path: normalized,
         }));
     }
     if !meta.is_dir() {
@@ -186,15 +190,24 @@ pub fn validate_existing_models_dir(dir: &Path) -> FetchResult<PathBuf> {
     let mode = meta.permissions().mode() & POSIX_MODE_MASK;
     if mode != owo_core::PRIVATE_DIR_MODE {
         return Err(FetchError::Core(OwoError::InsecurePermissions {
-            path: dir.to_path_buf(),
+            path: normalized,
             mode,
         }));
     }
 
-    fs::canonicalize(dir).map_err(|source| FetchError::Io {
-        context: "canonicalize verified models directory",
-        source,
-    })
+    // Re-verify race-free with `O_DIRECTORY | O_NOFOLLOW` + EUID ownership check (no-op on 0700).
+    Ok(ensure_private_dir(&normalized)?)
+}
+
+/// Strips trailing `/` bytes (preserving `"/"`) so POSIX `lstat` cannot be bypassed on macOS
+/// by passing a symlink directory with a trailing slash.
+pub(crate) fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    let bytes = path.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    PathBuf::from(OsStr::from_bytes(&bytes[..end]))
 }
 
 fn validate_destination_lexical(path: &Path) -> FetchResult<()> {
