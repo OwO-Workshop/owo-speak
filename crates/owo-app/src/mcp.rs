@@ -2126,6 +2126,8 @@ mod tests {
             flagged: false,
             flag_note: None,
             has_audio: false,
+            gold_label: None,
+            label_tags: Vec::new(),
         };
         let _ = fb_store.save_trace(
             &trace,
