@@ -11,6 +11,11 @@
 //!   sanitizer, conservative verified Direct-AX fast path, rich multi-UTI `NSPasteboard`
 //!   transient paste with `changeCount`-guarded restore, layout-aware `UCKeyTranslate`
 //!   4-event `Cmd+V`, and surrogate-pair-safe UTF-16 fallback chunking
+//! - Zero-focus-stealing floating OwO Pill HUD (`NSPanel` subclass, macOS 26
+//!   `NSGlassEffectView` / macOS 15 `NSVisualEffectView` capsule, exact `.owo-spec` tokens,
+//!   120 Hz Metal procedural SDF `o w o` waveform with `0 Hz` idle `CAMetalDisplayLink` pause)
+//! - Native `NSStatusItem` Menu Bar controller (dictation status, Meeting Mode live timer,
+//!   `AppleFnUsageType` conflict banner, quick actions, honest TCC status + System Settings links)
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
@@ -23,10 +28,16 @@ pub mod error;
 pub mod event_tap;
 /// Pure, deterministic, clock-injected `HotkeyStateMachine`.
 pub mod hotkey;
+/// Floating OwO Pill HUD state machine, `.owo-spec` palette, capsule geometry, and `NSPanel` shell.
+pub mod hud;
 /// Universal text injection pipeline (Direct-AX, transient `NSPasteboard` + `Cmd+V`, UTF-16 fallback).
 pub mod injection;
 /// Audited native Apple Silicon macOS FFI adapters (`objc2-*`, Carbon HIToolbox, `libproc`).
 pub mod macos_sys;
+/// Native `NSStatusItem` menu bar state model, elapsed timer, TCC links, and AppKit controller.
+pub mod menubar;
+/// 120 Hz `CAMetalDisplayLink` procedural Metal SDF `o w o` waveform renderer and shader verifier.
+pub mod metal_waveform;
 /// Safe local repository discovery and de-compounded declaration symbol extraction.
 pub mod repo;
 /// Critical-path (`PROG-099`) pure security policy, TOCTOU focus verification, and sanitizers.
@@ -50,6 +61,19 @@ pub use hotkey::{
     HotkeyState, HotkeyStateMachine, KVK_ESCAPE, KVK_FUNCTION, KVK_RIGHT_OPTION, ModifierFlags,
     RawTapEvent, TapDisableReason, TriggerKey,
 };
+pub use hud::{
+    BackdropKind, DEFAULT_COMMIT_FLASH_NS, DEFAULT_ERROR_DISPLAY_NS, DEFAULT_PILL_BOTTOM_MARGIN_PT,
+    DEFAULT_PILL_EDGE_INSET_PT, DEFAULT_PILL_HEIGHT_PT, DEFAULT_PILL_INNER_PADDING_PT,
+    DEFAULT_PILL_SEGMENT_GAP_PT, DEFAULT_PILL_WIDTH_PT, DEFAULT_PREFERRED_FRAME_LATENCY,
+    DEFAULT_WAVEFORM_ATTACK_ALPHA, DEFAULT_WAVEFORM_RELEASE_ALPHA, DisplayLinkBackend,
+    DisplayRefreshProfile, HudAction, HudConfig, HudDisplayLinkController, HudEvent, HudState,
+    HudStateMachine, HudTheme, HudTransition, OwOColor, OwOPillPanel, OwOPillWindow, OwOTokens,
+    PROMOTION_MAX_FPS, PROMOTION_MIN_FPS, PROMOTION_PREFERRED_FPS, PillActionCallback, PillLayout,
+    Point, Rect, ScreenCandidate, ScreenGeometry, SharedMeterBuffer, Size, WaveformSmoother,
+    WaveformSnapshot, active_screen_geometry, anchor_pill_frame, clamp_unit,
+    configure_accessory_activation_policy, detect_preferred_backdrop, pixel_align,
+    select_active_screen,
+};
 pub use injection::{
     DEFAULT_MODIFIER_SETTLE_MS, DEFAULT_RESTORE_DELAY_MS, DEFAULT_UNICODE_PACE_MS, DirectAxBackend,
     DirectAxOutcome, FocusProbeBackend, InjectionConfig, InjectionMode, InjectionResult,
@@ -62,6 +86,18 @@ pub use macos_sys::{
     RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend,
     RealPasteboardBackend, invalidate_cached_v_keycode, is_secure_event_input_enabled,
     query_frontmost_app, resolve_active_v_keycode, resolve_terminal_shell_cwd,
+};
+pub use menubar::{
+    AudioCaptureTccStatus, DictationDisplayState, HotkeySummary, MeetingTimerState, MenuBarAction,
+    MenuBarActionCallback, MenuBarItem, MenuBarPaths, MenuBarState, MicrophoneTccStatus,
+    NativeMenuBarController, SystemSettingsPane, TccPermissionsState, build_menu_model,
+    format_elapsed_timer, open_system_settings_pane, status_bar_title,
+};
+pub use metal_waveform::{
+    MetalWaveformRenderer, OWO_PILL_FRAGMENT_FN, OWO_PILL_MSL_SOURCE, OWO_PILL_VERTEX_FN,
+    OwoPillUniforms, ShaderCompileOutcome, SharedHudRenderState, UNIFORM_RING_SLOTS,
+    UNIFORM_SLOT_STRIDE_BYTES, to_ca_frame_rate_range, verify_shader_runtime_compilation,
+    verify_shader_xcrun_compilation,
 };
 pub use repo::{
     RepoContext, RepoSymbol, collect_repo_context, decode_file_url, extract_declaration_symbols,
