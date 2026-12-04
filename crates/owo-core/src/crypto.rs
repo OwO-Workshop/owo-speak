@@ -1,9 +1,10 @@
 //! AEAD encryption-at-rest (`ChaCha20-Poly1305`) and macOS Data Protection Keychain provider.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr::NonNull;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -349,6 +350,43 @@ impl KeychainKeyProvider {
     }
 }
 
+/// Process-scoped zeroizing in-memory cache of loaded Keychain master keys keyed by
+/// `(service, account)`.
+///
+/// Reduces repeated macOS Login Keychain ACL checks across store/vocabulary opens from 6–10
+/// prompts per process launch down to at most one while keeping keys strictly in zeroized RAM
+/// and evicting immediately on [`KeyProvider::delete_key`].
+#[derive(Default)]
+struct KeychainKeyCache {
+    entries: Mutex<HashMap<(String, String), MasterKey>>,
+}
+
+impl KeychainKeyCache {
+    fn get(&self, service: &str, account: &str) -> Option<MasterKey> {
+        let guard = self.entries.lock().ok()?;
+        guard
+            .get(&(service.to_owned(), account.to_owned()))
+            .map(MasterKey::clone_key)
+    }
+
+    fn insert(&self, service: &str, account: &str, key: &MasterKey) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert((service.to_owned(), account.to_owned()), key.clone_key());
+        }
+    }
+
+    fn remove(&self, service: &str, account: &str) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.remove(&(service.to_owned(), account.to_owned()));
+        }
+    }
+}
+
+fn process_keychain_cache() -> &'static KeychainKeyCache {
+    static CACHE: OnceLock<KeychainKeyCache> = OnceLock::new();
+    CACHE.get_or_init(KeychainKeyCache::default)
+}
+
 impl KeyProvider for KeychainKeyProvider {
     fn get_or_create_key(&self) -> OwoResult<MasterKey> {
         if let Some(existing) = self.load_key()? {
@@ -360,7 +398,10 @@ impl KeyProvider for KeychainKeyProvider {
             &self.account,
             generated.expose_bytes(),
         ) {
-            Ok(()) => Ok(generated),
+            Ok(()) => {
+                process_keychain_cache().insert(&self.service, &self.account, &generated);
+                Ok(generated)
+            }
             // Handle concurrent first-launch creation by reloading the winning item.
             Err(OwoError::KeyProviderFailed {
                 status: Some(keychain_ffi::ERR_SEC_DUPLICATE_ITEM),
@@ -374,10 +415,18 @@ impl KeyProvider for KeychainKeyProvider {
     }
 
     fn load_key(&self) -> OwoResult<Option<MasterKey>> {
-        keychain_ffi::copy_generic_password(&self.service, &self.account)
+        if let Some(cached) = process_keychain_cache().get(&self.service, &self.account) {
+            return Ok(Some(cached));
+        }
+        let loaded = keychain_ffi::copy_generic_password(&self.service, &self.account)?;
+        if let Some(ref key) = loaded {
+            process_keychain_cache().insert(&self.service, &self.account, key);
+        }
+        Ok(loaded)
     }
 
     fn delete_key(&self) -> OwoResult<()> {
+        process_keychain_cache().remove(&self.service, &self.account);
         keychain_ffi::delete_generic_password(&self.service, &self.account)
     }
 }
@@ -830,6 +879,37 @@ mod keychain_ffi {
                 ERR_SEC_INTERACTION_NOT_ALLOWED
             ));
             assert!(!should_fallback_lookup_to_login_keychain(-25293));
+        }
+
+        #[test]
+        fn keychain_key_cache_isolates_entries_and_evicts_on_remove() -> OwoResult<()> {
+            let cache = KeychainKeyCache::default();
+            let k1 = MasterKey::generate()?;
+            let k2 = MasterKey::generate()?;
+
+            assert!(cache.get("svc-a", "acct-1").is_none());
+            cache.insert("svc-a", "acct-1", &k1);
+            cache.insert("svc-b", "acct-1", &k2);
+
+            let hit1 = cache
+                .get("svc-a", "acct-1")
+                .ok_or(OwoError::KeyProviderFailed {
+                    operation: "cache_get_1",
+                    status: None,
+                })?;
+            let hit2 = cache
+                .get("svc-b", "acct-1")
+                .ok_or(OwoError::KeyProviderFailed {
+                    operation: "cache_get_2",
+                    status: None,
+                })?;
+            assert_eq!(hit1.expose_bytes(), k1.expose_bytes());
+            assert_eq!(hit2.expose_bytes(), k2.expose_bytes());
+
+            cache.remove("svc-a", "acct-1");
+            assert!(cache.get("svc-a", "acct-1").is_none());
+            assert!(cache.get("svc-b", "acct-1").is_some());
+            Ok(())
         }
     }
 }

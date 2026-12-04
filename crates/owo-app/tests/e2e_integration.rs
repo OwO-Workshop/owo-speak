@@ -683,6 +683,9 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
         timestamp_ns: 4_060_000_000,
     });
     assert!(tap1_up.contains(&DesktopCommand::CancelDictation { session_id: 2 }));
+    // Smooth double-tap anti-flicker: HUD stays visible across the double-tap window so
+    // Tap 1 -> Tap 2 never strobes the pill off and back on.
+    assert_eq!(coord.hud_state(), HudState::Listening);
     let tap2_down = coord.on_tap_event(RawTapEvent::KeyDown {
         keycode: KVK_ANSI_O,
         flags: ModifierFlags::COMMAND,
@@ -710,6 +713,22 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     // Pill cancel button (`×`) cancels active hands-free session 3 cleanly.
     let cancel_cmds = coord.on_hud_action(HudAction::Cancel, 5_200_000_000);
     assert!(cancel_cmds.contains(&DesktopCommand::CancelDictation { session_id: 3 }));
+    assert_eq!(coord.hud_state(), HudState::Hidden);
+
+    // Solitary accidental short tap hides cleanly once the double-tap window elapses.
+    let _ = coord.on_tap_event(RawTapEvent::KeyDown {
+        keycode: KVK_ANSI_O,
+        flags: ModifierFlags::COMMAND,
+        timestamp_ns: 6_000_000_000,
+    });
+    assert_eq!(coord.hud_state(), HudState::Listening);
+    let _ = coord.on_tap_event(RawTapEvent::KeyUp {
+        keycode: KVK_ANSI_O,
+        flags: ModifierFlags::COMMAND,
+        timestamp_ns: 6_060_000_000,
+    });
+    assert_eq!(coord.hud_state(), HudState::Listening);
+    let _ = coord.on_tick(6_450_000_000);
     assert_eq!(coord.hud_state(), HudState::Hidden);
 
     // Menu Bar Meeting Mode start -> timer advances -> silent-zero alert -> stop.

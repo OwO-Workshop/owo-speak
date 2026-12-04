@@ -479,6 +479,7 @@ pub struct MetalWaveformRenderer {
     _delegate: Retained<OwOMetalDisplayLinkDelegate>,
     meter: Arc<SharedMeterBuffer>,
     render_state: Arc<SharedHudRenderState>,
+    last_state: Option<HudState>,
 }
 
 impl MetalWaveformRenderer {
@@ -610,11 +611,18 @@ impl MetalWaveformRenderer {
             _delegate: delegate,
             meter,
             render_state,
+            last_state: Some(HudState::Hidden),
         })
     }
 
     /// Updates the rendered HUD state and automatically pauses/unpauses the `CAMetalDisplayLink`.
+    ///
+    /// Idempotent across unchanged states so steady-state `SyncUi` ticks never re-toggle the link.
     pub fn set_hud_state(&mut self, state: HudState) {
+        if self.last_state == Some(state) {
+            return;
+        }
+        self.last_state = Some(state);
         self.render_state.set_state(state);
         if !state.is_visible() {
             self.meter.clear();

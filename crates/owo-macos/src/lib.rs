@@ -54,6 +54,7 @@ pub use error::{
 pub use event_tap::{
     CarbonHotKeyHandle, EVENT_TAP_RING_CAPACITY, EventTapHandle, EventTapStats,
     accessibility_status, check_fn_conflict, read_apple_fn_usage_type,
+    request_accessibility_trust_prompt,
 };
 pub use hotkey::{
     CG_EVENT_TAP_DISABLED_BY_TIMEOUT, CG_EVENT_TAP_DISABLED_BY_USER_INPUT,

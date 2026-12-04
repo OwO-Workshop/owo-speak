@@ -43,13 +43,14 @@ use owo_macos::{
     ContextExtractor, ContextExtractorConfig, ContextWorker, DictationDisplayState, EventTapHandle,
     ExtractedContext, FocusMismatch, FocusProbeBackend, FocusSnapshot, HotkeyAction,
     HotkeyStateMachine, HotkeySummary, HudAction, HudEvent, HudState, HudStateMachine,
-    InjectionConfig, InjectionResult, MenuBarAction, MenuBarPaths, MenuBarState,
-    MetalWaveformRenderer, MicrophoneTccStatus, NativeMenuBarController, OwOPillWindow,
-    PasteboardBackend, RawTapEvent, RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend,
-    RealKeyEventBackend, RealPasteboardBackend, Rect, ScreenGeometry, SharedMeterBuffer,
-    SystemSettingsPane, TccPermissionsState, TextInjector, ThreadSleeper, TransientMarkers,
-    TriggerKey, accessibility_status, active_screen_geometry, check_fn_conflict,
+    InjectionConfig, InjectionResult, KVK_ESCAPE, MacOsError, MenuBarAction, MenuBarPaths,
+    MenuBarState, MetalWaveformRenderer, MicrophoneTccStatus, NativeMenuBarController,
+    OwOPillWindow, PasteboardBackend, RawTapEvent, RealContextBackend, RealDirectAxBackend,
+    RealFocusProbeBackend, RealKeyEventBackend, RealPasteboardBackend, Rect, ScreenGeometry,
+    SharedMeterBuffer, SystemSettingsPane, TccPermissionsState, TextInjector, ThreadSleeper,
+    TransientMarkers, TriggerKey, accessibility_status, active_screen_geometry, check_fn_conflict,
     configure_accessory_activation_policy, open_system_settings_pane,
+    request_accessibility_trust_prompt,
 };
 use owo_meeting::{
     CoreAudioProcessTap, MeetingConfig, MeetingError, MeetingEvent, MeetingResult, MeetingSession,
@@ -261,6 +262,7 @@ pub struct LiveDesktopCoordinator {
     last_transcript_id: Option<String>,
     active_dictation_id: Option<u64>,
     next_dictation_id: u64,
+    pending_short_tap_hide_deadline_ns: Option<u64>,
 }
 
 impl LiveDesktopCoordinator {
@@ -299,6 +301,7 @@ impl LiveDesktopCoordinator {
             last_transcript_id: None,
             active_dictation_id: None,
             next_dictation_id: 1,
+            pending_short_tap_hide_deadline_ns: None,
         })
     }
 
@@ -385,6 +388,13 @@ impl LiveDesktopCoordinator {
 
     /// Feeds one raw `CGEventTap` event through [`HotkeyStateMachine`] and maps actions to commands.
     pub fn on_tap_event(&mut self, event: RawTapEvent) -> Vec<DesktopCommand> {
+        let is_escape_cancel = matches!(
+            event,
+            RawTapEvent::KeyDown {
+                keycode: KVK_ESCAPE,
+                ..
+            }
+        );
         let actions = self.hotkey_sm.handle_event(event);
         let mut out = Vec::new();
         for action in actions {
@@ -400,7 +410,7 @@ impl LiveDesktopCoordinator {
                     self.commit_dictation_transition(timestamp_ns, &mut out);
                 }
                 HotkeyAction::CancelDictation { timestamp_ns } => {
-                    self.cancel_dictation_transition(timestamp_ns, &mut out);
+                    self.cancel_dictation_transition(timestamp_ns, !is_escape_cancel, &mut out);
                 }
                 HotkeyAction::EnterHandsFree { .. } | HotkeyAction::TapReenabled { .. } => {}
             }
@@ -419,7 +429,7 @@ impl LiveDesktopCoordinator {
             self.hotkey_sm = fresh;
         }
         match action {
-            HudAction::Cancel => self.cancel_dictation_transition(now_ns, &mut out),
+            HudAction::Cancel => self.cancel_dictation_transition(now_ns, false, &mut out),
             HudAction::Commit => self.commit_dictation_transition(now_ns, &mut out),
         }
         out
@@ -671,6 +681,14 @@ impl LiveDesktopCoordinator {
         let mut need_sync = false;
 
         let hud_before = self.hud_sm.state();
+        if let Some(deadline_ns) = self.pending_short_tap_hide_deadline_ns
+            && now_ns >= deadline_ns
+        {
+            self.pending_short_tap_hide_deadline_ns = None;
+            if self.active_dictation_id.is_none() && !self.menu_state.meeting.active {
+                let _ = self.hud_sm.handle_event(HudEvent::Hide);
+            }
+        }
         let _ = self.hud_sm.tick(now_ns);
         if self.hud_sm.state() != hud_before {
             need_sync = true;
@@ -712,6 +730,7 @@ impl LiveDesktopCoordinator {
         now_ns: u64,
         out: &mut Vec<DesktopCommand>,
     ) {
+        self.pending_short_tap_hide_deadline_ns = None;
         if let Some(session_id) = self.active_dictation_id {
             if command_mode {
                 self.feed
@@ -753,14 +772,31 @@ impl LiveDesktopCoordinator {
         out.push(DesktopCommand::SyncUi);
     }
 
-    fn cancel_dictation_transition(&mut self, _now_ns: u64, out: &mut Vec<DesktopCommand>) {
+    fn cancel_dictation_transition(
+        &mut self,
+        now_ns: u64,
+        defer_hud_hide_for_double_tap: bool,
+        out: &mut Vec<DesktopCommand>,
+    ) {
         let Some(session_id) = self.active_dictation_id.take() else {
+            if !defer_hud_hide_for_double_tap {
+                self.pending_short_tap_hide_deadline_ns = None;
+                let _ = self.hud_sm.handle_event(HudEvent::Hide);
+            }
             return;
         };
         self.feed.remove_entry(&format!("live-{session_id}"));
         self.menu_state.dictation = DictationDisplayState::Idle;
         self.refresh_feed_status();
-        let _ = self.hud_sm.handle_event(HudEvent::Hide);
+        if defer_hud_hide_for_double_tap {
+            // Keep the pill smoothly visible across the double-tap window so Tap 1 -> Tap 2
+            // never strobes the HUD off and back on; `on_tick` hides cleanly if no Tap 2 arrives.
+            self.pending_short_tap_hide_deadline_ns =
+                Some(now_ns.saturating_add(self.hotkey_sm.config().double_tap_window_ns));
+        } else {
+            self.pending_short_tap_hide_deadline_ns = None;
+            let _ = self.hud_sm.handle_event(HudEvent::Hide);
+        }
         out.push(DesktopCommand::CancelDictation { session_id });
         out.push(DesktopCommand::SyncUi);
     }
@@ -1687,6 +1723,7 @@ fn finish_live_dictation(
         std::env::var("OWO_SPEAK_RESTORE_CLIPBOARD").ok().as_deref() != Some("1");
     let injection_cfg = InjectionConfig {
         restore_clipboard: !keep_on_clipboard,
+        modifier_settle_ms: 35,
         ..InjectionConfig::default()
     };
 
@@ -1759,6 +1796,13 @@ fn finish_live_dictation(
                                             reason: format!("injection aborted: {abort:?}"),
                                         };
                                     }
+                                    Err(MacOsError::Accessibility { .. }) => {
+                                        prompt_accessibility_once();
+                                        let mut pb = RealPasteboardBackend;
+                                        let _ = pb
+                                            .write_transient_string(&final_text, USER_COPY_MARKERS);
+                                        delivery = "Copied to clipboard — enable Accessibility for OwO Speak to auto-paste".to_owned();
+                                    }
                                     Ok(InjectionResult::FocusChanged(_)) | Err(_) => {
                                         let mut pb = RealPasteboardBackend;
                                         let _ = pb
@@ -1791,6 +1835,14 @@ fn finish_live_dictation(
                             delivery = "Copied to clipboard (focus changed)".to_owned();
                         }
                     }
+                }
+                Err(MacOsError::Accessibility { .. }) => {
+                    prompt_accessibility_once();
+                    let mut pb = RealPasteboardBackend;
+                    let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
+                    delivery =
+                        "Copied to clipboard — enable Accessibility for OwO Speak to auto-paste"
+                            .to_owned();
                 }
                 Err(err) => {
                     let mut pb = RealPasteboardBackend;
@@ -2355,6 +2407,13 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     NSApplication::sharedApplication(mtm).run();
     timer.invalidate();
     Ok(())
+}
+
+fn prompt_accessibility_once() {
+    static ACCESSIBILITY_PROMPTED: AtomicBool = AtomicBool::new(false);
+    if !ACCESSIBILITY_PROMPTED.swap(true, Ordering::Relaxed) {
+        let _ = request_accessibility_trust_prompt();
+    }
 }
 
 fn now_unix_ms() -> u64 {
