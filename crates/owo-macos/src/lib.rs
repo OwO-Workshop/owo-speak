@@ -42,6 +42,8 @@ pub mod metal_waveform;
 pub mod repo;
 /// Critical-path (`PROG-099`) pure security policy, TOCTOU focus verification, and sanitizers.
 pub mod security;
+/// Standalone-first Unified OwO Theme Loader (`owo.toml` + `themes.json` + hot-reload).
+pub mod theme;
 
 pub use context::{
     AX_MESSAGING_TIMEOUT_SECS, AxQueryError, ContextExtractError, ContextExtractor,
@@ -65,15 +67,16 @@ pub use hotkey::{
 pub use hud::{
     BackdropKind, DEFAULT_COMMIT_FLASH_NS, DEFAULT_ERROR_DISPLAY_NS, DEFAULT_PILL_BOTTOM_MARGIN_PT,
     DEFAULT_PILL_EDGE_INSET_PT, DEFAULT_PILL_HEIGHT_PT, DEFAULT_PILL_INNER_PADDING_PT,
-    DEFAULT_PILL_SEGMENT_GAP_PT, DEFAULT_PILL_WIDTH_PT, DEFAULT_PREFERRED_FRAME_LATENCY,
+    DEFAULT_PILL_RESIZE_DURATION_SECS, DEFAULT_PILL_SEGMENT_GAP_PT, DEFAULT_PILL_WIDTH_PT,
+    DEFAULT_PREFERRED_FRAME_LATENCY, DEFAULT_RESTING_PILL_HEIGHT_PT, DEFAULT_RESTING_PILL_WIDTH_PT,
     DEFAULT_WAVEFORM_ATTACK_ALPHA, DEFAULT_WAVEFORM_RELEASE_ALPHA, DisplayLinkBackend,
     DisplayRefreshProfile, HudAction, HudConfig, HudDisplayLinkController, HudEvent, HudState,
     HudStateMachine, HudTheme, HudTransition, OwOColor, OwOPillPanel, OwOPillWindow, OwOTokens,
     PROMOTION_MAX_FPS, PROMOTION_MIN_FPS, PROMOTION_PREFERRED_FPS, PillActionCallback, PillLayout,
     Point, Rect, ScreenCandidate, ScreenGeometry, SharedMeterBuffer, Size, WaveformSmoother,
-    WaveformSnapshot, active_screen_geometry, anchor_pill_frame, clamp_unit,
-    configure_accessory_activation_policy, detect_preferred_backdrop, pixel_align,
-    select_active_screen,
+    WaveformSnapshot, active_screen_geometry, anchor_pill_frame, anchor_pill_frame_for_state,
+    clamp_unit, configure_accessory_activation_policy, detect_preferred_backdrop,
+    pill_size_for_state, pixel_align, select_active_screen,
 };
 pub use injection::{
     DEFAULT_MODIFIER_SETTLE_MS, DEFAULT_RESTORE_DELAY_MS, DEFAULT_UNICODE_PACE_MS, DirectAxBackend,
@@ -114,4 +117,8 @@ pub use security::{
     is_password_manager_bundle, is_remote_handoff_pasteboard_item, is_terminal_bundle,
     parse_apple_fn_usage_type, resolve_char_keycode_with, sanitize_for_target,
     sanitize_for_terminal, slice_utf16_window, verify_focus_unchanged,
+};
+pub use theme::{
+    DEFAULT_THEME_PRESET, MAX_THEME_CATALOG_BYTES, MAX_THEME_CONFIG_BYTES, ThemePaths,
+    ThemeWatcher, UnifiedTheme, load_unified_theme, parse_color_spec,
 };

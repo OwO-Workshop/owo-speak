@@ -33,9 +33,10 @@ use objc2_quartz_core::{
 
 use crate::error::{MacOsError, MacOsResult};
 use crate::hud::{
-    DisplayLinkBackend, DisplayRefreshProfile, HudState, SharedMeterBuffer, WaveformSmoother,
-    WaveformSnapshot, clamp_unit,
+    DisplayLinkBackend, DisplayRefreshProfile, HudState, HudTheme, SharedMeterBuffer,
+    WaveformSmoother, WaveformSnapshot, clamp_unit,
 };
+use crate::theme::UnifiedTheme;
 
 /// Embedded Metal Shading Language (MSL) source for the OwO Pill procedural SDF waveform.
 pub const OWO_PILL_MSL_SOURCE: &str = include_str!("../shaders/owo_pill.metal");
@@ -78,7 +79,8 @@ pub struct OwoPillUniforms {
 }
 
 impl OwoPillUniforms {
-    /// Builds a sanitized, finite [`OwoPillUniforms`] struct from HUD state and waveform data.
+    /// Builds a sanitized, finite [`OwoPillUniforms`] struct from HUD state and waveform data
+    /// using the canonical [`HudState::theme`].
     pub fn from_frame(
         state: HudState,
         snapshot: WaveformSnapshot,
@@ -87,6 +89,40 @@ impl OwoPillUniforms {
         scale_factor: f32,
     ) -> Self {
         let theme = state.theme();
+        Self::from_frame_with_theme(state, theme, snapshot, viewport_px, time_sec, scale_factor)
+    }
+
+    /// Builds a sanitized, finite [`OwoPillUniforms`] struct using an explicit resolved [`HudTheme`].
+    pub fn from_frame_with_theme(
+        state: HudState,
+        theme: HudTheme,
+        snapshot: WaveformSnapshot,
+        viewport_px: [f32; 2],
+        time_sec: f32,
+        scale_factor: f32,
+    ) -> Self {
+        Self::from_frame_with_colors(
+            state,
+            theme.accent.to_rgba_f32(),
+            theme.secondary_ink.to_rgba_f32(),
+            snapshot,
+            viewport_px,
+            time_sec,
+            scale_factor,
+        )
+    }
+
+    /// Builds a sanitized, finite [`OwoPillUniforms`] struct from pre-resolved RGBA accent and
+    /// secondary colors (used wait-free inside `metalDisplayLink:needsUpdate:`).
+    pub fn from_frame_with_colors(
+        state: HudState,
+        tint_color: [f32; 4],
+        secondary_color: [f32; 4],
+        snapshot: WaveformSnapshot,
+        viewport_px: [f32; 2],
+        time_sec: f32,
+        scale_factor: f32,
+    ) -> Self {
         let safe_time = if time_sec.is_finite() {
             time_sec.rem_euclid(3600.0)
         } else {
@@ -113,15 +149,25 @@ impl OwoPillUniforms {
             HudState::Committed => 1.0,
             HudState::Error => 0.5 + 0.5 * (safe_time * 7.5).sin(),
             HudState::Sleeping => 0.35 + 0.25 * (safe_time * 1.4).sin(),
-            HudState::Listening | HudState::MeetingRecording => {
+            HudState::Listening | HudState::CommandListening | HudState::MeetingRecording => {
                 clamp_unit(snapshot.rms * 0.8 + 0.2)
             }
-            HudState::Hidden => 0.0,
+            HudState::Hidden | HudState::Resting => 0.0,
         };
 
         Self {
-            tint_color: theme.accent.to_rgba_f32(),
-            secondary_color: theme.secondary_ink.to_rgba_f32(),
+            tint_color: [
+                clamp_unit(tint_color[0]),
+                clamp_unit(tint_color[1]),
+                clamp_unit(tint_color[2]),
+                clamp_unit(tint_color[3]),
+            ],
+            secondary_color: [
+                clamp_unit(secondary_color[0]),
+                clamp_unit(secondary_color[1]),
+                clamp_unit(secondary_color[2]),
+                clamp_unit(secondary_color[3]),
+            ],
             bands_lo: [
                 clamp_unit(snapshot.bands[0]),
                 clamp_unit(snapshot.bands[1]),
@@ -278,6 +324,8 @@ pub fn verify_shader_xcrun_compilation(
 pub struct SharedHudRenderState {
     mode: AtomicU32,
     scale_bits: AtomicU32,
+    tint_bits: [AtomicU32; 4],
+    secondary_bits: [AtomicU32; 4],
 }
 
 impl SharedHudRenderState {
@@ -288,15 +336,33 @@ impl SharedHudRenderState {
         } else {
             2.0
         };
+        let default_theme = HudState::Hidden.theme();
+        let tint = default_theme.accent.to_rgba_f32();
+        let sec = default_theme.secondary_ink.to_rgba_f32();
         Self {
             mode: AtomicU32::new(HudState::Hidden.shader_mode()),
             scale_bits: AtomicU32::new(safe_scale.to_bits()),
+            tint_bits: std::array::from_fn(|i| AtomicU32::new(tint[i].to_bits())),
+            secondary_bits: std::array::from_fn(|i| AtomicU32::new(sec[i].to_bits())),
         }
     }
 
-    /// Updates the rendered [`HudState`] wait-free.
+    /// Updates the rendered [`HudState`] wait-free using the canonical [`HudState::theme`].
     pub fn set_state(&self, state: HudState) {
-        self.mode.store(state.shader_mode(), Ordering::Relaxed);
+        self.set_state_with_theme(state, state.theme());
+    }
+
+    /// Updates the rendered [`HudState`] and resolved [`HudTheme`] colors wait-free.
+    pub fn set_state_with_theme(&self, state: HudState, theme: HudTheme) {
+        let tint = theme.accent.to_rgba_f32();
+        let sec = theme.secondary_ink.to_rgba_f32();
+        for (slot, val) in self.tint_bits.iter().zip(tint) {
+            slot.store(val.to_bits(), Ordering::Relaxed);
+        }
+        for (slot, val) in self.secondary_bits.iter().zip(sec) {
+            slot.store(val.to_bits(), Ordering::Relaxed);
+        }
+        self.mode.store(state.shader_mode(), Ordering::Release);
     }
 
     /// Updates the display scale factor wait-free.
@@ -309,15 +375,26 @@ impl SharedHudRenderState {
 
     /// Loads the current [`HudState`].
     pub fn state(&self) -> HudState {
-        match self.mode.load(Ordering::Relaxed) {
+        match self.mode.load(Ordering::Acquire) {
             1 => HudState::Listening,
             2 => HudState::Processing,
             3 => HudState::MeetingRecording,
             4 => HudState::Committed,
             5 => HudState::Error,
             6 => HudState::Sleeping,
+            7 => HudState::CommandListening,
+            8 => HudState::Resting,
             _ => HudState::Hidden,
         }
+    }
+
+    /// Loads the current tint and secondary RGBA colors wait-free.
+    pub fn colors(&self) -> ([f32; 4], [f32; 4]) {
+        let tint =
+            std::array::from_fn(|i| f32::from_bits(self.tint_bits[i].load(Ordering::Relaxed)));
+        let sec =
+            std::array::from_fn(|i| f32::from_bits(self.secondary_bits[i].load(Ordering::Relaxed)));
+        (tint, sec)
     }
 
     /// Loads the current display scale factor.
@@ -379,7 +456,7 @@ impl OwOMetalDisplayLinkDelegate {
 /// Encodes and presents a single 120 Hz Metal SDF waveform frame with zero Rust heap allocations.
 fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayLinkUpdate) {
     let hud_state = state.render_state.state();
-    if !hud_state.is_visible() {
+    if !hud_state.is_animating() {
         if state.was_visible {
             state.smoother.reset();
             state.was_visible = false;
@@ -411,8 +488,11 @@ fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayL
         state.smoother.decay_step()
     };
 
-    let uniforms = OwoPillUniforms::from_frame(
+    let (tint_rgba, secondary_rgba) = state.render_state.colors();
+    let uniforms = OwoPillUniforms::from_frame_with_colors(
         hud_state,
+        tint_rgba,
+        secondary_rgba,
         smoothed,
         [width_px, height_px],
         elapsed_sec,
@@ -479,6 +559,7 @@ pub struct MetalWaveformRenderer {
     _delegate: Retained<OwOMetalDisplayLinkDelegate>,
     meter: Arc<SharedMeterBuffer>,
     render_state: Arc<SharedHudRenderState>,
+    unified_theme: UnifiedTheme,
     last_state: Option<HudState>,
 }
 
@@ -611,23 +692,38 @@ impl MetalWaveformRenderer {
             _delegate: delegate,
             meter,
             render_state,
+            unified_theme: UnifiedTheme::default(),
             last_state: Some(HudState::Hidden),
         })
     }
 
+    /// Updates the resolved [`UnifiedTheme`] used for Metal waveform accents and highlights.
+    pub fn set_theme(&mut self, theme: UnifiedTheme) {
+        if self.unified_theme == theme {
+            return;
+        }
+        self.unified_theme = theme;
+        let state = self.last_state.unwrap_or(HudState::Hidden);
+        self.render_state
+            .set_state_with_theme(state, self.unified_theme.hud_theme_for_state(state));
+    }
+
     /// Updates the rendered HUD state and automatically pauses/unpauses the `CAMetalDisplayLink`.
     ///
-    /// Idempotent across unchanged states so steady-state `SyncUi` ticks never re-toggle the link.
+    /// Strictly pauses the display link (`0 Hz / 0 mW`) for BOTH [`HudState::Hidden`] and
+    /// [`HudState::Resting`]. Idempotent across unchanged states so steady-state `SyncUi` ticks
+    /// never re-toggle the link.
     pub fn set_hud_state(&mut self, state: HudState) {
         if self.last_state == Some(state) {
             return;
         }
         self.last_state = Some(state);
-        self.render_state.set_state(state);
-        if !state.is_visible() {
+        self.render_state
+            .set_state_with_theme(state, self.unified_theme.hud_theme_for_state(state));
+        if !state.is_animating() {
             self.meter.clear();
         }
-        self.set_paused(!state.is_visible());
+        self.set_paused(!state.is_animating());
     }
 
     /// Updates `CAMetalLayer` backing scale & drawable dimensions after a display DPI change.

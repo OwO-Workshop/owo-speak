@@ -22,6 +22,7 @@ fn speak_config_defaults_fail_closed() -> Result<(), Box<dyn std::error::Error>>
     assert_eq!(config.hotkeys.mode, HotkeyMode::RegisterEventHotKey);
     assert_eq!(config.dictation.pre_roll_ms, DEFAULT_PRE_ROLL_MS);
     assert_eq!(config.dictation.vad_pause_ms, DEFAULT_VAD_PAUSE_MS);
+    assert!(config.hud.resting_pill_enabled);
     assert!(config.transcript_store_dir.is_none());
     config.validate()?;
     Ok(())
@@ -476,6 +477,28 @@ fn speak_config_parses_cleanup_level_provider_and_style_presets()
             field: "style.per_app_overrides",
             ..
         })
+    ));
+    Ok(())
+}
+
+#[test]
+fn speak_config_hud_resting_pill_defaults_true_and_round_trips_toml()
+-> Result<(), Box<dyn std::error::Error>> {
+    let default_cfg = SpeakConfig::from_toml_str("")?;
+    assert!(default_cfg.hud.resting_pill_enabled);
+
+    let disabled = SpeakConfig::from_toml_str("[hud]\nresting_pill_enabled = false\n")?;
+    assert!(!disabled.hud.resting_pill_enabled);
+
+    let serialized = toml::to_string_pretty(&disabled)?;
+    let round_tripped = SpeakConfig::from_toml_str(&serialized)?;
+    assert_eq!(round_tripped, disabled);
+    assert!(!round_tripped.hud.resting_pill_enabled);
+
+    let unknown_hud_field = SpeakConfig::from_toml_str("[hud]\nunknown_option = true\n");
+    assert!(matches!(
+        unknown_hud_field,
+        Err(OwoError::ConfigParse { .. })
     ));
     Ok(())
 }

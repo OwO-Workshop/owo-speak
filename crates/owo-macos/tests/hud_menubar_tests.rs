@@ -73,9 +73,12 @@ fn hud_config_and_smoother_validation_fail_closed() {
 
 #[test]
 fn hud_state_machine_handles_error_timeout_zero_flash_and_sleep() -> MacOsResult<()> {
-    // 1. Error auto-dismisses after DEFAULT_ERROR_DISPLAY_NS and returns to paused Hidden.
+    // 1. Error auto-dismisses after DEFAULT_ERROR_DISPLAY_NS and returns to 0 Hz paused Resting.
     let mut ctrl =
         HudDisplayLinkController::new(HudConfig::default(), RecordingDisplayLink::default())?;
+    assert_eq!(ctrl.state(), HudState::Resting);
+    assert!(ctrl.backend().is_paused());
+
     ctrl.handle_event(HudEvent::ShowError {
         timestamp_ns: 1_000,
     });
@@ -86,11 +89,11 @@ fn hud_state_machine_handles_error_timeout_zero_flash_and_sleep() -> MacOsResult
     assert_eq!(ctrl.state(), HudState::Error);
 
     let expired = ctrl.tick(1_000 + DEFAULT_ERROR_DISPLAY_NS);
-    assert_eq!(expired.current, HudState::Hidden);
+    assert_eq!(expired.current, HudState::Resting);
     assert!(expired.display_link_paused);
     assert!(ctrl.backend().is_paused());
 
-    // 2. Sleeping state keeps pill visible in Sleeping Indigo until Hide pauses it to 0 Hz.
+    // 2. Sleeping state keeps pill visible in Sleeping Indigo until Hide pauses it to 0 Hz Hidden.
     ctrl.handle_event(HudEvent::EnterSleep {
         timestamp_ns: 5_000_000_000,
     });
@@ -102,12 +105,14 @@ fn hud_state_machine_handles_error_timeout_zero_flash_and_sleep() -> MacOsResult
     assert_eq!(ctrl.state(), HudState::Hidden);
     assert!(ctrl.backend().is_paused());
 
-    // 3. Zero commit flash hides immediately on CommitSuccess.
-    let no_flash = HudConfig {
+    // 3. Zero commit flash with resting_pill_enabled = false hides immediately on CommitSuccess.
+    let no_flash_hidden = HudConfig {
         commit_flash_ns: 0,
+        resting_pill_enabled: false,
         ..HudConfig::default()
     };
-    let mut sm = HudStateMachine::new(no_flash)?;
+    let mut sm = HudStateMachine::new(no_flash_hidden)?;
+    assert_eq!(sm.state(), HudState::Hidden);
     sm.handle_event(HudEvent::StartListening { timestamp_ns: 10 });
     let commit = sm.handle_event(HudEvent::CommitSuccess { timestamp_ns: 20 });
     assert_eq!(commit.current, HudState::Hidden);
@@ -176,7 +181,9 @@ fn shared_hud_render_state_and_meter_bridge_handle_all_modes_and_decay() -> MacO
 
     for state in [
         HudState::Hidden,
+        HudState::Resting,
         HudState::Listening,
+        HudState::CommandListening,
         HudState::Processing,
         HudState::MeetingRecording,
         HudState::Committed,
@@ -220,6 +227,20 @@ fn shared_hud_render_state_and_meter_bridge_handle_all_modes_and_decay() -> MacO
     assert_eq!(uniforms.mode, HudState::MeetingRecording.shader_mode());
     assert_eq!(uniforms.tint_color, OwOTokens::TELEMETRY_CYAN.to_rgba_f32());
     assert!(uniforms.bands_lo[3] > uniforms.bands_lo[0]);
+
+    let cmd_uniforms =
+        OwoPillUniforms::from_frame(HudState::CommandListening, active, [220.0, 72.0], 1.5, 2.0);
+    assert_eq!(cmd_uniforms.mode, HudState::CommandListening.shader_mode());
+    assert_eq!(
+        cmd_uniforms.tint_color,
+        OwOTokens::SATIN_BRASS.to_rgba_f32()
+    );
+    assert!(cmd_uniforms.pulse > 0.0);
+
+    let rest_uniforms =
+        OwoPillUniforms::from_frame(HudState::Resting, active, [112.0, 24.0], 1.5, 2.0);
+    assert_eq!(rest_uniforms.mode, HudState::Resting.shader_mode());
+    assert_eq!(rest_uniforms.pulse, 0.0);
 
     // Backdrop detection returns a valid enum variant without crashing headlessly.
     let backdrop = detect_preferred_backdrop();

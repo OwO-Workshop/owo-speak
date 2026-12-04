@@ -283,6 +283,22 @@ impl Default for ModelSelection {
     }
 }
 
+/// Floating OwO Pill HUD preferences (`[hud]` in `speak.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HudSettings {
+    /// Keep a condensed `0 Hz / 0 mW` resting capsule visible above the Dock while idle.
+    pub resting_pill_enabled: bool,
+}
+
+impl Default for HudSettings {
+    fn default() -> Self {
+        Self {
+            resting_pill_enabled: true,
+        }
+    }
+}
+
 /// Top-level user configuration loaded from `~/.config/owo/speak.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -299,6 +315,8 @@ pub struct SpeakConfig {
     pub models: ModelSelection,
     /// Context-aware style presets and per-application overrides.
     pub style: StyleSettings,
+    /// Floating OwO Pill HUD preferences.
+    pub hud: HudSettings,
     /// Optional absolute directory override for the encrypted Transcript Store (never `/tmp`).
     pub transcript_store_dir: Option<PathBuf>,
     /// Opt-in flag enabling the read-only `control.sock` query socket for OwO Mux (fail-closed `false`).
