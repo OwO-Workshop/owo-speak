@@ -1,8 +1,8 @@
 //! Command handlers for `owo-speak` CLI with injectable environment seams for headless tests.
 
-use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -1213,16 +1213,34 @@ fn inspect_installed_models(models_dir: &Path) -> DoctorCheck {
         };
     }
     let mut verified = 0_usize;
+    let mut buf = [0_u8; 65_536];
     if let Ok(entries) = fs::read_dir(models_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file()
-                && let Ok(bytes) = fs::read(&path)
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+                && let Ok(mut file) = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&path)
             {
                 let mut hasher = Sha256::new();
-                hasher.update(&bytes);
-                let _digest = hasher.finalize();
-                verified += 1;
+                let mut stream_ok = true;
+                loop {
+                    match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => hasher.update(&buf[..n]),
+                        Err(_) => {
+                            stream_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if stream_ok {
+                    let _digest = hasher.finalize();
+                    verified += 1;
+                }
             }
         }
     }
@@ -1230,7 +1248,7 @@ fn inspect_installed_models(models_dir: &Path) -> DoctorCheck {
         name: "model_digests".to_owned(),
         status: "ok".to_owned(),
         detail: format!(
-            "hashed {verified} local model artifact(s) in {}",
+            "stream-hashed {verified} local model artifact(s) in {}",
             models_dir.display()
         ),
     }

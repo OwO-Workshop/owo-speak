@@ -83,15 +83,12 @@ for bin in "$UI_BIN" "$XPC_BIN"; do
 done
 
 echo "==> [4/5] Verifying nm -u has ZERO imported network/socket symbols"
-BANNED_SYMS_REGEX='(^|[[:space:]])(_socket|_connect|_sendto|_recvfrom|_getaddrinfo|_CFStream|_NSURLSession|_nw_connection)($|[[:space:]]|[A-Za-z0-9_]*)'
 STRICT_SYMS_REGEX='(^|[[:space:]])(_socket$|_connect$|_sendto$|_recvfrom$|_getaddrinfo$|_CFStream|_NSURLSession|_nw_connection)'
 for bin in "$UI_BIN" "$XPC_BIN"; do
   if nm -u "$bin" | grep -E "$STRICT_SYMS_REGEX"; then
     fail "Banned network/socket symbol imported in $bin"
   fi
 done
-# Unused reference guard for shellcheck clarity
-: "$BANNED_SYMS_REGEX"
 
 echo "==> [5/5] Verifying cargo-deny zero-network crate bans across workspace"
 if command -v cargo-deny >/dev/null 2>&1 && [ -f "$ROOT_DIR/deny.toml" ]; then

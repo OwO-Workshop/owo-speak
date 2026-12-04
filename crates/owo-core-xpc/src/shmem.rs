@@ -278,18 +278,25 @@ impl DualChannelShmemRing {
         // SAFETY: `mapped_len >= size_of::<DualRingHeader>()` and page-aligned.
         let header = unsafe { &*(base_ptr.as_ptr().cast::<DualRingHeader>()) };
         let cap = header.channel_capacity_samples;
-        let single_bytes = cap.saturating_mul(size_of::<f32>());
-        let ch0_end = header.ch0_offset_bytes.saturating_add(single_bytes);
-        let ch1_end = header.ch1_offset_bytes.saturating_add(single_bytes);
-        let valid = header.magic == DUAL_SHMEM_MAGIC
-            && header.version == DUAL_SHMEM_VERSION
-            && cap > 0
-            && cap <= 480_000
-            && header.ch0_offset_bytes >= size_of::<DualRingHeader>()
-            && header.ch1_offset_bytes >= ch0_end
-            && ch1_end <= mapped_len
-            && header.channels[0].sample_rate_hz > 0
-            && header.channels[1].sample_rate_hz > 0;
+        let f32_align = std::mem::align_of::<f32>();
+        let valid = if let Some(single_bytes) = cap.checked_mul(size_of::<f32>())
+            && let Some(ch0_end) = header.ch0_offset_bytes.checked_add(single_bytes)
+            && let Some(ch1_end) = header.ch1_offset_bytes.checked_add(single_bytes)
+        {
+            header.magic == DUAL_SHMEM_MAGIC
+                && header.version == DUAL_SHMEM_VERSION
+                && cap > 0
+                && cap <= 480_000
+                && header.ch0_offset_bytes >= size_of::<DualRingHeader>()
+                && header.ch0_offset_bytes.is_multiple_of(f32_align)
+                && header.ch1_offset_bytes >= ch0_end
+                && header.ch1_offset_bytes.is_multiple_of(f32_align)
+                && ch1_end <= mapped_len
+                && header.channels[0].sample_rate_hz > 0
+                && header.channels[1].sample_rate_hz > 0
+        } else {
+            false
+        };
 
         if !valid {
             // SAFETY: Caller guaranteed `base_ptr` / `mapped_len` is a valid mapping to unmap.
@@ -415,7 +422,8 @@ impl DualChannelShmemRing {
 
         let ch_idx = channel as usize;
         let ch = &header.channels[ch_idx];
-        let cap = ch.capacity_samples.min(self.channel_capacity_samples);
+        // Use immutable validated capacity to prevent TOCTOU divide-by-zero from peer mutation.
+        let cap = self.channel_capacity_samples;
         let sample_rate_hz = ch.sample_rate_hz;
         let read_pos = ch.read_pos.load(Ordering::Relaxed);
         let write_pos = ch.write_pos.load(Ordering::Acquire);

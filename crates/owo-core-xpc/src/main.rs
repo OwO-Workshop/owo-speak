@@ -18,8 +18,8 @@ use owo_llm::DeterministicCleanupBackend;
 use owo_store::{TranscriptStore, default_transcript_store_dir};
 
 use owo_core_xpc::{
-    CoreEngine, DualChannelShmemRing, MAX_XPC_FRAME_BYTES, OWO_CORE_XPC_SERVICE_ID,
-    OWO_UI_BUNDLE_ID, RawXpcObject, XpcPeerAuthPolicy, accept_authenticated_peer,
+    CoreEngine, CoreResponse, DualChannelShmemRing, MAX_XPC_FRAME_BYTES, OWO_CORE_XPC_SERVICE_ID,
+    OWO_UI_BUNDLE_ID, RawXpcObject, XpcPeerAuthPolicy, accept_authenticated_peer, encode_response,
     extract_event_payload, run_xpc_main, send_reply_payload,
 };
 
@@ -118,11 +118,13 @@ unsafe extern "C" fn handle_peer_event(peer: RawXpcObject, event: RawXpcObject, 
                     .to_vec()
             }
         }
-        Err(err) => format!(
-            "{{\"kind\":\"error\",\"code\":\"invalid_frame\",\"message\":\"{}\"}}",
-            err.to_string().replace('"', "'")
-        )
-        .into_bytes(),
+        Err(err) => encode_response(&CoreResponse::Error {
+            code: "invalid_frame".to_owned(),
+            message: err.to_string(),
+        })
+        .unwrap_or_else(|_| {
+            br#"{"kind":"error","code":"invalid_frame","message":"invalid xpc frame"}"#.to_vec()
+        }),
     };
 
     // SAFETY: `peer` and `event` are valid live XPC objects for the duration of this handler.
