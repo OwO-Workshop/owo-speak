@@ -52,6 +52,18 @@ const SEMANTIC_LIKE_PRECEDING: &[&str] = &[
     "don't",
 ];
 
+/// Following words indicating `"like"` is a semantic comparison rather than a discourse filler.
+const SEMANTIC_LIKE_FOLLOWING: &[&str] = &[
+    "a", "an", "the", "this", "that", "mine", "yours", "him", "her", "them", "us", "me", "crazy",
+    "magic", "home",
+];
+
+/// Words immediately preceding `"you know"` that indicate literal meaning (not a filler).
+const LITERAL_YOU_KNOW_PRECEDING: &[&str] = &["do", "did", "dont", "don't", "if", "that"];
+
+/// Words immediately preceding `"sort of"` / `"kind of"` indicating literal noun classification.
+const LITERAL_KIND_OF_PRECEDING: &[&str] = &["a", "what", "this", "that", "any", "some"];
+
 /// Leading question words used to select `?` vs `.` when terminal punctuation is absent.
 const QUESTION_LEADS: &[&str] = &[
     "what", "who", "where", "when", "why", "how", "is", "are", "can", "could", "would", "should",
@@ -217,9 +229,10 @@ impl CleanupBackend for DeterministicCleanupBackend {
     }
 }
 
-/// Applies deterministic filler stripping (preserving semantic `"like"`), stutter collapse,
-/// mid-sentence self-repair resolution, basic ITN/contractions, and capitalization/punctuation
-/// cleanup while preserving `«SNIP_N»` sentinel tokens verbatim.
+/// Applies deterministic filler stripping (2-sided contextual `"like"`, `"you know"`, `"i mean"`,
+/// `"sort of"`/`"kind of"`), 1/2/3-word restart collapse, mid-sentence self-repair resolution,
+/// basic ITN/contractions, and paragraph-preserving capitalization/punctuation while preserving
+/// `«SNIP_N»` sentinel tokens verbatim.
 #[must_use]
 pub fn clean_transcript_deterministic(raw: &str) -> Zeroizing<String> {
     let trimmed = raw.trim();
@@ -227,20 +240,30 @@ pub fn clean_transcript_deterministic(raw: &str) -> Zeroizing<String> {
         return Zeroizing::new(String::new());
     }
 
+    let cleaned_lines: Vec<String> = trimmed
+        .split('\n')
+        .map(clean_single_line_deterministic)
+        .collect();
+    let mut joined = cleaned_lines.join("\n");
+    if joined.trim().is_empty() {
+        return Zeroizing::new(String::new());
+    }
+    capitalize_leading_prose(&mut joined);
+    ensure_terminal_punctuation(&mut joined);
+    Zeroizing::new(joined)
+}
+
+fn clean_single_line_deterministic(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
     let raw_tokens: Vec<String> = trimmed.split_whitespace().map(str::to_owned).collect();
     let without_fillers = strip_fillers(&raw_tokens);
     let repaired = apply_self_repairs(&without_fillers);
     let deduped = collapse_stutters(&repaired);
     let normalized = apply_basic_itn_and_contractions(&deduped);
-
-    if normalized.is_empty() {
-        return Zeroizing::new(String::new());
-    }
-
-    let mut joined = normalized.join(" ");
-    capitalize_leading_prose(&mut joined);
-    ensure_terminal_punctuation(&mut joined);
-    Zeroizing::new(joined)
+    normalized.join(" ")
 }
 
 fn is_sentinel(token: &str) -> bool {
@@ -255,25 +278,63 @@ fn normalize_word_key(token: &str) -> String {
 
 fn strip_fillers(tokens: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
-    for token in tokens {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
         if is_sentinel(token) {
             out.push(token.clone());
+            i += 1;
             continue;
         }
         let key = normalize_word_key(token);
+        let prev_key = out.last().map(|prev| normalize_word_key(prev));
+
+        // 2-sided multi-word discourse fillers ("you know", "i mean", "sort of", "kind of").
+        if i + 1 < tokens.len() && !is_sentinel(&tokens[i + 1]) {
+            let next_key = normalize_word_key(&tokens[i + 1]);
+            if key == "you"
+                && next_key == "know"
+                && !prev_key
+                    .as_deref()
+                    .is_some_and(|p| LITERAL_YOU_KNOW_PRECEDING.contains(&p))
+            {
+                i += 2;
+                continue;
+            }
+            if key == "i" && next_key == "mean" {
+                i += 2;
+                continue;
+            }
+            if (key == "sort" || key == "kind")
+                && next_key == "of"
+                && !prev_key
+                    .as_deref()
+                    .is_some_and(|p| LITERAL_KIND_OF_PRECEDING.contains(&p))
+            {
+                i += 2;
+                continue;
+            }
+        }
+
         if HARD_FILLERS.contains(&key.as_str()) {
+            i += 1;
             continue;
         }
         if key == "like" {
-            let prev_is_semantic = out
-                .last()
-                .map(|prev| normalize_word_key(prev))
-                .is_some_and(|prev_key| SEMANTIC_LIKE_PRECEDING.contains(&prev_key.as_str()));
-            if !prev_is_semantic {
+            let prev_is_semantic = prev_key
+                .as_deref()
+                .is_some_and(|pk| SEMANTIC_LIKE_PRECEDING.contains(&pk));
+            let next_is_semantic = tokens
+                .get(i + 1)
+                .map(|next| normalize_word_key(next))
+                .is_some_and(|nk| SEMANTIC_LIKE_FOLLOWING.contains(&nk.as_str()));
+            if !prev_is_semantic && !next_is_semantic {
+                i += 1;
                 continue;
             }
         }
         out.push(token.clone());
+        i += 1;
     }
     out
 }
@@ -381,19 +442,47 @@ fn drop_preceding_clause(out: &mut Vec<String>) {
 }
 
 fn collapse_stutters(tokens: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut single: Vec<String> = Vec::with_capacity(tokens.len());
     for token in tokens {
         if !is_sentinel(token)
-            && let Some(prev) = out.last()
+            && let Some(prev) = single.last()
             && !is_sentinel(prev)
             && normalize_word_key(prev) == normalize_word_key(token)
             && !normalize_word_key(token).is_empty()
         {
             continue;
         }
-        out.push(token.clone());
+        single.push(token.clone());
     }
-    out
+    // Collapse consecutive 3-word and 2-word restarts (`we need we need` -> `we need`).
+    let mut current = single;
+    for span in [3usize, 2] {
+        let mut out: Vec<String> = Vec::with_capacity(current.len());
+        let mut i = 0usize;
+        while i < current.len() {
+            if i + span * 2 <= current.len()
+                && !current[i..i + span * 2].iter().any(|t| is_sentinel(t))
+            {
+                let left: Vec<String> = current[i..i + span]
+                    .iter()
+                    .map(|t| normalize_word_key(t))
+                    .collect();
+                let right: Vec<String> = current[i + span..i + span * 2]
+                    .iter()
+                    .map(|t| normalize_word_key(t))
+                    .collect();
+                if left == right && left.iter().all(|w| !w.is_empty()) {
+                    out.extend_from_slice(&current[i..i + span]);
+                    i += span * 2;
+                    continue;
+                }
+            }
+            out.push(current[i].clone());
+            i += 1;
+        }
+        current = out;
+    }
+    current
 }
 
 fn apply_basic_itn_and_contractions(tokens: &[String]) -> Vec<String> {
@@ -529,12 +618,45 @@ fn ensure_terminal_punctuation(text: &mut String) {
     {
         return;
     }
-    let first_key = text
+    let lead_words: Vec<String> = text
         .split_whitespace()
-        .next()
+        .take(3)
         .map(normalize_word_key)
-        .unwrap_or_default();
-    if QUESTION_LEADS.contains(&first_key.as_str()) {
+        .collect();
+    let first_key = lead_words.first().map(String::as_str).unwrap_or("");
+    let is_question = if matches!(first_key, "what" | "who" | "where" | "when" | "why") {
+        true
+    } else if first_key == "how" {
+        lead_words
+            .get(1)
+            .is_some_and(|w| !matches!(w.as_str(), "nice" | "great" | "cool" | "awesome" | "funny"))
+    } else if QUESTION_LEADS.contains(&first_key) || first_key == "have" || first_key == "has" {
+        lead_words.get(1).is_some_and(|second| {
+            matches!(
+                second.as_str(),
+                "i" | "we"
+                    | "you"
+                    | "they"
+                    | "he"
+                    | "she"
+                    | "it"
+                    | "this"
+                    | "that"
+                    | "there"
+                    | "the"
+                    | "anyone"
+                    | "someone"
+                    | "everyone"
+                    | "rust"
+                    | "my"
+                    | "our"
+                    | "your"
+            )
+        })
+    } else {
+        false
+    };
+    if is_question {
         text.push('?');
     } else {
         text.push('.');

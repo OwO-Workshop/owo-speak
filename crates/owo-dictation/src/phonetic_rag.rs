@@ -419,7 +419,7 @@ impl PhoneticIndex {
         let mut candidate_key_ids: Vec<usize> = Vec::new();
         let mut seen_key_ids: HashSet<usize> = HashSet::new();
 
-        for n in 1..=3 {
+        for n in 1..=4 {
             if tokens.len() < n {
                 continue;
             }

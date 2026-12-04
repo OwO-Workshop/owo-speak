@@ -8,6 +8,8 @@ use std::io::Write;
 use flate2::{Compression, write::ZlibEncoder};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
+use crate::code_format::format_code_mode;
+use crate::itn::{apply_spoken_punctuation, normalize_itn_pre_llm};
 use crate::phonetic_rag::RetrievedCandidate;
 use crate::profiles::{AppProfile, apply_post_rules};
 use crate::prompt::strip_ansi_and_control_output;
@@ -803,14 +805,16 @@ fn check_layer3_jaccard_grounding(
                 .trim_matches(|c: char| !c.is_alphanumeric())
                 .to_ascii_lowercase(),
         );
-        if cand_whole.contains(&whole_norm) && !matched_raw_keys.contains(&whole_norm) {
+        if cand_whole.contains(&whole_norm) {
             let parts = extract_content_stems(word, true, false);
             if parts.len() > 1
                 && parts
                     .iter()
                     .all(|p| raw_parts.contains(p) || extra_allowed.contains(p))
             {
-                extra_camel_hits += 1;
+                if !matched_raw_keys.contains(&whole_norm) {
+                    extra_camel_hits += 1;
+                }
                 for p in parts {
                     raw_matched_by_camel.insert(p);
                 }
@@ -932,8 +936,18 @@ fn check_layer4_novel_high_risk_entities(
         }
     }
     if candidate.contains('`') && !present_in_trusted("`") {
-        // Backtick command substitution absent from trusted speech/selection.
-        if candidate.matches('`').count() >= 2 {
+        // In Terminal profile, ANY ungrounded backtick pair is blocked (shell command substitution).
+        // In non-Terminal profiles (`IdeCode`, `NotesDocs`, etc.), allow inline code backticks
+        // ONLY when every backticked span is a single grounded identifier with zero whitespace or
+        // shell metacharacters.
+        if candidate.matches('`').count() >= 2
+            && (input.profile == AppProfile::Terminal
+                || !all_inline_backticks_are_safe_grounded_identifiers(
+                    candidate,
+                    raw_lower,
+                    input.active_candidates,
+                ))
+        {
             push_unique(violations, GuardViolation::NovelShellInjection);
         }
     }
@@ -1060,50 +1074,21 @@ fn is_word_byte(b: u8) -> bool {
 }
 
 /// Layer 7: Safe deterministic regex-free fallback cleaner applied whenever any guard layer rejects.
+///
+/// Preserves intentional paragraph/line breaks, applies 2-sided contextual filler removal,
+/// collapses 1/2/3-word restarts, runs Tier-A ITN + code-mode formatting, and restores canonical
+/// dictionary casing.
 fn deterministic_fallback_clean(input: &GuardInput<'_>) -> String {
-    let raw_words: Vec<&str> = input.post_sentinel_asr.split_whitespace().collect();
-    let mut kept: Vec<String> = Vec::with_capacity(raw_words.len());
+    let lines: Vec<String> = input
+        .post_sentinel_asr
+        .split('\n')
+        .map(|line| fallback_clean_single_line(line, input))
+        .collect();
+    let mut cleaned = lines.join("\n");
 
-    let mut i = 0usize;
-    while i < raw_words.len() {
-        let token = raw_words[i];
-        let norm = normalize_word_edge_punct(token);
-
-        // Strip multi-word discourse fillers ("you know", "i mean").
-        if i + 1 < raw_words.len() {
-            let next_norm = normalize_word_edge_punct(raw_words[i + 1]);
-            if (norm == "you" && next_norm == "know") || (norm == "i" && next_norm == "mean") {
-                i += 2;
-                continue;
-            }
-        }
-
-        // Strip hard filled pauses and unambiguous discourse fillers (preserving semantic "like").
-        if FALLBACK_HARD_FILLERS.contains(&norm.as_str())
-            || FALLBACK_DISCOURSE_FILLERS.contains(&norm.as_str())
-        {
-            i += 1;
-            continue;
-        }
-
-        // Collapse immediate word stutters (`I I` -> `I`, `the the` -> `the`).
-        if let Some(prev) = kept.last()
-            && !norm.is_empty()
-            && normalize_word_edge_punct(prev) == norm
-        {
-            i += 1;
-            continue;
-        }
-
-        kept.push(token.to_owned());
-        i += 1;
+    if cleaned.trim().is_empty() {
+        cleaned = input.post_sentinel_asr.trim().to_owned();
     }
-
-    let mut cleaned = if kept.is_empty() {
-        input.post_sentinel_asr.trim().to_owned()
-    } else {
-        kept.join(" ")
-    };
 
     // Apply high-confidence exact/alias dictionary terms without introducing false slips.
     for cand in input.active_candidates {
@@ -1122,12 +1107,7 @@ fn deterministic_fallback_clean(input: &GuardInput<'_>) -> String {
             .last()
             .is_some_and(|c| matches!(c, '.' | '?' | '!' | ':' | ';' | '»'));
         if !ends_punct {
-            let first_word = cleaned
-                .split_whitespace()
-                .next()
-                .map(normalize_word_edge_punct)
-                .unwrap_or_default();
-            if QUESTION_STARTERS.contains(&first_word.as_str()) {
+            if looks_like_question(&cleaned) {
                 cleaned.push('?');
             } else {
                 cleaned.push('.');
@@ -1136,6 +1116,273 @@ fn deterministic_fallback_clean(input: &GuardInput<'_>) -> String {
     }
 
     apply_post_rules(input.profile, &cleaned)
+}
+
+fn fallback_clean_single_line(line: &str, input: &GuardInput<'_>) -> String {
+    let raw_words: Vec<&str> = line.split_whitespace().collect();
+    if raw_words.is_empty() {
+        return String::new();
+    }
+
+    let mut kept: Vec<String> = Vec::with_capacity(raw_words.len());
+    let mut i = 0usize;
+    while i < raw_words.len() {
+        let token = raw_words[i];
+        if token.starts_with('«') && token.ends_with('»') {
+            kept.push(token.to_owned());
+            i += 1;
+            continue;
+        }
+        let norm = normalize_word_edge_punct(token);
+        let prev_norm = kept.last().map(|w| normalize_word_edge_punct(w));
+
+        // 2-sided multi-word discourse fillers ("you know", "i mean", "sort of", "kind of").
+        if i + 1 < raw_words.len() {
+            let next_norm = normalize_word_edge_punct(raw_words[i + 1]);
+            let prev_blocks_you_know = matches!(
+                prev_norm.as_deref(),
+                Some("do" | "did" | "dont" | "don't" | "if" | "that")
+            );
+            let prev_blocks_kind_of = matches!(
+                prev_norm.as_deref(),
+                Some("a" | "what" | "this" | "that" | "any" | "some")
+            );
+            if (norm == "you" && next_norm == "know" && !prev_blocks_you_know)
+                || (norm == "i" && next_norm == "mean")
+                || ((norm == "sort" || norm == "kind") && next_norm == "of" && !prev_blocks_kind_of)
+            {
+                i += 2;
+                continue;
+            }
+        }
+
+        // Strip hard filled pauses and unambiguous discourse fillers.
+        if FALLBACK_HARD_FILLERS.contains(&norm.as_str())
+            || FALLBACK_DISCOURSE_FILLERS.contains(&norm.as_str())
+        {
+            i += 1;
+            continue;
+        }
+
+        // 2-sided contextual filler `"like"` (preserve semantic verb/preposition & comparative uses).
+        if norm == "like" {
+            let next_norm = raw_words
+                .get(i + 1)
+                .map(|w| normalize_word_edge_punct(w))
+                .unwrap_or_default();
+            if !is_semantic_like_context(prev_norm.as_deref(), &next_norm) {
+                i += 1;
+                continue;
+            }
+        }
+
+        // Collapse immediate single-word stutters (`I I` -> `I`, `the the` -> `the`).
+        if let Some(prev) = kept.last()
+            && !norm.is_empty()
+            && normalize_word_edge_punct(prev) == norm
+        {
+            i += 1;
+            continue;
+        }
+
+        kept.push(token.to_owned());
+        i += 1;
+    }
+
+    // Collapse 2-word and 3-word consecutive clause restarts (`we need we need` -> `we need`).
+    let collapsed = collapse_multiword_restarts(kept);
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let joined = collapsed.join(" ");
+    let itn = apply_spoken_punctuation(&normalize_itn_pre_llm(&joined));
+    format_code_mode(&itn, input.profile, &[], &[])
+}
+
+fn is_semantic_like_context(prev: Option<&str>, next: &str) -> bool {
+    let prev_semantic = prev.is_some_and(|p| {
+        matches!(
+            p,
+            "look"
+                | "looks"
+                | "looked"
+                | "looking"
+                | "feel"
+                | "feels"
+                | "felt"
+                | "feeling"
+                | "sound"
+                | "sounds"
+                | "seem"
+                | "seems"
+                | "would"
+                | "really"
+                | "just"
+                | "something"
+                | "anything"
+                | "nothing"
+                | "more"
+                | "less"
+                | "much"
+                | "acts"
+                | "is"
+                | "was"
+                | "are"
+                | "were"
+                | "be"
+                | "i"
+                | "we"
+                | "you"
+                | "they"
+                | "she"
+                | "he"
+                | "dont"
+                | "don't"
+                | "didnt"
+                | "didn't"
+                | "not"
+        )
+    });
+    let next_semantic = matches!(
+        next,
+        "a" | "an"
+            | "the"
+            | "this"
+            | "that"
+            | "mine"
+            | "yours"
+            | "him"
+            | "her"
+            | "them"
+            | "us"
+            | "me"
+            | "crazy"
+            | "magic"
+            | "home"
+    );
+    prev_semantic || next_semantic
+}
+
+fn collapse_multiword_restarts(tokens: Vec<String>) -> Vec<String> {
+    let mut current = tokens;
+    for span in [3usize, 2] {
+        let mut out: Vec<String> = Vec::with_capacity(current.len());
+        let mut i = 0usize;
+        while i < current.len() {
+            if i + span * 2 <= current.len() {
+                let left: Vec<String> = current[i..i + span]
+                    .iter()
+                    .map(|t| normalize_word_edge_punct(t))
+                    .collect();
+                let right: Vec<String> = current[i + span..i + span * 2]
+                    .iter()
+                    .map(|t| normalize_word_edge_punct(t))
+                    .collect();
+                let has_sentinel = current[i..i + span * 2]
+                    .iter()
+                    .any(|t| t.starts_with('«') && t.ends_with('»'));
+                if !has_sentinel && left == right && left.iter().all(|w| !w.is_empty()) {
+                    out.extend_from_slice(&current[i..i + span]);
+                    i += span * 2;
+                    continue;
+                }
+            }
+            out.push(current[i].clone());
+            i += 1;
+        }
+        current = out;
+    }
+    current
+}
+
+fn looks_like_question(text: &str) -> bool {
+    let words: Vec<String> = text
+        .split_whitespace()
+        .take(3)
+        .map(normalize_word_edge_punct)
+        .collect();
+    let Some(first) = words.first().map(String::as_str) else {
+        return false;
+    };
+    if matches!(first, "what" | "who" | "where" | "when" | "why") {
+        return true;
+    }
+    if first == "how" {
+        return words.get(1).is_some_and(|w| {
+            !matches!(w.as_str(), "nice" | "great" | "cool" | "awesome" | "funny")
+        });
+    }
+    // Auxiliary-inverted questions (`is it`, `can we`, `do you`, `have you`, `should we`, ...).
+    let is_aux = QUESTION_STARTERS.contains(&first) || first == "have" || first == "has";
+    if is_aux {
+        return words.get(1).is_some_and(|second| {
+            matches!(
+                second.as_str(),
+                "i" | "we"
+                    | "you"
+                    | "they"
+                    | "he"
+                    | "she"
+                    | "it"
+                    | "this"
+                    | "that"
+                    | "there"
+                    | "the"
+                    | "anyone"
+                    | "someone"
+                    | "everyone"
+                    | "rust"
+                    | "my"
+                    | "our"
+                    | "your"
+            )
+        });
+    }
+    false
+}
+
+fn all_inline_backticks_are_safe_grounded_identifiers(
+    candidate: &str,
+    raw_lower: &str,
+    active_candidates: &[RetrievedCandidate],
+) -> bool {
+    let mut rest = candidate;
+    let mut saw_pair = false;
+    while let Some(open) = rest.find('`') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('`') else {
+            return false;
+        };
+        saw_pair = true;
+        let inner = &after_open[..close];
+        if inner.is_empty()
+            || inner.len() > 96
+            || !inner.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'@')
+            })
+        {
+            return false;
+        }
+        let inner_lower = inner.to_ascii_lowercase();
+        let inner_alnum: String = inner_lower
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let raw_alnum: String = raw_lower
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let grounded_in_raw = raw_lower.contains(&inner_lower)
+            || (!inner_alnum.is_empty() && raw_alnum.contains(&inner_alnum));
+        let grounded_in_cand = active_candidates
+            .iter()
+            .any(|c| c.canonical.eq_ignore_ascii_case(inner));
+        if !grounded_in_raw && !grounded_in_cand {
+            return false;
+        }
+        rest = &after_open[close + 1..];
+    }
+    saw_pair
 }
 
 fn replace_phrase_case_insensitive(text: &str, phrase: &str, replacement: &str) -> String {
@@ -1337,7 +1584,10 @@ fn extract_content_stems(
         }
     }
     for tok in folded_tokens {
-        if tok.is_empty() || CONTENT_STOPWORDS.contains(&tok.as_str()) {
+        if tok.is_empty()
+            || CONTENT_STOPWORDS.contains(&tok.as_str())
+            || (tok.len() >= 2 && tok.bytes().all(|b| b == b'0'))
+        {
             continue;
         }
         // Map common ITN unit abbreviations to shared canonical stem.

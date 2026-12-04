@@ -79,7 +79,7 @@ const SELF_REPAIR_PHRASES: &[&str] = &[
     "sorry",
 ];
 
-/// Spoken formatting directives requiring structural rewriting.
+/// Spoken formatting and punctuation directives requiring structural rewriting.
 const SPOKEN_FORMATTING_PHRASES: &[&str] = &[
     "new line",
     "newline",
@@ -88,7 +88,17 @@ const SPOKEN_FORMATTING_PHRASES: &[&str] = &[
     "bullet points",
     "number one",
     "first topic",
+    "question mark",
+    "exclamation mark",
+    "exclamation point",
+    "open paren",
+    "close paren",
+    "comma",
+    "semicolon",
 ];
+
+/// Run-on word count threshold above which unpunctuated prose must route through the cleanup LLM.
+const RUNON_WORD_THRESHOLD: usize = 18;
 
 /// Email greeting lead-ins that require `\n\n` paragraph structuring when single-line.
 const EMAIL_GREETING_LEADS: &[&str] = &["hi", "hello", "dear", "hey"];
@@ -106,8 +116,10 @@ pub enum FastPathReason {
     ContainsFiller,
     /// Self-repair interregnum detected (`no wait`, `scratch that`, `actually`, etc.).
     ContainsSelfRepair,
-    /// Immediate word stutter detected (`I I`, `the the`).
+    /// Immediate word stutter or 2-3 word clause restart detected (`I I`, `we need we need`).
     ContainsStutter,
+    /// Long unpunctuated run-on utterance requiring clause/sentence punctuation.
+    RunOnProse,
     /// Spoken formatting directive detected (`new line`, `bullet point`, etc.).
     ContainsSpokenFormatting,
     /// Active phonetic vocabulary or code-symbol candidate is not yet in canonical form.
@@ -174,9 +186,17 @@ pub fn classify_fast_path(
         return FastPathDecision::NeedsLlm(FastPathReason::ContainsSelfRepair);
     }
 
-    // Immediate word stutters (`I I`, `the the`, `we we`).
-    if has_immediate_stutter(&words) {
+    // Immediate word stutters or 2-3 word clause restarts (`I I`, `we need we need`).
+    if has_immediate_stutter_or_restart(&words) {
         return FastPathDecision::NeedsLlm(FastPathReason::ContainsStutter);
+    }
+
+    // Run-on prose (>= 18 words with no internal punctuation) needs LLM cadence/punctuation.
+    if !matches!(profile, AppProfile::Terminal | AppProfile::Search)
+        && words.len() >= RUNON_WORD_THRESHOLD
+        && !has_internal_punctuation(trimmed)
+    {
+        return FastPathDecision::NeedsLlm(FastPathReason::RunOnProse);
     }
 
     // Spoken formatting directives.
@@ -247,8 +267,28 @@ fn has_filler(words: &[String], joined: &str) -> bool {
     false
 }
 
-fn has_immediate_stutter(words: &[String]) -> bool {
-    words.windows(2).any(|pair| pair[0] == pair[1])
+fn has_immediate_stutter_or_restart(words: &[String]) -> bool {
+    if words.windows(2).any(|pair| pair[0] == pair[1]) {
+        return true;
+    }
+    // 2-word and 3-word consecutive clause restarts (e.g. `we need we need`, `i think that i think that`).
+    for span in [2usize, 3] {
+        if words.len() >= span * 2 {
+            for i in 0..=words.len() - span * 2 {
+                if words[i..i + span] == words[i + span..i + span * 2] {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_internal_punctuation(trimmed: &str) -> bool {
+    // Ignore the single trailing sentence terminator; check for internal pauses/breaks.
+    let body = trimmed.trim_end_matches(['.', '?', '!']);
+    body.chars()
+        .any(|c| matches!(c, ',' | ';' | ':' | '.' | '?' | '!' | '\n' | '—' | '-'))
 }
 
 fn contains_any_phrase(joined: &str, phrases: &[&str]) -> bool {
