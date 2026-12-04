@@ -18,7 +18,7 @@ use crate::phonetic_rag::{
 use crate::profiles::{AppProfile, ProfileSignals, apply_post_rules, classify_from_context};
 use crate::prompt::{
     OsRandomSource, PromptBundle, RandomSource, SpotlightingConfig, build_prompt_bundle_with_mode,
-    strip_invisible_and_control,
+    strip_chatml_and_think_tokens, strip_invisible_and_control,
 };
 use crate::snippets::{Clock, SnippetEngine, SnippetHydrationTable, SnippetPrePass, SystemClock};
 
@@ -222,7 +222,9 @@ impl DictationPipeline {
         ctx.validate()?;
 
         let profile = classify_from_context(ctx, signals);
-        let sanitized_raw = Zeroizing::new(strip_invisible_and_control(raw_asr));
+        let sanitized_raw = Zeroizing::new(strip_chatml_and_think_tokens(
+            &strip_invisible_and_control(raw_asr),
+        ));
 
         // 1. Two-phase Sentinel Snippets pre-pass (Phase 1a standalone / Phase 1b inline).
         let (post_sentinel_asr, snippet_table) = match self
