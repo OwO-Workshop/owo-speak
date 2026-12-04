@@ -704,3 +704,66 @@ fn trailing_slash_symlink_is_rejected_on_verify_and_import() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn mlx_bundle_import_and_verify_enforces_required_files() -> TestResult {
+    let ws = TempWorkspace::new("mlx-bundle")?;
+    let dest = ws.path().join("models");
+
+    let valid_src = ws.path().join("qwen3-src");
+    fs::create_dir_all(&valid_src)?;
+    fs::write(valid_src.join("config.json"), b"{\"vocab_size\":151936}")?;
+    fs::write(valid_src.join("model.safetensors"), b"fake-weights-bytes")?;
+    fs::write(
+        valid_src.join("tokenizer.json"),
+        b"{\"model\":{\"vocab\":{}}}",
+    )?;
+
+    let (tree_bytes, tree_sha) = hash_directory_tree(&valid_src, false)?;
+    let manifest = ModelManifest {
+        schema_version: 1,
+        models: vec![ModelEntry {
+            id: "qwen3-0.6b-mlx".to_owned(),
+            display_name: "Qwen3 0.6B MLX Bundle".to_owned(),
+            role: ModelRole::Cleanup,
+            format: ModelFormat::MlxBundle,
+            url: "https://github.com/OwO-Workshop/owo-speak/releases/download/models-v0.1.0/qwen3-0.6b-mlx.tar.gz".to_owned(),
+            byte_size: tree_bytes,
+            sha256: tree_sha.clone(),
+            extracted_byte_size: Some(tree_bytes),
+            extracted_sha256: Some(tree_sha),
+            license_spdx: "Apache-2.0".to_owned(),
+            license_url: "https://www.apache.org/licenses/LICENSE-2.0".to_owned(),
+            attribution: "Qwen3-0.6B (Apache-2.0).".to_owned(),
+            optional: false,
+        }],
+    };
+    manifest.validate()?;
+
+    let report = import_local_model(&manifest, "qwen3-0.6b-mlx", &valid_src, &dest, false)?;
+    assert_eq!(
+        report.installed_path,
+        fs::canonicalize(&dest)?.join("qwen3-0.6b-mlx")
+    );
+    let verify = verify_models_dir(&manifest, &dest)?;
+    assert_eq!(verify.models.len(), 1);
+
+    // Removing tokenizer.json fails verification closed.
+    fs::remove_file(dest.join("qwen3-0.6b-mlx").join("tokenizer.json"))?;
+    assert!(matches!(
+        verify_models_dir(&manifest, &dest),
+        Err(FetchError::VerificationFailed { .. })
+    ));
+
+    // Importing an incomplete MLX directory (missing tokenizer.json) fails closed.
+    let bad_src = ws.path().join("bad-mlx");
+    fs::create_dir_all(&bad_src)?;
+    fs::write(bad_src.join("config.json"), b"{}")?;
+    fs::write(bad_src.join("model.safetensors"), b"bytes")?;
+    let dest2 = ws.path().join("models2");
+    assert!(matches!(
+        import_local_model(&manifest, "qwen3-0.6b-mlx", &bad_src, &dest2, true),
+        Err(FetchError::InvalidDestination { .. })
+    ));
+    Ok(())
+}

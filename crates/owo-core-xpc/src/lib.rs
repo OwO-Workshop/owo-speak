@@ -9,6 +9,8 @@ compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exc
 pub mod engine;
 /// Typed errors for `owo-core-xpc`.
 pub mod error;
+/// Live local cleanup backend selector (`owo-qwen3-metal` + deterministic fallback).
+pub mod live_backend;
 /// Bounded, redacted XPC wire request/response protocol.
 pub mod protocol;
 /// Zero-copy 256 KiB dual-channel `mmap` SPSC PCM ring (`Ch0: Me` + `Ch1: Others`).
@@ -18,6 +20,10 @@ pub mod xpc_ffi;
 
 pub use engine::{CoreEngine, CoreTransport, InProcessCoreTransport, XpcCoreClient};
 pub use error::{XpcCoreError, XpcCoreResult};
+pub use live_backend::{
+    LiveCleanupBackend, discover_qwen3_model_dir, is_valid_qwen3_bundle_dir,
+    open_live_cleanup_backend,
+};
 pub use protocol::{
     CoreRequest, CoreResponse, DictationReply, MAX_INLINE_PCM_SAMPLES, MAX_XPC_FRAME_BYTES,
     decode_request, decode_response, encode_request, encode_response,

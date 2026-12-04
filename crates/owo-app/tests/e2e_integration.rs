@@ -729,3 +729,90 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
 
     Ok(())
 }
+
+#[test]
+fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
+    use owo_app::{DesktopCommand, LiveDesktopCoordinator, WorkerEvent, build_hotword_hints};
+    use owo_macos::{
+        AccessibilityStatus, HotkeyConfig, KVK_ANSI_O, MenuBarPaths, ModifierFlags, RawTapEvent,
+        TriggerKey,
+    };
+
+    // Hotword hints deduplicate case-insensitively and cap at 100 entries.
+    let dict: Vec<String> = (0..80).map(|i| format!("Term{i:02}")).collect();
+    let mut syms: Vec<String> = (0..40).map(|i| format!("Symbol{i:02}")).collect();
+    syms.push("term00".to_owned()); // duplicate of Term00
+    syms.push("x".to_owned()); // too short (< 2 chars)
+    let hints = build_hotword_hints(&dict, &syms).ok_or("expected hotwords")?;
+    assert_eq!(hints.len(), owo_app::live_app::MAX_LIVE_HOTWORDS);
+    assert_eq!(hints.entries()[0].term(), "Term00");
+
+    let paths = MenuBarPaths {
+        transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
+        snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
+        dictionary_path: PathBuf::from("/nonexistent/dictionary.toml"),
+        control_socket_path: PathBuf::from("/nonexistent/control.sock"),
+    };
+    let cfg = UiHostConfig {
+        hotkey: HotkeyConfig {
+            trigger: TriggerKey::CommandO,
+            ..HotkeyConfig::default()
+        },
+        ..UiHostConfig::default()
+    };
+    let mut coord = LiveDesktopCoordinator::new(
+        &cfg,
+        paths,
+        PathBuf::from("/nonexistent/speak.toml"),
+        true,
+        AccessibilityStatus::Trusted,
+    )?;
+
+    let cmds = coord.on_tap_event(RawTapEvent::KeyDown {
+        keycode: KVK_ANSI_O,
+        flags: ModifierFlags::COMMAND,
+        timestamp_ns: 1_000_000_000,
+    });
+    assert!(cmds.contains(&DesktopCommand::StartDictation {
+        session_id: 1,
+        command_mode: false,
+    }));
+
+    // Live pause clause formatting updates feed immediately while speaking.
+    let partial_cmds = coord.on_worker_event(
+        WorkerEvent::DictationPartial {
+            session_id: 1,
+            live_text: "Let's ship the release tomorrow.".to_owned(),
+        },
+        1_800_000_000,
+    );
+    assert!(partial_cmds.contains(&DesktopCommand::SyncUi));
+    assert_eq!(
+        coord.feed_model().latest_text(),
+        Some("Let's ship the release tomorrow.")
+    );
+    assert!(
+        coord
+            .feed_model()
+            .render_feed_text()
+            .contains("Live (formatting…)")
+    );
+
+    // Final commit replaces the live-1 temporary row with the saved encrypted record.
+    let _ = coord.on_worker_event(
+        WorkerEvent::DictationCommitted {
+            session_id: 1,
+            record_id: Some("dict-1000".to_owned()),
+            clean_text: "Let's ship the release tomorrow at 3:00 PM.".to_owned(),
+            delivery: "Pasted at cursor + copied to clipboard".to_owned(),
+        },
+        2_500_000_000,
+    );
+    assert_eq!(coord.feed_model().len(), 1);
+    assert_eq!(
+        coord.feed_model().latest_text(),
+        Some("Let's ship the release tomorrow at 3:00 PM.")
+    );
+    assert!(!coord.feed_model().render_feed_text().contains("live-1"));
+    Ok(())
+}

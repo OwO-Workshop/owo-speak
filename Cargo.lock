@@ -732,6 +732,7 @@ dependencies = [
  "owo-dictation",
  "owo-llm",
  "owo-meeting",
+ "owo-qwen3-metal",
  "owo-store",
  "serde",
  "serde_json",

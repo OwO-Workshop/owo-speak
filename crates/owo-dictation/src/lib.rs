@@ -24,6 +24,8 @@ pub mod phonetic_rag;
 pub mod pipeline;
 /// Frontmost application classification, compact `STYLE:` headers, and deterministic post-rules.
 pub mod profiles;
+/// Real-time VAD pause-triggered clause formatter with 1-clause self-repair holdback.
+pub mod progressive;
 /// Static KV-cacheable system prompt, Unicode hygiene, and per-request XML spotlighting.
 pub mod prompt;
 /// Two-phase `aho-corasick` Sentinel Snippets with bounded template hydration.
@@ -45,6 +47,10 @@ pub use pipeline::{
 pub use profiles::{
     AppProfile, ProfileSignals, ProfileSignalsOwned, apply_post_rules, apply_style_preset,
     classify_profile, stitch_at_caret,
+};
+pub use progressive::{
+    ProgressiveClauseFormatter, is_cross_clause_repair, join_dedup_clauses,
+    strip_overlapping_prefix,
 };
 pub use prompt::{
     ASSISTANT_PREFILL, MAX_UNTRUSTED_CONTEXT_CHARS, OsRandomSource, PromptBundle, RandomSource,

@@ -354,6 +354,24 @@ impl ProgressiveAsrSession {
         }
     }
 
+    /// Polls any newly completed background ASR clauses and returns all committed
+    /// `(sequence_id, text)` pairs in strict chronological order without consuming them,
+    /// allowing live pause-triggered formatting while preserving full stitching in [`Self::finalize`].
+    pub fn committed_clauses_snapshot(&mut self) -> Vec<(u64, String)> {
+        self.drain_ready_outcomes();
+        self.committed
+            .iter()
+            .filter_map(|(&seq, clause)| {
+                let text = clause.transcript.full_text().expose().trim().to_owned();
+                if text.is_empty() {
+                    None
+                } else {
+                    Some((seq, text))
+                }
+            })
+            .collect()
+    }
+
     /// Flushes only the remaining trailing audio tail, awaits in-flight clauses in strict
     /// chronological sequence order, stitches boundaries, and zeroizes all scratch buffers.
     pub fn finalize(mut self) -> AsrResult<AsrTranscript> {

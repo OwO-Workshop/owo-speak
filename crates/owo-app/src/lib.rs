@@ -27,7 +27,8 @@ pub use commands::{
 pub use error::{AppError, AppResult};
 pub use live_app::{
     DesktopCommand, FocusMismatchRecovery, LiveAsrFlavor, LiveDesktopCoordinator, WorkerEvent,
-    classify_focus_mismatch, discover_models_dir, open_live_asr_backend, run_live_desktop_app,
+    build_hotword_hints, classify_focus_mismatch, discover_models_dir, open_live_asr_backend,
+    run_live_desktop_app,
 };
 pub use transcript_window::{
     MAX_FEED_ENTRIES, TranscriptEntry, TranscriptFeedModel, TranscriptWindow,

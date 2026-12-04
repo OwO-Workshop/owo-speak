@@ -290,6 +290,10 @@ fn twenty_second_multi_clause_finalize_completes_under_100ms_tail_budget() -> As
         4,
         "all 4 prior clauses should commit in background while user speaks tail"
     );
+    let snapshot = session.committed_clauses_snapshot();
+    assert_eq!(snapshot.len(), 4);
+    assert_eq!(snapshot[0], (0, "clause one alpha".to_owned()));
+    assert_eq!(snapshot[3], (3, "clause four delta".to_owned()));
 
     // User finishes speaking the final 1.5 s tail and releases hotkey -> finalize().
     push_speech_ms(&mut session, 1_500, 0.2, &mut host_time)?;

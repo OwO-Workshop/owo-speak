@@ -215,6 +215,9 @@ pub fn download_model(
 
         // Drop and remove the `.part` archive now that extraction succeeded.
         drop(part_guard);
+        if entry.format == ModelFormat::MlxBundle {
+            validate_mlx_bundle_required_files(&staged_bundle, &entry.id)?;
+        }
 
         let (extracted_bytes, extracted_sha256) = hash_directory_tree(&staged_bundle, true)?;
         if let (Some(expected_size), Some(expected_hash)) =
@@ -361,7 +364,7 @@ pub fn import_local_model(
                 allow_unpinned,
             ))
         }
-        ModelFormat::Mlmodelc => {
+        ModelFormat::Mlmodelc | ModelFormat::MlxBundle => {
             if src_meta.is_dir() {
                 let mut bundle_guard = create_staged_dir(&staging_root, &entry.id)?;
                 let staged_bundle = bundle_guard
@@ -382,6 +385,9 @@ pub fn import_local_model(
                     &entry.id,
                     max_bytes,
                 )?;
+                if entry.format == ModelFormat::MlxBundle {
+                    validate_mlx_bundle_required_files(&staged_bundle, &entry.id)?;
+                }
 
                 let (bytes, sha256) = hash_directory_tree(&staged_bundle, true)?;
                 if !allow_unpinned {
@@ -459,6 +465,9 @@ pub fn import_local_model(
                     .to_path_buf();
                 extract_verified_archive(&part_path, is_gzip, &staged_bundle, extraction_limit)?;
                 drop(part_guard);
+                if entry.format == ModelFormat::MlxBundle {
+                    validate_mlx_bundle_required_files(&staged_bundle, &entry.id)?;
+                }
 
                 let (bytes, sha256) = hash_directory_tree(&staged_bundle, true)?;
                 if !allow_unpinned
@@ -571,11 +580,11 @@ pub fn verify_models_dir(manifest: &ModelManifest, dir: &Path) -> FetchResult<Ve
 
                 let (expected_size, expected_hash) = entry.expected_installed_pin();
                 let check_result = match entry.format {
-                    ModelFormat::Mlmodelc => {
+                    ModelFormat::Mlmodelc | ModelFormat::MlxBundle => {
                         if !meta.is_dir() {
                             Err(format!(
-                                "model `{}` must be a .mlmodelc directory bundle",
-                                entry.id
+                                "model `{}` must be a `{}` directory bundle",
+                                entry.id, entry.format
                             ))
                         } else {
                             let mode = meta.permissions().mode() & POSIX_MODE_MASK;
@@ -584,6 +593,11 @@ pub fn verify_models_dir(manifest: &ModelManifest, dir: &Path) -> FetchResult<Ve
                                     "model `{}` bundle dir has insecure mode {mode:#o} (expected 0o700)",
                                     entry.id
                                 ))
+                            } else if entry.format == ModelFormat::MlxBundle
+                                && let Err(err) =
+                                    validate_mlx_bundle_required_files(&target_path, &entry.id)
+                            {
+                                Err(err.to_string())
                             } else {
                                 hash_directory_tree(&target_path, true)
                                     .map_err(|err| err.to_string())
@@ -1514,6 +1528,27 @@ fn next_staging_token(label: &str) -> String {
     hasher.update(label.as_bytes());
     let digest = hasher.finalize();
     encode_lower_hex(&digest[..12])
+}
+
+fn validate_mlx_bundle_required_files(bundle_dir: &Path, model_id: &str) -> FetchResult<()> {
+    for required in ["config.json", "model.safetensors", "tokenizer.json"] {
+        let candidate = bundle_dir.join(required);
+        let meta =
+            fs::symlink_metadata(&candidate).map_err(|_| FetchError::InvalidDestination {
+                reason: format!(
+                    "mlx_bundle `{model_id}` is missing required file `{required}` in `{}`",
+                    bundle_dir.display()
+                ),
+            })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(FetchError::InvalidDestination {
+                reason: format!(
+                    "mlx_bundle `{model_id}` required entry `{required}` must be a regular file"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn build_install_report(
