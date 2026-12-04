@@ -275,6 +275,21 @@ impl<K: KeyProvider> TranscriptStore<K> {
         Ok(self.load_index_locked()?.entries.len())
     }
 
+    /// Returns `(transcript_count, latest_updated_at_unix_ms)` from `index.enc` (`0` when empty).
+    pub fn status_stats(&self) -> StoreResult<(usize, u64)> {
+        let _guard = self.io_lock.lock().map_err(|_| StoreError::LockPoisoned {
+            context: "TranscriptStore::status_stats",
+        })?;
+        let index = self.load_index_locked()?;
+        let latest = index
+            .entries
+            .iter()
+            .map(|summary| summary.updated_at_unix_ms)
+            .max()
+            .unwrap_or(0);
+        Ok((index.entries.len(), latest))
+    }
+
     /// Explicitly exports a decrypted transcript as timestamped Markdown (`0600` atomic write).
     ///
     /// Never invoked automatically during `save`, `load`, `list`, or `delete`.
