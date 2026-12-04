@@ -6,9 +6,11 @@ use std::sync::Arc;
 use owo_core::{AppContext, SensitiveText};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
+use crate::code_format::format_code_mode;
 use crate::error::{DictationError, DictationResult};
 use crate::fast_path::{FastPathDecision, classify_fast_path};
 use crate::guard::{GuardConfig, GuardInput, GuardOutcome, GuardViolation, verify_and_clean};
+use crate::itn::{apply_spoken_punctuation, normalize_itn_pre_llm};
 use crate::phonetic_rag::{
     DEFAULT_MAX_PHONETIC_CANDIDATES, DEFAULT_MIN_PHONETIC_SCORE, PhoneticIndex, PhoneticRetrieval,
     RetrievedCandidate,
@@ -256,11 +258,19 @@ impl DictationPipeline {
             && (profile == AppProfile::Search
                 || (profile == AppProfile::Terminal && self.config.bypass_llm_for_terminal));
         if should_profile_bypass {
-            let hydrated = self.snippets.hydrate(
-                post_sentinel_asr.as_str(),
-                &snippet_table,
-                self.clock.as_ref(),
-            );
+            let formatted = if profile == AppProfile::Terminal {
+                format_code_mode(
+                    &normalize_itn_pre_llm(post_sentinel_asr.as_str()),
+                    profile,
+                    code_symbols,
+                    code_symbols,
+                )
+            } else {
+                post_sentinel_asr.as_str().to_owned()
+            };
+            let hydrated = self
+                .snippets
+                .hydrate(&formatted, &snippet_table, self.clock.as_ref());
             let ruled = apply_post_rules(profile, hydrated.as_str());
             return Ok(PreparedTurn::Bypassed(FinalizedUtterance {
                 text: SensitiveText::new(ruled),
@@ -292,9 +302,18 @@ impl DictationPipeline {
             }));
         }
 
+        // 4b. Pre-LLM deterministic Tier-A ITN + spoken punctuation + developer code formatting
+        //     (for Dictation Mode only; Command Mode instructions stay verbatim).
+        let normalized_for_llm = if is_command_mode {
+            post_sentinel_asr.as_str().to_owned()
+        } else {
+            let itn = apply_spoken_punctuation(&normalize_itn_pre_llm(post_sentinel_asr.as_str()));
+            format_code_mode(&itn, profile, code_symbols, code_symbols)
+        };
+
         // 5. Assemble KV-cache-preserving, spotlighted prompt bundle.
         let prompt = build_prompt_bundle_with_mode(
-            post_sentinel_asr.as_str(),
+            &normalized_for_llm,
             ctx,
             profile,
             &phonetic,

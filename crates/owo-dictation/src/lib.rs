@@ -8,12 +8,16 @@
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
 
+/// Pure-Rust Developer & Code Mode formatter (`IdeCode` / `Terminal` flags, paths, casing, `@file`).
+pub mod code_format;
 /// Typed domain errors for dictation pre-pass, prompt assembly, and verification.
 pub mod error;
 /// Sub-millisecond deterministic clean-utterance LLM bypass classifier.
 pub mod fast_path;
 /// Critical-path (`PROG-099`) pure 7-layer anti-chatbot and prompt-injection guard.
 pub mod guard;
+/// Pure-Rust hybrid Inverse Text Normalization (ITN) and conservative spoken punctuation.
+pub mod itn;
 /// Sub-millisecond Double Metaphone + SymSpell Phonetic RAG retriever.
 pub mod phonetic_rag;
 /// End-to-end `DictationPipeline` orchestrator with zeroizing redacted wrappers.
@@ -25,9 +29,11 @@ pub mod prompt;
 /// Two-phase `aho-corasick` Sentinel Snippets with bounded template hydration.
 pub mod snippets;
 
+pub use code_format::format_code_mode;
 pub use error::{DictationError, DictationResult};
 pub use fast_path::{FastPathDecision, FastPathReason, classify_fast_path};
 pub use guard::{GuardConfig, GuardInput, GuardOutcome, GuardViolation, verify_and_clean};
+pub use itn::{apply_spoken_punctuation, normalize_itn_pre_llm};
 pub use phonetic_rag::{
     DEFAULT_MAX_PHONETIC_CANDIDATES, DEFAULT_MIN_PHONETIC_SCORE, PhoneticCategory, PhoneticEntry,
     PhoneticIndex, PhoneticRetrieval, RetrievedCandidate, decompound_identifier, double_metaphone,
