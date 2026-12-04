@@ -12,8 +12,11 @@ An open-source CNC bead-blasted matte-black 6061 aluminum and satin-brass deskto
 ### OwO Pad
 A matching CNC aluminum and satin-brass `2x1` smooth-top 3-key hot-swap mechanical keypad (`78.0 x 40.0 x 20.0 mm`) running `RP2040` + QMK/Vial WebHID. It snaps flush onto the front of OwO Terminal via a zero-cable 5-pin magnetic pogo dock (forming a `78.0 x 107.0 x 50.0 mm` monolith with a continuous coplanar RGB light bar) or detaches anywhere on the desk over its own rear USB-C port.
 
-### OwO Studio
-A zero-install static web configurator (`host/web/`, hosted on GitHub Pages) modeled on Wooting's browser workflow. It pairs Chromium WebSerial (OwO Terminal avatars, Status Cards, Foley clips, RGB, `esptool-js` flashing, 1-click Factory Wipe), Vial WebHID (OwO Pad keymaps, layers, macros, coplanar RGB sync), and a live 60 FPS Three.js 3D Digital Twin with offline preview mode - with zero backend, zero third-party runtime fetches, and a strict CSP.
+### OwO Studio (Transitioning to Native Hardware Studio in `OwO Control.app`)
+- **Native Hardware Studio inside [`OwO Control.app`](owo-control.md) (Primary on Apple Silicon macOS):**
+  - **Phase 1 (Immediate):** Native IOKit Serial (`VID 0x303A`, Hub Port 2 via `owo-hw-broker`) + IOKit Vial HID (`0xFF60/0x61`) + unified **OwO Pad** 4-layer keymap and **OwO Helper** `F16`-`F18` macro editor directly inside `OwO Control.app` (eliminating browser WebSerial/WebHID popups and external web charter drift).
+  - **Phase 2:** Native Metal 3D Digital Twin rendering `.glb` assets exported from **Blender 5.2.1 LTS** + embedded `espflash` recovery flasher.
+- **Web `OwO Studio` (`host/web/`):** Zero-install static web configurator (GitHub Pages) with WebSerial, Vial WebHID, `esptool-js`, and Three.js 3D Digital Twin (strict CSP, zero external font/GitHub API fetches). Once Phase 2 ships in `OwO Control.app`, web `OwO Studio` serves strictly as a public interactive demo and non-Mac recovery fallback.
 
 ### OwO Helper
 An optional, lightweight native Apple Silicon macOS menu-bar app (`OwO Helper.app`, `host/helper-macos/`, absorbed from `3-key-claude`) that handles what a browser cannot (`ADR-0013`): OS-level global hotkeys (`F13` Hop, `F16`-`F18` Macros) turning an **OwO Pad** or **Wooting UwU** into a one-hand agent remote ("talk, hop, confirm").
@@ -22,9 +25,10 @@ An optional, lightweight native Apple Silicon macOS menu-bar app (`OwO Helper.ap
 - Developers who want ambient visual/audio agent status on their desk, tactile 3-key dictation/hop/confirm control, and open-source hardware they can inspect, flash, re-key, or fabricate themselves (`$113.43` Terminal / `$44.36` Pad @ qty 10-25; `$86.50` / `$30.72` @ qty 100).
 
 ### What It Is NOT
+- **Not a proprietary cloud-tethered hardware stack (`ADR-0014`):** Zero Autodesk Fusion 360, zero EAGLE, zero cloud URNs, zero subscription-gated CAD/ECAD binaries. Every mechanical enclosure, PCB, 3D assembly, and CNC 2D drawing is built 100% locally on Apple Silicon using FOSS **`build123d`** + **KiCad 10 (`kicad-cli`)** + **Blender 5.2.1 LTS** (plus optional **FreeCAD 1.1.4**).
 - **Not a cloud IoT gadget:** No companion cloud account, no phone-home, no on-device HTTP server or Wi-Fi captive portal (`ADR-0004`). Optional Wi-Fi stays off unless explicitly configured.
-- **Not a closed hardware configurator app:** `OwO Studio` (static web) is the sole hardware configurator; `OwO Helper` strictly handles OS-level macOS hotkeys and local actions (`ADR-0013`).
-- **Not locked to Claude Code or Wooting:** Works with any MCP/CLI agent, pairs natively with OwO Pad, and keeps Hub Port 1 rear USB-C 100% compatible with Wooting UwU Stealth or any USB-C peripheral.
+- **Not a closed hardware configurator app:** Native Hardware Studio lives in open-source `OwO Control.app` (with static web `OwO Studio` as public demo / non-Mac recovery fallback); `OwO Helper` strictly handles OS-level macOS hotkeys and local actions (`ADR-0013`).
+- **Not locked to Claude Code or Wooting:** Works with any MCP/CLI agent (via native `owo mcp` + `owo-hw-broker` on macOS), pairs natively with OwO Pad, and keeps Hub Port 1 rear USB-C 100% compatible with Wooting UwU Stealth or any USB-C peripheral.
 
 ---
 
@@ -33,9 +37,9 @@ An optional, lightweight native Apple Silicon macOS menu-bar app (`OwO Helper.ap
 | Surface | OwO Terminal | OwO Pad | OwO Studio | OwO Helper |
 |---|---|---|---|---|
 | **GitHub Repo & Path** | `OwO-Workshop/owo-hardware` (`hardware/`, `firmware/`, `host/protocol/`, `host/mcp/`) | `OwO-Workshop/owo-hardware` (`hardware/`, `firmware/owo-pad/`) | `OwO-Workshop/owo-hardware` (`host/web/`) | `OwO-Workshop/owo-hardware` (`host/helper-macos/`) |
-| **Package / Binary** | `@owo-workshop/protocol`, `@owo-workshop/mcp` (`owo-terminal-mcp`) | QMK/Vial `.uf2` firmware | `@owo-workshop/web` (static bundle) | `OwO Helper.app` (`OwOHelper`) |
-| **Bundle ID / Signature** | - | USB `VID 0x1209` (`pid.codes` PID) | - | `dev.constdecimalserrno.owo-helper` · HotKey sig `"owo!"` (`0x6F77_6F21`) |
-| **Config / Env** | `OWO_SERIAL_PORT`, `OWO_RESPONSE_TIMEOUT_MS` | Onboard EEPROM via Vial WebHID | Browser local state only (zero server) | `~/.config/owo/actions.json` (auto-migrates `~/.config/uwu/`) |
+| **Package / Binary** | `owo-hw-broker` + `owo mcp` (native `arm64` Rust primary on macOS); `@owo-workshop/protocol`, legacy `@owo-workshop/mcp` | QMK/Vial `.uf2` firmware | Native Hardware Studio in `OwO Control.app` + `@owo-workshop/web` (static demo/fallback) | `OwO Helper.app` (`OwOHelper`, Dev ID + notarized) |
+| **Bundle ID / Signature** | `dev.constdecimalserrno.owo-hw-broker` | USB `VID 0x1209` (`pid.codes` PID) | `dev.constdecimalserrno.owo-control` (native) | `dev.constdecimalserrno.owo-helper` · HotKey sig `"owo!"` (`0x6F77_6F21`) |
+| **Config / Env** | `~/.config/owo/hardware.toml` (`schemas/v1/hardware.schema.json`), `OWO_SERIAL_PORT`, `OWO_RESPONSE_TIMEOUT_MS` | `~/.config/owo/hardware.toml` (`[pad]`) + onboard EEPROM via Vial HID | Native IOKit (`OwO Control.app`) / browser local state (web demo) | `~/.config/owo/hardware.toml` (`[helper]`; migrates `~/.config/owo/actions.json` & `~/.config/uwu/`) |
 | **Transport** | Native USB CDC-ACM (`VID 0x303A`, Port 2) + `CP2102N` UART0 (`VID 0x10C4`, Port 3) | 5-pin Magnetic Pogo (Port 4) or Rear USB-C (USB HID / Vial WebHID) | WebSerial + Vial WebHID (Chromium) | Carbon `HIToolbox` hotkeys + `owo-mux` `control.sock` / AppleScript |
 | **License** | Apache-2.0 (sw/fw) + CERN-OHL-P-2.0 (hw) | Apache-2.0 (core) + CERN-OHL-P-2.0 (hw) + GPLv2 QMK `.uf2` notice | Apache-2.0 (+ OFL-1.1 self-hosted fonts) | Apache-2.0 |
 
@@ -66,7 +70,18 @@ Host Apple Silicon Mac (USB-C, single power + data cable, <= 1.15 A worst case)
   - **Rear Audio (`V3`):** `MAX98357AETE+T` (`6 dB`, `1.61 W` `0%` clip) behind a 3rd `TPS2553DBVR` soft-start switch (keeping upstream unswitched VBUS `<= 9.1 uF` USB-compliant) driving factory-sealed `Same Sky CES-693118-34L200` (`F0 = 300 Hz`) with a mandatory firmware `300 Hz` 2nd-order Butterworth HPF.
   - **Ambient RGB:** `6x SK6812MINI-E` via `SN74LV1T34DBVR` level shifter driven by ESP32-S3 RMT with a hard software current cap (`<= 150-200 mA`, default `180 mA`).
   - **Wire Protocol v1 (`docs/PROTOCOL.md`, `host/protocol/`):** Canonical COBS framing (`0x00` delimiter, `4096` B max raw frame), `CRC-16/CCITT-FALSE` (`0x1021`, init `0xFFFF`), 4 frame types (`COMMAND`, `BINARY_PIXEL`, `RESPONSE`, `EVENT`), 14 permanent error codes, supporting `hello`, `device.info`, `avatar.set`, `anim.play`, `foley.play`, `card.show`/`card.clear`, `frame.push`, `rgb.set`, `asset.*`, `config.*`, `telemetry.state` (`20-30 Hz` subscribed only), and `system.factory_wipe`.
-- **Mini MCP Server (`host/mcp/`):** TypeScript strict stdio MCP server exposing 6 locked v1 tools (`set_avatar_state`, `play_foley`, `set_ambient_rgb`, `show_status_card`, `clear_card`, `get_terminal_status`) for any MCP client (Claude Code, Antigravity, Codex, OpenCode, Cursor, Goose, Zed). Stays alive when hardware is unplugged and returns structured `DEVICE_NOT_CONNECTED` JSON.
+- **Native Hardware Broker & MCP (`owo-hw-broker` + `owo mcp`):** On Apple Silicon macOS, the `launchd` socket-activated Rust **`owo-hw-broker`** (`0%` idle CPU/RAM when unplugged) holds exclusive ownership of USB CDC Port 2 (`VID 0x303A`), eliminating `/dev/cu.usbmodem*` serial lock collisions and the `60-90 MB` RSS per-agent cost of the legacy Node.js `@owo-workshop/mcp` bridge. Standalone [`owo mcp`](owo-control.md) exposes safe underscore-named tools (`owo_hardware_set_avatar_state`, `owo_hardware_play_foley`, `owo_hardware_set_ambient_rgb`, `owo_hardware_show_status_card`, `owo_hardware_clear_card`, `owo_hardware_get_status`) while permanently blocking `system.factory_wipe`, `espflash`, and Vial EEPROM writes.
+
+### Part 1.5: `ADR-0014` - 100% FOSS Local Apple Silicon Hardware Toolchain
+Supersedes legacy Autodesk Fusion 360 / EAGLE (`ADR-0005`), where installed builds broke `Push to 3D PCB` (`fusion-signoff.json:27`: `"push_3d_status": "unsupported_in_installed_fusion_build"`) and produced zero automated 2D CNC PDF drawings while `owo-hardware` was already ~80% pure-Python (`~14,500+` LOC):
+
+| Domain | Canonical FOSS Tool (`arm64` Local-Only) | Role & Verification Gate | Explicitly Rejected |
+|---|---|---|---|
+| **MCAD (Enclosures & Docked Assembly)** | **`build123d`** (Apache-2.0, Python B-Rep on OpenCASCADE `arm64` wheels via `uv`) + `ocp-vscode` + optional **FreeCAD `1.1.4`** (GUI/TechDraw) | Exact analytic STEP B-Rep solids (`build_terminal_mcad.py`, `build_pad_mcad.py`), headless CI regression tests within `±0.001 mm` against frozen Rev A `.step` baselines, exact OCCT `.intersect() == 0` docked assembly interference checks (`#31`), and automated 2D CNC PDF drawings. | Autodesk Fusion 360 (proprietary, cloud URNs, broken 3D PCB push); OpenSCAD (mesh-only STL breaks CNC CAM); CadQuery (superseded by `build123d`). |
+| **ECAD (4-Layer `90 Ω` PCBs)** | **KiCad `10.0.8`** (GPLv3+, native `arm64`, `brew install --cask kicad`) + headless **`kicad-cli`** | Native EAGLE XML import of existing 4-layer `90 Ω` impedance-controlled boards, headless `kicad-cli` ERC/DRC, Jobsets, Gerbers, Excellon drills, BOM, CPL, and working native **3D PCB `.step`** export directly into `build123d`. | Autodesk EAGLE / Fusion Electronics (cloud-tethered); `atopile` / `tscircuit` (immature for existing 4-layer `90 Ω` boards). |
+| **Visuals & Digital Twin** | **Blender `5.2.1 LTS`** (GPLv3, native `arm64` Metal GPU) | Retained as-is: BVH clearance audits, 4K renders, and `.glb` assets powering both web `OwO Studio` and `OwO Control.app`'s Phase 2 Metal 3D Digital Twin. | Fusion Cloud Render (cloud-tethered subscription lock-in). |
+
+Zero-rework 5-step migration (runs cleanly without blocking Gate 1 `#22`): (0) install KiCad `10.0.8`, FreeCAD `1.1.4`, and `build123d` via `uv`; (1) ratify `ADR-0014`; (2) import EAGLE XML into KiCad 10 and wire `kicad-cli` ERC/DRC/Gerbers/3D STEP; (3) port MCAD generators to `build123d` with `±0.001 mm` Rev A regression tests + 2D CNC PDFs; (4) verify unified docked assembly `#31` (`OCCT .intersect() == 0`), then archive/decommission `.f3d`/`.fsch`/`.fbrd` files and Fusion MCP servers.
 
 ### Part 2: OwO Pad
 - **Dual-Mode Hardware (`ADR-0011`, `ADR-0012`):** Co-leveled PCB (`Z = 7.30-8.90 mm`) matching Terminal's Z-datum so `Mill-Max 399-10-105-10-008000` flat gold targets mate directly at `Z_pogo = 10.17 mm` with zero riser PCBs. Captive blind `Ø8x3 mm` N52 magnets + bolted `1018` steel keeper (`~1.39 kgf` net retention, zero pull-out). `TI TPS2116DRLR` (USB-C priority, true reverse-current blocking) + `TI TS3USB221ARSER` arbitrate docked vs detached USB-C safely.
@@ -93,9 +108,9 @@ Host Apple Silicon Mac (USB-C, single power + data cable, <= 1.15 A worst case)
 This repository spans two explicit execution domains locked in [`CHARTER.md`](../CHARTER.md) §2:
 
 ### Apple Silicon Host (`aarch64-apple-darwin`)
-- **OwO Helper (`host/helper-macos/`):** Compiled strictly for `arm64-apple-macos` with `-O -whole-module-optimization`. Uses kernel event-driven Carbon hotkeys (`RegisterEventHotKey`) with zero background polling loops (`0%` idle CPU, zero idle wakeups). Bounds `owo-mux` socket probing to `<= 500 ms` so Hop never stalls keyboard focus.
-- **OwO Terminal MCP (`@owo-workshop/mcp`):** Event-driven Node.js (`>= 22.12.0`) stdio transport with lazy serial port discovery (`VID 0x303A` filter) and bounded `1500 ms` command timeouts.
-- **OwO Studio (`host/web/`):** Runs at 60 FPS on Apple Silicon Metal-backed WebGL (Three.js) with zero server round-trips; `telemetry.state` streams at `20-30 Hz` only while a configurator tab is subscribed (`0` overhead when disconnected).
+- **Native Hardware Studio (`OwO Control.app`) & `owo-hw-broker`:** Phase 1 IOKit Serial (`0x303A`) + Vial HID (`0xFF60/0x61`) and Phase 2 Metal 3D Digital Twin run natively on Apple Silicon Unified Memory. `owo-hw-broker` is `launchd` socket-activated (`0%` CPU, `0 MB` RAM when unplugged) and feeds `~2 MB` / `< 5 ms` standalone `owo mcp` (replacing the `60-90 MB` RSS per-agent Node.js `@owo-workshop/mcp` bridge on macOS).
+- **OwO Helper (`host/helper-macos/`):** Compiled strictly for `arm64-apple-macos` with `-O -whole-module-optimization` and signed + notarized under `ADR-0005` Developer ID (preventing Accessibility TCC resets on rebuild). Uses kernel event-driven Carbon hotkeys (`RegisterEventHotKey`) with zero background polling loops (`0%` idle CPU, zero idle wakeups). Bounds `owo-mux` socket probing to `<= 500 ms` so Hop never stalls keyboard focus.
+- **Web `OwO Studio` (`host/web/`):** Public demo and non-Mac recovery fallback running at 60 FPS on WebGL (Three.js) with zero server round-trips, zero external fonts, and zero GitHub API calls; `telemetry.state` streams at `20-30 Hz` only while subscribed (`0` overhead when disconnected).
 
 ### Desk Hardware MCUs (`ESP32-S3` & `RP2040`)
 - **OwO Terminal (`ESP32-S3-WROOM-1-N16R8`):** Non-blocking DMA everywhere - QSPI DMA for `600x450` RGB565 double-buffered AMOLED refresh (60 FPS), I2S DMA with real-time `300 Hz` biquad HPF for zero-underrun Foley playback, and hardware RMT peripheral for deterministic `SK6812MINI-E` timing. Host unit test suite builds and runs under ASan + UBSan (`make -C firmware test`) for both `terminal_v3` and `waveshare_241` targets.
@@ -119,25 +134,27 @@ Per [`policies/security.md`](../policies/security.md):
 
 ## 6. Interfaces & Integration Points
 
-- **With OwO Spec:** Syncs `.owo-spec/` via `scripts/sync-spec.sh`; harmonizes `host/protocol/src/constants.ts`, firmware avatar accents, and `OwO Studio` CSS custom properties with `tokens/tokens.json` & `tokens/tokens.css`.
+- **With OwO Spec:** Syncs `.owo-spec/` via `scripts/sync-spec.sh`, validates `~/.config/owo/hardware.toml` against `schemas/v1/hardware.schema.json`, and harmonizes `host/protocol/src/constants.ts`, firmware avatar accents, and `OwO Studio` CSS custom properties with `tokens/tokens.json` & `tokens/tokens.css`.
+- **With OwO Control & Standalone `owo mcp`:** `OwO Control.app` hosts the native Phase 1/2 Hardware Studio (IOKit Serial + Vial HID + unified OwO Pad / OwO Helper editor + Metal 3D Digital Twin), while `owo-hw-broker` multiplexes USB CDC Port 2 (`VID 0x303A`) for both `OwO Control.app`, `OwO Mux`, and standalone `owo mcp` (`owo_hardware_*`).
 - **With OwO Mux:**
-  - **OwO Helper -> OwO Mux:** On `F13` Hop, probes `~/Library/Application Support/owo-mux/control.sock` (`<= 500 ms`) and calls `owo-mux ctl sessions next-attention` / `sessions cycle next` first, falling back to iTerm2/Ghostty AppleScript if Mux is absent. Example `new-agent-session.sh` uses `owo-mux ctl sessions create` when Mux is live.
-  - **OwO Mux -> OwO Terminal (`MUX-06`):** Optional opt-in bridge sends aggregate session state to OwO Terminal over USB CDC Wire Protocol v1 (`avatar.set`, `foley.play`, `rgb.set`).
+  - **OwO Helper -> OwO Mux:** On `F13` Hop, probes `~/Library/Application Support/owo/mux/control.sock` (`<= 500 ms`) and calls `owo-mux ctl sessions next-attention` / `sessions cycle next` first, falling back to iTerm2/Ghostty AppleScript if Mux is absent. Example `new-agent-session.sh` uses `owo-mux ctl sessions create` when Mux is live.
+  - **OwO Mux -> OwO Terminal (`MUX-06`):** Optional opt-in bridge sends aggregate session state via `owo-hw-broker` (`broker.sock`) to OwO Terminal over USB CDC Wire Protocol v1 (`avatar.set`, `foley.play`, `rgb.set`).
 - **With OwO Speak:** OwO Pad's Key 0 (`KC_RCTL`, unwrapped zero-lag Talk modifier) pairs directly with **OwO Speak** (and system dictation) for push-to-talk / hands-free local voice prompting with zero dependency on OwO Helper.
-- **With OwO Harness:** OwO Helper's `~/.config/owo/actions.json` can bind any OwO Harness macro (`new-ticket.sh`, `new-chat.sh`) directly to OwO Pad `F16`-`F18` macro keys.
-- **With Any External Agent:** `@owo-workshop/mcp` (`owo-terminal-mcp`) gives Claude Code, Antigravity, Codex, OpenCode, Cursor, Windsurf, Zed, or Goose direct control over OwO Terminal with zero dependency on OwO Mux or OwO Harness.
+- **With OwO Harness:** OwO Helper's `~/.config/owo/hardware.toml` (`[helper.macros]`, migrating `actions.json`) can bind any OwO Harness macro (`new-ticket.sh`, `new-chat.sh`) directly to OwO Pad `F16`-`F18` macro keys.
+- **With Any External Agent:** Standalone `owo mcp --service hardware` (backed by `owo-hw-broker` on macOS) gives Claude Code, Antigravity, Codex, OpenCode, Cursor, Windsurf, Zed, or Goose direct, zero-contention control over OwO Terminal with zero dependency on OwO Mux or OwO Harness.
 
 ---
 
 ## 7. Non-Goals & Open Architecture Decisions
 
 ### Non-Goals
+- Using Autodesk Fusion 360, Autodesk EAGLE, or any cloud-tethered proprietary CAD/ECAD toolchain (`ADR-0014`).
 - Hosting an on-device HTTP server or captive Wi-Fi portal on `ESP32-S3` or `RP2040` (`ADR-0004`).
 - Adding physical buttons, rotary encoders, touchscreens, tally LEDs, or wall power bricks to OwO Terminal (`ADR-0002`, `ADR-0011`).
-- Turning OwO Helper into a hardware configurator (hardware configuration belongs exclusively in OwO Studio per `ADR-0013`).
+- Turning OwO Helper into a hardware configurator (hardware configuration belongs exclusively in `OwO Control.app`'s Native Hardware Studio and web `OwO Studio` fallback per `ADR-0013`).
 - Shipping Intel `x86_64` or Windows/Linux native builds of OwO Helper (`CHARTER.md` Pillar 3).
 
 ### Open Architecture Decisions
-1. **Official `pid.codes` USB PID Registration (`TERM-05`):** Replace temporary OwO Pad PID `0x0002` under `VID 0x1209` with a permanently assigned `pid.codes` PID atomically across `keyboard.json`, `vial.json`, `host/protocol`, `OwO Studio` WebHID filters, and docs.
-2. **Developer ID Notarization for `OwOHelper.dmg`:** Align `OwO Helper.app` release packaging with `owo-mux` `ADR-0005` (Developer ID signing + Apple notarization on `macos-15` CI) so macOS Accessibility permissions survive upgrades cleanly instead of resetting on ad-hoc CDHash changes.
-3. **Future `v2` Articulated `OwO Arm` Extensibility:** Keep `telemetry.state` JSON fields extensible for future articulated hardware bodies without breaking `v1` `S1-Audio V3` Wire Protocol framing or `OwO Studio`'s 3D Digital Twin contract.
+1. **Official `pid.codes` USB PID Registration (`TERM-05`):** Replace temporary OwO Pad PID `0x0002` under `VID 0x1209` with a permanently assigned `pid.codes` PID atomically across `keyboard.json`, `vial.json`, `host/protocol`, `OwO Control` IOKit filters, `OwO Studio` WebHID filters, and docs.
+2. **Legacy `@owo-workshop/mcp` Retirement Timeline:** Retire or freeze the Node.js `@owo-workshop/mcp` bridge once native `owo-hw-broker` + `owo mcp` reaches v1.0 parity on Apple Silicon macOS.
+3. **Future `v2` Articulated `OwO Arm` Extensibility:** Keep `telemetry.state` JSON fields extensible for future articulated hardware bodies without breaking `v1` `S1-Audio V3` Wire Protocol framing or the `build123d` / Blender Digital Twin contract.

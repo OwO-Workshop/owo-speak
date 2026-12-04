@@ -114,7 +114,8 @@ Per [`policies/security.md`](../policies/security.md):
 
 ## 6. Interfaces & Integration Points
 
-- **With OwO Spec:** Mirrors `CHARTER.md`, `policies/`, `products/`, `tokens/`, and `templates/` into `.owo-spec/` and runs `check-owo-spec.yml` in CI.
+- **With OwO Spec:** Mirrors `CHARTER.md`, `policies/`, `products/`, `schemas/`, `tokens/`, and `templates/` into `.owo-spec/` and runs `check-owo-spec.yml` in CI.
+- **With OwO Control & Standalone `owo mcp`:** Declarative non-secret settings live in `~/.config/owo/harness.toml` (`schemas/v1/harness.schema.json`), shell tools can consume `owo config export-env`, and `owo mcp` exposes strictly read-only `owo_harness_*` inspection (never auto-executing Zone A scripts from Zone B).
 - **With OwO Mux (Option C: Standalone Layer 0 + First-Class Opt-In Bridge):**
   - `tools/macros/macro-helpers.sh`: When `owo-mux` is on `PATH` and `control.sock` is live, launches sessions via `owo-mux ctl sessions create --cwd <dir> --program <cmd> --arg ...` before falling back to iTerm2 / Ghostty / Terminal.app.
   - `tools/artifact/artifact.sh`: When `TERM_PROGRAM="OwOMux"` or `OWO_MUX_SOCKET` is live, calls `owo-mux ctl artifact open --path <file> --title <title>` (additive to Mux's passive PTY `ArtifactStreamScanner`), falling back cleanly to local browser or remote `artifact pull`.

@@ -4,36 +4,45 @@ Every repository in **The OwO Line** fails closed. Local developer tools sit on 
 
 ---
 
-## 1. Zero-Network OwO Core (Local-Only Connectivity Boundary)
+## 1. Zero-Network OwO Core & 3-Zone Installer Privilege Separation (Zones B1 / B2 / B3)
 
-Across **The OwO Line**, **no OwO product binary, daemon, XPC service, static web UI, or hardware firmware may initiate or accept network connections** - zero telemetry, zero update checks, zero cloud APIs, zero external CDN fetches.
+Across **The OwO Line**, **no Zone B1 runtime binary, daemon, XPC service, static web UI, or hardware firmware may initiate or accept network connections** - zero telemetry, zero update checks, zero cloud APIs, zero external CDN or GitHub API fetches.
 
-- **Sole permitted exceptions:**
-  1. **User-launched inner workloads:** Coding agents, shells, `gh`, or SSH sessions explicitly launched by the user *inside* an OwO terminal/PTY (`OwO Mux`). The OwO host app itself still initiates zero network connections.
-  2. **Isolated one-shot offline fetchers:** Explicitly user-invoked, short-lived fetch utilities (such as `owo-fetch` in `OwO Speak`) that hold **zero TCC permissions** (no Microphone, Accessibility, Screen Recording, or user data access), verify committed **pinned SHA-256 digests** before atomic install, and support full **air-gap local import** so no user is forced onto the network.
+- **3-Zone trust separation for installs & updates:**
+  1. **Zone B1 (Zero-Network Runtime Apps & Daemons):** Signed, Apple-notarized apps and daemons (`OwO Mux.app`, `OwO Speak.app` / `owo-core.xpc`, `OwO Control.app`, `OwO Helper.app`, `owo`, `owo mcp`, `owo-hw-broker`) hold UI, TCC grants, and encrypted `.owoe` vaults with **zero `com.apple.security.network.client` / `network.server` entitlements** (enforced by CI entitlements lint). User-launched coding agents, shells, `gh`, or SSH sessions running *inside* an `OwO Mux` PTY are the sole runtime network workloads.
+  2. **Zone B2 (Ephemeral Zero-TCC `owo-fetch`):** Explicitly user-invoked, short-lived, App-Sandboxed fetcher holding `com.apple.security.network.client` **only** - **zero TCC permissions** (no Microphone, Accessibility, Screen Recording, Keychain, or user home-dir reads). Connects exclusively to allowlisted TLS 1.3 origins or reads offline air-gapped `.owo-pkg` bundles via `--from-file`.
+  3. **Zone B3 (Offline Fail-Closed Verifier):** Zero-network verifier gating every downloaded or air-gap byte before anything touches `/Applications` or `~/.local/bin`: validates **pinned SHA-256**, **SLSA Sigstore `.sigstore.json`**, **Developer ID Team ID**, **dual-stapled Apple notarization**, and **zero-network entitlements lint** before atomic `rename(2)`.
 - **OS-enforced zero-network sandboxing:** Sandboxed core XPC services (such as `owo-core.xpc` in `OwO Speak`) MUST set `com.apple.security.app-sandbox = true` with **zero network entitlements** (neither `com.apple.security.network.client` nor `com.apple.security.network.server`).
 - **Build & dependency audits:** CI audits Cargo/Node/Swift dependency trees and app entitlements against accidental HTTP clients, socket listeners, or third-party telemetry SDKs.
 
 ---
 
-## 2. Encrypt Sensitive Local Data at Rest
+## 2. 3-Zone Config/Vault Layout, `.owoe` Encryption at Rest & Keychain Crypto-Shred
 
-Sensitive user data persisted to disk (starting with `OwO Speak` meeting transcripts, personal dictionary/snippets, and any retained audio or sensitive local caches) MUST be encrypted at rest:
+Configuration, sensitive vaults, and mutable harness workspaces are strictly separated into three zones:
 
-- **Authenticated encryption:** Encrypt records with **`AES-256-GCM`** or **`ChaCha20-Poly1305`** using a unique CSPRNG nonce per record and explicit Associated Authenticated Data (AAD binding schema version, record ID, and metadata) so tampering or record swapping fails closed.
-- **Hardware-backed key storage:** Store encryption keys exclusively in the **macOS Keychain / Secure Enclave** with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (zero iCloud Keychain sync, zero plaintext keys on disk, zero hardcoded fallback keys).
-- **Memory zeroization & zero default audio retention:** Zeroize sensitive RAM buffers (raw PCM audio, decrypted transcript text, key bytes) explicitly on drop. Retain **zero raw meeting audio** on disk unless the user explicitly opts in - and encrypt any opted-in audio under the same Keychain/Secure Enclave key.
-- **Cross-product access via authenticated IPC, never plaintext files:** When another OwO product needs sensitive data (for example, `OwO Mux`'s optional `Transcripts` tab reading `OwO Speak` transcripts), access MUST flow through an opt-in, `getpeereid()`-authenticated `0600` Unix domain socket (`control.sock`) rather than writing plaintext files to disk.
+- **Zone 1 - Non-Secret Declarative Config (`~/.config/owo/`, dir `0700`, files `0600`):** Holds `owo.toml`, optional per-product overlays (`mux.toml`, `speak.toml`, `hardware.toml`, `harness.toml`), and `mcp-policy.toml`, validated against `schemas/v1/*.schema.json`. Zero secrets, zero PII, zero personal dictation dictionaries or snippets (`speak.toml` permits non-secret `public_glossary` terms only).
+- **Zone 2 - Runtime State & Encrypted `.owoe` Vaults (`~/Library/Application Support/owo/`, dir `0700`, files `0600`):** Sensitive user data persisted to disk (`OwO Speak` meeting transcripts, personal `dictionary.owoe`, `snippets.owoe`, and any opt-in retained audio) MUST be encrypted at rest using the versioned **`.owoe`** authenticated envelope:
+  - **Authenticated encryption:** **`AES-256-GCM`** (accelerated by ARMv8 hardware Crypto extensions on Apple Silicon) with a unique 96-bit CSPRNG nonce per record and explicit Associated Authenticated Data (AAD binding format version, record ID, and metadata) so tampering or record swapping fails closed.
+  - **Hardware-backed key storage:** Store encryption keys exclusively in the **macOS Keychain / Secure Enclave** with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (zero iCloud Keychain sync, zero plaintext keys on disk, zero hardcoded fallback keys).
+  - **Memory zeroization & zero default audio retention:** Zeroize sensitive RAM buffers (raw PCM audio, decrypted transcript/dictionary text, key bytes) explicitly on drop. Retain **zero raw meeting audio** on disk unless the user explicitly opts in - and encrypt any opted-in audio under the same Keychain/Secure Enclave key.
+  - **Tier-2 Crypto-Shred Uninstall Order (`--purge-data` / `brew uninstall --zap`):** Always invoke **`SecItemDelete`** on the macOS Keychain key **FIRST** (immediately rendering APFS snapshots and SSD wear-level blocks of `.owoe` vaults cryptographically unrecoverable), then delete `~/Library/Application Support/owo/<component>/` and optional overlay TOML, then run `tccutil reset All <bundle-id>`.
+  - **Cross-product access via authenticated IPC, never plaintext files:** When another OwO product needs sensitive data (for example, `OwO Mux`'s optional `Transcripts` tab reading `OwO Speak` transcripts), access MUST flow through an opt-in, `getpeereid()` + `LOCAL_PEERTOKEN`-authenticated `0600` Unix domain socket (`control.sock`).
+- **Zone 3 - Harness Workspace (`$OWO_HOME`, default `~/.owo`, Trust Zone A):** Pull-only prompts/rules/skills; never auto-executed by signed Zone B1 apps.
 
 ---
 
-## 3. File, Directory & IPC Permissions
+## 3. File, Directory, IPC Permissions & Fail-Closed MCP Policy
 
-- **Directories:** All config, state, cache, socket, and staging directories (`~/.config/owo/`, `~/Library/Application Support/owo-mux/`, `$OWO_HOME/cache/`, staging temp dirs) are created with mode `0700`. Reject or fail closed if an existing private runtime/socket directory is group- or world-writable (`mode & 0o022 != 0`).
+- **Directories:** All config, state, cache, socket, and staging directories (`~/.config/owo/`, `~/Library/Application Support/owo/`, `$OWO_HOME/cache/`, `$DARWIN_USER_TEMP_DIR/owo-ssh/`, staging temp dirs) are created with mode `0700`. Reject or fail closed if an existing private runtime/socket directory is group- or world-writable (`mode & 0o022 != 0`).
 - **Files & sockets:** Unix domain sockets, state files, caches, and temp files are created with mode `0600` (set `umask(0o077)` before `bind()` / `mktemp` where applicable).
 - **Local bindings only:** Local daemons, control servers, and MCP transports bind strictly to Unix domain sockets or `127.0.0.1` / `[::1]`. Never bind `0.0.0.0` or `::` by default.
-- **Peer verification:** On macOS Unix domain sockets, verify the connecting peer's effective UID matches `geteuid()` via `getpeereid()` before processing privileged commands.
-- **Fail-closed capability tiers:** Privileged capabilities (such as `owo-mux mcp` `orchestrate` or destructive firmware actions) are **disabled by default** and require explicit user opt-in.
+- **Peer & PTY-ancestry verification:** On macOS Unix domain sockets (`owo-ipc`), verify:
+  1. Effective UID matches `geteuid()` via **`getpeereid()`**;
+  2. Code-signing identity via **`LOCAL_PEERTOKEN`** (and `SecStaticCodeCheckValidity` against the Developer ID Team ID for discovered `OwOComponent` bundles);
+  3. Process-tree ancestry via **`LOCAL_PEERPID`** on `OwO Mux` control/orchestration calls, blocking any agent running inside a Mux PTY from invoking `ctl/call` (`send_keys`, `read_terminal`) on sibling panes.
+- **Fail-closed human-only `mcp-policy.toml`:** Standalone `owo mcp` enforces `~/.config/owo/mcp-policy.toml` (`0600`, immutable via MCP, per-service tiers `off|read-only|prompt-user|allow`, default `off`). Malformed or group/world-writable policy fails closed to `off`. `speak` defaults `off` (opt-in `prompt-user` requires Touch ID / AppKit modal with `16 KiB` cap and `10-min` PID-scoped RAM lease); `hardware` never exposes `system.factory_wipe`, `espflash`, or Vial EEPROM writes; `config` and `harness` stay strictly `read-only`.
+- **Signed component discovery:** Never rely on a mutable unsigned `installed.json` manifest; discover installed OwO components via LaunchServices + code-signed `Info.plist` `OwOComponent` dictionaries + live `lstat()`/`getpeereid()` socket probes.
 
 ---
 
@@ -59,9 +68,9 @@ Sensitive user data persisted to disk (starting with `OwO Speak` meeting transcr
 
 ## 6. Atomic Writes & Temporary Files
 
-- **No predictable `/tmp` paths:** Never read or write fixed paths under `/tmp` (symlink/TOCTOU attack vector).
+- **No predictable `/tmp` paths:** Never read or write fixed paths under `/tmp` (symlink/TOCTOU attack vector). In particular, OpenSSH `ControlPath` sockets MUST live inside per-user `$DARWIN_USER_TEMP_DIR/owo-ssh/` (`0700`, non-symlink), never `/tmp/cb-ssh-*` or `/tmp/owo-*`.
 - **Owned staging directory:** Create temp files and staging directories with `mktemp` / `mktemp -d` inside an owned `0700` directory on the same filesystem as the destination (or `$RUNNER_TEMP` in CI).
-- **Atomic swap:** Write temp files at `0600`, flush/sync critical state files, then atomically replace the target via `rename(2)` / `mv`. Always register cleanup handlers (`EXIT`/`INT`/`TERM` traps in shell; RAII drop guards in Rust) so interrupted runs leave no stale temp files.
+- **Atomic swap:** Write temp files at `0600`, flush/sync critical state files (`fsync`), then atomically replace the target via `rename(2)` / `mv` (acquiring an advisory `flock` lockfile for concurrent TOML writers such as `owo-config-core`). Always register cleanup handlers (`EXIT`/`INT`/`TERM` traps in shell; RAII drop guards in Rust) so interrupted runs leave no stale temp files.
 
 ---
 
@@ -75,16 +84,19 @@ Sensitive user data persisted to disk (starting with `OwO Speak` meeting transcr
 
 ## 8. Language-Specific Safety Rules
 
-### Rust (`owo-mux`, `owo-speak`, `owo-monitor`)
+### Rust (`owo-control`, `owo-config-core`, `owo-mcp`, `owo-hw-broker`, `owo-mux`, `owo-speak`, `owo-monitor`)
 - Zero `.unwrap()`, `.expect()`, or `panic!()` on untrusted input or I/O (`RULE-025`). Propagate typed errors with context.
 - Enforce `cargo clippy --all-targets -- -D warnings` in CI; lint against `unwrap_used` / `expect_used` on production crates where practical.
 - Recover poisoned `Mutex` / `RwLock` locks explicitly or return errors rather than panicking.
-- Confine `unsafe` strictly to audited FFI (Metal, IOKit, Mach, `libghostty-vt`) and benchmark-gated `aarch64` SIMD/asm kernels, each with a `// SAFETY:` block proving every invariant.
+- Confine `unsafe` strictly to audited FFI (Metal, IOKit, Mach, `libghostty-vt`, `libowo_config.a`) and benchmark-gated `aarch64` SIMD/asm kernels, each with a `// SAFETY:` block proving every invariant.
 
-### Swift (`OwO Helper`)
+### Swift (`OwO Control`, `OwO Helper`)
 - Zero force unwraps (`!`), `try!`, or implicitly unwrapped optionals on untrusted config, IPC, or HID/USB input.
-- Validate `~/.config/owo/actions.json` strictly before executing any action; never execute arbitrary shell strings from untrusted sources without explicit user configuration and safe argument handling.
-- Check macOS Accessibility and Input Monitoring permissions explicitly and fail closed with a clear status prompt when absent.
+- Validate `~/.config/owo/hardware.toml` (and migrated `actions.json`) strictly via `owo-config-core` (`libowo_config.a`) before executing any action; never execute arbitrary shell strings from untrusted sources without explicit user configuration and safe argument handling.
+- Check macOS Accessibility and Input Monitoring permissions explicitly and fail closed with a clear status prompt when absent; sign and notarize with Developer ID (`ADR-0005`) so TCC grants survive upgrades cleanly.
+
+### Hardware CAD/ECAD (`ADR-0014`)
+- Zero proprietary cloud-tethered CAD/ECAD tools or cloud URNs (no Autodesk Fusion 360 or EAGLE). All hardware geometry, PCB design, ERC/DRC, and 3D assets execute locally on Apple Silicon via FOSS `build123d` + `KiCad 10` (`kicad-cli`) + `Blender 5.2.1 LTS` so design files never phone home or leak into proprietary clouds.
 
 ### TypeScript (`@owo-workshop/mcp`, `OwO Studio`)
 - Enable `"strict": true` and `"noUncheckedIndexedAccess": true` in `tsconfig.json`.
