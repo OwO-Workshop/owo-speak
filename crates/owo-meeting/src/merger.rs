@@ -4,7 +4,7 @@
 //! - Both `Ch0 (Me)` and `Ch1 (Others)` share **one** [`AsrBackend`] instance (`max in-flight == 1`)
 //!   with zero duplicate model RAM and `0 MB` LLM overhead (no summaries).
 //! - Every queued utterance's PCM buffer lives in a RAM-only [`Zeroizing`] allocation and is
-//!   explicitly wiped immediately after transcription completes (or fails).
+//!   explicitly wiped (including spare capacity) immediately after transcription completes or fails.
 //! - Finalized segments from `Ch0` and `Ch1` are converted from Apple Silicon `mHostTime` ticks
 //!   via `mach_timebase_info` ([`HostTimeBase`]) and emitted in deterministic monotonic order,
 //!   applying transcript-level `±500 ms` bleed deduplication when built-in speakers are active.
@@ -23,6 +23,18 @@ use crate::bleed::TranscriptBleedDeduplicator;
 use crate::error::{MeetingError, MeetingResult};
 
 const REDACTED: &str = "[REDACTED]";
+
+/// Volatile-zeroes both initialized elements and spare capacity of a `Vec<f32>` before clearing.
+pub(crate) fn wipe_f32_vec_all_capacity(buf: &mut Vec<f32>) {
+    for slot in buf.spare_capacity_mut() {
+        // SAFETY: Writing `0.0_f32` via `write_volatile` to uninitialized spare capacity is valid
+        // because `MaybeUninit<f32>` accepts any initialized bit pattern without dropping prior data.
+        unsafe {
+            std::ptr::write_volatile(slot.as_mut_ptr(), 0.0_f32);
+        }
+    }
+    buf.zeroize();
+}
 
 /// Canonical dual-channel meeting speaker identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -105,6 +117,7 @@ pub struct MeetingClock {
     timebase: HostTimeBase,
     origin_host_time: Option<u64>,
     origin_host_time_ns: u64,
+    origin_locked: bool,
 }
 
 impl MeetingClock {
@@ -116,23 +129,19 @@ impl MeetingClock {
             timebase,
             origin_host_time: None,
             origin_host_time_ns: 0,
+            origin_locked: false,
         }
     }
 
-    /// Creates a [`MeetingClock`] pre-anchored to `origin_host_time` Mach ticks.
+    /// Creates a [`MeetingClock`] pre-anchored and locked to `origin_host_time` Mach ticks.
     pub fn with_origin(timebase: HostTimeBase, origin_host_time: u64) -> MeetingResult<Self> {
         let origin_host_time_ns = timebase.ticks_to_nanos(origin_host_time)?;
         Ok(Self {
             timebase,
             origin_host_time: Some(origin_host_time),
             origin_host_time_ns,
+            origin_locked: true,
         })
-    }
-
-    /// Returns the underlying Mach timebase ratio.
-    #[must_use]
-    pub const fn timebase(&self) -> HostTimeBase {
-        self.timebase
     }
 
     /// Returns the anchored session origin in monotonic nanoseconds (`0` before first sample).
@@ -141,25 +150,25 @@ impl MeetingClock {
         self.origin_host_time_ns
     }
 
-    /// Anchors the session origin if not yet set, or pulls it earlier if a second channel
-    /// arrives with an earlier `mHostTime` before any segment is emitted.
+    /// Anchors the session origin if not yet locked, or pulls it earlier if a second channel
+    /// arrives with an earlier `mHostTime` before any timestamp has been converted.
     pub fn observe_origin(&mut self, host_time: u64) -> MeetingResult<()> {
-        let ns = self.timebase.ticks_to_nanos(host_time)?;
-        match self.origin_host_time {
-            None => {
-                self.origin_host_time = Some(host_time);
-                self.origin_host_time_ns = ns;
-            }
-            Some(existing) if host_time < existing => {
-                self.origin_host_time = Some(host_time);
-                self.origin_host_time_ns = ns;
-            }
-            Some(_) => {}
+        if self.origin_locked {
+            return Ok(());
+        }
+        if self
+            .origin_host_time
+            .is_none_or(|existing| host_time < existing)
+        {
+            let ns = self.timebase.ticks_to_nanos(host_time)?;
+            self.origin_host_time = Some(host_time);
+            self.origin_host_time_ns = ns;
         }
         Ok(())
     }
 
-    /// Converts raw Mach `mHostTime` ticks to `(session_relative_ms, monotonic_host_time_ns)`.
+    /// Converts raw Mach `mHostTime` ticks to `(session_relative_ms, monotonic_host_time_ns)`
+    /// and locks the session origin so subsequent timestamps remain strictly monotonic.
     pub fn host_time_to_session_ms(&mut self, host_time: u64) -> MeetingResult<(u64, u64)> {
         let ns = self.timebase.ticks_to_nanos(host_time)?;
         let origin_ns = match self.origin_host_time {
@@ -170,6 +179,7 @@ impl MeetingClock {
                 ns
             }
         };
+        self.origin_locked = true;
         let delta_ns = ns.saturating_sub(origin_ns);
         Ok((delta_ns / 1_000_000, ns))
     }
@@ -183,37 +193,24 @@ pub struct PendingUtterance {
     pub speaker: MeetingSpeaker,
     /// Hardware `mHostTime` of the first sample in `samples_16k`.
     pub start_host_time: u64,
-    /// Hardware `mHostTime` of the end of `samples_16k`.
-    pub end_host_time: u64,
     /// Validated 16 kHz mono PCM utterance audio (RAM-only, zeroized on drop).
     pub samples_16k: Zeroizing<Vec<f32>>,
 }
 
 impl PendingUtterance {
-    /// Explicitly wipes all PCM samples in RAM.
+    /// Explicitly volatile-zeroes all PCM samples and spare capacity in RAM.
     pub fn wipe(&mut self) {
-        for sample in self.samples_16k.iter_mut() {
-            *sample = 0.0;
-        }
-        self.samples_16k.zeroize();
-        self.samples_16k.clear();
+        wipe_f32_vec_all_capacity(&mut self.samples_16k);
     }
 }
 
 impl ZeroizeOnDrop for PendingUtterance {}
-
-impl Drop for PendingUtterance {
-    fn drop(&mut self) {
-        self.wipe();
-    }
-}
 
 impl fmt::Debug for PendingUtterance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingUtterance")
             .field("speaker", &self.speaker)
             .field("start_host_time", &self.start_host_time)
-            .field("end_host_time", &self.end_host_time)
             .field("sample_count", &self.samples_16k.len())
             .field("samples_16k", &REDACTED)
             .finish()
@@ -231,7 +228,6 @@ pub struct SerialAsrQueue<B: AsrBackend> {
     language_tag: Option<String>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
-    total_transcribed: AtomicUsize,
     zeroized_utterances: AtomicUsize,
 }
 
@@ -245,7 +241,6 @@ impl<B: AsrBackend> SerialAsrQueue<B> {
             language_tag,
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
-            total_transcribed: AtomicUsize::new(0),
             zeroized_utterances: AtomicUsize::new(0),
         }
     }
@@ -293,8 +288,6 @@ impl<B: AsrBackend> SerialAsrQueue<B> {
         // Explicit drop guarantees `AsrRequest`'s `Zeroizing<Vec<f32>>` is wiped right now.
         drop(request);
 
-        self.total_transcribed.fetch_add(1, Ordering::Relaxed);
-
         let mut out = Vec::with_capacity(transcript.segments.len());
         for seg in &transcript.segments {
             let trimmed = seg.text().trim();
@@ -332,12 +325,6 @@ impl<B: AsrBackend> SerialAsrQueue<B> {
         self.max_in_flight.load(Ordering::Acquire)
     }
 
-    /// Total utterances transcribed by this shared queue.
-    #[must_use]
-    pub fn total_transcribed(&self) -> usize {
-        self.total_transcribed.load(Ordering::Acquire)
-    }
-
     /// Total utterance PCM buffers explicitly zeroized after handoff/completion.
     #[must_use]
     pub fn zeroized_utterances(&self) -> usize {
@@ -360,13 +347,12 @@ pub struct MergeOutput {
 /// deduplication/reordering horizon (or [`Self::flush`] is called at session end), then:
 /// 1. Suppresses `Ch0 (Me)` segments that duplicate a `Ch1 (Others)` segment within `±500 ms`
 ///    when built-in speaker bleed deduplication is active.
-/// 2. Emits remaining segments with guaranteed monotonic `(start_ms, host_time_ns)` ordering
-///    compatible with `owo-store`'s strict monotonic validation.
+/// 2. Emits remaining segments in strict head-of-line monotonic `(start_ms, host_time_ns)` order
+///    so a shorter later-starting segment never overtakes an earlier-starting unready segment.
 pub struct ChronologicalMerger {
     pending: Vec<MeetingSegment>,
     recent_others: VecDeque<RecentOthersSpan>,
     deduplicator: Option<TranscriptBleedDeduplicator>,
-    dedup_window_ms: u64,
     ch0_watermark_ms: u64,
     ch1_watermark_ms: u64,
     last_emitted_start_ms: u64,
@@ -384,12 +370,11 @@ impl ZeroizeOnDrop for RecentOthersSpan {}
 impl ChronologicalMerger {
     /// Creates a chronological merger with optional transcript-level speaker-bleed deduplication.
     #[must_use]
-    pub fn new(deduplicator: Option<TranscriptBleedDeduplicator>, dedup_window_ms: u64) -> Self {
+    pub fn new(deduplicator: Option<TranscriptBleedDeduplicator>) -> Self {
         Self {
             pending: Vec::new(),
             recent_others: VecDeque::new(),
             deduplicator,
-            dedup_window_ms,
             ch0_watermark_ms: 0,
             ch1_watermark_ms: 0,
             last_emitted_start_ms: 0,
@@ -398,16 +383,11 @@ impl ChronologicalMerger {
     }
 
     /// Updates or disables transcript-level bleed deduplication (e.g., when output transport changes).
-    pub fn set_deduplicator(
-        &mut self,
-        deduplicator: Option<TranscriptBleedDeduplicator>,
-        dedup_window_ms: u64,
-    ) {
+    pub fn set_deduplicator(&mut self, deduplicator: Option<TranscriptBleedDeduplicator>) {
         self.deduplicator = deduplicator;
-        self.dedup_window_ms = dedup_window_ms;
     }
 
-    /// Advances the processed audio watermark (in session-relative ms) for `speaker`.
+    /// Advances the safe audio watermark (in session-relative ms) for `speaker`.
     pub fn advance_watermark(&mut self, speaker: MeetingSpeaker, watermark_ms: u64) {
         match speaker {
             MeetingSpeaker::Me => {
@@ -425,21 +405,25 @@ impl ChronologicalMerger {
         self.pending.push(segment);
     }
 
-    /// Releases all pending segments whose timestamp lies safely behind both channel watermarks
-    /// (plus the bleed-deduplication window when enabled), in strict monotonic order.
+    /// Releases all head-of-line pending segments whose end timestamp lies safely behind both
+    /// channel watermarks (plus the bleed-deduplication window when enabled), in strict monotonic order.
     pub fn drain_ready(&mut self) -> MergeOutput {
+        if self.pending.is_empty() {
+            return MergeOutput::default();
+        }
         let min_watermark = self.ch0_watermark_ms.min(self.ch1_watermark_ms);
-        let hold_margin = if self.deduplicator.is_some() {
-            self.dedup_window_ms
-        } else {
-            0
-        };
+        let hold_margin = self
+            .deduplicator
+            .map_or(0, TranscriptBleedDeduplicator::window_ms);
         let safe_cutoff = min_watermark.saturating_sub(hold_margin);
         self.release_up_to(Some(safe_cutoff))
     }
 
     /// Flushes all remaining buffered segments in deterministic chronological order on session stop.
     pub fn flush(&mut self) -> MergeOutput {
+        if self.pending.is_empty() {
+            return MergeOutput::default();
+        }
         self.release_up_to(None)
     }
 
@@ -458,36 +442,36 @@ impl ChronologicalMerger {
                 })
         });
 
+        // Strict head-of-line prefix: stop at the first unready segment so a shorter later-starting
+        // segment can never overtake an earlier-starting segment still waiting for the watermark.
+        let release_count = match cutoff_ms {
+            Some(cutoff) => self
+                .pending
+                .iter()
+                .take_while(|seg| seg.end_ms <= cutoff)
+                .count(),
+            None => self.pending.len(),
+        };
+        if release_count == 0 {
+            return MergeOutput::default();
+        }
+
         let mut output = MergeOutput::default();
-
-        // Snapshot all currently pending `Others` spans so `Ch0` bleed arriving slightly BEFORE
-        // or AFTER `Ch1` within `±500 ms` can be detected symmetrically.
-        let pending_others: Vec<(u64, u64, usize)> = self
-            .pending
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.speaker == MeetingSpeaker::Others)
-            .map(|(idx, s)| (s.start_ms, s.end_ms, idx))
-            .collect();
-
-        let mut remaining = Vec::with_capacity(self.pending.len());
         let pending_snapshot = std::mem::take(&mut self.pending);
 
-        // First collect texts of pending `Others` spans (references into `pending_snapshot`).
-        let mut is_suppressed = vec![false; pending_snapshot.len()];
-        if let Some(dedup) = self.deduplicator {
-            for (idx, seg) in pending_snapshot.iter().enumerate() {
+        let is_suppressed = if let Some(dedup) = self.deduplicator {
+            let pending_others: Vec<(u64, u64, usize)> = pending_snapshot
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.speaker == MeetingSpeaker::Others)
+                .map(|(idx, s)| (s.start_ms, s.end_ms, idx))
+                .collect();
+
+            let mut flags = vec![false; release_count];
+            for (idx, seg) in pending_snapshot[..release_count].iter().enumerate() {
                 if seg.speaker != MeetingSpeaker::Me {
                     continue;
                 }
-                let ready = match cutoff_ms {
-                    Some(cutoff) => seg.end_ms <= cutoff,
-                    None => true,
-                };
-                if !ready {
-                    continue;
-                }
-
                 let dup_recent = self.recent_others.iter().any(|other| {
                     dedup.is_duplicate_bleed(
                         seg.start_ms,
@@ -508,37 +492,39 @@ impl ChronologicalMerger {
                         pending_snapshot[o_idx].text(),
                     )
                 });
-
                 if dup_recent || dup_pending {
-                    is_suppressed[idx] = true;
+                    flags[idx] = true;
                 }
             }
-        }
+            Some(flags)
+        } else {
+            None
+        };
+
+        let dedup_window_ms = self
+            .deduplicator
+            .map_or(0, TranscriptBleedDeduplicator::window_ms);
+        let mut remaining = Vec::with_capacity(pending_snapshot.len() - release_count);
 
         for (idx, mut seg) in pending_snapshot.into_iter().enumerate() {
-            let ready = match cutoff_ms {
-                Some(cutoff) => seg.end_ms <= cutoff,
-                None => true,
-            };
-            if !ready {
+            if idx >= release_count {
                 remaining.push(seg);
                 continue;
             }
-            if is_suppressed[idx] {
+            if is_suppressed.as_ref().is_some_and(|flags| flags[idx]) {
                 output.bleed_suppressed += 1;
                 continue;
             }
 
-            if seg.speaker == MeetingSpeaker::Others {
+            if seg.speaker == MeetingSpeaker::Others && self.deduplicator.is_some() {
                 self.recent_others.push_back(RecentOthersSpan {
                     start_ms: seg.start_ms,
                     end_ms: seg.end_ms,
                     text: SensitiveText::new(seg.text().to_owned()),
                 });
-                // Prune history well outside the deduplication window so RAM stays bounded in long meetings.
                 let prune_before = seg
                     .start_ms
-                    .saturating_sub(self.dedup_window_ms.saturating_mul(4).max(2_000));
+                    .saturating_sub(dedup_window_ms.saturating_mul(4).max(2_000));
                 while self
                     .recent_others
                     .front()
@@ -548,8 +534,6 @@ impl ChronologicalMerger {
                 }
             }
 
-            // Guarantee strict monotonicity for `owo-store` even if a very late segment arrives
-            // after an earlier watermark flush.
             if seg.start_ms < self.last_emitted_start_ms {
                 seg.start_ms = self.last_emitted_start_ms;
                 seg.end_ms = seg.end_ms.max(seg.start_ms);
@@ -571,12 +555,6 @@ impl ChronologicalMerger {
     pub fn clear(&mut self) {
         self.pending.clear();
         self.recent_others.clear();
-    }
-}
-
-impl Drop for ChronologicalMerger {
-    fn drop(&mut self) {
-        self.clear();
     }
 }
 
@@ -646,8 +624,6 @@ mod tests {
         };
         let queue = Arc::new(SerialAsrQueue::new(backend, None, None));
 
-        // Spawn two concurrent threads representing `Ch0 (Me)` and `Ch1 (Others)` submitting
-        // utterances simultaneously into the ONE shared `SerialAsrQueue`.
         let q0 = Arc::clone(&queue);
         let t0 = thread::spawn(move || -> MeetingResult<usize> {
             let mut clock = MeetingClock::with_origin(HostTimeBase::NANOS_1TO1, 1_000_000_000)?;
@@ -656,7 +632,6 @@ mod tests {
                 let utt = PendingUtterance {
                     speaker: MeetingSpeaker::Me,
                     start_host_time: 1_000_000_000 + i * 500_000_000,
-                    end_host_time: 1_000_000_000 + i * 500_000_000 + 200_000_000,
                     samples_16k: Zeroizing::new(vec![0.1_f32; 3_200]),
                 };
                 count += q0.transcribe(utt, &mut clock)?.len();
@@ -672,7 +647,6 @@ mod tests {
                 let utt = PendingUtterance {
                     speaker: MeetingSpeaker::Others,
                     start_host_time: 1_000_000_000 + i * 500_000_000 + 100_000_000,
-                    end_host_time: 1_000_000_000 + i * 500_000_000 + 300_000_000,
                     samples_16k: Zeroizing::new(vec![0.1_f32; 3_200]),
                 };
                 count += q1.transcribe(utt, &mut clock)?.len();
@@ -727,8 +701,7 @@ mod tests {
         let segs_late = queue.transcribe(
             PendingUtterance {
                 speaker: MeetingSpeaker::Me,
-                start_host_time: 24_000_000 + 24_000 * 2_000, // +2000 ms
-                end_host_time: 24_000_000 + 24_000 * 2_800,
+                start_host_time: 24_000_000 + 24_000 * 2_000,
                 samples_16k: Zeroizing::new(vec![0.1_f32; 12_800]),
             },
             &mut clock,
@@ -736,8 +709,7 @@ mod tests {
         let segs_early = queue.transcribe(
             PendingUtterance {
                 speaker: MeetingSpeaker::Others,
-                start_host_time: 24_000_000 + 24_000 * 500, // +500 ms
-                end_host_time: 24_000_000 + 24_000 * 1_400,
+                start_host_time: 24_000_000 + 24_000 * 500,
                 samples_16k: Zeroizing::new(vec![0.1_f32; 14_400]),
             },
             &mut clock,
@@ -745,15 +717,14 @@ mod tests {
         let segs_mid = queue.transcribe(
             PendingUtterance {
                 speaker: MeetingSpeaker::Me,
-                start_host_time: 24_000_000 + 24_000 * 1_000, // +1000 ms (overlaps Others)
-                end_host_time: 24_000_000 + 24_000 * 1_700,
+                start_host_time: 24_000_000 + 24_000 * 1_000,
                 samples_16k: Zeroizing::new(vec![0.1_f32; 11_200]),
             },
             &mut clock,
         )?;
 
         let dedup = TranscriptBleedDeduplicator::new(BleedGuardConfig::default())?;
-        let mut merger = ChronologicalMerger::new(Some(dedup), 500);
+        let mut merger = ChronologicalMerger::new(Some(dedup));
         for s in segs_late.into_iter().chain(segs_early).chain(segs_mid) {
             merger.push(s);
         }
@@ -776,10 +747,46 @@ mod tests {
     }
 
     #[test]
+    fn chronological_merger_blocks_shorter_later_segment_behind_unready_earlier_segment()
+    -> MeetingResult<()> {
+        let mut merger = ChronologicalMerger::new(None);
+        merger.push(MeetingSegment {
+            speaker: MeetingSpeaker::Others,
+            start_ms: 1_000,
+            end_ms: 6_000,
+            host_time_ns: 2_000_000_000,
+            text: SensitiveText::new("Long remote explanation".to_owned()),
+            words: Vec::new(),
+        });
+        merger.push(MeetingSegment {
+            speaker: MeetingSpeaker::Me,
+            start_ms: 1_500,
+            end_ms: 2_500,
+            host_time_ns: 2_500_000_000,
+            text: SensitiveText::new("Quick interjection".to_owned()),
+            words: Vec::new(),
+        });
+
+        // Watermark at 3_000 ms: `Me` (end 2_500) must NOT overtake `Others` (start 1_000, end 6_000).
+        merger.advance_watermark(MeetingSpeaker::Me, 3_000);
+        merger.advance_watermark(MeetingSpeaker::Others, 3_000);
+        assert!(merger.drain_ready().committed.is_empty());
+
+        // Once both watermarks pass 6_000 ms, both release in exact chronological order.
+        merger.advance_watermark(MeetingSpeaker::Me, 6_500);
+        merger.advance_watermark(MeetingSpeaker::Others, 6_500);
+        let ready = merger.drain_ready();
+        assert_eq!(ready.committed.len(), 2);
+        assert_eq!(ready.committed[0].start_ms, 1_000);
+        assert_eq!(ready.committed[1].start_ms, 1_500);
+        Ok(())
+    }
+
+    #[test]
     fn chronological_merger_drops_bleed_duplicate_from_me_and_attributes_to_others()
     -> MeetingResult<()> {
         let dedup = TranscriptBleedDeduplicator::new(BleedGuardConfig::default())?;
-        let mut merger = ChronologicalMerger::new(Some(dedup), 500);
+        let mut merger = ChronologicalMerger::new(Some(dedup));
 
         merger.push(MeetingSegment {
             speaker: MeetingSpeaker::Me,

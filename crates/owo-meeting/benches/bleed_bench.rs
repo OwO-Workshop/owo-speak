@@ -68,7 +68,7 @@ fn main() {
 
     // 70 ms lag span at 16 kHz = 1,121 lags (`160..=1280` samples).
     let lag_count = 1_121_usize;
-    for &frame_len in &[256_usize, 512, 1_024] {
+    for frame_len in [256_usize, 512, 1_024] {
         let signal_len = lag_count + frame_len - 1;
         let signal = synth_signal(signal_len, 0x5EED_1234_5678_9ABC);
         let template = synth_signal(frame_len, 0xCAFE_BABE_DEAD_BEEF);

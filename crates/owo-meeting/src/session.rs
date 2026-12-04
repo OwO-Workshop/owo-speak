@@ -1,11 +1,12 @@
 //! Dual-channel Meeting Mode session orchestrator (`MeetingSession`).
 //!
 //! Wires two strictly independent capture streams (`Ch0: Me` mic + `Ch1: Others` process tap)
-//! through independent resampling (`vDSP_desamp` 48 -> 16 kHz), optional built-in speaker bleed
-//! gating (`SpeakerBleedGate`), independent VAD (`EarshotVad` / `VadEngine`), one shared
-//! serialized `AsrBackend` queue (`SerialAsrQueue`, `0 MB` LLM RAM), chronological `mHostTime`
-//! merging (`ChronologicalMerger`), and incremental AEAD-encrypted streaming persistence into
-//! `owo-store` (`<record_id>.owot` + `index.enc`) with zero raw audio or plaintext files on disk.
+//! through independent resampling (`vDSP_desamp` 48 -> 16 kHz), lockstep 256-sample built-in
+//! speaker bleed gating (`SpeakerBleedGate`), independent VAD (`EarshotVad` / `VadEngine`),
+//! one shared serialized `AsrBackend` queue (`SerialAsrQueue`, `0 MB` LLM RAM), chronological
+//! `mHostTime` merging (`ChronologicalMerger`), and incremental AEAD-encrypted streaming
+//! persistence into `owo-store` (`<record_id>.owot` + `index.enc`) with zero raw audio or
+//! plaintext files on disk.
 
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,13 +25,16 @@ use crate::config::{ChannelVadConfig, MeetingConfig};
 use crate::error::MeetingResult;
 use crate::merger::{
     ChronologicalMerger, MeetingClock, MeetingSegment, MeetingSpeaker, PendingUtterance,
-    SerialAsrQueue,
+    SerialAsrQueue, wipe_f32_vec_all_capacity,
 };
 use crate::permission::{PermissionCheckOutcome, TapPermissionMonitor};
 use crate::tap::{AudioTapSource, MicAudioSource};
 
 /// Scratch buffer capacity per `drain_chunk` step (100 ms @ 48 kHz = 4,800 samples).
 const DRAIN_CHUNK_SAMPLES: usize = 4_800;
+
+/// Maximum queued 16 kHz `Ch1` reference backlog for lockstep bleed alignment (`200 ms`).
+const MAX_CH1_BLEED_QUEUE_SAMPLES: usize = 3_200;
 
 /// Typed event emitted during a live [`MeetingSession`] for UI/HUD and status updates.
 #[derive(Debug)]
@@ -82,7 +86,8 @@ pub struct MeetingStats {
     pub incremental_store_writes: usize,
 }
 
-/// Per-channel streaming 16 kHz VAD segmenter backed strictly by RAM-only [`Zeroizing`] buffers.
+/// Per-channel streaming 16 kHz VAD segmenter backed strictly by RAM-only [`Zeroizing`] buffers
+/// with zero per-frame heap allocations.
 struct ChannelSegmenter {
     speaker: MeetingSpeaker,
     config: ChannelVadConfig,
@@ -92,8 +97,8 @@ struct ChannelSegmenter {
     frame_queue: Zeroizing<Vec<f32>>,
     /// Timestamp anchor of `frame_queue[0]` (when `frame_queue` is non-empty).
     next_frame_host_time: Option<u64>,
-    /// Leading pre-roll ring (`pre_roll_ms` @ 16 kHz) kept in RAM and zeroized on drop.
-    pre_roll: VecDeque<(Zeroizing<Vec<f32>>, u64)>,
+    /// Leading pre-roll ring (`pre_roll_ms` @ 16 kHz) stored in fixed-size zeroizing arrays.
+    pre_roll: VecDeque<(Zeroizing<[f32; VAD_FRAME_SAMPLES]>, u64)>,
     pre_roll_max_frames: usize,
     /// Active utterance accumulation buffer (RAM-only `Zeroizing`).
     active_samples: Zeroizing<Vec<f32>>,
@@ -120,7 +125,7 @@ impl ChannelSegmenter {
             config,
             vad,
             timebase,
-            frame_queue: Zeroizing::new(Vec::with_capacity(VAD_FRAME_SAMPLES * 4)),
+            frame_queue: Zeroizing::new(Vec::with_capacity(VAD_FRAME_SAMPLES * 8)),
             next_frame_host_time: None,
             pre_roll: VecDeque::with_capacity(pre_roll_max_frames + 1),
             pre_roll_max_frames,
@@ -134,7 +139,10 @@ impl ChannelSegmenter {
     }
 
     /// Appends 16 kHz mono samples stamped with `start_host_time` and invokes `on_frame` on
-    /// every complete 256-sample frame before VAD evaluation. Returns any completed utterances.
+    /// every complete 256-sample stack frame before VAD evaluation.
+    ///
+    /// Returns `(completed_utterances, safe_watermark_host_time)` where `safe_watermark_host_time`
+    /// never advances past an in-progress utterance's `active_start_host_time` or pending `pre_roll`.
     fn push_16k<F>(
         &mut self,
         samples_16k: &[f32],
@@ -142,7 +150,7 @@ impl ChannelSegmenter {
         mut on_frame: F,
     ) -> MeetingResult<(Vec<PendingUtterance>, Option<u64>)>
     where
-        F: FnMut(&mut [f32]) -> MeetingResult<()>,
+        F: FnMut(&mut [f32; VAD_FRAME_SAMPLES]) -> MeetingResult<()>,
     {
         if samples_16k.is_empty() {
             return Ok((Vec::new(), None));
@@ -151,7 +159,6 @@ impl ChannelSegmenter {
         if self.frame_queue.is_empty() {
             self.next_frame_host_time = Some(start_host_time);
         } else if let Some(expected_ht) = self.next_frame_host_time {
-            // Keep timestamp anchored to hardware `mHostTime` if the stream had an idle gap.
             let queued_ticks = self
                 .timebase
                 .samples_to_ticks(self.frame_queue.len() as u64, TARGET_SAMPLE_RATE_HZ)?;
@@ -172,49 +179,51 @@ impl ChannelSegmenter {
         let max_samples =
             ((self.config.max_utterance_ms as usize) * (TARGET_SAMPLE_RATE_HZ as usize)) / 1_000;
 
-        while self.frame_queue.len() >= VAD_FRAME_SAMPLES {
-            let mut frame = Zeroizing::new(self.frame_queue[..VAD_FRAME_SAMPLES].to_vec());
-            self.frame_queue.drain(..VAD_FRAME_SAMPLES);
+        let mut offset = 0_usize;
+        let mut frame = Zeroizing::new([0.0_f32; VAD_FRAME_SAMPLES]);
+
+        while self.frame_queue.len().saturating_sub(offset) >= VAD_FRAME_SAMPLES {
+            frame.copy_from_slice(&self.frame_queue[offset..offset + VAD_FRAME_SAMPLES]);
+            offset += VAD_FRAME_SAMPLES;
+
             let frame_ht = self.next_frame_host_time.unwrap_or(start_host_time);
-            self.next_frame_host_time = Some(frame_ht.saturating_add(self.ticks_per_vad_frame));
-            latest_host_time = Some(frame_ht.saturating_add(self.ticks_per_vad_frame));
+            let next_ht = frame_ht.saturating_add(self.ticks_per_vad_frame);
+            self.next_frame_host_time = Some(next_ht);
+            latest_host_time = Some(next_ht);
 
             on_frame(&mut frame)?;
 
-            let decision = self.vad.process_frame(&frame)?;
+            let decision = self.vad.process_frame(frame.as_slice())?;
             if decision.is_speech {
                 if !self.in_speech {
                     self.in_speech = true;
                     self.trailing_silence_ms = 0;
                     self.active_voiced_ms = 0;
-                    // Drain leading pre-roll frames so speech onsets are never clipped.
                     while let Some((pre_frame, pre_ht)) = self.pre_roll.pop_front() {
                         if self.active_start_host_time.is_none() {
                             self.active_start_host_time = Some(pre_ht);
                         }
-                        self.active_samples.extend_from_slice(&pre_frame);
+                        self.active_samples.extend_from_slice(pre_frame.as_slice());
                     }
                     if self.active_start_host_time.is_none() {
                         self.active_start_host_time = Some(frame_ht);
                     }
                 }
-                self.active_samples.extend_from_slice(&frame);
+                self.active_samples.extend_from_slice(frame.as_slice());
                 self.active_voiced_ms = self.active_voiced_ms.saturating_add(frame_ms);
                 self.trailing_silence_ms = 0;
 
                 if self.active_samples.len() >= max_samples
-                    && let Some(utt) =
-                        self.finalize_active(frame_ht.saturating_add(self.ticks_per_vad_frame))
+                    && let Some(utt) = self.finalize_active()
                 {
                     completed.push(utt);
                 }
             } else if self.in_speech {
-                self.active_samples.extend_from_slice(&frame);
+                self.active_samples.extend_from_slice(frame.as_slice());
                 self.trailing_silence_ms = self.trailing_silence_ms.saturating_add(frame_ms);
                 if (self.trailing_silence_ms >= self.config.clause_pause_ms
                     || self.active_samples.len() >= max_samples)
-                    && let Some(utt) =
-                        self.finalize_active(frame_ht.saturating_add(self.ticks_per_vad_frame))
+                    && let Some(utt) = self.finalize_active()
                 {
                     completed.push(utt);
                 }
@@ -222,25 +231,44 @@ impl ChannelSegmenter {
                 if self.pre_roll.len() >= self.pre_roll_max_frames {
                     let _ = self.pre_roll.pop_front();
                 }
-                self.pre_roll.push_back((frame, frame_ht));
+                self.pre_roll.push_back((Zeroizing::new(*frame), frame_ht));
             }
         }
 
-        Ok((completed, latest_host_time))
+        if offset > 0 {
+            self.frame_queue.drain(..offset);
+            // Volatile-zero shifted-out tail in spare capacity so old PCM never lingers on heap.
+            for slot in self.frame_queue.spare_capacity_mut() {
+                // SAFETY: Writing `0.0_f32` via `write_volatile` to `MaybeUninit<f32>` is valid.
+                unsafe {
+                    std::ptr::write_volatile(slot.as_mut_ptr(), 0.0_f32);
+                }
+            }
+        }
+
+        let safe_watermark = self.safe_watermark_host_time(latest_host_time);
+        Ok((completed, safe_watermark))
+    }
+
+    /// Computes the latest `mHostTime` guaranteed to precede any future segment from this channel.
+    fn safe_watermark_host_time(&self, latest_ht: Option<u64>) -> Option<u64> {
+        if self.in_speech {
+            return self.active_start_host_time.or(latest_ht);
+        }
+        if let Some((_, oldest_pre_roll_ht)) = self.pre_roll.front() {
+            return Some(*oldest_pre_roll_ht);
+        }
+        latest_ht
     }
 
     /// Flushes any active voiced utterance at session stop and wipes all RAM buffers.
     fn flush(&mut self) -> Option<PendingUtterance> {
-        let end_ht = self
-            .next_frame_host_time
-            .or(self.active_start_host_time)
-            .unwrap_or(0);
-        let utt = self.finalize_active(end_ht);
+        let utt = self.finalize_active();
         self.wipe_ram();
         utt
     }
 
-    fn finalize_active(&mut self, end_host_time: u64) -> Option<PendingUtterance> {
+    fn finalize_active(&mut self) -> Option<PendingUtterance> {
         let start_ht = self.active_start_host_time.take();
         let voiced_ms = self.active_voiced_ms;
         self.in_speech = false;
@@ -248,34 +276,21 @@ impl ChannelSegmenter {
         self.trailing_silence_ms = 0;
 
         if voiced_ms < self.config.min_utterance_ms || self.active_samples.is_empty() {
-            for s in self.active_samples.iter_mut() {
-                *s = 0.0;
-            }
-            self.active_samples.zeroize();
-            self.active_samples.clear();
+            wipe_f32_vec_all_capacity(&mut self.active_samples);
             return None;
         }
 
         let pcm = std::mem::take(&mut *self.active_samples);
         Some(PendingUtterance {
             speaker: self.speaker,
-            start_host_time: start_ht.unwrap_or(end_host_time),
-            end_host_time,
+            start_host_time: start_ht.unwrap_or_else(|| self.next_frame_host_time.unwrap_or(0)),
             samples_16k: Zeroizing::new(pcm),
         })
     }
 
     fn wipe_ram(&mut self) {
-        for s in self.frame_queue.iter_mut() {
-            *s = 0.0;
-        }
-        self.frame_queue.zeroize();
-        self.frame_queue.clear();
-        for s in self.active_samples.iter_mut() {
-            *s = 0.0;
-        }
-        self.active_samples.zeroize();
-        self.active_samples.clear();
+        wipe_f32_vec_all_capacity(&mut self.frame_queue);
+        wipe_f32_vec_all_capacity(&mut self.active_samples);
         self.pre_roll.clear();
         self.vad.reset();
         self.in_speech = false;
@@ -311,6 +326,8 @@ where
     ch0_segmenter: ChannelSegmenter,
     ch1_segmenter: ChannelSegmenter,
     bleed_gate: SpeakerBleedGate,
+    /// RAM-only `Ch1` 16 kHz queue fed into `bleed_gate` in 256-sample lockstep with `Ch0`.
+    ch1_bleed_queue: Zeroizing<Vec<f32>>,
     permission_monitor: TapPermissionMonitor,
     asr_queue: SerialAsrQueue<B>,
     clock: MeetingClock,
@@ -374,8 +391,7 @@ where
             } else {
                 None
             };
-        let merger =
-            ChronologicalMerger::new(deduplicator, config.bleed_guard.transcript_dedup_window_ms);
+        let merger = ChronologicalMerger::new(deduplicator);
 
         let asr_queue = SerialAsrQueue::new(
             asr_backend,
@@ -403,6 +419,7 @@ where
             ch0_segmenter,
             ch1_segmenter,
             bleed_gate,
+            ch1_bleed_queue: Zeroizing::new(Vec::with_capacity(MAX_CH1_BLEED_QUEUE_SAMPLES)),
             permission_monitor,
             asr_queue,
             clock,
@@ -417,41 +434,48 @@ where
         })
     }
 
-    /// Polls one incremental step across `Ch1 (Others)` and `Ch0 (Me)`, runs bleed gating,
+    /// Polls one incremental step across `Ch1 (Others)` and `Ch0 (Me)`, runs lockstep bleed gating,
     /// silent-zero permission monitoring, VAD segmentation, single-queue ASR decoding,
     /// chronological merging, and incremental encrypted persistence to `owo-store`.
     pub fn step(&mut self) -> MeetingResult<Vec<MeetingEvent>> {
         if self.stopped {
             return Ok(Vec::new());
         }
+        let result = self.step_inner();
+        // Always wipe per-step PCM scratch buffers even if an error occurred mid-step.
+        self.wipe_step_scratch();
+        result
+    }
 
+    fn step_inner(&mut self) -> MeetingResult<Vec<MeetingEvent>> {
         let mut events = Vec::new();
         let mut step_acoustic_gated = 0_usize;
 
-        // Refresh active output transport so hot-plugging headphones/AirPods immediately
-        // bypasses the built-in speaker bleed guard (and unplugging re-engages it).
         if let Ok(transport) = self.tap.active_output_transport() {
             let was_active = self.bleed_gate.is_active();
             self.bleed_gate.set_output_transport(transport);
             let now_active = self.bleed_gate.is_active();
             if was_active != now_active {
+                if !now_active {
+                    wipe_f32_vec_all_capacity(&mut self.ch1_bleed_queue);
+                }
                 let dedup = if now_active {
                     Some(TranscriptBleedDeduplicator::new(self.config.bleed_guard)?)
                 } else {
                     None
                 };
-                self.merger
-                    .set_deduplicator(dedup, self.config.bleed_guard.transcript_dedup_window_ms);
+                self.merger.set_deduplicator(dedup);
             }
         }
 
-        // 1. Drain `Ch1 (Others)` FIRST so `SpeakerBleedGate` has up-to-date `Ch1` reference
-        //    audio before evaluating `Ch0 (Me)`.
         let mut completed_utterances = Vec::new();
 
+        // 1. Drain `Ch1 (Others)` FIRST and buffer 16 kHz samples in `ch1_bleed_queue` so
+        //    `SpeakerBleedGate` advances in 256-sample lockstep with `Ch0 (Me)`.
+        let mut ch1_safe_wm_ht = None;
         if let Some((n_ch1, ch1_ht)) = self.tap.drain_chunk(&mut self.drain_scratch)? {
             self.clock.observe_origin(ch1_ht)?;
-            if self.record.host_time_ns == 0 {
+            if self.record.segments.is_empty() {
                 self.record.host_time_ns = self.clock.origin_host_time_ns();
             }
 
@@ -482,23 +506,31 @@ where
                 .process(&self.drain_scratch[..n_ch1], &mut self.resampled_scratch)?;
             self.stats.ch1_samples_16k = self.stats.ch1_samples_16k.saturating_add(out_len as u64);
 
-            self.bleed_gate
-                .push_ch1_reference(&self.resampled_scratch[..out_len])?;
+            if self.bleed_gate.is_active() {
+                self.ch1_bleed_queue
+                    .extend_from_slice(&self.resampled_scratch[..out_len]);
+                // Prevent unbounded growth if `Ch0` is temporarily paused while `Ch1` streams.
+                if self.ch1_bleed_queue.len() > MAX_CH1_BLEED_QUEUE_SAMPLES {
+                    let excess = self.ch1_bleed_queue.len() - MAX_CH1_BLEED_QUEUE_SAMPLES;
+                    self.bleed_gate
+                        .push_ch1_reference(&self.ch1_bleed_queue[..excess])?;
+                    self.ch1_bleed_queue.drain(..excess);
+                }
+            }
 
-            let (utts, latest_ht) =
+            let (utts, safe_ht) =
                 self.ch1_segmenter
                     .push_16k(&self.resampled_scratch[..out_len], ch1_ht, |_| Ok(()))?;
             completed_utterances.extend(utts);
-            if let Some(ht) = latest_ht {
-                let (wm_ms, _) = self.clock.host_time_to_session_ms(ht)?;
-                self.merger.advance_watermark(MeetingSpeaker::Others, wm_ms);
-            }
+            ch1_safe_wm_ht = safe_ht;
         }
 
-        // 2. Drain `Ch0 (Me)` independently (never combined in an Aggregate Device with `Ch1`).
+        // 2. Drain `Ch0 (Me)` independently, advancing `SpeakerBleedGate`'s `Ch1` reference
+        //    one 256-sample frame at a time right before each `Ch0` frame is evaluated.
+        let mut ch0_safe_wm_ht = None;
         if let Some((n_ch0, ch0_ht)) = self.mic.drain_chunk(&mut self.drain_scratch)? {
             self.clock.observe_origin(ch0_ht)?;
-            if self.record.host_time_ns == 0 {
+            if self.record.segments.is_empty() {
                 self.record.host_time_ns = self.clock.origin_host_time_ns();
             }
 
@@ -510,22 +542,53 @@ where
             self.stats.ch0_samples_16k = self.stats.ch0_samples_16k.saturating_add(out_len as u64);
 
             let bleed_gate = &mut self.bleed_gate;
-            let (utts, latest_ht) = self.ch0_segmenter.push_16k(
+            let ch1_bleed_queue = &mut self.ch1_bleed_queue;
+            let mut ch1_consumed = 0_usize;
+
+            let (utts, safe_ht) = self.ch0_segmenter.push_16k(
                 &self.resampled_scratch[..out_len],
                 ch0_ht,
                 |frame| {
-                    let decision = bleed_gate.process_ch0_frame(frame)?;
+                    if bleed_gate.is_active() {
+                        let remaining = ch1_bleed_queue.len().saturating_sub(ch1_consumed);
+                        let push_n = remaining.min(VAD_FRAME_SAMPLES);
+                        if push_n > 0 {
+                            bleed_gate.push_ch1_reference(
+                                &ch1_bleed_queue[ch1_consumed..ch1_consumed + push_n],
+                            )?;
+                            ch1_consumed += push_n;
+                        }
+                    }
+                    let decision = bleed_gate.process_ch0_frame(frame.as_mut_slice())?;
                     if decision.suppressed {
                         step_acoustic_gated += 1;
                     }
                     Ok(())
                 },
             )?;
-            completed_utterances.extend(utts);
-            if let Some(ht) = latest_ht {
-                let (wm_ms, _) = self.clock.host_time_to_session_ms(ht)?;
-                self.merger.advance_watermark(MeetingSpeaker::Me, wm_ms);
+
+            if ch1_consumed > 0 {
+                self.ch1_bleed_queue.drain(..ch1_consumed);
+                for slot in self.ch1_bleed_queue.spare_capacity_mut() {
+                    // SAFETY: Volatile zeroing spare capacity of `Vec<f32>` is sound.
+                    unsafe {
+                        std::ptr::write_volatile(slot.as_mut_ptr(), 0.0_f32);
+                    }
+                }
             }
+
+            completed_utterances.extend(utts);
+            ch0_safe_wm_ht = safe_ht;
+        }
+
+        // Advance watermarks after both channels have observed their initial origins.
+        if let Some(ht) = ch1_safe_wm_ht {
+            let (wm_ms, _) = self.clock.host_time_to_session_ms(ht)?;
+            self.merger.advance_watermark(MeetingSpeaker::Others, wm_ms);
+        }
+        if let Some(ht) = ch0_safe_wm_ht {
+            let (wm_ms, _) = self.clock.host_time_to_session_ms(ht)?;
+            self.merger.advance_watermark(MeetingSpeaker::Me, wm_ms);
         }
 
         // 3. Submit all completed utterances from BOTH channels into ONE serialized `AsrBackend`.
@@ -556,21 +619,23 @@ where
             });
         }
 
-        // Wipe per-step scratch audio immediately after use.
-        self.wipe_step_scratch();
-
         Ok(events)
     }
 
     /// Stops both independent audio streams, flushes any active utterances through the single
     /// shared `AsrBackend`, commits remaining chronological segments to encrypted `owo-store`,
-    /// and zeroizes all RAM-only audio buffers.
+    /// and unconditionally zeroizes all RAM-only audio buffers (even on error).
     pub fn stop(&mut self) -> MeetingResult<Vec<MeetingEvent>> {
         if self.stopped {
             return Ok(Vec::new());
         }
         self.stopped = true;
+        let result = self.stop_inner();
+        self.wipe_all_audio_ram();
+        result
+    }
 
+    fn stop_inner(&mut self) -> MeetingResult<Vec<MeetingEvent>> {
         let mut events = Vec::new();
         let mic_stop = self.mic.stop();
         let tap_stop = self.tap.stop();
@@ -601,8 +666,6 @@ where
                 summary,
             });
         }
-
-        self.wipe_all_audio_ram();
 
         events.push(MeetingEvent::SessionStopped {
             total_segments: self.record.segments.len(),
@@ -646,17 +709,27 @@ where
         let clean_text = render_clean_meeting_text(&self.record);
         let updated_at = now_unix_ms().max(self.created_at_unix_ms);
 
-        let stored = StoredTranscript::new(
+        let save_res = StoredTranscript::new(
             self.record.clone(),
             updated_at,
             self.config.title.clone(),
             None,
             clean_text.as_str(),
-        )?;
-        let summary = self.store.save(&stored)?;
-        self.stats.segments_committed += 1;
-        self.stats.incremental_store_writes += 1;
-        Ok(summary)
+        )
+        .and_then(|stored| self.store.save(&stored));
+
+        match save_res {
+            Ok(summary) => {
+                self.stats.segments_committed += 1;
+                self.stats.incremental_store_writes += 1;
+                Ok(summary)
+            }
+            Err(err) => {
+                // Roll back unpersisted segment so future commits in the session are not poisoned.
+                let _ = self.record.segments.pop();
+                Err(err.into())
+            }
+        }
     }
 
     fn wipe_step_scratch(&mut self) {
@@ -666,6 +739,7 @@ where
 
     fn wipe_all_audio_ram(&mut self) {
         self.wipe_step_scratch();
+        wipe_f32_vec_all_capacity(&mut self.ch1_bleed_queue);
         self.ch0_hpf.reset();
         self.ch0_resampler.reset();
         self.ch1_resampler.reset();

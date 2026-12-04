@@ -4,8 +4,7 @@
 //! `Me` / `Others` transcripts directly from a single shared `AsrBackend`, and never
 //! persists raw meeting audio or plaintext transcript files to disk.
 
-use owo_asr::{HotwordHints, MAX_SEGMENT_DURATION_SECS};
-use owo_audio::DEFAULT_VAD_THRESHOLD;
+use owo_asr::{HotwordHints, MAX_LANGUAGE_TAG_BYTES, MAX_SEGMENT_DURATION_SECS};
 
 use crate::error::{MeetingError, MeetingResult};
 
@@ -264,10 +263,11 @@ impl BleedGuardConfig {
 }
 
 /// Per-channel VAD segmentation parameters shared across `Ch0 (Me)` and `Ch1 (Others)`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// Speech probability thresholding is configured directly on the caller-supplied
+/// [`owo_audio::VadEngine`] instance (e.g., `EarshotVad::with_threshold`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChannelVadConfig {
-    /// VAD speech probability threshold in `(0.0, 1.0)`.
-    pub vad_threshold: f32,
     /// Trailing silence duration before closing an active utterance and submitting to ASR.
     pub clause_pause_ms: u64,
     /// Minimum total voiced speech duration required to submit an utterance (filters transient clicks).
@@ -281,7 +281,6 @@ pub struct ChannelVadConfig {
 impl Default for ChannelVadConfig {
     fn default() -> Self {
         Self {
-            vad_threshold: DEFAULT_VAD_THRESHOLD,
             clause_pause_ms: DEFAULT_MEETING_CLAUSE_PAUSE_MS,
             min_utterance_ms: DEFAULT_MIN_UTTERANCE_MS,
             max_utterance_ms: DEFAULT_MAX_UTTERANCE_MS,
@@ -291,15 +290,8 @@ impl Default for ChannelVadConfig {
 }
 
 impl ChannelVadConfig {
-    /// Validates VAD threshold and utterance timing windows.
+    /// Validates utterance timing windows and ensures `pre_roll_ms + min_utterance_ms <= max_utterance_ms`.
     pub fn validate(&self) -> MeetingResult<()> {
-        if !self.vad_threshold.is_finite() || self.vad_threshold <= 0.0 || self.vad_threshold >= 1.0
-        {
-            return Err(MeetingError::InvalidConfig {
-                field: "vad.vad_threshold",
-                reason: format!("{} must be finite and in (0.0, 1.0)", self.vad_threshold),
-            });
-        }
         if !(MIN_MEETING_CLAUSE_PAUSE_MS..=MAX_MEETING_CLAUSE_PAUSE_MS)
             .contains(&self.clause_pause_ms)
         {
@@ -328,6 +320,15 @@ impl ChannelVadConfig {
             return Err(MeetingError::InvalidConfig {
                 field: "vad.pre_roll_ms",
                 reason: format!("{} ms exceeds max 500 ms", self.pre_roll_ms),
+            });
+        }
+        if self.pre_roll_ms.saturating_add(self.min_utterance_ms) > self.max_utterance_ms {
+            return Err(MeetingError::InvalidConfig {
+                field: "vad.pre_roll_ms",
+                reason: format!(
+                    "pre_roll_ms ({}) + min_utterance_ms ({}) must be <= max_utterance_ms ({})",
+                    self.pre_roll_ms, self.min_utterance_ms, self.max_utterance_ms
+                ),
             });
         }
         Ok(())
@@ -385,6 +386,25 @@ impl MeetingConfig {
                     owo_store::MAX_TITLE_CHARS
                 ),
             });
+        }
+        if let Some(tag) = &self.language_tag {
+            let trimmed = tag.trim();
+            let valid_len = !trimmed.is_empty() && trimmed.len() <= MAX_LANGUAGE_TAG_BYTES;
+            let valid_chars = trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            let valid_edges = !trimmed.starts_with('-')
+                && !trimmed.ends_with('-')
+                && !trimmed.starts_with('_')
+                && !trimmed.ends_with('_');
+            if !valid_len || !valid_chars || !valid_edges {
+                return Err(MeetingError::InvalidConfig {
+                    field: "language_tag",
+                    reason: format!(
+                        "language tag must be 1..={MAX_LANGUAGE_TAG_BYTES} ASCII letters/digits/'-'/'_' without leading or trailing separators"
+                    ),
+                });
+            }
         }
         self.tap_mode.validate()?;
         self.permission_monitor.validate()?;
@@ -473,5 +493,15 @@ mod tests {
         let mut cfg3 = MeetingConfig::new("meeting-bounds-3");
         cfg3.vad.max_utterance_ms = 35_000;
         assert!(cfg3.validate().is_err());
+
+        let mut cfg4 = MeetingConfig::new("meeting-bounds-4");
+        cfg4.vad.min_utterance_ms = 300;
+        cfg4.vad.pre_roll_ms = 300;
+        cfg4.vad.max_utterance_ms = 500;
+        assert!(cfg4.validate().is_err());
+
+        let mut cfg5 = MeetingConfig::new("meeting-bounds-5");
+        cfg5.language_tag = Some("-bad tag!".to_owned());
+        assert!(cfg5.validate().is_err());
     }
 }

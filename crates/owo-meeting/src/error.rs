@@ -1,10 +1,7 @@
 //! Typed fail-closed errors for `owo-meeting`.
 
-use std::io;
-
 use owo_asr::AsrError;
 use owo_audio::AudioError;
-use owo_core::OwoError;
 use owo_store::StoreError;
 use thiserror::Error;
 
@@ -28,7 +25,7 @@ pub enum MeetingError {
         reason: String,
     },
 
-    /// CoreAudio HAL or Process Tap API returned a non-zero `OSStatus`.
+    /// CoreAudio HAL or Process Tap API returned a non-zero `OSStatus` or unsupported format.
     #[error("CoreAudio `{operation}` failed with OSStatus {status}")]
     CoreAudio {
         /// CoreAudio C/ObjC function name.
@@ -47,15 +44,6 @@ pub enum MeetingError {
         sustained_zero_ms: u64,
         /// System Settings location where the user can grant `System Audio Recording Only`.
         settings_path: &'static str,
-    },
-
-    /// Required CoreAudio Process Tap API or macOS capability is unavailable at runtime.
-    #[error("unsupported macOS meeting tap capability `{capability}`: {reason}")]
-    UnsupportedCapability {
-        /// Capability name (e.g., `CATapDescription`).
-        capability: &'static str,
-        /// Why it could not be instantiated.
-        reason: String,
     },
 
     /// Non-finite (`NaN` or `±Inf`) PCM sample encountered on an audio stream.
@@ -99,18 +87,4 @@ pub enum MeetingError {
     /// Underlying `owo-store` encrypted persistence error.
     #[error(transparent)]
     Store(#[from] StoreError),
-
-    /// Underlying `owo-core` domain or security error.
-    #[error(transparent)]
-    Core(#[from] OwoError),
-
-    /// Filesystem or OS I/O error.
-    #[error("meeting I/O error during `{context}`: {source}")]
-    Io {
-        /// Operation description.
-        context: &'static str,
-        /// Underlying OS I/O error.
-        #[source]
-        source: io::Error,
-    },
 }

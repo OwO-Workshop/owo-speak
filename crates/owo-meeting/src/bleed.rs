@@ -161,6 +161,9 @@ pub struct SpeakerBleedGate {
     corr_scratch: Zeroizing<Vec<f32>>,
     /// Pre-allocated squared-sample prefix-sum buffer for `O(N + P)` window energies.
     prefix_sq: Zeroizing<Vec<f64>>,
+    /// Exponential moving average of acoustic speaker-to-mic coupling gain (`|dot| / ref_energy`)
+    /// learned during confirmed single-talk bleed frames for independent double-talk detection.
+    echo_gain_ema: Option<f32>,
     /// Hysteresis holdover frames after strong bleed detection to suppress acoustic room tail.
     holdover_frames: u8,
 }
@@ -202,6 +205,7 @@ impl SpeakerBleedGate {
             ref_populated: 0,
             corr_scratch: Zeroizing::new(vec![0.0_f32; lag_count]),
             prefix_sq: Zeroizing::new(vec![0.0_f64; signal_len + 1]),
+            echo_gain_ema: None,
             holdover_frames: 0,
         })
     }
@@ -338,21 +342,31 @@ impl SpeakerBleedGate {
 
         let estimated_lag_ms = (best_lag_samples as f32) * 1_000.0 / (TARGET_SAMPLE_RATE_HZ as f32);
 
-        // Double-talk guard: compute predicted linear echo RMS vs observed `Ch0` RMS.
-        // For pure echo (`ch0 = g * ch1_lag`), `ch0_energy / predicted_echo_energy == 1 / r^2`.
-        // When near-field `Me` speech dominates `ch0`, `ch0_rms` exceeds `predicted_rms * double_talk_ratio`.
-        let predicted_echo_energy = if best_ref_energy > 0.0 {
-            (best_dot * best_dot) / best_ref_energy
+        // Double-talk guard using tracked acoustic coupling gain `echo_gain_ema` (independent of
+        // instantaneous correlation `best_abs_corr`, so `correlation_threshold` and room-tail
+        // holdover operate at their exact configured thresholds).
+        let best_ref_rms = (best_ref_energy / (self.frame_samples as f64)).sqrt() as f32;
+        let instant_gain = if best_ref_energy > 0.0 {
+            (best_dot.abs() / best_ref_energy) as f32
         } else {
             0.0
         };
-        let predicted_echo_rms =
-            (predicted_echo_energy / (self.frame_samples as f64)).sqrt() as f32;
-        let double_talk_detected = predicted_echo_rms > 0.0
-            && ch0_rms > predicted_echo_rms * self.config.double_talk_ratio;
+        let double_talk_detected = match self.echo_gain_ema {
+            Some(tracked_gain) if best_ref_rms > 0.0 => {
+                let expected_bleed_rms = tracked_gain * best_ref_rms;
+                ch0_rms > expected_bleed_rms * self.config.double_talk_ratio
+            }
+            _ => false,
+        };
 
         let is_bleed = best_abs_corr >= self.config.correlation_threshold && !double_talk_detected;
         if is_bleed {
+            if instant_gain.is_finite() && instant_gain > 0.0 {
+                self.echo_gain_ema = Some(match self.echo_gain_ema {
+                    Some(prev) => 0.8 * prev + 0.2 * instant_gain,
+                    None => instant_gain,
+                });
+            }
             ch0_frame.zeroize();
             self.holdover_frames = 2;
             return Ok(AcousticBleedDecision {
@@ -363,7 +377,7 @@ impl SpeakerBleedGate {
             });
         }
 
-        // Mild room-reverb tail holdover only when `Ch0` stays weakly correlated and quiet.
+        // Mild room-reverb tail holdover only when `Ch0` stays weakly correlated without double-talk.
         if self.holdover_frames > 0
             && best_abs_corr >= self.config.correlation_threshold * 0.7
             && !double_talk_detected
@@ -393,17 +407,12 @@ impl SpeakerBleedGate {
         self.corr_scratch.as_mut_slice().zeroize();
         self.prefix_sq.as_mut_slice().zeroize();
         self.ref_populated = 0;
+        self.echo_gain_ema = None;
         self.holdover_frames = 0;
     }
 }
 
 impl ZeroizeOnDrop for SpeakerBleedGate {}
-
-impl Drop for SpeakerBleedGate {
-    fn drop(&mut self) {
-        self.reset();
-    }
-}
 
 /// Transcript-level `±500 ms` bleed deduplicator comparing finalized `Ch0 (Me)` and
 /// `Ch1 (Others)` text spans using normalized token similarity.
@@ -421,6 +430,13 @@ impl TranscriptBleedDeduplicator {
             window_ms: config.transcript_dedup_window_ms,
             similarity_threshold: config.transcript_similarity_threshold,
         })
+    }
+
+    /// Returns the configured timestamp tolerance window in milliseconds (`±window_ms`).
+    #[inline]
+    #[must_use]
+    pub const fn window_ms(self) -> u64 {
+        self.window_ms
     }
 
     /// Returns `true` when `me_text` within `[me_start_ms, me_end_ms]` is a speaker-bleed

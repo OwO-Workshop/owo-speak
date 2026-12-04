@@ -21,7 +21,6 @@ owo-asr = { path = "../owo-asr", version = "=0.1.0" }
 owo-audio = { path = "../owo-audio", version = "=0.1.0" }
 owo-core.workspace = true
 owo-store = { path = "../owo-store", version = "=0.1.0" }
-rtrb.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 

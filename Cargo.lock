@@ -545,7 +545,6 @@ dependencies = [
  "owo-audio",
  "owo-core",
  "owo-store",
- "rtrb",
  "thiserror",
  "zeroize",
 ]

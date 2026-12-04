@@ -22,7 +22,7 @@ use owo_audio::{EnergySpectralVad, HostTimeBase, TransportType};
 use owo_core::{InMemoryKeyProvider, PRIVATE_DIR_MODE, SessionMode, SpeakerLabel};
 use owo_meeting::{
     AUDIO_CAPTURE_PERMISSION_SETTINGS_PATH, FixtureAudioChunk, FixtureMicSource, FixtureTapSource,
-    MeetingConfig, MeetingEvent, MeetingResult, MeetingSession, PermissionMonitorConfig,
+    MeetingConfig, MeetingEvent, MeetingSession, PermissionMonitorConfig,
 };
 use owo_store::{INDEX_FILENAME, TranscriptStore};
 
@@ -308,7 +308,7 @@ fn end_to_end_builtin_speaker_bleed_suppresses_delayed_ch1_leakage_into_ch0()
     let timebase = HostTimeBase::NANOS_1TO1;
     let origin_ht = 1_000_000_000_u64;
     let chunk_16k = 1_600_usize; // 100 ms @ 16 kHz (direct 16 kHz fixture)
-    let delay_samples = 480_usize; // 30 ms acoustic speaker-to-mic delay
+    let delay_samples = 960_usize; // 60 ms acoustic speaker-to-mic delay (upper half of 10-80 ms range)
 
     // Build 1.6 s broadband voiced-like Ch1 speech + trailing silence.
     let mut seed = 0x4242_1337_9999_0001_u64;
@@ -329,7 +329,7 @@ fn end_to_end_builtin_speaker_bleed_suppresses_delayed_ch1_leakage_into_ch0()
     let mut ch1_full = vec![0.0_f32; total_samples];
     ch1_full[chunk_16k..chunk_16k * 11].copy_from_slice(&ch1_speech);
 
-    // Ch0 receives pure 30 ms delayed attenuated speaker bleed of Ch1 (0.40 gain).
+    // Ch0 receives pure 60 ms delayed attenuated speaker bleed of Ch1 (0.40 gain).
     let mut ch0_full = vec![0.0_f32; total_samples];
     for (dst, &src) in ch0_full[delay_samples..]
         .iter_mut()
@@ -352,10 +352,8 @@ fn end_to_end_builtin_speaker_bleed_suppresses_delayed_ch1_leakage_into_ch0()
 
     let mic = FixtureMicSource::new(16_000, ch0_chunks);
     let tap = FixtureTapSource::new(16_000, ch1_chunks, TransportType::BuiltIn);
-    let asr = ScriptedSingleAsr::new([
-        "Remote speaker discussing quarterly goals.",
-        "Remote speaker discussing quarterly goals.",
-    ]);
+    let asr = ScriptedSingleAsr::new(["Remote speaker discussing quarterly goals."]);
+    let asr_calls = Arc::clone(&asr.calls);
 
     let mut cfg = MeetingConfig::new("meeting-bleed-001");
     cfg.vad.clause_pause_ms = 200;
@@ -380,8 +378,14 @@ fn end_to_end_builtin_speaker_bleed_suppresses_delayed_ch1_leakage_into_ch0()
 
     let stats = session.stats();
     assert!(
-        stats.acoustic_bleed_frames_gated > 0,
-        "built-in speaker acoustic echo gate must actively suppress delayed Ch1 bleed frames"
+        stats.acoustic_bleed_frames_gated >= 55,
+        "lockstep acoustic echo gate must suppress almost all 60 ms delayed Ch1 bleed frames (gated {})",
+        stats.acoustic_bleed_frames_gated
+    );
+    assert_eq!(
+        asr_calls.load(Ordering::SeqCst),
+        1,
+        "acoustic echo gate should prevent pure 60 ms speaker bleed from ever triggering a ghost Ch0 ASR call"
     );
 
     let loaded = session
@@ -475,8 +479,91 @@ fn end_to_end_silent_zero_permission_monitor_fires_only_when_process_outputs_aud
     );
 
     let _ = session.stop()?;
-    let result: MeetingResult<()> = Ok(());
-    result?;
+    Ok(())
+}
+
+#[test]
+fn long_others_utterance_with_overlapping_short_me_crosstalk_preserves_chronological_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new("e2e-long-crosstalk")?;
+    let store = TranscriptStore::open(dir.path(), InMemoryKeyProvider::new())?;
+
+    let timebase = HostTimeBase::NANOS_1TO1;
+    let origin_ht = 1_000_000_000_u64;
+    let chunk_48k = 4_800_usize; // 100 ms @ 48 kHz
+
+    // Others speaks continuously from t = 100 ms .. 1900 ms (1.8 s).
+    // Me interjects briefly from t = 500 ms .. 900 ms (400 ms) -> finishes VAD BEFORE Others!
+    let others_voice = synth_speech_48k(chunk_48k * 18, 210.0);
+    let me_voice = synth_speech_48k(chunk_48k * 4, 130.0);
+    let silence = vec![0.0_f32; chunk_48k];
+
+    let mut ch0_chunks = Vec::new();
+    let mut ch1_chunks = Vec::new();
+    for step in 0..24_usize {
+        let ht = origin_ht + (step as u64) * 100_000_000;
+        let ch1_pcm = if (1..19).contains(&step) {
+            others_voice[(step - 1) * chunk_48k..step * chunk_48k].to_vec()
+        } else {
+            silence.clone()
+        };
+        let ch0_pcm = if (5..9).contains(&step) {
+            me_voice[(step - 5) * chunk_48k..(step - 4) * chunk_48k].to_vec()
+        } else {
+            silence.clone()
+        };
+        ch1_chunks.push(FixtureAudioChunk::new(ch1_pcm, ht).with_running_output(true));
+        ch0_chunks.push(FixtureAudioChunk::new(ch0_pcm, ht));
+    }
+
+    let mic = FixtureMicSource::new(48_000, ch0_chunks);
+    let tap = FixtureTapSource::new(48_000, ch1_chunks, TransportType::Bluetooth);
+    // Notice ASR order: Me finishes VAD first (at t=1100 ms), Others finishes second (at t=2100 ms)!
+    let asr = ScriptedSingleAsr::new([
+        "Quick local agreement.",
+        "Long remote explanation spanning nearly two seconds.",
+    ]);
+
+    let mut cfg = MeetingConfig::new("meeting-crosstalk-order");
+    cfg.vad.clause_pause_ms = 200;
+    cfg.vad.pre_roll_ms = 64;
+
+    let mut session = MeetingSession::start(
+        cfg,
+        mic,
+        tap,
+        Box::new(EnergySpectralVad::new()),
+        Box::new(EnergySpectralVad::new()),
+        asr,
+        store,
+        timebase,
+    )?;
+
+    for _ in 0..24 {
+        let _ = session.step()?;
+    }
+    let _ = session.stop()?;
+
+    let loaded = session
+        .store()
+        .load("meeting-crosstalk-order")?
+        .ok_or("expected encrypted transcript")?;
+    assert_eq!(loaded.record.segments.len(), 2);
+    // Even though Me completed VAD/ASR 1 second earlier, safe active-speech watermarking holds Me
+    // so Others (start ~100 ms) is emitted strictly BEFORE Me (start ~500 ms)!
+    assert_eq!(loaded.record.segments[0].speaker, SpeakerLabel::Others);
+    assert_eq!(
+        loaded.record.segments[0].text,
+        "Long remote explanation spanning nearly two seconds."
+    );
+    assert_eq!(loaded.record.segments[1].speaker, SpeakerLabel::Me);
+    assert_eq!(loaded.record.segments[1].text, "Quick local agreement.");
+    assert!(
+        loaded.record.segments[0].start_ms < loaded.record.segments[1].start_ms,
+        "Others ({} ms) must strictly precede Me ({} ms) with no timestamp clamping",
+        loaded.record.segments[0].start_ms,
+        loaded.record.segments[1].start_ms
+    );
     Ok(())
 }
 
