@@ -1343,3 +1343,49 @@ fn speak_20_itn_code_mode_4gram_rag_backticks_and_cadence_regression_suite() -> 
 
     Ok(())
 }
+
+#[test]
+fn speak_21_caret_stitching_style_presets_email_signoffs_and_profiles() {
+    use owo_core::StylePreset;
+    use owo_dictation::{apply_style_preset, stitch_at_caret};
+
+    assert_eq!(
+        stitch_at_caret("Deploy tomorrow.", Some("We should"), Some("now")),
+        " deploy tomorrow. "
+    );
+    assert_eq!(
+        stitch_at_caret("I will ship.", Some("We think"), None),
+        " I will ship."
+    );
+    assert_eq!(
+        stitch_at_caret("Next sentence.", Some("First sentence. "), None),
+        "Next sentence."
+    );
+
+    assert_eq!(
+        apply_style_preset(StylePreset::VeryCasual, AppProfile::Chat, "Sounds good."),
+        "sounds good"
+    );
+    assert_eq!(
+        apply_style_preset(StylePreset::Formal, AppProfile::Default, "sounds good"),
+        "Sounds good."
+    );
+
+    let email = apply_post_rules(
+        AppProfile::EmailBody,
+        "hi alex, we will ship tomorrow. best, jordan",
+    );
+    assert_eq!(email, "Hi alex,\n\nWe will ship tomorrow.\n\nBest,\njordan");
+
+    let notes = apply_post_rules(AppProfile::NotesDocs, "* first item\n1 ) second item");
+    assert_eq!(notes, "- first item\n1. second item");
+
+    assert_eq!(
+        classify_profile("com.exafunction.windsurf", None, None, None),
+        AppProfile::IdeCode
+    );
+    assert_eq!(
+        classify_profile("com.apple.Safari", Some("teams.microsoft.com"), None, None),
+        AppProfile::Chat
+    );
+}

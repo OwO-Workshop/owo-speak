@@ -372,6 +372,9 @@ where
             raw_asr: raw_text,
             app_context,
             code_symbols: Vec::new(),
+            profile_signals: Default::default(),
+            cursor_before: None,
+            cursor_after: None,
             is_command_mode: false,
             persist: !no_save,
         }

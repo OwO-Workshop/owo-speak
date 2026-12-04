@@ -169,8 +169,11 @@ fn core_engine_wipes_kv_cache_and_persists_encrypted_dictation() -> TestResult {
     let req = CoreRequest::DictateText {
         record_id: "dict-001".to_owned(),
         raw_asr: "um so send over the standup link actually make it by Tuesday".to_owned(),
-        app_context,
+        app_context: app_context.clone(),
         code_symbols: Vec::new(),
+        profile_signals: Default::default(),
+        cursor_before: None,
+        cursor_after: None,
         is_command_mode: false,
         persist: true,
     };
@@ -203,6 +206,46 @@ fn core_engine_wipes_kv_cache_and_persists_encrypted_dictation() -> TestResult {
             assert_eq!(clean_text, reply.clean_text);
         }
         other => return Err(format!("unexpected get transcript response: {other:?}").into()),
+    }
+
+    // Turn 2: verify static KV prefix stays warm across turns (no Turn-2 wipe!) AND caret
+    // boundary stitching + ProfileSignalsOwned flow end-to-end.
+    let req2 = CoreRequest::DictateText {
+        record_id: "dict-002".to_owned(),
+        raw_asr: "um deploy tomorrow morning".to_owned(),
+        app_context,
+        code_symbols: Vec::new(),
+        profile_signals: owo_dictation::ProfileSignalsOwned {
+            browser_host: Some("mail.google.com".to_owned()),
+            ax_subrole: None,
+            ax_placeholder: None,
+        },
+        cursor_before: Some("We should".to_owned()),
+        cursor_after: Some("before noon".to_owned()),
+        is_command_mode: false,
+        persist: false,
+    };
+    let reply2 = match transport.call(&req2)? {
+        CoreResponse::Dictation(r) => r,
+        other => return Err(format!("unexpected turn-2 dictation response: {other:?}").into()),
+    };
+    assert!(reply2.kv_cache_cleared);
+    assert!(
+        reply2.clean_text.starts_with(" deploy"),
+        "expected mid-sentence caret stitch with leading space & lowercase, got {:?}",
+        reply2.clean_text
+    );
+    assert!(
+        reply2.clean_text.ends_with(' '),
+        "expected trailing space before following word, got {:?}",
+        reply2.clean_text
+    );
+
+    match transport.call(&CoreRequest::Ping)? {
+        CoreResponse::Pong {
+            kv_cache_clears, ..
+        } => assert_eq!(kv_cache_clears, 2),
+        other => return Err(format!("unexpected ping response: {other:?}").into()),
     }
 
     let _ = std::fs::remove_dir_all(&dir);

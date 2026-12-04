@@ -819,6 +819,7 @@ fn context_extractor_wakes_electron_uses_parameterized_range_and_enforces_250ms_
         ax_result: Ok(RawAxSnapshot {
             window_title: Some(SensitiveText::new("lib.rs — owo-speak".to_owned())),
             document_url: None,
+            browser_host: None,
             role: Some("AXTextArea".to_owned()),
             subrole: None,
             placeholder: None,

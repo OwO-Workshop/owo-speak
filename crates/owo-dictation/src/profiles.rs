@@ -1,6 +1,6 @@
 //! Frontmost application classification, compact `STYLE:` headers, and deterministic post-rules.
 
-use owo_core::{AppContext, ToneProfile};
+use owo_core::{AppContext, StylePreset, ToneProfile};
 use serde::{Deserialize, Serialize};
 
 /// Known terminal emulator bundle identifiers (unconditional newline stripping).
@@ -21,6 +21,10 @@ const CHAT_BUNDLE_IDS: &[&str] = &[
     "com.apple.MobileSMS",
     "com.hnc.Discord",
     "ru.keepcoder.Telegram",
+    "net.whatsapp.WhatsApp",
+    "com.microsoft.teams2",
+    "com.facebook.archon",
+    "org.whispersystems.signal-desktop",
 ];
 
 /// Known email client bundle identifiers.
@@ -29,6 +33,9 @@ const EMAIL_BUNDLE_IDS: &[&str] = &[
     "com.microsoft.Outlook",
     "com.readdle.smartemail-Mac",
     "com.superhuman.electron",
+    "com.mimestream.Mimestream",
+    "com.postbox-inc.postbox",
+    "org.mozilla.thunderbird",
 ];
 
 /// Known IDE and code editor bundle identifiers.
@@ -37,6 +44,15 @@ const IDE_BUNDLE_IDS: &[&str] = &[
     "com.todesktop.230313mzl4w4u92",
     "dev.zed.Zed",
     "com.apple.dt.Xcode",
+    "com.exafunction.windsurf",
+    "com.jetbrains.intellij",
+    "com.jetbrains.rustrover",
+    "com.jetbrains.pycharm",
+    "com.jetbrains.WebStorm",
+    "com.jetbrains.goland",
+    "com.sublimetext.4",
+    "com.panic.Nova",
+    "dev.antigravity.ide",
 ];
 
 /// Known notes and documentation application bundle identifiers.
@@ -93,6 +109,19 @@ const CLI_COMMANDS: &[&str] = &[
 
 /// Greeting lead-ins normalized with `\n\n` in `EmailBody` post-rules.
 const EMAIL_GREETINGS: &[&str] = &["hi", "hello", "dear", "hey"];
+
+/// Email sign-off phrases split onto a dedicated closing paragraph in `EmailBody` post-rules.
+const EMAIL_SIGNOFFS: &[&str] = &[
+    "best regards,",
+    "kind regards,",
+    "warm regards,",
+    "thanks,",
+    "thank you,",
+    "regards,",
+    "sincerely,",
+    "cheers,",
+    "best,",
+];
 
 /// Fine-grained formatting profile inferred from the active frontmost macOS application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -157,6 +186,30 @@ impl AppProfile {
     }
 }
 
+/// Owned, serializable form of [`ProfileSignals`] suitable for XPC transport.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProfileSignalsOwned {
+    /// Active browser hostname extracted from `AXWebArea` (hostname only, never path/query).
+    pub browser_host: Option<String>,
+    /// Focused Accessibility subrole (e.g. `AXSearchField`).
+    pub ax_subrole: Option<String>,
+    /// Focused Accessibility placeholder or description (e.g. `Subject`).
+    pub ax_placeholder: Option<String>,
+}
+
+impl ProfileSignalsOwned {
+    /// Borrows owned Accessibility signals as [`ProfileSignals`].
+    #[must_use]
+    pub fn as_borrowed(&self) -> ProfileSignals<'_> {
+        ProfileSignals {
+            browser_host: self.browser_host.as_deref(),
+            ax_subrole: self.ax_subrole.as_deref(),
+            ax_placeholder: self.ax_placeholder.as_deref(),
+        }
+    }
+}
+
 /// Auxiliary macOS Accessibility and browser metadata refining [`AppContext`] classification.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProfileSignals<'a> {
@@ -197,23 +250,50 @@ pub fn classify_profile(
     // 2. Browser hostname routing (no AppleScript prompts needed).
     if let Some(host) = browser_host {
         let normalized_host = normalize_host(host);
-        if matches_host(normalized_host, &["mail.google.com", "outlook.live.com"]) {
+        if matches_host(
+            normalized_host,
+            &[
+                "mail.google.com",
+                "outlook.live.com",
+                "mail.yahoo.com",
+                "mail.proton.me",
+            ],
+        ) {
             return if is_subject_placeholder {
                 AppProfile::EmailSubject
             } else {
                 AppProfile::EmailBody
             };
         }
-        if matches_host(normalized_host, &["app.slack.com", "discord.com"]) {
+        if matches_host(
+            normalized_host,
+            &[
+                "app.slack.com",
+                "discord.com",
+                "teams.microsoft.com",
+                "web.whatsapp.com",
+            ],
+        ) {
             return AppProfile::Chat;
         }
         if matches_host(normalized_host, &["github.com", "gitlab.com"]) {
             return AppProfile::IdeCode;
         }
-        if matches_host(normalized_host, &["docs.google.com", "notion.so"]) {
+        if matches_host(
+            normalized_host,
+            &["docs.google.com", "notion.so", "linear.app"],
+        ) {
             return AppProfile::NotesDocs;
         }
-        if matches_host(normalized_host, &["claude.ai", "chatgpt.com"]) {
+        if matches_host(
+            normalized_host,
+            &[
+                "claude.ai",
+                "chatgpt.com",
+                "gemini.google.com",
+                "perplexity.ai",
+            ],
+        ) {
             return AppProfile::AiPrompt;
         }
     }
@@ -259,6 +339,87 @@ pub fn classify_from_context(ctx: &AppContext, signals: &ProfileSignals<'_>) -> 
         ToneProfile::Structured => AppProfile::NotesDocs,
         ToneProfile::Professional => AppProfile::Default,
     }
+}
+
+/// Applies a user-selected [`StylePreset`] on top of [`apply_post_rules`].
+#[must_use]
+pub fn apply_style_preset(preset: StylePreset, profile: AppProfile, text: &str) -> String {
+    let base = apply_post_rules(profile, text);
+    if matches!(
+        profile,
+        AppProfile::Terminal | AppProfile::Search | AppProfile::IdeCode
+    ) || base.is_empty()
+    {
+        return base;
+    }
+    match preset {
+        StylePreset::Casual => base,
+        StylePreset::Formal => {
+            let mut out = capitalize_first_alpha(&base);
+            if !ends_with_terminal_punctuation(&out) {
+                out.push('.');
+            }
+            out
+        }
+        StylePreset::VeryCasual => {
+            let no_period = strip_single_sentence_trailing_period(&base);
+            lowercase_single_sentence_start(&no_period)
+        }
+        StylePreset::Excited => base,
+    }
+}
+
+/// Stitches cleaned text cleanly into surrounding text at the active caret:
+/// - Prepends a single space when `cursor_before` ends with a non-whitespace word/punctuation char
+///   (unless `text` starts with attaching punctuation).
+/// - Lowercases a leading sentence capital when inserting mid-sentence after a word or comma
+///   (preserving `I`, acronyms, `camelCase`, `snake_case`, and sentinels).
+/// - Appends a trailing space when `cursor_after` begins with an alphanumeric character.
+#[must_use]
+pub fn stitch_at_caret(
+    text: &str,
+    cursor_before: Option<&str>,
+    cursor_after: Option<&str>,
+) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut body = text.to_owned();
+
+    if let Some(before) = cursor_before
+        && !before.is_empty()
+    {
+        let before_trimmed = before.trim_end_matches([' ', '\t']);
+        let mid_sentence = before_trimmed.chars().last().is_some_and(|ch| {
+            ch.is_alphanumeric() || matches!(ch, ',' | ';' | ':' | '-' | '—' | '(' | '[')
+        });
+        if mid_sentence {
+            body = lowercase_mid_sentence_lead(&body);
+        }
+
+        let needs_leading_space = before.chars().last().is_some_and(|ch| {
+            !ch.is_whitespace() && !matches!(ch, '(' | '[' | '{' | '"' | '\'' | '/' | '`')
+        });
+        let starts_attaching = body
+            .chars()
+            .next()
+            .is_some_and(|ch| matches!(ch, '.' | ',' | '?' | '!' | ';' | ':' | ')' | ']' | '}'));
+        if needs_leading_space && !starts_attaching {
+            body.insert(0, ' ');
+        }
+    }
+
+    if let Some(after) = cursor_after
+        && after.chars().next().is_some_and(|ch| ch.is_alphanumeric())
+        && !body
+            .chars()
+            .last()
+            .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '/' | '`'))
+    {
+        body.push(' ');
+    }
+
+    body
 }
 
 /// Applies deterministic `<1 ms` app-profile post-rules to `text`.
@@ -328,11 +489,48 @@ fn apply_email_body_rules(text: &str) -> String {
     }
 
     let with_greeting = normalize_email_greeting(trimmed);
-    let mut out = capitalize_first_alpha(&with_greeting);
-    if !ends_with_terminal_punctuation(&out) {
+    let with_signoff = normalize_email_signoff(&with_greeting);
+    let mut out = capitalize_first_alpha(&with_signoff);
+    if !ends_with_terminal_punctuation(&out) && !has_email_signoff_tail(&out) {
         out.push('.');
     }
     out
+}
+
+/// Breaks inline email sign-offs (`"... tomorrow. Best, Alex"` -> `"... tomorrow.\n\nBest,\nAlex"`).
+fn normalize_email_signoff(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    for signoff in EMAIL_SIGNOFFS {
+        let needle = format!(". {signoff}");
+        if let Some(idx) = lower.rfind(&needle) {
+            let body = text[..=idx].trim_end();
+            let tail = text[idx + 2..].trim();
+            if let Some(comma_pos) = tail.find(',') {
+                let closing = capitalize_first_alpha(tail[..=comma_pos].trim());
+                let name = tail[comma_pos + 1..].trim();
+                return if name.is_empty() {
+                    format!("{body}\n\n{closing}")
+                } else {
+                    format!("{body}\n\n{closing}\n{name}")
+                };
+            }
+        }
+    }
+    text.to_owned()
+}
+
+fn has_email_signoff_tail(text: &str) -> bool {
+    let Some(last_line) = text.lines().last().map(str::trim) else {
+        return false;
+    };
+    let lower = last_line.to_ascii_lowercase();
+    EMAIL_SIGNOFFS.iter().any(|s| lower == *s)
+        || text
+            .lines()
+            .rev()
+            .nth(1)
+            .map(|l| l.trim().to_ascii_lowercase())
+            .is_some_and(|prev| EMAIL_SIGNOFFS.iter().any(|s| prev == *s))
 }
 
 /// Normalizes `"Hi Name, body"` into `"Hi Name,\n\nBody"` when greeting + comma is on one line.
@@ -398,17 +596,22 @@ fn apply_notes_docs_rules(text: &str) -> String {
         let trimmed = raw_line.trim_end();
         let leading_spaces = trimmed.len() - trimmed.trim_start_matches(' ').len();
         let content = trimmed.trim_start_matches(' ');
-        if let Some(after_bullet) = content.strip_prefix('-')
+        if let Some(after_bullet) = content
+            .strip_prefix('-')
+            .or_else(|| content.strip_prefix('*'))
+            .or_else(|| content.strip_prefix('•'))
             && (after_bullet.starts_with(' ') || after_bullet.starts_with('\t'))
         {
             let cleaned_item = collapse_horizontal_spaces(after_bullet.trim());
             lines.push(format!("{}- {cleaned_item}", " ".repeat(leading_spaces)));
             continue;
         }
+        // Normalize spaced numbered markers (`1 ) item` -> `1. item`).
+        let normalized_content = normalize_spaced_numbered_item(content);
         lines.push(format!(
             "{}{}",
             " ".repeat(leading_spaces),
-            collapse_horizontal_spaces(content)
+            collapse_horizontal_spaces(&normalized_content)
         ));
     }
     lines.join("\n")
@@ -534,4 +737,59 @@ fn ends_with_terminal_punctuation(text: &str) -> bool {
         .chars()
         .last()
         .is_some_and(|c| matches!(c, '.' | '?' | '!' | ':' | ';'))
+}
+
+fn normalize_spaced_numbered_item(content: &str) -> String {
+    let digits_len = content.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 || digits_len > 2 {
+        return content.to_owned();
+    }
+    let rest = content[digits_len..].trim_start();
+    if let Some(after) = rest.strip_prefix(')')
+        && (after.starts_with(' ') || after.starts_with('\t'))
+    {
+        return format!("{}. {}", &content[..digits_len], after.trim());
+    }
+    content.to_owned()
+}
+
+fn should_preserve_leading_case(first_word: &str) -> bool {
+    let clean = first_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '\'');
+    if clean.is_empty()
+        || first_word.starts_with('«')
+        || clean == "I"
+        || clean.starts_with("I'")
+        || clean.contains('_')
+        || clean.chars().skip(1).any(char::is_uppercase)
+    {
+        return true;
+    }
+    false
+}
+
+fn lowercase_single_sentence_start(text: &str) -> String {
+    if text.contains('\n') || text.contains(". ") || text.contains("? ") || text.contains("! ") {
+        return text.to_owned();
+    }
+    lowercase_mid_sentence_lead(text)
+}
+
+fn lowercase_mid_sentence_lead(text: &str) -> String {
+    let first_word = text.split_whitespace().next().unwrap_or("");
+    if should_preserve_leading_case(first_word) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut lowered = false;
+    for ch in text.chars() {
+        if !lowered && ch.is_alphabetic() {
+            for lo in ch.to_lowercase() {
+                out.push(lo);
+            }
+            lowered = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }

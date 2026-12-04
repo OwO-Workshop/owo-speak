@@ -42,7 +42,10 @@ pub use phonetic_rag::{
 pub use pipeline::{
     DictationPipeline, ExecutionPath, FinalizedUtterance, LlmTurn, PipelineConfig, PreparedTurn,
 };
-pub use profiles::{AppProfile, ProfileSignals, apply_post_rules, classify_profile};
+pub use profiles::{
+    AppProfile, ProfileSignals, ProfileSignalsOwned, apply_post_rules, apply_style_preset,
+    classify_profile, stitch_at_caret,
+};
 pub use prompt::{
     ASSISTANT_PREFILL, MAX_UNTRUSTED_CONTEXT_CHARS, OsRandomSource, PromptBundle, RandomSource,
     STATIC_SYSTEM_PROMPT, SpotlightingConfig, build_prompt_bundle, build_prompt_bundle_with_mode,
