@@ -329,6 +329,20 @@ pub enum CliCommand {
     },
     /// Serves the opt-in read-only `control.sock` (`0600`, `getpeereid()` auth) until stdin EOF.
     ControlSocketServe,
+    /// Serves the zero-network local MCP JSON-RPC 2.0 server over stdio (`owo_speak_*` tools).
+    Mcp {
+        /// Optional path to `mcp-policy.toml` (defaults to `~/.config/owo/mcp-policy.toml`).
+        policy_path: Option<PathBuf>,
+        /// Optional named profile in `mcp-policy.toml`.
+        profile: Option<String>,
+    },
+    /// Renders a zero-network, single-file offline HTML WebView bundle for `owo ui speak` / `OwO Mux`.
+    UiExport {
+        /// Optional destination HTML file path (atomic `0600`, non-`/tmp`; stdout when omitted).
+        out_path: Option<PathBuf>,
+        /// Optional OwO Line theme preset override (`owo_brass`, `midnight`, `nord`, etc.).
+        theme: Option<String>,
+    },
 }
 
 /// Usage text printed for `owo-speak --help`.
@@ -356,6 +370,10 @@ COMMANDS:
     doctor [--bundle <path>] [--json]
     models [list|download|import]    (delegates instructions to isolated zero-TCC `owo-fetch`)
     control-socket serve             (serves opt-in 0600 control.sock when enabled in speak.toml)
+    mcp [--policy <path>] [--profile <name>]
+                                     (zero-network JSON-RPC 2.0 MCP server over stdio)
+    ui-export [--out <path>] [--theme <preset>]
+                                     (zero-network offline local WebView HTML bundle)
 ";
 
 /// Parses command-line arguments (excluding `argv[0]`) into a typed [`CliCommand`].
@@ -390,6 +408,8 @@ where
                 message: "usage: owo-speak control-socket serve".to_owned(),
             }),
         },
+        "mcp" => parse_mcp(rest),
+        "ui-export" => parse_ui_export(rest),
         other => Err(AppError::CliUsage {
             message: format!("unknown command `{other}` (run `owo-speak --help`)"),
         }),
@@ -1245,6 +1265,63 @@ fn parse_doctor(args: &[String]) -> AppResult<CliCommand> {
         i += 1;
     }
     Ok(CliCommand::Doctor { bundle_path, json })
+}
+
+fn parse_mcp(args: &[String]) -> AppResult<CliCommand> {
+    let mut policy_path = None;
+    let mut profile = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--policy" => {
+                i += 1;
+                let val = require_value(args, i, "--policy")?;
+                policy_path = Some(PathBuf::from(val));
+            }
+            "--profile" => {
+                i += 1;
+                let val = require_value(args, i, "--profile")?;
+                profile = Some(val.to_owned());
+            }
+            other => {
+                return Err(AppError::CliUsage {
+                    message: format!("unknown `mcp` option `{other}`"),
+                });
+            }
+        }
+        i += 1;
+    }
+    Ok(CliCommand::Mcp {
+        policy_path,
+        profile,
+    })
+}
+
+fn parse_ui_export(args: &[String]) -> AppResult<CliCommand> {
+    let mut out_path = None;
+    let mut theme = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let val = require_value(args, i, "--out")?;
+                out_path = Some(PathBuf::from(val));
+            }
+            "--theme" => {
+                i += 1;
+                let val = require_value(args, i, "--theme")?;
+                theme = Some(val.to_owned());
+            }
+            other => {
+                return Err(AppError::CliUsage {
+                    message: format!("unknown `ui-export` option `{other}`"),
+                });
+            }
+        }
+        i += 1;
+    }
+    Ok(CliCommand::UiExport { out_path, theme })
 }
 
 fn require_value<'a>(args: &'a [String], idx: usize, flag: &str) -> AppResult<&'a str> {

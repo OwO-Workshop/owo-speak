@@ -22,9 +22,9 @@ pub use control_socket::{
     ControlLiveState, ControlPipeMessage, ControlRequest, ControlResponse, ControlSocketClient,
     ControlSocketHandle, ControlSocketServer, DictionaryResponse, FeedbackSummaryProvider,
     FeedbackSummaryResponse, LatestDictationResponse, MAX_CONTROL_REQUEST_BYTES,
-    MAX_CONTROL_RESPONSE_BYTES, MAX_WATCH_EVENT_CLIENTS, MAX_WATCH_EVENT_QUEUE, SnippetsResponse,
-    StatusResponse, TranscriptViewResponse, build_feedback_summary, check_peer_euid,
-    handle_raw_request, handle_raw_request_with_context, verify_peer_credentials,
+    MAX_CONTROL_RESPONSE_BYTES, MAX_WATCH_EVENT_CLIENTS, MAX_WATCH_EVENT_QUEUE, SettingsResponse,
+    SnippetsResponse, StatusResponse, TranscriptViewResponse, build_feedback_summary,
+    check_peer_euid, handle_raw_request, handle_raw_request_with_context, verify_peer_credentials,
 };
 pub use error::{StoreError, StoreResult};
 pub use feedback::{

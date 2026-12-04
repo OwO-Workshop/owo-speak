@@ -14,8 +14,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use owo_core::{
-    DictionaryEntry, KeyProvider, OwoError, PRIVATE_FILE_MODE, SessionMode, SnippetEntry,
-    SpeakConfig, TranscriptRecord, ensure_private_dir, validate_safe_subpath,
+    DictionaryEntry, KeyProvider, MAX_CONFIG_BYTES, OwoError, PRIVATE_FILE_MODE, SessionMode,
+    SnippetEntry, SpeakConfig, TranscriptRecord, ensure_private_dir, read_bounded_private,
+    validate_safe_subpath,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -81,6 +82,8 @@ pub enum ControlRequest {
     GetLatestDictation,
     /// Returns validated personal dictionary entries for OwO Mux display.
     ListDictionary,
+    /// Returns non-secret validated `speak.toml` settings for `owo ui speak` local WebView rendering.
+    GetSettings,
     /// Returns local feedback vault counts & metrics ONLY (zero raw transcript text).
     GetFeedbackSummary,
     /// Subscribes to a bounded real-time NDJSON event stream (max 4 `getpeereid()` clients).
@@ -304,6 +307,14 @@ pub struct DictionaryResponse {
     pub entries: Vec<DictionaryEntry>,
 }
 
+/// Response payload for `{ "op": "get_settings" }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsResponse {
+    /// Non-secret validated OwO Speak configuration (`speak.toml`).
+    pub config: SpeakConfig,
+}
+
 /// Response payload for `{ "op": "get_feedback_summary" }` (counts & metrics ONLY — zero raw text).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -520,6 +531,10 @@ fn dispatch_parsed_request<K: KeyProvider>(
                 Err(err) => encode_store_error_line(&err),
             }
         }
+        ControlRequest::GetSettings => match load_readonly_speak_config(config_dir) {
+            Ok(config) => encode_ok_line(&SettingsResponse { config }),
+            Err(err) => encode_store_error_line(&err),
+        },
         ControlRequest::GetFeedbackSummary => match feedback_provider {
             Some(provider) => match provider() {
                 Ok(summary) => encode_ok_line(&summary),
@@ -532,6 +547,27 @@ fn dispatch_parsed_request<K: KeyProvider>(
             "watch_events requires an active streaming control socket connection".to_owned(),
         ),
     }
+}
+
+fn load_readonly_speak_config(vocab_dir: &Path) -> StoreResult<SpeakConfig> {
+    let Some(parent) = vocab_dir.parent() else {
+        return Ok(SpeakConfig::default());
+    };
+    let speak_toml = parent.join("speak.toml");
+    match fs::symlink_metadata(&speak_toml) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(SpeakConfig::default()),
+        Err(source) => {
+            return Err(StoreError::Io {
+                context: "inspect speak.toml",
+                source,
+            });
+        }
+    }
+    validate_non_tmp_dir(parent)?;
+    let raw = read_bounded_private(parent, Path::new("speak.toml"), MAX_CONFIG_BYTES as u64)?;
+    let cfg = SpeakConfig::from_toml_bytes(&raw)?;
+    Ok(cfg)
 }
 
 fn transcript_to_view(transcript: &crate::model::StoredTranscript) -> TranscriptViewResponse {

@@ -2195,3 +2195,61 @@ fn e2e_eval_dogfood_and_dogfood_audio_with_history_regression_gate() -> TestResu
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
+
+#[test]
+fn e2e_cli_ui_export_and_mcp_arg_parsing() -> TestResult {
+    let root = fresh_test_root("ui-export")?;
+    let (mut env, _) = test_env(&root);
+
+    // Seed a snippet so we verify its trigger appears while its sensitive payload is redacted.
+    let _ = dispatch_command(
+        parse_args([
+            "snippets",
+            "add",
+            "my email",
+            "private-payload-do-not-export",
+        ])?,
+        &mut env,
+    )?;
+
+    // Parse `mcp` command options cleanly.
+    let mcp_cmd = parse_args(["mcp", "--policy", "/var/empty/p.toml", "--profile", "ci"])?;
+    assert_eq!(
+        mcp_cmd,
+        owo_app::CliCommand::Mcp {
+            policy_path: Some(PathBuf::from("/var/empty/p.toml")),
+            profile: Some("ci".to_owned()),
+        }
+    );
+
+    // Export offline zero-network HTML bundle to an atomic 0600 file.
+    let html_out = root.join("exports").join("speak-ui.html");
+    let msg = dispatch_command(
+        parse_args([
+            "ui-export",
+            "--out",
+            html_out.to_str().ok_or("non-utf8 path")?,
+            "--theme",
+            "tokyo_night",
+        ])?,
+        &mut env,
+    )?;
+    assert!(msg.contains("0600"));
+    let meta = fs::symlink_metadata(&html_out)?;
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777,
+        PRIVATE_FILE_MODE
+    );
+
+    let html = fs::read_to_string(&html_out)?;
+    assert!(html.contains("data-owo-theme=\"tokyo_night\""));
+    assert!(html.contains("Content-Security-Policy"));
+    assert!(html.contains("my email"));
+    assert!(
+        !html.contains("private-payload-do-not-export"),
+        "static HTML export must never embed plaintext snippet payloads"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

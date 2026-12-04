@@ -5,6 +5,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use crate::hud::{HudState, HudTheme, OwOColor, OwOTokens, blend_tint};
@@ -14,8 +15,26 @@ pub const MAX_THEME_CONFIG_BYTES: usize = 64 * 1024;
 /// Maximum accepted byte size for `.owo-spec/themes/themes.json` catalog reads (`256 KiB`).
 pub const MAX_THEME_CATALOG_BYTES: usize = 256 * 1024;
 
-/// Default canonical preset identifier anchored on `.owo-spec/tokens/tokens.json`.
-pub const DEFAULT_THEME_PRESET: &str = "owo-brass";
+/// Default canonical preset identifier matching `.owo-spec/themes/themes.json` (`defaultPreset`).
+pub const DEFAULT_THEME_PRESET: &str = "owo_brass";
+
+/// Canonical shared OwO Line themes catalog embedded at compile time from
+/// `.owo-spec/themes/themes.json` so `OwO Speak.app` renders all 9 OwO Line themes
+/// even when launched outside the repository.
+pub const EMBEDDED_THEMES_JSON: &str = include_str!("../../../.owo-spec/themes/themes.json");
+
+/// All 9 canonical OwO Line shared theme preset identifiers from `.owo-spec/themes/themes.json`.
+pub const SHARED_THEME_PRESETS: &[&str] = &[
+    "owo_brass",
+    "midnight",
+    "nord",
+    "gruvbox",
+    "catppuccin",
+    "tokyo_night",
+    "monochrome_dark",
+    "slate_light",
+    "monochrome_light",
+];
 
 /// Resolved OwO Line color palette applied to the floating OwO Pill HUD and Metal waveform.
 ///
@@ -64,7 +83,8 @@ impl Default for UnifiedTheme {
 }
 
 impl UnifiedTheme {
-    /// Canonical OwO Brass palette matching `.owo-spec/tokens/tokens.json` verbatim.
+    /// Canonical OwO Brass palette matching `.owo-spec/themes/themes.json` (`owo_brass`)
+    /// and `.owo-spec/tokens/tokens.json` verbatim.
     pub fn owo_brass() -> Self {
         Self {
             preset_id: DEFAULT_THEME_PRESET.to_owned(),
@@ -76,7 +96,7 @@ impl UnifiedTheme {
             muted: OwOTokens::MUTED,
             accent: OwOTokens::SATIN_BRASS,
             custom_accent_override: None,
-            border: OwOTokens::HAIRLINE_STRONG,
+            border: OwOColor::rgb(38, 41, 48),
             listening_accent: OwOTokens::TELEMETRY_CYAN,
             command_accent: OwOTokens::SATIN_BRASS,
             processing_accent: OwOTokens::WORKING_AMBER,
@@ -86,25 +106,18 @@ impl UnifiedTheme {
         }
     }
 
-    /// Resolves a built-in preset from `.owo-spec/schemas/v1/owo.schema.json` when no external
-    /// `themes.json` catalog is present.
+    /// Resolves any of the 9 canonical OwO Line presets (plus aliases) from the embedded
+    /// `.owo-spec/themes/themes.json` catalog, or legacy fallback presets (`anodized-brass`,
+    /// `high-contrast`), when no external `themes.json` override is supplied.
     pub fn builtin_preset(preset: &str) -> Option<Self> {
+        if let Some(catalog) = embedded_themes_catalog()
+            && let Some(found) = lookup_catalog_preset(catalog, preset)
+        {
+            return Some(found);
+        }
         let normalized = normalize_preset_key(preset);
         match normalized.as_str() {
-            "owo-brass" | "anodized-brass" => Some(Self {
-                preset_id: normalized,
-                ..Self::owo_brass()
-            }),
-            "midnight" => Some(Self {
-                preset_id: "midnight".to_owned(),
-                surface: OwOTokens::VOID,
-                recessed: OwOColor::rgb(8, 10, 16),
-                milled: OwOColor::rgb(11, 13, 20),
-                elevated: OwOColor::rgb(20, 24, 36),
-                accent: OwOTokens::STARLIGHT,
-                border: OwOTokens::STARLIGHT.with_alpha(0.24),
-                ..Self::owo_brass()
-            }),
+            "owo-brass" | "anodized-brass" => Some(Self::owo_brass()),
             "high-contrast" => Some(Self {
                 preset_id: "high-contrast".to_owned(),
                 surface: OwOColor::rgb(0, 0, 0),
@@ -556,6 +569,13 @@ fn toml_color_from_keys(
     None
 }
 
+fn embedded_themes_catalog() -> Option<&'static serde_json::Value> {
+    static CATALOG: OnceLock<Option<serde_json::Value>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| serde_json::from_str(EMBEDDED_THEMES_JSON).ok())
+        .as_ref()
+}
+
 fn read_themes_catalog_json(path: &Path) -> Option<serde_json::Value> {
     let raw = read_bounded_utf8(path, MAX_THEME_CATALOG_BYTES)?;
     serde_json::from_str(&raw).ok()
@@ -567,15 +587,15 @@ fn lookup_catalog_preset(catalog: &serde_json::Value, preset_key: &str) -> Optio
     // Shape 1 & 2: `{ "themes": { ... } | [ ... ] }` or `{ "presets": { ... } | [ ... ] }`
     for container_key in ["themes", "presets"] {
         if let Some(container) = catalog.get(container_key)
-            && let Some(found) = find_preset_in_container(container, &target)
+            && let Some((resolved_id, found)) = find_preset_in_container(container, &target)
         {
-            return Some(parse_json_theme_entry(&target, found));
+            return Some(parse_json_theme_entry(&resolved_id, found));
         }
     }
 
     // Shape 3: Top-level map `{ "<preset>": { ... } }`
-    if let Some(found) = find_preset_in_container(catalog, &target) {
-        return Some(parse_json_theme_entry(&target, found));
+    if let Some((resolved_id, found)) = find_preset_in_container(catalog, &target) {
+        return Some(parse_json_theme_entry(&resolved_id, found));
     }
 
     None
@@ -584,11 +604,16 @@ fn lookup_catalog_preset(catalog: &serde_json::Value, preset_key: &str) -> Optio
 fn find_preset_in_container<'a>(
     container: &'a serde_json::Value,
     target: &str,
-) -> Option<&'a serde_json::Value> {
+) -> Option<(String, &'a serde_json::Value)> {
     if let Some(map) = container.as_object() {
         for (k, v) in map {
             if normalize_preset_key(k) == target && v.is_object() {
-                return Some(v);
+                let canonical_id = v
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| k.clone(), ToOwned::to_owned);
+                return Some((canonical_id, v));
             }
         }
     } else if let Some(arr) = container.as_array() {
@@ -598,10 +623,22 @@ fn find_preset_in_container<'a>(
                 .or_else(|| item.get("slug"))
                 .or_else(|| item.get("name"))
                 .and_then(serde_json::Value::as_str);
-            if let Some(id_str) = id
-                && normalize_preset_key(id_str) == target
-            {
-                return Some(item);
+            let matched_id = id.is_some_and(|id_str| normalize_preset_key(id_str) == target);
+            let matched_alias = item
+                .get("aliases")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|aliases| {
+                    aliases.iter().any(|alias| {
+                        alias
+                            .as_str()
+                            .is_some_and(|s| normalize_preset_key(s) == target)
+                    })
+                });
+            if matched_id || matched_alias {
+                let canonical_id = id
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| target.to_owned(), ToOwned::to_owned);
+                return Some((canonical_id, item));
             }
         }
     }
@@ -609,11 +646,11 @@ fn find_preset_in_container<'a>(
 }
 
 fn parse_json_theme_entry(preset_id: &str, entry: &serde_json::Value) -> UnifiedTheme {
-    let mut theme = UnifiedTheme::builtin_preset(preset_id).unwrap_or_else(UnifiedTheme::owo_brass);
+    let mut theme = UnifiedTheme::owo_brass();
     theme.preset_id = preset_id.to_owned();
 
     let layers: [Option<&serde_json::Value>; 3] =
-        [Some(entry), entry.get("tokens"), entry.get("colors")];
+        [entry.get("tokens"), entry.get("colors"), Some(entry)];
 
     for layer in layers.into_iter().flatten() {
         apply_json_color_layer(&mut theme, layer);
@@ -623,42 +660,42 @@ fn parse_json_theme_entry(preset_id: &str, entry: &serde_json::Value) -> Unified
 }
 
 fn apply_json_color_layer(theme: &mut UnifiedTheme, node: &serde_json::Value) {
-    if let Some(c) = json_color(node, &["surface", "background", "bg"])
+    if let Some(c) = json_color(node, &["surface", "bg_window", "background", "bg"])
         .or_else(|| json_nested_color(node, "surfaces", "anodized"))
     {
         theme.surface = c;
     }
-    if let Some(c) =
-        json_color(node, &["recessed"]).or_else(|| json_nested_color(node, "surfaces", "recessed"))
+    if let Some(c) = json_color(node, &["recessed", "bg_surface"])
+        .or_else(|| json_nested_color(node, "surfaces", "recessed"))
     {
         theme.recessed = c;
     }
-    if let Some(c) =
-        json_color(node, &["milled"]).or_else(|| json_nested_color(node, "surfaces", "milled"))
+    if let Some(c) = json_color(node, &["milled", "bg_panel"])
+        .or_else(|| json_nested_color(node, "surfaces", "milled"))
     {
         theme.milled = c;
     }
-    if let Some(c) =
-        json_color(node, &["elevated"]).or_else(|| json_nested_color(node, "surfaces", "elevated"))
+    if let Some(c) = json_color(node, &["elevated", "bg_surface_active", "bg_surface_hover"])
+        .or_else(|| json_nested_color(node, "surfaces", "elevated"))
     {
         theme.elevated = c;
     }
-    if let Some(c) = json_color(node, &["ink", "foreground", "fg", "text"])
+    if let Some(c) = json_color(node, &["ink", "text_primary", "foreground", "fg", "text"])
         .or_else(|| json_nested_color(node, "ink", "primary"))
     {
         theme.ink = c;
     }
-    if let Some(c) = json_color(node, &["muted", "ink_muted"])
+    if let Some(c) = json_color(node, &["muted", "text_muted", "ink_muted"])
         .or_else(|| json_nested_color(node, "ink", "muted"))
     {
         theme.muted = c;
     }
-    if let Some(c) = json_color(node, &["accent", "brand", "primary"])
+    if let Some(c) = json_color(node, &["accent", "accent_primary", "brand", "primary"])
         .or_else(|| json_nested_color(node, "brand", "brass"))
     {
         theme.accent = c;
     }
-    if let Some(c) = json_color(node, &["border", "hairline"])
+    if let Some(c) = json_color(node, &["border", "border_subtle", "hairline"])
         .or_else(|| json_nested_color(node, "borders", "hairlineStrong"))
         .or_else(|| json_nested_color(node, "borders", "hairline"))
     {
@@ -672,18 +709,18 @@ fn apply_json_color_layer(theme: &mut UnifiedTheme, node: &serde_json::Value) {
     if let Some(c) = json_color(node, &["command", "command_accent"]) {
         theme.command_accent = c;
     }
-    if let Some(c) = json_color(node, &["processing", "working"])
+    if let Some(c) = json_color(node, &["processing", "working", "status_attention"])
         .or_else(|| json_nested_color(node, "states", "working"))
     {
         theme.processing_accent = c;
     }
-    if let Some(c) = json_color(node, &["committed", "happy", "success"])
+    if let Some(c) = json_color(node, &["committed", "happy", "success", "status_running"])
         .or_else(|| json_nested_color(node, "states", "happy"))
     {
         theme.committed_accent = c;
     }
-    if let Some(c) =
-        json_color(node, &["error", "alert"]).or_else(|| json_nested_color(node, "states", "alert"))
+    if let Some(c) = json_color(node, &["error", "alert", "status_error"])
+        .or_else(|| json_nested_color(node, "states", "alert"))
     {
         theme.error_accent = c;
     }
@@ -817,7 +854,13 @@ mod tests {
     fn fresh_dir(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(Path::parent)
+                    .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")))
+                    .join("target")
+            });
         let seq = THEME_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = base.join(format!(
             "owo-theme-test-{label}-{}-{seq}",
@@ -873,15 +916,161 @@ mod tests {
 
         let resolved = load_unified_theme(&paths);
         assert_eq!(resolved, UnifiedTheme::owo_brass());
+        assert_eq!(resolved.preset_id, "owo_brass");
         assert_eq!(resolved.surface, OwOTokens::ANODIZED);
         assert_eq!(resolved.ink, OwOTokens::WARM_INK);
         assert_eq!(resolved.accent, OwOTokens::SATIN_BRASS);
-        assert_eq!(resolved.border, OwOTokens::HAIRLINE_STRONG);
+        assert_eq!(resolved.border, OwOColor::rgb(38, 41, 48));
 
         // CommandListening always renders Satin Brass accent & border.
         let cmd_hud = resolved.hud_theme_for_state(HudState::CommandListening);
         assert_eq!(cmd_hud.accent, OwOTokens::SATIN_BRASS);
         assert_eq!(cmd_hud.border.to_hex(), OwOTokens::SATIN_BRASS.to_hex());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_themes_json_parity_covers_all_9_shared_presets_and_aliases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let catalog: serde_json::Value = serde_json::from_str(EMBEDDED_THEMES_JSON)?;
+        let presets = catalog
+            .get("presets")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("missing presets array in embedded .owo-spec/themes/themes.json")?;
+        assert_eq!(
+            presets.len(),
+            SHARED_THEME_PRESETS.len(),
+            "expected all 9 shared OwO Line theme presets"
+        );
+
+        let dir = fresh_dir("parity")?;
+        for entry in presets {
+            let id = entry
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("preset missing id")?;
+            assert!(
+                SHARED_THEME_PRESETS.contains(&id),
+                "unexpected preset id `{id}` in themes.json"
+            );
+
+            let colors = entry
+                .get("colors")
+                .and_then(serde_json::Value::as_object)
+                .ok_or("preset missing colors")?;
+            let states = entry
+                .get("states")
+                .and_then(serde_json::Value::as_object)
+                .ok_or("preset missing states")?;
+
+            // Load purely from embedded catalog (themes_json: None) via ~/.config/owo/owo.toml.
+            let owo_toml = dir.join(format!("{id}.toml"));
+            fs::write(&owo_toml, format!("[theme]\npreset = \"{id}\"\n"))?;
+            let resolved = load_unified_theme(&ThemePaths {
+                owo_toml,
+                mux_toml: None,
+                themes_json: None,
+            });
+
+            assert_eq!(resolved.preset_id, id);
+            assert_eq!(
+                resolved.surface,
+                parse_color_spec(colors["bg_window"].as_str().ok_or("bg_window")?)
+                    .ok_or("parse bg_window")?,
+                "surface mismatch for {id}"
+            );
+            assert_eq!(
+                resolved.recessed,
+                parse_color_spec(colors["bg_surface"].as_str().ok_or("bg_surface")?)
+                    .ok_or("parse bg_surface")?,
+                "recessed mismatch for {id}"
+            );
+            assert_eq!(
+                resolved.milled,
+                parse_color_spec(colors["bg_panel"].as_str().ok_or("bg_panel")?)
+                    .ok_or("parse bg_panel")?,
+                "milled mismatch for {id}"
+            );
+            assert_eq!(
+                resolved.elevated,
+                parse_color_spec(
+                    colors["bg_surface_active"]
+                        .as_str()
+                        .ok_or("bg_surface_active")?
+                )
+                .ok_or("parse bg_surface_active")?,
+                "elevated mismatch for {id}"
+            );
+            assert_eq!(
+                resolved.ink,
+                parse_color_spec(colors["text_primary"].as_str().ok_or("text_primary")?)
+                    .ok_or("parse text_primary")?,
+                "ink mismatch for {id}"
+            );
+            assert_eq!(
+                resolved.muted,
+                parse_color_spec(colors["text_muted"].as_str().ok_or("text_muted")?)
+                    .ok_or("parse text_muted")?,
+                "muted mismatch for {id}"
+            );
+            assert_eq!(
+                resolved.accent,
+                parse_color_spec(colors["accent_primary"].as_str().ok_or("accent_primary")?)
+                    .ok_or("parse accent_primary")?,
+                "accent mismatch for {id}"
+            );
+            assert_eq!(
+                resolved.border,
+                parse_color_spec(colors["border_subtle"].as_str().ok_or("border_subtle")?)
+                    .ok_or("parse border_subtle")?,
+                "border mismatch for {id}"
+            );
+            assert_eq!(
+                resolved.listening_accent,
+                parse_color_spec(states["thinking"]["hex"].as_str().ok_or("thinking")?)
+                    .ok_or("parse thinking")?,
+                "listening_accent mismatch for {id}"
+            );
+            assert_eq!(
+                resolved.processing_accent,
+                parse_color_spec(states["working"]["hex"].as_str().ok_or("working")?)
+                    .ok_or("parse working")?,
+                "processing_accent mismatch for {id}"
+            );
+            assert_eq!(
+                resolved.committed_accent,
+                parse_color_spec(states["happy"]["hex"].as_str().ok_or("happy")?)
+                    .ok_or("parse happy")?,
+                "committed_accent mismatch for {id}"
+            );
+            assert_eq!(
+                resolved.error_accent,
+                parse_color_spec(states["alert"]["hex"].as_str().ok_or("alert")?)
+                    .ok_or("parse alert")?,
+                "error_accent mismatch for {id}"
+            );
+            assert_eq!(
+                resolved.sleeping_accent,
+                parse_color_spec(states["sleeping"]["hex"].as_str().ok_or("sleeping")?)
+                    .ok_or("parse sleeping")?,
+                "sleeping_accent mismatch for {id}"
+            );
+
+            // Verify every alias listed in themes.json resolves identically to the canonical preset.
+            if let Some(aliases) = entry.get("aliases").and_then(serde_json::Value::as_array) {
+                for alias in aliases {
+                    let alias_str = alias.as_str().ok_or("alias must be string")?;
+                    let via_alias = UnifiedTheme::builtin_preset(alias_str)
+                        .ok_or_else(|| format!("alias `{alias_str}` failed to resolve"))?;
+                    assert_eq!(
+                        via_alias, resolved,
+                        "alias `{alias_str}` diverged from canonical preset `{id}`"
+                    );
+                }
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -993,7 +1182,7 @@ preset = "nord_custom"
         assert_eq!(resolved.surface, OwOColor::rgb(0x2E, 0x34, 0x40));
         assert_eq!(resolved.ink, OwOColor::rgb(0xEC, 0xEF, 0xF4));
 
-        // Built-in midnight preset when themes.json is absent.
+        // Embedded canonical midnight preset from `.owo-spec/themes/themes.json` when external themes.json is absent.
         let midnight_toml = dir.join("midnight.toml");
         fs::write(&midnight_toml, "[theme]\npreset = \"midnight\"\n")?;
         let midnight = load_unified_theme(&ThemePaths {
@@ -1002,8 +1191,8 @@ preset = "nord_custom"
             themes_json: None,
         });
         assert_eq!(midnight.preset_id, "midnight");
-        assert_eq!(midnight.surface, OwOTokens::VOID);
-        assert_eq!(midnight.accent, OwOTokens::STARLIGHT);
+        assert_eq!(midnight.surface, OwOColor::rgb(0x0B, 0x0E, 0x14));
+        assert_eq!(midnight.accent, OwOColor::rgb(0x3B, 0x82, 0xF6));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

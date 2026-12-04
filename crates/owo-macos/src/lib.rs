@@ -134,6 +134,7 @@ pub use security::{
     verify_focus_unchanged,
 };
 pub use theme::{
-    DEFAULT_THEME_PRESET, MAX_THEME_CATALOG_BYTES, MAX_THEME_CONFIG_BYTES, ThemePaths,
-    ThemeWatcher, UnifiedTheme, load_unified_theme, parse_color_spec,
+    DEFAULT_THEME_PRESET, EMBEDDED_THEMES_JSON, MAX_THEME_CATALOG_BYTES, MAX_THEME_CONFIG_BYTES,
+    SHARED_THEME_PRESETS, ThemePaths, ThemeWatcher, UnifiedTheme, load_unified_theme,
+    parse_color_spec,
 };
