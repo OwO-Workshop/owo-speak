@@ -224,7 +224,66 @@ where
             }
         }
         CliCommand::Models { subcommand } => Ok(render_models_guidance(subcommand.as_deref())),
+        CliCommand::ControlSocketServe => run_control_socket_serve(env),
     }
+}
+
+/// Atomically writes `~/.config/owo/speak.toml` (`0700` dir, `0600` file) after validation.
+pub fn save_speak_config(config_path: &Path, config: &SpeakConfig) -> AppResult<PathBuf> {
+    config.validate()?;
+    let parent = config_path.parent().ok_or_else(|| AppError::Config {
+        context: "speak.toml",
+        message: format!("invalid config path `{}`", config_path.display()),
+    })?;
+    let file_name = config_path.file_name().ok_or_else(|| AppError::Config {
+        context: "speak.toml",
+        message: format!("config path `{}` missing filename", config_path.display()),
+    })?;
+    validate_non_tmp_dir(parent)?;
+    let canonical_parent = ensure_private_dir(parent)?;
+    let serialized =
+        Zeroizing::new(
+            toml::to_string_pretty(config).map_err(|err| AppError::Config {
+                context: "speak.toml",
+                message: err.to_string(),
+            })?,
+        );
+    let written = atomic_write_private(
+        &canonical_parent,
+        Path::new(file_name),
+        serialized.as_bytes(),
+    )?;
+    Ok(written)
+}
+
+fn run_control_socket_serve<K, C>(env: &AppEnv<K, C>) -> AppResult<String>
+where
+    K: KeyProvider + Clone + Send + Sync + 'static,
+    C: ClipboardCopier,
+{
+    let config = load_speak_config(&env.paths.config_path)?;
+    let Some(handle) = start_opt_in_control_socket(&env.paths, &config, env.key_provider.clone())?
+    else {
+        return Ok(
+            "control.sock disabled in speak.toml (set mux_control_socket_enabled = true to enable)\n"
+                .to_owned(),
+        );
+    };
+
+    // Keep the opt-in read-only control socket alive until parent closes stdin (EOF) or process
+    // receives termination signal; dropping `handle` cleanly shuts down and unlinks `control.sock`.
+    let mut stdin = std::io::stdin();
+    let mut buf = [0_u8; 64];
+    loop {
+        match stdin.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    drop(handle);
+    Ok(String::new())
 }
 
 /// Loads `~/.config/owo/speak.toml` if present, otherwise returns fail-closed defaults

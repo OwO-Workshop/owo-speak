@@ -742,8 +742,8 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
 fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
     use owo_app::{DesktopCommand, LiveDesktopCoordinator, WorkerEvent, build_hotword_hints};
     use owo_macos::{
-        AccessibilityStatus, HotkeyConfig, KVK_ANSI_O, MenuBarPaths, ModifierFlags, RawTapEvent,
-        TriggerKey,
+        AccessibilityStatus, HotkeyConfig, KVK_ANSI_O, MenuBarAction, MenuBarPaths, ModifierFlags,
+        RawTapEvent, TriggerKey,
     };
 
     // Hotword hints deduplicate case-insensitively and cap at 100 entries.
@@ -822,5 +822,29 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
         Some("Let's ship the release tomorrow at 3:00 PM.")
     );
     assert!(!coord.feed_model().render_feed_text().contains("live-1"));
+
+    // Menu bar ToggleControlSocket persists and emits SetControlSocketEnabled(true/false).
+    let enable_cmds = coord.on_menu_action(MenuBarAction::ToggleControlSocket, 3_000_000_000);
+    assert!(enable_cmds.contains(&DesktopCommand::SetControlSocketEnabled(true)));
+    assert!(coord.menu_state().control_socket_enabled);
+    let disable_cmds = coord.on_menu_action(MenuBarAction::ToggleControlSocket, 3_100_000_000);
+    assert!(disable_cmds.contains(&DesktopCommand::SetControlSocketEnabled(false)));
+    assert!(!coord.menu_state().control_socket_enabled);
+
+    // save_speak_config + load_speak_config round-trips mux_control_socket_enabled at 0600.
+    let root = fresh_test_root("sock-cfg")?;
+    let cfg_path = root.join("config").join("speak.toml");
+    let cfg = owo_core::SpeakConfig {
+        mux_control_socket_enabled: true,
+        ..owo_core::SpeakConfig::default()
+    };
+    owo_app::save_speak_config(&cfg_path, &cfg)?;
+    let loaded = owo_app::load_speak_config(&cfg_path)?;
+    assert!(loaded.mux_control_socket_enabled);
+    assert_eq!(
+        parse_args(["control-socket", "serve"])?,
+        owo_app::CliCommand::ControlSocketServe
+    );
+    let _ = fs::remove_dir_all(&root);
     Ok(())
 }

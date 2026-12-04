@@ -22,7 +22,8 @@ pub use cli::{CLI_HELP, CliCommand, EvalSuiteFilter, ExportFormat, parse_args};
 pub use commands::{
     AppEnv, AppPaths, ClipboardCopier, DoctorCheck, DoctorReport, LiveEvalOutcome,
     MacOsClipboardCopier, build_doctor_report, dispatch_command, execute_live_eval,
-    execute_live_eval_detailed, load_speak_config, run_eval, start_opt_in_control_socket,
+    execute_live_eval_detailed, load_speak_config, run_eval, save_speak_config,
+    start_opt_in_control_socket,
 };
 pub use error::{AppError, AppResult};
 pub use live_app::{
