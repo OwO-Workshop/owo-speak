@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Apple Silicon-native macOS integration for OwO Speak: Fn/Right-Option CGEventTap hotkey state machine, screenshot-free AXUIElement context extractor, and transient NSPasteboard + layout-aware Cmd+V text injection."
+description = "Apple Silicon-native macOS integration for OwO Speak: Fn/Right-Option CGEventTap hotkey state machine, screenshot-free AXUIElement context extractor, transient NSPasteboard + layout-aware Cmd+V text injection, non-activating OwO Pill HUD (NSGlassEffectView + 120 Hz Metal waveform), and NSStatusItem Menu Bar."
 
 [lints]
 workspace = true
@@ -14,14 +14,79 @@ workspace = true
 dispatch2.workspace = true
 libc.workspace = true
 objc2.workspace = true
-objc2-app-kit.workspace = true
+objc2-app-kit = { workspace = true, features = [
+    "NSApplication",
+    "NSBezierPath",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSGlassEffectView",
+    "NSGraphics",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPanel",
+    "NSResponder",
+    "NSScreen",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+] }
 objc2-application-services.workspace = true
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
-objc2-foundation.workspace = true
+objc2-foundation = { workspace = true, features = [
+    "NSError",
+    "NSGeometry",
+    "NSNotification",
+    "NSRunLoop",
+    "NSURL",
+    "objc2-core-foundation",
+] }
+objc2-metal = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "CAFrameRateRange",
+    "CALayer",
+    "CAMetalDisplayLink",
+    "CAMetalLayer",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-metal",
+] }
+owo-audio = { version = "=0.1.0", path = "../owo-audio" }
 owo-core.workspace = true
 owo-dictation.workspace = true
 rtrb.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
