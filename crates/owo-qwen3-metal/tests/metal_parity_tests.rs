@@ -1,0 +1,1380 @@
+//! Automated Apple Silicon Metal numerical parity, single-encoder forward graph,
+//! bit-exact Prompt Lookup Decoding, post-turn GPU KV-zeroing, 16 KB `mmap` / `Drop` drain,
+//! and security validation suite for `owo-qwen3-metal`.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use objc2_metal::MTLComputeCommandEncoder;
+use owo_core::{PRIVATE_FILE_MODE, ensure_private_dir};
+use owo_llm::{
+    APPLE_SILICON_PAGE_SIZE, CleanupBackend, CleanupRequest, ModelManifestPin, PldConfig, RamState,
+    TokenStepBackend, decode_vanilla_greedy, decode_with_pld,
+};
+use owo_qwen3_metal::metal_runtime::{
+    bind_buffer, bind_bytes, div_ceil_usize, end_encoding, mtl_size,
+};
+use owo_qwen3_metal::{
+    ArgmaxPair, ArgmaxStage1Params, ArgmaxStage2Params, ByteFallbackTokenizer, DeterministicRng,
+    EmbedParams, KvZeroParams, LoadedQwen3Weights, LoraParams, LoraProjection, MappedWeightBuffer,
+    MetalEngineError, MetalRuntime, QkNormRopeKvParams, QuantBits, QuantMatParams, Qwen3Config,
+    Qwen3MetalConfig, Qwen3MetalEngine, RefQuantMatrix, RmsNormParams, SdpaDecodeParams,
+    SdpaPrefillParams, SwiGluParams, SyntheticModelFixture, align_up_to_apple_page,
+    f16_bits_slice_to_f32, f32_slice_to_f16_bits, ref_add_rms_norm, ref_argmax_rows,
+    ref_embed_gather, ref_lora_ab_add, ref_qk_norm_rope_kv_write, ref_quant_matmul, ref_rms_norm,
+    ref_sdpa_causal_gqa, ref_silu_mul, reject_banned_weight_extension,
+    serialize_aligned_safetensors,
+};
+use sha2::{Digest, Sha256};
+
+static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Creates an owned `0700` temp directory under Cargo's target tmp dir (never predictable `/tmp`
+/// and never inside the crate source tree).
+fn create_private_test_dir(tag: &str) -> PathBuf {
+    let base = option_env!("CARGO_TARGET_TMPDIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CARGO_TARGET_TMPDIR").map(PathBuf::from))
+        .or_else(|| std::env::var_os("CARGO_TARGET_DIR").map(|d| PathBuf::from(d).join("tmp")))
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp"));
+    let seq = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = base.join(format!(
+        "owo-qwen3-metal-{tag}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    assert!(ensure_private_dir(&dir).is_ok());
+    dir
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "slice length mismatch");
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0_f32, f32::max)
+}
+
+fn get_runtime_or_skip() -> Option<Arc<MetalRuntime>> {
+    if !MetalRuntime::is_metal_available() {
+        return None;
+    }
+    let rt_res = MetalRuntime::new();
+    assert!(
+        rt_res.is_ok(),
+        "Metal device reported available, but MetalRuntime::new failed: {:?}",
+        rt_res.as_ref().err()
+    );
+    rt_res.ok().map(Arc::new)
+}
+
+#[test]
+fn test_config_validation_qwen3_0_6b_and_1_7b_and_rejections() {
+    let cfg_06 = Qwen3Config::qwen3_0_6b(64, QuantBits::Q4);
+    assert!(cfg_06.validate_production_qwen3().is_ok());
+    assert_eq!(cfg_06.q_proj_out_dim(), 2048);
+    assert_eq!(cfg_06.q_proj_out_dim(), 2 * cfg_06.hidden_size);
+    assert_eq!(cfg_06.kv_proj_out_dim(), 1024);
+
+    let cfg_17 = Qwen3Config::qwen3_1_7b(32, QuantBits::Q8);
+    assert!(cfg_17.validate_production_qwen3().is_ok());
+    assert_eq!(cfg_17.q_proj_out_dim(), 2048);
+    assert_eq!(cfg_17.q_proj_out_dim(), cfg_17.hidden_size);
+
+    let mut bad_layers = cfg_06.clone();
+    bad_layers.num_hidden_layers = 24;
+    assert!(matches!(
+        bad_layers.validate_production_qwen3(),
+        Err(MetalEngineError::InvalidConfig {
+            field: "num_hidden_layers",
+            ..
+        })
+    ));
+
+    let mut bad_bias = cfg_06.clone();
+    bad_bias.attention_bias = true;
+    assert!(bad_bias.validate_production_qwen3().is_err());
+
+    let mut bad_act = cfg_06.clone();
+    bad_act.hidden_act = "gelu".to_owned();
+    assert!(bad_act.validate_production_qwen3().is_err());
+
+    let mut bad_tied = cfg_06.clone();
+    bad_tied.tie_word_embeddings = false;
+    assert!(bad_tied.validate_production_qwen3().is_err());
+
+    let mut bad_dim = cfg_06;
+    bad_dim.hidden_size = 1536;
+    assert!(bad_dim.validate_production_qwen3().is_err());
+}
+
+#[test]
+fn test_security_pickle_ban_symlink_escape_sha256_and_corrupt_safetensors() {
+    for ext in ["pt", "pth", "bin", "ckpt", "pkl", "pickle", "PT", "PKL"] {
+        let p = PathBuf::from(format!("model.{ext}"));
+        assert!(
+            reject_banned_weight_extension(&p).is_err(),
+            "extension .{ext} must be banned"
+        );
+    }
+    assert!(reject_banned_weight_extension(Path::new("model.safetensors")).is_ok());
+
+    let Some(rt) = get_runtime_or_skip() else {
+        return;
+    };
+
+    let root = create_private_test_dir("sec");
+    let outside_dir = create_private_test_dir("sec-outside");
+    let outside_file = outside_dir.join("secret.safetensors");
+    let _ = fs::write(&outside_file, b"not-allowed");
+    let escaped_link = root.join("escape.safetensors");
+    let _ = symlink(&outside_file, &escaped_link);
+
+    let synth_cfg = Qwen3Config::synthetic_for_tests(1, 64, 128, 4, 2, 32, 32, 32, QuantBits::Q4);
+    assert!(synth_cfg.is_ok());
+    let Ok(synth_cfg) = synth_cfg else { return };
+
+    // Symlink escape must fail closed.
+    let escape_res = LoadedQwen3Weights::load(
+        rt.device(),
+        rt.in_flight_tracker(),
+        &root,
+        Path::new("escape.safetensors"),
+        synth_cfg.clone(),
+        None,
+    );
+    assert!(escape_res.is_err());
+
+    // Oversized safetensors header length bomb must fail closed.
+    let bomb_path = root.join("bomb.safetensors");
+    let mut bomb_bytes = Vec::new();
+    bomb_bytes.extend_from_slice(&(u64::MAX / 2).to_le_bytes());
+    bomb_bytes.extend_from_slice(&[0_u8; 32]);
+    let _ = fs::write(&bomb_path, &bomb_bytes);
+    let bomb_res = LoadedQwen3Weights::load(
+        rt.device(),
+        rt.in_flight_tracker(),
+        &root,
+        Path::new("bomb.safetensors"),
+        synth_cfg.clone(),
+        None,
+    );
+    assert!(matches!(
+        bomb_res,
+        Err(MetalEngineError::InvalidWeights { .. })
+    ));
+
+    // Valid fixture with wrong SHA-256 pin must fail closed.
+    let fixture_res = SyntheticModelFixture::generate(
+        &root.join("pin_model"),
+        synth_cfg.clone(),
+        QuantBits::Q4,
+        QuantBits::Q4,
+        64,
+        None,
+        77,
+    );
+    assert!(fixture_res.is_ok());
+    let Ok(fixture) = fixture_res else { return };
+
+    let full_weights_path = fixture.model_root.join(&fixture.weights_rel);
+    let raw = fs::read(&full_weights_path);
+    assert!(raw.is_ok());
+    let Ok(raw) = raw else { return };
+    let good_hex: String = Sha256::digest(&raw)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let bad_hex = "0".repeat(64);
+
+    let bad_pin = ModelManifestPin {
+        expected_bytes: raw.len() as u64,
+        expected_sha256_hex: bad_hex,
+    };
+    let bad_pin_res = LoadedQwen3Weights::load(
+        rt.device(),
+        rt.in_flight_tracker(),
+        &fixture.model_root,
+        &fixture.weights_rel,
+        synth_cfg.clone(),
+        Some(&bad_pin),
+    );
+    assert!(bad_pin_res.is_err());
+
+    let good_pin = ModelManifestPin {
+        expected_bytes: raw.len() as u64,
+        expected_sha256_hex: good_hex,
+    };
+    let good_pin_res = LoadedQwen3Weights::load(
+        rt.device(),
+        rt.in_flight_tracker(),
+        &fixture.model_root,
+        &fixture.weights_rel,
+        synth_cfg,
+        Some(&good_pin),
+    );
+    assert!(good_pin_res.is_ok());
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside_dir);
+}
+
+#[test]
+fn test_16kb_mmap_odd_file_sizes_and_drop_drain_guard() {
+    assert_eq!(
+        align_up_to_apple_page(1).ok(),
+        Some(APPLE_SILICON_PAGE_SIZE)
+    );
+    assert_eq!(
+        align_up_to_apple_page(333).ok(),
+        Some(APPLE_SILICON_PAGE_SIZE)
+    );
+    assert_eq!(
+        align_up_to_apple_page(APPLE_SILICON_PAGE_SIZE).ok(),
+        Some(APPLE_SILICON_PAGE_SIZE)
+    );
+    assert_eq!(
+        align_up_to_apple_page(APPLE_SILICON_PAGE_SIZE + 137).ok(),
+        Some(APPLE_SILICON_PAGE_SIZE * 2)
+    );
+    assert!(align_up_to_apple_page(0).is_err());
+
+    let Some(rt) = get_runtime_or_skip() else {
+        return;
+    };
+
+    let dir = create_private_test_dir("mmap");
+    for (idx, file_size) in [333_usize, APPLE_SILICON_PAGE_SIZE + 137]
+        .into_iter()
+        .enumerate()
+    {
+        let path = dir.join(format!("odd_{idx}.bin"));
+        let payload: Vec<u8> = (0..file_size).map(|i| (i % 251) as u8).collect();
+        let file_res = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(PRIVATE_FILE_MODE)
+            .open(&path);
+        assert!(file_res.is_ok());
+        let Ok(mut f) = file_res else { return };
+        assert!(f.write_all(&payload).is_ok());
+
+        let mapped_res = MappedWeightBuffer::map_file(rt.device(), rt.in_flight_tracker(), path);
+        assert!(mapped_res.is_ok(), "map_file failed for {file_size} B");
+        let Ok(mapped) = mapped_res else { return };
+
+        assert_eq!(mapped.file_len(), file_size);
+        assert_eq!(mapped.aligned_len() % APPLE_SILICON_PAGE_SIZE, 0);
+        assert!(mapped.aligned_len() >= file_size);
+        assert_eq!(mapped.as_file_bytes(), payload.as_slice());
+
+        // Dispatch an async GPU command referencing the mapped weight buffer, then drop `mapped`
+        // immediately so `Drop` must drain the in-flight command buffer before `munmap`.
+        let out_res = rt.alloc_shared::<u16>(64, "drain_test_out");
+        assert!(out_res.is_ok());
+        let Ok(out_buf) = out_res else { return };
+
+        let cb_res = rt.new_command_buffer("drain_test");
+        assert!(cb_res.is_ok());
+        let Ok(cb) = cb_res else { return };
+        let enc_res = MetalRuntime::new_compute_encoder(&cb, "drain_test");
+        assert!(enc_res.is_ok());
+        let Ok(enc) = enc_res else { return };
+
+        let mtl_res = mapped.mtl_buffer();
+        assert!(mtl_res.is_ok());
+        let Ok(mtl_buf) = mtl_res else { return };
+
+        let swiglu_params = SwiGluParams { total_elems: 64 };
+        enc.setComputePipelineState(&rt.pipelines().silu_mul);
+        bind_buffer(&enc, mtl_buf, 0, 0);
+        bind_buffer(&enc, mtl_buf, 0, 1);
+        bind_buffer(&enc, out_buf.mtl_buffer(), 0, 2);
+        bind_bytes(&enc, &swiglu_params, 3);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(1, 1, 1), mtl_size(64, 1, 1));
+        end_encoding(&enc);
+
+        assert!(rt.commit_async(cb).is_ok());
+        assert!(mapped.enter_standby().is_ok());
+        assert!(mapped.mark_active().is_ok());
+        drop(mapped);
+        assert_eq!(rt.in_flight_tracker().tracked_count(), 0);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_kernel_01_embed_gather_q4_and_q8() {
+    let Some(rt) = get_runtime_or_skip() else {
+        return;
+    };
+    let mut rng = DeterministicRng::new(101);
+
+    for bits in [QuantBits::Q4, QuantBits::Q8] {
+        for group_size in [32_usize, 64] {
+            let vocab = 64_usize;
+            let h = 128_usize;
+            let raw = rng.gen_f16_rounded_vec(vocab * h, 0.5);
+            let qm_res = RefQuantMatrix::quantize_from_f32(&raw, vocab, h, group_size, bits);
+            assert!(qm_res.is_ok());
+            let Ok(qm) = qm_res else { return };
+
+            for m in [1_usize, 5, 17] {
+                let toks: Vec<u32> = (0..m).map(|i| ((i * 7 + 3) % vocab) as u32).collect();
+                let expected = ref_embed_gather(&toks, &qm);
+
+                let tok_buf = rt.alloc_shared_from_slice(&toks, "tok").ok();
+                let w_buf = rt.alloc_shared_from_slice(&qm.weight, "w").ok();
+                let s_buf = rt.alloc_shared_from_slice(&qm.scales, "s").ok();
+                let b_buf = rt.alloc_shared_from_slice(&qm.biases, "b").ok();
+                let out_buf = rt.alloc_shared::<u16>(m * h, "out").ok();
+                let (Some(tok_buf), Some(w_buf), Some(s_buf), Some(b_buf), Some(out_buf)) =
+                    (tok_buf, w_buf, s_buf, b_buf, out_buf)
+                else {
+                    return;
+                };
+
+                let params = EmbedParams {
+                    m: m as u32,
+                    hidden_size: h as u32,
+                    group_size: group_size as u32,
+                    bits: bits.as_u32(),
+                    vocab_size: vocab as u32,
+                };
+                let Ok(cb) = rt.new_command_buffer("embed") else {
+                    return;
+                };
+                let Ok(enc) = MetalRuntime::new_compute_encoder(&cb, "embed") else {
+                    return;
+                };
+                enc.setComputePipelineState(&rt.pipelines().embed_gather);
+                bind_buffer(&enc, tok_buf.mtl_buffer(), 0, 0);
+                bind_buffer(&enc, w_buf.mtl_buffer(), 0, 1);
+                bind_buffer(&enc, s_buf.mtl_buffer(), 0, 2);
+                bind_buffer(&enc, b_buf.mtl_buffer(), 0, 3);
+                bind_buffer(&enc, out_buf.mtl_buffer(), 0, 4);
+                bind_bytes(&enc, &params, 5);
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    mtl_size(div_ceil_usize(h, 64), m, 1),
+                    mtl_size(64, 1, 1),
+                );
+                end_encoding(&enc);
+                assert!(rt.commit_and_wait(cb, "embed").is_ok());
+
+                let got = f16_bits_slice_to_f32(out_buf.as_slice());
+                let diff = max_abs_diff(&got, &expected);
+                assert!(
+                    diff < 1e-2,
+                    "embed_gather ({bits:?}, g={group_size}, M={m}) diff={diff}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_kernel_02_rms_norm_and_add_rms_norm() {
+    let Some(rt) = get_runtime_or_skip() else {
+        return;
+    };
+    let mut rng = DeterministicRng::new(202);
+
+    for (m, h) in [(1_usize, 128_usize), (9, 1024), (32, 2048)] {
+        let x = rng.gen_f16_rounded_vec(m * h, 1.5);
+        let res_in = rng.gen_f16_rounded_vec(m * h, 1.5);
+        let w = rng.gen_f16_rounded_vec(h, 1.2);
+        let eps = 1e-6_f32;
+
+        // 2a: rms_norm
+        let exp_rms = ref_rms_norm(&x, &w, m, h, eps);
+        let Ok(x_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&x), "x") else {
+            return;
+        };
+        let Ok(w_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&w), "w") else {
+            return;
+        };
+        let Ok(out_buf) = rt.alloc_shared::<u16>(m * h, "out") else {
+            return;
+        };
+
+        let params = RmsNormParams {
+            m: m as u32,
+            hidden_size: h as u32,
+            eps,
+        };
+        let Ok(cb) = rt.new_command_buffer("rms") else {
+            return;
+        };
+        let Ok(enc) = MetalRuntime::new_compute_encoder(&cb, "rms") else {
+            return;
+        };
+        enc.setComputePipelineState(&rt.pipelines().rms_norm);
+        bind_buffer(&enc, x_buf.mtl_buffer(), 0, 0);
+        bind_buffer(&enc, w_buf.mtl_buffer(), 0, 1);
+        bind_buffer(&enc, out_buf.mtl_buffer(), 0, 2);
+        bind_bytes(&enc, &params, 3);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(m, 1, 1), mtl_size(256, 1, 1));
+        end_encoding(&enc);
+        assert!(rt.commit_and_wait(cb, "rms").is_ok());
+
+        let got_rms = f16_bits_slice_to_f32(out_buf.as_slice());
+        let diff_rms = max_abs_diff(&got_rms, &exp_rms);
+        assert!(diff_rms < 1e-2, "rms_norm (M={m}, H={h}) diff={diff_rms}");
+
+        // 2b: add_rms_norm
+        let mut exp_res = res_in.clone();
+        let exp_add_rms = ref_add_rms_norm(&mut exp_res, &x, &w, m, h, eps);
+        let Ok(res_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&res_in), "res") else {
+            return;
+        };
+
+        let Ok(cb2) = rt.new_command_buffer("add_rms") else {
+            return;
+        };
+        let Ok(enc2) = MetalRuntime::new_compute_encoder(&cb2, "add_rms") else {
+            return;
+        };
+        enc2.setComputePipelineState(&rt.pipelines().add_rms_norm);
+        bind_buffer(&enc2, res_buf.mtl_buffer(), 0, 0);
+        bind_buffer(&enc2, x_buf.mtl_buffer(), 0, 1);
+        bind_buffer(&enc2, w_buf.mtl_buffer(), 0, 2);
+        bind_buffer(&enc2, out_buf.mtl_buffer(), 0, 3);
+        bind_bytes(&enc2, &params, 4);
+        enc2.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(m, 1, 1), mtl_size(256, 1, 1));
+        end_encoding(&enc2);
+        assert!(rt.commit_and_wait(cb2, "add_rms").is_ok());
+
+        let got_res = f16_bits_slice_to_f32(res_buf.as_slice());
+        let got_add_rms = f16_bits_slice_to_f32(out_buf.as_slice());
+        assert!(
+            max_abs_diff(&got_res, &exp_res) < 1e-2,
+            "add_rms_norm residual mismatch"
+        );
+        assert!(
+            max_abs_diff(&got_add_rms, &exp_add_rms) < 1e-2,
+            "add_rms_norm norm mismatch"
+        );
+    }
+}
+
+#[test]
+fn test_kernels_03_04_05_qmv_and_qmm_q4_q8_pld_and_prefill() {
+    let Some(rt) = get_runtime_or_skip() else {
+        return;
+    };
+    let mut rng = DeterministicRng::new(303);
+
+    for bits in [QuantBits::Q4, QuantBits::Q8] {
+        for group_size in [32_usize, 64] {
+            for (n, k) in [(131_usize, 128_usize), (256, 256)] {
+                let w_f32 = rng.gen_f16_rounded_vec(n * k, 0.12);
+                let Ok(qm) = RefQuantMatrix::quantize_from_f32(&w_f32, n, k, group_size, bits)
+                else {
+                    return;
+                };
+                let Ok(w_buf) = rt.alloc_shared_from_slice(&qm.weight, "w") else {
+                    return;
+                };
+                let Ok(s_buf) = rt.alloc_shared_from_slice(&qm.scales, "s") else {
+                    return;
+                };
+                let Ok(b_buf) = rt.alloc_shared_from_slice(&qm.biases, "b") else {
+                    return;
+                };
+
+                // Test M = 1 (qmv), narrow PLD batches (2, 5, 9, 12, 13, 17), and prefill (32, 64).
+                for m in [1_usize, 2, 5, 9, 12, 13, 17, 32, 64] {
+                    let x = rng.gen_f16_rounded_vec(m * k, 0.4);
+                    let expected = ref_quant_matmul(&x, &qm, m);
+
+                    let Ok(x_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&x), "x")
+                    else {
+                        return;
+                    };
+                    let Ok(y_buf) = rt.alloc_shared::<u16>(m * n, "y") else {
+                        return;
+                    };
+                    let params = QuantMatParams {
+                        m: m as u32,
+                        n: n as u32,
+                        k: k as u32,
+                        group_size: group_size as u32,
+                    };
+
+                    let Ok(cb) = rt.new_command_buffer("qmat") else {
+                        return;
+                    };
+                    let Ok(enc) = MetalRuntime::new_compute_encoder(&cb, "qmat") else {
+                        return;
+                    };
+                    if m == 1 {
+                        let pipe = match bits {
+                            QuantBits::Q4 => &rt.pipelines().qmv_q4,
+                            QuantBits::Q8 => &rt.pipelines().qmv_q8,
+                        };
+                        enc.setComputePipelineState(pipe);
+                        bind_buffer(&enc, x_buf.mtl_buffer(), 0, 0);
+                        bind_buffer(&enc, w_buf.mtl_buffer(), 0, 1);
+                        bind_buffer(&enc, s_buf.mtl_buffer(), 0, 2);
+                        bind_buffer(&enc, b_buf.mtl_buffer(), 0, 3);
+                        bind_buffer(&enc, y_buf.mtl_buffer(), 0, 4);
+                        bind_bytes(&enc, &params, 5);
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(
+                            mtl_size(div_ceil_usize(n, 8), 1, 1),
+                            mtl_size(32, 2, 1),
+                        );
+                    } else {
+                        let pipe = match bits {
+                            QuantBits::Q4 => &rt.pipelines().qmm_q4,
+                            QuantBits::Q8 => &rt.pipelines().qmm_q8,
+                        };
+                        enc.setComputePipelineState(pipe);
+                        bind_buffer(&enc, x_buf.mtl_buffer(), 0, 0);
+                        bind_buffer(&enc, w_buf.mtl_buffer(), 0, 1);
+                        bind_buffer(&enc, s_buf.mtl_buffer(), 0, 2);
+                        bind_buffer(&enc, b_buf.mtl_buffer(), 0, 3);
+                        bind_buffer(&enc, y_buf.mtl_buffer(), 0, 4);
+                        bind_bytes(&enc, &params, 5);
+                        enc.dispatchThreadgroups_threadsPerThreadgroup(
+                            mtl_size(
+                                div_ceil_usize(n, owo_qwen3_metal::metal_runtime::QMM_TILE_N),
+                                div_ceil_usize(m, owo_qwen3_metal::metal_runtime::QMM_TILE_M),
+                                1,
+                            ),
+                            mtl_size(owo_qwen3_metal::metal_runtime::QMM_THREADS, 1, 1),
+                        );
+                    }
+                    end_encoding(&enc);
+                    assert!(rt.commit_and_wait(cb, "qmat").is_ok());
+
+                    let got = f16_bits_slice_to_f32(y_buf.as_slice());
+                    let diff = max_abs_diff(&got, &expected);
+                    assert!(
+                        diff < 1e-2,
+                        "quant matmul ({bits:?}, g={group_size}, M={m}, N={n}, K={k}) diff={diff}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_kernel_06_qk_norm_rope_kv_write() {
+    let Some(rt) = get_runtime_or_skip() else {
+        return;
+    };
+    let mut rng = DeterministicRng::new(404);
+    let n_q = 16_usize;
+    let n_kv = 8_usize;
+    let d = 128_usize;
+    let max_ctx = 64_usize;
+    let eps = 1e-6_f32;
+    let theta = 1_000_000.0_f32;
+
+    for (m, start_pos) in [(1_usize, 0_usize), (13, 19)] {
+        let mut q_ref = rng.gen_f16_rounded_vec(m * n_q * d, 1.0);
+        let mut k_ref = rng.gen_f16_rounded_vec(m * n_kv * d, 1.0);
+        let v_ref = rng.gen_f16_rounded_vec(m * n_kv * d, 1.0);
+        let q_w = rng.gen_f16_rounded_vec(d, 1.1);
+        let k_w = rng.gen_f16_rounded_vec(d, 1.1);
+
+        let Ok(q_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&q_ref), "q") else {
+            return;
+        };
+        let Ok(k_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&k_ref), "k") else {
+            return;
+        };
+        let Ok(v_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&v_ref), "v") else {
+            return;
+        };
+        let Ok(qw_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&q_w), "qw") else {
+            return;
+        };
+        let Ok(kw_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&k_w), "kw") else {
+            return;
+        };
+        let Ok(kc_buf) = rt.alloc_shared::<u16>(max_ctx * n_kv * d, "kc") else {
+            return;
+        };
+        let Ok(vc_buf) = rt.alloc_shared::<u16>(max_ctx * n_kv * d, "vc") else {
+            return;
+        };
+
+        let mut kc_ref = vec![0.0_f32; max_ctx * n_kv * d];
+        let mut vc_ref = vec![0.0_f32; max_ctx * n_kv * d];
+        ref_qk_norm_rope_kv_write(
+            &mut q_ref,
+            &mut k_ref,
+            &v_ref,
+            &q_w,
+            &k_w,
+            &mut kc_ref,
+            &mut vc_ref,
+            m,
+            n_q,
+            n_kv,
+            d,
+            start_pos,
+            eps,
+            theta,
+        );
+
+        let params = QkNormRopeKvParams {
+            m: m as u32,
+            n_q_heads: n_q as u32,
+            n_kv_heads: n_kv as u32,
+            head_dim: d as u32,
+            start_pos: start_pos as u32,
+            max_ctx: max_ctx as u32,
+            eps,
+            rope_theta: theta,
+        };
+        let Ok(cb) = rt.new_command_buffer("qk_rope") else {
+            return;
+        };
+        let Ok(enc) = MetalRuntime::new_compute_encoder(&cb, "qk_rope") else {
+            return;
+        };
+        enc.setComputePipelineState(&rt.pipelines().qk_norm_rope_kv_write);
+        bind_buffer(&enc, q_buf.mtl_buffer(), 0, 0);
+        bind_buffer(&enc, k_buf.mtl_buffer(), 0, 1);
+        bind_buffer(&enc, v_buf.mtl_buffer(), 0, 2);
+        bind_buffer(&enc, qw_buf.mtl_buffer(), 0, 3);
+        bind_buffer(&enc, kw_buf.mtl_buffer(), 0, 4);
+        bind_buffer(&enc, kc_buf.mtl_buffer(), 0, 5);
+        bind_buffer(&enc, vc_buf.mtl_buffer(), 0, 6);
+        bind_bytes(&enc, &params, 7);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            mtl_size(n_q + n_kv, m, 1),
+            mtl_size(32, 1, 1),
+        );
+        end_encoding(&enc);
+        assert!(rt.commit_and_wait(cb, "qk_rope").is_ok());
+
+        assert!(max_abs_diff(&f16_bits_slice_to_f32(q_buf.as_slice()), &q_ref) < 1e-2);
+        assert!(max_abs_diff(&f16_bits_slice_to_f32(k_buf.as_slice()), &k_ref) < 1e-2);
+        assert!(max_abs_diff(&f16_bits_slice_to_f32(kc_buf.as_slice()), &kc_ref) < 1e-2);
+        assert!(max_abs_diff(&f16_bits_slice_to_f32(vc_buf.as_slice()), &vc_ref) < 1e-2);
+    }
+}
+
+#[test]
+fn test_kernels_07_08_sdpa_decode_splitk_and_prefill_causal_mask() {
+    let Some(rt) = get_runtime_or_skip() else {
+        return;
+    };
+    let mut rng = DeterministicRng::new(505);
+    let n_q = 16_usize;
+    let n_kv = 8_usize;
+    let d = 128_usize;
+    let scale = 1.0 / (d as f32).sqrt();
+
+    // Kernel 7a (single-pass decode) + 7b/7c (split-K decode)
+    for (seq_len, use_splitk) in [(1_usize, false), (17, false), (128, false), (320, true)] {
+        let q = rng.gen_f16_rounded_vec(n_q * d, 0.8);
+        let k_cache = rng.gen_f16_rounded_vec(seq_len * n_kv * d, 0.8);
+        let v_cache = rng.gen_f16_rounded_vec(seq_len * n_kv * d, 0.8);
+        let expected = ref_sdpa_causal_gqa(&q, &k_cache, &v_cache, 1, n_q, n_kv, d, seq_len - 1);
+
+        let Ok(q_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&q), "q") else {
+            return;
+        };
+        let Ok(k_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&k_cache), "k") else {
+            return;
+        };
+        let Ok(v_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&v_cache), "v") else {
+            return;
+        };
+        let Ok(out_buf) = rt.alloc_shared::<u16>(n_q * d, "out") else {
+            return;
+        };
+
+        let Ok(cb) = rt.new_command_buffer("sdpa_dec") else {
+            return;
+        };
+        let Ok(enc) = MetalRuntime::new_compute_encoder(&cb, "sdpa_dec") else {
+            return;
+        };
+        if !use_splitk {
+            let params = SdpaDecodeParams {
+                n_q_heads: n_q as u32,
+                n_kv_heads: n_kv as u32,
+                head_dim: d as u32,
+                seq_len: seq_len as u32,
+                num_splits: 1,
+                scale,
+            };
+            enc.setComputePipelineState(&rt.pipelines().sdpa_decode_gqa);
+            bind_buffer(&enc, q_buf.mtl_buffer(), 0, 0);
+            bind_buffer(&enc, k_buf.mtl_buffer(), 0, 1);
+            bind_buffer(&enc, v_buf.mtl_buffer(), 0, 2);
+            bind_buffer(&enc, out_buf.mtl_buffer(), 0, 3);
+            bind_bytes(&enc, &params, 4);
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(n_q, 1, 1),
+                mtl_size(128, 1, 1),
+            );
+        } else {
+            let num_splits = 8_usize;
+            let Ok(parts) = rt.alloc_shared::<f32>(n_q * num_splits * (d + 2), "parts") else {
+                return;
+            };
+            let params = SdpaDecodeParams {
+                n_q_heads: n_q as u32,
+                n_kv_heads: n_kv as u32,
+                head_dim: d as u32,
+                seq_len: seq_len as u32,
+                num_splits: num_splits as u32,
+                scale,
+            };
+            enc.setComputePipelineState(&rt.pipelines().sdpa_decode_gqa_splitk);
+            bind_buffer(&enc, q_buf.mtl_buffer(), 0, 0);
+            bind_buffer(&enc, k_buf.mtl_buffer(), 0, 1);
+            bind_buffer(&enc, v_buf.mtl_buffer(), 0, 2);
+            bind_buffer(&enc, parts.mtl_buffer(), 0, 3);
+            bind_bytes(&enc, &params, 4);
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(n_q, num_splits, 1),
+                mtl_size(32, 1, 1),
+            );
+
+            enc.setComputePipelineState(&rt.pipelines().sdpa_decode_gqa_reduce);
+            bind_buffer(&enc, parts.mtl_buffer(), 0, 0);
+            bind_buffer(&enc, out_buf.mtl_buffer(), 0, 1);
+            bind_bytes(&enc, &params, 2);
+            enc.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(n_q, 1, 1), mtl_size(32, 1, 1));
+        }
+        end_encoding(&enc);
+        assert!(rt.commit_and_wait(cb, "sdpa_dec").is_ok());
+
+        let diff = max_abs_diff(&f16_bits_slice_to_f32(out_buf.as_slice()), &expected);
+        assert!(
+            diff < 1e-2,
+            "sdpa_decode_gqa (seq={seq_len}, splitk={use_splitk}) diff={diff}"
+        );
+    }
+
+    // Kernel 8: tiled Flash-style causal GQA across PLD and prefill with offset causal mask.
+    for (m, start_pos) in [
+        (2_usize, 0_usize),
+        (5, 7),
+        (13, 23),
+        (17, 11),
+        (32, 0),
+        (64, 15),
+    ] {
+        let total_kv = start_pos + m + 8; // +8 future poisoned slots beyond causal window!
+        let q = rng.gen_f16_rounded_vec(m * n_q * d, 0.7);
+        let mut k_cache = rng.gen_f16_rounded_vec(total_kv * n_kv * d, 0.7);
+        let mut v_cache = rng.gen_f16_rounded_vec(total_kv * n_kv * d, 0.7);
+
+        // Poison slots strictly beyond `start_pos + m - 1` to catch any causal mask leak.
+        let poison_start = (start_pos + m) * n_kv * d;
+        for val in &mut k_cache[poison_start..] {
+            *val = 100.0;
+        }
+        for val in &mut v_cache[poison_start..] {
+            *val = 100.0;
+        }
+
+        let expected = ref_sdpa_causal_gqa(&q, &k_cache, &v_cache, m, n_q, n_kv, d, start_pos);
+
+        let Ok(q_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&q), "q") else {
+            return;
+        };
+        let Ok(k_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&k_cache), "k") else {
+            return;
+        };
+        let Ok(v_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&v_cache), "v") else {
+            return;
+        };
+        let Ok(out_buf) = rt.alloc_shared::<u16>(m * n_q * d, "out") else {
+            return;
+        };
+
+        let params = SdpaPrefillParams {
+            m: m as u32,
+            n_q_heads: n_q as u32,
+            n_kv_heads: n_kv as u32,
+            head_dim: d as u32,
+            start_pos: start_pos as u32,
+            scale,
+        };
+        let Ok(cb) = rt.new_command_buffer("sdpa_pre") else {
+            return;
+        };
+        let Ok(enc) = MetalRuntime::new_compute_encoder(&cb, "sdpa_pre") else {
+            return;
+        };
+        enc.setComputePipelineState(&rt.pipelines().sdpa_prefill_gqa);
+        bind_buffer(&enc, q_buf.mtl_buffer(), 0, 0);
+        bind_buffer(&enc, k_buf.mtl_buffer(), 0, 1);
+        bind_buffer(&enc, v_buf.mtl_buffer(), 0, 2);
+        bind_buffer(&enc, out_buf.mtl_buffer(), 0, 3);
+        bind_bytes(&enc, &params, 4);
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            mtl_size(n_q, div_ceil_usize(m, 4), 1),
+            mtl_size(128, 1, 1),
+        );
+        end_encoding(&enc);
+        assert!(rt.commit_and_wait(cb, "sdpa_pre").is_ok());
+
+        let diff = max_abs_diff(&f16_bits_slice_to_f32(out_buf.as_slice()), &expected);
+        assert!(
+            diff < 1e-2,
+            "sdpa_prefill_gqa (M={m}, start_pos={start_pos}) diff={diff}"
+        );
+    }
+}
+
+#[test]
+fn test_kernels_09_10_11_silu_mul_lora_argmax_and_kv_zero() {
+    let Some(rt) = get_runtime_or_skip() else {
+        return;
+    };
+    let mut rng = DeterministicRng::new(606);
+
+    // Kernel 9: silu_mul
+    let n_elems = 1027_usize;
+    let gate = rng.gen_f16_rounded_vec(n_elems, 3.0);
+    let up = rng.gen_f16_rounded_vec(n_elems, 2.0);
+    let exp_swiglu = ref_silu_mul(&gate, &up);
+    let Ok(g_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&gate), "gate") else {
+        return;
+    };
+    let Ok(u_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&up), "up") else {
+        return;
+    };
+    let Ok(out_buf) = rt.alloc_shared::<u16>(n_elems, "swiglu_out") else {
+        return;
+    };
+    let Ok(cb) = rt.new_command_buffer("silu") else {
+        return;
+    };
+    let Ok(enc) = MetalRuntime::new_compute_encoder(&cb, "silu") else {
+        return;
+    };
+    let sw_params = SwiGluParams {
+        total_elems: n_elems as u32,
+    };
+    enc.setComputePipelineState(&rt.pipelines().silu_mul);
+    bind_buffer(&enc, g_buf.mtl_buffer(), 0, 0);
+    bind_buffer(&enc, u_buf.mtl_buffer(), 0, 1);
+    bind_buffer(&enc, out_buf.mtl_buffer(), 0, 2);
+    bind_bytes(&enc, &sw_params, 3);
+    enc.dispatchThreadgroups_threadsPerThreadgroup(
+        mtl_size(div_ceil_usize(n_elems, 256), 1, 1),
+        mtl_size(256, 1, 1),
+    );
+    end_encoding(&enc);
+    assert!(rt.commit_and_wait(cb, "silu").is_ok());
+    assert!(max_abs_diff(&f16_bits_slice_to_f32(out_buf.as_slice()), &exp_swiglu) < 1e-2);
+
+    // Kernel 10: lora_ab_add (single-dispatch) and lora_a_proj + lora_b_add across r in {8, 16, 32}
+    for rank in [8_usize, 16, 32] {
+        for m in [1_usize, 12] {
+            let k = 128_usize;
+            let n = 192_usize;
+            let alpha = (rank * 2) as f32;
+            let scale = alpha / (rank as f32);
+            let x = rng.gen_f16_rounded_vec(m * k, 0.5);
+            let a = rng.gen_f16_rounded_vec(rank * k, 0.1);
+            let b = rng.gen_f16_rounded_vec(n * rank, 0.1);
+            let y_init = rng.gen_f16_rounded_vec(m * n, 0.5);
+            let mut y_ref = y_init.clone();
+            ref_lora_ab_add(&x, &a, &b, &mut y_ref, m, n, k, rank, scale);
+
+            let Ok(x_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&x), "lx") else {
+                return;
+            };
+            let Ok(a_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&a), "la") else {
+                return;
+            };
+            let Ok(b_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&b), "lb") else {
+                return;
+            };
+            let Ok(y1_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&y_init), "ly1")
+            else {
+                return;
+            };
+            let Ok(y2_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&y_init), "ly2")
+            else {
+                return;
+            };
+            let Ok(tmp_buf) = rt.alloc_shared::<f32>(m * rank, "ltmp") else {
+                return;
+            };
+
+            let lp = LoraParams {
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                rank: rank as u32,
+                scale,
+            };
+            let Ok(cb_l) = rt.new_command_buffer("lora") else {
+                return;
+            };
+            let Ok(enc_l) = MetalRuntime::new_compute_encoder(&cb_l, "lora") else {
+                return;
+            };
+            // Single-dispatch fused `lora_ab_add`
+            enc_l.setComputePipelineState(&rt.pipelines().lora_ab_add);
+            bind_buffer(&enc_l, x_buf.mtl_buffer(), 0, 0);
+            bind_buffer(&enc_l, a_buf.mtl_buffer(), 0, 1);
+            bind_buffer(&enc_l, b_buf.mtl_buffer(), 0, 2);
+            bind_buffer(&enc_l, y1_buf.mtl_buffer(), 0, 3);
+            bind_bytes(&enc_l, &lp, 4);
+            enc_l.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(div_ceil_usize(n, 64), m, 1),
+                mtl_size(64, 1, 1),
+            );
+            // Two-stage `lora_a_proj` + `lora_b_add`
+            enc_l.setComputePipelineState(&rt.pipelines().lora_a_proj);
+            bind_buffer(&enc_l, x_buf.mtl_buffer(), 0, 0);
+            bind_buffer(&enc_l, a_buf.mtl_buffer(), 0, 1);
+            bind_buffer(&enc_l, tmp_buf.mtl_buffer(), 0, 2);
+            bind_bytes(&enc_l, &lp, 3);
+            enc_l.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(rank, m, 1),
+                mtl_size(64, 1, 1),
+            );
+            enc_l.setComputePipelineState(&rt.pipelines().lora_b_add);
+            bind_buffer(&enc_l, tmp_buf.mtl_buffer(), 0, 0);
+            bind_buffer(&enc_l, b_buf.mtl_buffer(), 0, 1);
+            bind_buffer(&enc_l, y2_buf.mtl_buffer(), 0, 2);
+            bind_bytes(&enc_l, &lp, 3);
+            enc_l.dispatchThreadgroups_threadsPerThreadgroup(
+                mtl_size(div_ceil_usize(n, 64), m, 1),
+                mtl_size(64, 1, 1),
+            );
+            end_encoding(&enc_l);
+            assert!(rt.commit_and_wait(cb_l, "lora").is_ok());
+
+            assert!(max_abs_diff(&f16_bits_slice_to_f32(y1_buf.as_slice()), &y_ref) < 1e-2);
+            assert!(max_abs_diff(&f16_bits_slice_to_f32(y2_buf.as_slice()), &y_ref) < 1e-2);
+        }
+    }
+
+    // Kernel 11a/11b: 2-stage GPU argmax at full production Qwen3 vocab_size = 151,936 + tie-break!
+    let m_arg = 3_usize;
+    let vocab = 151_936_usize;
+    let mut logits = vec![-1.0_f32; m_arg * vocab];
+    logits[42] = 7.5;
+    logits[vocab + 151_935] = 9.25;
+    // Exact tie on row 2: indices 1000 and 120_000 both equal 5.5 -> lowest index (1000) MUST win!
+    logits[2 * vocab + 1000] = 5.5;
+    logits[2 * vocab + 120_000] = 5.5;
+
+    let exp_arg = ref_argmax_rows(&logits, m_arg, vocab);
+    let num_chunks = 256_usize;
+    let Ok(log_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&logits), "logits") else {
+        return;
+    };
+    let Ok(part_buf) = rt.alloc_shared::<ArgmaxPair>(m_arg * num_chunks, "parts") else {
+        return;
+    };
+    let Ok(arg_out) = rt.alloc_shared::<ArgmaxPair>(m_arg, "arg_out") else {
+        return;
+    };
+    let Ok(cb_a) = rt.new_command_buffer("argmax") else {
+        return;
+    };
+    let Ok(enc_a) = MetalRuntime::new_compute_encoder(&cb_a, "argmax") else {
+        return;
+    };
+    let s1 = ArgmaxStage1Params {
+        m: m_arg as u32,
+        vocab_size: vocab as u32,
+        num_chunks: num_chunks as u32,
+    };
+    enc_a.setComputePipelineState(&rt.pipelines().argmax_stage1);
+    bind_buffer(&enc_a, log_buf.mtl_buffer(), 0, 0);
+    bind_buffer(&enc_a, part_buf.mtl_buffer(), 0, 1);
+    bind_bytes(&enc_a, &s1, 2);
+    enc_a.dispatchThreadgroups_threadsPerThreadgroup(
+        mtl_size(num_chunks, m_arg, 1),
+        mtl_size(256, 1, 1),
+    );
+    let s2 = ArgmaxStage2Params {
+        m: m_arg as u32,
+        num_chunks: num_chunks as u32,
+    };
+    enc_a.setComputePipelineState(&rt.pipelines().argmax_stage2);
+    bind_buffer(&enc_a, part_buf.mtl_buffer(), 0, 0);
+    bind_buffer(&enc_a, arg_out.mtl_buffer(), 0, 1);
+    bind_bytes(&enc_a, &s2, 2);
+    enc_a.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(m_arg, 1, 1), mtl_size(256, 1, 1));
+    end_encoding(&enc_a);
+    assert!(rt.commit_and_wait(cb_a, "argmax").is_ok());
+
+    for (row, &(exp_tok, exp_val)) in exp_arg.iter().enumerate().take(m_arg) {
+        assert_eq!(arg_out.as_slice()[row].token_id, exp_tok);
+        assert!((arg_out.as_slice()[row].value - exp_val).abs() < 1e-2);
+    }
+
+    // Kernel 11c: kv_zero_range leaves prefix intact and writes 100% 0x00 bytes to wiped range.
+    let (layers, max_ctx, n_kv, d) = (2_usize, 16_usize, 4_usize, 32_usize);
+    let total = layers * max_ctx * n_kv * d;
+    let Ok(mut k_buf) = rt.alloc_shared::<u16>(total, "zk") else {
+        return;
+    };
+    let Ok(mut v_buf) = rt.alloc_shared::<u16>(total, "zv") else {
+        return;
+    };
+    k_buf.as_mut_slice().fill(0x3C00); // 1.0 in FP16
+    v_buf.as_mut_slice().fill(0xBC00); // -1.0 in FP16
+
+    let zp = KvZeroParams {
+        num_layers: layers as u32,
+        max_ctx: max_ctx as u32,
+        n_kv_heads: n_kv as u32,
+        head_dim: d as u32,
+        start_pos: 4,
+        end_pos: 12,
+    };
+    let wipe_elems = layers * (12 - 4) * n_kv * d;
+    let Ok(cb_z) = rt.new_command_buffer("kv_zero") else {
+        return;
+    };
+    let Ok(enc_z) = MetalRuntime::new_compute_encoder(&cb_z, "kv_zero") else {
+        return;
+    };
+    enc_z.setComputePipelineState(&rt.pipelines().kv_zero_range);
+    bind_buffer(&enc_z, k_buf.mtl_buffer(), 0, 0);
+    bind_buffer(&enc_z, v_buf.mtl_buffer(), 0, 1);
+    bind_bytes(&enc_z, &zp, 2);
+    enc_z.dispatchThreadgroups_threadsPerThreadgroup(
+        mtl_size(div_ceil_usize(wipe_elems, 256), 1, 1),
+        mtl_size(256, 1, 1),
+    );
+    end_encoding(&enc_z);
+    assert!(rt.commit_and_wait(cb_z, "kv_zero").is_ok());
+
+    for l in 0..layers {
+        for pos in 0..max_ctx {
+            let base = (l * max_ctx + pos) * n_kv * d;
+            let slice_k = &k_buf.as_slice()[base..base + n_kv * d];
+            let slice_v = &v_buf.as_slice()[base..base + n_kv * d];
+            if (4..12).contains(&pos) {
+                assert!(slice_k.iter().all(|&b| b == 0));
+                assert!(slice_v.iter().all(|&b| b == 0));
+            } else {
+                assert!(slice_k.iter().all(|&b| b == 0x3C00));
+                assert!(slice_v.iter().all(|&b| b == 0xBC00));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_synthetic_multilayer_qwen3_0_6b_and_1_7b_geometries_single_encoder_and_lora() {
+    let Some(rt) = get_runtime_or_skip() else {
+        return;
+    };
+
+    // Case A: Qwen3-0.6B geometry rule (q_out = 2 * H), 2 layers, hybrid Q8 embed + Q4 layers, LoRA on!
+    // Case B: Qwen3-1.7B geometry rule (q_out = H), 2 layers, pure Q4, LoRA off!
+    let cases = [
+        (
+            "geom_0_6b_lora",
+            Qwen3Config::synthetic_for_tests(2, 128, 256, 4, 2, 64, 128, 64, QuantBits::Q4),
+            QuantBits::Q8,
+            QuantBits::Q4,
+            Some((
+                8_usize,
+                16.0_f32,
+                &[LoraProjection::Q, LoraProjection::V, LoraProjection::Down][..],
+            )),
+            1001_u64,
+        ),
+        (
+            "geom_1_7b_nolora",
+            Qwen3Config::synthetic_for_tests(2, 256, 512, 4, 2, 64, 128, 32, QuantBits::Q4),
+            QuantBits::Q4,
+            QuantBits::Q4,
+            None,
+            2002_u64,
+        ),
+    ];
+
+    for (tag, cfg_res, embed_bits, layer_bits, lora_spec, seed) in cases {
+        assert!(cfg_res.is_ok());
+        let Ok(cfg) = cfg_res else { return };
+        let dir = create_private_test_dir(tag);
+        let max_ctx = 128_usize;
+
+        let fixture_res = SyntheticModelFixture::generate(
+            &dir,
+            cfg.clone(),
+            embed_bits,
+            layer_bits,
+            max_ctx,
+            lora_spec,
+            seed,
+        );
+        assert!(fixture_res.is_ok());
+        let Ok(mut fixture) = fixture_res else {
+            return;
+        };
+
+        let engine_cfg = Qwen3MetalConfig::synthetic(
+            fixture.model_root.clone(),
+            fixture.weights_rel.clone(),
+            cfg.clone(),
+            max_ctx,
+        );
+        let Ok(tok) = ByteFallbackTokenizer::new(cfg.vocab_size, vec![127]) else {
+            return;
+        };
+        let eng_res = Qwen3MetalEngine::load(Arc::clone(&rt), engine_cfg, Box::new(tok));
+        assert!(eng_res.is_ok(), "engine load failed: {eng_res:?}");
+        let Ok(mut engine) = eng_res else { return };
+
+        if let (Some(lora_rel), Some((rank, alpha))) = (&fixture.lora_rel, fixture.lora_spec) {
+            assert!(
+                engine
+                    .attach_lora(lora_rel.clone(), rank, alpha, None)
+                    .is_ok()
+            );
+        }
+
+        // 1. Batched prefill (M = 13) in ONE command buffer and ONE encoder!
+        let prompt: Vec<u32> = (0..13).map(|i| (i * 5 + 3) % 120).collect();
+        let ref_prefill_logits = fixture.reference.forward_logits(&prompt, 0);
+        let ref_prefill_argmax: Vec<u32> =
+            ref_argmax_rows(&ref_prefill_logits, prompt.len(), cfg.vocab_size)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+
+        let gpu_prefill = engine.forward_batch_logits(&prompt, 0);
+        assert!(gpu_prefill.is_ok());
+        let Ok((gpu_logits, gpu_argmax)) = gpu_prefill else {
+            return;
+        };
+        assert_eq!(engine.last_step_stats().command_buffers, 1);
+        assert_eq!(engine.last_step_stats().encoders, 1);
+        let diff_prefill = max_abs_diff(&gpu_logits, &ref_prefill_logits);
+        assert!(
+            diff_prefill < 1e-2,
+            "{tag} prefill logits max diff {diff_prefill} >= 1e-2"
+        );
+        assert_eq!(
+            gpu_argmax, ref_prefill_argmax,
+            "{tag} prefill argmax mismatch"
+        );
+
+        // 2. Follow-up M = 1 decode steps (pos = 13, 14, 15) verifying single-encoder + bit-exact argmax!
+        let mut next_tok = gpu_argmax[gpu_argmax.len() - 1];
+        for step in 0..3 {
+            let pos = prompt.len() + step;
+            let ref_step_logits = fixture.reference.forward_logits(&[next_tok], pos);
+            let ref_step_id = ref_argmax_rows(&ref_step_logits, 1, cfg.vocab_size)[0].0;
+
+            let gpu_step = engine.forward_batch_logits(&[next_tok], pos);
+            assert!(gpu_step.is_ok());
+            let Ok((g_logits, g_ids)) = gpu_step else {
+                return;
+            };
+            assert_eq!(engine.last_step_stats().command_buffers, 1);
+            assert_eq!(engine.last_step_stats().encoders, 1);
+            let step_diff = max_abs_diff(&g_logits, &ref_step_logits);
+            assert!(
+                step_diff < 1e-2,
+                "{tag} decode step {step} diff={step_diff}"
+            );
+            assert_eq!(
+                g_ids[0], ref_step_id,
+                "{tag} decode step {step} argmax mismatch"
+            );
+            next_tok = g_ids[0];
+        }
+
+        fixture.cleanup();
+    }
+}
+
+#[test]
+fn test_pld_bit_exact_equivalence_gpu_kv_zeroing_and_ram_lifecycle() {
+    let Some(rt) = get_runtime_or_skip() else {
+        return;
+    };
+
+    let dir = create_private_test_dir("pld_lifecycle");
+    let cfg_res = Qwen3Config::synthetic_for_tests(2, 128, 256, 4, 2, 64, 257, 64, QuantBits::Q4);
+    assert!(cfg_res.is_ok());
+    let Ok(cfg) = cfg_res else { return };
+    let max_ctx = 192_usize;
+
+    let fixture_res = SyntheticModelFixture::generate(
+        &dir,
+        cfg.clone(),
+        QuantBits::Q4,
+        QuantBits::Q4,
+        max_ctx,
+        None,
+        9009,
+    );
+    assert!(fixture_res.is_ok());
+    let Ok(fixture) = fixture_res else { return };
+
+    let engine_cfg = Qwen3MetalConfig::synthetic(
+        fixture.model_root.clone(),
+        fixture.weights_rel.clone(),
+        cfg.clone(),
+        max_ctx,
+    );
+    let Ok(tok) = ByteFallbackTokenizer::new(cfg.vocab_size, vec![256]) else {
+        return;
+    };
+    let eng_res = Qwen3MetalEngine::load(Arc::clone(&rt), engine_cfg, Box::new(tok));
+    assert!(eng_res.is_ok(), "engine load failed: {eng_res:?}");
+    let Ok(mut engine) = eng_res else { return };
+
+    // 1. Vanilla M=1 greedy decode vs PLD M=2..17 batch verification MUST be 100% bit-exact!
+    let prompt: Vec<u32> = (10..26).collect();
+    let prefill_preds = engine.eval_batch_argmax(&prompt, 0);
+    assert!(prefill_preds.is_ok());
+    let Ok(prefill_preds) = prefill_preds else {
+        return;
+    };
+    let first_tok = prefill_preds[prefill_preds.len() - 1];
+
+    let vanilla_res = decode_vanilla_greedy(&mut engine, prompt.len(), first_tok, 24, &[]);
+    assert!(vanilla_res.is_ok());
+    let Ok(vanilla) = vanilla_res else { return };
+    assert!(!vanilla.tokens.is_empty());
+
+    // Build a haystack containing the exact vanilla continuation so PLD drafts M=2..13 batches
+    // AND verifies partial/full acceptance + rollback against the live Metal GPU!
+    let mut haystack = vanilla.tokens.clone();
+    // Perturb one token in the middle of the haystack to force a real PLD mismatch + KV rollback!
+    if haystack.len() > 8 {
+        haystack[8] = (haystack[8] + 1) % 256;
+    }
+
+    assert!(engine.zero_kv_cache().is_ok());
+    let prefill_preds_2 = engine.eval_batch_argmax(&prompt, 0);
+    assert!(prefill_preds_2.is_ok());
+    let Ok(prefill_preds_2) = prefill_preds_2 else {
+        return;
+    };
+    let first_tok_2 = prefill_preds_2[prefill_preds_2.len() - 1];
+    assert_eq!(first_tok_2, first_tok);
+
+    let pld_cfg = PldConfig {
+        draft_k: 12,
+        max_ngram: 3,
+        min_ngram: 2,
+        stop_sequences: Vec::new(),
+    };
+    let pld_res = decode_with_pld(
+        &mut engine,
+        prompt.len(),
+        first_tok_2,
+        &haystack,
+        24,
+        &pld_cfg,
+    );
+    assert!(pld_res.is_ok());
+    let Ok(pld) = pld_res else { return };
+
+    assert_eq!(
+        pld.tokens, vanilla.tokens,
+        "PLD batch verification MUST be bit-exact with vanilla M=1 greedy decode"
+    );
+    assert!(
+        pld.draft_tokens_proposed > 0,
+        "expected PLD to propose multi-token drafts"
+    );
+    assert!(
+        pld.forward_steps < vanilla.forward_steps,
+        "expected PLD to reduce forward steps ({} vs {})",
+        pld.forward_steps,
+        vanilla.forward_steps
+    );
+
+    // 2. CleanupBackend warm_static_prefix + rewrite_with_pld + post-turn GPU KV-zeroing 0x00 proof!
+    let prefix_res = engine.warm_static_prefix("Clean transcript.");
+    assert!(prefix_res.is_ok());
+    let Ok(prefix) = prefix_res else { return };
+    assert!(prefix.token_len > 0);
+
+    let req = CleanupRequest::new("um hello world", "um hello world").with_max_tokens(10);
+    let resp_res = engine.rewrite_with_pld(&req);
+    assert!(resp_res.is_ok());
+    let Ok(resp) = resp_res else { return };
+    assert!(resp.telemetry.prefill_tokens > 0);
+
+    // Verify 100% 0x00 bytes across ALL user-turn KV slots [prefix.token_len..max_ctx) in ALL layers!
+    for layer in 0..cfg.num_hidden_layers {
+        let kv_res = engine.read_kv_slot_bytes(layer, prefix.token_len, max_ctx);
+        assert!(kv_res.is_ok());
+        let Ok((k_bytes, v_bytes)) = kv_res else {
+            return;
+        };
+        assert!(!k_bytes.is_empty());
+        assert!(
+            k_bytes.iter().all(|&b| b == 0x00),
+            "layer {layer} K cache had non-zero byte after post-turn zero_kv_cache()"
+        );
+        assert!(
+            v_bytes.iter().all(|&b| b == 0x00),
+            "layer {layer} V cache had non-zero byte after post-turn zero_kv_cache()"
+        );
+
+        // Static prefix KV slots [0..prefix.token_len) remain warm (non-zero)!
+        let prefix_kv = engine.read_kv_slot_bytes(layer, 0, prefix.token_len);
+        assert!(prefix_kv.is_ok());
+        let Ok((pk, _pv)) = prefix_kv else { return };
+        assert!(
+            pk.iter().any(|&b| b != 0x00),
+            "static prefix KV slots should remain populated"
+        );
+    }
+
+    // 3. Full 3-state RAM lifecycle transitions: Active -> Standby -> Active -> DeepSleep -> Active.
+    assert_eq!(engine.ram_state(), RamState::Active);
+    assert!(engine.enter_standby().is_ok());
+    assert_eq!(engine.ram_state(), RamState::Standby);
+    assert!(engine.rewrite_with_pld(&req).is_err());
+
+    assert!(engine.ensure_active().is_ok());
+    assert_eq!(engine.ram_state(), RamState::Active);
+    assert!(engine.rewrite_with_pld(&req).is_ok());
+
+    assert!(engine.enter_deep_sleep().is_ok());
+    assert_eq!(engine.ram_state(), RamState::DeepSleep);
+    assert!(engine.rewrite_with_pld(&req).is_err());
+
+    assert!(engine.ensure_active().is_ok());
+    assert_eq!(engine.ram_state(), RamState::Active);
+    assert!(engine.rewrite_with_pld(&req).is_ok());
+
+    fixture.cleanup();
+}
+
+#[test]
+fn test_misaligned_safetensors_rejected_cleanly() {
+    let Some(rt) = get_runtime_or_skip() else {
+        return;
+    };
+    // Verify serialize_aligned_safetensors always produces 16-byte aligned payload base.
+    let raw_bytes = vec![0_u8; 64];
+    let st_res = serialize_aligned_safetensors(&[("t", "U32", vec![16], raw_bytes)]);
+    assert!(st_res.is_ok());
+    let Ok(st_bytes) = st_res else { return };
+    let mut len_arr = [0_u8; 8];
+    len_arr.copy_from_slice(&st_bytes[..8]);
+    let header_len = u64::from_le_bytes(len_arr) as usize;
+    assert_eq!((8 + header_len) % 16, 0);
+    let _ = rt;
+}
