@@ -325,12 +325,14 @@ impl HotkeyStateMachine {
     pub fn handle_event(&mut self, event: RawTapEvent) -> Vec<HotkeyAction> {
         match event {
             RawTapEvent::TapDisabledByTimeout { timestamp_ns } => {
+                self.cmd_o_held = false;
                 vec![HotkeyAction::TapReenabled {
                     reason: TapDisableReason::Timeout,
                     timestamp_ns,
                 }]
             }
             RawTapEvent::TapDisabledByUserInput { timestamp_ns } => {
+                self.cmd_o_held = false;
                 vec![HotkeyAction::TapReenabled {
                     reason: TapDisableReason::UserInput,
                     timestamp_ns,
