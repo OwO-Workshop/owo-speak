@@ -580,9 +580,22 @@ impl PasteboardBackend for RealPasteboardBackend {
             let pboard = NSPasteboard::generalPasteboard();
             pboard.clearContents();
 
-            let item = NSPasteboardItem::new();
             let ns_text = NSString::from_str(&owned);
             let string_uti = NSString::from_str(NSPB_TYPE_STRING);
+
+            if !markers.transient && !markers.auto_generated && !markers.concealed {
+                let ok = pboard.setString_forType(&ns_text, &string_uti);
+                drop(owned);
+                if !ok {
+                    return Err(MacOsError::PlatformApi {
+                        api: "NSPasteboard::setString_forType",
+                        reason: "failed to write plain UTF-8 clipboard string".to_owned(),
+                    });
+                }
+                return Ok(pboard.changeCount());
+            }
+
+            let item = NSPasteboardItem::new();
             let ok = item.setString_forType(&ns_text, &string_uti);
             drop(owned);
             if !ok {

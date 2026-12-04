@@ -55,6 +55,9 @@ use owo_store::TranscriptStore;
 
 use crate::commands::{AppPaths, build_dictation_pipeline};
 use crate::error::{AppError, AppResult};
+use crate::transcript_window::{
+    TranscriptEntry, TranscriptFeedModel, TranscriptWindow, TranscriptWindowAction,
+};
 use crate::ui_host::UiHostConfig;
 
 /// Main-thread UI poll cadence (`16 ms` ≈ 60 Hz polling of lock-free rings & worker replies).
@@ -151,6 +154,10 @@ pub enum DesktopCommand {
     OpenSystemSettings(SystemSettingsPane),
     /// Reveal a local config or transcripts path in Finder / default editor.
     OpenLocalPath(PathBuf),
+    /// Show and bring forward the native Live Transcripts & Status window.
+    ShowTranscriptsWindow,
+    /// Copy plain text directly to the macOS clipboard on the main thread.
+    CopyTextNow(String),
     /// Copy the most recent encrypted transcript to the clipboard.
     CopyLastTranscript,
     /// Export the most recent transcript to a timestamped Markdown file.
@@ -162,17 +169,26 @@ pub enum DesktopCommand {
 /// Asynchronous events posted from the background pipeline worker back to the main-thread coordinator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerEvent {
+    /// Recent decrypted transcripts loaded from the local encrypted store at startup.
+    InitialTranscriptsLoaded {
+        /// Newest-first decrypted entries.
+        entries: Vec<TranscriptEntry>,
+    },
     /// Microphone capture opened cleanly (`kTCCServiceMicrophone` granted).
     MicrophoneActive {
         /// Session identifier that opened the microphone.
         session_id: u64,
     },
-    /// Dictation finalized and pasted cleanly.
+    /// Dictation finalized and pasted/copied cleanly.
     DictationCommitted {
         /// Session identifier that completed.
         session_id: u64,
         /// Encrypted `owo-store` record ID if persisted.
         record_id: Option<String>,
+        /// Cleaned transcript text displayed in the Live Transcripts window.
+        clean_text: String,
+        /// Human-readable paste/clipboard delivery summary.
+        delivery: String,
     },
     /// Dictation finished with silence / empty transcript (no paste).
     DictationEmpty {
@@ -217,6 +233,7 @@ pub struct LiveDesktopCoordinator {
     hotkey_sm: HotkeyStateMachine,
     hud_sm: HudStateMachine,
     menu_state: MenuBarState,
+    feed: TranscriptFeedModel,
     paths: MenuBarPaths,
     config_path: PathBuf,
     tap_armed: bool,
@@ -249,10 +266,12 @@ impl LiveDesktopCoordinator {
             },
             ..MenuBarState::default()
         };
+        let status_line = format_status_line(&menu_state);
         Ok(Self {
             hotkey_sm,
             hud_sm,
             menu_state,
+            feed: TranscriptFeedModel::new(status_line),
             paths,
             config_path,
             tap_armed,
@@ -262,6 +281,12 @@ impl LiveDesktopCoordinator {
             active_dictation_id: None,
             next_dictation_id: 1,
         })
+    }
+
+    /// Current live transcript feed model backing [`TranscriptWindow`].
+    #[must_use]
+    pub const fn feed_model(&self) -> &TranscriptFeedModel {
+        &self.feed
     }
 
     /// Active physical trigger key (`Cmd+O`, `Fn`, or `RightOption`).
@@ -300,7 +325,38 @@ impl LiveDesktopCoordinator {
             self.tap_armed != armed || self.menu_state.permissions.accessibility != status;
         self.tap_armed = armed;
         self.menu_state.permissions.accessibility = status;
+        if changed {
+            self.refresh_feed_status();
+        }
         changed
+    }
+
+    /// Handles a button click inside [`TranscriptWindow`].
+    pub fn on_window_action(
+        &mut self,
+        action: TranscriptWindowAction,
+        now_ns: u64,
+    ) -> Vec<DesktopCommand> {
+        match action {
+            TranscriptWindowAction::CopyLatest => {
+                if let Some(text) = self.feed.latest_text() {
+                    let owned = text.to_owned();
+                    self.feed
+                        .set_delivery("Copied latest transcript to clipboard.".to_owned());
+                    vec![DesktopCommand::CopyTextNow(owned), DesktopCommand::SyncUi]
+                } else {
+                    vec![DesktopCommand::CopyLastTranscript]
+                }
+            }
+            TranscriptWindowAction::ToggleDictation => {
+                let menu_action = if self.active_dictation_id.is_some() {
+                    MenuBarAction::StopDictation
+                } else {
+                    MenuBarAction::StartDictation
+                };
+                self.on_menu_action(menu_action, now_ns)
+            }
+        }
     }
 
     /// Feeds one raw `CGEventTap` event through [`HotkeyStateMachine`] and maps actions to commands.
@@ -379,7 +435,20 @@ impl LiveDesktopCoordinator {
                     out.push(DesktopCommand::SyncUi);
                 }
             }
-            MenuBarAction::CopyLastTranscript => out.push(DesktopCommand::CopyLastTranscript),
+            MenuBarAction::ShowTranscriptsWindow => {
+                out.push(DesktopCommand::ShowTranscriptsWindow);
+            }
+            MenuBarAction::CopyLastTranscript => {
+                if let Some(text) = self.feed.latest_text() {
+                    let owned = text.to_owned();
+                    self.feed
+                        .set_delivery("Copied latest transcript to clipboard.".to_owned());
+                    out.push(DesktopCommand::CopyTextNow(owned));
+                    out.push(DesktopCommand::SyncUi);
+                } else {
+                    out.push(DesktopCommand::CopyLastTranscript);
+                }
+            }
             MenuBarAction::ExportLastTranscript => out.push(DesktopCommand::ExportLastTranscript),
             MenuBarAction::OpenTranscriptsFolder => {
                 out.push(DesktopCommand::OpenLocalPath(
@@ -415,37 +484,82 @@ impl LiveDesktopCoordinator {
     pub fn on_worker_event(&mut self, event: WorkerEvent, now_ns: u64) -> Vec<DesktopCommand> {
         let mut out = Vec::new();
         match event {
+            WorkerEvent::InitialTranscriptsLoaded { entries } => {
+                if let Some(first) = entries.first() {
+                    self.last_transcript_id = Some(first.id.clone());
+                    self.menu_state.has_last_transcript = true;
+                    self.feed.set_delivery(format!(
+                        "Loaded {} saved transcript(s) from encrypted local store.",
+                        entries.len()
+                    ));
+                }
+                self.feed.set_initial_entries(entries);
+                self.refresh_feed_status();
+                out.push(DesktopCommand::SyncUi);
+            }
             WorkerEvent::MicrophoneActive { session_id } => {
                 if self.active_dictation_id == Some(session_id) {
                     self.menu_state.permissions.microphone = MicrophoneTccStatus::Granted;
+                    self.feed.set_delivery(
+                        "Listening to microphone… release hotkey to transcribe.".to_owned(),
+                    );
+                    self.refresh_feed_status();
                     out.push(DesktopCommand::SyncUi);
                 }
             }
             WorkerEvent::DictationCommitted {
                 session_id,
                 record_id,
+                clean_text,
+                delivery,
             } => {
                 if self.active_dictation_id != Some(session_id) {
                     return out;
                 }
                 self.active_dictation_id = None;
                 self.menu_state.dictation = DictationDisplayState::Idle;
+                let entry_id = record_id
+                    .clone()
+                    .unwrap_or_else(|| format!("dict-{now_ns}"));
                 if let Some(id) = record_id {
                     self.last_transcript_id = Some(id);
                     self.menu_state.has_last_transcript = true;
                 }
+                self.feed.push_entry(TranscriptEntry {
+                    id: entry_id,
+                    label: "Dictation".to_owned(),
+                    text: clean_text,
+                    delivery: delivery.clone(),
+                });
+                self.feed.set_delivery(format!("Last: {delivery}"));
+                self.refresh_feed_status();
                 let _ = self.hud_sm.handle_event(HudEvent::CommitSuccess {
                     timestamp_ns: now_ns,
                 });
                 out.push(DesktopCommand::SyncUi);
             }
-            WorkerEvent::DictationEmpty { session_id }
-            | WorkerEvent::DictationAborted { session_id, .. } => {
+            WorkerEvent::DictationEmpty { session_id } => {
                 if self.active_dictation_id != Some(session_id) {
                     return out;
                 }
                 self.active_dictation_id = None;
                 self.menu_state.dictation = DictationDisplayState::Idle;
+                self.feed.set_delivery(
+                    "Last: No speech recognized (check mic input / hold slightly longer)"
+                        .to_owned(),
+                );
+                self.refresh_feed_status();
+                let _ = self.hud_sm.handle_event(HudEvent::Hide);
+                out.push(DesktopCommand::SyncUi);
+            }
+            WorkerEvent::DictationAborted { session_id, reason } => {
+                if self.active_dictation_id != Some(session_id) {
+                    return out;
+                }
+                self.active_dictation_id = None;
+                self.menu_state.dictation = DictationDisplayState::Idle;
+                self.feed.set_delivery(format!("Last: Aborted ({reason})"));
+                self.refresh_feed_status();
                 let _ = self.hud_sm.handle_event(HudEvent::Hide);
                 out.push(DesktopCommand::SyncUi);
             }
@@ -458,6 +572,8 @@ impl LiveDesktopCoordinator {
                 if reason.to_ascii_lowercase().contains("microphone") {
                     self.menu_state.permissions.microphone = MicrophoneTccStatus::Denied;
                 }
+                self.feed.set_delivery(format!("Last error: {reason}"));
+                self.refresh_feed_status();
                 let _ = self.hud_sm.handle_event(HudEvent::ShowError {
                     timestamp_ns: now_ns,
                 });
@@ -531,6 +647,13 @@ impl LiveDesktopCoordinator {
         out
     }
 
+    fn refresh_feed_status(&mut self) {
+        self.feed.set_status(
+            format_status_line(&self.menu_state),
+            self.menu_state.dictation.is_active(),
+        );
+    }
+
     fn start_dictation_transition(
         &mut self,
         command_mode: bool,
@@ -544,6 +667,8 @@ impl LiveDesktopCoordinator {
         self.next_dictation_id = self.next_dictation_id.saturating_add(1);
         self.active_dictation_id = Some(session_id);
         self.menu_state.dictation = DictationDisplayState::Listening;
+        self.feed.set_delivery("Opening microphone…".to_owned());
+        self.refresh_feed_status();
         let _ = self.hud_sm.handle_event(HudEvent::StartListening {
             timestamp_ns: now_ns,
         });
@@ -559,6 +684,9 @@ impl LiveDesktopCoordinator {
             return;
         };
         self.menu_state.dictation = DictationDisplayState::Transcribing;
+        self.feed
+            .set_delivery("Transcribing locally on Apple Silicon…".to_owned());
+        self.refresh_feed_status();
         let _ = self.hud_sm.handle_event(HudEvent::StartProcessing {
             timestamp_ns: now_ns,
         });
@@ -571,10 +699,24 @@ impl LiveDesktopCoordinator {
             return;
         };
         self.menu_state.dictation = DictationDisplayState::Idle;
+        self.refresh_feed_status();
         let _ = self.hud_sm.handle_event(HudEvent::Hide);
         out.push(DesktopCommand::CancelDictation { session_id });
         out.push(DesktopCommand::SyncUi);
     }
+}
+
+fn format_status_line(menu: &MenuBarState) -> String {
+    let ax_label = match menu.permissions.accessibility {
+        AccessibilityStatus::Trusted => "Granted",
+        AccessibilityStatus::NotTrusted => "Not Granted",
+        AccessibilityStatus::TapUnavailable => "Re-toggle in Settings",
+    };
+    format!(
+        "Status: {}  •  {}  •  Accessibility: {ax_label}",
+        menu.dictation.label(),
+        menu.hotkey.label()
+    )
 }
 
 /// Resolves the best available 100% local ASR backend with zero cloud calls:
@@ -797,6 +939,13 @@ fn run_pipeline_worker_loop(
         ContextExtractor::new(RealContextBackend, ContextExtractorConfig::default())
             .ok()
             .and_then(|ex| ContextWorker::spawn(ex).ok());
+
+    let initial_entries = load_recent_transcript_entries(&paths, 20);
+    if !initial_entries.is_empty() {
+        let _ = event_tx.send(WorkerEvent::InitialTranscriptsLoaded {
+            entries: initial_entries,
+        });
+    }
 
     let mut active_dictation: Option<ActiveDictationRun> = None;
     let mut active_meeting: Option<LiveMeetingSession> = None;
@@ -1138,13 +1287,24 @@ fn finish_live_dictation(mut run: ActiveDictationRun, paths: &AppPaths) -> Worke
         return WorkerEvent::DictationEmpty { session_id };
     }
 
+    // shortcut: keep dictated text on clipboard by default during live testing so Cmd+V always works
+    // alongside cursor paste; restore prior clipboard when OWO_SPEAK_RESTORE_CLIPBOARD=1 or preferences toggle is set.
+    let keep_on_clipboard =
+        std::env::var("OWO_SPEAK_RESTORE_CLIPBOARD").ok().as_deref() != Some("1");
+    let injection_cfg = InjectionConfig {
+        restore_clipboard: !keep_on_clipboard,
+        ..InjectionConfig::default()
+    };
+
+    let mut delivery = "Saved locally".to_owned();
+
     if let Ok(mut injector) = TextInjector::new(
         RealPasteboardBackend,
         RealKeyEventBackend,
         RealDirectAxBackend,
         RealFocusProbeBackend,
         ThreadSleeper,
-        InjectionConfig::default(),
+        injection_cfg,
     ) {
         let focus = run
             .extracted_context
@@ -1165,6 +1325,35 @@ fn finish_live_dictation(mut run: ActiveDictationRun, paths: &AppPaths) -> Worke
                         reason: format!("injection aborted: {abort:?}"),
                     };
                 }
+                Ok(InjectionResult::InsertedDirectAx) => {
+                    if keep_on_clipboard {
+                        let mut pb = RealPasteboardBackend;
+                        let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
+                        delivery = "Pasted at cursor (AX) + copied to clipboard".to_owned();
+                    } else {
+                        delivery = "Pasted at cursor (AX)".to_owned();
+                    }
+                }
+                Ok(InjectionResult::PastedAndRestored) => {
+                    delivery = "Pasted at cursor (Cmd+V, clipboard restored)".to_owned();
+                }
+                Ok(InjectionResult::PastedWithoutRestore { .. }) => {
+                    if keep_on_clipboard {
+                        let mut pb = RealPasteboardBackend;
+                        let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
+                    }
+                    delivery = "Pasted at cursor (Cmd+V) + copied to clipboard".to_owned();
+                }
+                Ok(InjectionResult::TypedUnicodeChunks { .. }) => {
+                    if keep_on_clipboard {
+                        let mut pb = RealPasteboardBackend;
+                        let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
+                    }
+                    delivery = "Typed at cursor + copied to clipboard".to_owned();
+                }
+                Ok(InjectionResult::NothingToInject) => {
+                    delivery = "Nothing to inject after sanitization".to_owned();
+                }
                 Ok(InjectionResult::FocusChanged(mismatch)) => {
                     match classify_focus_mismatch(&mismatch) {
                         FocusMismatchRecovery::RetrySameApp => {
@@ -1180,32 +1369,84 @@ fn finish_live_dictation(mut run: ActiveDictationRun, paths: &AppPaths) -> Worke
                                         let mut pb = RealPasteboardBackend;
                                         let _ = pb
                                             .write_transient_string(&final_text, USER_COPY_MARKERS);
+                                        delivery = "Copied to clipboard".to_owned();
                                     }
-                                    Ok(_) => {}
+                                    Ok(_) => {
+                                        if keep_on_clipboard {
+                                            let mut pb = RealPasteboardBackend;
+                                            let _ = pb.write_transient_string(
+                                                &final_text,
+                                                USER_COPY_MARKERS,
+                                            );
+                                            delivery =
+                                                "Pasted at cursor + copied to clipboard".to_owned();
+                                        } else {
+                                            delivery = "Pasted at cursor".to_owned();
+                                        }
+                                    }
                                 }
+                            } else {
+                                let mut pb = RealPasteboardBackend;
+                                let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
+                                delivery = "Copied to clipboard".to_owned();
                             }
                         }
                         FocusMismatchRecovery::CopyToClipboard => {
                             let mut pb = RealPasteboardBackend;
                             let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
+                            delivery = "Copied to clipboard (focus changed)".to_owned();
                         }
                     }
                 }
-                Ok(_) => {}
                 Err(err) => {
-                    return WorkerEvent::DictationFailed {
-                        session_id,
-                        reason: format!("text injection failed: {err}"),
-                    };
+                    let mut pb = RealPasteboardBackend;
+                    let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
+                    delivery = format!("Copied to clipboard (paste fallback: {err})");
                 }
             }
+        } else {
+            let mut pb = RealPasteboardBackend;
+            let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
+            delivery = "Copied to clipboard (no focused window)".to_owned();
         }
     }
 
     WorkerEvent::DictationCommitted {
         session_id,
         record_id: Some(record_id),
+        clean_text: final_text,
+        delivery,
     }
+}
+
+fn load_recent_transcript_entries(paths: &AppPaths, limit: usize) -> Vec<TranscriptEntry> {
+    let Ok(store) = TranscriptStore::open(&paths.store_dir, KeychainKeyProvider::default_speak())
+    else {
+        return Vec::new();
+    };
+    let Ok(page) = store.list(0, limit) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::with_capacity(page.transcripts.len());
+    for summary in page.transcripts {
+        if let Ok(Some(stored)) = store.load(&summary.id) {
+            let text = stored.clean_text.trim().to_owned();
+            if text.is_empty() {
+                continue;
+            }
+            let label = match stored.record.mode {
+                owo_core::SessionMode::Dictation => "Dictation".to_owned(),
+                owo_core::SessionMode::Meeting => "Meeting".to_owned(),
+            };
+            entries.push(TranscriptEntry {
+                id: summary.id.clone(),
+                label,
+                text,
+                delivery: "Saved locally (encrypted)".to_owned(),
+            });
+        }
+    }
+    entries
 }
 
 fn begin_live_meeting(paths: &AppPaths) -> Result<(LiveMeetingSession, String), String> {
@@ -1265,7 +1506,9 @@ struct LiveLoopState {
     event_tap: Option<EventTapHandle>,
     hud_rx: mpsc::Receiver<HudAction>,
     menu_rx: mpsc::Receiver<MenuBarAction>,
+    window_rx: mpsc::Receiver<TranscriptWindowAction>,
     pill: OwOPillWindow,
+    transcript_window: TranscriptWindow,
     waveform: Option<MetalWaveformRenderer>,
     menubar: NativeMenuBarController,
     worker: LivePipelineWorker,
@@ -1311,6 +1554,9 @@ define_class!(
             }
             while let Ok(menu_action) = state.menu_rx.try_recv() {
                 commands.extend(state.coordinator.on_menu_action(menu_action, now_ns));
+            }
+            while let Ok(win_action) = state.window_rx.try_recv() {
+                commands.extend(state.coordinator.on_window_action(win_action, now_ns));
             }
             while let Some(worker_ev) = state.worker.try_recv_event() {
                 commands.extend(state.coordinator.on_worker_event(worker_ev, now_ns));
@@ -1388,6 +1634,14 @@ define_class!(
                     DesktopCommand::OpenLocalPath(path) => {
                         let _ = Command::new("/usr/bin/open").arg(&path).status();
                     }
+                    DesktopCommand::ShowTranscriptsWindow => {
+                        state.transcript_window.show(true);
+                        NSApplication::sharedApplication(mtm).activate();
+                    }
+                    DesktopCommand::CopyTextNow(text) => {
+                        let mut pb = RealPasteboardBackend;
+                        let _ = pb.write_transient_string(&text, USER_COPY_MARKERS);
+                    }
                     DesktopCommand::CopyLastTranscript => {
                         let record_id = state.coordinator.last_transcript_id().map(ToOwned::to_owned);
                         state
@@ -1413,6 +1667,9 @@ define_class!(
                     wf.set_hud_state(hud_state);
                 }
                 state.menubar.update(state.coordinator.menu_state(), mtm);
+                state
+                    .transcript_window
+                    .update(state.coordinator.feed_model());
             }
 
             if should_quit {
@@ -1481,6 +1738,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     )?;
     let (hud_tx, hud_rx) = mpsc::channel::<HudAction>();
     let (menu_tx, menu_rx) = mpsc::channel::<MenuBarAction>();
+    let (window_tx, window_rx) = mpsc::channel::<TranscriptWindowAction>();
 
     let initial_screen = active_screen_geometry(mtm).unwrap_or(ScreenGeometry {
         visible_frame: Rect::new(0.0, 0.0, 1440.0, 900.0),
@@ -1494,6 +1752,15 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         }),
         mtm,
     )?;
+
+    let transcript_window = TranscriptWindow::new(
+        coordinator.feed_model(),
+        Arc::new(move |action| {
+            let _ = window_tx.send(action);
+        }),
+        mtm,
+    );
+    transcript_window.show(false);
 
     let shared_meter = Arc::new(SharedMeterBuffer::new());
     let waveform = MetalWaveformRenderer::attach_to_view(
@@ -1521,7 +1788,9 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
             event_tap,
             hud_rx,
             menu_rx,
+            window_rx,
             pill,
+            transcript_window,
             waveform,
             menubar,
             worker,

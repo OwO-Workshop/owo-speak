@@ -317,6 +317,8 @@ pub enum MenuBarAction {
     StartMeeting,
     /// Stop active Meeting Mode recording.
     StopMeeting,
+    /// Open the live decrypted transcripts & status window.
+    ShowTranscriptsWindow,
     /// Explicitly copy the last transcript from the local encrypted store.
     CopyLastTranscript,
     /// Trigger explicit manual transcript export.
@@ -356,6 +358,7 @@ impl MenuBarAction {
             Self::OpenSystemSettings(SystemSettingsPane::AudioCapture) => 113,
             Self::OpenSystemSettings(SystemSettingsPane::Keyboard) => 114,
             Self::OpenPreferences => 115,
+            Self::ShowTranscriptsWindow => 116,
             Self::Quit => 199,
         }
     }
@@ -378,6 +381,7 @@ impl MenuBarAction {
             113 => Some(Self::OpenSystemSettings(SystemSettingsPane::AudioCapture)),
             114 => Some(Self::OpenSystemSettings(SystemSettingsPane::Keyboard)),
             115 => Some(Self::OpenPreferences),
+            116 => Some(Self::ShowTranscriptsWindow),
             199 => Some(Self::Quit),
             _ => None,
         }
@@ -506,6 +510,13 @@ pub fn build_menu_model(state: &MenuBarState) -> Vec<MenuBarItem> {
 
     // 3. Quick Actions + Opt-in OwO Mux Control Socket Toggle (default OFF).
     items.push(MenuBarItem::SectionHeader("Quick Actions".to_owned()));
+    items.push(MenuBarItem::Action {
+        title: "Show Live Transcripts Window".to_owned(),
+        action: MenuBarAction::ShowTranscriptsWindow,
+        enabled: true,
+        checked: None,
+        key_equivalent: "",
+    });
     items.push(MenuBarItem::Action {
         title: "Copy Last Transcript".to_owned(),
         action: MenuBarAction::CopyLastTranscript,
@@ -976,6 +987,7 @@ mod tests {
             MenuBarAction::StopDictation,
             MenuBarAction::StartMeeting,
             MenuBarAction::StopMeeting,
+            MenuBarAction::ShowTranscriptsWindow,
             MenuBarAction::CopyLastTranscript,
             MenuBarAction::ExportLastTranscript,
             MenuBarAction::OpenTranscriptsFolder,
