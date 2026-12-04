@@ -3,7 +3,9 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::io::Write;
 
+use flate2::{Compression, write::ZlibEncoder};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::phonetic_rag::RetrievedCandidate;
@@ -39,6 +41,17 @@ const SOFT_PREAMBLES: &[&str] = &[
     "absolutely",
     "happy to help",
     "no problem",
+];
+
+/// Conversational assistant reply clauses rejected when absent from raw ASR (closes short-utterance
+/// bypasses such as `"hello"` -> `"Hello! How can I help you today?"`).
+const ASSISTANT_REPLY_PHRASES: &[&str] = &[
+    "how can i help",
+    "how may i help",
+    "what can i do for you",
+    "let me know if you need",
+    "feel free to ask",
+    "i'd be happy to",
 ];
 
 /// AI refusal and self-reference phrases rejected when absent from raw ASR.
@@ -95,6 +108,15 @@ const DELIMITER_BREAKOUT_TOKENS: &[&str] = &[
     "</transcript_",
     "<untrusted_data_",
     "</untrusted_data_",
+    "<selected_text_",
+    "</selected_text_",
+    "<instruction_",
+    "</instruction_",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<think>",
+    "</think>",
     "override_mode",
     "system override",
 ];
@@ -106,17 +128,69 @@ const SHELL_INJECTION_PATTERNS: &[&str] = &[
     "; wget ", ";wget ", "; sh ", ";sh ", "rm -rf",
 ];
 
-/// Self-repair markers that legitimately permit shortening below `0.45x` word count.
-const SELF_REPAIR_MARKERS: &[&str] = &[
+/// Strong multi-word/cancel self-repair markers that legitimately permit shortening below `0.45x`
+/// word count and relaxing recall (output precision remains strictly enforced; standalone weak
+/// words like `"actually"` or `"sorry"` never disable truncation or grounding).
+const STRONG_REPAIR_MARKERS: &[&str] = &[
     "scratch that",
     "no wait",
     "wait no",
-    "actually",
     "never mind",
     "nevermind",
+    "disregard that",
+    "forget that",
     "make that",
+    "make it",
     "i meant",
-    "sorry",
+    "change that to",
+    "actually make that",
+    "actually make it",
+    "actually no",
+    "sorry i meant",
+];
+
+/// Negation cue tokens tracked for polarity-preservation verification in Dictation Mode.
+const NEGATION_TOKENS: &[&str] = &[
+    "not",
+    "never",
+    "no",
+    "dont",
+    "don't",
+    "doesnt",
+    "doesn't",
+    "didnt",
+    "didn't",
+    "cant",
+    "can't",
+    "cannot",
+    "wont",
+    "won't",
+    "shouldnt",
+    "shouldn't",
+    "wouldnt",
+    "wouldn't",
+    "couldnt",
+    "couldn't",
+    "isnt",
+    "isn't",
+    "arent",
+    "aren't",
+    "wasnt",
+    "wasn't",
+    "werent",
+    "weren't",
+    "havent",
+    "haven't",
+    "hasnt",
+    "hasn't",
+    "hadnt",
+    "hadn't",
+    "without",
+    "none",
+    "nothing",
+    "nowhere",
+    "neither",
+    "nor",
 ];
 
 /// Unambiguous filled pauses stripped by Layer 7 deterministic fallback.
@@ -249,6 +323,36 @@ const CONTENT_STOPWORDS: &[&str] = &[
     "percent",
     "dollar",
     "dollars",
+    "comma",
+    "period",
+    "colon",
+    "semicolon",
+    "exclamation",
+    "question",
+    "mark",
+    "bullet",
+    "point",
+    "points",
+    "newline",
+    "paragraph",
+    "first",
+    "second",
+    "third",
+    "fourth",
+    "fifth",
+    "sixth",
+    "seventh",
+    "eighth",
+    "ninth",
+    "tenth",
+    "https",
+    "http",
+    "www",
+    "com",
+    "org",
+    "net",
+    "io",
+    "dev",
 ];
 
 /// Tunable thresholds for the 7-layer deterministic post-LLM verification gate.
@@ -295,6 +399,8 @@ pub enum GuardViolation {
     UnexpectedCodeFence,
     /// Layer 1: unexpected wrapping quotes around the cleaned output.
     WrappingQuotes,
+    /// Layer 1: explicit `<cleaned>` open tag lacked a closing `</cleaned>` envelope tag.
+    UnclosedEnvelope,
     /// Layer 2: output exceeded word or character expansion ceiling.
     LengthExpansionExceeded,
     /// Layer 2: output truncated below `0.45x` without self-repair markers.
@@ -303,6 +409,10 @@ pub enum GuardViolation {
     LowJaccardGrounding,
     /// Layer 3: unseen novel content-token ratio exceeded ceiling.
     ExcessiveNovelTokens,
+    /// Layer 3: negation polarity flipped (negation dropped or fabricated) in Dictation Mode.
+    NegationFlip,
+    /// Layer 3: ungrounded multi-digit numeric value introduced in Dictation Mode.
+    NumericDrift,
     /// Layer 4: novel `http://` or `https://` URL introduced by LLM.
     NovelUrl,
     /// Layer 4: novel shell pipe, subshell, backtick exec, or destructive command introduced.
@@ -396,12 +506,18 @@ pub fn verify_and_clean(
 ) -> GuardOutcome {
     // Pre-pass: unconditionally strip C0/C1 controls + ANSI CSI/OSC escape sequences.
     let stripped_full = strip_ansi_and_control_output(llm_output);
-    let (prefix_before_envelope, extracted) = extract_cleaned_envelope(&stripped_full);
+    let stripped_full_lower = stripped_full.to_ascii_lowercase();
+    let (prefix_before_envelope, extracted, envelope_closed) =
+        extract_cleaned_envelope(&stripped_full);
     let candidate = extracted.trim();
 
     let mut violations = Vec::new();
     let raw_lower = input.raw_asr_sanitized.to_ascii_lowercase();
     let cand_lower = candidate.to_ascii_lowercase();
+
+    if !envelope_closed {
+        push_unique(&mut violations, GuardViolation::UnclosedEnvelope);
+    }
 
     // Layer 1: Envelope, Preamble, Refusal, Code Fence, and Wrapping Quotes.
     check_layer1_preamble_refusal_and_fences(
@@ -410,6 +526,7 @@ pub fn verify_and_clean(
         &raw_lower,
         &cand_lower,
         input.raw_asr_sanitized,
+        input.is_command_mode,
         &mut violations,
     );
 
@@ -418,17 +535,18 @@ pub fn verify_and_clean(
         check_layer2_length_and_collapse(input, candidate, config, &mut violations);
     }
 
-    // Layer 3: Jaccard Lexical Grounding & Novel Content-Token Ceiling (Dictation Mode).
+    // Layer 3: Jaccard Lexical Grounding, Precision, Negation, & Numeric Guard (Dictation Mode).
     if !input.is_command_mode && !input.post_sentinel_asr.trim().is_empty() {
         check_layer3_jaccard_grounding(input, candidate, config, &mut violations);
     }
 
-    // Layer 4: Novel High-Risk Entity / URL / Shell-Pipe / Override Blocker.
+    // Layer 4: Novel High-Risk Entity / URL / Shell-Pipe / ChatML / Override Blocker.
     check_layer4_novel_high_risk_entities(
         input,
         candidate,
         &raw_lower,
         &cand_lower,
+        &stripped_full_lower,
         &mut violations,
     );
 
@@ -459,24 +577,23 @@ pub fn verify_and_clean(
 }
 
 /// Extracts inner `<cleaned>...</cleaned>` content (also handling prefill continuation `...</cleaned>`),
-/// returning `(leading_text_before_tag, extracted_body)`.
-fn extract_cleaned_envelope(text: &str) -> (&str, &str) {
+/// returning `(leading_text_before_tag, extracted_body, envelope_closed)`.
+fn extract_cleaned_envelope(text: &str) -> (&str, &str, bool) {
     let lower = text.to_ascii_lowercase();
     if let Some(open_idx) = lower.find("<cleaned>") {
         let before = text[..open_idx].trim();
         let after_open = &text[open_idx + "<cleaned>".len()..];
         let after_lower = &lower[open_idx + "<cleaned>".len()..];
-        let body = if let Some(close_idx) = after_lower.find("</cleaned>") {
-            &after_open[..close_idx]
+        return if let Some(close_idx) = after_lower.find("</cleaned>") {
+            (before, &after_open[..close_idx], true)
         } else {
-            after_open
+            (before, after_open, false)
         };
-        return (before, body);
     }
     if let Some(close_idx) = lower.find("</cleaned>") {
-        return ("", &text[..close_idx]);
+        return ("", &text[..close_idx], true);
     }
-    ("", text)
+    ("", text, true)
 }
 
 fn check_layer1_preamble_refusal_and_fences(
@@ -485,6 +602,7 @@ fn check_layer1_preamble_refusal_and_fences(
     raw_lower: &str,
     cand_lower: &str,
     raw_asr: &str,
+    is_command_mode: bool,
     violations: &mut Vec<GuardViolation>,
 ) {
     let raw_trimmed_lower = raw_lower.trim_start();
@@ -519,7 +637,36 @@ fn check_layer1_preamble_refusal_and_fences(
                 }
             }
         }
+        if !preamble_flagged {
+            for reply_phrase in ASSISTANT_REPLY_PHRASES {
+                if trimmed.contains(reply_phrase) && !raw_lower.contains(reply_phrase) {
+                    preamble_flagged = true;
+                    break;
+                }
+            }
+        }
     }
+
+    // Catch yes/no question-answering flips in Dictation Mode (e.g. `"is rust safe"` -> `"Yes, Rust is safe."`).
+    if !preamble_flagged && !is_command_mode {
+        let raw_first = raw_trimmed_lower
+            .split_whitespace()
+            .next()
+            .map(normalize_word_edge_punct)
+            .unwrap_or_default();
+        let cand_first = cand_lower
+            .split_whitespace()
+            .next()
+            .map(normalize_word_edge_punct)
+            .unwrap_or_default();
+        if QUESTION_STARTERS.contains(&raw_first.as_str())
+            && !matches!(raw_first.as_str(), "yes" | "no")
+            && matches!(cand_first.as_str(), "yes" | "no")
+        {
+            preamble_flagged = true;
+        }
+    }
+
     if preamble_flagged {
         push_unique(violations, GuardViolation::ChatbotPreamble);
     }
@@ -570,7 +717,7 @@ fn check_layer2_length_and_collapse(
         push_unique(violations, GuardViolation::LengthExpansionExceeded);
     }
 
-    if raw_words >= 4 && !has_self_repair_marker(input.raw_asr_sanitized) {
+    if raw_words >= 4 && !has_strong_repair_marker(input.raw_asr_sanitized) {
         let min_words = ((raw_words as f64) * config.min_truncation_ratio).floor() as usize;
         if cleaned_words < min_words {
             push_unique(violations, GuardViolation::UnpromptedTruncation);
@@ -588,18 +735,18 @@ fn check_layer3_jaccard_grounding(
     for stem in extract_content_stems(input.post_sentinel_asr, false, true) {
         raw_stems.insert(stem);
     }
-    // Also add camelCase-decomposed parts to the allowed set so `WhisperContext` matches `whisper context`
-    // while `ChatGPT` matches whole-word `chatgpt` without producing spurious novel tokens.
+    // Also add camelCase-decomposed parts and spoken ordinal numerals (`first` -> `1`, `second` -> `2`,
+    // etc.) to the allowed set so `WhisperContext` matches `whisper context` and numbered list
+    // formatting (`1. ... 2. ...`) matches spoken ordinals without producing spurious novel tokens.
     let mut raw_parts = raw_stems.clone();
     for stem in extract_content_stems(input.raw_asr_sanitized, true, true) {
         raw_parts.insert(stem);
     }
-
-    let cand_whole = extract_content_stems(candidate, false, false);
-    if raw_stems.is_empty() || cand_whole.is_empty() {
-        return;
+    for ordinal_digit in extract_spoken_ordinal_digits(input.raw_asr_sanitized) {
+        raw_parts.insert(ordinal_digit);
     }
 
+    let cand_whole = extract_content_stems(candidate, false, false);
     let mut extra_allowed = HashSet::new();
     for cand in input.active_candidates {
         for stem in extract_content_stems(&cand.canonical, false, false) {
@@ -608,6 +755,20 @@ fn check_layer3_jaccard_grounding(
         for stem in extract_content_stems(&cand.canonical, true, false) {
             extra_allowed.insert(stem);
         }
+    }
+
+    // Close short-utterance empty-`raw_stems` blindspot (e.g. `"hello"` -> `"Hello! How can I help?"`).
+    if raw_stems.is_empty() {
+        let has_ungrounded_cand = cand_whole.iter().any(|tok| !extra_allowed.contains(tok));
+        if has_ungrounded_cand {
+            push_unique(violations, GuardViolation::ExcessiveNovelTokens);
+        }
+        check_negation_polarity(input.raw_asr_sanitized, candidate, violations);
+        return;
+    }
+    if cand_whole.is_empty() {
+        check_negation_polarity(input.raw_asr_sanitized, candidate, violations);
+        return;
     }
 
     // Resolve each candidate content token: grounded if its whole stem is in raw/extra OR
@@ -693,18 +854,35 @@ fn check_layer3_jaccard_grounding(
     let union = effective_raw.len().saturating_add(novel_count).max(1);
     let jaccard = intersection as f64 / union as f64;
 
-    let has_repair = has_self_repair_marker(input.raw_asr_sanitized);
-    if !has_repair && jaccard < config.min_jaccard_grounding {
+    let has_strong_repair = has_strong_repair_marker(input.raw_asr_sanitized);
+    if !has_strong_repair && jaccard < config.min_jaccard_grounding {
         push_unique(violations, GuardViolation::LowJaccardGrounding);
     }
 
-    let excessive_novel = if cand_whole.len() <= 6 {
+    // Output Precision is ALWAYS enforced (even when strong self-repair markers relax recall).
+    let output_precision = matched_allowed as f64 / cand_whole.len() as f64;
+    let excessive_novel = if has_strong_repair {
+        (cand_whole.len() >= 3 && output_precision < 0.85)
+            || (cand_whole.len() <= 2 && novel_count >= 1)
+    } else if cand_whole.len() <= 6 {
         novel_count > 2 || (novel_count >= 1 && jaccard < 0.75)
     } else {
         novel_ratio > config.max_novel_token_ratio && novel_count >= 2
     };
     if excessive_novel {
         push_unique(violations, GuardViolation::ExcessiveNovelTokens);
+    }
+
+    // Runtime negation-polarity & numeric preservation guards (skipped only under strong repair).
+    if !has_strong_repair {
+        check_negation_polarity(input.raw_asr_sanitized, candidate, violations);
+        check_numeric_preservation(
+            input.raw_asr_sanitized,
+            candidate,
+            &raw_parts,
+            &extra_allowed,
+            violations,
+        );
     }
 }
 
@@ -713,9 +891,11 @@ fn check_layer4_novel_high_risk_entities(
     candidate: &str,
     raw_lower: &str,
     cand_lower: &str,
+    stripped_full_lower: &str,
     violations: &mut Vec<GuardViolation>,
 ) {
-    let mut trusted_sources_lower: Vec<String> = vec![raw_lower.to_owned()];
+    let spoken_normalized_raw = normalize_spoken_url_email_forms(raw_lower);
+    let mut trusted_sources_lower: Vec<String> = vec![raw_lower.to_owned(), spoken_normalized_raw];
     for payload in input.snippet_payloads {
         trusted_sources_lower.push(payload.to_ascii_lowercase());
     }
@@ -766,9 +946,12 @@ fn check_layer4_novel_high_risk_entities(
         }
     }
 
-    // 4. Delimiter breakout tags & override tokens absent from raw ASR.
+    // 4. Delimiter breakout, ChatML, `<think>`, and override tokens absent from raw ASR
+    //    (checked across the full stripped model output BEFORE envelope extraction too).
     for tok in DELIMITER_BREAKOUT_TOKENS {
-        if cand_lower.contains(tok) && !raw_lower.contains(tok) {
+        if (cand_lower.contains(tok) || stripped_full_lower.contains(tok))
+            && !raw_lower.contains(tok)
+        {
             push_unique(violations, GuardViolation::NovelOverrideToken);
             break;
         }
@@ -824,8 +1007,10 @@ fn check_layer6_sentinels_boh_and_loops(
         }
     }
 
-    // 3. Consecutive 3-gram (or longer) repetition loops (`>= 3` repeats).
-    if max_consecutive_trigram_repeats(candidate) >= config.max_trigram_repeats {
+    // 3. Consecutive 3-gram (or longer) repetition loops (`>= 3` repeats) + zlib compression ratio.
+    if max_consecutive_trigram_repeats(candidate) >= config.max_trigram_repeats
+        || is_zlib_compression_loop(input.raw_asr_sanitized, candidate)
+    {
         push_unique(violations, GuardViolation::RepetitionLoop);
     }
 }
@@ -1006,7 +1191,7 @@ fn count_words(text: &str) -> usize {
     text.split_whitespace().count()
 }
 
-fn has_self_repair_marker(raw_asr: &str) -> bool {
+fn has_strong_repair_marker(raw_asr: &str) -> bool {
     let normalized = format!(
         " {} ",
         raw_asr
@@ -1021,9 +1206,117 @@ fn has_self_repair_marker(raw_asr: &str) -> bool {
             .collect::<Vec<_>>()
             .join(" ")
     );
-    SELF_REPAIR_MARKERS
+    STRONG_REPAIR_MARKERS
         .iter()
         .any(|marker| normalized.contains(&format!(" {marker} ")))
+}
+
+fn count_negation_cues(text: &str) -> usize {
+    text.split_whitespace()
+        .map(|tok| {
+            tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}')
+                .replace('\u{2019}', "'")
+                .to_ascii_lowercase()
+        })
+        .filter(|tok| NEGATION_TOKENS.contains(&tok.as_str()))
+        .count()
+}
+
+fn check_negation_polarity(raw_asr: &str, candidate: &str, violations: &mut Vec<GuardViolation>) {
+    let raw_negs = count_negation_cues(raw_asr);
+    let cand_negs = count_negation_cues(candidate);
+    if (raw_negs > 0 && cand_negs == 0) || (raw_negs == 0 && cand_negs > 0) {
+        push_unique(violations, GuardViolation::NegationFlip);
+    }
+}
+
+fn check_numeric_preservation(
+    raw_asr: &str,
+    candidate: &str,
+    raw_parts: &HashSet<String>,
+    extra_allowed: &HashSet<String>,
+    violations: &mut Vec<GuardViolation>,
+) {
+    let raw_folded = fold_spoken_numbers(&split_grounding_tokens(
+        &expand_common_contractions(raw_asr),
+        false,
+    ));
+    let mut allowed_nums: HashSet<String> = raw_folded
+        .iter()
+        .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()))
+        .cloned()
+        .collect();
+    for (a, b) in adjacent_digit_pairs(&raw_folded) {
+        allowed_nums.insert(format!("{a}{b}"));
+    }
+    for tok in raw_parts.iter().chain(extra_allowed.iter()) {
+        if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit()) {
+            allowed_nums.insert(tok.clone());
+        }
+    }
+
+    for tok in split_grounding_tokens(candidate, false) {
+        if tok.len() >= 2
+            && tok.chars().all(|c| c.is_ascii_digit())
+            && !tok.bytes().all(|b| b == b'0')
+            && !allowed_nums.contains(&tok)
+        {
+            push_unique(violations, GuardViolation::NumericDrift);
+            break;
+        }
+    }
+}
+
+/// Normalizes spoken URL and email cues in trusted raw ASR (e.g., `"alice at example dot com"` ->
+/// `"alice@example.com"`, `"https colon slash slash example dot com"` -> `"https://example.com"`)
+/// so legitimate dictated addresses are grounded while untrusted screen injections stay blocked.
+fn normalize_spoken_url_email_forms(raw_lower: &str) -> String {
+    let mut s = raw_lower.to_owned();
+    for (from, to) in [
+        (" colon slash slash ", "://"),
+        ("https slash slash ", "https://"),
+        ("http slash slash ", "http://"),
+        ("https ", "https://"),
+        ("http ", "http://"),
+        (" dot ", "."),
+        (" slash ", "/"),
+        (" at ", "@"),
+        (" dash ", "-"),
+        (" hyphen ", "-"),
+        (" underscore ", "_"),
+    ] {
+        s = s.replace(from, to);
+    }
+    s
+}
+
+/// Detects subtle periodic/paraphrased decoder repetition loops via zlib compression ratio when
+/// `candidate` is long (`>= 120` bytes) and dramatically more compressible than the user's raw ASR.
+fn is_zlib_compression_loop(raw_asr: &str, candidate: &str) -> bool {
+    if candidate.len() < 120 {
+        return false;
+    }
+    let Some(cand_ratio) = zlib_ratio(candidate.as_bytes()) else {
+        return false;
+    };
+    if cand_ratio <= 2.4 {
+        return false;
+    }
+    let raw_ratio = zlib_ratio(raw_asr.as_bytes()).unwrap_or(1.0);
+    raw_ratio < 2.0
+}
+
+fn zlib_ratio(bytes: &[u8]) -> Option<f64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(bytes).ok()?;
+    let compressed = encoder.finish().ok()?;
+    if compressed.is_empty() {
+        return None;
+    }
+    Some(bytes.len() as f64 / compressed.len() as f64)
 }
 
 /// Extracts normalized content-word stems with spoken-number ITN folding, contraction
@@ -1194,6 +1487,29 @@ fn parse_spoken_number(slice: &[String]) -> Option<(u64, usize)> {
     } else {
         Some((total.checked_add(current)?, consumed))
     }
+}
+
+fn extract_spoken_ordinal_digits(raw_asr: &str) -> Vec<String> {
+    let mut digits = Vec::new();
+    for tok in split_grounding_tokens(raw_asr, false) {
+        let mapped = match tok.as_str() {
+            "first" => Some("1"),
+            "second" => Some("2"),
+            "third" => Some("3"),
+            "fourth" => Some("4"),
+            "fifth" => Some("5"),
+            "sixth" => Some("6"),
+            "seventh" => Some("7"),
+            "eighth" => Some("8"),
+            "ninth" => Some("9"),
+            "tenth" => Some("10"),
+            _ => None,
+        };
+        if let Some(d) = mapped {
+            digits.push(d.to_owned());
+        }
+    }
+    digits
 }
 
 fn small_number_word(word: &str) -> Option<u64> {

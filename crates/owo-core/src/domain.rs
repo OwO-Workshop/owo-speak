@@ -1,5 +1,6 @@
 //! Canonical domain types for OwO Speak (`GLOSSARY.md`).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -48,6 +49,8 @@ pub const MAX_VAD_PAUSE_MS: u32 = 5_000;
 /// Default VAD inter-clause pause threshold in milliseconds (300 ms balances latency and clause quality).
 pub const DEFAULT_VAD_PAUSE_MS: u32 = 300;
 
+/// Maximum number of per-app style override entries permitted in `[style]` (`64`).
+pub const MAX_STYLE_OVERRIDES: usize = 64;
 /// Highest ASCII C0 control byte (`0x00..=0x1F`) rejected in paths and identifiers.
 pub(crate) const ASCII_CONTROL_MAX: u8 = 0x1F;
 /// ASCII DEL byte (`0x7F`) rejected in paths and identifiers.
@@ -114,6 +117,75 @@ impl Default for HotkeyBinding {
     }
 }
 
+/// Cleanup aggressiveness level controlling how much the local pipeline edits spoken text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupLevel {
+    /// Preserve spoken words verbatim (only control-char hygiene and snippet hydration).
+    Verbatim,
+    /// Light polish: remove filled pauses and stutters, fix casing and terminal punctuation.
+    Light,
+    /// Full Wispr-class cleanup (default): disfluencies, self-repairs, ITN, lists, and tone.
+    #[default]
+    Medium,
+}
+
+/// Local cleanup backend selector (strictly zero-network, on-device).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupProvider {
+    /// Automatically use local `owo-qwen3-metal` when weights exist, falling back to deterministic.
+    #[default]
+    Auto,
+    /// Require local Apple Silicon Metal `Qwen3-0.6B`/`1.7B` weights.
+    LocalQwen3,
+    /// Use the zero-weight deterministic offline cleaner without loading LLM weights.
+    Deterministic,
+}
+
+/// Stylistic tone preset applied to prose profiles and per-app overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StylePreset {
+    /// Full capitalization, complete punctuation, and structured paragraphs.
+    Formal,
+    /// Balanced natural punctuation and contractions (default).
+    #[default]
+    Casual,
+    /// Relaxed chat tone with minimal trailing punctuation and lowercase start on short lines.
+    VeryCasual,
+    /// Energetic conversational tone permitting exclamation marks where natural.
+    Excited,
+}
+
+/// Context-aware style presets and per-application overrides (`[style]` in `speak.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StyleSettings {
+    /// Fallback style preset when no specific category or app override matches.
+    pub default_preset: StylePreset,
+    /// Style preset for personal messaging apps (Messages, Discord, Telegram, WhatsApp).
+    pub personal_chat: StylePreset,
+    /// Style preset for work chat apps (Slack, Teams).
+    pub work_chat: StylePreset,
+    /// Style preset for email clients and webmail compose surfaces.
+    pub email: StylePreset,
+    /// Explicit bundle-ID -> [`StylePreset`] overrides (at most `MAX_STYLE_OVERRIDES` entries).
+    pub per_app_overrides: BTreeMap<String, StylePreset>,
+}
+
+impl Default for StyleSettings {
+    fn default() -> Self {
+        Self {
+            default_preset: StylePreset::Casual,
+            personal_chat: StylePreset::Casual,
+            work_chat: StylePreset::Casual,
+            email: StylePreset::Formal,
+            per_app_overrides: BTreeMap::new(),
+        }
+    }
+}
+
 /// Dictation Mode runtime settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -126,6 +198,12 @@ pub struct DictationSettings {
     pub vad_pause_ms: u32,
     /// Whether local Metal LLM cleanup runs after ASR.
     pub enable_llm_cleanup: bool,
+    /// Cleanup aggressiveness level (`verbatim`, `light`, `medium`).
+    pub cleanup_level: CleanupLevel,
+    /// Local cleanup backend selector (`auto`, `local_qwen3`, `deterministic`).
+    pub cleanup_provider: CleanupProvider,
+    /// Whether completed pause clauses are formatted progressively on the fly while dictating.
+    pub progressive_pause_cleanup: bool,
 }
 
 impl Default for DictationSettings {
@@ -135,6 +213,9 @@ impl Default for DictationSettings {
             pre_roll_ms: DEFAULT_PRE_ROLL_MS,
             vad_pause_ms: DEFAULT_VAD_PAUSE_MS,
             enable_llm_cleanup: true,
+            cleanup_level: CleanupLevel::Medium,
+            cleanup_provider: CleanupProvider::Auto,
+            progressive_pause_cleanup: true,
         }
     }
 }
@@ -216,6 +297,8 @@ pub struct SpeakConfig {
     pub hotkeys: HotkeyBinding,
     /// Local ASR and cleanup LLM model IDs.
     pub models: ModelSelection,
+    /// Context-aware style presets and per-application overrides.
+    pub style: StyleSettings,
     /// Optional absolute directory override for the encrypted Transcript Store (never `/tmp`).
     pub transcript_store_dir: Option<PathBuf>,
     /// Opt-in flag enabling the read-only `control.sock` query socket for OwO Mux (fail-closed `false`).
@@ -321,6 +404,24 @@ impl SpeakConfig {
 
         if let Some(dir) = &self.transcript_store_dir {
             validate_config_dir_override("transcript_store_dir", dir)?;
+        }
+
+        if self.style.per_app_overrides.len() > MAX_STYLE_OVERRIDES {
+            return Err(OwoError::ConfigValidation {
+                field: "style.per_app_overrides",
+                reason: format!(
+                    "override count {} exceeds maximum {MAX_STYLE_OVERRIDES}",
+                    self.style.per_app_overrides.len()
+                ),
+            });
+        }
+        for bundle_id in self.style.per_app_overrides.keys() {
+            validate_config_ident(
+                "style.per_app_overrides",
+                bundle_id,
+                MAX_APP_IDENTIFIER_CHARS,
+                true,
+            )?;
         }
 
         Ok(())

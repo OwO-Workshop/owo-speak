@@ -15,7 +15,7 @@ use crate::phonetic_rag::{
 };
 use crate::profiles::{AppProfile, ProfileSignals, apply_post_rules, classify_from_context};
 use crate::prompt::{
-    OsRandomSource, PromptBundle, RandomSource, SpotlightingConfig, build_prompt_bundle,
+    OsRandomSource, PromptBundle, RandomSource, SpotlightingConfig, build_prompt_bundle_with_mode,
     strip_invisible_and_control,
 };
 use crate::snippets::{Clock, SnippetEngine, SnippetHydrationTable, SnippetPrePass, SystemClock};
@@ -293,13 +293,14 @@ impl DictationPipeline {
         }
 
         // 5. Assemble KV-cache-preserving, spotlighted prompt bundle.
-        let prompt = build_prompt_bundle(
+        let prompt = build_prompt_bundle_with_mode(
             post_sentinel_asr.as_str(),
             ctx,
             profile,
             &phonetic,
             self.config.spotlighting,
             self.rng.as_ref(),
+            is_command_mode,
         )?;
 
         Ok(PreparedTurn::NeedsLlm(Box::new(LlmTurn {

@@ -39,8 +39,9 @@ pub use pipeline::{
 pub use profiles::{AppProfile, ProfileSignals, apply_post_rules, classify_profile};
 pub use prompt::{
     ASSISTANT_PREFILL, MAX_UNTRUSTED_CONTEXT_CHARS, OsRandomSource, PromptBundle, RandomSource,
-    STATIC_SYSTEM_PROMPT, SpotlightingConfig, build_prompt_bundle, cap_untrusted_context,
-    sanitize_dictionary_term, strip_ansi_and_control_output, strip_invisible_and_control,
+    STATIC_SYSTEM_PROMPT, SpotlightingConfig, build_prompt_bundle, build_prompt_bundle_with_mode,
+    cap_untrusted_context, sanitize_dictionary_term, strip_ansi_and_control_output,
+    strip_chatml_and_think_tokens, strip_invisible_and_control,
 };
 pub use snippets::{
     Clock, FixedClock, SnippetEngine, SnippetHydrationTable, SnippetPrePass, SystemClock,
