@@ -1,0 +1,363 @@
+//! Dedicated-thread `CGEventTap` (`kCGEventTapOptionDefault`, Accessibility TCC only),
+//! lock-free `rtrb` event channel, auto-recovery on `TapDisabledByTimeout` /
+//! `TapDisabledByUserInput`, dead-tap detection, and `AppleFnUsageType` conflict reader.
+
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+
+use objc2_application_services::AXIsProcessTrusted;
+use objc2_core_foundation::{
+    CFMachPort, CFNumber, CFPreferencesCopyAppValue, CFRetained, CFRunLoop, CFString,
+    kCFRunLoopCommonModes,
+};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+    CGEventTapProxy, CGEventType,
+};
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::error::{AccessibilityStatus, FnConflictStatus, MacOsError, MacOsResult};
+use crate::hotkey::{
+    CG_EVENT_TAP_DISABLED_BY_TIMEOUT, CG_EVENT_TAP_DISABLED_BY_USER_INPUT, KVK_ESCAPE,
+    ModifierFlags, RawTapEvent, TriggerKey,
+};
+use crate::security::parse_apple_fn_usage_type;
+
+/// Capacity of the wait-free SPSC ring buffer between the `CGEventTap` callback and consumer.
+pub const EVENT_TAP_RING_CAPACITY: usize = 1024;
+/// macOS preference domain holding `AppleFnUsageType`.
+const HITOOLBOX_DOMAIN: &str = "com.apple.HIToolbox";
+/// macOS preference key configuring the hardware `Fn`/Globe key action.
+const APPLE_FN_USAGE_TYPE_KEY: &str = "AppleFnUsageType";
+
+/// Counters tracked atomically inside the non-blocking `CGEventTap` callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EventTapStats {
+    /// Number of times `kCGEventTapDisabledByTimeout` (`0xFFFFFFFE`) triggered auto-reenable.
+    pub timeout_recoveries: u64,
+    /// Number of times `kCGEventTapDisabledByUserInput` (`0xFFFFFFFF`) triggered auto-reenable.
+    pub user_input_recoveries: u64,
+    /// Number of events dropped because the bounded `rtrb` ring buffer was full.
+    pub dropped_events: u64,
+}
+
+struct SharedCounters {
+    timeout_recoveries: AtomicU64,
+    user_input_recoveries: AtomicU64,
+    dropped_events: AtomicU64,
+}
+
+impl SharedCounters {
+    fn new() -> Self {
+        Self {
+            timeout_recoveries: AtomicU64::new(0),
+            user_input_recoveries: AtomicU64::new(0),
+            dropped_events: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> EventTapStats {
+        EventTapStats {
+            timeout_recoveries: self.timeout_recoveries.load(Ordering::Relaxed),
+            user_input_recoveries: self.user_input_recoveries.load(Ordering::Relaxed),
+            dropped_events: self.dropped_events.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Callback state owned by the dedicated `CFRunLoop` thread and accessed exclusively from
+/// the single-threaded `CGEventTap` callback while the run loop executes.
+struct TapCallbackContext {
+    producer: Producer<RawTapEvent>,
+    tap_port: AtomicPtr<CFMachPort>,
+    counters: Arc<SharedCounters>,
+}
+
+/// Wrapper sending a `CFRetained<CFRunLoop>` back to the owning handle strictly to invoke
+/// Apple's thread-safe `CFRunLoopStop`.
+struct SendRunLoop(CFRetained<CFRunLoop>);
+
+// SAFETY: Apple CoreFoundation explicitly documents `CFRunLoopStop` and `CFRunLoopWakeUp`
+// as thread-safe operations across threads on an owned retained `CFRunLoopRef`.
+unsafe impl Send for SendRunLoop {}
+
+/// Handle to a running dedicated-thread `CGEventTap` and its wait-free event consumer.
+pub struct EventTapHandle {
+    consumer: Consumer<RawTapEvent>,
+    counters: Arc<SharedCounters>,
+    run_loop: Option<SendRunLoop>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl EventTapHandle {
+    /// Starts a `CGEventTap` (`kCGEventTapOptionDefault` — Accessibility TCC only) on a
+    /// dedicated `"owo-macos-event-tap"` thread running its own `CFRunLoop`.
+    ///
+    /// Surfaces [`AccessibilityStatus::TapUnavailable`] when `AXIsProcessTrusted()` returns
+    /// `true` yet `CGEventTapCreate` returns `NULL` (stale TCC trust on macOS 15/26).
+    pub fn start() -> MacOsResult<Self> {
+        let (producer, consumer) = RingBuffer::<RawTapEvent>::new(EVENT_TAP_RING_CAPACITY);
+        let counters = Arc::new(SharedCounters::new());
+        let counters_for_thread = Arc::clone(&counters);
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<MacOsResult<SendRunLoop>>(1);
+
+        let join = thread::Builder::new()
+            .name("owo-macos-event-tap".to_owned())
+            .spawn(move || {
+                run_event_tap_thread(producer, counters_for_thread, ready_tx);
+            })
+            .map_err(|err| MacOsError::Worker {
+                worker: "owo-macos-event-tap",
+                reason: err.to_string(),
+            })?;
+
+        match ready_rx.recv() {
+            Ok(Ok(run_loop)) => Ok(Self {
+                consumer,
+                counters,
+                run_loop: Some(run_loop),
+                join: Some(join),
+            }),
+            Ok(Err(err)) => {
+                let _ = join.join();
+                Err(err)
+            }
+            Err(err) => {
+                let _ = join.join();
+                Err(MacOsError::Worker {
+                    worker: "owo-macos-event-tap",
+                    reason: format!("event tap startup channel closed: {err}"),
+                })
+            }
+        }
+    }
+
+    /// Pops the next [`RawTapEvent`] from the lock-free ring buffer without blocking.
+    pub fn try_recv(&mut self) -> Option<RawTapEvent> {
+        self.consumer.pop().ok()
+    }
+
+    /// Returns atomic recovery and ring-drop statistics from the tap callback.
+    pub fn stats(&self) -> EventTapStats {
+        self.counters.snapshot()
+    }
+
+    /// Stops the dedicated `CFRunLoop` thread cleanly and joins it.
+    pub fn stop(&mut self) {
+        if let Some(run_loop) = self.run_loop.take() {
+            run_loop.0.stop();
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for EventTapHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Checks current Accessibility TCC trust via `AXIsProcessTrusted()`.
+pub fn accessibility_status() -> AccessibilityStatus {
+    // SAFETY: `AXIsProcessTrusted` takes no arguments and is safe to call from any thread.
+    if unsafe { AXIsProcessTrusted() } {
+        AccessibilityStatus::Trusted
+    } else {
+        AccessibilityStatus::NotTrusted
+    }
+}
+
+/// Reads `com.apple.HIToolbox` → `AppleFnUsageType` via `CFPreferencesCopyAppValue` without
+/// ever mutating user preferences.
+pub fn read_apple_fn_usage_type() -> FnConflictStatus {
+    let key = CFString::from_static_str(APPLE_FN_USAGE_TYPE_KEY);
+    let domain = CFString::from_static_str(HITOOLBOX_DOMAIN);
+    let raw = CFPreferencesCopyAppValue(&key, &domain)
+        .and_then(|value| value.downcast_ref::<CFNumber>().and_then(CFNumber::as_i64));
+    parse_apple_fn_usage_type(raw)
+}
+
+/// Returns [`FnConflictStatus`] for `trigger` (`FnConflictStatus::None` when `RightOption` is used).
+pub fn check_fn_conflict(trigger: TriggerKey) -> FnConflictStatus {
+    match trigger {
+        TriggerKey::Fn => read_apple_fn_usage_type(),
+        TriggerKey::RightOption => FnConflictStatus::None,
+    }
+}
+
+fn run_event_tap_thread(
+    producer: Producer<RawTapEvent>,
+    counters: Arc<SharedCounters>,
+    ready_tx: mpsc::SyncSender<MacOsResult<SendRunLoop>>,
+) {
+    let mut ctx_box = Box::new(TapCallbackContext {
+        producer,
+        tap_port: AtomicPtr::new(ptr::null_mut()),
+        counters,
+    });
+    let ctx_ptr: *mut c_void = (&mut *ctx_box as *mut TapCallbackContext).cast();
+
+    let mask: CGEventMask = (1u64 << CGEventType::FlagsChanged.0)
+        | (1u64 << CGEventType::KeyDown.0)
+        | (1u64 << CGEventType::KeyUp.0);
+
+    // SAFETY: `tap_callback` matches `CGEventTapCallBack`, `ctx_ptr` points to `ctx_box` which
+    // outlives the entire `CFRunLoop::run()` lifetime and is only dropped after the run loop exits
+    // and the mach port is invalidated.
+    let maybe_tap = unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::SessionEventTap,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            mask,
+            Some(tap_callback),
+            ctx_ptr,
+        )
+    };
+
+    let Some(tap) = maybe_tap else {
+        let status = match accessibility_status() {
+            AccessibilityStatus::Trusted => AccessibilityStatus::TapUnavailable,
+            other => other,
+        };
+        let _ = ready_tx.send(Err(MacOsError::Accessibility { status }));
+        return;
+    };
+
+    let tap_raw = CFRetained::as_ptr(&tap).as_ptr();
+    ctx_box.tap_port.store(tap_raw, Ordering::Release);
+
+    let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
+        tap.invalidate();
+        let _ = ready_tx.send(Err(MacOsError::PlatformApi {
+            api: "CFMachPortCreateRunLoopSource",
+            reason: "returned null run loop source".to_owned(),
+        }));
+        return;
+    };
+
+    let Some(run_loop) = CFRunLoop::current() else {
+        tap.invalidate();
+        let _ = ready_tx.send(Err(MacOsError::PlatformApi {
+            api: "CFRunLoopGetCurrent",
+            reason: "dedicated thread has no current CFRunLoop".to_owned(),
+        }));
+        return;
+    };
+
+    // SAFETY: `kCFRunLoopCommonModes` is an immutable system CFString constant.
+    let common_modes = unsafe { kCFRunLoopCommonModes };
+    run_loop.add_source(Some(&source), common_modes);
+    CGEvent::tap_enable(&tap, true);
+
+    if ready_tx.send(Ok(SendRunLoop(run_loop.clone()))).is_err() {
+        CGEvent::tap_enable(&tap, false);
+        run_loop.remove_source(Some(&source), common_modes);
+        tap.invalidate();
+        return;
+    }
+
+    CFRunLoop::run();
+
+    // Clean teardown before dropping `ctx_box` so `tap_callback` can never fire after free.
+    CGEvent::tap_enable(&tap, false);
+    run_loop.remove_source(Some(&source), common_modes);
+    tap.invalidate();
+    ctx_box.tap_port.store(ptr::null_mut(), Ordering::Release);
+}
+
+/// Non-blocking `CGEventTap` callback: zero heap allocations, zero locks, zero UI/audio/AX calls.
+unsafe extern "C-unwind" fn tap_callback(
+    _proxy: CGEventTapProxy,
+    event_type: CGEventType,
+    event: NonNull<CGEvent>,
+    user_info: *mut c_void,
+) -> *mut CGEvent {
+    if user_info.is_null() {
+        return event.as_ptr();
+    }
+
+    // SAFETY: `user_info` is the pinned `Box<TapCallbackContext>` owned by `run_event_tap_thread`,
+    // guaranteed alive for the entire duration of `CFRunLoop::run()` and accessed exclusively on
+    // this single `CFRunLoop` thread.
+    let ctx = unsafe { &mut *(user_info.cast::<TapCallbackContext>()) };
+
+    if event_type.0 == CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type.0 == CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
+        let tap_ptr = ctx.tap_port.load(Ordering::Acquire);
+        if !tap_ptr.is_null() {
+            // SAFETY: `tap_ptr` points to the live `CFRetained<CFMachPort>` on the run-loop thread.
+            let tap_ref = unsafe { &*tap_ptr };
+            CGEvent::tap_enable(tap_ref, true);
+        }
+        let timestamp_ns = monotonic_uptime_ns();
+        let raw_event = if event_type.0 == CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+            ctx.counters
+                .timeout_recoveries
+                .fetch_add(1, Ordering::Relaxed);
+            RawTapEvent::TapDisabledByTimeout { timestamp_ns }
+        } else {
+            ctx.counters
+                .user_input_recoveries
+                .fetch_add(1, Ordering::Relaxed);
+            RawTapEvent::TapDisabledByUserInput { timestamp_ns }
+        };
+        if ctx.producer.push(raw_event).is_err() {
+            ctx.counters.dropped_events.fetch_add(1, Ordering::Relaxed);
+        }
+        return event.as_ptr();
+    }
+
+    // SAFETY: CoreGraphics passes a valid non-null `CGEvent` reference for the callback duration.
+    let event_ref = unsafe { event.as_ref() };
+    let timestamp_ns = CGEvent::timestamp(Some(event_ref));
+    let raw_keycode =
+        CGEvent::integer_value_field(Some(event_ref), CGEventField::KeyboardEventKeycode);
+    let keycode = u16::try_from(raw_keycode).unwrap_or(u16::MAX);
+    let flags = ModifierFlags::from_bits_truncate(CGEvent::flags(Some(event_ref)).0);
+
+    let maybe_event = match event_type {
+        CGEventType::FlagsChanged => Some(RawTapEvent::FlagsChanged {
+            timestamp_ns,
+            keycode,
+            flags,
+        }),
+        // Never forward arbitrary keystrokes (zero keylogging); only observe Escape for cancel.
+        CGEventType::KeyDown if keycode == KVK_ESCAPE => Some(RawTapEvent::KeyDown {
+            timestamp_ns,
+            keycode,
+            flags,
+        }),
+        CGEventType::KeyUp if keycode == KVK_ESCAPE => Some(RawTapEvent::KeyUp {
+            timestamp_ns,
+            keycode,
+            flags,
+        }),
+        _ => None,
+    };
+
+    if let Some(tap_event) = maybe_event
+        && ctx.producer.push(tap_event).is_err()
+    {
+        ctx.counters.dropped_events.fetch_add(1, Ordering::Relaxed);
+    }
+
+    event.as_ptr()
+}
+
+fn monotonic_uptime_ns() -> u64 {
+    unsafe extern "C" {
+        fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
+    }
+    // SAFETY: `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` is an async-signal-safe Darwin libSystem
+    // call returning monotonic uptime nanoseconds in the `mach_absolute_time()` domain.
+    unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) }
+}

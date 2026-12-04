@@ -1,0 +1,27 @@
+[package]
+name = "owo-macos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Apple Silicon-native macOS integration for OwO Speak: Fn/Right-Option CGEventTap hotkey state machine, screenshot-free AXUIElement context extractor, and transient NSPasteboard + layout-aware Cmd+V text injection."
+
+[lints]
+workspace = true
+
+[dependencies]
+dispatch2.workspace = true
+libc.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-application-services.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-foundation.workspace = true
+owo-core.workspace = true
+owo-dictation.workspace = true
+rtrb.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

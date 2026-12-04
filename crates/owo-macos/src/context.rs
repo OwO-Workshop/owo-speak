@@ -1,0 +1,544 @@
+//! Screenshot-free `AXUIElement` context extractor (Accessibility-only, zero Screen Recording).
+//!
+//! Executes all Accessibility IPC off the UI/hotkey thread with a strict 250 ms
+//! `AXUIElementSetMessagingTimeout` and a per-PID exponential backoff cache on
+//! `kAXErrorCannotComplete` so hung or beachballing apps never stall dictation.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+
+use owo_core::{AppContext, MAX_CONTEXT_CHARS, SensitiveText, ToneProfile};
+use thiserror::Error;
+
+use crate::error::{ContextAbort, MacOsError, MacOsResult};
+use crate::repo::{RepoContext, collect_repo_context, decode_file_url};
+use crate::security::{
+    DEFAULT_SURROUNDING_AFTER_CHARS, DEFAULT_SURROUNDING_BEFORE_CHARS, FocusSnapshot,
+    SecuritySignals, clamp_surrounding_range, evaluate_security_gate,
+    is_electron_or_chromium_bundle, is_terminal_bundle, slice_utf16_window,
+};
+
+/// Mandatory per-app Accessibility IPC timeout (`250 ms`).
+pub const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.25;
+/// Initial per-PID backoff duration after `kAXErrorCannotComplete` (`2 s`).
+pub const DEFAULT_BACKOFF_INITIAL_MS: u64 = 2_000;
+/// Maximum per-PID backoff ceiling for unresponsive apps (`30 s`).
+pub const DEFAULT_BACKOFF_MAX_MS: u64 = 30_000;
+/// Bounded queue depth for the dedicated AX background worker thread.
+const AX_WORKER_QUEUE_DEPTH: usize = 8;
+/// Redaction sentinel for sensitive fields in `Debug` output.
+const REDACTED: &str = "[REDACTED]";
+
+/// Frontmost application metadata retrieved via `NSWorkspace::frontmostApplication()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontmostApp {
+    /// Application bundle identifier (e.g. `com.apple.Notes`).
+    pub bundle_id: String,
+    /// Localized application display name.
+    pub app_name: String,
+    /// Process identifier (`pid_t`).
+    pub pid: i32,
+}
+
+/// Typed Accessibility query error returned by [`SystemContextBackend::query_ax_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum AxQueryError {
+    /// `kAXErrorCannotComplete` (`-25204`) — target app timed out or is unresponsive.
+    #[error("accessibility IPC timed out or app unresponsive (kAXErrorCannotComplete)")]
+    CannotComplete,
+    /// `kAXErrorAPIDisabled` (`-25211`) — Accessibility permission not granted.
+    #[error("accessibility API disabled (kAXErrorAPIDisabled)")]
+    ApiDisabled,
+    /// `kAXErrorAttributeUnsupported` (`-25205`) or parameterized attribute unsupported.
+    #[error("accessibility attribute unsupported")]
+    AttributeUnsupported,
+    /// Other `AXError` code from macOS ApplicationServices.
+    #[error("accessibility query returned AXError({0})")]
+    Other(i32),
+}
+
+/// Raw Accessibility snapshot returned by [`SystemContextBackend::query_ax_state`].
+///
+/// All text fields are wrapped in [`SensitiveText`] so scraped UI text never appears in logs
+/// and is zeroized on drop.
+#[derive(Default)]
+pub struct RawAxSnapshot {
+    /// Focused window title (`kAXTitleAttribute`).
+    pub window_title: Option<SensitiveText>,
+    /// Focused document URL (`kAXDocumentAttribute`, e.g. `file:///...`).
+    pub document_url: Option<String>,
+    /// Focused element Accessibility role (`kAXRoleAttribute`).
+    pub role: Option<String>,
+    /// Focused element Accessibility subrole (`kAXSubroleAttribute`).
+    pub subrole: Option<String>,
+    /// Focused element placeholder value (`kAXPlaceholderValueAttribute`).
+    pub placeholder: Option<SensitiveText>,
+    /// Currently highlighted text (`kAXSelectedTextAttribute`).
+    pub selected_text: Option<SensitiveText>,
+    /// Bounded surrounding text from `kAXStringForRangeParameterizedAttribute`.
+    pub parameterized_surrounding: Option<SensitiveText>,
+    /// Full-value fallback (`kAXValueAttribute`) populated only when parameterized query is unsupported.
+    pub full_value_fallback: Option<SensitiveText>,
+    /// Caret / selection `(location, length)` from `kAXSelectedTextRangeAttribute`.
+    pub selected_range: Option<(usize, usize)>,
+    /// Total character count from `kAXNumberOfCharactersAttribute`.
+    pub total_chars: Option<usize>,
+    /// `CFHash` identity of the focused `AXUIElement` for TOCTOU focus checks.
+    pub focused_element_hash: Option<u64>,
+    /// `CFHash` identity of the focused `kAXFocusedWindowAttribute` `AXUIElement`.
+    pub focused_window_hash: Option<u64>,
+    /// Whether `AXManualAccessibility` wake was applied on this query.
+    pub electron_wake_applied: bool,
+}
+
+impl Clone for RawAxSnapshot {
+    fn clone(&self) -> Self {
+        Self {
+            window_title: self.window_title.as_ref().map(clone_sensitive_text),
+            document_url: self.document_url.clone(),
+            role: self.role.clone(),
+            subrole: self.subrole.clone(),
+            placeholder: self.placeholder.as_ref().map(clone_sensitive_text),
+            selected_text: self.selected_text.as_ref().map(clone_sensitive_text),
+            parameterized_surrounding: self
+                .parameterized_surrounding
+                .as_ref()
+                .map(clone_sensitive_text),
+            full_value_fallback: self.full_value_fallback.as_ref().map(clone_sensitive_text),
+            selected_range: self.selected_range,
+            total_chars: self.total_chars,
+            focused_element_hash: self.focused_element_hash,
+            focused_window_hash: self.focused_window_hash,
+            electron_wake_applied: self.electron_wake_applied,
+        }
+    }
+}
+
+impl fmt::Debug for RawAxSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawAxSnapshot")
+            .field(
+                "window_title",
+                &self.window_title.as_ref().map(|_| REDACTED),
+            )
+            .field(
+                "document_url",
+                &self.document_url.as_ref().map(|_| REDACTED),
+            )
+            .field("role", &self.role)
+            .field("subrole", &self.subrole)
+            .field("placeholder", &self.placeholder.as_ref().map(|_| REDACTED))
+            .field(
+                "selected_text",
+                &self.selected_text.as_ref().map(|_| REDACTED),
+            )
+            .field(
+                "parameterized_surrounding",
+                &self.parameterized_surrounding.as_ref().map(|_| REDACTED),
+            )
+            .field(
+                "full_value_fallback",
+                &self.full_value_fallback.as_ref().map(|_| REDACTED),
+            )
+            .field("selected_range", &self.selected_range)
+            .field("total_chars", &self.total_chars)
+            .field("focused_element_hash", &self.focused_element_hash)
+            .field("focused_window_hash", &self.focused_window_hash)
+            .field("electron_wake_applied", &self.electron_wake_applied)
+            .finish()
+    }
+}
+
+/// Platform seam (`PROG-038`/`PROG-042`) abstracting macOS `NSWorkspace`, `AXUIElement`,
+/// `IsSecureEventInputEnabled`, and `libproc` shell CWD lookup.
+pub trait SystemContextBackend {
+    /// Returns macOS `IsSecureEventInputEnabled()`.
+    fn is_secure_event_input_enabled(&self) -> bool;
+
+    /// Returns the frontmost application metadata via `NSWorkspace` (zero Screen Recording TCC).
+    fn frontmost_app(&self) -> MacOsResult<FrontmostApp>;
+
+    /// Queries Accessibility attributes for `pid` with `AXUIElementSetMessagingTimeout(timeout_secs)`.
+    fn query_ax_state(
+        &mut self,
+        pid: i32,
+        wake_electron: bool,
+        timeout_secs: f32,
+    ) -> Result<RawAxSnapshot, AxQueryError>;
+
+    /// Walks child processes of `terminal_pid` via `libproc` to discover the active shell CWD.
+    fn terminal_shell_cwd(&self, terminal_pid: i32) -> MacOsResult<Option<PathBuf>>;
+}
+
+/// Configuration for [`ContextExtractor`].
+#[derive(Debug, Clone)]
+pub struct ContextExtractorConfig {
+    /// Accessibility IPC timeout in seconds (defaults to `0.25` s).
+    pub timeout_secs: f32,
+    /// Additional user-configured password-manager bundle identifiers to hard-abort on.
+    pub extra_denied_bundles: Vec<String>,
+    /// Initial per-PID backoff in milliseconds after `kAXErrorCannotComplete`.
+    pub backoff_initial_ms: u64,
+    /// Maximum per-PID backoff ceiling in milliseconds.
+    pub backoff_max_ms: u64,
+    /// Whether to collect bounded repo filenames and active-file symbols for Phonetic RAG.
+    pub collect_repo_symbols: bool,
+}
+
+impl Default for ContextExtractorConfig {
+    fn default() -> Self {
+        Self {
+            timeout_secs: AX_MESSAGING_TIMEOUT_SECS,
+            extra_denied_bundles: Vec::new(),
+            backoff_initial_ms: DEFAULT_BACKOFF_INITIAL_MS,
+            backoff_max_ms: DEFAULT_BACKOFF_MAX_MS,
+            collect_repo_symbols: true,
+        }
+    }
+}
+
+impl ContextExtractorConfig {
+    /// Validates configuration invariants up front (`PROG-075`).
+    pub fn validate(&self) -> MacOsResult<()> {
+        if !self.timeout_secs.is_finite() || self.timeout_secs <= 0.0 || self.timeout_secs > 2.0 {
+            return Err(MacOsError::InvalidConfig {
+                field: "context.timeout_secs",
+                reason: format!("value {} must be in (0.0, 2.0]", self.timeout_secs),
+            });
+        }
+        if self.backoff_initial_ms == 0 || self.backoff_max_ms < self.backoff_initial_ms {
+            return Err(MacOsError::InvalidConfig {
+                field: "context.backoff_max_ms",
+                reason: "backoff_initial_ms must be > 0 and <= backoff_max_ms".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Error returned when extracting active application context fails or is aborted for security.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ContextExtractError {
+    /// Hard fail-closed abort triggered by secure input, `AXSecureTextField`, or password manager.
+    #[error("context extraction aborted by security gate: {0:?}")]
+    Aborted(ContextAbort),
+    /// Frontmost application metadata could not be queried or failed `AppContext` validation.
+    #[error("context extraction failed: {0}")]
+    Failed(String),
+}
+
+impl From<MacOsError> for ContextExtractError {
+    fn from(err: MacOsError) -> Self {
+        Self::Failed(err.to_string())
+    }
+}
+
+/// Extracted local-only application context plus TOCTOU focus snapshot and optional repo symbols.
+pub struct ExtractedContext {
+    /// Validated `owo-core` [`AppContext`] with bounded `<= 1,024` char context fields.
+    pub app_context: AppContext,
+    /// Target identity snapshot captured at dictation start for TOCTOU injection verification.
+    pub focus_snapshot: FocusSnapshot,
+    /// Redacted/zeroizing window title when available.
+    pub window_title: Option<SensitiveText>,
+    /// Accessibility role of the focused UI element.
+    pub role: Option<String>,
+    /// Accessibility subrole of the focused UI element.
+    pub subrole: Option<String>,
+    /// Redacted/zeroizing placeholder text when available.
+    pub placeholder: Option<SensitiveText>,
+    /// Active repository filenames and de-compounded declaration symbols (if inside a git repo).
+    pub repo_context: Option<RepoContext>,
+    /// `true` when AX IPC was skipped or fell back due to per-PID `kAXErrorCannotComplete` backoff.
+    pub degraded_backoff: bool,
+}
+
+impl fmt::Debug for ExtractedContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtractedContext")
+            .field("app_context", &self.app_context)
+            .field("focus_snapshot", &self.focus_snapshot)
+            .field("window_title", &self.window_title)
+            .field("role", &self.role)
+            .field("subrole", &self.subrole)
+            .field("placeholder", &self.placeholder)
+            .field("repo_context_present", &self.repo_context.is_some())
+            .field("degraded_backoff", &self.degraded_backoff)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PidBackoff {
+    until_ms: u64,
+    next_delay_ms: u64,
+}
+
+/// Screenshot-free Accessibility context extractor with per-PID backoff and security abort gates.
+pub struct ContextExtractor<B: SystemContextBackend> {
+    backend: B,
+    config: ContextExtractorConfig,
+    backoff_by_pid: HashMap<i32, PidBackoff>,
+}
+
+impl<B: SystemContextBackend> ContextExtractor<B> {
+    /// Constructs a validated [`ContextExtractor`] wrapping `backend`.
+    pub fn new(backend: B, config: ContextExtractorConfig) -> MacOsResult<Self> {
+        config.validate()?;
+        Ok(Self {
+            backend,
+            config,
+            backoff_by_pid: HashMap::new(),
+        })
+    }
+
+    /// Returns a shared reference to the underlying backend.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Extracts local application context at monotonic timestamp `now_ms`, failing closed on
+    /// secure inputs, password fields, and password managers.
+    pub fn extract_at(&mut self, now_ms: u64) -> Result<ExtractedContext, ContextExtractError> {
+        let secure_input = self.backend.is_secure_event_input_enabled();
+        let app = self
+            .backend
+            .frontmost_app()
+            .map_err(|err| ContextExtractError::Failed(err.to_string()))?;
+
+        // Fail-closed gate BEFORE any Accessibility IPC (catches SecureEventInput & password managers).
+        let pre_signals = SecuritySignals {
+            secure_event_input_enabled: secure_input,
+            focused_subrole: None,
+            bundle_id: app.bundle_id.clone(),
+        };
+        evaluate_security_gate(&pre_signals, &self.config.extra_denied_bundles)
+            .map_err(ContextExtractError::Aborted)?;
+
+        let in_backoff = self
+            .backoff_by_pid
+            .get(&app.pid)
+            .is_some_and(|entry| now_ms < entry.until_ms);
+
+        let (ax_snapshot, degraded_backoff) = if in_backoff {
+            (RawAxSnapshot::default(), true)
+        } else {
+            let wake_electron = is_electron_or_chromium_bundle(&app.bundle_id);
+            match self
+                .backend
+                .query_ax_state(app.pid, wake_electron, self.config.timeout_secs)
+            {
+                Ok(snapshot) => {
+                    self.backoff_by_pid.remove(&app.pid);
+                    (snapshot, false)
+                }
+                Err(AxQueryError::CannotComplete) => {
+                    self.record_pid_backoff(app.pid, now_ms);
+                    (RawAxSnapshot::default(), true)
+                }
+                Err(
+                    AxQueryError::ApiDisabled
+                    | AxQueryError::AttributeUnsupported
+                    | AxQueryError::Other(_),
+                ) => (RawAxSnapshot::default(), false),
+            }
+        };
+
+        // Re-check hard security gate with the focused element's AXSubrole.
+        let post_signals = SecuritySignals {
+            secure_event_input_enabled: secure_input,
+            focused_subrole: ax_snapshot.subrole.clone(),
+            bundle_id: app.bundle_id.clone(),
+        };
+        evaluate_security_gate(&post_signals, &self.config.extra_denied_bundles)
+            .map_err(ContextExtractError::Aborted)?;
+
+        let is_terminal = is_terminal_bundle(&app.bundle_id);
+
+        // Terminal emulators never have AX text scraped (and never receive silent Cmd+C).
+        let (selected_text, surrounding_context) = if is_terminal {
+            (None, None)
+        } else {
+            let selected = ax_snapshot
+                .selected_text
+                .as_ref()
+                .map(|s| cap_chars(s.expose(), MAX_CONTEXT_CHARS))
+                .filter(|s| !s.is_empty());
+            let surrounding = extract_bounded_surrounding(&ax_snapshot).filter(|s| !s.is_empty());
+            (selected, surrounding)
+        };
+
+        let app_context = AppContext::new(
+            app.bundle_id.clone(),
+            app.app_name,
+            ToneProfile::default(),
+            selected_text,
+            surrounding_context,
+            false,
+        )
+        .map_err(|err| ContextExtractError::Failed(err.to_string()))?;
+
+        let focus_snapshot = FocusSnapshot {
+            bundle_id: app.bundle_id,
+            pid: app.pid,
+            focused_element_hash: ax_snapshot.focused_element_hash,
+            focused_window_hash: ax_snapshot.focused_window_hash,
+        };
+
+        let repo_context = if self.config.collect_repo_symbols {
+            self.extract_repo_context(is_terminal, app.pid, ax_snapshot.document_url.as_deref())
+        } else {
+            None
+        };
+
+        Ok(ExtractedContext {
+            app_context,
+            focus_snapshot,
+            window_title: ax_snapshot.window_title,
+            role: ax_snapshot.role,
+            subrole: ax_snapshot.subrole,
+            placeholder: ax_snapshot.placeholder,
+            repo_context,
+            degraded_backoff,
+        })
+    }
+
+    fn record_pid_backoff(&mut self, pid: i32, now_ms: u64) {
+        let next_delay_ms =
+            self.backoff_by_pid
+                .get(&pid)
+                .map_or(self.config.backoff_initial_ms, |prev| {
+                    // saturating_mul - clamping exponential backoff to backoff_max_ms is intended.
+                    prev.next_delay_ms
+                        .saturating_mul(2)
+                        .min(self.config.backoff_max_ms)
+                });
+        // saturating_add - clamping backoff expiry avoids overflow near u64::MAX.
+        let until_ms = now_ms.saturating_add(next_delay_ms);
+        self.backoff_by_pid.insert(
+            pid,
+            PidBackoff {
+                until_ms,
+                next_delay_ms,
+            },
+        );
+    }
+
+    fn extract_repo_context(
+        &self,
+        is_terminal: bool,
+        pid: i32,
+        document_url: Option<&str>,
+    ) -> Option<RepoContext> {
+        if is_terminal {
+            let cwd = self.backend.terminal_shell_cwd(pid).ok().flatten()?;
+            return collect_repo_context(&cwd).ok().flatten();
+        }
+        let doc_url = document_url?;
+        let path = decode_file_url(doc_url).ok()?;
+        collect_repo_context(&path).ok().flatten()
+    }
+}
+
+enum WorkerRequest {
+    Extract {
+        now_ms: u64,
+        reply: mpsc::SyncSender<Result<ExtractedContext, ContextExtractError>>,
+    },
+    Shutdown,
+}
+
+/// Dedicated background worker thread (`"owo-macos-ax-worker"`) executing Accessibility IPC
+/// off the hotkey and UI threads.
+pub struct ContextWorker {
+    tx: mpsc::SyncSender<WorkerRequest>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl ContextWorker {
+    /// Spawns a dedicated AX background worker owning `extractor`.
+    pub fn spawn<B>(mut extractor: ContextExtractor<B>) -> MacOsResult<Self>
+    where
+        B: SystemContextBackend + Send + 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel::<WorkerRequest>(AX_WORKER_QUEUE_DEPTH);
+        let join = thread::Builder::new()
+            .name("owo-macos-ax-worker".to_owned())
+            .spawn(move || {
+                while let Ok(request) = rx.recv() {
+                    match request {
+                        WorkerRequest::Extract { now_ms, reply } => {
+                            let _ = reply.send(extractor.extract_at(now_ms));
+                        }
+                        WorkerRequest::Shutdown => break,
+                    }
+                }
+            })
+            .map_err(|err| MacOsError::Worker {
+                worker: "owo-macos-ax-worker",
+                reason: err.to_string(),
+            })?;
+        Ok(Self {
+            tx,
+            join: Some(join),
+        })
+    }
+
+    /// Requests a context extraction on the background AX thread and waits for the bounded reply.
+    pub fn extract_at(&self, now_ms: u64) -> Result<ExtractedContext, ContextExtractError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(WorkerRequest::Extract {
+                now_ms,
+                reply: reply_tx,
+            })
+            .map_err(|err| ContextExtractError::Failed(format!("AX worker disconnected: {err}")))?;
+        reply_rx
+            .recv()
+            .map_err(|err| ContextExtractError::Failed(format!("AX worker reply failed: {err}")))?
+    }
+}
+
+impl Drop for ContextWorker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(WorkerRequest::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn extract_bounded_surrounding(snapshot: &RawAxSnapshot) -> Option<String> {
+    if let Some(param) = &snapshot.parameterized_surrounding {
+        return Some(cap_chars(param.expose(), MAX_CONTEXT_CHARS));
+    }
+    let full = snapshot.full_value_fallback.as_ref()?;
+    let total_u16 = snapshot
+        .total_chars
+        .unwrap_or_else(|| full.expose().encode_utf16().count());
+    let (sel_loc, sel_len) = snapshot.selected_range.unwrap_or((0, 0));
+    let range = clamp_surrounding_range(
+        sel_loc,
+        sel_len,
+        total_u16,
+        DEFAULT_SURROUNDING_BEFORE_CHARS,
+        DEFAULT_SURROUNDING_AFTER_CHARS,
+        MAX_CONTEXT_CHARS,
+    );
+    let sliced = slice_utf16_window(full.expose(), range, MAX_CONTEXT_CHARS);
+    Some(cap_chars(sliced.expose(), MAX_CONTEXT_CHARS))
+}
+
+fn cap_chars(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .take(max_chars)
+        .collect()
+}
+
+fn clone_sensitive_text(text: &SensitiveText) -> SensitiveText {
+    SensitiveText::new(text.expose().to_owned())
+}
