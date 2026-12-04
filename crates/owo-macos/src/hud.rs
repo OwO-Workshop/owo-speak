@@ -18,7 +18,7 @@ use objc2_app_kit::{
     NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior,
     NSWindowStyleMask,
 };
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::CGFloat;
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize, NSString};
 use owo_audio::meter::{HUD_BAND_COUNT, MeterConsumer, MeterFrame};
 use serde::{Deserialize, Serialize};
@@ -747,14 +747,6 @@ impl Rect {
         NSRect::new(
             NSPoint::new(self.origin.x, self.origin.y),
             NSSize::new(self.size.width, self.size.height),
-        )
-    }
-
-    /// Converts to CoreFoundation [`CGRect`].
-    pub fn to_cg_rect(self) -> CGRect {
-        CGRect::new(
-            CGPoint::new(self.origin.x, self.origin.y),
-            CGSize::new(self.size.width, self.size.height),
         )
     }
 }

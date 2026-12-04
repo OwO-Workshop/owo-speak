@@ -18,7 +18,7 @@ use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
 use objc2_app_kit::NSView;
 use objc2_core_foundation::CGSize;
-use objc2_foundation::{NSDefaultRunLoopMode, NSObject, NSObjectProtocol, NSRunLoop, NSString};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString};
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
     MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable,
@@ -333,6 +333,7 @@ struct RenderDelegateState {
     meter: Arc<SharedMeterBuffer>,
     render_state: Arc<SharedHudRenderState>,
     smoother: WaveformSmoother,
+    was_visible: bool,
     last_generation: u64,
     first_timestamp: Option<f64>,
     slot_index: usize,
@@ -379,7 +380,15 @@ impl OwOMetalDisplayLinkDelegate {
 fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayLinkUpdate) {
     let hud_state = state.render_state.state();
     if !hud_state.is_visible() {
+        if state.was_visible {
+            state.smoother.reset();
+            state.was_visible = false;
+        }
         return;
+    }
+    if !state.was_visible {
+        state.smoother.reset();
+        state.was_visible = true;
     }
 
     let drawable = update.drawable();
@@ -468,6 +477,7 @@ pub struct MetalWaveformRenderer {
     layer: Retained<CAMetalLayer>,
     display_link: Retained<CAMetalDisplayLink>,
     _delegate: Retained<OwOMetalDisplayLinkDelegate>,
+    meter: Arc<SharedMeterBuffer>,
     render_state: Arc<SharedHudRenderState>,
 }
 
@@ -567,9 +577,10 @@ impl MetalWaveformRenderer {
             command_queue,
             pipeline,
             uniform_buffer,
-            meter,
+            meter: Arc::clone(&meter),
             render_state: Arc::clone(&render_state),
             smoother: WaveformSmoother::standard(),
+            was_visible: false,
             last_generation: 0,
             first_timestamp: None,
             slot_index: 0,
@@ -588,14 +599,16 @@ impl MetalWaveformRenderer {
         let main_run_loop = NSRunLoop::mainRunLoop();
         // SAFETY: `attach_to_view` requires `MainThreadMarker`, so adding `display_link` to
         // `NSRunLoop::mainRunLoop()` runs on the main thread with a valid static mode string.
+        // Using `NSRunLoopCommonModes` keeps 120 Hz rendering smooth while menus are open.
         unsafe {
-            display_link.addToRunLoop_forMode(&main_run_loop, NSDefaultRunLoopMode);
+            display_link.addToRunLoop_forMode(&main_run_loop, NSRunLoopCommonModes);
         }
 
         Ok(Self {
             layer,
             display_link,
             _delegate: delegate,
+            meter,
             render_state,
         })
     }
@@ -603,6 +616,9 @@ impl MetalWaveformRenderer {
     /// Updates the rendered HUD state and automatically pauses/unpauses the `CAMetalDisplayLink`.
     pub fn set_hud_state(&mut self, state: HudState) {
         self.render_state.set_state(state);
+        if !state.is_visible() {
+            self.meter.clear();
+        }
         self.set_paused(!state.is_visible());
     }
 
@@ -754,8 +770,10 @@ mod tests {
         // 2. Offline xcrun metal -> .air -> .metallib check whenever MetalToolchain is installed.
         let shader_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/owo_pill.metal");
         assert!(shader_path.is_file());
-        let scratch =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/owo-pill-shader-test");
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../target/owo-pill-shader-test-{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&scratch)?;
         let xcrun_outcome = verify_shader_xcrun_compilation(&shader_path, &scratch)?;
         if matches!(
