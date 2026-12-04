@@ -1109,3 +1109,237 @@ fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_ba
 
     Ok(())
 }
+
+#[test]
+fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> TestResult {
+    use owo_app::{
+        DesktopCommand, LiveDesktopCoordinator, TranscriptFeedModel, WorkerEvent, parse_trigger_key,
+    };
+    use owo_macos::{
+        AccessibilityStatus, DEFAULT_HOLD_THRESHOLD_NS, DictationDisplayState, FnConflictStatus,
+        HotkeySummary, HudState, KVK_ANSI_O, KVK_FUNCTION, MenuBarPaths, ModifierFlags,
+        RawTapEvent, TriggerKey,
+    };
+
+    // 1. Trigger parser covers all documented aliases including plus and macOS symbol variants.
+    assert_eq!(parse_trigger_key("fn"), Some(TriggerKey::Fn));
+    assert_eq!(parse_trigger_key("Globe"), Some(TriggerKey::Fn));
+    assert_eq!(
+        parse_trigger_key("right+option"),
+        Some(TriggerKey::RightOption)
+    );
+    assert_eq!(parse_trigger_key("cmd+o"), Some(TriggerKey::CommandO));
+    assert_eq!(parse_trigger_key("command+o"), Some(TriggerKey::CommandO));
+    assert_eq!(parse_trigger_key("⌘o"), Some(TriggerKey::CommandO));
+    assert_eq!(parse_trigger_key("⌘O"), Some(TriggerKey::CommandO));
+    assert_eq!(parse_trigger_key("Cmd+Shift+Space"), None);
+
+    // 2. UiHostConfig::from_speak_config enforces OWO_SPEAK_TRIGGER > speak.toml > TriggerKey::Fn
+    //    and wires enable_command_mode + resting_pill_enabled.
+    let default_speak = SpeakConfig::default();
+    let cfg_default = UiHostConfig::from_speak_config_with_env(&default_speak, None);
+    assert_eq!(cfg_default.hotkey.trigger, TriggerKey::Fn);
+    assert!(cfg_default.hotkey.enable_command_mode);
+    assert!(cfg_default.hud.resting_pill_enabled);
+
+    let mut toml_speak = SpeakConfig::default();
+    toml_speak.hotkeys.dictation_shortcut = "right+option".to_owned();
+    toml_speak.command.enabled = false;
+    toml_speak.hud.resting_pill_enabled = false;
+    let cfg_toml = UiHostConfig::from_speak_config_with_env(&toml_speak, None);
+    assert_eq!(cfg_toml.hotkey.trigger, TriggerKey::RightOption);
+    assert!(!cfg_toml.hotkey.enable_command_mode);
+    assert!(!cfg_toml.hud.resting_pill_enabled);
+
+    // OWO_SPEAK_TRIGGER overrides speak.toml.
+    let cfg_env = UiHostConfig::from_speak_config_with_env(&toml_speak, Some("cmd+o"));
+    assert_eq!(cfg_env.hotkey.trigger, TriggerKey::CommandO);
+    assert!(!cfg_env.hotkey.enable_command_mode);
+
+    // Unrecognized speak.toml shortcut falls back cleanly to TriggerKey::Fn.
+    let mut legacy_speak = SpeakConfig::default();
+    legacy_speak.hotkeys.dictation_shortcut = "Cmd+Shift+Space".to_owned();
+    let cfg_fallback = UiHostConfig::from_speak_config_with_env(&legacy_speak, None);
+    assert_eq!(cfg_fallback.hotkey.trigger, TriggerKey::Fn);
+
+    // 3. TranscriptFeedModel reflects active trigger dynamically (zero hardcoded Cmd+O on Fn).
+    let fn_feed = TranscriptFeedModel::with_trigger("Ready".to_owned(), TriggerKey::Fn);
+    assert!(fn_feed.delivery_line().contains("hold Fn"));
+    assert!(fn_feed.render_feed_text().contains("Hold Fn"));
+    assert!(!fn_feed.render_feed_text().contains("Cmd+O"));
+
+    let opt_feed = TranscriptFeedModel::with_trigger("Ready".to_owned(), TriggerKey::RightOption);
+    assert!(opt_feed.delivery_line().contains("Right Option"));
+    assert!(opt_feed.render_feed_text().contains("Hold Right Option"));
+
+    // 4. Mid-hold Fn -> Fn+Cmd upgrade past 250 ms transitions to CommandMode, clears partial
+    //    preview rows, and ignores stale late partials.
+    let paths = MenuBarPaths {
+        transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
+        snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
+        dictionary_path: PathBuf::from("/nonexistent/dictionary.toml"),
+        control_socket_path: PathBuf::from("/nonexistent/control.sock"),
+    };
+    let mut coord = LiveDesktopCoordinator::new(
+        &cfg_default,
+        paths.clone(),
+        PathBuf::from("/nonexistent/speak.toml"),
+        true,
+        AccessibilityStatus::Trusted,
+    )?;
+    assert_eq!(coord.trigger_key(), TriggerKey::Fn);
+    assert_eq!(coord.desired_trigger(), TriggerKey::Fn);
+
+    let start_cmds = coord.on_tap_event(RawTapEvent::FlagsChanged {
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::SECONDARY_FN,
+        timestamp_ns: 1_000_000_000,
+    });
+    assert!(start_cmds.contains(&DesktopCommand::StartDictation {
+        session_id: 1,
+        command_mode: false,
+    }));
+    // Advance past 250 ms hold threshold -> HoldingPushToTalk.
+    let _ = coord.on_tick(1_000_000_000 + DEFAULT_HOLD_THRESHOLD_NS);
+    let _ = coord.on_worker_event(
+        WorkerEvent::DictationPartial {
+            session_id: 1,
+            live_text: "Partial preview before command upgrade".to_owned(),
+        },
+        1_300_000_000,
+    );
+    assert_eq!(coord.feed_model().len(), 1);
+    assert!(coord.feed_model().render_feed_text().contains("live-1"));
+
+    // Press Cmd mid-hold (> 250 ms) -> upgrades cleanly to CommandMode and clears partial preview row.
+    let upgrade_cmds = coord.on_tap_event(RawTapEvent::FlagsChanged {
+        keycode: 55,
+        flags: ModifierFlags::SECONDARY_FN.union(ModifierFlags::COMMAND),
+        timestamp_ns: 1_400_000_000,
+    });
+    assert!(upgrade_cmds.contains(&DesktopCommand::UpgradeToCommandMode { session_id: 1 }));
+    assert_eq!(
+        coord.menu_state().dictation,
+        DictationDisplayState::CommandMode
+    );
+    assert_eq!(coord.hud_state(), HudState::CommandListening);
+    assert!(
+        coord.feed_model().is_empty(),
+        "partial preview row must be cleared on Command Mode upgrade"
+    );
+
+    // Late in-flight partial after Command Mode upgrade must be ignored.
+    let late_partial = coord.on_worker_event(
+        WorkerEvent::DictationPartial {
+            session_id: 1,
+            live_text: "Late stale partial".to_owned(),
+        },
+        1_450_000_000,
+    );
+    assert!(late_partial.is_empty());
+    assert!(coord.feed_model().is_empty());
+
+    // Release Fn commits Command Mode.
+    let commit_cmds = coord.on_tap_event(RawTapEvent::FlagsChanged {
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::empty(),
+        timestamp_ns: 1_600_000_000,
+    });
+    assert!(commit_cmds.contains(&DesktopCommand::CommitDictation { session_id: 1 }));
+    let _ = coord.on_worker_event(WorkerEvent::DictationEmpty { session_id: 1 }, 1_650_000_000);
+    assert_eq!(coord.hud_state(), HudState::Resting);
+
+    // 5. Fn+<other key> (OtherKeyPressed) suppresses dictation and returns HUD to Resting immediately.
+    let _ = coord.on_tap_event(RawTapEvent::FlagsChanged {
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::SECONDARY_FN,
+        timestamp_ns: 2_000_000_000,
+    });
+    assert_eq!(coord.hud_state(), HudState::Listening);
+    let suppress_cmds = coord.on_tap_event(RawTapEvent::OtherKeyPressed {
+        timestamp_ns: 2_050_000_000,
+    });
+    assert!(suppress_cmds.contains(&DesktopCommand::CancelDictation { session_id: 2 }));
+    assert_eq!(coord.hud_state(), HudState::Resting);
+
+    // 6. Periodic health check detects dead taps & refreshes FnConflictStatus live.
+    let conflict_cmds = coord.on_tap_health_check(
+        true,
+        AccessibilityStatus::Trusted,
+        FnConflictStatus::StartDictation,
+    );
+    assert_eq!(
+        coord.menu_state().fn_conflict,
+        FnConflictStatus::StartDictation
+    );
+    assert!(conflict_cmds.contains(&DesktopCommand::SyncUi));
+    assert!(!conflict_cmds.contains(&DesktopCommand::RetryEventTap));
+
+    let clear_conflict_cmds =
+        coord.on_tap_health_check(true, AccessibilityStatus::Trusted, FnConflictStatus::None);
+    assert_eq!(coord.menu_state().fn_conflict, FnConflictStatus::None);
+    assert!(clear_conflict_cmds.contains(&DesktopCommand::SyncUi));
+
+    // Unhealthy tap after sleep triggers immediate RetryEventTap recreation.
+    let dead_tap_cmds =
+        coord.on_tap_health_check(false, AccessibilityStatus::Trusted, FnConflictStatus::None);
+    assert!(!coord.is_tap_armed());
+    assert_eq!(
+        coord.menu_state().permissions.accessibility,
+        AccessibilityStatus::TapUnavailable
+    );
+    assert!(dead_tap_cmds.contains(&DesktopCommand::RetryEventTap));
+    assert!(dead_tap_cmds.contains(&DesktopCommand::SyncUi));
+
+    // 7. Startup without Accessibility arms temporary Cmd+O fallback, then promotes cleanly to Fn.
+    let mut fallback_coord = LiveDesktopCoordinator::new(
+        &cfg_default,
+        paths,
+        PathBuf::from("/nonexistent/speak.toml"),
+        false,
+        AccessibilityStatus::NotTrusted,
+    )?;
+    assert_eq!(fallback_coord.desired_trigger(), TriggerKey::Fn);
+    assert!(fallback_coord.set_active_trigger(TriggerKey::CommandO)?);
+    assert_eq!(fallback_coord.trigger_key(), TriggerKey::CommandO);
+    assert_eq!(fallback_coord.desired_trigger(), TriggerKey::Fn);
+    assert_eq!(fallback_coord.menu_state().hotkey, HotkeySummary::CommandO);
+    assert!(
+        fallback_coord
+            .feed_model()
+            .render_feed_text()
+            .contains("Hold Cmd+O")
+    );
+
+    // Cmd+O works while in fallback mode.
+    let fb_start = fallback_coord.on_tap_event(RawTapEvent::KeyDown {
+        keycode: KVK_ANSI_O,
+        flags: ModifierFlags::COMMAND,
+        timestamp_ns: 1_000_000_000,
+    });
+    assert!(fb_start.contains(&DesktopCommand::StartDictation {
+        session_id: 1,
+        command_mode: false,
+    }));
+    let _ = fallback_coord.on_tap_event(RawTapEvent::KeyUp {
+        keycode: KVK_ANSI_O,
+        flags: ModifierFlags::COMMAND,
+        timestamp_ns: 1_400_000_000,
+    });
+    let _ = fallback_coord
+        .on_worker_event(WorkerEvent::DictationEmpty { session_id: 1 }, 1_450_000_000);
+
+    // Accessibility granted -> promote back to desired Fn trigger.
+    assert!(fallback_coord.set_active_trigger(fallback_coord.desired_trigger())?);
+    assert!(fallback_coord.set_tap_status(true, AccessibilityStatus::Trusted));
+    assert_eq!(fallback_coord.trigger_key(), TriggerKey::Fn);
+    assert_eq!(fallback_coord.menu_state().hotkey, HotkeySummary::HoldFn);
+    assert!(
+        fallback_coord
+            .feed_model()
+            .render_feed_text()
+            .contains("Hold Fn")
+    );
+
+    Ok(())
+}

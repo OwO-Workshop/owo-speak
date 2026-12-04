@@ -533,6 +533,255 @@ fn fn_plus_cmd_triggers_command_mode_and_commits_on_release() -> MacOsResult<()>
 }
 
 #[test]
+fn fn_mid_hold_after_threshold_upgrades_cleanly_to_command_mode() -> MacOsResult<()> {
+    let mut sm = HotkeyStateMachine::new(HotkeyConfig::default())?;
+
+    // Hold Fn past 250 ms threshold -> HoldingPushToTalk.
+    assert_eq!(
+        sm.handle_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 100 * MS,
+            keycode: KVK_FUNCTION,
+            flags: ModifierFlags::SECONDARY_FN,
+        }),
+        vec![HotkeyAction::CaptureStart {
+            timestamp_ns: 100 * MS
+        }]
+    );
+    assert!(
+        sm.handle_event(RawTapEvent::Tick {
+            timestamp_ns: 100 * MS + DEFAULT_HOLD_THRESHOLD_NS,
+        })
+        .is_empty()
+    );
+    assert_eq!(sm.state(), HotkeyState::HoldingPushToTalk);
+
+    // Pressing Cmd after 250 ms upgrades cleanly to CommandModeActive.
+    assert_eq!(
+        sm.handle_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 500 * MS,
+            keycode: 55,
+            flags: ModifierFlags::SECONDARY_FN.union(ModifierFlags::COMMAND),
+        }),
+        vec![HotkeyAction::StartCommandMode {
+            timestamp_ns: 500 * MS
+        }]
+    );
+    assert_eq!(sm.state(), HotkeyState::CommandModeActive);
+
+    // Releasing Cmd before Fn keeps CommandModeActive; releasing Fn commits CommandMode.
+    assert!(
+        sm.handle_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 700 * MS,
+            keycode: 55,
+            flags: ModifierFlags::SECONDARY_FN,
+        })
+        .is_empty()
+    );
+    assert_eq!(sm.state(), HotkeyState::CommandModeActive);
+    assert_eq!(
+        sm.handle_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 900 * MS,
+            keycode: KVK_FUNCTION,
+            flags: ModifierFlags::empty(),
+        }),
+        vec![HotkeyAction::CommitCommandMode {
+            timestamp_ns: 900 * MS
+        }]
+    );
+    assert_eq!(sm.state(), HotkeyState::Idle);
+
+    // When command mode is disabled, pressing Cmd mid-hold stays HoldingPushToTalk.
+    let mut disabled = HotkeyStateMachine::new(HotkeyConfig {
+        enable_command_mode: false,
+        ..HotkeyConfig::default()
+    })?;
+    disabled.handle_event(RawTapEvent::FlagsChanged {
+        timestamp_ns: 100 * MS,
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::SECONDARY_FN,
+    });
+    disabled.handle_event(RawTapEvent::Tick {
+        timestamp_ns: 400 * MS,
+    });
+    assert!(
+        disabled
+            .handle_event(RawTapEvent::FlagsChanged {
+                timestamp_ns: 500 * MS,
+                keycode: 55,
+                flags: ModifierFlags::SECONDARY_FN.union(ModifierFlags::COMMAND),
+            })
+            .is_empty()
+    );
+    assert_eq!(disabled.state(), HotkeyState::HoldingPushToTalk);
+    assert_eq!(
+        disabled.handle_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 700 * MS,
+            keycode: KVK_FUNCTION,
+            flags: ModifierFlags::COMMAND,
+        }),
+        vec![HotkeyAction::CommitDictation {
+            timestamp_ns: 700 * MS
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn fn_other_key_pressed_suppresses_dictation_and_prevents_accidental_hands_free() -> MacOsResult<()>
+{
+    let mut sm = HotkeyStateMachine::new(HotkeyConfig::default())?;
+
+    // Fn + Backspace within hold threshold cancels immediately and never counts as Tap 1.
+    assert_eq!(
+        sm.handle_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 100 * MS,
+            keycode: KVK_FUNCTION,
+            flags: ModifierFlags::SECONDARY_FN,
+        }),
+        vec![HotkeyAction::CaptureStart {
+            timestamp_ns: 100 * MS
+        }]
+    );
+    assert_eq!(
+        sm.handle_event(RawTapEvent::OtherKeyPressed {
+            timestamp_ns: 140 * MS,
+        }),
+        vec![HotkeyAction::CancelDictation {
+            timestamp_ns: 140 * MS
+        }]
+    );
+    assert_eq!(sm.state(), HotkeyState::Idle);
+    // Repeated key while Fn remains held + Fn release both stay Idle with zero actions.
+    assert!(
+        sm.handle_event(RawTapEvent::OtherKeyPressed {
+            timestamp_ns: 170 * MS,
+        })
+        .is_empty()
+    );
+    assert!(
+        sm.handle_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 200 * MS,
+            keycode: KVK_FUNCTION,
+            flags: ModifierFlags::empty(),
+        })
+        .is_empty()
+    );
+
+    // Quick Fn tap immediately afterward must NOT falsely enter HandsFreeActive.
+    sm.handle_event(RawTapEvent::FlagsChanged {
+        timestamp_ns: 240 * MS,
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::SECONDARY_FN,
+    });
+    assert_eq!(
+        sm.handle_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 280 * MS,
+            keycode: KVK_FUNCTION,
+            flags: ModifierFlags::empty(),
+        }),
+        vec![HotkeyAction::CancelDictation {
+            timestamp_ns: 280 * MS
+        }]
+    );
+    assert_eq!(sm.state(), HotkeyState::Idle);
+
+    // Fn + Arrow/F-key after hold threshold (>250ms) also cancels cleanly with zero commit.
+    sm.handle_event(RawTapEvent::FlagsChanged {
+        timestamp_ns: 1_000 * MS,
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::SECONDARY_FN,
+    });
+    sm.handle_event(RawTapEvent::Tick {
+        timestamp_ns: 1_300 * MS,
+    });
+    assert_eq!(sm.state(), HotkeyState::HoldingPushToTalk);
+    assert_eq!(
+        sm.handle_event(RawTapEvent::OtherKeyPressed {
+            timestamp_ns: 1_350 * MS,
+        }),
+        vec![HotkeyAction::CancelDictation {
+            timestamp_ns: 1_350 * MS
+        }]
+    );
+    assert_eq!(sm.state(), HotkeyState::Idle);
+    assert!(
+        sm.handle_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 1_450 * MS,
+            keycode: KVK_FUNCTION,
+            flags: ModifierFlags::empty(),
+        })
+        .is_empty()
+    );
+
+    // In HandsFreeActive, using Fn+Backspace does not stop hands-free dictation.
+    sm.handle_event(RawTapEvent::FlagsChanged {
+        timestamp_ns: 2_000 * MS,
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::SECONDARY_FN,
+    });
+    sm.handle_event(RawTapEvent::FlagsChanged {
+        timestamp_ns: 2_050 * MS,
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::empty(),
+    });
+    sm.handle_event(RawTapEvent::FlagsChanged {
+        timestamp_ns: 2_120 * MS,
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::SECONDARY_FN,
+    });
+    sm.handle_event(RawTapEvent::FlagsChanged {
+        timestamp_ns: 2_160 * MS,
+        keycode: KVK_FUNCTION,
+        flags: ModifierFlags::empty(),
+    });
+    assert_eq!(sm.state(), HotkeyState::HandsFreeActive);
+    // Tap Fn+Backspace during hands-free.
+    assert!(
+        sm.handle_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 3_000 * MS,
+            keycode: KVK_FUNCTION,
+            flags: ModifierFlags::SECONDARY_FN,
+        })
+        .is_empty()
+    );
+    assert!(
+        sm.handle_event(RawTapEvent::OtherKeyPressed {
+            timestamp_ns: 3_030 * MS,
+        })
+        .is_empty()
+    );
+    assert!(
+        sm.handle_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 3_080 * MS,
+            keycode: KVK_FUNCTION,
+            flags: ModifierFlags::empty(),
+        })
+        .is_empty()
+    );
+    assert_eq!(sm.state(), HotkeyState::HandsFreeActive);
+
+    // Non-Fn triggers ignore OtherKeyPressed completely.
+    let mut right_opt = HotkeyStateMachine::new(HotkeyConfig {
+        trigger: TriggerKey::RightOption,
+        ..HotkeyConfig::default()
+    })?;
+    right_opt.handle_event(RawTapEvent::FlagsChanged {
+        timestamp_ns: 100 * MS,
+        keycode: KVK_RIGHT_OPTION,
+        flags: ModifierFlags::ALTERNATE,
+    });
+    assert!(
+        right_opt
+            .handle_event(RawTapEvent::OtherKeyPressed {
+                timestamp_ns: 150 * MS,
+            })
+            .is_empty()
+    );
+    assert_eq!(right_opt.state(), HotkeyState::PendingTapOrHold);
+    Ok(())
+}
+
+#[test]
 fn tap_disabled_by_timeout_and_user_input_emit_recovery_without_breaking_state() -> MacOsResult<()>
 {
     let mut sm = HotkeyStateMachine::new(HotkeyConfig::default())?;

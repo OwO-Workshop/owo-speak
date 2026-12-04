@@ -5,7 +5,7 @@
 //! `xpc_shmem` dual-channel PCM streaming to the App-Sandboxed `dev.constdecimalserrno.owo-speak.core.xpc`
 //! service. Never links networking libraries or `ControlSocketServer`.
 
-use owo_core::disable_core_dumps;
+use owo_core::{SpeakConfig, disable_core_dumps};
 use owo_core_xpc::{
     CoreRequest, CoreResponse, CoreTransport, DualChannelShmemRing, OWO_CORE_XPC_SERVICE_ID,
     XpcClientConnection, XpcCoreClient, XpcPeerAuthPolicy,
@@ -18,26 +18,42 @@ use owo_macos::{
 
 use crate::error::AppResult;
 
-/// Parses a trigger key override from `OWO_SPEAK_TRIGGER` (`fn`, `right-option`, or `cmd-o`).
+/// Parses a trigger key identifier (`fn`, `globe`, `right-option`, `right+option`, `cmd+o`, `⌘o`, etc.).
 #[must_use]
 pub fn parse_trigger_key(raw: &str) -> Option<TriggerKey> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "fn" | "globe" => Some(TriggerKey::Fn),
-        "right-option" | "right_option" | "option" => Some(TriggerKey::RightOption),
-        "cmd-o" | "cmd_o" | "command-o" | "command_o" => Some(TriggerKey::CommandO),
+        "right-option" | "right_option" | "right+option" | "option" => {
+            Some(TriggerKey::RightOption)
+        }
+        "cmd-o" | "cmd_o" | "cmd+o" | "command-o" | "command_o" | "command+o" | "⌘o" => {
+            Some(TriggerKey::CommandO)
+        }
         _ => None,
     }
 }
 
-/// Resolves the active `owo-ui` dictation trigger from `OWO_SPEAK_TRIGGER`, defaulting to `Cmd+O`.
+/// Resolves the active `owo-ui` dictation trigger from `OWO_SPEAK_TRIGGER`, defaulting to `Fn`.
 #[must_use]
 pub fn resolve_trigger_from_env() -> TriggerKey {
-    // shortcut: Cmd+O is the temporary live-testing default to avoid conflicting with existing Fn dictation tools; flip fallback to TriggerKey::Fn once Fn cutover is ready.
     std::env::var("OWO_SPEAK_TRIGGER")
         .ok()
         .as_deref()
         .and_then(parse_trigger_key)
-        .unwrap_or(TriggerKey::CommandO)
+        .unwrap_or(TriggerKey::Fn)
+}
+
+/// Resolves the active dictation trigger enforcing precedence:
+/// `OWO_SPEAK_TRIGGER` > `speak.toml [hotkeys].dictation_shortcut` > [`TriggerKey::Fn`].
+#[must_use]
+pub fn resolve_trigger_with_override(
+    env_override: Option<&str>,
+    speak_cfg: &SpeakConfig,
+) -> TriggerKey {
+    env_override
+        .and_then(parse_trigger_key)
+        .or_else(|| parse_trigger_key(&speak_cfg.hotkeys.dictation_shortcut))
+        .unwrap_or(TriggerKey::Fn)
 }
 
 /// Immutable runtime configuration for the thin `owo-ui` host.
@@ -45,10 +61,39 @@ pub fn resolve_trigger_from_env() -> TriggerKey {
 pub struct UiHostConfig {
     /// Target embedded XPC service identifier.
     pub xpc_service_id: String,
-    /// Hotkey state-machine configuration (`Cmd+O`, `Fn`, or `RightOption` hold / double-tap).
+    /// Hotkey state-machine configuration (`Fn`, `RightOption`, or `Cmd+O` hold / double-tap).
     pub hotkey: HotkeyConfig,
     /// Floating `OwO Pill` HUD configuration.
     pub hud: HudConfig,
+}
+
+impl UiHostConfig {
+    /// Constructs a [`UiHostConfig`] from `speak_cfg`, enforcing trigger precedence
+    /// (`OWO_SPEAK_TRIGGER` > `speak.toml [hotkeys].dictation_shortcut` > `TriggerKey::Fn`),
+    /// wiring `enable_command_mode = speak_cfg.command.enabled`, and applying HUD settings.
+    #[must_use]
+    pub fn from_speak_config(speak_cfg: &SpeakConfig) -> Self {
+        let env_override = std::env::var("OWO_SPEAK_TRIGGER").ok();
+        Self::from_speak_config_with_env(speak_cfg, env_override.as_deref())
+    }
+
+    /// Pure, headlessly testable variant of [`Self::from_speak_config`] accepting an explicit
+    /// `OWO_SPEAK_TRIGGER` override value without mutating process environment variables.
+    #[must_use]
+    pub fn from_speak_config_with_env(speak_cfg: &SpeakConfig, env_override: Option<&str>) -> Self {
+        Self {
+            xpc_service_id: OWO_CORE_XPC_SERVICE_ID.to_owned(),
+            hotkey: HotkeyConfig {
+                trigger: resolve_trigger_with_override(env_override, speak_cfg),
+                enable_command_mode: speak_cfg.command.enabled,
+                ..HotkeyConfig::default()
+            },
+            hud: HudConfig {
+                resting_pill_enabled: speak_cfg.hud.resting_pill_enabled,
+                ..HudConfig::default()
+            },
+        }
+    }
 }
 
 impl Default for UiHostConfig {

@@ -19,7 +19,9 @@ fn speak_config_defaults_fail_closed() -> Result<(), Box<dyn std::error::Error>>
     assert!(!config.mux_control_socket_enabled);
     assert!(!config.meeting.retain_raw_audio);
     assert!(!config.command.allow_accessibility_context);
-    assert_eq!(config.hotkeys.mode, HotkeyMode::RegisterEventHotKey);
+    assert_eq!(config.hotkeys.mode, HotkeyMode::EventTapOptIn);
+    assert_eq!(config.hotkeys.dictation_shortcut, "Fn");
+    assert_eq!(config.hotkeys.command_shortcut, "Fn+Cmd");
     assert_eq!(config.dictation.pre_roll_ms, DEFAULT_PRE_ROLL_MS);
     assert_eq!(config.dictation.vad_pause_ms, DEFAULT_VAD_PAUSE_MS);
     assert!(config.hud.resting_pill_enabled);
