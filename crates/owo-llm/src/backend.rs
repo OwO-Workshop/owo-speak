@@ -84,12 +84,21 @@ impl CleanupRequest {
 
     /// Builds a cleanup request directly from an `owo-dictation` [`PromptBundle`], extracting
     /// the spotlighted post-sentinel transcript inside `<{transcript_tag}>...</{transcript_tag}>`
-    /// as the Prompt Lookup Decoding n-gram haystack.
+    /// (or `<SELECTED_TEXT_*>` in Command Mode so PLD accelerates editing selected text) as the
+    /// Prompt Lookup Decoding n-gram haystack.
     #[must_use]
     pub fn from_prompt_bundle(bundle: &PromptBundle) -> Self {
         let user_turn_str = bundle.user_turn.expose();
-        let open = format!("<{}>", bundle.transcript_tag);
-        let close = format!("</{}>", bundle.transcript_tag);
+        let haystack_tag = if bundle.transcript_tag.starts_with("INSTRUCTION_")
+            && let Some(sel_tag) = bundle.untrusted_data_tag.as_deref()
+            && sel_tag.starts_with("SELECTED_TEXT_")
+        {
+            sel_tag
+        } else {
+            bundle.transcript_tag.as_str()
+        };
+        let open = format!("<{haystack_tag}>");
+        let close = format!("</{haystack_tag}>");
         let extracted = user_turn_str
             .find(&open)
             .and_then(|start| {

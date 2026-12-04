@@ -70,6 +70,8 @@ pub struct RawAxSnapshot {
     pub window_title: Option<SensitiveText>,
     /// Focused document URL (`kAXDocumentAttribute`, e.g. `file:///...`).
     pub document_url: Option<String>,
+    /// Active browser hostname extracted from `AXWebArea -> AXURL` (hostname only, never path/query).
+    pub browser_host: Option<String>,
     /// Focused element Accessibility role (`kAXRoleAttribute`).
     pub role: Option<String>,
     /// Focused element Accessibility subrole (`kAXSubroleAttribute`).
@@ -99,6 +101,7 @@ impl Clone for RawAxSnapshot {
         Self {
             window_title: self.window_title.as_ref().map(clone_sensitive_text),
             document_url: self.document_url.clone(),
+            browser_host: self.browser_host.clone(),
             role: self.role.clone(),
             subrole: self.subrole.clone(),
             placeholder: self.placeholder.as_ref().map(clone_sensitive_text),
@@ -128,6 +131,7 @@ impl fmt::Debug for RawAxSnapshot {
                 "document_url",
                 &self.document_url.as_ref().map(|_| REDACTED),
             )
+            .field("browser_host", &self.browser_host)
             .field("role", &self.role)
             .field("subrole", &self.subrole)
             .field("placeholder", &self.placeholder.as_ref().map(|_| REDACTED))
@@ -250,6 +254,12 @@ pub struct ExtractedContext {
     pub subrole: Option<String>,
     /// Redacted/zeroizing placeholder text when available.
     pub placeholder: Option<SensitiveText>,
+    /// Active browser hostname only (e.g. `mail.google.com`, never path/query).
+    pub browser_host: Option<String>,
+    /// Up to 64 characters immediately preceding the active caret for boundary stitching.
+    pub cursor_before: Option<SensitiveText>,
+    /// Up to 64 characters immediately following the active caret for boundary stitching.
+    pub cursor_after: Option<SensitiveText>,
     /// Active repository filenames and de-compounded declaration symbols (if inside a git repo).
     pub repo_context: Option<RepoContext>,
     /// `true` when AX IPC was skipped or fell back due to per-PID `kAXErrorCannotComplete` backoff.
@@ -265,6 +275,15 @@ impl fmt::Debug for ExtractedContext {
             .field("role", &self.role)
             .field("subrole", &self.subrole)
             .field("placeholder", &self.placeholder)
+            .field("browser_host", &self.browser_host)
+            .field(
+                "cursor_before",
+                &self.cursor_before.as_ref().map(|_| REDACTED),
+            )
+            .field(
+                "cursor_after",
+                &self.cursor_after.as_ref().map(|_| REDACTED),
+            )
             .field("repo_context_present", &self.repo_context.is_some())
             .field("degraded_backoff", &self.degraded_backoff)
             .finish()
@@ -359,8 +378,8 @@ impl<B: SystemContextBackend> ContextExtractor<B> {
         let is_terminal = is_terminal_bundle(&app.bundle_id);
 
         // Terminal emulators never have AX text scraped (and never receive silent Cmd+C).
-        let (selected_text, surrounding_context) = if is_terminal {
-            (None, None)
+        let (selected_text, surrounding_context, cursor_before, cursor_after) = if is_terminal {
+            (None, None, None, None)
         } else {
             let selected = ax_snapshot
                 .selected_text
@@ -368,7 +387,8 @@ impl<B: SystemContextBackend> ContextExtractor<B> {
                 .map(|s| cap_chars(s.expose(), MAX_CONTEXT_CHARS))
                 .filter(|s| !s.is_empty());
             let surrounding = extract_bounded_surrounding(&ax_snapshot).filter(|s| !s.is_empty());
-            (selected, surrounding)
+            let (before, after) = extract_caret_split(&ax_snapshot);
+            (selected, surrounding, before, after)
         };
 
         let app_context = AppContext::new(
@@ -401,6 +421,9 @@ impl<B: SystemContextBackend> ContextExtractor<B> {
             role: ax_snapshot.role,
             subrole: ax_snapshot.subrole,
             placeholder: ax_snapshot.placeholder,
+            browser_host: ax_snapshot.browser_host,
+            cursor_before,
+            cursor_after,
             repo_context,
             degraded_backoff,
         })
@@ -530,6 +553,61 @@ fn extract_bounded_surrounding(snapshot: &RawAxSnapshot) -> Option<String> {
     );
     let sliced = slice_utf16_window(full.expose(), range, MAX_CONTEXT_CHARS);
     Some(cap_chars(sliced.expose(), MAX_CONTEXT_CHARS))
+}
+
+/// Maximum characters kept on each side of the active caret for spacing/case stitching.
+const CARET_STITCH_WINDOW_CHARS: usize = 64;
+
+/// Splits the available AX text window around the active caret into bounded `(before, after)`
+/// slices (up to 64 characters on each side).
+fn extract_caret_split(snapshot: &RawAxSnapshot) -> (Option<SensitiveText>, Option<SensitiveText>) {
+    let Some((sel_loc, sel_len)) = snapshot.selected_range else {
+        return (None, None);
+    };
+    if let Some(full) = &snapshot.full_value_fallback {
+        let u16_units: Vec<u16> = full.expose().encode_utf16().collect();
+        let loc = sel_loc.min(u16_units.len());
+        let end = sel_loc.saturating_add(sel_len).min(u16_units.len());
+        let before_start = loc.saturating_sub(CARET_STITCH_WINDOW_CHARS);
+        let after_end = end
+            .saturating_add(CARET_STITCH_WINDOW_CHARS)
+            .min(u16_units.len());
+        let before = String::from_utf16_lossy(&u16_units[before_start..loc]);
+        let after = String::from_utf16_lossy(&u16_units[end..after_end]);
+        return (
+            (!before.is_empty()).then(|| SensitiveText::new(before)),
+            (!after.is_empty()).then(|| SensitiveText::new(after)),
+        );
+    }
+    if let Some(param) = &snapshot.parameterized_surrounding {
+        let total = snapshot
+            .total_chars
+            .unwrap_or_else(|| sel_loc.saturating_add(sel_len));
+        let clamped = clamp_surrounding_range(
+            sel_loc,
+            sel_len,
+            total,
+            DEFAULT_SURROUNDING_BEFORE_CHARS,
+            DEFAULT_SURROUNDING_AFTER_CHARS,
+            MAX_CONTEXT_CHARS,
+        );
+        let u16_units: Vec<u16> = param.expose().encode_utf16().collect();
+        let rel_loc = sel_loc
+            .saturating_sub(clamped.location)
+            .min(u16_units.len());
+        let rel_end = rel_loc.saturating_add(sel_len).min(u16_units.len());
+        let before_start = rel_loc.saturating_sub(CARET_STITCH_WINDOW_CHARS);
+        let after_end = rel_end
+            .saturating_add(CARET_STITCH_WINDOW_CHARS)
+            .min(u16_units.len());
+        let before = String::from_utf16_lossy(&u16_units[before_start..rel_loc]);
+        let after = String::from_utf16_lossy(&u16_units[rel_end..after_end]);
+        return (
+            (!before.is_empty()).then(|| SensitiveText::new(before)),
+            (!after.is_empty()).then(|| SensitiveText::new(after)),
+        );
+    }
+    (None, None)
 }
 
 fn cap_chars(text: &str, max_chars: usize) -> String {

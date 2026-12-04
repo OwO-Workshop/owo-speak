@@ -132,6 +132,11 @@ pub enum DesktopCommand {
         /// Whether Command Mode (`Fn+Cmd`) was requested.
         command_mode: bool,
     },
+    /// Upgrade an already-listening dictation session to Command Mode (mid-press `Fn -> Fn+Cmd`).
+    UpgradeToCommandMode {
+        /// Active session identifier to upgrade.
+        session_id: u64,
+    },
     /// Flush ASR, run 7-layer cleanup, inject at cursor, and save encrypted transcript.
     CommitDictation {
         /// Active session identifier to commit.
@@ -660,7 +665,14 @@ impl LiveDesktopCoordinator {
         now_ns: u64,
         out: &mut Vec<DesktopCommand>,
     ) {
-        if self.active_dictation_id.is_some() {
+        if let Some(session_id) = self.active_dictation_id {
+            if command_mode {
+                self.feed
+                    .set_delivery("Command Mode active — speak rewrite instruction…".to_owned());
+                self.refresh_feed_status();
+                out.push(DesktopCommand::UpgradeToCommandMode { session_id });
+                out.push(DesktopCommand::SyncUi);
+            }
             return;
         }
         let session_id = self.next_dictation_id;
@@ -787,6 +799,7 @@ pub fn discover_models_dir() -> Option<PathBuf> {
 
 enum WorkerCommand {
     StartDictation { session_id: u64, command_mode: bool },
+    UpgradeToCommandMode { session_id: u64 },
     CommitDictation { session_id: u64 },
     CancelDictation { session_id: u64 },
     StartMeeting,
@@ -989,6 +1002,13 @@ fn run_pipeline_worker_loop(
                             let _ =
                                 event_tx.send(WorkerEvent::DictationFailed { session_id, reason });
                         }
+                    }
+                }
+                WorkerCommand::UpgradeToCommandMode { session_id } => {
+                    if let Some(run) = active_dictation.as_mut()
+                        && run.session_id == session_id
+                    {
+                        run.command_mode = true;
                     }
                 }
                 WorkerCommand::CommitDictation { session_id } => {
@@ -1240,12 +1260,39 @@ fn finish_live_dictation(mut run: ActiveDictationRun, paths: &AppPaths) -> Worke
             is_secure_field: false,
         });
 
-    let code_symbols: Vec<String> = run
+    let mut code_symbols: Vec<String> = Vec::new();
+    if let Some(repo) = run
         .extracted_context
         .as_ref()
         .and_then(|ctx| ctx.repo_context.as_ref())
-        .map(|repo| repo.symbols.iter().map(|s| s.canonical.clone()).collect())
+    {
+        for sym in &repo.symbols {
+            code_symbols.push(sym.canonical.clone());
+        }
+        for fname in &repo.filenames {
+            code_symbols.push(fname.clone());
+        }
+    }
+
+    let profile_signals = run
+        .extracted_context
+        .as_ref()
+        .map(|ctx| owo_dictation::ProfileSignalsOwned {
+            browser_host: ctx.browser_host.clone(),
+            ax_subrole: ctx.subrole.clone(),
+            ax_placeholder: ctx.placeholder.as_ref().map(|p| p.expose().to_owned()),
+        })
         .unwrap_or_default();
+    let cursor_before = run
+        .extracted_context
+        .as_ref()
+        .and_then(|ctx| ctx.cursor_before.as_ref())
+        .map(|s| s.expose().to_owned());
+    let cursor_after = run
+        .extracted_context
+        .as_ref()
+        .and_then(|ctx| ctx.cursor_after.as_ref())
+        .map(|s| s.expose().to_owned());
 
     let record_id = format!("dict-{}", run.started_unix_ms);
     let engine = CoreEngine::new(
@@ -1261,6 +1308,9 @@ fn finish_live_dictation(mut run: ActiveDictationRun, paths: &AppPaths) -> Worke
         raw_asr: raw_text,
         app_context: app_context.clone(),
         code_symbols,
+        profile_signals,
+        cursor_before,
+        cursor_after,
         is_command_mode: run.command_mode,
         persist: true,
     }) {
@@ -1585,6 +1635,11 @@ define_class!(
                             session_id,
                             command_mode,
                         });
+                    }
+                    DesktopCommand::UpgradeToCommandMode { session_id } => {
+                        state
+                            .worker
+                            .send(WorkerCommand::UpgradeToCommandMode { session_id });
                     }
                     DesktopCommand::CommitDictation { session_id } => {
                         state

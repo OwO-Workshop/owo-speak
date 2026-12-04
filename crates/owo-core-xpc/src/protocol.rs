@@ -3,6 +3,7 @@
 use std::fmt;
 
 use owo_core::AppContext;
+use owo_dictation::ProfileSignalsOwned;
 use owo_store::TranscriptSummary;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -35,6 +36,15 @@ pub enum CoreRequest {
         /// Active IDE/repo code symbols for Phonetic RAG.
         #[serde(default)]
         code_symbols: Vec<String>,
+        /// Optional Accessibility profile signals (`browser_host`, `ax_subrole`, `ax_placeholder`).
+        #[serde(default)]
+        profile_signals: ProfileSignalsOwned,
+        /// Optional up to 64 chars before the active caret for spacing/casing stitching.
+        #[serde(default)]
+        cursor_before: Option<String>,
+        /// Optional up to 64 chars after the active caret for spacing stitching.
+        #[serde(default)]
+        cursor_after: Option<String>,
         /// Whether Command Mode was active.
         #[serde(default)]
         is_command_mode: bool,

@@ -19,7 +19,9 @@ use objc2_app_kit::{
     NSPasteboard, NSPasteboardAccessBehavior, NSPasteboardItem, NSPasteboardWriting, NSWorkspace,
 };
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFBoolean, CFData, CFNumber, CFRange, CFRetained, CFString, CFType};
+use objc2_core_foundation::{
+    CFBoolean, CFData, CFNumber, CFRange, CFRetained, CFString, CFType, CFURL,
+};
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
 };
@@ -430,7 +432,9 @@ impl SystemContextBackend for RealContextBackend {
             snapshot.subrole = copy_ax_string(elem, "AXSubrole").ok();
             snapshot.placeholder = copy_ax_string(elem, "AXPlaceholderValue")
                 .ok()
+                .or_else(|| copy_ax_string(elem, "AXDescription").ok())
                 .map(SensitiveText::new);
+            snapshot.browser_host = extract_browser_host_from_ancestors(elem);
             snapshot.selected_text = copy_ax_string(elem, "AXSelectedText")
                 .ok()
                 .map(SensitiveText::new);
@@ -945,4 +949,75 @@ fn cf_hash_element(elem: &AXUIElement) -> u64 {
     let cf_ref: &CFType = elem.as_ref();
     // SAFETY: `cf_ref` is a valid non-null `CFType` reference.
     (unsafe { CFHash(cf_ref as *const CFType) }) as u64
+}
+
+/// Walks up at most 16 `AXParent` ancestors from `focused` looking for an `AXWebArea` and
+/// extracts ONLY its lowercase hostname from `AXURL` (never path, query, or fragment).
+fn extract_browser_host_from_ancestors(focused: &AXUIElement) -> Option<String> {
+    let mut current: Option<CFRetained<AXUIElement>> = None;
+    for depth in 0..16 {
+        let elem: &AXUIElement = if depth == 0 {
+            focused
+        } else {
+            current.as_deref()?
+        };
+        if let Ok(role) = copy_ax_string(elem, "AXRole")
+            && role == "AXWebArea"
+            && let Some(raw_url) = copy_ax_url_string(elem, "AXURL")
+        {
+            return extract_hostname_only(&raw_url);
+        }
+        current = copy_ax_element(elem, "AXParent").ok();
+    }
+    None
+}
+
+fn copy_ax_url_string(elem: &AXUIElement, attr_name: &str) -> Option<String> {
+    let val = copy_ax_value(elem, attr_name).ok()?;
+    if let Some(cf_url) = val.downcast_ref::<CFURL>() {
+        return Some(cf_url.string().to_string());
+    }
+    if let Some(cf_str) = val.downcast_ref::<CFString>() {
+        return Some(cf_str.to_string());
+    }
+    None
+}
+
+/// Extracts ONLY the lowercase hostname from an HTTP(S) URL string, stripping scheme, userinfo,
+/// port, path, query, and fragment so sensitive URL paths never leave the AX extractor.
+pub(crate) fn extract_hostname_only(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("").trim();
+    if host.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_hostname_only;
+
+    #[test]
+    fn extract_hostname_only_strips_paths_queries_ports_and_userinfo() {
+        assert_eq!(
+            extract_hostname_only("https://Mail.Google.com:443/mail/u/0/#inbox?secret=123"),
+            Some("mail.google.com".to_owned())
+        );
+        assert_eq!(
+            extract_hostname_only("http://user:pass@github.com/org/repo"),
+            Some("github.com".to_owned())
+        );
+        assert_eq!(extract_hostname_only("file:///etc/passwd"), None);
+    }
 }

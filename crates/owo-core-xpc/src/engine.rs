@@ -16,7 +16,8 @@ use owo_core::{
     AppContext, KeyProvider, SessionMode, SpeakerLabel, TranscriptRecord, TranscriptSegment,
 };
 use owo_dictation::{
-    DictationPipeline, ExecutionPath, PreparedTurn, ProfileSignals, STATIC_SYSTEM_PROMPT,
+    DictationPipeline, ExecutionPath, PreparedTurn, ProfileSignals, ProfileSignalsOwned,
+    STATIC_SYSTEM_PROMPT, stitch_at_caret,
 };
 use owo_llm::{CleanupBackend, CleanupRequest};
 use owo_store::{
@@ -54,7 +55,7 @@ where
     store: TranscriptStore<K>,
     core_dumps_disabled: bool,
     kv_cache_clears: u64,
-    static_prefix_warmed: bool,
+    static_prefix_len: Option<usize>,
 }
 
 impl<A, L, K> CoreEngine<A, L, K>
@@ -79,8 +80,14 @@ where
             store,
             core_dumps_disabled,
             kv_cache_clears: 0,
-            static_prefix_warmed: false,
+            static_prefix_len: None,
         }
+    }
+
+    /// Returns the warmed static system-prompt prefix length in tokens (if warm).
+    #[must_use]
+    pub fn static_prefix_len(&self) -> Option<usize> {
+        self.static_prefix_len
     }
 
     /// Total number of post-turn `CleanupBackend::zero_kv_cache()` wipes executed.
@@ -130,14 +137,20 @@ where
                 raw_asr,
                 app_context,
                 code_symbols,
+                profile_signals,
+                cursor_before,
+                cursor_after,
                 is_command_mode,
                 persist,
             } => {
                 let raw_zero = Zeroizing::new(raw_asr);
-                let reply = self.run_dictation_text(
+                let reply = self.run_dictation_text_with_context(
                     &record_id,
                     raw_zero.as_str(),
                     &app_context,
+                    &profile_signals,
+                    cursor_before.as_deref(),
+                    cursor_after.as_deref(),
                     &code_symbols,
                     is_command_mode,
                     persist,
@@ -273,7 +286,8 @@ where
         )
     }
 
-    /// Runs `owo-dictation` + `owo-llm` (with mandatory post-turn KV wipe) + optional `owo-store`.
+    /// Runs `owo-dictation` + `owo-llm` (preserving static prefix via `truncate_kv` while clearing
+    /// transient user-turn KV slots) + optional `owo-store`.
     pub fn run_dictation_text(
         &mut self,
         record_id: &str,
@@ -283,11 +297,40 @@ where
         is_command_mode: bool,
         persist: bool,
     ) -> XpcCoreResult<DictationReply> {
+        self.run_dictation_text_with_context(
+            record_id,
+            raw_asr,
+            app_context,
+            &ProfileSignalsOwned::default(),
+            None,
+            None,
+            code_symbols,
+            is_command_mode,
+            persist,
+        )
+    }
+
+    /// Runs `owo-dictation` + `owo-llm` with full Accessibility [`ProfileSignalsOwned`] and caret
+    /// boundary stitching context (`cursor_before`, `cursor_after`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_dictation_text_with_context(
+        &mut self,
+        record_id: &str,
+        raw_asr: &str,
+        app_context: &AppContext,
+        profile_signals: &ProfileSignalsOwned,
+        cursor_before: Option<&str>,
+        cursor_after: Option<&str>,
+        code_symbols: &[String],
+        is_command_mode: bool,
+        persist: bool,
+    ) -> XpcCoreResult<DictationReply> {
         validate_transcript_id(record_id)?;
+        let borrowed_signals: ProfileSignals<'_> = profile_signals.as_borrowed();
         let prepared = self.dictation.prepare_turn_with_signals(
             raw_asr,
             app_context,
-            &ProfileSignals::default(),
+            &borrowed_signals,
             code_symbols,
             is_command_mode,
         )?;
@@ -295,14 +338,24 @@ where
         let (finalized, kv_cache_cleared) = match prepared {
             PreparedTurn::Bypassed(utterance) => (utterance, false),
             PreparedTurn::NeedsLlm(turn) => {
-                if !self.static_prefix_warmed {
-                    self.llm.warm_static_prefix(STATIC_SYSTEM_PROMPT)?;
-                    self.static_prefix_warmed = true;
-                }
+                let prefix_len = match self.static_prefix_len {
+                    Some(len) => len,
+                    None => {
+                        let handle = self.llm.warm_static_prefix(STATIC_SYSTEM_PROMPT)?;
+                        self.static_prefix_len = Some(handle.token_len);
+                        handle.token_len
+                    }
+                };
                 let cleanup_req = CleanupRequest::from_prompt_bundle(&turn.prompt);
                 let llm_result = self.llm.rewrite_with_pld(&cleanup_req);
-                // Always clear KV cache immediately after every turn (even on inference error).
-                let wipe_res = self.llm.zero_kv_cache();
+                // Roll back transient user-turn KV slots while keeping the static system prompt
+                // prefix warm across Turn 2..N; fall back to full `zero_kv_cache()` if truncation fails.
+                let wipe_res = if self.llm.truncate_kv(prefix_len).is_ok() {
+                    Ok(())
+                } else {
+                    self.static_prefix_len = None;
+                    self.llm.zero_kv_cache()
+                };
                 self.kv_cache_clears = self.kv_cache_clears.saturating_add(1);
                 wipe_res?;
                 let llm_resp = llm_result?;
@@ -313,7 +366,13 @@ where
             }
         };
 
-        let clean_text = finalized.expose_text().to_owned();
+        let raw_clean = finalized.expose_text();
+        let clean_text = if !is_command_mode && (cursor_before.is_some() || cursor_after.is_some())
+        {
+            stitch_at_caret(raw_clean, cursor_before, cursor_after)
+        } else {
+            raw_clean.to_owned()
+        };
         if persist && !clean_text.is_empty() {
             let now_ms = now_unix_ms();
             let record = TranscriptRecord {

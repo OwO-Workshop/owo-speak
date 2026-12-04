@@ -46,12 +46,21 @@ const DECLARATION_KEYWORDS: &[&str] = &[
     "trait",
     "type",
     "const",
+    "static",
+    "mod",
     "class",
     "interface",
     "protocol",
     "def",
     "func",
+    "function",
 ];
+
+/// Maximum number of recent source files scanned when `active_path` is a terminal directory.
+const MAX_TERMINAL_RECENT_FILES: usize = 4;
+
+/// Source file extensions eligible for terminal recent-file symbol extraction.
+const RECENT_SOURCE_EXTENSIONS: &[&str] = &["rs", "swift", "ts", "tsx", "js", "py", "go", "metal"];
 
 /// Extracted code symbol paired with its de-compounded spoken aliases for Phonetic RAG.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,7 +194,7 @@ pub fn collect_repo_context(active_path: &Path) -> MacOsResult<Option<RepoContex
     let symbols = if canonical_active.is_file() {
         read_active_file_symbols(&canonical_active)?
     } else {
-        Vec::new()
+        collect_recent_repo_symbols(&repo_root)
     };
 
     Ok(Some(RepoContext {
@@ -278,6 +287,82 @@ fn read_active_file_symbols(path: &Path) -> MacOsResult<Vec<RepoSymbol>> {
         return Ok(Vec::new());
     };
     Ok(extract_declaration_symbols(text, MAX_EXTRACTED_SYMBOLS))
+}
+
+/// Scans up to [`MAX_TERMINAL_RECENT_FILES`] most-recently-modified source files in `repo_root`
+/// (skipping symlinks and `SKIPPED_DIRS`) to populate code symbols for terminal sessions.
+fn collect_recent_repo_symbols(repo_root: &Path) -> Vec<RepoSymbol> {
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    collect_recent_source_paths(repo_root, repo_root, 0, &mut candidates);
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (_, path) in candidates.into_iter().take(MAX_TERMINAL_RECENT_FILES) {
+        if out.len() >= MAX_EXTRACTED_SYMBOLS {
+            break;
+        }
+        if let Ok(file_syms) = read_active_file_symbols(&path) {
+            for sym in file_syms {
+                if out.len() >= MAX_EXTRACTED_SYMBOLS {
+                    break;
+                }
+                if seen.insert(sym.canonical.clone()) {
+                    out.push(sym);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_recent_source_paths(
+    repo_root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(std::time::SystemTime, PathBuf)>,
+) {
+    if depth > MAX_REPO_SCAN_DEPTH || out.len() >= MAX_REPO_FILENAMES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_REPO_FILENAMES {
+            break;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if SKIPPED_DIRS.contains(&name_str) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.starts_with(repo_root) {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_recent_source_paths(repo_root, &path, depth + 1, out);
+        } else if file_type.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| RECENT_SOURCE_EXTENSIONS.contains(&ext))
+            && let Ok(meta) = entry.metadata()
+            && meta.len() <= MAX_ACTIVE_FILE_BYTES
+            && let Ok(modified) = meta.modified()
+        {
+            out.push((modified, path));
+        }
+    }
 }
 
 fn collect_bounded_filenames(
