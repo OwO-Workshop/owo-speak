@@ -11,6 +11,7 @@ members = [
     "crates/owo-llm",
     "crates/owo-macos",
     "crates/owo-meeting",
+    "crates/owo-qwen3-metal",
     "crates/owo-store",
 ]
 exclude = [
@@ -39,6 +40,7 @@ dbg_macro = "deny"
 [workspace.dependencies]
 aho-corasick = "=1.1.5"
 chacha20poly1305 = { version = "=0.11.0", features = ["zeroize"] }
+criterion = { version = "=0.8.2", default-features = false }
 dispatch2 = { version = "=0.3.1", default-features = false, features = ["std", "libc"] }
 earshot = "=2.0.0"
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
@@ -56,8 +58,10 @@ objc2-core-graphics = { version = "=0.3.2", default-features = false, features =
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSString", "NSObject"] }
 owo-core = { version = "=0.1.0", path = "crates/owo-core" }
 owo-dictation = { version = "=0.1.0", path = "crates/owo-dictation" }
+owo-llm = { version = "=0.1.0", path = "crates/owo-llm" }
 regex = "=1.13.2"
 rtrb = "=0.4.1"
+safetensors = "=0.8.0"
 secrecy = "=0.10.3"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"

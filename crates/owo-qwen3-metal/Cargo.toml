@@ -1,0 +1,52 @@
+[package]
+name = "owo-qwen3-metal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust + custom MSL 3.2 Qwen3-0.6B/1.7B Apple Silicon Metal inference engine with MLX 4-bit/8-bit safetensors, 16 KB zero-copy mmap, single-encoder forward graph, GPU KV-zeroing, hot-swap LoRA, and Prompt Lookup Decoding."
+
+[lints]
+workspace = true
+
+[dependencies]
+dispatch2 = { workspace = true, features = ["block2"] }
+libc.workspace = true
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = [
+    "NSError",
+    "NSString",
+] }
+objc2-metal = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "dispatch2",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLResource",
+    "MTLTypes",
+] }
+owo-core.workspace = true
+owo-llm.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+owo-dictation.workspace = true
+
+[[bench]]
+name = "metal_kernels_bench"
+harness = false
