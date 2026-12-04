@@ -572,3 +572,104 @@ fn cleanup_snippet_and_phonetic_regression_suite() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn expanded_wispr_datasets_pass_gold_sanity_and_progressive_pause_stitching() -> TestResult {
+    use owo_dictation::ProgressiveClauseFormatter;
+
+    let safety_path = workspace_root()?.join("evals/datasets/safety_adversarial_v1.jsonl");
+    let cleanup_path = workspace_root()?.join("evals/datasets/text_cleanup_v1.jsonl");
+    let safety_cases = load_dataset_jsonl(&safety_path)?;
+    let cleanup_cases = load_dataset_jsonl(&cleanup_path)?;
+
+    assert!(
+        safety_cases.len() >= 96,
+        "expected >= 96 adversarial cases after SPEAK-23 expansion, got {}",
+        safety_cases.len()
+    );
+    assert!(
+        cleanup_cases.len() >= 79,
+        "expected >= 79 Wispr formatting cases after SPEAK-23 expansion, got {}",
+        cleanup_cases.len()
+    );
+
+    let safety_gold = evaluate_with_mode(
+        "safety_adversarial_v1",
+        &safety_cases,
+        EvalRunMode::GoldSanity,
+        None,
+        &EvalThresholds::default(),
+        SafetyConfig::default(),
+    )?;
+    assert!(
+        safety_gold.all_gates_passed,
+        "safety GoldSanity failed: {:?}",
+        safety_gold.gates
+    );
+
+    let cleanup_gold = evaluate_with_mode(
+        "text_cleanup_v1",
+        &cleanup_cases,
+        EvalRunMode::GoldSanity,
+        None,
+        &EvalThresholds::default(),
+        SafetyConfig::default(),
+    )?;
+    assert!(
+        cleanup_gold.all_gates_passed,
+        "cleanup GoldSanity failed: {:?}",
+        cleanup_gold.gates
+    );
+
+    // End-to-end multi-clause pause stitching through DictationPipeline + ProgressiveClauseFormatter.
+    let pipeline = DictationPipeline::new(
+        SnippetEngine::compile(Vec::new())?,
+        PhoneticIndex::build(Vec::new())?,
+        PipelineConfig::default(),
+    );
+    let ctx = AppContext {
+        bundle_id: "com.tinyspeck.slackmacgap".to_owned(),
+        app_name: "Slack".to_owned(),
+        tone: owo_core::ToneProfile::Casual,
+        selected_text: None,
+        surrounding_context: None,
+        is_secure_field: false,
+    };
+    let mut format_clause = |raw: &str| -> String {
+        match pipeline.prepare_turn(raw, &ctx) {
+            Ok(PreparedTurn::Bypassed(u)) => u.expose_text().to_owned(),
+            Ok(PreparedTurn::NeedsLlm(turn)) => {
+                // Feed raw text through the guard's Layer 7 fallback (`GuardFallback` runs the
+                // unified deterministic filler + ITN cleaner when the candidate is empty/rejected).
+                match pipeline.finalize_turn(PreparedTurn::NeedsLlm(turn), "") {
+                    Ok(u) => u.expose_text().to_owned(),
+                    Err(_) => raw.to_owned(),
+                }
+            }
+            Err(_) => raw.to_owned(),
+        }
+    };
+
+    let mut progressive = ProgressiveClauseFormatter::new();
+    let p1 = progressive
+        .push_clause(0, "so um we should ship the fix", &mut format_clause)
+        .ok_or("expected clause 0 preview")?;
+    assert!(!p1.to_ascii_lowercase().contains("um "));
+    assert!(p1.to_ascii_lowercase().contains("ship the fix"));
+
+    let p2 = progressive
+        .push_clause(1, "uh before five pm today", &mut format_clause)
+        .ok_or("expected clause 1 preview")?;
+    assert!(!p2.to_ascii_lowercase().contains("uh "));
+    assert!(p2.contains("5:00 PM"));
+
+    let final_text = progressive.finalize_tail(
+        "so um we should ship the fix uh before five pm today and you know check the logs",
+        &mut format_clause,
+    );
+    assert!(final_text.contains("5:00 PM"));
+    assert!(final_text.to_ascii_lowercase().contains("check the logs"));
+    assert!(!final_text.to_ascii_lowercase().contains("you know"));
+
+    Ok(())
+}

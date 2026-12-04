@@ -190,6 +190,8 @@ pub fn strip_chatml_and_think_tokens(payload: &str) -> String {
             "<|endoftext|>",
             "<think>",
             "</think>",
+            "<cleaned>",
+            "</cleaned>",
             "<|object_ref_start|>",
             "<|object_ref_end|>",
             "<|box_start|>",
