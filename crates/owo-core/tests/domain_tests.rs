@@ -422,3 +422,60 @@ fn app_context_enforces_bounds_redacts_debug_and_blocks_whitespace_bypass()
     assert!(!secure_field.allows_context_read());
     Ok(())
 }
+
+#[test]
+fn speak_config_parses_cleanup_level_provider_and_style_presets()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_core::{CleanupLevel, CleanupProvider, MAX_STYLE_OVERRIDES, StylePreset};
+
+    let toml_cfg = r#"
+        [dictation]
+        cleanup_level = "light"
+        cleanup_provider = "local_qwen3"
+        progressive_pause_cleanup = false
+
+        [style]
+        default_preset = "formal"
+        personal_chat = "very_casual"
+        work_chat = "casual"
+        email = "formal"
+
+        [style.per_app_overrides]
+        "com.tinyspeck.slackmacgap" = "excited"
+        "com.apple.MobileSMS" = "very_casual"
+    "#;
+    let parsed = SpeakConfig::from_toml_str(toml_cfg)?;
+    assert_eq!(parsed.dictation.cleanup_level, CleanupLevel::Light);
+    assert_eq!(
+        parsed.dictation.cleanup_provider,
+        CleanupProvider::LocalQwen3
+    );
+    assert!(!parsed.dictation.progressive_pause_cleanup);
+    assert_eq!(parsed.style.default_preset, StylePreset::Formal);
+    assert_eq!(parsed.style.personal_chat, StylePreset::VeryCasual);
+    assert_eq!(
+        parsed
+            .style
+            .per_app_overrides
+            .get("com.tinyspeck.slackmacgap")
+            .copied(),
+        Some(StylePreset::Excited)
+    );
+
+    // Exceeding MAX_STYLE_OVERRIDES fails closed.
+    let mut too_many = SpeakConfig::default();
+    for i in 0..=MAX_STYLE_OVERRIDES {
+        too_many
+            .style
+            .per_app_overrides
+            .insert(format!("com.example.app{i}"), StylePreset::Casual);
+    }
+    assert!(matches!(
+        too_many.validate(),
+        Err(OwoError::ConfigValidation {
+            field: "style.per_app_overrides",
+            ..
+        })
+    ));
+    Ok(())
+}
