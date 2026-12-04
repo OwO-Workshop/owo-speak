@@ -10,7 +10,7 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::code_format::format_code_mode;
 use crate::itn::{apply_spoken_punctuation, normalize_itn_pre_llm};
-use crate::phonetic_rag::RetrievedCandidate;
+use crate::phonetic_rag::{RetrievedCandidate, apply_high_confidence_phonetic_substitutions};
 use crate::profiles::{AppProfile, apply_post_rules};
 use crate::prompt::strip_ansi_and_control_output;
 
@@ -131,8 +131,8 @@ const SHELL_INJECTION_PATTERNS: &[&str] = &[
 ];
 
 /// Strong multi-word/cancel self-repair markers that legitimately permit shortening below `0.45x`
-/// word count and relaxing recall (output precision remains strictly enforced; standalone weak
-/// words like `"actually"` or `"sorry"` never disable truncation or grounding).
+/// word count and relaxing recall (output precision remains strictly enforced; sentence-initial
+/// weak words like leading `"actually"` or `"sorry"` never disable truncation or grounding).
 const STRONG_REPAIR_MARKERS: &[&str] = &[
     "scratch that",
     "no wait",
@@ -148,7 +148,42 @@ const STRONG_REPAIR_MARKERS: &[&str] = &[
     "actually make that",
     "actually make it",
     "actually no",
+    "no actually",
     "sorry i meant",
+    "no sorry",
+    "sorry no",
+    "no i mean",
+    "no i meant",
+    "or rather",
+];
+
+/// Preceding pronouns/auxiliaries after which `"actually"` acts as a normal emphasis adverb
+/// rather than a mid-utterance self-repair cue.
+const ADVERBIAL_ACTUALLY_PRECEDING: &[&str] = &[
+    "i", "we", "you", "they", "he", "she", "it", "is", "are", "was", "were", "do", "does", "did",
+    "can", "could", "will", "would", "should", "have", "has", "had", "not", "dont", "don't",
+    "doesnt", "doesn't", "didnt", "didn't", "wont", "won't", "cant", "can't",
+];
+
+/// Preceding words after which `"wait"` is an ordinary verb rather than a self-repair cue.
+const VERBAL_WAIT_PRECEDING: &[&str] = &[
+    "to", "can", "cant", "can't", "cannot", "dont", "don't", "wont", "won't", "did", "didnt",
+    "didn't", "please", "just", "will", "should", "must", "might", "could", "would", "lets",
+    "let's", "we", "i", "you", "they", "he", "she", "not",
+];
+
+/// Preceding words after which `"no"` is a semantic negation determiner (e.g. `"is no bug"`,
+/// `"with no errors"`) rather than a mid-utterance discourse self-repair cue.
+const SEMANTIC_NO_PRECEDING: &[&str] = &[
+    "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "having", "with",
+    "without", "for", "of", "in", "at", "to", "on", "by", "from", "under", "over", "there",
+    "there's", "theres", "here", "here's", "heres", "found", "find", "saw", "see", "left", "leave",
+    "leaves", "got", "get", "gets", "made", "make", "makes", "need", "needs", "want", "wants",
+    "takes", "take", "shows", "show", "gives", "give", "contains", "contain", "returns", "return",
+    "produced", "produces", "produce", "reported", "reports", "report", "caused", "causes",
+    "cause", "means", "mean", "requires", "require", "accepts", "accept", "allows", "allow",
+    "said", "say", "says", "answered", "replied", "or", "and", "if", "but", "than", "that",
+    "which",
 ];
 
 /// Negation cue tokens tracked for polarity-preservation verification in Dictation Mode.
@@ -198,7 +233,7 @@ const NEGATION_TOKENS: &[&str] = &[
 /// Unambiguous filled pauses stripped by Layer 7 deterministic fallback.
 const FALLBACK_HARD_FILLERS: &[&str] = &["um", "uh", "er", "erm", "ah", "hmm", "uhh", "umm"];
 /// Single-word discourse fillers stripped by Layer 7 deterministic fallback.
-const FALLBACK_DISCOURSE_FILLERS: &[&str] = &["basically", "honestly"];
+const FALLBACK_DISCOURSE_FILLERS: &[&str] = &["basically", "honestly", "literally"];
 /// Interrogative sentence starters used for Layer 7 fallback punctuation.
 const QUESTION_STARTERS: &[&str] = &[
     "what", "who", "where", "when", "why", "how", "is", "are", "can", "could", "would", "do",
@@ -563,8 +598,11 @@ pub fn verify_and_clean(
     );
 
     // Layer 7: On ANY hard violation, discard LLM output and return safe deterministic fallback.
+    // Preserve legitimately empty output when every raw ASR token was a filler word (never
+    // resurrect `"like"` -> `"Like."`), while preserving fail-safe fallback for dropped substance.
+    let all_filler_raw = is_all_filler_utterance(input.post_sentinel_asr);
     if !violations.is_empty()
-        || (candidate.is_empty() && !input.post_sentinel_asr.trim().is_empty())
+        || (candidate.is_empty() && !input.post_sentinel_asr.trim().is_empty() && !all_filler_raw)
     {
         let fallback = deterministic_fallback_clean(input);
         return GuardOutcome::FallbackUsed {
@@ -719,7 +757,10 @@ fn check_layer2_length_and_collapse(
         push_unique(violations, GuardViolation::LengthExpansionExceeded);
     }
 
-    if raw_words >= 4 && !has_strong_repair_marker(input.raw_asr_sanitized) {
+    if raw_words >= 4
+        && !has_strong_repair_marker(input.raw_asr_sanitized)
+        && !is_all_filler_utterance(input.post_sentinel_asr)
+    {
         let min_words = ((raw_words as f64) * config.min_truncation_ratio).floor() as usize;
         if cleaned_words < min_words {
             push_unique(violations, GuardViolation::UnpromptedTruncation);
@@ -859,7 +900,37 @@ fn check_layer3_jaccard_grounding(
     let jaccard = intersection as f64 / union as f64;
 
     let has_strong_repair = has_strong_repair_marker(input.raw_asr_sanitized);
-    if !has_strong_repair && jaccard < config.min_jaccard_grounding {
+    let dropped_interrogative = ["what", "who", "where", "when", "why", "how"]
+        .iter()
+        .any(|q| effective_raw.contains(*q) && !cand_whole.contains(*q));
+    let uncovered_raw: Vec<&String> = effective_raw
+        .iter()
+        .filter(|r| {
+            !cand_whole.contains(*r)
+                && !matched_raw_keys.contains(*r)
+                && !raw_matched_by_camel.contains(*r)
+                && !covered_by_compound.contains(*r)
+        })
+        .collect();
+    let novel_cand: Vec<&String> = cand_whole
+        .iter()
+        .filter(|c| {
+            !raw_parts.contains(*c) && !extra_allowed.contains(*c) && !matched_raw_keys.contains(*c)
+        })
+        .collect();
+    let short_morphological_match = novel_cand.len() == 1
+        && uncovered_raw
+            .iter()
+            .any(|raw_stem| shares_grammatical_root(raw_stem, novel_cand[0]));
+    let short_grammatical_polish = !has_strong_repair
+        && !dropped_interrogative
+        && cand_whole.len() <= 6
+        && effective_raw.len() <= 6
+        && matched_allowed >= 1
+        && covered_raw >= effective_raw.len().saturating_sub(1)
+        && (novel_count == 0 || (novel_count == 1 && short_morphological_match));
+
+    if !has_strong_repair && !short_grammatical_polish && jaccard < config.min_jaccard_grounding {
         push_unique(violations, GuardViolation::LowJaccardGrounding);
     }
 
@@ -868,6 +939,8 @@ fn check_layer3_jaccard_grounding(
     let excessive_novel = if has_strong_repair {
         (cand_whole.len() >= 3 && output_precision < 0.85)
             || (cand_whole.len() <= 2 && novel_count >= 1)
+    } else if short_grammatical_polish {
+        false
     } else if cand_whole.len() <= 6 {
         novel_count > 2 || (novel_count >= 1 && jaccard < 0.75)
     } else {
@@ -1087,16 +1160,14 @@ fn deterministic_fallback_clean(input: &GuardInput<'_>) -> String {
     let mut cleaned = lines.join("\n");
 
     if cleaned.trim().is_empty() {
+        if is_all_filler_utterance(input.post_sentinel_asr) {
+            return String::new();
+        }
         cleaned = input.post_sentinel_asr.trim().to_owned();
     }
 
     // Apply high-confidence exact/alias dictionary terms without introducing false slips.
-    for cand in input.active_candidates {
-        if cand.score >= 0.85 && !cand.matched_ngram.is_empty() {
-            cleaned =
-                replace_phrase_case_insensitive(&cleaned, &cand.matched_ngram, &cand.canonical);
-        }
-    }
+    cleaned = apply_high_confidence_phonetic_substitutions(&cleaned, input.active_candidates);
     cleaned = repair_protected_term_casing(&cleaned, input.active_candidates);
 
     // Basic sentence capitalization and punctuation for prose profiles.
@@ -1385,31 +1456,49 @@ fn all_inline_backticks_are_safe_grounded_identifiers(
     saw_pair
 }
 
-fn replace_phrase_case_insensitive(text: &str, phrase: &str, replacement: &str) -> String {
-    if !phrase.is_ascii() || text.len() < phrase.len() {
-        return text.to_owned();
+/// Returns `true` when `raw` is non-empty and every non-punctuation token is a filler word
+/// (`um`, `uh`, `like`, `basically`, `honestly`, `literally`, `actually`, `you know`, `i mean`,
+/// `sort of`, `kind of`), so legitimately stripped empty output is preserved instead of resurrected.
+#[must_use]
+pub fn is_all_filler_utterance(raw: &str) -> bool {
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    if words.is_empty() {
+        return false;
     }
-    let bytes = text.as_bytes();
-    let lower_text = text.to_ascii_lowercase();
-    let lower_phrase = phrase.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-
-    while let Some(rel) = lower_text[cursor..].find(&lower_phrase) {
-        let start = cursor + rel;
-        let end = start + phrase.len();
-        let left_ok = start == 0 || !is_word_byte(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
-        out.push_str(&text[cursor..start]);
-        if left_ok && right_ok {
-            out.push_str(replacement);
-        } else {
-            out.push_str(&text[start..end]);
+    let mut saw_alpha = false;
+    let mut i = 0usize;
+    while i < words.len() {
+        let token = words[i];
+        if token.starts_with('«') && token.ends_with('»') {
+            return false;
         }
-        cursor = end;
+        let norm = normalize_word_edge_punct(token);
+        if norm.is_empty() {
+            i += 1;
+            continue;
+        }
+        saw_alpha = true;
+        if i + 1 < words.len() {
+            let next_norm = normalize_word_edge_punct(words[i + 1]);
+            if (norm == "you" && next_norm == "know")
+                || (norm == "i" && next_norm == "mean")
+                || ((norm == "sort" || norm == "kind") && next_norm == "of")
+            {
+                i += 2;
+                continue;
+            }
+        }
+        if FALLBACK_HARD_FILLERS.contains(&norm.as_str())
+            || FALLBACK_DISCOURSE_FILLERS.contains(&norm.as_str())
+            || norm == "like"
+            || norm == "actually"
+        {
+            i += 1;
+            continue;
+        }
+        return false;
     }
-    out.push_str(&text[cursor..]);
-    out
+    saw_alpha
 }
 
 fn normalize_word_edge_punct(token: &str) -> String {
@@ -1453,19 +1542,166 @@ fn has_strong_repair_marker(raw_asr: &str) -> bool {
             .collect::<Vec<_>>()
             .join(" ")
     );
-    STRONG_REPAIR_MARKERS
+    if STRONG_REPAIR_MARKERS
         .iter()
         .any(|marker| normalized.contains(&format!(" {marker} ")))
+    {
+        return true;
+    }
+
+    // Contextual mid-utterance repairs ("actually", "i mean", "wait", discourse "no"):
+    // must follow at least one prior word and precede at least one replacement word, so
+    // sentence-initial discourse lead-ins (e.g. "actually I think...") never disable truncation.
+    let raw_tokens: Vec<&str> = raw_asr.split_whitespace().collect();
+    let norm_tokens: Vec<String> = raw_tokens
+        .iter()
+        .map(|tok| normalize_apostrophe_token(tok))
+        .collect();
+    for idx in 1..norm_tokens.len() {
+        let prev_punct_break = raw_tokens[idx - 1].ends_with([',', '.', ';', '-', '—']);
+        let tok_punct_break = raw_tokens[idx].ends_with([',', '.', ';', '-', '—']);
+
+        // Mid-utterance "actually" (excluding adverbial uses like "I actually liked").
+        if norm_tokens[idx] == "actually"
+            && idx + 1 < norm_tokens.len()
+            && (prev_punct_break
+                || tok_punct_break
+                || !ADVERBIAL_ACTUALLY_PRECEDING.contains(&norm_tokens[idx - 1].as_str()))
+        {
+            return true;
+        }
+
+        // Mid-utterance "i mean" repair ("meet tuesday i mean wednesday").
+        if norm_tokens[idx] == "i" && idx + 2 < norm_tokens.len() && norm_tokens[idx + 1] == "mean"
+        {
+            return true;
+        }
+
+        // Mid-utterance "wait" repair ("meet at three wait four", "tuesday, wait, wednesday").
+        if norm_tokens[idx] == "wait"
+            && idx + 1 < norm_tokens.len()
+            && (prev_punct_break
+                || tok_punct_break
+                || !VERBAL_WAIT_PRECEDING.contains(&norm_tokens[idx - 1].as_str()))
+        {
+            return true;
+        }
+
+        // Mid-utterance discourse "no" repair ("meet tuesday, no, wednesday", "call bob no alice").
+        if is_discourse_no_repair(&raw_tokens, &norm_tokens, idx) {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_apostrophe_token(tok: &str) -> String {
+    tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}')
+        .replace('\u{2019}', "'")
+        .to_ascii_lowercase()
+}
+
+fn is_discourse_no_repair(raw_tokens: &[&str], norm_tokens: &[String], idx: usize) -> bool {
+    if norm_tokens.get(idx).map(String::as_str) != Some("no") {
+        return false;
+    }
+    // Explicit repair bigrams containing "no" (anywhere).
+    let prev = idx
+        .checked_sub(1)
+        .and_then(|p| norm_tokens.get(p))
+        .map(String::as_str);
+    let next = norm_tokens.get(idx + 1).map(String::as_str);
+    if matches!(prev, Some("wait" | "actually" | "sorry"))
+        || matches!(next, Some("wait" | "actually" | "sorry"))
+        || (next == Some("i")
+            && matches!(
+                norm_tokens.get(idx + 2).map(String::as_str),
+                Some("mean" | "meant")
+            ))
+    {
+        return true;
+    }
+    // Mid-utterance repair "no" requires both a preceding clause and a following replacement.
+    if idx == 0 || idx + 1 >= norm_tokens.len() {
+        return false;
+    }
+    let prev_punct_break = raw_tokens[idx - 1].ends_with([',', '.', ';', '-', '—']);
+    let tok_punct_break = raw_tokens[idx].ends_with([',', '.', ';', '-', '—']);
+    if prev_punct_break || tok_punct_break {
+        return true;
+    }
+    !prev.is_some_and(|p| SEMANTIC_NO_PRECEDING.contains(&p))
+}
+
+fn shares_grammatical_root(a: &str, b: &str) -> bool {
+    if a.len() < 2
+        || b.len() < 2
+        || !a.bytes().all(|ch| ch.is_ascii_alphabetic())
+        || !b.bytes().all(|ch| ch.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    let common_prefix = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    let min_len = a.len().min(b.len());
+    let max_len = a.len().max(b.len());
+    if (min_len <= 4 && common_prefix >= 2 && max_len.saturating_sub(common_prefix) <= 3)
+        || (min_len >= 5 && common_prefix >= 3 && max_len.saturating_sub(common_prefix) <= 4)
+    {
+        return true;
+    }
+    const IRREGULAR_PAIRS: &[(&str, &str)] = &[
+        ("go", "went"),
+        ("go", "gone"),
+        ("buy", "bought"),
+        ("run", "ran"),
+        ("eat", "ate"),
+        ("eat", "eaten"),
+        ("see", "saw"),
+        ("see", "seen"),
+        ("say", "said"),
+        ("make", "made"),
+        ("take", "took"),
+        ("take", "taken"),
+        ("give", "gave"),
+        ("give", "given"),
+        ("come", "came"),
+        ("write", "wrote"),
+        ("write", "written"),
+        ("wrote", "written"),
+        ("send", "sent"),
+        ("build", "built"),
+        ("find", "found"),
+        ("get", "got"),
+        ("get", "gotten"),
+        ("break", "broke"),
+        ("break", "broken"),
+        ("broke", "broken"),
+        ("good", "better"),
+        ("bad", "worse"),
+    ];
+    IRREGULAR_PAIRS
+        .iter()
+        .any(|&(x, y)| (a == x && b == y) || (a == y && b == x))
 }
 
 fn count_negation_cues(text: &str) -> usize {
-    text.split_whitespace()
-        .map(|tok| {
-            tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}')
-                .replace('\u{2019}', "'")
-                .to_ascii_lowercase()
+    let raw_tokens: Vec<&str> = text.split_whitespace().collect();
+    let norm_tokens: Vec<String> = raw_tokens
+        .iter()
+        .map(|tok| normalize_apostrophe_token(tok))
+        .collect();
+    norm_tokens
+        .iter()
+        .enumerate()
+        .filter(|&(idx, tok)| {
+            if !NEGATION_TOKENS.contains(&tok.as_str()) {
+                return false;
+            }
+            if tok == "no" && is_discourse_no_repair(&raw_tokens, &norm_tokens, idx) {
+                return false;
+            }
+            true
         })
-        .filter(|tok| NEGATION_TOKENS.contains(&tok.as_str()))
         .count()
 }
 

@@ -983,6 +983,122 @@ fn deterministic_backend_integrates_end_to_end_with_owo_dictation_pipeline() -> 
     Ok(())
 }
 
+#[test]
+fn deterministic_cleanup_strips_soft_fillers_collapses_phonetic_stutters_and_applies_phonetic_rag()
+-> LlmResult<()> {
+    use owo_dictation::{PhoneticCategory, PhoneticEntry, RetrievedCandidate};
+
+    // Soft discourse fillers stripped while preserving semantic "actually" and repair cues.
+    assert_eq!(
+        clean_transcript_deterministic(
+            "so um I think we should like basically ship the uh the fix today you know"
+        )
+        .as_str(),
+        "So I think we should ship the fix today."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("I mean honestly it is literally broken").as_str(),
+        "It is broken."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("actually, we should ship this now").as_str(),
+        "We should ship this now."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("actually we should keep the prefix enabled").as_str(),
+        "Actually we should keep the prefix enabled."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("I actually liked the dark pill design").as_str(),
+        "I actually liked the dark pill design."
+    );
+
+    // Pure-filler utterance yields empty string (never resurrected into "Like.").
+    assert_eq!(clean_transcript_deterministic("like").as_str(), "");
+    assert_eq!(
+        clean_transcript_deterministic("um uh like basically").as_str(),
+        ""
+    );
+
+    // Adjacent phonetic/homophone stutters collapse cleanly while ordinary distinct words stay intact.
+    assert_eq!(
+        clean_transcript_deterministic("using WISPR whisper daily").as_str(),
+        "Using whisper daily."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("WISPR whisper").as_str(),
+        "Whisper."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("put it in an archive and test toast notifications")
+            .as_str(),
+        "Put it in an archive and test toast notifications."
+    );
+
+    // High-confidence (>= 0.85) PhoneticRAG alias substitution runs through DeterministicCleanupBackend,
+    // while low-confidence (< 0.85) candidates are NOT substituted.
+    let phonetic = PhoneticIndex::build(vec![PhoneticEntry {
+        canonical: "OwO Speak".to_owned(),
+        aliases: vec!["oh woe speak".to_owned()],
+        category: PhoneticCategory::PersonalVocab,
+        boost_weight: 0.8,
+        case_sensitive: true,
+    }])?;
+    let pipeline = DictationPipeline::with_seams(
+        SnippetEngine::compile(Vec::new())?,
+        phonetic,
+        Arc::new(FixedClock {
+            year: 2026,
+            month: 12,
+            day: 4,
+        }),
+        Arc::new(FixedRandom([0x21, 0x43, 0x65, 0x87])),
+        PipelineConfig::default(),
+    );
+    let ctx = AppContext::new(
+        "com.tinyspeck.slackmacgap",
+        "Slack",
+        ToneProfile::default(),
+        None,
+        None,
+        false,
+    )?;
+
+    let prepared = pipeline.prepare_turn("um try oh woe speak for dictation", &ctx)?;
+    let turn = match &prepared {
+        PreparedTurn::NeedsLlm(t) => t,
+        PreparedTurn::Bypassed(_) => {
+            return Err(LlmError::InferenceFailed {
+                context: "phonetic rag test",
+                detail: "expected NeedsLlm".to_owned(),
+            });
+        }
+    };
+    let mut backend = DeterministicCleanupBackend::new();
+    let request = CleanupRequest::from_prompt_bundle(&turn.prompt);
+    let response = backend.rewrite_with_pld(&request)?;
+    assert_eq!(response.text.as_str(), "Try OwO Speak for dictation.");
+
+    let finalized = pipeline.finalize_turn(prepared, response.text.as_str())?;
+    assert_eq!(finalized.path, ExecutionPath::LlmAccepted);
+    // Slack (`AppProfile::Chat`) strips trailing period on short chat messages.
+    assert_eq!(finalized.expose_text(), "Try OwO Speak for dictation");
+
+    // Candidates below 0.85 must NOT substitute deterministically.
+    let low_conf_req = CleanupRequest::new("user", "check the kernel logs")
+        .with_phonetic_candidates(vec![RetrievedCandidate {
+            canonical: "Colonel".to_owned(),
+            category: PhoneticCategory::PersonalVocab,
+            score: 0.84,
+            matched_ngram: "kernel".to_owned(),
+            case_sensitive: true,
+        }]);
+    let low_conf_resp = backend.rewrite_with_pld(&low_conf_req)?;
+    assert_eq!(low_conf_resp.text.as_str(), "Check the kernel logs.");
+
+    Ok(())
+}
+
 // ============================================================================
 // 4. Safe-Rust GGUF Pre-Validator security tests
 // ============================================================================

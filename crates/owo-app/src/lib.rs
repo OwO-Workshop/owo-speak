@@ -28,10 +28,11 @@ pub use commands::{
 pub use error::{AppError, AppResult};
 pub use live_app::{
     DesktopCommand, FocusMismatchRecovery, LiveAsrFlavor, LiveDesktopCoordinator,
-    POST_RELEASE_SILENCE_STOP_MS, POST_RELEASE_TAIL_GRACE_MS, SharedAsrBackend, WorkerEvent,
-    build_hotword_hints, capture_post_release_tail, clamp_preroll_ms, classify_focus_mismatch,
-    discover_models_dir, drain_dsp_frames_into_asr, inject_preroll_snapshot_into_asr,
-    open_live_asr_backend, run_live_desktop_app,
+    POST_RELEASE_SILENCE_STOP_MS, POST_RELEASE_TAIL_GRACE_MS, SharedAsrBackend, VocabMtimeStamp,
+    WHOLE_UTTERANCE_WORD_LIMIT, WorkerEvent, build_hotword_hints, build_progressive_config,
+    capture_post_release_tail, clamp_preroll_ms, classify_focus_mismatch, discover_models_dir,
+    drain_dsp_frames_into_asr, inject_preroll_snapshot_into_asr, open_live_asr_backend,
+    run_live_desktop_app, should_use_progressive_tail_finalize,
 };
 pub use transcript_window::{
     MAX_FEED_ENTRIES, TranscriptEntry, TranscriptFeedModel, TranscriptWindow,

@@ -23,14 +23,14 @@ use crate::types::{
     zeroize_f32_vec,
 };
 
-/// Default inter-clause VAD silence pause trigger (`250 ms`).
-pub const DEFAULT_CLAUSE_PAUSE_MS: u64 = 250;
+/// Default inter-clause VAD silence pause trigger (`500 ms`, avoids splitting brief hesitations).
+pub const DEFAULT_CLAUSE_PAUSE_MS: u64 = 500;
 
 /// Minimum allowed inter-clause VAD silence pause (`250 ms`).
 pub const MIN_CLAUSE_PAUSE_MS: u64 = 250;
 
-/// Maximum allowed inter-clause VAD silence pause (`320 ms`).
-pub const MAX_CLAUSE_PAUSE_MS: u64 = 320;
+/// Maximum allowed inter-clause VAD silence pause (`5_000 ms`, matches `SpeakConfig.dictation.vad_pause_ms`).
+pub const MAX_CLAUSE_PAUSE_MS: u64 = 5_000;
 
 /// Default maximum active speech window before forced lowest-energy split (`10_000 ms`).
 pub const DEFAULT_MAX_SPEECH_WINDOW_MS: u64 = 10_000;
@@ -76,7 +76,7 @@ const MAX_IN_FLIGHT_CLAUSES: usize = 32;
 /// Validated configuration for [`ProgressiveAsrSession`].
 #[derive(Debug, Clone)]
 pub struct ProgressiveConfig {
-    /// Inter-clause silence pause threshold (`250..=320 ms`, default `250 ms`).
+    /// Inter-clause silence pause threshold (`250..=5_000 ms`, default `500 ms`).
     pub pause_threshold_ms: u64,
     /// Maximum continuous speech window (`8_000..=12_000 ms`, default `10_000 ms`).
     pub max_window_ms: u64,
@@ -88,6 +88,8 @@ pub struct ProgressiveConfig {
     pub hotwords: Option<HotwordHints>,
     /// Optional BCP-47 language tag forwarded to every clause request.
     pub language_tag: Option<String>,
+    /// Whether progressive chunk splitting is active (disables per-chunk ASR auto-punctuation).
+    pub progressive_splitting: bool,
 }
 
 impl Default for ProgressiveConfig {
@@ -99,6 +101,7 @@ impl Default for ProgressiveConfig {
             filter_config: HallucinationFilterConfig::default(),
             hotwords: None,
             language_tag: None,
+            progressive_splitting: true,
         }
     }
 }
@@ -742,7 +745,8 @@ impl ProgressiveAsrSession {
             self.config.hotwords.clone(),
             self.config.language_tag.clone(),
             clause_host_time,
-        )?;
+        )?
+        .with_progressive_chunk(self.config.progressive_splitting);
 
         let seq = self.next_seq;
         self.next_seq = self

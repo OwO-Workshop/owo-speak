@@ -1,9 +1,11 @@
 //! Static KV-cacheable system prompt, Unicode hygiene, and per-request XML spotlighting.
 
+use std::fmt;
+
 use owo_core::{AppContext, MAX_CONTEXT_CHARS, SensitiveText};
 
 use crate::error::{DictationError, DictationResult};
-use crate::phonetic_rag::PhoneticRetrieval;
+use crate::phonetic_rag::{PhoneticRetrieval, RetrievedCandidate};
 use crate::profiles::AppProfile;
 
 /// Maximum untrusted UI/selected context characters admitted into a prompt (`1,024`).
@@ -37,7 +39,13 @@ pub const STATIC_SYSTEM_PROMPT: &str = concat!(
     "RAW: we need three things first milk second eggs third bread\n",
     "OUT: <cleaned>We need three things:\n- Milk\n- Eggs\n- Bread</cleaned>\n",
     "RAW: run cargo test dash dash workspace and inspect pending withdrawal amount\n",
-    "OUT: <cleaned>Run cargo test --workspace and inspect pendingWithdrawalAmount.</cleaned>"
+    "OUT: <cleaned>Run cargo test --workspace and inspect pendingWithdrawalAmount.</cleaned>\n",
+    "RAW: we could use an api or. Like. Our own custom model.\n",
+    "OUT: <cleaned>We could use an API or our own custom model.</cleaned>\n",
+    "RAW: when we ship this. Later today, we should, check the metrics.\n",
+    "OUT: <cleaned>When we ship this later today, we should check the metrics.</cleaned>\n",
+    "RAW: yeah so. Basically, if the cache misses. It falls back to disk.\n",
+    "OUT: <cleaned>If the cache misses, it falls back to disk.</cleaned>"
 );
 
 /// Number of random bytes encoded into each per-request XML spotlighting tag (8 hex chars).
@@ -86,7 +94,6 @@ impl Default for SpotlightingConfig {
 }
 
 /// Assembled KV-cache-friendly prompt ready for `owo-llm` (`CleanupBackend`).
-#[derive(Debug)]
 pub struct PromptBundle {
     /// Always points to [`STATIC_SYSTEM_PROMPT`] (byte-for-byte immutable).
     pub system_prompt: &'static str,
@@ -100,6 +107,22 @@ pub struct PromptBundle {
     pub transcript_tag: String,
     /// Optional per-request random XML tag name wrapping untrusted UI context.
     pub untrusted_data_tag: Option<String>,
+    /// Retrieved Phonetic RAG candidates for this turn (used by deterministic/fallback cleanup).
+    pub phonetic_candidates: Vec<RetrievedCandidate>,
+}
+
+impl fmt::Debug for PromptBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PromptBundle")
+            .field("system_prompt_len", &self.system_prompt.len())
+            .field("user_turn", &self.user_turn)
+            .field("assistant_prefill", &self.assistant_prefill)
+            .field("max_tokens", &self.max_tokens)
+            .field("transcript_tag", &self.transcript_tag)
+            .field("untrusted_data_tag", &self.untrusted_data_tag)
+            .field("phonetic_candidate_count", &self.phonetic_candidates.len())
+            .finish()
+    }
 }
 
 /// Strips invisible Unicode Tags (`U+E0000..=U+E007F`), zero-width chars, BiDi overrides,
@@ -407,6 +430,7 @@ pub fn build_prompt_bundle_with_mode(
         max_tokens,
         transcript_tag,
         untrusted_data_tag,
+        phonetic_candidates: phonetic.all_candidates().cloned().collect(),
     })
 }
 

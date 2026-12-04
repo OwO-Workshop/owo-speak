@@ -282,19 +282,22 @@ impl DictationPipeline {
             }));
         }
 
-        // 4. Clean-Utterance Fast-Path Bypass (<1 ms).
-        if classify_fast_path(
-            post_sentinel_asr.as_str(),
-            profile,
-            &phonetic,
-            is_command_mode,
-        ) == FastPathDecision::Bypass
+        // 4a. Pre-LLM deterministic Tier-A ITN + spoken punctuation + developer code formatting
+        //     (for Dictation Mode only; Command Mode instructions stay verbatim).
+        let normalized_for_llm = if is_command_mode {
+            post_sentinel_asr.as_str().to_owned()
+        } else {
+            let itn = apply_spoken_punctuation(&normalize_itn_pre_llm(post_sentinel_asr.as_str()));
+            format_code_mode(&itn, profile, code_symbols, code_symbols)
+        };
+
+        // 4b. Clean-Utterance Fast-Path Bypass (<1 ms) evaluated after ITN + code-mode formatting.
+        if classify_fast_path(&normalized_for_llm, profile, &phonetic, is_command_mode)
+            == FastPathDecision::Bypass
         {
-            let hydrated = self.snippets.hydrate(
-                post_sentinel_asr.as_str(),
-                &snippet_table,
-                self.clock.as_ref(),
-            );
+            let hydrated =
+                self.snippets
+                    .hydrate(&normalized_for_llm, &snippet_table, self.clock.as_ref());
             let ruled = apply_post_rules(profile, hydrated.as_str());
             return Ok(PreparedTurn::Bypassed(FinalizedUtterance {
                 text: SensitiveText::new(ruled),
@@ -303,15 +306,6 @@ impl DictationPipeline {
                 violations: Vec::new(),
             }));
         }
-
-        // 4b. Pre-LLM deterministic Tier-A ITN + spoken punctuation + developer code formatting
-        //     (for Dictation Mode only; Command Mode instructions stay verbatim).
-        let normalized_for_llm = if is_command_mode {
-            post_sentinel_asr.as_str().to_owned()
-        } else {
-            let itn = apply_spoken_punctuation(&normalize_itn_pre_llm(post_sentinel_asr.as_str()));
-            format_code_mode(&itn, profile, code_symbols, code_symbols)
-        };
 
         // 5. Assemble KV-cache-preserving, spotlighted prompt bundle.
         let prompt = build_prompt_bundle_with_mode(

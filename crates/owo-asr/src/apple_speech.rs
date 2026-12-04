@@ -97,6 +97,7 @@ pub trait AppleSpeechRuntime: Send {
         locale_id: &str,
         samples_16k: &[f32],
         contextual_strings: &[String],
+        adds_punctuation: bool,
     ) -> AsrResult<Zeroizing<String>>;
 }
 
@@ -160,6 +161,7 @@ impl AsrBackend for AppleSpeechBackend {
             locale,
             request.samples_16k(),
             &contextual_strings,
+            !request.is_progressive_chunk(),
         )?;
         let inference_ms = start.elapsed().as_secs_f64() * 1_000.0;
         let rtfx = AsrMetrics::compute_rtfx(duration_ms, inference_ms);
@@ -232,6 +234,7 @@ impl AppleSpeechRuntime for SwiftAppleSpeechRuntime {
         locale_id: &str,
         samples_16k: &[f32],
         contextual_strings: &[String],
+        adds_punctuation: bool,
     ) -> AsrResult<Zeroizing<String>> {
         let locale_c = CString::new(locale_id).map_err(|_| AsrError::InvalidConfig {
             field: "locale_id",
@@ -265,6 +268,7 @@ impl AppleSpeechRuntime for SwiftAppleSpeechRuntime {
                 samples_16k.len(),
                 terms_ptr,
                 term_ptrs.len(),
+                i32::from(adds_punctuation),
                 out_buf.as_mut_ptr(),
                 out_buf.len(),
                 &mut out_len,
@@ -312,6 +316,7 @@ unsafe extern "C" {
         sample_count: usize,
         hotwords_ptr: *const *const c_char,
         hotwords_count: usize,
+        adds_punctuation: i32,
         out_text_buf: *mut u8,
         out_text_cap: usize,
         out_text_len: *mut usize,

@@ -218,6 +218,7 @@ mod apple_speech_tests {
     struct SimAppleSpeech {
         availability: AppleSpeechAvailability,
         captured_terms: Arc<Mutex<Vec<String>>>,
+        captured_adds_punctuation: Arc<Mutex<Vec<bool>>>,
         reply: String,
     }
 
@@ -231,9 +232,13 @@ mod apple_speech_tests {
             _locale_id: &str,
             _samples_16k: &[f32],
             contextual_strings: &[String],
+            adds_punctuation: bool,
         ) -> AsrResult<Zeroizing<String>> {
             if let Ok(mut guard) = self.captured_terms.lock() {
                 *guard = contextual_strings.to_vec();
+            }
+            if let Ok(mut guard) = self.captured_adds_punctuation.lock() {
+                guard.push(adds_punctuation);
             }
             Ok(Zeroizing::new(self.reply.clone()))
         }
@@ -246,6 +251,7 @@ mod apple_speech_tests {
             Box::new(SimAppleSpeech {
                 availability: AppleSpeechAvailability::OsUnsupported,
                 captured_terms: Arc::new(Mutex::new(Vec::new())),
+                captured_adds_punctuation: Arc::new(Mutex::new(Vec::new())),
                 reply: String::new(),
             }),
         );
@@ -256,6 +262,7 @@ mod apple_speech_tests {
             Box::new(SimAppleSpeech {
                 availability: AppleSpeechAvailability::AssetsMissing,
                 captured_terms: Arc::new(Mutex::new(Vec::new())),
+                captured_adds_punctuation: Arc::new(Mutex::new(Vec::new())),
                 reply: String::new(),
             }),
         );
@@ -269,11 +276,13 @@ mod apple_speech_tests {
     fn apple_speech_caps_contextual_strings_at_100_and_transcribes()
     -> Result<(), Box<dyn std::error::Error>> {
         let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_punct = Arc::new(Mutex::new(Vec::new()));
         let mut backend = AppleSpeechBackend::with_runtime(
             AppleSpeechConfig::default(),
             Box::new(SimAppleSpeech {
                 availability: AppleSpeechAvailability::Available,
                 captured_terms: Arc::clone(&captured),
+                captured_adds_punctuation: Arc::clone(&captured_punct),
                 reply: "dictated via macos speech".to_owned(),
             }),
         )?;
@@ -286,12 +295,23 @@ mod apple_speech_tests {
             entries.push(HotwordEntry::new(format!("Term{idx}"), Vec::new())?);
         }
         let hotwords = HotwordHints::new(entries)?;
-        let req = AsrRequest::new(vec![0.1_f32; 8_000], Some(hotwords), None, 0)?;
+        let req = AsrRequest::new(vec![0.1_f32; 8_000], Some(hotwords.clone()), None, 0)?;
         let transcript = backend.transcribe_segment(&req)?;
 
         assert_eq!(transcript.full_text().expose(), "dictated via macos speech");
-        let terms = captured.lock().map_err(|_| AsrError::WorkerDisconnected)?;
-        assert_eq!(terms.len(), MAX_APPLE_CONTEXTUAL_STRINGS);
+        {
+            let terms = captured.lock().map_err(|_| AsrError::WorkerDisconnected)?;
+            assert_eq!(terms.len(), MAX_APPLE_CONTEXTUAL_STRINGS);
+        }
+
+        // Progressive chunks disable per-chunk auto-punctuation while standalone requests keep it.
+        let prog_req = AsrRequest::new(vec![0.1_f32; 8_000], Some(hotwords), None, 0)?
+            .with_progressive_chunk(true);
+        let _ = backend.transcribe_segment(&prog_req)?;
+        let punct_flags = captured_punct
+            .lock()
+            .map_err(|_| AsrError::WorkerDisconnected)?;
+        assert_eq!(*punct_flags, vec![true, false]);
         Ok(())
     }
 

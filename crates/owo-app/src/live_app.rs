@@ -26,14 +26,17 @@ use objc2_foundation::{NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSTime
 use owo_asr::{
     AppleSpeechBackend, AppleSpeechConfig, ApprovedModelRoot, AsrBackend, AsrError, AsrRequest,
     CoreMlParakeetBackend, CoreMlParakeetConfig, FixtureAsrBackend, HotwordEntry, HotwordHints,
-    ProgressiveAsrSession, ProgressiveConfig, VAD_CONTINUE_THRESHOLD, samples_to_duration_ms,
+    MAX_CLAUSE_PAUSE_MS, MAX_HOTWORD_ALIASES, MIN_CLAUSE_PAUSE_MS, ProgressiveAsrSession,
+    ProgressiveConfig, VAD_CONTINUE_THRESHOLD, samples_to_duration_ms,
 };
 use owo_audio::{
     AudioConfig, AudioSupervisor, AudioTransferConsumer, AuhalCaptureFactory, CaptureMode,
     CoreAudioHardware, DspWorker, EarshotVad, HostTimeBase, PRE_ROLL_MAX_MS, PRE_ROLL_MIN_MS,
     PreRollSnapshot, RouteHandlingOutcome, TARGET_SAMPLE_RATE_HZ, VadAudioFrame, VadEngine,
 };
-use owo_core::{AppContext, KeychainKeyProvider, SpeakConfig, ToneProfile, disable_core_dumps};
+use owo_core::{
+    AppContext, DictionaryEntry, KeychainKeyProvider, SpeakConfig, ToneProfile, disable_core_dumps,
+};
 use owo_core_xpc::{
     CoreEngine, LiveCleanupBackend, OWO_CORE_XPC_SERVICE_ID, open_live_cleanup_backend,
 };
@@ -47,9 +50,9 @@ use owo_macos::{
     InjectionConfig, InjectionResult, KVK_ESCAPE, MacOsError, MenuBarAction, MenuBarPaths,
     MenuBarState, MetalWaveformRenderer, MicrophoneTccStatus, NativeMenuBarController,
     OwOPillWindow, PasteboardBackend, RawTapEvent, RealContextBackend, RealDirectAxBackend,
-    RealFocusProbeBackend, RealKeyEventBackend, RealPasteboardBackend, Rect, ScreenGeometry,
-    SharedMeterBuffer, SystemSettingsPane, TccPermissionsState, TextInjector, ThemePaths,
-    ThemeWatcher, ThreadSleeper, TransientMarkers, TriggerKey, accessibility_status,
+    RealFocusProbeBackend, RealKeyEventBackend, RealPasteboardBackend, Rect, RepoSymbol,
+    ScreenGeometry, SharedMeterBuffer, SystemSettingsPane, TccPermissionsState, TextInjector,
+    ThemePaths, ThemeWatcher, ThreadSleeper, TransientMarkers, TriggerKey, accessibility_status,
     active_screen_geometry, check_fn_conflict, configure_accessory_activation_policy,
     open_system_settings_pane, request_accessibility_trust_prompt,
 };
@@ -57,7 +60,10 @@ use owo_meeting::{
     CoreAudioProcessTap, MeetingConfig, MeetingError, MeetingEvent, MeetingResult, MeetingSession,
     MicAudioSource, TapMode,
 };
-use owo_store::{TranscriptStore, VocabLoadMode, load_dictionary};
+use owo_store::{
+    DICTIONARY_ENCRYPTED_FILENAME, SNIPPETS_ENCRYPTED_FILENAME, TranscriptStore, VocabLoadMode,
+    load_dictionary,
+};
 
 use crate::commands::{AppPaths, build_dictation_pipeline, load_speak_config, save_speak_config};
 use crate::error::{AppError, AppResult};
@@ -1318,24 +1324,27 @@ impl Drop for LivePipelineWorker {
 
 type PersistentCoreEngine = CoreEngine<FixtureAsrBackend, LiveCleanupBackend, KeychainKeyProvider>;
 
+/// Snapshot of config and vocabulary file mtimes used to detect live reloads.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct VocabMtimeStamp {
+pub struct VocabMtimeStamp {
     config_mtime: Option<SystemTime>,
     dict_toml_mtime: Option<SystemTime>,
-    dict_enc_mtime: Option<SystemTime>,
+    dict_owoc_mtime: Option<SystemTime>,
     snip_toml_mtime: Option<SystemTime>,
-    snip_enc_mtime: Option<SystemTime>,
+    snip_owoc_mtime: Option<SystemTime>,
 }
 
 impl VocabMtimeStamp {
-    fn capture(paths: &AppPaths) -> Self {
+    /// Captures current modification times for `speak.toml`, `dictionary.{toml,owoc}`, and `snippets.{toml,owoc}`.
+    #[must_use]
+    pub fn capture(paths: &AppPaths) -> Self {
         let mtime = |p: PathBuf| std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
         Self {
             config_mtime: mtime(paths.config_path.clone()),
             dict_toml_mtime: mtime(paths.vocab_dir.join("dictionary.toml")),
-            dict_enc_mtime: mtime(paths.vocab_dir.join("dictionary.enc")),
+            dict_owoc_mtime: mtime(paths.vocab_dir.join(DICTIONARY_ENCRYPTED_FILENAME)),
             snip_toml_mtime: mtime(paths.vocab_dir.join("snippets.toml")),
-            snip_enc_mtime: mtime(paths.vocab_dir.join("snippets.enc")),
+            snip_owoc_mtime: mtime(paths.vocab_dir.join(SNIPPETS_ENCRYPTED_FILENAME)),
         }
     }
 }
@@ -1343,7 +1352,7 @@ impl VocabMtimeStamp {
 struct PersistentWorkerState {
     key_provider: KeychainKeyProvider,
     speak_config: SpeakConfig,
-    dictionary_terms: Vec<String>,
+    dictionary_entries: Vec<DictionaryEntry>,
     vocab_stamp: VocabMtimeStamp,
     engine: Option<PersistentCoreEngine>,
     cached_asr: Option<SharedAsrBackend>,
@@ -1357,7 +1366,7 @@ impl PersistentWorkerState {
         let key_provider = KeychainKeyProvider::default_speak();
         let speak_config = load_speak_config(&paths.config_path).unwrap_or_default();
         let vocab_stamp = VocabMtimeStamp::capture(paths);
-        let dictionary_terms = load_dictionary_terms(paths, &key_provider);
+        let dictionary_entries = load_dictionary_entries(paths, &key_provider);
         let engine = build_persistent_engine(paths, &key_provider, &speak_config);
         let models_dir = discover_models_dir();
         let cached_asr = open_live_asr_backend(models_dir.as_deref())
@@ -1367,7 +1376,7 @@ impl PersistentWorkerState {
         Self {
             key_provider,
             speak_config,
-            dictionary_terms,
+            dictionary_entries,
             vocab_stamp,
             engine,
             cached_asr,
@@ -1399,7 +1408,7 @@ impl PersistentWorkerState {
             != self.speak_config.dictation.cleanup_provider
             || next_config.models.cleanup_model_id != self.speak_config.models.cleanup_model_id;
         self.speak_config = next_config;
-        self.dictionary_terms = load_dictionary_terms(paths, &self.key_provider);
+        self.dictionary_entries = load_dictionary_entries(paths, &self.key_provider);
         self.vocab_stamp = current_stamp;
 
         if self.engine.is_none() || provider_changed {
@@ -1439,13 +1448,15 @@ impl PersistentWorkerState {
     }
 }
 
-fn load_dictionary_terms(paths: &AppPaths, key_provider: &KeychainKeyProvider) -> Vec<String> {
+fn load_dictionary_entries(
+    paths: &AppPaths,
+    key_provider: &KeychainKeyProvider,
+) -> Vec<DictionaryEntry> {
     load_dictionary(
         &paths.vocab_dir,
         Some(key_provider),
         VocabLoadMode::EncryptedPreferred,
     )
-    .map(|entries| entries.into_iter().map(|e| e.canonical).collect())
     .unwrap_or_default()
 }
 
@@ -1474,29 +1485,105 @@ fn build_persistent_engine(
 /// Maximum hotword hints passed to live ASR backends (matches Apple Speech 100-term cap).
 pub const MAX_LIVE_HOTWORDS: usize = 100;
 
-/// Builds bounded [`HotwordHints`] (`<= MAX_LIVE_HOTWORDS`) combining personal dictionary terms
-/// and extracted IDE/terminal repo symbols and filenames for Parakeet/Apple Speech biasing.
+/// Maximum stitched raw word count that runs one unified whole-utterance cleanup pass on hotkey
+/// release so mid-sentence pauses never fragment final prose formatting.
+pub const WHOLE_UTTERANCE_WORD_LIMIT: usize = 150;
+
+/// Builds a validated [`ProgressiveConfig`] with `speak_config.dictation.vad_pause_ms` clamped
+/// into the progressive clause pause range (`MIN_CLAUSE_PAUSE_MS..=MAX_CLAUSE_PAUSE_MS`).
+#[must_use]
+pub fn build_progressive_config(
+    vad_pause_ms: u32,
+    hotwords: Option<HotwordHints>,
+) -> ProgressiveConfig {
+    let pause_threshold_ms =
+        u64::from(vad_pause_ms).clamp(MIN_CLAUSE_PAUSE_MS, MAX_CLAUSE_PAUSE_MS);
+    ProgressiveConfig {
+        pause_threshold_ms,
+        hotwords,
+        progressive_splitting: true,
+        ..ProgressiveConfig::default()
+    }
+}
+
+/// Returns `true` when hotkey release should reuse progressive tail-only finalization (`> 150`
+/// words); utterances `<= 150` words always run one whole-utterance cleanup pass so live pause
+/// previews cannot fragment final punctuation or casing.
+#[must_use]
+pub fn should_use_progressive_tail_finalize(
+    command_mode: bool,
+    progressive_enabled: bool,
+    ingested_clauses: usize,
+    raw_text: &str,
+) -> bool {
+    !command_mode
+        && progressive_enabled
+        && ingested_clauses > 0
+        && raw_text.split_whitespace().count() > WHOLE_UTTERANCE_WORD_LIMIT
+}
+
+/// Builds bounded [`HotwordHints`] (`<= MAX_LIVE_HOTWORDS`) combining personal dictionary entries
+/// (preserving `phonetic_aliases`), extracted IDE/terminal [`RepoSymbol`]s (preserving
+/// `spoken_aliases`), and repository filenames for Parakeet/Apple Speech biasing.
 #[must_use]
 pub fn build_hotword_hints(
-    dictionary_terms: &[String],
-    code_symbols: &[String],
+    dictionary_entries: &[DictionaryEntry],
+    repo_symbols: &[RepoSymbol],
+    filenames: &[String],
 ) -> Option<HotwordHints> {
     let mut seen = BTreeSet::new();
     let mut entries = Vec::new();
-    for raw in dictionary_terms.iter().chain(code_symbols.iter()) {
-        let trimmed = raw.trim();
-        if trimmed.len() < 2 || trimmed.len() > 64 {
-            continue;
+
+    let push_entry = |term: &str,
+                      raw_aliases: &[String],
+                      seen: &mut BTreeSet<String>,
+                      entries: &mut Vec<HotwordEntry>| {
+        if entries.len() >= MAX_LIVE_HOTWORDS {
+            return;
         }
-        if seen.insert(trimmed.to_ascii_lowercase())
-            && let Ok(entry) = HotwordEntry::new(trimmed.to_owned(), Vec::<String>::new())
-        {
-            entries.push(entry);
-            if entries.len() >= MAX_LIVE_HOTWORDS {
+        let trimmed = term.trim();
+        if trimmed.len() < 2 || trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+            return;
+        }
+        let canon_lower = trimmed.to_ascii_lowercase();
+        if !seen.insert(canon_lower.clone()) {
+            return;
+        }
+        let mut alias_seen = BTreeSet::new();
+        alias_seen.insert(canon_lower);
+        let mut bounded_aliases = Vec::new();
+        for alias in raw_aliases {
+            if bounded_aliases.len() >= MAX_HOTWORD_ALIASES {
                 break;
             }
+            let clean = alias.trim();
+            if clean.len() < 2 || clean.len() > 64 || clean.chars().any(char::is_control) {
+                continue;
+            }
+            if alias_seen.insert(clean.to_ascii_lowercase()) {
+                bounded_aliases.push(clean.to_owned());
+            }
         }
+        if let Ok(entry) = HotwordEntry::new(trimmed.to_owned(), bounded_aliases) {
+            entries.push(entry);
+        }
+    };
+
+    for entry in dictionary_entries {
+        push_entry(
+            &entry.canonical,
+            &entry.phonetic_aliases,
+            &mut seen,
+            &mut entries,
+        );
     }
+    for sym in repo_symbols {
+        push_entry(&sym.canonical, &sym.spoken_aliases, &mut seen, &mut entries);
+    }
+    for filename in filenames {
+        push_entry(filename, &[], &mut seen, &mut entries);
+    }
+
     if entries.is_empty() {
         None
     } else {
@@ -1532,8 +1619,8 @@ fn format_clause_with_engine(
         false,
         false,
     ) {
-        Ok(reply) if !reply.clean_text.trim().is_empty() => reply.clean_text.trim().to_owned(),
-        _ => trimmed.to_owned(),
+        Ok(reply) => reply.clean_text.trim().to_owned(),
+        Err(_) => trimmed.to_owned(),
     }
 }
 
@@ -1891,10 +1978,20 @@ fn begin_live_dictation(
         }
     };
 
-    let progressive_cfg = ProgressiveConfig {
-        hotwords: build_hotword_hints(&worker_state.dictionary_terms, &code_symbols),
-        ..ProgressiveConfig::default()
-    };
+    let (repo_symbols, repo_filenames): (&[RepoSymbol], &[String]) = extracted_context
+        .as_ref()
+        .and_then(|ctx| ctx.repo_context.as_ref())
+        .map_or((&[], &[]), |repo| {
+            (repo.symbols.as_slice(), repo.filenames.as_slice())
+        });
+    let progressive_cfg = build_progressive_config(
+        worker_state.speak_config.dictation.vad_pause_ms,
+        build_hotword_hints(
+            &worker_state.dictionary_entries,
+            repo_symbols,
+            repo_filenames,
+        ),
+    );
     let mut asr_session = match ProgressiveAsrSession::start(Box::new(shared_asr), progressive_cfg)
     {
         Ok(session) => session,
@@ -1999,10 +2096,12 @@ fn finish_live_dictation(
 
     let record_id = format!("dict-{}", run.started_unix_ms);
 
-    let final_text = if !run.command_mode
-        && run.progressive_enabled
-        && run.clause_formatter.ingested_count() > 0
-    {
+    let final_text = if should_use_progressive_tail_finalize(
+        run.command_mode,
+        run.progressive_enabled,
+        run.clause_formatter.ingested_count(),
+        &raw_text,
+    ) {
         let app_ctx = &run.app_context;
         let signals = &run.profile_signals;
         let symbols = &run.code_symbols;

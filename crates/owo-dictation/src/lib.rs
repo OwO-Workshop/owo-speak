@@ -33,13 +33,17 @@ pub mod snippets;
 
 pub use code_format::format_code_mode;
 pub use error::{DictationError, DictationResult};
-pub use fast_path::{FastPathDecision, FastPathReason, classify_fast_path};
-pub use guard::{GuardConfig, GuardInput, GuardOutcome, GuardViolation, verify_and_clean};
+pub use fast_path::{FastPathDecision, FastPathReason, MAX_FAST_PATH_WORDS, classify_fast_path};
+pub use guard::{
+    GuardConfig, GuardInput, GuardOutcome, GuardViolation, is_all_filler_utterance,
+    verify_and_clean,
+};
 pub use itn::{apply_spoken_punctuation, normalize_itn_pre_llm};
 pub use phonetic_rag::{
-    DEFAULT_MAX_PHONETIC_CANDIDATES, DEFAULT_MIN_PHONETIC_SCORE, PhoneticCategory, PhoneticEntry,
-    PhoneticIndex, PhoneticRetrieval, RetrievedCandidate, decompound_identifier, double_metaphone,
-    jaro_winkler, levenshtein,
+    DEFAULT_MAX_PHONETIC_CANDIDATES, DEFAULT_MIN_PHONETIC_SCORE,
+    HIGH_CONFIDENCE_PHONETIC_THRESHOLD, PhoneticCategory, PhoneticEntry, PhoneticIndex,
+    PhoneticRetrieval, RetrievedCandidate, apply_high_confidence_phonetic_substitutions,
+    decompound_identifier, double_metaphone, jaro_winkler, levenshtein,
 };
 pub use pipeline::{
     DictationPipeline, ExecutionPath, FinalizedUtterance, LlmTurn, PipelineConfig, PreparedTurn,

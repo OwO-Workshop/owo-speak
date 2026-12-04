@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use owo_dictation::{ASSISTANT_PREFILL, PromptBundle};
+use owo_dictation::{ASSISTANT_PREFILL, PromptBundle, RetrievedCandidate};
 use zeroize::Zeroizing;
 
 use crate::error::{LlmError, LlmResult};
@@ -68,6 +68,8 @@ pub struct CleanupRequest {
     /// Optional explicit output token ceiling; when `None`, derived as
     /// `ceil(input_tokens * 1.35) + 16`.
     max_tokens: Option<usize>,
+    /// Retrieved Phonetic RAG candidates for deterministic high-confidence alias substitution.
+    phonetic_candidates: Vec<RetrievedCandidate>,
 }
 
 impl CleanupRequest {
@@ -79,6 +81,7 @@ impl CleanupRequest {
             raw_asr_transcript: Zeroizing::new(raw_asr_transcript.into()),
             assistant_prefill: ASSISTANT_PREFILL,
             max_tokens: None,
+            phonetic_candidates: Vec::new(),
         }
     }
 
@@ -112,6 +115,7 @@ impl CleanupRequest {
             raw_asr_transcript: Zeroizing::new(extracted.to_owned()),
             assistant_prefill: bundle.assistant_prefill,
             max_tokens: Some(bundle.max_tokens),
+            phonetic_candidates: bundle.phonetic_candidates.clone(),
         }
     }
 
@@ -127,7 +131,15 @@ impl CleanupRequest {
             raw_asr_transcript: Zeroizing::new(raw_asr_transcript.to_owned()),
             assistant_prefill: bundle.assistant_prefill,
             max_tokens: Some(bundle.max_tokens),
+            phonetic_candidates: bundle.phonetic_candidates.clone(),
         }
+    }
+
+    /// Attaches retrieved Phonetic RAG candidates for deterministic alias substitution.
+    #[must_use]
+    pub fn with_phonetic_candidates(mut self, candidates: Vec<RetrievedCandidate>) -> Self {
+        self.phonetic_candidates = candidates;
+        self
     }
 
     /// Overrides the dynamic output token ceiling.
@@ -160,6 +172,12 @@ impl CleanupRequest {
     pub fn max_tokens(&self) -> Option<usize> {
         self.max_tokens
     }
+
+    /// Returns retrieved Phonetic RAG candidates attached to this turn.
+    #[must_use]
+    pub fn phonetic_candidates(&self) -> &[RetrievedCandidate] {
+        self.phonetic_candidates.as_slice()
+    }
 }
 
 impl fmt::Debug for CleanupRequest {
@@ -169,6 +187,7 @@ impl fmt::Debug for CleanupRequest {
             .field("raw_asr_transcript", &REDACTED)
             .field("assistant_prefill", &self.assistant_prefill)
             .field("max_tokens", &self.max_tokens)
+            .field("phonetic_candidate_count", &self.phonetic_candidates.len())
             .finish()
     }
 }

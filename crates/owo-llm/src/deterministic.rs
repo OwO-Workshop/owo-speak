@@ -6,6 +6,10 @@
 
 use std::time::Instant;
 
+use owo_dictation::{
+    RetrievedCandidate, apply_high_confidence_phonetic_substitutions, double_metaphone,
+    jaro_winkler,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::{
@@ -15,6 +19,15 @@ use crate::error::{LlmError, LlmResult};
 
 /// Hard spoken filled-pause tokens removed unconditionally.
 const HARD_FILLERS: &[&str] = &["um", "uh", "er", "ah", "erm", "hmm", "uhh", "umm"];
+
+/// Soft single-word discourse fillers stripped when used as filler prose.
+const SOFT_DISCOURSE_FILLERS: &[&str] = &["basically", "honestly", "literally"];
+
+/// Preceding words that mark `"honestly"` or `"literally"` as literal rather than a filler.
+const LITERAL_SOFT_FILLER_PRECEDING: &[&str] = &["not", "speak", "speaking", "answer", "answering"];
+
+/// Following words that mark `"actually"` as a self-repair cue handled by `apply_self_repairs`.
+const REPAIR_ACTUALLY_FOLLOWING: &[&str] = &["make", "no", "wait", "never", "nevermind"];
 
 /// Words that indicate a following `"like"` is semantic rather than a discourse filler.
 const SEMANTIC_LIKE_PRECEDING: &[&str] = &[
@@ -174,7 +187,10 @@ impl CleanupBackend for DeterministicCleanupBackend {
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1_000.0;
 
         let decode_start = Instant::now();
-        let cleaned = clean_transcript_deterministic(request.raw_asr_transcript());
+        let cleaned = clean_transcript_deterministic_with_candidates(
+            request.raw_asr_transcript(),
+            request.phonetic_candidates(),
+        );
         let decode_tokens = cleaned.split_whitespace().count();
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1_000.0;
 
@@ -230,11 +246,21 @@ impl CleanupBackend for DeterministicCleanupBackend {
 }
 
 /// Applies deterministic filler stripping (2-sided contextual `"like"`, `"you know"`, `"i mean"`,
-/// `"sort of"`/`"kind of"`), 1/2/3-word restart collapse, mid-sentence self-repair resolution,
-/// basic ITN/contractions, and paragraph-preserving capitalization/punctuation while preserving
-/// `«SNIP_N»` sentinel tokens verbatim.
+/// `"sort of"`/`"kind of"`, soft discourse fillers), 1/2/3-word restart & phonetic stutter collapse,
+/// mid-sentence self-repair resolution, basic ITN/contractions, and paragraph-preserving
+/// capitalization/punctuation while preserving `«SNIP_N»` sentinel tokens verbatim.
 #[must_use]
 pub fn clean_transcript_deterministic(raw: &str) -> Zeroizing<String> {
+    clean_transcript_deterministic_with_candidates(raw, &[])
+}
+
+/// Same as [`clean_transcript_deterministic`], additionally applying high-confidence
+/// (`score >= 0.85`) retrieved Phonetic RAG alias substitutions and canonical casing repairs.
+#[must_use]
+pub fn clean_transcript_deterministic_with_candidates(
+    raw: &str,
+    phonetic_candidates: &[RetrievedCandidate],
+) -> Zeroizing<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Zeroizing::new(String::new());
@@ -242,7 +268,7 @@ pub fn clean_transcript_deterministic(raw: &str) -> Zeroizing<String> {
 
     let cleaned_lines: Vec<String> = trimmed
         .split('\n')
-        .map(clean_single_line_deterministic)
+        .map(|line| clean_single_line_deterministic(line, phonetic_candidates))
         .collect();
     let mut joined = cleaned_lines.join("\n");
     if joined.trim().is_empty() {
@@ -253,7 +279,10 @@ pub fn clean_transcript_deterministic(raw: &str) -> Zeroizing<String> {
     Zeroizing::new(joined)
 }
 
-fn clean_single_line_deterministic(line: &str) -> String {
+fn clean_single_line_deterministic(
+    line: &str,
+    phonetic_candidates: &[RetrievedCandidate],
+) -> String {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -261,7 +290,16 @@ fn clean_single_line_deterministic(line: &str) -> String {
     let raw_tokens: Vec<String> = trimmed.split_whitespace().map(str::to_owned).collect();
     let without_fillers = strip_fillers(&raw_tokens);
     let repaired = apply_self_repairs(&without_fillers);
-    let deduped = collapse_stutters(&repaired);
+    let after_phonetic: Vec<String> = if phonetic_candidates.is_empty() || repaired.is_empty() {
+        repaired
+    } else {
+        let joined_repaired = repaired.join(" ");
+        apply_high_confidence_phonetic_substitutions(&joined_repaired, phonetic_candidates)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    };
+    let deduped = collapse_stutters(&after_phonetic);
     let normalized = apply_basic_itn_and_contractions(&deduped);
     normalized.join(" ")
 }
@@ -279,10 +317,12 @@ fn normalize_word_key(token: &str) -> String {
 fn strip_fillers(tokens: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut i = 0usize;
+    let mut prev_was_stripped_filler = false;
     while i < tokens.len() {
         let token = &tokens[i];
         if is_sentinel(token) {
             out.push(token.clone());
+            prev_was_stripped_filler = false;
             i += 1;
             continue;
         }
@@ -298,10 +338,12 @@ fn strip_fillers(tokens: &[String]) -> Vec<String> {
                     .as_deref()
                     .is_some_and(|p| LITERAL_YOU_KNOW_PRECEDING.contains(&p))
             {
+                prev_was_stripped_filler = true;
                 i += 2;
                 continue;
             }
             if key == "i" && next_key == "mean" {
+                prev_was_stripped_filler = true;
                 i += 2;
                 continue;
             }
@@ -311,14 +353,47 @@ fn strip_fillers(tokens: &[String]) -> Vec<String> {
                     .as_deref()
                     .is_some_and(|p| LITERAL_KIND_OF_PRECEDING.contains(&p))
             {
+                prev_was_stripped_filler = true;
                 i += 2;
                 continue;
             }
         }
 
         if HARD_FILLERS.contains(&key.as_str()) {
+            prev_was_stripped_filler = true;
             i += 1;
             continue;
+        }
+        if SOFT_DISCOURSE_FILLERS.contains(&key.as_str())
+            && !prev_key
+                .as_deref()
+                .is_some_and(|pk| LITERAL_SOFT_FILLER_PRECEDING.contains(&pk))
+        {
+            prev_was_stripped_filler = true;
+            i += 1;
+            continue;
+        }
+        if key == "actually" {
+            let next_key = tokens.get(i + 1).map(|next| normalize_word_key(next));
+            let is_repair_cue = next_key
+                .as_deref()
+                .is_some_and(|nk| REPAIR_ACTUALLY_FOLLOWING.contains(&nk));
+            let next_is_filler = next_key.as_deref().is_some_and(|nk| {
+                HARD_FILLERS.contains(&nk) || SOFT_DISCOURSE_FILLERS.contains(&nk) || nk == "like"
+            });
+            let is_comma_discourse =
+                token.ends_with(',') || out.last().is_some_and(|prev| prev.ends_with(','));
+            let is_trailing_or_solo = i + 1 == tokens.len();
+            if !is_repair_cue
+                && (prev_was_stripped_filler
+                    || next_is_filler
+                    || is_comma_discourse
+                    || is_trailing_or_solo)
+            {
+                prev_was_stripped_filler = true;
+                i += 1;
+                continue;
+            }
         }
         if key == "like" {
             let prev_is_semantic = prev_key
@@ -329,11 +404,13 @@ fn strip_fillers(tokens: &[String]) -> Vec<String> {
                 .map(|next| normalize_word_key(next))
                 .is_some_and(|nk| SEMANTIC_LIKE_FOLLOWING.contains(&nk.as_str()));
             if !prev_is_semantic && !next_is_semantic {
+                prev_was_stripped_filler = true;
                 i += 1;
                 continue;
             }
         }
         out.push(token.clone());
+        prev_was_stripped_filler = false;
         i += 1;
     }
     out
@@ -445,12 +522,20 @@ fn collapse_stutters(tokens: &[String]) -> Vec<String> {
     let mut single: Vec<String> = Vec::with_capacity(tokens.len());
     for token in tokens {
         if !is_sentinel(token)
-            && let Some(prev) = single.last()
+            && let Some(prev) = single.last_mut()
             && !is_sentinel(prev)
-            && normalize_word_key(prev) == normalize_word_key(token)
-            && !normalize_word_key(token).is_empty()
         {
-            continue;
+            let prev_key = normalize_word_key(prev);
+            let cur_key = normalize_word_key(token);
+            if !cur_key.is_empty() && prev_key == cur_key {
+                continue;
+            }
+            if !prev.ends_with(['.', '?', '!', ',', ';', ':'])
+                && is_phonetic_stutter(&prev_key, &cur_key)
+            {
+                *prev = select_preferred_stutter_token(prev, token);
+                continue;
+            }
         }
         single.push(token.clone());
     }
@@ -483,6 +568,51 @@ fn collapse_stutters(tokens: &[String]) -> Vec<String> {
         current = out;
     }
     current
+}
+
+fn is_phonetic_stutter(left_key: &str, right_key: &str) -> bool {
+    if left_key.len() < 4 || right_key.len() < 4 || left_key == right_key {
+        return false;
+    }
+    if !left_key.bytes().all(|b| b.is_ascii_alphabetic())
+        || !right_key.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    let (p1, s1) = double_metaphone(left_key);
+    let (p2, s2) = double_metaphone(right_key);
+    let metaphone_match = (p1.len() >= 3 && p1 == p2)
+        || (s1.len() >= 3 && (s1 == p2 || s1 == s2))
+        || (p1.len() >= 3 && p1 == s2);
+    metaphone_match && jaro_winkler(left_key, right_key) >= 0.85
+}
+
+fn select_preferred_stutter_token(prev: &str, cur: &str) -> String {
+    let prev_core = prev.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '\'');
+    let cur_core = cur.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '\'');
+    let is_all_caps =
+        |s: &str| s.len() >= 2 && s.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+    let is_mixed_case =
+        |s: &str| s.chars().any(char::is_uppercase) && s.chars().any(char::is_lowercase);
+    let prev_all_caps = is_all_caps(prev_core);
+    let cur_all_caps = is_all_caps(cur_core);
+    let prev_mixed = is_mixed_case(prev_core);
+    let cur_mixed = is_mixed_case(cur_core);
+    let chosen_core = if prev_all_caps && !cur_all_caps {
+        cur_core
+    } else if (cur_all_caps && !prev_all_caps) || (prev_mixed && !cur_mixed) {
+        prev_core
+    } else if (cur_mixed && !prev_mixed) || cur_core.len() >= prev_core.len() {
+        cur_core
+    } else {
+        prev_core
+    };
+    let punct = trailing_punctuation(cur);
+    if punct.is_empty() {
+        chosen_core.to_owned()
+    } else {
+        format!("{chosen_core}{punct}")
+    }
 }
 
 fn apply_basic_itn_and_contractions(tokens: &[String]) -> Vec<String> {

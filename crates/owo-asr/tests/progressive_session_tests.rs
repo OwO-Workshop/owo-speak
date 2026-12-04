@@ -116,18 +116,25 @@ impl AsrBackend for ClauseRecorderBackend {
 fn progressive_config_validates_bounds_on_both_sides() {
     let mut cfg = ProgressiveConfig::default();
     assert!(cfg.validate().is_ok());
+    assert!(
+        (450..=600).contains(&cfg.pause_threshold_ms),
+        "default clause pause should be in 450..=600 ms, got {}",
+        cfg.pause_threshold_ms
+    );
 
     cfg.pause_threshold_ms = 249;
     assert!(matches!(
         cfg.validate(),
         Err(AsrError::InvalidConfig { .. })
     ));
-    cfg.pause_threshold_ms = 321;
+    cfg.pause_threshold_ms = owo_asr::MAX_CLAUSE_PAUSE_MS + 1;
     assert!(matches!(
         cfg.validate(),
         Err(AsrError::InvalidConfig { .. })
     ));
-    cfg.pause_threshold_ms = 320;
+    cfg.pause_threshold_ms = 600;
+    assert!(cfg.validate().is_ok());
+    cfg.pause_threshold_ms = owo_asr::MAX_CLAUSE_PAUSE_MS;
     assert!(cfg.validate().is_ok());
 
     cfg.max_window_ms = 7_999;
@@ -164,8 +171,11 @@ fn dispatches_clauses_on_vad_pause_and_stitches_monotonic_timestamps() -> AsrRes
     let mut host_time = 1_000_000_u64;
 
     push_speech_ms(&mut session, 1_200, 0.2, &mut host_time)?;
-    // 272 ms pause (>= 250 ms) dispatches clause 0 while user is still dictating.
-    push_silence_ms(&mut session, 272, &mut host_time)?;
+    // A brief 320 ms hesitation does NOT prematurely split at default 500 ms clause pause.
+    push_silence_ms(&mut session, 320, &mut host_time)?;
+    assert_eq!(session.progress().clauses_dispatched, 0);
+    // Extending silence past 500 ms dispatches clause 0 while user is still dictating.
+    push_silence_ms(&mut session, 224, &mut host_time)?;
     assert_eq!(session.progress().clauses_dispatched, 1);
 
     // Trailing tail clause (1.2 s) is flushed on finalize().
@@ -272,10 +282,10 @@ fn twenty_second_multi_clause_finalize_completes_under_100ms_tail_budget() -> As
         ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
     let mut host_time = 0_u64;
 
-    // 4 prior clauses * 5 s = 20 s of speech, each separated by 300 ms VAD pause.
+    // 4 prior clauses * 5 s = 20 s of speech, each separated by 512 ms VAD pause (>= 500 ms default).
     for clause_idx in 0..4 {
         push_speech_ms(&mut session, 5_000, 0.2, &mut host_time)?;
-        push_silence_ms(&mut session, 300, &mut host_time)?;
+        push_silence_ms(&mut session, 512, &mut host_time)?;
         assert_eq!(session.progress().clauses_dispatched, clause_idx + 1);
     }
 
@@ -371,7 +381,7 @@ fn cancel_aborts_queued_clauses_cleanly_without_hanging() -> AsrResult<()> {
     let mut host_time = 0_u64;
     for _ in 0..5 {
         push_speech_ms(&mut session, 600, 0.2, &mut host_time)?;
-        push_silence_ms(&mut session, 280, &mut host_time)?;
+        push_silence_ms(&mut session, 512, &mut host_time)?;
     }
     let start = Instant::now();
     session.cancel();
@@ -409,7 +419,7 @@ fn variable_clause_latencies_preserve_strict_chronological_order_and_propagate_e
     let mut host_time = 0_u64;
     for _ in 0..2 {
         push_speech_ms(&mut session, 800, 0.2, &mut host_time)?;
-        push_silence_ms(&mut session, 280, &mut host_time)?;
+        push_silence_ms(&mut session, 512, &mut host_time)?;
     }
     push_speech_ms(&mut session, 800, 0.2, &mut host_time)?;
 
@@ -500,9 +510,9 @@ fn pre_speech_lookback_ring_prepends_200ms_and_retains_160ms_trailing_pad() -> A
         host_time += FRAME_DURATION_MS * 1_000_000;
     }
 
-    // Speech starts for 160 ms (10 frames), followed by 272 ms (17 frames) silence pause.
+    // Speech starts for 160 ms (10 frames), followed by 512 ms (32 frames >= 500 ms default) silence pause.
     push_speech_ms(&mut session, 160, 0.20, &mut host_time)?;
-    push_silence_ms(&mut session, 272, &mut host_time)?;
+    push_silence_ms(&mut session, 512, &mut host_time)?;
     assert_eq!(session.progress().clauses_dispatched, 1);
 
     let transcript = session.finalize()?;
@@ -599,7 +609,7 @@ fn asymmetric_vad_hysteresis_applies_start_continue_and_180ms_hangover() -> AsrR
     );
 
     // 4. After > 180 ms hangover (12 silent frames = 192 ms), prob 0.33 (< 0.42) must NOT reset
-    //    silence; 4 more silent frames reach 256 ms >= 250 ms and dispatch the clause!
+    //    silence; 20 more silent frames reach 512 ms >= 500 ms default and dispatch the clause!
     for _ in 0..12 {
         session.push_frame(
             &silent,
@@ -611,7 +621,7 @@ fn asymmetric_vad_hysteresis_applies_start_continue_and_180ms_hangover() -> AsrR
         )?;
         host_time += FRAME_DURATION_MS * 1_000_000;
     }
-    for _ in 0..4 {
+    for _ in 0..20 {
         session.push_frame(
             &silent,
             VadDecision {
@@ -677,5 +687,42 @@ fn max_window_split_preserves_320ms_audio_overlap_across_boundary() -> AsrResult
         c0_tail, c1_head,
         "clause 1 must begin with an exact 320 ms PCM overlap of clause 0's tail"
     );
+    Ok(())
+}
+
+#[test]
+fn progressive_session_marks_dispatched_requests_as_progressive_chunks() -> AsrResult<()> {
+    let seen_flags = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    struct FlagRecorderBackend(Arc<std::sync::Mutex<Vec<bool>>>);
+    impl AsrBackend for FlagRecorderBackend {
+        fn transcribe_segment(&mut self, request: &AsrRequest) -> AsrResult<AsrTranscript> {
+            if let Ok(mut guard) = self.0.lock() {
+                guard.push(request.is_progressive_chunk());
+            }
+            Ok(AsrTranscript::empty(AsrMetrics::default()))
+        }
+        fn supports_hotwords(&self) -> bool {
+            false
+        }
+        fn backend_name(&self) -> &'static str {
+            "flag-recorder"
+        }
+    }
+
+    let mut session = ProgressiveAsrSession::start(
+        Box::new(FlagRecorderBackend(Arc::clone(&seen_flags))),
+        ProgressiveConfig::default(),
+    )?;
+    let mut host_time = 0_u64;
+    push_speech_ms(&mut session, 800, 0.2, &mut host_time)?;
+    push_silence_ms(&mut session, 512, &mut host_time)?;
+    push_speech_ms(&mut session, 800, 0.2, &mut host_time)?;
+    let _ = session.finalize()?;
+
+    let flags = seen_flags
+        .lock()
+        .map_err(|_| AsrError::WorkerDisconnected)?;
+    assert_eq!(*flags, vec![true, true]);
     Ok(())
 }
