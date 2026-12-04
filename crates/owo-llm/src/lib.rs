@@ -32,7 +32,10 @@ pub use backend::{
     PrefixHandle, RamState, TokenStepBackend, compute_max_tokens, format_qwen3_full_prompt,
     format_qwen3_system_prefix, format_qwen3_user_turn_and_prefill,
 };
-pub use deterministic::{DeterministicCleanupBackend, clean_transcript_deterministic};
+pub use deterministic::{
+    DeterministicCleanupBackend, clean_transcript_deterministic,
+    clean_transcript_deterministic_with_candidates,
+};
 pub use error::{LlmError, LlmResult};
 pub use gguf_validate::{
     BANNED_PICKLE_EXTENSIONS, DEFAULT_GGUF_ALIGNMENT, DEFAULT_MAX_ARRAY_LEN,

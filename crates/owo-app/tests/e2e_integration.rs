@@ -775,20 +775,112 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
 
 #[test]
 fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
-    use owo_app::{DesktopCommand, LiveDesktopCoordinator, WorkerEvent, build_hotword_hints};
+    use owo_app::{
+        DesktopCommand, LiveDesktopCoordinator, VocabMtimeStamp, WHOLE_UTTERANCE_WORD_LIMIT,
+        WorkerEvent, build_hotword_hints, build_progressive_config,
+        should_use_progressive_tail_finalize,
+    };
+    use owo_core::DictionaryEntry;
     use owo_macos::{
         AccessibilityStatus, HotkeyConfig, KVK_ANSI_O, MenuBarAction, MenuBarPaths, ModifierFlags,
-        RawTapEvent, TriggerKey,
+        RawTapEvent, RepoSymbol, TriggerKey,
     };
 
-    // Hotword hints deduplicate case-insensitively and cap at 100 entries.
-    let dict: Vec<String> = (0..80).map(|i| format!("Term{i:02}")).collect();
-    let mut syms: Vec<String> = (0..40).map(|i| format!("Symbol{i:02}")).collect();
-    syms.push("term00".to_owned()); // duplicate of Term00
-    syms.push("x".to_owned()); // too short (< 2 chars)
-    let hints = build_hotword_hints(&dict, &syms).ok_or("expected hotwords")?;
+    // Hotword hints preserve phonetic_aliases + spoken_aliases, deduplicate case-insensitively, and cap at 100.
+    let mut dict: Vec<DictionaryEntry> = Vec::new();
+    dict.push(DictionaryEntry::new(
+        "OwO Speak",
+        vec!["oh woe speak".to_owned(), "owo speak".to_owned()],
+        true,
+    )?);
+    for i in 1..80 {
+        dict.push(DictionaryEntry::new(
+            format!("Term{i:02}"),
+            Vec::new(),
+            false,
+        )?);
+    }
+    let mut syms: Vec<RepoSymbol> = Vec::new();
+    syms.push(RepoSymbol {
+        canonical: "HotkeyStateMachine".to_owned(),
+        spoken_aliases: vec!["hotkey state machine".to_owned()],
+    });
+    for i in 1..40 {
+        syms.push(RepoSymbol {
+            canonical: format!("Symbol{i:02}"),
+            spoken_aliases: Vec::new(),
+        });
+    }
+    let filenames = vec![
+        "term01".to_owned(),
+        "x".to_owned(),
+        "live_app.rs".to_owned(),
+    ];
+    let hints = build_hotword_hints(&dict, &syms, &filenames).ok_or("expected hotwords")?;
     assert_eq!(hints.len(), owo_app::live_app::MAX_LIVE_HOTWORDS);
-    assert_eq!(hints.entries()[0].term(), "Term00");
+    assert_eq!(hints.entries()[0].term(), "OwO Speak");
+    let first_aliases: Vec<&str> = hints.entries()[0].aliases().collect();
+    assert_eq!(first_aliases, vec!["oh woe speak"]);
+    let sym_entry = hints
+        .entries()
+        .iter()
+        .find(|e| e.term() == "HotkeyStateMachine")
+        .ok_or("expected HotkeyStateMachine entry")?;
+    let sym_aliases: Vec<&str> = sym_entry.aliases().collect();
+    assert_eq!(sym_aliases, vec!["hotkey state machine"]);
+
+    // vad_pause_ms propagation into ProgressiveConfig clamps into MIN..=MAX and honors 450-600 ms.
+    let prog_550 = build_progressive_config(550, None);
+    assert_eq!(prog_550.pause_threshold_ms, 550);
+    assert!(prog_550.progressive_splitting);
+    assert!(prog_550.validate().is_ok());
+    let prog_clamped_low = build_progressive_config(100, None);
+    assert_eq!(
+        prog_clamped_low.pause_threshold_ms,
+        owo_asr::MIN_CLAUSE_PAUSE_MS
+    );
+
+    // Whole-utterance formatting runs for <= 150 words even when live pause clauses were previewed;
+    // progressive tail finalize is reserved only for > 150 words.
+    let short_raw = "we could use an API or like our own custom model";
+    assert!(!should_use_progressive_tail_finalize(
+        false, true, 3, short_raw
+    ));
+    let exact_150 = vec!["word"; WHOLE_UTTERANCE_WORD_LIMIT].join(" ");
+    assert!(!should_use_progressive_tail_finalize(
+        false, true, 3, &exact_150
+    ));
+    let long_151 = vec!["word"; WHOLE_UTTERANCE_WORD_LIMIT + 1].join(" ");
+    assert!(should_use_progressive_tail_finalize(
+        false, true, 3, &long_151
+    ));
+    assert!(!should_use_progressive_tail_finalize(
+        true, true, 3, &long_151
+    ));
+
+    // VocabMtimeStamp detects .owoc updates (not legacy .enc).
+    let vocab_root = fresh_test_root("vocab-owoc-watch")?;
+    let (vocab_env, _) = test_env(&vocab_root);
+    let vocab_paths = vocab_env.paths;
+    fs::create_dir_all(&vocab_paths.vocab_dir)?;
+    let before_stamp = VocabMtimeStamp::capture(&vocab_paths);
+    // Writing legacy `.enc` must not be confused with `.owoc`.
+    fs::write(vocab_paths.vocab_dir.join("dictionary.enc"), b"legacy")?;
+    assert_eq!(VocabMtimeStamp::capture(&vocab_paths), before_stamp);
+    // Writing `.owoc` must trigger a stamp change!
+    fs::write(
+        vocab_paths.vocab_dir.join("dictionary.owoc"),
+        b"encrypted-v1",
+    )?;
+    let after_dict_owoc = VocabMtimeStamp::capture(&vocab_paths);
+    assert_ne!(after_dict_owoc, before_stamp);
+    fs::write(
+        vocab_paths.vocab_dir.join("snippets.owoc"),
+        b"encrypted-snip",
+    )?;
+    let after_snip_owoc = VocabMtimeStamp::capture(&vocab_paths);
+    assert_ne!(after_snip_owoc, after_dict_owoc);
+    let _ = fs::remove_dir_all(&vocab_root);
 
     let paths = MenuBarPaths {
         transcripts_dir: PathBuf::from("/nonexistent/transcripts"),

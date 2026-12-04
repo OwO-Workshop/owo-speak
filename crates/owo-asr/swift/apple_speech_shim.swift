@@ -19,6 +19,14 @@ private let kSpeechAssetMissing: Int32 = 2
 private let kSpeechInvalidArg: Int32 = 3
 private let kSpeechInferenceFailed: Int32 = 4
 private let kMaxContextualStrings: Int = 100
+// 200 ms of 16 kHz mono silence padded at both segment boundaries to prevent clipping edge phonemes.
+private let kSilencePadSamples: Int = 3_200
+
+private func padSamplesWithSilence(_ samples: [Float]) -> [Float] {
+    var padded = [Float](repeating: 0.0, count: samples.count + (kSilencePadSamples * 2))
+    padded.replaceSubrange(kSilencePadSamples..<(kSilencePadSamples + samples.count), with: samples)
+    return padded
+}
 
 private func writeUtf8(
     _ text: String,
@@ -90,30 +98,11 @@ private func runDictationTranscriber(
         )
     }
 
-    guard let sourceFormat = AVAudioFormat(
-        commonFormat: .pcmFormatFloat32,
-        sampleRate: 16_000.0,
-        channels: 1,
-        interleaved: false
-    ) else {
-        return (kSpeechInferenceFailed, "", "failed to create 16 kHz mono AVAudioFormat")
+    let paddedSamples = padSamplesWithSilence(samples)
+    guard let pcmBuffer = make16kMonoBuffer(samples: paddedSamples) else {
+        return (kSpeechInvalidArg, "", "failed to allocate 16 kHz mono AVAudioPCMBuffer")
     }
-
-    guard let frameCapacity = AVAudioFrameCount(exactly: samples.count),
-          let pcmBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: frameCapacity)
-    else {
-        return (kSpeechInvalidArg, "", "failed to allocate AVAudioPCMBuffer for sample count")
-    }
-    pcmBuffer.frameLength = frameCapacity
-
-    guard let channelData = pcmBuffer.floatChannelData else {
-        return (kSpeechInferenceFailed, "", "AVAudioPCMBuffer missing floatChannelData")
-    }
-    samples.withUnsafeBufferPointer { src in
-        if let base = src.baseAddress {
-            channelData[0].update(from: base, count: samples.count)
-        }
-    }
+    let sourceFormat = pcmBuffer.format
 
     let transcriber = DictationTranscriber(locale: locale, preset: .shortDictation)
     let context = AnalysisContext()
@@ -130,7 +119,7 @@ private func runDictationTranscriber(
             return (kSpeechInferenceFailed, "", "failed to construct AVAudioConverter for DictationTranscriber")
         }
         let ratio = bestFormat.sampleRate / sourceFormat.sampleRate
-        let outFrames = AVAudioFrameCount((Double(samples.count) * ratio).rounded(.up)) + 16
+        let outFrames = AVAudioFrameCount((Double(paddedSamples.count) * ratio).rounded(.up)) + 16
         guard let converted = AVAudioPCMBuffer(pcmFormat: bestFormat, frameCapacity: outFrames) else {
             return (kSpeechInferenceFailed, "", "failed to allocate converted AVAudioPCMBuffer")
         }
@@ -232,7 +221,8 @@ private func isLegacyOnDeviceAvailable(localeId: String) -> Bool {
 private func runLegacyOnDeviceSpeechRecognizer(
     localeId: String,
     samples: [Float],
-    contextualTerms: [String]
+    contextualTerms: [String],
+    addsPunctuation: Bool
 ) -> (Int32, String, String) {
     guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)) else {
         return (kSpeechAssetMissing, "", "SFSpeechRecognizer unavailable for locale \(localeId)")
@@ -264,14 +254,16 @@ private func runLegacyOnDeviceSpeechRecognizer(
         )
     }
 
-    guard let pcmBuffer = make16kMonoBuffer(samples: samples) else {
+    let paddedSamples = padSamplesWithSilence(samples)
+    guard let pcmBuffer = make16kMonoBuffer(samples: paddedSamples) else {
         return (kSpeechInvalidArg, "", "failed to allocate 16 kHz mono AVAudioPCMBuffer")
     }
 
     let request = SFSpeechAudioBufferRecognitionRequest()
     request.requiresOnDeviceRecognition = true
     request.shouldReportPartialResults = false
-    request.addsPunctuation = true
+    request.addsPunctuation = addsPunctuation
+    request.taskHint = .dictation
     if contextualTerms.isEmpty == false {
         request.contextualStrings = Array(contextualTerms.prefix(kMaxContextualStrings))
     }
@@ -343,6 +335,7 @@ public func owo_apple_speech_transcribe(
     sampleCount: Int,
     hotwordsPtr: UnsafePointer<UnsafePointer<CChar>?>?,
     hotwordsCount: Int,
+    addsPunctuation: Int32,
     outTextBuf: UnsafeMutablePointer<UInt8>?,
     outTextCap: Int,
     outTextLen: UnsafeMutablePointer<Int>?,
@@ -409,7 +402,8 @@ public func owo_apple_speech_transcribe(
     let (status, text, errMsg) = runLegacyOnDeviceSpeechRecognizer(
         localeId: localeId,
         samples: samples,
-        contextualTerms: terms
+        contextualTerms: terms,
+        addsPunctuation: addsPunctuation != 0
     )
     if status == kSpeechOk {
         outTextLen.pointee = writeUtf8(text, buffer: outTextBuf, capacity: outTextCap)

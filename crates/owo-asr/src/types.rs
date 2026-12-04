@@ -218,6 +218,7 @@ pub struct AsrRequest {
     hotwords: Option<HotwordHints>,
     language_tag: Option<String>,
     start_host_time: u64,
+    progressive_chunk: bool,
 }
 
 impl AsrRequest {
@@ -269,7 +270,21 @@ impl AsrRequest {
             hotwords,
             language_tag: validated_lang,
             start_host_time,
+            progressive_chunk: false,
         })
+    }
+
+    /// Marks whether this segment came from progressive pause/window splitting.
+    #[must_use]
+    pub fn with_progressive_chunk(mut self, progressive: bool) -> Self {
+        self.progressive_chunk = progressive;
+        self
+    }
+
+    /// Returns `true` when this request is a progressively split chunk rather than a standalone turn.
+    #[must_use]
+    pub fn is_progressive_chunk(&self) -> bool {
+        self.progressive_chunk
     }
 
     /// Returns the validated 16 kHz mono PCM samples.

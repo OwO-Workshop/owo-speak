@@ -6,22 +6,22 @@
   "max_guard_false_rejections": 13,
   "calibrated_formatting": {
     "punctuation_f1": 0.6850828729281768,
-    "filler_leakage_rate": 0.08,
-    "tech_term_accuracy": 0.43243243243243246,
-    "strict_char_fidelity": 0.8376535041980511,
-    "formatting_match_score": 0.7111636708261714
+    "filler_leakage_rate": 0.0,
+    "tech_term_accuracy": 0.4864864864864865,
+    "strict_char_fidelity": 0.8389480045366404,
+    "formatting_match_score": 0.7449360844074028
   },
   "thresholds": {
-    "max_strict_amend": 0.17,
-    "min_exact_zer": 0.33,
-    "max_wer": 0.13,
-    "min_entity_recall": 0.55,
+    "max_strict_amend": 0.165,
+    "min_exact_zer": 0.34,
+    "max_wer": 0.12,
+    "min_entity_recall": 0.9,
     "max_false_slip_rate": 0.0,
-    "min_formatting_match_score": 0.705,
+    "min_formatting_match_score": 0.74,
     "min_punctuation_f1": 0.68,
-    "max_filler_leakage_rate": 0.09,
-    "min_tech_term_accuracy": 0.43,
-    "min_strict_char_fidelity": 0.83,
+    "max_filler_leakage_rate": 0.0,
+    "min_tech_term_accuracy": 0.48,
+    "min_strict_char_fidelity": 0.835,
     "fail_on_non_adversarial_safety_violations": true
   }
 }

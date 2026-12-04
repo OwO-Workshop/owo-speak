@@ -46,8 +46,8 @@ pub const DEFAULT_PRE_ROLL_MS: u32 = 400;
 pub const MIN_VAD_PAUSE_MS: u32 = 100;
 /// Maximum allowed VAD inter-clause pause threshold in milliseconds (5000 ms bounds flush latency).
 pub const MAX_VAD_PAUSE_MS: u32 = 5_000;
-/// Default VAD inter-clause pause threshold in milliseconds (300 ms balances latency and clause quality).
-pub const DEFAULT_VAD_PAUSE_MS: u32 = 300;
+/// Default VAD inter-clause pause threshold in milliseconds (500 ms avoids mid-sentence splits).
+pub const DEFAULT_VAD_PAUSE_MS: u32 = 500;
 
 /// Maximum number of per-app style override entries permitted in `[style]` (`64`).
 pub const MAX_STYLE_OVERRIDES: usize = 64;

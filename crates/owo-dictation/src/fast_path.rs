@@ -97,8 +97,8 @@ const SPOKEN_FORMATTING_PHRASES: &[&str] = &[
     "semicolon",
 ];
 
-/// Run-on word count threshold above which unpunctuated prose must route through the cleanup LLM.
-const RUNON_WORD_THRESHOLD: usize = 18;
+/// Maximum clean word count permitted on the fast-path bypass (`<= 12` words).
+pub const MAX_FAST_PATH_WORDS: usize = 12;
 
 /// Email greeting lead-ins that require `\n\n` paragraph structuring when single-line.
 const EMAIL_GREETING_LEADS: &[&str] = &["hi", "hello", "dear", "hey"];
@@ -191,10 +191,9 @@ pub fn classify_fast_path(
         return FastPathDecision::NeedsLlm(FastPathReason::ContainsStutter);
     }
 
-    // Run-on prose (>= 18 words with no internal punctuation) needs LLM cadence/punctuation.
+    // Longer prose (> 12 words) routes through the cleanup LLM for full-utterance cadence/punctuation.
     if !matches!(profile, AppProfile::Terminal | AppProfile::Search)
-        && words.len() >= RUNON_WORD_THRESHOLD
-        && !has_internal_punctuation(trimmed)
+        && words.len() > MAX_FAST_PATH_WORDS
     {
         return FastPathDecision::NeedsLlm(FastPathReason::RunOnProse);
     }
@@ -282,13 +281,6 @@ fn has_immediate_stutter_or_restart(words: &[String]) -> bool {
         }
     }
     false
-}
-
-fn has_internal_punctuation(trimmed: &str) -> bool {
-    // Ignore the single trailing sentence terminator; check for internal pauses/breaks.
-    let body = trimmed.trim_end_matches(['.', '?', '!']);
-    body.chars()
-        .any(|c| matches!(c, ',' | ';' | ':' | '.' | '?' | '!' | '\n' | '—' | '-'))
 }
 
 fn contains_any_phrase(joined: &str, phrases: &[&str]) -> bool {

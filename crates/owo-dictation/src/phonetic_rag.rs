@@ -13,6 +13,8 @@ use crate::prompt::{sanitize_dictionary_term, strip_invisible_and_control};
 pub const DEFAULT_MAX_PHONETIC_CANDIDATES: usize = 12;
 /// Default minimum hybrid similarity score required to emit a candidate.
 pub const DEFAULT_MIN_PHONETIC_SCORE: f32 = 0.65;
+/// Minimum hybrid score required for deterministic (non-LLM) phonetic alias substitution.
+pub const HIGH_CONFIDENCE_PHONETIC_THRESHOLD: f32 = 0.85;
 /// Maximum number of personal dictionary entries accepted into an index.
 pub const MAX_DICTIONARY_INDEX_ENTRIES: usize = 4_096;
 /// Maximum number of active repo code symbols indexed per query or index build.
@@ -1319,4 +1321,89 @@ pub fn parse_dictionary_toml(raw: &str) -> DictationResult<Vec<PhoneticEntry>> {
         }
     }
     Ok(parsed.entries)
+}
+
+/// Applies high-confidence (`score >= HIGH_CONFIDENCE_PHONETIC_THRESHOLD`) retrieved phonetic
+/// alias substitutions and canonical casing repairs on word boundaries without touching sentinels.
+#[must_use]
+pub fn apply_high_confidence_phonetic_substitutions(
+    text: &str,
+    candidates: &[RetrievedCandidate],
+) -> String {
+    if text.is_empty() || candidates.is_empty() {
+        return text.to_owned();
+    }
+    let mut high_conf: Vec<&RetrievedCandidate> = candidates
+        .iter()
+        .filter(|c| {
+            c.score >= HIGH_CONFIDENCE_PHONETIC_THRESHOLD
+                && !c.matched_ngram.is_empty()
+                && !c.canonical.is_empty()
+        })
+        .collect();
+    // Apply longest matched n-gram first (then highest score) so multi-word aliases win cleanly.
+    high_conf.sort_by(|a, b| {
+        b.matched_ngram
+            .len()
+            .cmp(&a.matched_ngram.len())
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| a.canonical.cmp(&b.canonical))
+    });
+
+    let mut out = text.to_owned();
+    for cand in high_conf {
+        out = replace_ascii_phrase_word_bounded(&out, &cand.matched_ngram, &cand.canonical);
+    }
+    for cand in candidates {
+        if cand.case_sensitive && !cand.canonical.is_empty() {
+            out = replace_ascii_phrase_word_bounded(&out, &cand.canonical, &cand.canonical);
+        }
+    }
+    out
+}
+
+fn replace_ascii_phrase_word_bounded(text: &str, phrase: &str, replacement: &str) -> String {
+    if phrase.is_empty() || !phrase.is_ascii() || text.len() < phrase.len() {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let lower_text = text.to_ascii_lowercase();
+    let lower_phrase = phrase.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel) = lower_text[cursor..].find(&lower_phrase) {
+        let start = cursor + rel;
+        let end = start + phrase.len();
+        let left_ok = start == 0 || !is_ascii_word_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_ascii_word_byte(bytes[end]);
+        let inside_sentinel = is_inside_sentinel(text, start, end);
+        if text.is_char_boundary(start) && text.is_char_boundary(end) {
+            out.push_str(&text[cursor..start]);
+            if left_ok && right_ok && !inside_sentinel {
+                out.push_str(replacement);
+            } else {
+                out.push_str(&text[start..end]);
+            }
+            cursor = end;
+        } else {
+            break;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_inside_sentinel(text: &str, start: usize, end: usize) -> bool {
+    let before = &text[..start];
+    let after = &text[end..];
+    match (before.rfind('«'), before.rfind('»')) {
+        (Some(open), Some(close)) if open > close => after.contains('»'),
+        (Some(_), None) => after.contains('»'),
+        _ => false,
+    }
 }

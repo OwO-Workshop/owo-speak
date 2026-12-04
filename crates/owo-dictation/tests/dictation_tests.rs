@@ -1389,3 +1389,188 @@ fn speak_21_caret_stitching_style_presets_email_signoffs_and_profiles() {
         AppProfile::Chat
     );
 }
+
+#[test]
+fn issue_56_pure_filler_empty_pipeline_ordering_fast_path_and_guard_layer3() -> TestResult {
+    use owo_dictation::{MAX_FAST_PATH_WORDS, is_all_filler_utterance};
+
+    let base_input = GuardInput {
+        raw_asr_sanitized: "like",
+        post_sentinel_asr: "like",
+        profile: AppProfile::Default,
+        active_candidates: &[],
+        expected_sentinels: &[],
+        snippet_payloads: &[],
+        selected_text: None,
+        surrounding_context: None,
+        is_command_mode: false,
+    };
+
+    // 1. Pure-filler utterances yield empty output (no "Like." resurrection), while substantive drops still fall back.
+    assert!(is_all_filler_utterance("like"));
+    assert!(is_all_filler_utterance("um, uh, like, basically..."));
+    assert!(!is_all_filler_utterance("I like this"));
+    assert!(!is_all_filler_utterance("hello"));
+
+    let empty_filler_ok =
+        verify_and_clean(&base_input, "<cleaned></cleaned>", GuardConfig::default());
+    assert!(empty_filler_ok.violations().is_empty());
+    assert_eq!(empty_filler_ok.as_str(), "");
+
+    // Even when a guard violation forces Layer 7 fallback on a 4-word pure-filler utterance,
+    // it must NOT resurrect "Like." or raw fillers.
+    let four_fillers = GuardInput {
+        raw_asr_sanitized: "um uh like basically",
+        post_sentinel_asr: "um uh like basically",
+        ..base_input
+    };
+    let four_fillers_accepted =
+        verify_and_clean(&four_fillers, "<cleaned></cleaned>", GuardConfig::default());
+    assert!(four_fillers_accepted.violations().is_empty());
+    assert_eq!(four_fillers_accepted.as_str(), "");
+
+    let filler_rogue_fallback = verify_and_clean(
+        &four_fillers,
+        "<cleaned>As an AI I cannot help.</cleaned>",
+        GuardConfig::default(),
+    );
+    assert!(!filler_rogue_fallback.violations().is_empty());
+    assert_eq!(filler_rogue_fallback.as_str(), "");
+
+    // Non-filler empty output still triggers safe deterministic fallback!
+    let substantive_drop = GuardInput {
+        raw_asr_sanitized: "ship the release today",
+        post_sentinel_asr: "ship the release today",
+        ..base_input
+    };
+    let dropped = verify_and_clean(
+        &substantive_drop,
+        "<cleaned></cleaned>",
+        GuardConfig::default(),
+    );
+    assert_eq!(dropped.as_str(), "Ship the release today.");
+
+    // 2. CleanFastPath tightened to <= 12 clean words (even when internal punctuation is present).
+    let empty_rag = owo_dictation::PhoneticRetrieval::default();
+    assert_eq!(MAX_FAST_PATH_WORDS, 12);
+    let twelve_words = "One two three four five six seven eight nine ten eleven twelve.";
+    assert_eq!(
+        classify_fast_path(twelve_words, AppProfile::Default, &empty_rag, false),
+        FastPathDecision::Bypass
+    );
+    let thirteen_words_with_punct =
+        "One two three four, five six seven eight nine ten eleven twelve thirteen.";
+    assert_eq!(
+        classify_fast_path(
+            thirteen_words_with_punct,
+            AppProfile::Default,
+            &empty_rag,
+            false
+        ),
+        FastPathDecision::NeedsLlm(FastPathReason::RunOnProse)
+    );
+
+    // 3. Pre-fast-path ITN + code-mode ordering in DictationPipeline::prepare_turn.
+    let pipeline = DictationPipeline::with_seams(
+        SnippetEngine::compile(Vec::new())?,
+        PhoneticIndex::build(Vec::new())?,
+        Arc::new(FixedClock {
+            year: 2026,
+            month: 12,
+            day: 4,
+        }),
+        Arc::new(DeterministicRng {
+            bytes: [1, 2, 3, 4, 5, 6, 7, 8],
+        }),
+        PipelineConfig::default(),
+    );
+    let default_ctx = app_context("com.apple.TextEdit", "TextEdit", ToneProfile::Structured);
+    match pipeline.prepare_turn("Meet at three thirty pm.", &default_ctx)? {
+        PreparedTurn::Bypassed(u) => {
+            assert_eq!(u.path, ExecutionPath::CleanFastPath);
+            assert_eq!(u.expose_text(), "Meet at 3:30 PM.");
+        }
+        PreparedTurn::NeedsLlm(_) => return Err("expected CleanFastPath after ITN".into()),
+    }
+    let ide_ctx = app_context("dev.zed.Zed", "Zed", ToneProfile::Technical);
+    match pipeline.prepare_turn("Run cargo test dash dash workspace.", &ide_ctx)? {
+        PreparedTurn::Bypassed(u) => {
+            assert_eq!(u.path, ExecutionPath::CleanFastPath);
+            assert_eq!(u.expose_text(), "Run cargo test --workspace.");
+        }
+        PreparedTurn::NeedsLlm(_) => return Err("expected CleanFastPath after code-mode".into()),
+    }
+
+    // 4. Guard Layer 3 accepts legitimate mid-utterance repairs ("actually", "i mean", "or rather",
+    //    "wait", discourse "no") and short-utterance grammatical polish.
+    for (raw, cleaned) in [
+        (
+            "lets meet tuesday actually wednesday",
+            "<cleaned>Let's meet Wednesday.</cleaned>",
+        ),
+        (
+            "send it to bob i mean alice",
+            "<cleaned>Send it to Alice.</cleaned>",
+        ),
+        (
+            "deploy to staging or rather production",
+            "<cleaned>Deploy to production.</cleaned>",
+        ),
+        ("meet at three wait four", "<cleaned>Meet at 4.</cleaned>"),
+        (
+            "lets meet tuesday, no, wednesday",
+            "<cleaned>Let's meet Wednesday.</cleaned>",
+        ),
+        ("call bob no alice", "<cleaned>Call Alice.</cleaned>"),
+        (
+            "she go to store",
+            "<cleaned>She goes to the store.</cleaned>",
+        ),
+        (
+            "the build is broke",
+            "<cleaned>The build is broken.</cleaned>",
+        ),
+        (
+            "I buy groceries yesterday",
+            "<cleaned>I bought groceries yesterday.</cleaned>",
+        ),
+    ] {
+        let input = GuardInput {
+            raw_asr_sanitized: raw,
+            post_sentinel_asr: raw,
+            ..base_input
+        };
+        let outcome = verify_and_clean(&input, cleaned, GuardConfig::default());
+        assert!(
+            outcome.violations().is_empty(),
+            "expected Guard Layer 3 acceptance for `{raw}` -> `{cleaned}`, got {:?}",
+            outcome.violations()
+        );
+    }
+
+    // Semantic negation with "no" MUST still fire NegationFlip when dropped!
+    let semantic_no = GuardInput {
+        raw_asr_sanitized: "there is no bug in production",
+        post_sentinel_asr: "there is no bug in production",
+        ..base_input
+    };
+    let semantic_no_flip = verify_and_clean(
+        &semantic_no,
+        "<cleaned>There is a bug in production.</cleaned>",
+        GuardConfig::default(),
+    );
+    assert!(
+        semantic_no_flip
+            .violations()
+            .contains(&GuardViolation::NegationFlip)
+    );
+
+    // 5. STATIC_SYSTEM_PROMPT includes few-shot examples healing fragmented pauses and commas.
+    assert!(STATIC_SYSTEM_PROMPT.contains("Our own custom model."));
+    assert!(
+        STATIC_SYSTEM_PROMPT
+            .contains("When we ship this later today, we should check the metrics.")
+    );
+
+    Ok(())
+}
