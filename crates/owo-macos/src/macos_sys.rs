@@ -64,6 +64,10 @@ const UC_KEY_TRANSLATE_BUF_LEN: usize = 4;
 const K_UC_KEY_ACTION_DISPLAY: u16 = 3;
 /// Carbon `kUCKeyTranslateNoDeadKeysMask` constant (`1 << 0`).
 const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK: u32 = 1;
+/// Maximum sanitized length for synthetic `unbundled.<name>` bundle identifiers.
+const MAX_UNBUNDLED_NAME_LEN: usize = 64;
+/// Canonical bundle identifier used by `OwO Mux` (and matched by terminal/agent profiles).
+const OWO_MUX_BUNDLE_ID: &str = "dev.constdecimalserrno.owo-mux";
 
 /// Process-wide cache of `(TIS input source ID, resolved 'v' keycode, resolved 'z' keycode)`.
 static CACHED_LAYOUT_KEYCODES: Mutex<Option<(String, u16, u16)>> = Mutex::new(None);
@@ -145,6 +149,62 @@ pub fn is_secure_event_input_enabled() -> bool {
     unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
+fn sanitize_unbundled_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_UNBUNDLED_NAME_LEN));
+    let mut pending_dash = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if matches!(lower, 'a'..='z' | '0'..='9' | '.' | '_' | '-') {
+            if out.is_empty() && matches!(lower, '-' | '.') {
+                pending_dash = false;
+                continue;
+            }
+            if pending_dash {
+                if lower != '-' && !out.ends_with('-') {
+                    if out.len() >= MAX_UNBUNDLED_NAME_LEN {
+                        break;
+                    }
+                    out.push('-');
+                }
+                pending_dash = false;
+            }
+            if out.len() >= MAX_UNBUNDLED_NAME_LEN {
+                break;
+            }
+            out.push(lower);
+        } else if !out.is_empty() {
+            pending_dash = true;
+        }
+    }
+    out.trim_matches(['-', '.']).to_owned()
+}
+
+/// Resolves a stable bundle identifier for the frontmost macOS application,
+/// synthesizing one for standalone unbundled binaries (such as `owo-mux`) when
+/// `NSRunningApplication.bundleIdentifier()` is `nil`.
+pub(crate) fn resolve_frontmost_bundle_id(
+    bundle_id: Option<&str>,
+    localized_name: Option<&str>,
+    executable_name: Option<&str>,
+    pid: i32,
+) -> String {
+    if let Some(trimmed) = bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return trimmed.to_owned();
+    }
+    if let Some(sanitized) = [executable_name, localized_name]
+        .into_iter()
+        .flatten()
+        .map(sanitize_unbundled_name)
+        .find(|s| !s.is_empty())
+    {
+        if sanitized == "owo-mux" {
+            return OWO_MUX_BUNDLE_ID.to_owned();
+        }
+        return format!("unbundled.{sanitized}");
+    }
+    format!("unbundled.pid-{pid}")
+}
+
 /// Queries `NSWorkspace::sharedWorkspace().frontmostApplication()` without Screen Recording TCC.
 pub fn query_frontmost_app() -> MacOsResult<FrontmostApp> {
     run_on_main_thread_result("NSWorkspace.frontmostApplication", || {
@@ -154,19 +214,26 @@ pub fn query_frontmost_app() -> MacOsResult<FrontmostApp> {
                 reason: "NSWorkspace.frontmostApplication returned nil".to_owned(),
             });
         };
-        let bundle_id = app
-            .bundleIdentifier()
-            .map(|s| s.to_string())
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| MacOsError::FrontmostAppUnavailable {
-                reason: "frontmost application has no bundleIdentifier".to_owned(),
-            })?;
-        let app_name = app
+        let raw_bundle_id = app.bundleIdentifier().map(|s| s.to_string());
+        let localized_name = app
             .localizedName()
             .map(|s| s.to_string())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| bundle_id.clone());
+            .filter(|s| !s.trim().is_empty());
+        let executable_name = app
+            .executableURL()
+            .and_then(|url| url.lastPathComponent())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty());
         let pid = app.processIdentifier();
+        let bundle_id = resolve_frontmost_bundle_id(
+            raw_bundle_id.as_deref(),
+            localized_name.as_deref(),
+            executable_name.as_deref(),
+            pid,
+        );
+        let app_name = localized_name
+            .or(executable_name)
+            .unwrap_or_else(|| bundle_id.clone());
         Ok(FrontmostApp {
             bundle_id,
             app_name,
@@ -1238,7 +1305,9 @@ pub(crate) fn extract_hostname_only(raw_url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_hostname_only;
+    use crate::security::is_terminal_bundle;
+
+    use super::{MAX_UNBUNDLED_NAME_LEN, extract_hostname_only, resolve_frontmost_bundle_id};
 
     #[test]
     fn extract_hostname_only_strips_paths_queries_ports_and_userinfo() {
@@ -1251,5 +1320,78 @@ mod tests {
             Some("github.com".to_owned())
         );
         assert_eq!(extract_hostname_only("file:///etc/passwd"), None);
+    }
+
+    #[test]
+    fn resolve_frontmost_bundle_id_keeps_trimmed_bundled_identifier() {
+        assert_eq!(
+            resolve_frontmost_bundle_id(
+                Some("  com.apple.Notes  "),
+                Some("Notes"),
+                Some("owo-mux"),
+                1234,
+            ),
+            "com.apple.Notes"
+        );
+    }
+
+    #[test]
+    fn resolve_frontmost_bundle_id_maps_unbundled_owo_mux_to_canonical_terminal_bundle() {
+        let from_exec = resolve_frontmost_bundle_id(None, Some("Terminal"), Some("owo-mux"), 100);
+        assert_eq!(from_exec, "dev.constdecimalserrno.owo-mux");
+        assert!(is_terminal_bundle(&from_exec));
+
+        let from_localized = resolve_frontmost_bundle_id(Some("   "), Some("OwO Mux"), None, 101);
+        assert_eq!(from_localized, "dev.constdecimalserrno.owo-mux");
+        assert!(is_terminal_bundle(&from_localized));
+    }
+
+    #[test]
+    fn resolve_frontmost_bundle_id_sanitizes_unbundled_binary_names() {
+        assert_eq!(
+            resolve_frontmost_bundle_id(None, Some("Ignored Name"), Some("My Cool App!"), 7),
+            "unbundled.my-cool-app"
+        );
+        assert_eq!(
+            resolve_frontmost_bundle_id(None, Some("..Custom_Tool 2.0--"), None, 8),
+            "unbundled.custom_tool-2.0"
+        );
+        assert_eq!(
+            resolve_frontmost_bundle_id(None, Some("Fallback App"), Some("!!!"), 9),
+            "unbundled.fallback-app"
+        );
+    }
+
+    #[test]
+    fn resolve_frontmost_bundle_id_falls_back_to_pid_when_names_missing_or_empty() {
+        assert_eq!(
+            resolve_frontmost_bundle_id(None, None, None, 42),
+            "unbundled.pid-42"
+        );
+        assert_eq!(
+            resolve_frontmost_bundle_id(Some(""), Some("   "), Some("!!!"), 42),
+            "unbundled.pid-42"
+        );
+    }
+
+    #[test]
+    fn resolve_frontmost_bundle_id_bounds_long_unbundled_names() {
+        let long_name = format!("{}suffix", "a".repeat(80));
+        let resolved = resolve_frontmost_bundle_id(None, None, Some(&long_name), 99);
+        let Some(suffix) = resolved.strip_prefix("unbundled.") else {
+            assert_eq!(resolved, "unbundled.<bounded>");
+            return;
+        };
+        assert_eq!(suffix.len(), MAX_UNBUNDLED_NAME_LEN);
+        assert!(suffix.chars().all(|c| c == 'a'));
+
+        let trailing_dash_at_cap = format!("{} b", "a".repeat(MAX_UNBUNDLED_NAME_LEN - 1));
+        let resolved_cap = resolve_frontmost_bundle_id(None, None, Some(&trailing_dash_at_cap), 99);
+        let Some(cap_suffix) = resolved_cap.strip_prefix("unbundled.") else {
+            assert_eq!(resolved_cap, "unbundled.<bounded>");
+            return;
+        };
+        assert!(cap_suffix.len() <= MAX_UNBUNDLED_NAME_LEN);
+        assert!(!cap_suffix.ends_with('-'));
     }
 }
