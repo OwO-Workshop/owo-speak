@@ -1095,6 +1095,7 @@ fn evaluate_single_case(
             total_frames: (duration_ms / 16).max(1) as usize,
             speech_frames: 0,
             rms: 0.001,
+            voiced_rms: 0.0,
             peak: 0.003,
             duration_ms,
             speech_duration_ms: 0,

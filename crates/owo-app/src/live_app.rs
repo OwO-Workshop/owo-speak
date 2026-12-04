@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,13 +24,14 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::NSApplication;
 use objc2_foundation::{NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSTimer};
 use owo_asr::{
-    AppleSpeechBackend, AppleSpeechConfig, ApprovedModelRoot, AsrBackend, AsrRequest,
+    AppleSpeechBackend, AppleSpeechConfig, ApprovedModelRoot, AsrBackend, AsrError, AsrRequest,
     CoreMlParakeetBackend, CoreMlParakeetConfig, FixtureAsrBackend, HotwordEntry, HotwordHints,
-    ProgressiveAsrSession, ProgressiveConfig,
+    ProgressiveAsrSession, ProgressiveConfig, VAD_CONTINUE_THRESHOLD, samples_to_duration_ms,
 };
 use owo_audio::{
     AudioConfig, AudioSupervisor, AudioTransferConsumer, AuhalCaptureFactory, CaptureMode,
-    CoreAudioHardware, DspWorker, EarshotVad, HostTimeBase, VadDecision,
+    CoreAudioHardware, DspWorker, EarshotVad, HostTimeBase, PRE_ROLL_MAX_MS, PRE_ROLL_MIN_MS,
+    PreRollSnapshot, RouteHandlingOutcome, TARGET_SAMPLE_RATE_HZ, VadAudioFrame, VadEngine,
 };
 use owo_core::{AppContext, KeychainKeyProvider, SpeakConfig, ToneProfile, disable_core_dumps};
 use owo_core_xpc::{
@@ -71,10 +72,14 @@ const UI_TICK_INTERVAL_SECS: f64 = 0.016;
 const ACCESSIBILITY_RETRY_INTERVAL_NS: u64 = 2_000_000_000;
 /// Hot-reload poll cadence for `~/.config/owo/owo.toml` theme changes (`500 ms`).
 const THEME_POLL_INTERVAL_NS: u64 = 500_000_000;
-/// Audio/DSP worker sleep between empty SPSC polls (`8 ms`).
+/// Audio/DSP worker sleep between empty SPSC polls while dictating (`8 ms`).
 const AUDIO_POLL_SLEEP: Duration = Duration::from_millis(8);
-/// Pre-roll snapshot window captured at hotkey press (`350 ms`).
-const DICTATION_PREROLL_MS: u16 = 350;
+/// Idle poll interval keeping the `AlwaysWarm` 500 ms `PreRollRing` fresh (`24 ms` ≈ 42 Hz).
+const WARM_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(24);
+/// Maximum post-release capture tail grace window (`250 ms`) preventing hotkey-release word clipping.
+pub const POST_RELEASE_TAIL_GRACE_MS: u64 = 250;
+/// Confirmed post-release VAD silence threshold (`120 ms`) for early tail-grace exit.
+pub const POST_RELEASE_SILENCE_STOP_MS: u64 = 120;
 
 /// Explicit user-copy pasteboard markers (normal clipboard item, visible to Cmd+V and tools).
 const USER_COPY_MARKERS: TransientMarkers = TransientMarkers {
@@ -920,11 +925,262 @@ enum WorkerCommand {
     Shutdown,
 }
 
-struct ActiveDictationRun {
-    session_id: u64,
+/// Clamps `speak_config.dictation.pre_roll_ms` into `PreRollRing`'s validated `1..=500 ms` range.
+#[must_use]
+pub fn clamp_preroll_ms(configured_ms: u32) -> u16 {
+    let clamped = configured_ms.clamp(u32::from(PRE_ROLL_MIN_MS), u32::from(PRE_ROLL_MAX_MS));
+    u16::try_from(clamped).unwrap_or(PRE_ROLL_MAX_MS)
+}
+
+/// Injects a chronological [`PreRollSnapshot`] into [`ProgressiveAsrSession`] in aligned 16 ms
+/// (`VAD_FRAME_SAMPLES`) frames evaluated by `vad` with exact interpolated `mHostTime` stamps.
+///
+/// Any trailing `< 256`-sample remainder is evaluated on a zero-padded scratch frame and pushed
+/// with its exact unpadded sample count so zero onset audio is dropped.
+pub fn inject_preroll_snapshot_into_asr(
+    preroll: &PreRollSnapshot,
+    vad: &mut dyn VadEngine,
+    asr_session: &mut ProgressiveAsrSession,
+    timebase: HostTimeBase,
+) -> usize {
+    let samples = preroll.samples.expose();
+    if samples.is_empty() {
+        return 0;
+    }
+
+    let frame_len = vad.frame_samples().max(1);
+    let mut injected = 0_usize;
+    let mut offset = 0_usize;
+
+    while offset + frame_len <= samples.len() {
+        let slice = &samples[offset..offset + frame_len];
+        let Ok(decision) = vad.process_frame(slice) else {
+            break;
+        };
+        let delta_ticks = timebase
+            .samples_to_ticks(offset as u64, TARGET_SAMPLE_RATE_HZ)
+            .unwrap_or(0);
+        let frame_host_time = preroll.start_host_time.saturating_add(delta_ticks);
+        if asr_session
+            .push_frame(slice, decision, frame_host_time)
+            .is_ok()
+        {
+            injected += slice.len();
+        }
+        offset += frame_len;
+    }
+
+    if offset < samples.len() {
+        let tail = &samples[offset..];
+        let mut padded = vec![0.0_f32; frame_len];
+        padded[..tail.len()].copy_from_slice(tail);
+        if let Ok(decision) = vad.process_frame(&padded) {
+            let delta_ticks = timebase
+                .samples_to_ticks(offset as u64, TARGET_SAMPLE_RATE_HZ)
+                .unwrap_or(0);
+            let frame_host_time = preroll.start_host_time.saturating_add(delta_ticks);
+            if asr_session
+                .push_frame(tail, decision, frame_host_time)
+                .is_ok()
+            {
+                injected += tail.len();
+            }
+        }
+    }
+
+    injected
+}
+
+/// Loop-drains `dsp.poll_once()` until the Tier-1 transfer ring is empty, forwarding every aligned
+/// 16 ms [`VadAudioFrame`] directly to [`ProgressiveAsrSession`] with zero fake VAD fallbacks.
+pub fn drain_dsp_frames_into_asr(
+    dsp: &mut DspWorker,
+    asr_session: &mut ProgressiveAsrSession,
+    mut on_frame: impl FnMut(&VadAudioFrame),
+) -> usize {
+    let mut forwarded_samples = 0_usize;
+    while let Ok(report) = dsp.poll_once() {
+        if report.input_samples_drained == 0 {
+            break;
+        }
+        for frame in &report.vad_frames {
+            on_frame(frame);
+            if asr_session
+                .push_frame(&frame.samples_16k, frame.decision, frame.start_host_time)
+                .is_ok()
+            {
+                forwarded_samples += frame.samples_16k.len();
+            }
+        }
+    }
+    forwarded_samples
+}
+
+/// Runs the post-release capture tail grace window (`grace_ms`, stopping early once
+/// `silence_stop_ms` of confirmed post-release VAD silence is observed), stops/ends dictation
+/// capture via `on_stop_capture`, loop-drains remaining Tier-1 audio until empty, and flushes any
+/// trailing `< 256`-sample `vad_accum` buffer into `asr_session`.
+pub fn capture_post_release_tail<F, S>(
+    dsp: &mut DspWorker,
+    asr_session: &mut ProgressiveAsrSession,
+    grace_ms: u64,
+    silence_stop_ms: u64,
+    poll_interval: Duration,
+    mut on_stop_capture: F,
+    mut sleep_step: S,
+) -> usize
+where
+    F: FnMut(),
+    S: FnMut(Duration) -> bool,
+{
+    let step_ms = u64::try_from(poll_interval.as_millis()).unwrap_or(8).max(1);
+    let mut elapsed_ms = 0_u64;
+    let mut confirmed_silence_ms = 0_u64;
+    let mut total_forwarded = 0_usize;
+
+    loop {
+        total_forwarded += drain_dsp_frames_into_asr(dsp, asr_session, |frame| {
+            let is_silent =
+                !frame.decision.is_speech && frame.decision.probability < VAD_CONTINUE_THRESHOLD;
+            if is_silent {
+                confirmed_silence_ms = confirmed_silence_ms
+                    .saturating_add(samples_to_duration_ms(frame.samples_16k.len()));
+            } else {
+                confirmed_silence_ms = 0;
+            }
+        });
+
+        if confirmed_silence_ms >= silence_stop_ms || elapsed_ms >= grace_ms {
+            break;
+        }
+        if !sleep_step(poll_interval) {
+            break;
+        }
+        elapsed_ms = elapsed_ms.saturating_add(step_ms);
+    }
+
+    on_stop_capture();
+
+    total_forwarded += drain_dsp_frames_into_asr(dsp, asr_session, |_| {});
+    if let Ok(Some(tail_frame)) = dsp.flush_vad_tail()
+        && asr_session
+            .push_frame(
+                &tail_frame.samples_16k,
+                tail_frame.decision,
+                tail_frame.start_host_time,
+            )
+            .is_ok()
+    {
+        total_forwarded += tail_frame.samples_16k.len();
+    }
+
+    total_forwarded
+}
+
+/// Thread-safe handle reusing one warm [`AsrBackend`] instance across dictation sessions so
+/// `AppleSpeechBackend` availability checks and CoreML `.mlmodelc` loads do not repeat per press.
+#[derive(Clone)]
+pub struct SharedAsrBackend(Arc<Mutex<Box<dyn AsrBackend>>>);
+
+impl SharedAsrBackend {
+    /// Wraps an opened [`AsrBackend`] for zero-reinit reuse across sequential dictation sessions.
+    #[must_use]
+    pub fn new(backend: Box<dyn AsrBackend>) -> Self {
+        Self(Arc::new(Mutex::new(backend)))
+    }
+}
+
+impl AsrBackend for SharedAsrBackend {
+    fn transcribe_segment(
+        &mut self,
+        request: &AsrRequest,
+    ) -> owo_asr::AsrResult<owo_asr::AsrTranscript> {
+        let mut guard = self.0.lock().map_err(|_| AsrError::InferenceFailed {
+            backend: "shared-live-asr",
+            detail: "cached ASR backend lock poisoned".to_owned(),
+        })?;
+        guard.transcribe_segment(request)
+    }
+
+    fn supports_hotwords(&self) -> bool {
+        self.0
+            .lock()
+            .map(|guard| guard.supports_hotwords())
+            .unwrap_or(false)
+    }
+
+    fn backend_name(&self) -> &'static str {
+        self.0
+            .lock()
+            .map(|guard| guard.backend_name())
+            .unwrap_or("shared-live-asr")
+    }
+}
+
+struct WarmAudioPipeline {
     supervisor: AudioSupervisor<CoreAudioHardware, AuhalCaptureFactory>,
     dsp: DspWorker,
     meter_consumer: owo_audio::MeterConsumer,
+}
+
+impl WarmAudioPipeline {
+    fn open_always_warm() -> Result<Self, String> {
+        let audio_cfg = AudioConfig {
+            capture_mode: CaptureMode::AlwaysWarm,
+            ..AudioConfig::default()
+        };
+        let mut supervisor =
+            AudioSupervisor::new(audio_cfg, CoreAudioHardware, AuhalCaptureFactory)
+                .map_err(|err| format!("microphone init failed: {err}"))?;
+        let active_audio = supervisor
+            .start()
+            .map_err(|err| format!("microphone capture failed: {err}"))?
+            .ok_or_else(|| "microphone capture returned no session".to_owned())?;
+        let dsp = DspWorker::new(
+            active_audio.transfer_consumer,
+            active_audio.granted_format.sample_rate_hz,
+            Box::new(EarshotVad::new()),
+            active_audio.meter_producer,
+        )
+        .map_err(|err| format!("DSP worker init failed: {err}"))?;
+        Ok(Self {
+            supervisor,
+            dsp,
+            meter_consumer: active_audio.meter_consumer,
+        })
+    }
+
+    fn handle_route_events(&mut self) {
+        if let Ok(RouteHandlingOutcome::Rebuilt { session, .. }) =
+            self.supervisor.handle_route_events()
+            && let Ok(dsp) = DspWorker::new(
+                session.transfer_consumer,
+                session.granted_format.sample_rate_hz,
+                Box::new(EarshotVad::new()),
+                session.meter_producer,
+            )
+        {
+            self.dsp = dsp;
+            self.meter_consumer = session.meter_consumer;
+        }
+    }
+
+    fn drain_to_preroll(&mut self) {
+        while let Ok(report) = self.dsp.poll_once() {
+            if report.input_samples_drained == 0 {
+                break;
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        let _ = self.supervisor.stop();
+    }
+}
+
+struct ActiveDictationRun {
+    session_id: u64,
+    audio: WarmAudioPipeline,
     asr_session: ProgressiveAsrSession,
     extracted_context: Option<ExtractedContext>,
     fallback_focus: Option<FocusSnapshot>,
@@ -1090,6 +1346,8 @@ struct PersistentWorkerState {
     dictionary_terms: Vec<String>,
     vocab_stamp: VocabMtimeStamp,
     engine: Option<PersistentCoreEngine>,
+    cached_asr: Option<SharedAsrBackend>,
+    warm_audio: Option<WarmAudioPipeline>,
     last_activity: Instant,
     lifecycle: LifecycleConfig,
 }
@@ -1101,15 +1359,34 @@ impl PersistentWorkerState {
         let vocab_stamp = VocabMtimeStamp::capture(paths);
         let dictionary_terms = load_dictionary_terms(paths, &key_provider);
         let engine = build_persistent_engine(paths, &key_provider, &speak_config);
+        let models_dir = discover_models_dir();
+        let cached_asr = open_live_asr_backend(models_dir.as_deref())
+            .ok()
+            .map(|(backend, _)| SharedAsrBackend::new(backend));
+        let warm_audio = WarmAudioPipeline::open_always_warm().ok();
         Self {
             key_provider,
             speak_config,
             dictionary_terms,
             vocab_stamp,
             engine,
+            cached_asr,
+            warm_audio,
             last_activity: Instant::now(),
             lifecycle: LifecycleConfig::default(),
         }
+    }
+
+    fn get_or_open_asr_backend(&mut self) -> Result<SharedAsrBackend, String> {
+        if let Some(ref cached) = self.cached_asr {
+            return Ok(cached.clone());
+        }
+        let models_dir = discover_models_dir();
+        let (backend, _flavor) =
+            open_live_asr_backend(models_dir.as_deref()).map_err(|err| err.to_string())?;
+        let shared = SharedAsrBackend::new(backend);
+        self.cached_asr = Some(shared.clone());
+        Ok(shared)
     }
 
     fn refresh_if_changed(&mut self, paths: &AppPaths) {
@@ -1283,6 +1560,7 @@ fn run_pipeline_worker_loop(
     let mut active_dictation: Option<ActiveDictationRun> = None;
     let mut active_meeting: Option<LiveMeetingSession> = None;
     let mut active_meeting_id: Option<String> = None;
+    let mut last_lifecycle_poll = Instant::now();
 
     loop {
         let next_cmd = if active_dictation.is_some() || active_meeting.is_some() {
@@ -1291,11 +1569,28 @@ fn run_pipeline_worker_loop(
                 Err(mpsc::TryRecvError::Empty) => None,
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
+        } else if worker_state.warm_audio.is_some() {
+            match cmd_rx.recv_timeout(WARM_IDLE_POLL_INTERVAL) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(audio) = worker_state.warm_audio.as_mut() {
+                        audio.handle_route_events();
+                        audio.drain_to_preroll();
+                    }
+                    if last_lifecycle_poll.elapsed() >= Duration::from_secs(5) {
+                        worker_state.poll_idle_ram_lifecycle();
+                        last_lifecycle_poll = Instant::now();
+                    }
+                    None
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         } else {
             match cmd_rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(cmd) => Some(cmd),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     worker_state.poll_idle_ram_lifecycle();
+                    last_lifecycle_poll = Instant::now();
                     None
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1309,7 +1604,9 @@ fn run_pipeline_worker_loop(
                     command_mode,
                 } => {
                     if let Some(mut old) = active_dictation.take() {
-                        let _ = old.supervisor.stop();
+                        let _ = old.audio.supervisor.end_dictation();
+                        old.audio.dsp.reset();
+                        worker_state.warm_audio = Some(old.audio);
                         old.asr_session.cancel();
                     }
                     worker_state.refresh_if_changed(&paths);
@@ -1317,11 +1614,7 @@ fn run_pipeline_worker_loop(
                     match begin_live_dictation(
                         session_id,
                         context_worker.as_ref(),
-                        &worker_state.dictionary_terms,
-                        worker_state
-                            .speak_config
-                            .dictation
-                            .progressive_pause_cleanup,
+                        &mut worker_state,
                         command_mode,
                     ) {
                         Ok(run) => {
@@ -1352,10 +1645,10 @@ fn run_pipeline_worker_loop(
                         .is_some_and(|r| r.session_id == session_id)
                         && let Some(run) = active_dictation.take()
                     {
-                        shared_meter.clear();
                         worker_state.refresh_if_changed(&paths);
                         worker_state.record_activity();
-                        let outcome = finish_live_dictation(run, &mut worker_state, &paths);
+                        let outcome =
+                            finish_live_dictation(run, &mut worker_state, &paths, &shared_meter);
                         let _ = event_tx.send(outcome);
                     }
                 }
@@ -1365,13 +1658,18 @@ fn run_pipeline_worker_loop(
                         .is_some_and(|r| r.session_id == session_id)
                         && let Some(mut run) = active_dictation.take()
                     {
-                        let _ = run.supervisor.stop();
+                        let _ = run.audio.supervisor.end_dictation();
+                        run.audio.dsp.reset();
+                        worker_state.warm_audio = Some(run.audio);
                         run.asr_session.cancel();
                         shared_meter.clear();
                     }
                 }
                 WorkerCommand::StartMeeting => {
                     if active_meeting.is_none() {
+                        if let Some(mut warm) = worker_state.warm_audio.take() {
+                            warm.stop();
+                        }
                         match begin_live_meeting(&paths) {
                             Ok((session, record_id)) => {
                                 active_meeting = Some(session);
@@ -1404,8 +1702,11 @@ fn run_pipeline_worker_loop(
                 }
                 WorkerCommand::Shutdown => {
                     if let Some(mut run) = active_dictation.take() {
-                        let _ = run.supervisor.stop();
+                        run.audio.stop();
                         run.asr_session.cancel();
+                    }
+                    if let Some(mut warm) = worker_state.warm_audio.take() {
+                        warm.stop();
                     }
                     if let Some(mut session) = active_meeting.take() {
                         let _ = session.stop();
@@ -1415,20 +1716,10 @@ fn run_pipeline_worker_loop(
             }
         }
 
-        if let Some(run) = active_dictation.as_mut()
-            && let Ok(report) = run.dsp.poll_once()
-        {
-            let _ = shared_meter.publish_latest_from_consumer(&mut run.meter_consumer);
-            let out_16k = run.dsp.last_output_16k();
-            if !out_16k.is_empty() {
-                let decision = report.vad_decisions.last().copied().unwrap_or(VadDecision {
-                    is_speech: true,
-                    probability: 0.5,
-                });
-                let _ = run
-                    .asr_session
-                    .push_frame(out_16k, decision, run.dsp.last_host_time());
-            }
+        if let Some(run) = active_dictation.as_mut() {
+            run.audio.handle_route_events();
+            let _ = drain_dsp_frames_into_asr(&mut run.audio.dsp, &mut run.asr_session, |_| {});
+            let _ = shared_meter.publish_latest_from_consumer(&mut run.audio.meter_consumer);
 
             // Real-time on-the-fly pause clause formatting: as soon as a VAD pause (>=250ms)
             // completes a clause, format it immediately so filler words disappear live!
@@ -1487,15 +1778,51 @@ enum DictationStartError {
 fn begin_live_dictation(
     session_id: u64,
     context_worker: Option<&ContextWorker>,
-    dictionary_terms: &[String],
-    progressive_enabled: bool,
+    worker_state: &mut PersistentWorkerState,
     command_mode: bool,
 ) -> Result<ActiveDictationRun, DictationStartError> {
     let now_ms = now_unix_ms();
+    let preroll_ms = clamp_preroll_ms(worker_state.speak_config.dictation.pre_roll_ms);
+    let progressive_enabled = worker_state
+        .speak_config
+        .dictation
+        .progressive_pause_cleanup;
+
+    // 1. Ensure AUHAL capture is live BEFORE `ContextWorker::extract_at()` so speech spoken
+    //    immediately on hotkey press is never clipped during Accessibility IPC.
+    let (mut audio, preroll_snapshot) = if let Some(mut warm) = worker_state.warm_audio.take() {
+        warm.handle_route_events();
+        if let Ok(Some(session)) = warm.supervisor.begin_dictation()
+            && let Ok(dsp) = DspWorker::new(
+                session.transfer_consumer,
+                session.granted_format.sample_rate_hz,
+                Box::new(EarshotVad::new()),
+                session.meter_producer,
+            )
+        {
+            warm.dsp = dsp;
+            warm.meter_consumer = session.meter_consumer;
+        }
+        warm.drain_to_preroll();
+        let snap = warm.dsp.snapshot_preroll(preroll_ms).ok();
+        warm.dsp.clear_vad_accum();
+        (warm, snap)
+    } else {
+        let mut fresh =
+            WarmAudioPipeline::open_always_warm().map_err(DictationStartError::Failed)?;
+        let _ = fresh.supervisor.begin_dictation();
+        (fresh, None)
+    };
+
+    // 2. Extract focused window context concurrently while AUHAL buffers live audio into the
+    //    32_768-sample Tier-1 transfer ring.
     let extracted_context = if let Some(worker) = context_worker {
         match worker.extract_at(now_ms) {
             Ok(ctx) => Some(ctx),
             Err(ContextExtractError::Aborted(abort)) => {
+                let _ = audio.supervisor.end_dictation();
+                audio.dsp.reset();
+                worker_state.warm_audio = Some(audio);
                 return Err(DictationStartError::Aborted(format!("{abort:?}")));
             }
             Err(ContextExtractError::Failed(_)) => None,
@@ -1554,44 +1881,50 @@ fn begin_live_dictation(
         .and_then(|ctx| ctx.cursor_after.as_ref())
         .map(|s| s.expose().to_owned());
 
-    let models_dir = discover_models_dir();
-    let (asr_backend, _flavor) = open_live_asr_backend(models_dir.as_deref())
-        .map_err(|err| DictationStartError::Failed(err.to_string()))?;
-
-    let audio_cfg = AudioConfig {
-        capture_mode: CaptureMode::OnDemand,
-        ..AudioConfig::default()
+    // 3. Reuse the warm cached ASR backend across dictation sessions.
+    let shared_asr = match worker_state.get_or_open_asr_backend() {
+        Ok(backend) => backend,
+        Err(reason) => {
+            let _ = audio.supervisor.end_dictation();
+            worker_state.warm_audio = Some(audio);
+            return Err(DictationStartError::Failed(reason));
+        }
     };
-    let mut supervisor = AudioSupervisor::new(audio_cfg, CoreAudioHardware, AuhalCaptureFactory)
-        .map_err(|err| DictationStartError::Failed(format!("microphone init failed: {err}")))?;
-    let active_audio = supervisor
-        .begin_dictation()
-        .map_err(|err| DictationStartError::Failed(format!("microphone capture failed: {err}")))?
-        .ok_or_else(|| {
-            DictationStartError::Failed("microphone capture returned no session".to_owned())
-        })?;
-
-    let vad = EarshotVad::new();
-    let dsp = DspWorker::new(
-        active_audio.transfer_consumer,
-        active_audio.granted_format.sample_rate_hz,
-        Box::new(vad),
-        active_audio.meter_producer,
-    )
-    .map_err(|err| DictationStartError::Failed(format!("DSP worker init failed: {err}")))?;
 
     let progressive_cfg = ProgressiveConfig {
-        hotwords: build_hotword_hints(dictionary_terms, &code_symbols),
+        hotwords: build_hotword_hints(&worker_state.dictionary_terms, &code_symbols),
         ..ProgressiveConfig::default()
     };
-    let asr_session = ProgressiveAsrSession::start(asr_backend, progressive_cfg)
-        .map_err(|err| DictationStartError::Failed(format!("ASR session init failed: {err}")))?;
+    let mut asr_session = match ProgressiveAsrSession::start(Box::new(shared_asr), progressive_cfg)
+    {
+        Ok(session) => session,
+        Err(err) => {
+            let _ = audio.supervisor.end_dictation();
+            worker_state.warm_audio = Some(audio);
+            return Err(DictationStartError::Failed(format!(
+                "ASR session init failed: {err}"
+            )));
+        }
+    };
+
+    // 4. Inject the `PreRollRing` snapshot at `StartDictation` in aligned 16 ms VAD frames,
+    //    then immediately drain any live audio captured while context extraction ran.
+    if let Some(ref preroll) = preroll_snapshot
+        && !preroll.samples.is_empty()
+    {
+        let mut preroll_vad = EarshotVad::new();
+        let _ = inject_preroll_snapshot_into_asr(
+            preroll,
+            &mut preroll_vad,
+            &mut asr_session,
+            HostTimeBase::system(),
+        );
+    }
+    let _ = drain_dsp_frames_into_asr(&mut audio.dsp, &mut asr_session, |_| {});
 
     Ok(ActiveDictationRun {
         session_id,
-        supervisor,
-        dsp,
-        meter_consumer: active_audio.meter_consumer,
+        audio,
         asr_session,
         extracted_context,
         fallback_focus,
@@ -1611,34 +1944,29 @@ fn finish_live_dictation(
     mut run: ActiveDictationRun,
     worker_state: &mut PersistentWorkerState,
     paths: &AppPaths,
+    shared_meter: &SharedMeterBuffer,
 ) -> WorkerEvent {
     let session_id = run.session_id;
-    let _ = run.supervisor.end_dictation();
-    let _ = run.supervisor.stop();
 
-    if let Ok(report) = run.dsp.poll_once() {
-        let out_16k = run.dsp.last_output_16k();
-        if !out_16k.is_empty() {
-            let decision = report.vad_decisions.last().copied().unwrap_or(VadDecision {
-                is_speech: true,
-                probability: 0.5,
-            });
-            let _ = run
-                .asr_session
-                .push_frame(out_16k, decision, run.dsp.last_host_time());
-        }
-    } else if let Ok(preroll) = run.dsp.snapshot_preroll(DICTATION_PREROLL_MS)
-        && !preroll.samples.expose().is_empty()
-    {
-        let _ = run.asr_session.push_frame(
-            preroll.samples.expose(),
-            VadDecision {
-                is_speech: true,
-                probability: 0.5,
-            },
-            preroll.start_host_time,
-        );
-    }
+    let _ = capture_post_release_tail(
+        &mut run.audio.dsp,
+        &mut run.asr_session,
+        POST_RELEASE_TAIL_GRACE_MS,
+        POST_RELEASE_SILENCE_STOP_MS,
+        AUDIO_POLL_SLEEP,
+        || {
+            let _ = run.audio.supervisor.end_dictation();
+        },
+        |step| {
+            let _ = shared_meter.publish_latest_from_consumer(&mut run.audio.meter_consumer);
+            thread::sleep(step);
+            true
+        },
+    );
+    shared_meter.clear();
+
+    // Keep the `AlwaysWarm` audio pipeline hot for 0 ms wake on the next dictation session.
+    worker_state.warm_audio = Some(run.audio);
 
     let transcript = match run.asr_session.finalize() {
         Ok(t) => t,
@@ -2482,4 +2810,256 @@ fn monotonic_uptime_ns() -> u64 {
     // SAFETY: `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` is a Darwin libSystem syscall returning
     // monotonic uptime nanoseconds matching `CGEvent` and `AudioTimeStamp::mHostTime`.
     unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use owo_asr::{AsrMetrics, AsrResult, AsrSegment, AsrTranscript, WordSpan};
+    use owo_audio::{
+        AudioTransferRing, DEFAULT_TRANSFER_RING_CAPACITY, MeterRing, VAD_FRAME_SAMPLES,
+        VadDecision,
+    };
+
+    use super::*;
+
+    struct RecordingAsrBackend {
+        calls: Arc<AtomicUsize>,
+        received_samples: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl AsrBackend for RecordingAsrBackend {
+        fn transcribe_segment(&mut self, request: &AsrRequest) -> AsrResult<AsrTranscript> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Ok(mut guard) = self.received_samples.lock() {
+                guard.push(request.samples_16k().len());
+            }
+            let dur = request.duration_ms().max(1);
+            let label = format!("utterance{n}");
+            let word = WordSpan::new(label.clone(), 0, dur, 0.95)?;
+            let seg = AsrSegment::new(label, 0, dur, vec![word], 0.95)?;
+            Ok(AsrTranscript {
+                segments: vec![seg],
+                metrics: AsrMetrics {
+                    audio_duration_ms: dur,
+                    inference_ms: 2.0,
+                    rtfx: AsrMetrics::compute_rtfx(dur, 2.0),
+                    clauses_dispatched: 1,
+                    clauses_suppressed: 0,
+                    finalize_ms: 0.0,
+                    diagnostic_flags: Vec::new(),
+                },
+            })
+        }
+
+        fn supports_hotwords(&self) -> bool {
+            true
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "recording-test-asr"
+        }
+    }
+
+    /// Deterministic threshold VAD for headless pipeline tests (no neural dependency on synthetic tones).
+    struct RmsTestVad(f32);
+
+    impl VadEngine for RmsTestVad {
+        fn process_frame(&mut self, frame: &[f32]) -> owo_audio::AudioResult<VadDecision> {
+            let rms = owo_audio::rms_safe(frame);
+            if rms >= self.0 {
+                Ok(VadDecision {
+                    is_speech: true,
+                    probability: 0.90,
+                })
+            } else {
+                Ok(VadDecision {
+                    is_speech: false,
+                    probability: 0.05,
+                })
+            }
+        }
+
+        fn frame_samples(&self) -> usize {
+            VAD_FRAME_SAMPLES
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    fn synth_48k_tone(samples: usize, amplitude: f32) -> Vec<f32> {
+        (0..samples)
+            .map(|i| {
+                let t = (i as f32) / 48_000.0;
+                amplitude * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clamp_preroll_ms_respects_speak_config_default_and_ring_bounds() {
+        assert_eq!(clamp_preroll_ms(owo_core::DEFAULT_PRE_ROLL_MS), 400);
+        assert_eq!(clamp_preroll_ms(0), PRE_ROLL_MIN_MS);
+        assert_eq!(clamp_preroll_ms(350), 350);
+        assert_eq!(clamp_preroll_ms(2_000), PRE_ROLL_MAX_MS);
+    }
+
+    #[test]
+    fn preroll_snapshot_injects_aligned_16ms_frames_into_asr_at_start_dictation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tb = HostTimeBase::NANOS_1TO1;
+        let (mut tx, rx) = AudioTransferRing::channel(DEFAULT_TRANSFER_RING_CAPACITY);
+        let (meter_tx, _meter_rx) = MeterRing::channel(32);
+        let mut dsp =
+            DspWorker::with_timebase(rx, 48_000, Box::new(RmsTestVad(0.05)), meter_tx, tb)?;
+
+        // Simulate 400 ms of speech already buffered in `PreRollRing` BEFORE hotkey press.
+        let preroll_48k = synth_48k_tone(19_200, 0.25); // 400 ms @ 48 kHz -> 6400 samples @ 16 kHz
+        for (idx, chunk) in preroll_48k.chunks(1_920).enumerate() {
+            let ts = (idx as u64) * 40_000_000;
+            tx.push_chunk(chunk, ts);
+            let _ = dsp.poll_once()?;
+        }
+
+        // Snapshot 350 ms (5600 samples = 21 * 256 + 224 remainder) at StartDictation.
+        let snap = dsp.snapshot_preroll(350)?;
+        assert_eq!(snap.samples.len(), 5_600);
+        dsp.clear_vad_accum();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let shared = SharedAsrBackend::new(Box::new(RecordingAsrBackend {
+            calls: Arc::clone(&calls),
+            received_samples: Arc::clone(&received),
+        }));
+        let mut asr = ProgressiveAsrSession::start(Box::new(shared), ProgressiveConfig::default())?;
+        let mut preroll_vad = RmsTestVad(0.05);
+        let injected = inject_preroll_snapshot_into_asr(&snap, &mut preroll_vad, &mut asr, tb);
+        assert_eq!(injected, 5_600);
+
+        let transcript = asr.finalize()?;
+        assert_eq!(transcript.full_text().expose(), "utterance1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let sizes = received.lock().map_err(|_| "lock poisoned")?;
+        assert_eq!(sizes.as_slice(), &[5_600]);
+        Ok(())
+    }
+
+    #[test]
+    fn post_release_tail_grace_captures_trailing_speech_and_flushes_subframe_tail()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tb = HostTimeBase::NANOS_1TO1;
+        let (mut tx, rx) = AudioTransferRing::channel(DEFAULT_TRANSFER_RING_CAPACITY);
+        let (meter_tx, _meter_rx) = MeterRing::channel(64);
+        let mut dsp =
+            DspWorker::with_timebase(rx, 48_000, Box::new(RmsTestVad(0.05)), meter_tx, tb)?;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let shared = SharedAsrBackend::new(Box::new(RecordingAsrBackend {
+            calls: Arc::clone(&calls),
+            received_samples: Arc::clone(&received),
+        }));
+        let mut asr = ProgressiveAsrSession::start(Box::new(shared), ProgressiveConfig::default())?;
+
+        // Initial active speech before hotkey release: 160 ms @ 48 kHz (7680 samples -> 2560 @ 16 kHz = 10 frames).
+        let pre_speech = synth_48k_tone(7_680, 0.25);
+        tx.push_chunk(&pre_speech, 1_000_000);
+        let pre_forwarded = drain_dsp_frames_into_asr(&mut dsp, &mut asr, |_| {});
+        assert_eq!(pre_forwarded, 2_560);
+
+        // After hotkey release, user finishes their last word for ~80 ms PLUS a 128-sample (<256)
+        // trailing sub-frame arriving during the grace window, then stops speaking.
+        let mut step_idx = 0_u64;
+        let mut stop_called = false;
+        let post_forwarded = capture_post_release_tail(
+            &mut dsp,
+            &mut asr,
+            POST_RELEASE_TAIL_GRACE_MS,
+            POST_RELEASE_SILENCE_STOP_MS,
+            Duration::from_millis(8),
+            || {
+                stop_called = true;
+            },
+            |_| {
+                let ts = 200_000_000 + step_idx * 8_000_000;
+                if step_idx < 11 {
+                    // 11 * 8 ms = 88 ms = 1408 samples @ 16 kHz (5 full frames + 128-sample tail!).
+                    let chunk = synth_48k_tone(384, 0.25);
+                    tx.push_chunk(&chunk, ts);
+                }
+                step_idx += 1;
+                true
+            },
+        );
+
+        assert!(stop_called);
+        assert_eq!(
+            post_forwarded, 1_408,
+            "all 5 post-release 16 ms frames + trailing 128-sample vad_accum tail must be forwarded"
+        );
+        assert_eq!(dsp.pending_vad_samples(), 0);
+
+        let transcript = asr.finalize()?;
+        assert_eq!(transcript.full_text().expose(), "utterance1");
+        let sizes = received.lock().map_err(|_| "lock poisoned")?;
+        assert_eq!(sizes.as_slice(), &[2_560 + 1_408]);
+        Ok(())
+    }
+
+    #[test]
+    fn post_release_tail_grace_exits_early_after_120ms_confirmed_silence_and_reuses_cached_asr()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tb = HostTimeBase::NANOS_1TO1;
+        let (mut tx, rx) = AudioTransferRing::channel(DEFAULT_TRANSFER_RING_CAPACITY);
+        let (meter_tx, _meter_rx) = MeterRing::channel(64);
+        let mut dsp =
+            DspWorker::with_timebase(rx, 48_000, Box::new(RmsTestVad(0.05)), meter_tx, tb)?;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let shared = SharedAsrBackend::new(Box::new(RecordingAsrBackend {
+            calls: Arc::clone(&calls),
+            received_samples: Arc::clone(&received),
+        }));
+
+        // Session 1: speech then immediate silence after release -> must stop early at ~128 ms (< 250 ms).
+        let mut asr1 =
+            ProgressiveAsrSession::start(Box::new(shared.clone()), ProgressiveConfig::default())?;
+        tx.push_chunk(&synth_48k_tone(7_680, 0.25), 1_000_000);
+        let _ = drain_dsp_frames_into_asr(&mut dsp, &mut asr1, |_| {});
+
+        let mut sleep_steps = 0_u64;
+        let _ = capture_post_release_tail(
+            &mut dsp,
+            &mut asr1,
+            POST_RELEASE_TAIL_GRACE_MS,
+            POST_RELEASE_SILENCE_STOP_MS,
+            Duration::from_millis(8),
+            || {},
+            |_| {
+                sleep_steps += 1;
+                // Push 8 ms of silence per tick (16 ticks = 128 ms >= 120 ms -> early exit!).
+                tx.push_chunk(&[0.0_f32; 384], 200_000_000 + sleep_steps * 8_000_000);
+                true
+            },
+        );
+        assert!(
+            sleep_steps <= 18,
+            "expected early exit near 120 ms silence (~16 ticks), ran {sleep_steps} ticks"
+        );
+        let t1 = asr1.finalize()?;
+        assert_eq!(t1.full_text().expose(), "utterance1");
+
+        // Session 2 reuses the exact same cached `SharedAsrBackend` cleanly without reopening!
+        let mut asr2 =
+            ProgressiveAsrSession::start(Box::new(shared), ProgressiveConfig::default())?;
+        tx.push_chunk(&synth_48k_tone(7_680, 0.25), 500_000_000);
+        let _ = drain_dsp_frames_into_asr(&mut dsp, &mut asr2, |_| {});
+        let t2 = asr2.finalize()?;
+        assert_eq!(t2.full_text().expose(), "utterance2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
 }

@@ -52,6 +52,7 @@ pub use meter::{
 };
 pub use pipeline::{
     ActivePipelineSession, AudioSupervisor, DspStepReport, DspWorker, RouteHandlingOutcome,
+    VadAudioFrame,
 };
 pub use preroll::{
     AudioTransferConsumer, AudioTransferProducer, AudioTransferRing, HostTimeAnchor, HostTimeBase,

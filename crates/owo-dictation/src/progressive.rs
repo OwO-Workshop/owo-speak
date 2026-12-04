@@ -272,6 +272,11 @@ fn strip_ingested_raw_prefix(full_raw: &str, ingested_raw: &str) -> String {
     if ingested_words.is_empty() {
         return full_raw.trim().to_owned();
     }
+    if full_words.is_empty() {
+        return String::new();
+    }
+
+    // 1. Exact normalized prefix match.
     if full_words.len() >= ingested_words.len()
         && full_words[..ingested_words.len()]
             .iter()
@@ -281,23 +286,46 @@ fn strip_ingested_raw_prefix(full_raw: &str, ingested_raw: &str) -> String {
         return full_words[ingested_words.len()..].join(" ");
     }
 
-    // Fallback: match the longest trailing anchor window of `ingested_words` inside `full_words`
-    // in case ASR punctuation or spacing shifted slightly at clause boundaries.
-    let anchor_len = ingested_words.len().min(4);
-    let anchor = &ingested_words[ingested_words.len() - anchor_len..];
-    if full_words.len() >= anchor_len {
-        for idx in (0..=full_words.len() - anchor_len).rev() {
-            if full_words[idx..idx + anchor_len]
-                .iter()
-                .zip(anchor.iter())
-                .all(|(a, b)| norm_word(a) == norm_word(b))
-            {
-                return full_words[idx + anchor_len..].join(" ");
+    // 2. Shrinking multi-word trailing anchor match (k = min(4, len) down to 2) in case ASR
+    //    revised punctuation, spacing, or an earlier word inside the ingested prefix.
+    let max_anchor = ingested_words.len().min(4);
+    for anchor_len in (2..=max_anchor).rev() {
+        let anchor = &ingested_words[ingested_words.len() - anchor_len..];
+        if full_words.len() >= anchor_len {
+            for idx in (0..=full_words.len() - anchor_len).rev() {
+                if full_words[idx..idx + anchor_len]
+                    .iter()
+                    .zip(anchor.iter())
+                    .all(|(a, b)| norm_word(a) == norm_word(b))
+                {
+                    return full_words[idx + anchor_len..].join(" ");
+                }
             }
         }
     }
 
-    String::new()
+    // 3. Single-word trailing anchor bounded near the expected prefix boundary so common words
+    //    appearing later in the unformatted tail cannot swallow trailing speech.
+    if let Some(last_ingested) = ingested_words.last() {
+        let last_norm = norm_word(last_ingested);
+        if !last_norm.is_empty() {
+            let max_idx = ingested_words.len().min(full_words.len() - 1);
+            for idx in (0..=max_idx).rev() {
+                if norm_word(full_words[idx]) == last_norm {
+                    return full_words[idx + 1..].join(" ");
+                }
+            }
+        }
+    }
+
+    // 4. Boundary mismatch fallback: strip only the longest common normalized prefix rather than
+    //    silently returning `""` and dropping unformatted trailing words.
+    let common_prefix = full_words
+        .iter()
+        .zip(ingested_words.iter())
+        .take_while(|(a, b)| norm_word(a) == norm_word(b))
+        .count();
+    full_words[common_prefix..].join(" ")
 }
 
 fn norm_word(w: &str) -> String {
@@ -409,5 +437,35 @@ mod tests {
         let mut fmt = ProgressiveClauseFormatter::new();
         let out = fmt.finalize_tail("um quick single clause", mock_clean);
         assert_eq!(out, "Quick single clause.");
+    }
+
+    #[test]
+    fn strip_ingested_raw_prefix_preserves_tail_on_boundary_mismatch() {
+        // Shrinking multi-word anchor handles an earlier word revision inside the ingested prefix.
+        assert_eq!(
+            strip_ingested_raw_prefix("we should ship tomorrow at noon", "let's all ship tomorrow"),
+            "at noon"
+        );
+
+        // Boundary word tokenization/contraction shift must NOT silently drop the trailing tail.
+        assert_eq!(
+            strip_ingested_raw_prefix("meet on tues day at three pm", "meet on tuesday"),
+            "tues day at three pm"
+        );
+
+        // Complete divergence between ingested prefix and full transcript returns full_raw instead of "".
+        assert_eq!(
+            strip_ingested_raw_prefix("completely new tail words", "prior mismatched prefix"),
+            "completely new tail words"
+        );
+
+        // End-to-end finalize_tail never silently drops trailing words when clause boundary shifts.
+        let mut fmt = ProgressiveClauseFormatter::new();
+        let _ = fmt.push_clause(0, "let's meet on tuesday", mock_clean);
+        let final_out = fmt.finalize_tail("let's meet on tues day at 3 PM", mock_clean);
+        assert!(
+            final_out.contains("at 3 PM"),
+            "finalize_tail dropped trailing tail on boundary mismatch: `{final_out}`"
+        );
     }
 }

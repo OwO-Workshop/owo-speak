@@ -15,8 +15,9 @@ pub const MIN_INPUT_SAMPLE_RATE_HZ: u32 = 8_000;
 pub const MAX_INPUT_SAMPLE_RATE_HZ: u32 = 192_000;
 
 /// Default Tier-1 `rtrb` SPSC transfer ring capacity in mono `f32` samples
-/// (8192 samples = ~170.7 ms at 48 kHz, comfortably absorbing scheduling jitter without heap growth).
-pub const DEFAULT_TRANSFER_RING_CAPACITY: usize = 8_192;
+/// (32768 samples = ~682.7 ms at 48 kHz, comfortably absorbing scheduling jitter and
+/// context-extraction overlap without heap growth or drops).
+pub const DEFAULT_TRANSFER_RING_CAPACITY: usize = 32_768;
 
 /// Minimum allowed Tier-1 SPSC transfer ring capacity in samples (4096 = ~85 ms at 48 kHz).
 pub const MIN_TRANSFER_RING_CAPACITY: usize = 4_096;
@@ -156,6 +157,7 @@ mod tests {
         cfg.validate()?;
         assert_eq!(cfg.buffer_frames.as_u32(), 128);
         assert_eq!(cfg.capture_mode, CaptureMode::AlwaysWarm);
+        assert_eq!(cfg.transfer_ring_capacity, 32_768);
         assert!(!cfg.bluetooth_policy.allow_bluetooth_mic);
         Ok(())
     }

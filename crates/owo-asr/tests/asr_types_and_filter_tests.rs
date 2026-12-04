@@ -184,6 +184,7 @@ fn post_asr_filter_suppresses_boh_and_artifacts_while_preserving_real_speech() -
         total_frames: 60,
         speech_frames: 10,
         rms: 0.04,
+        voiced_rms: 0.04,
         peak: 0.1,
         duration_ms: 960,
         speech_duration_ms: 160,
@@ -219,6 +220,7 @@ fn post_asr_filter_suppresses_boh_and_artifacts_while_preserving_real_speech() -
         total_frames: 300,
         speech_frames: 240,
         rms: 0.18,
+        voiced_rms: 0.18,
         peak: 0.55,
         duration_ms: 4_800,
         speech_duration_ms: 3_840,
@@ -243,6 +245,7 @@ fn post_asr_filter_truncates_or_suppresses_repetition_loops() -> AsrResult<()> {
         total_frames: 250,
         speech_frames: 200,
         rms: 0.16,
+        voiced_rms: 0.16,
         peak: 0.5,
         duration_ms: 4_000,
         speech_duration_ms: 3_200,
@@ -285,4 +288,62 @@ fn post_asr_filter_truncates_or_suppresses_repetition_loops() -> AsrResult<()> {
         "expected runaway loop to be shortened or suppressed"
     );
     Ok(())
+}
+
+#[test]
+fn pre_asr_gate_evaluates_voiced_only_rms_and_tuned_short_utterance_floors() {
+    let filter = HallucinationFilter::default();
+
+    // Quiet short word (64 ms = 4 frames @ 0.006 amplitude -> voiced RMS ~0.0042 >= 0.003)
+    // padded with 200 ms lookback + 160 ms trailing silence has diluted whole-segment RMS < 0.003,
+    // yet MUST pass because PreAsrGate evaluates `voiced_rms` over voiced frames only!
+    let mut padded = vec![0.0_f32; 3_200]; // 200 ms silence lookback
+    let voiced = make_speech_samples(64, 0.006);
+    padded.extend_from_slice(&voiced);
+    padded.extend(std::iter::repeat_n(0.0_f32, 2_560)); // 160 ms silence tail
+    let voiced_rms = owo_audio::rms_safe(&voiced);
+    let summary = AcousticSummary::from_samples_with_voiced_rms(&padded, voiced_rms, 27, 4, 64);
+    assert!(
+        summary.rms < owo_asr::DEFAULT_MIN_RMS_FLOOR,
+        "whole-segment RMS ({}) should be diluted below floor {}",
+        summary.rms,
+        owo_asr::DEFAULT_MIN_RMS_FLOOR
+    );
+    assert!(summary.voiced_rms >= owo_asr::DEFAULT_MIN_RMS_FLOOR);
+    assert_eq!(filter.check_pre_asr(&summary), PreAsrGateDecision::Allow);
+
+    // Boundary check on DEFAULT_MIN_SPEECH_MS (48 ms) and DEFAULT_MIN_RMS_FLOOR (0.003):
+    let just_below_ms = AcousticSummary {
+        total_frames: 10,
+        speech_frames: 2,
+        rms: 0.01,
+        voiced_rms: 0.01,
+        peak: 0.02,
+        duration_ms: 160,
+        speech_duration_ms: 32,
+    };
+    assert_eq!(
+        filter.check_pre_asr(&just_below_ms),
+        PreAsrGateDecision::Suppress(FilterDiagnosticFlag::NonSpeechGated)
+    );
+
+    let at_min_ms = AcousticSummary {
+        total_frames: 10,
+        speech_frames: 3,
+        rms: 0.002,
+        voiced_rms: 0.0035,
+        peak: 0.01,
+        duration_ms: 160,
+        speech_duration_ms: 48,
+    };
+    assert_eq!(filter.check_pre_asr(&at_min_ms), PreAsrGateDecision::Allow);
+
+    let below_rms = AcousticSummary {
+        voiced_rms: 0.0029,
+        ..at_min_ms
+    };
+    assert_eq!(
+        filter.check_pre_asr(&below_rms),
+        PreAsrGateDecision::Suppress(FilterDiagnosticFlag::SilenceGated)
+    );
 }

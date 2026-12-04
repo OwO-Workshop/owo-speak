@@ -227,8 +227,8 @@ fn splits_continuous_speech_at_max_window_using_lowest_energy_frame() -> AsrResu
         recorded[0]
     );
     assert!(
-        recorded[1] >= 700 && recorded[1] <= 1_400,
-        "expected remainder tail (~0.8-1.2 s), got {} ms",
+        recorded[1] >= 1_000 && recorded[1] <= 1_700,
+        "expected remainder tail including 320 ms overlap (~1.1-1.6 s), got {} ms",
         recorded[1]
     );
     Ok(())
@@ -431,5 +431,251 @@ fn variable_clause_latencies_preserve_strict_chronological_order_and_propagate_e
         failing_session.finalize(),
         Err(AsrError::InferenceFailed { .. })
     ));
+    Ok(())
+}
+
+/// Backend capturing raw 16 kHz PCM slices delivered per clause for onset/overlap/padding assertions.
+struct PcmCaptureBackend {
+    clauses: Arc<std::sync::Mutex<Vec<Vec<f32>>>>,
+}
+
+impl AsrBackend for PcmCaptureBackend {
+    fn transcribe_segment(&mut self, request: &AsrRequest) -> AsrResult<AsrTranscript> {
+        let samples = request.samples_16k().to_vec();
+        let dur = request.duration_ms().max(1);
+        let idx = if let Ok(mut guard) = self.clauses.lock() {
+            guard.push(samples);
+            guard.len()
+        } else {
+            0
+        };
+        let label = format!("seg{idx}");
+        let word = WordSpan::new(label.clone(), 0, dur, 0.95)?;
+        let seg = AsrSegment::new(label, 0, dur, vec![word], 0.95)?;
+        Ok(AsrTranscript {
+            segments: vec![seg],
+            metrics: AsrMetrics {
+                audio_duration_ms: dur,
+                inference_ms: 2.0,
+                rtfx: AsrMetrics::compute_rtfx(dur, 2.0),
+                clauses_dispatched: 1,
+                clauses_suppressed: 0,
+                finalize_ms: 0.0,
+                diagnostic_flags: Vec::new(),
+            },
+        })
+    }
+
+    fn supports_hotwords(&self) -> bool {
+        false
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "pcm-capture"
+    }
+}
+
+#[test]
+fn pre_speech_lookback_ring_prepends_200ms_and_retains_160ms_trailing_pad() -> AsrResult<()> {
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let backend = PcmCaptureBackend {
+        clauses: Arc::clone(&captured),
+    };
+    let mut session =
+        ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
+    let mut host_time = 10_000_000_u64;
+
+    // Push 320 ms (20 frames) of identifiable low-amplitude pre-speech onset audio (below start threshold).
+    for frame_idx in 0..20_u32 {
+        let marker = 0.0005 * ((frame_idx + 1) as f32);
+        let frame = vec![marker; VAD_FRAME_SAMPLES];
+        session.push_frame(
+            &frame,
+            VadDecision {
+                is_speech: false,
+                probability: 0.15,
+            },
+            host_time,
+        )?;
+        host_time += FRAME_DURATION_MS * 1_000_000;
+    }
+
+    // Speech starts for 160 ms (10 frames), followed by 272 ms (17 frames) silence pause.
+    push_speech_ms(&mut session, 160, 0.20, &mut host_time)?;
+    push_silence_ms(&mut session, 272, &mut host_time)?;
+    assert_eq!(session.progress().clauses_dispatched, 1);
+
+    let transcript = session.finalize()?;
+    assert_eq!(transcript.full_text().expose(), "seg1");
+
+    let clauses = captured.lock().map_err(|_| AsrError::WorkerDisconnected)?;
+    assert_eq!(clauses.len(), 1);
+    let pcm = &clauses[0];
+    // Expected: >= 200 ms lookback (13 frames = 208 ms) + 160 ms speech (10 frames) + 160 ms trailing pad (10 frames) = 528 ms (8448 samples).
+    assert!(
+        pcm.len() >= (200 + 160 + 160) * 16,
+        "expected >= 520 ms (lookback + speech + 160 ms pad), got {} samples ({} ms)",
+        pcm.len(),
+        pcm.len() / 16
+    );
+    // First sample must come from the 200 ms lookback window (frame index 7 -> marker = 0.0040), NOT zero and NOT speech!
+    let expected_first_marker = 0.0005 * 8.0;
+    assert!(
+        (pcm[0] - expected_first_marker).abs() < 1e-6,
+        "expected lookback onset marker {expected_first_marker}, got {}",
+        pcm[0]
+    );
+    Ok(())
+}
+
+#[test]
+fn asymmetric_vad_hysteresis_applies_start_continue_and_180ms_hangover() -> AsrResult<()> {
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let backend = PcmCaptureBackend {
+        clauses: Arc::clone(&captured),
+    };
+    let mut session =
+        ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
+    let mut host_time = 0_u64;
+    let tone = speech_frame(0.12);
+    let silent = silence_frame();
+
+    // 1. Idle: prob 0.35 (< 0.42 start threshold) must NOT trigger speech.
+    for _ in 0..5 {
+        session.push_frame(
+            &tone,
+            VadDecision {
+                is_speech: false,
+                probability: 0.35,
+            },
+            host_time,
+        )?;
+        host_time += FRAME_DURATION_MS * 1_000_000;
+    }
+    assert_eq!(session.progress().active_buffer_samples, 0);
+
+    // 2. Idle: prob 0.44 (>= 0.42 start threshold, even with is_speech == false) STARTS speech!
+    for _ in 0..4 {
+        session.push_frame(
+            &tone,
+            VadDecision {
+                is_speech: false,
+                probability: 0.44,
+            },
+            host_time,
+        )?;
+        host_time += FRAME_DURATION_MS * 1_000_000;
+    }
+    assert!(session.progress().active_buffer_samples > 0);
+
+    // 3. Brief 144 ms (9 frames < 180 ms hangover) voiceless closure followed by prob 0.33 (>= 0.30 continue)
+    //    must CONTINUE the same clause without splitting!
+    for _ in 0..9 {
+        session.push_frame(
+            &silent,
+            VadDecision {
+                is_speech: false,
+                probability: 0.05,
+            },
+            host_time,
+        )?;
+        host_time += FRAME_DURATION_MS * 1_000_000;
+    }
+    for _ in 0..4 {
+        session.push_frame(
+            &tone,
+            VadDecision {
+                is_speech: false,
+                probability: 0.33,
+            },
+            host_time,
+        )?;
+        host_time += FRAME_DURATION_MS * 1_000_000;
+    }
+    assert_eq!(
+        session.progress().clauses_dispatched,
+        0,
+        "144 ms gap + 0.33 continuation must stay in the same clause"
+    );
+
+    // 4. After > 180 ms hangover (12 silent frames = 192 ms), prob 0.33 (< 0.42) must NOT reset
+    //    silence; 4 more silent frames reach 256 ms >= 250 ms and dispatch the clause!
+    for _ in 0..12 {
+        session.push_frame(
+            &silent,
+            VadDecision {
+                is_speech: false,
+                probability: 0.05,
+            },
+            host_time,
+        )?;
+        host_time += FRAME_DURATION_MS * 1_000_000;
+    }
+    for _ in 0..4 {
+        session.push_frame(
+            &silent,
+            VadDecision {
+                is_speech: false,
+                probability: 0.33,
+            },
+            host_time,
+        )?;
+        host_time += FRAME_DURATION_MS * 1_000_000;
+    }
+    assert_eq!(
+        session.progress().clauses_dispatched,
+        1,
+        "post-hangover 0.33 noise bump must not reset pause timer"
+    );
+
+    let transcript = session.finalize()?;
+    assert_eq!(transcript.full_text().expose(), "seg1");
+    Ok(())
+}
+
+#[test]
+fn max_window_split_preserves_320ms_audio_overlap_across_boundary() -> AsrResult<()> {
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let backend = PcmCaptureBackend {
+        clauses: Arc::clone(&captured),
+    };
+    let mut session =
+        ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
+    let mut host_time = 0_u64;
+
+    // Push 650 unique 16 ms frames (10.4 s) where each frame has a distinct DC-offset-free
+    // identifiable amplitude ramp so we can verify exact sample-for-sample 320 ms overlap.
+    for frame_idx in 0..650_u32 {
+        let base_amp = if (560..570).contains(&frame_idx) {
+            0.02
+        } else {
+            0.15 + ((frame_idx % 200) as f32) * 0.001
+        };
+        let frame = speech_frame(base_amp);
+        session.push_frame(
+            &frame,
+            VadDecision {
+                is_speech: true,
+                probability: 0.95,
+            },
+            host_time,
+        )?;
+        host_time += FRAME_DURATION_MS * 1_000_000;
+    }
+    assert_eq!(session.progress().clauses_dispatched, 1);
+
+    let _ = session.finalize()?;
+    let clauses = captured.lock().map_err(|_| AsrError::WorkerDisconnected)?;
+    assert_eq!(clauses.len(), 2);
+
+    let overlap_samples = (owo_asr::MAX_WINDOW_SPLIT_OVERLAP_MS as usize) * 16; // 320 ms = 5120 samples
+    assert!(clauses[0].len() >= overlap_samples);
+    assert!(clauses[1].len() >= overlap_samples);
+    let c0_tail = &clauses[0][clauses[0].len() - overlap_samples..];
+    let c1_head = &clauses[1][..overlap_samples];
+    assert_eq!(
+        c0_tail, c1_head,
+        "clause 1 must begin with an exact 320 ms PCM overlap of clause 0's tail"
+    );
     Ok(())
 }
