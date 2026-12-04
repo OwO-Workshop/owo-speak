@@ -837,6 +837,7 @@ dependencies = [
  "owo-core",
  "owo-dictation",
  "owo-llm",
+ "regex",
  "safetensors",
  "serde",
  "serde_json",

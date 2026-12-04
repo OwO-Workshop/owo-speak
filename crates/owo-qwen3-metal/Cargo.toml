@@ -36,6 +36,7 @@ objc2-metal = { version = "=0.3.2", default-features = false, features = [
 ] }
 owo-core.workspace = true
 owo-llm.workspace = true
+regex.workspace = true
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
