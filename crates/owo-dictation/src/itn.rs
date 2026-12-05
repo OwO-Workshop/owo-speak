@@ -94,10 +94,11 @@ fn normalize_line_itn(line: &str) -> String {
         let tok = tokens[i];
         // A number word no parser took (`four` in `four fifty dollars`) keeps the rest of that
         // spoken number as words instead of `four $50`.
-        let loose_number = out.last().is_some_and(|prev| {
-            trailing_sentence_punct(prev).is_empty()
-                && small_cardinal(&clean_alpha_key(prev)).is_some()
-        });
+        let loose_number = match out.as_slice() {
+            [.., before, prev] if clean_alpha_key(prev) == "and" => is_loose_number_word(before),
+            [.., prev] => is_loose_number_word(prev),
+            [] => false,
+        };
         if is_sentinel(tok) {
             out.push(tok.to_owned());
             i += 1;
@@ -745,6 +746,9 @@ fn try_parse_issue_ref(tokens: &[&str]) -> Option<(String, usize)> {
     }
     if let Some((num, consumed)) = parse_cardinal_number(&tokens[1..])
         && (1..=999_999).contains(&num)
+        && !tokens
+            .get(1 + consumed)
+            .is_some_and(|t| is_loose_number_word(t))
     {
         let punct = trailing_sentence_punct(tokens[consumed]);
         return Some((format!("#{num}{punct}"), 1 + consumed));
@@ -826,6 +830,15 @@ fn parse_cardinal_number(tokens: &[&str]) -> Option<(u64, usize)> {
 pub(crate) fn extends_spoken_number(current: u64, val: u64) -> bool {
     let rem = current % 100;
     rem == 0 || (rem >= 20 && rem.is_multiple_of(10) && val < 10)
+}
+
+/// Whether `tok` is a spoken or digit number word with no sentence punctuation after it.
+fn is_loose_number_word(tok: &str) -> bool {
+    let key = clean_alnum_key(tok);
+    trailing_sentence_punct(tok).is_empty()
+        && (small_cardinal(&key).is_some()
+            || matches!(key.as_str(), "hundred" | "thousand" | "oh")
+            || (!key.is_empty() && key.bytes().all(|b| b.is_ascii_digit())))
 }
 
 fn parse_hour_token(tok: &str) -> Option<(u64, usize)> {
@@ -1115,6 +1128,21 @@ mod tests {
         );
         assert_eq!(normalize_itn_pre_llm("room one oh one"), "room one oh one");
         assert_eq!(normalize_itn_pre_llm("at one oh one pm"), "at 1:01 PM");
+        // Leftovers of a split number never start a new rewrite mid-number.
+        assert_eq!(
+            normalize_itn_pre_llm("one hundred and fifty dollars"),
+            "one hundred and fifty dollars"
+        );
+        assert_eq!(normalize_itn_pre_llm("4 fifty dollars"), "4 fifty dollars");
+        assert_eq!(
+            normalize_itn_pre_llm("at four ten oh five pm"),
+            "at four ten oh five pm"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("close hash four fifty"),
+            "close hash four fifty"
+        );
+        assert_eq!(normalize_itn_pre_llm("and five dollars"), "and $5");
     }
 
     #[test]
