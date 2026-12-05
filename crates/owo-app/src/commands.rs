@@ -1773,7 +1773,10 @@ where
     }
 
     // 10. Installed model SHA-256 verification.
-    checks.push(inspect_installed_models(&env.paths.models_dir));
+    checks.extend(inspect_installed_models(
+        &env.paths.models_dir,
+        PINNED_MODELS_TOML,
+    ));
     let legacy_models_dir = env.paths.app_support_dir.join("models");
     if legacy_models_dir != env.paths.models_dir && legacy_models_dir.is_dir() {
         checks.push(DoctorCheck {
@@ -1930,57 +1933,183 @@ fn inspect_private_dir_perms(name: &str, dir: &Path) -> DoctorCheck {
     }
 }
 
-fn inspect_installed_models(models_dir: &Path) -> DoctorCheck {
+/// `owo-fetch`'s pinned model manifest, read as data so `owo-app` never links `owo-fetch`'s transport.
+const PINNED_MODELS_TOML: &str = include_str!("../../owo-fetch/models.toml");
+
+#[derive(Deserialize)]
+struct PinnedManifest {
+    models: Vec<PinnedModel>,
+}
+
+#[derive(Deserialize)]
+struct PinnedModel {
+    id: String,
+    format: String,
+    sha256: String,
+    extracted_sha256: Option<String>,
+    optional: bool,
+}
+
+impl PinnedModel {
+    /// Mirrors `owo-fetch`'s `ModelEntry::installed_name`; `None` for a format it would reject.
+    fn installed_name(&self) -> Option<String> {
+        match self.format.as_str() {
+            "mlmodelc" => Some(format!("{}.mlmodelc", self.id)),
+            "mlx_bundle" => Some(self.id.clone()),
+            "safetensors" => Some(format!("{}.safetensors", self.id)),
+            "gguf" => Some(format!("{}.gguf", self.id)),
+            _ => None,
+        }
+    }
+}
+
+fn inspect_installed_models(models_dir: &Path, manifest_toml: &str) -> Vec<DoctorCheck> {
+    let check = |status: &str, detail: String| DoctorCheck {
+        name: "model_digests".to_owned(),
+        status: status.to_owned(),
+        detail,
+    };
     if !models_dir.is_dir() {
-        return DoctorCheck {
-            name: "model_digests".to_owned(),
-            status: "info".to_owned(),
-            detail: format!(
+        return vec![check(
+            "info",
+            format!(
                 "no local models in {} (install via isolated `owo-fetch`)",
                 models_dir.display()
             ),
-        };
+        )];
     }
-    let mut verified = 0_usize;
-    let mut buf = [0_u8; 65_536];
-    if let Ok(entries) = fs::read_dir(models_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&path)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-                && let Ok(mut file) = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&path)
-            {
-                let mut hasher = Sha256::new();
-                let mut stream_ok = true;
-                loop {
-                    match file.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => hasher.update(&buf[..n]),
-                        Err(_) => {
-                            stream_ok = false;
-                            break;
+    let manifest = match toml::from_str::<PinnedManifest>(manifest_toml) {
+        Ok(m) => m,
+        Err(err) => {
+            return vec![check(
+                "fail",
+                format!("embedded models.toml unreadable: {err}"),
+            )];
+        }
+    };
+    manifest
+        .models
+        .iter()
+        .map(|model| {
+            let Some(name) = model.installed_name() else {
+                return check(
+                    "fail",
+                    format!("{}: unknown model format `{}`", model.id, model.format),
+                );
+            };
+            let path = models_dir.join(name);
+            let expected = model.extracted_sha256.as_deref().unwrap_or(&model.sha256);
+            match fs::symlink_metadata(&path) {
+                Err(err) if err.kind() == ErrorKind::NotFound => check(
+                    if model.optional { "info" } else { "warn" },
+                    format!(
+                        "{}: not installed ({})",
+                        model.id,
+                        if model.optional {
+                            "optional"
+                        } else {
+                            "required"
                         }
+                    ),
+                ),
+                Err(err) => check("fail", format!("{}: cannot inspect: {err}", model.id)),
+                Ok(meta) => {
+                    let hashed = if meta.is_dir() {
+                        hash_model_tree(&path)
+                    } else if meta.is_file() {
+                        hash_model_file(&path)
+                    } else {
+                        Err(std::io::Error::other(
+                            "symlink or special file, not a model",
+                        ))
+                    };
+                    match hashed {
+                        Ok(actual) if actual == expected => {
+                            check("ok", format!("{}: OK ({expected})", model.id))
+                        }
+                        Ok(actual) => check(
+                            "fail",
+                            format!("{}: MISMATCH (expected {expected}, got {actual})", model.id),
+                        ),
+                        Err(err) => check("fail", format!("{}: cannot hash: {err}", model.id)),
                     }
                 }
-                if stream_ok {
-                    let _digest = hasher.finalize();
-                    verified += 1;
-                }
             }
+        })
+        .collect()
+}
+
+/// Same fingerprint as `owo-fetch`'s `hash_directory_tree`: files sorted by POSIX relative path,
+/// each fed as `F\0<rel>\0<len u64 LE>` then its bytes. Symlinks and special files are errors.
+fn hash_model_tree(root: &Path) -> std::io::Result<String> {
+    let mut files = Vec::new();
+    collect_model_files(root, String::new(), &mut files)?;
+    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut hasher = Sha256::new();
+    for (rel, abs) in files {
+        let mut file = open_nofollow(&abs)?;
+        hasher.update(b"F\0");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(file.metadata()?.len().to_le_bytes());
+        stream_into(&mut file, &mut hasher)?;
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+/// Plain SHA-256 of a single-file model (`safetensors` / `gguf`).
+fn hash_model_file(path: &Path) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    stream_into(&mut open_nofollow(path)?, &mut hasher)?;
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+fn collect_model_files(
+    dir: &Path,
+    rel: String,
+    out: &mut Vec<(String, PathBuf)>,
+) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child_rel = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            collect_model_files(&entry.path(), child_rel, out)?;
+        } else if kind.is_file() {
+            out.push((child_rel, entry.path()));
+        } else {
+            return Err(std::io::Error::other(format!(
+                "symlink or special file `{child_rel}` inside model bundle"
+            )));
         }
     }
-    DoctorCheck {
-        name: "model_digests".to_owned(),
-        status: "ok".to_owned(),
-        detail: format!(
-            "stream-hashed {verified} local model artifact(s) in {}",
-            models_dir.display()
-        ),
+    Ok(())
+}
+
+fn open_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+fn stream_into(file: &mut fs::File, hasher: &mut Sha256) -> std::io::Result<()> {
+    let mut buf = [0_u8; 65_536];
+    loop {
+        match file.read(&mut buf)? {
+            0 => return Ok(()),
+            n => hasher.update(&buf[..n]),
+        }
     }
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn read_macos_version() -> String {
@@ -2062,5 +2191,123 @@ mod tests {
             assert_eq!(check.status, "ok");
             assert!(check.detail.contains("not used"), "{}", check.detail);
         }
+    }
+
+    /// Builds `<target>/owo-doctor-models-<label>-<pid>/` with one `m.mlmodelc` bundle.
+    fn model_fixture(label: &str) -> std::io::Result<PathBuf> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("owo-doctor-models-{label}-{}", std::process::id()));
+        if root.exists() {
+            fs::remove_dir_all(&root)?;
+        }
+        fs::create_dir_all(root.join("m.mlmodelc/sub"))?;
+        fs::write(root.join("m.mlmodelc/weight.bin"), b"abc")?;
+        fs::write(root.join("m.mlmodelc/sub/a.txt"), b"hello")?;
+        Ok(root)
+    }
+
+    /// Golden tree hash of [`model_fixture`]'s bundle under `owo-fetch`'s `hash_directory_tree`
+    /// scheme, computed independently with Python `hashlib`.
+    const FIXTURE_TREE_SHA256: &str =
+        "465c5cd826c441b3220863d05d3fe0b9c1450b473b325e79555041fb419f5450";
+
+    fn manifest_for(extracted_sha256: &str, optional_extra: bool) -> String {
+        let mut toml = format!(
+            "[[models]]\nid = \"m\"\nformat = \"mlmodelc\"\nsha256 = \"x\"\n\
+             extracted_sha256 = \"{extracted_sha256}\"\noptional = false\n"
+        );
+        if optional_extra {
+            toml.push_str(
+                "[[models]]\nid = \"gone\"\nformat = \"mlx_bundle\"\nsha256 = \"x\"\n\
+                 extracted_sha256 = \"y\"\noptional = true\n",
+            );
+        }
+        toml
+    }
+
+    #[test]
+    fn model_digests_reports_ok_for_a_bundle_matching_its_pinned_tree_hash() -> std::io::Result<()>
+    {
+        let root = model_fixture("ok")?;
+        let checks = inspect_installed_models(&root, &manifest_for(FIXTURE_TREE_SHA256, false));
+        fs::remove_dir_all(&root)?;
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, "ok", "{}", checks[0].detail);
+        assert!(
+            checks[0].detail.starts_with("m: OK"),
+            "{}",
+            checks[0].detail
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn model_digests_reports_mismatch_for_a_tampered_bundle() -> std::io::Result<()> {
+        let root = model_fixture("mismatch")?;
+        fs::write(root.join("m.mlmodelc/sub/a.txt"), b"hellO")?;
+        let checks = inspect_installed_models(&root, &manifest_for(FIXTURE_TREE_SHA256, false));
+        fs::remove_dir_all(&root)?;
+        assert_eq!(checks[0].status, "fail");
+        assert!(
+            checks[0].detail.contains("MISMATCH"),
+            "{}",
+            checks[0].detail
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn model_digests_reports_missing_required_as_warn_and_optional_as_info() -> std::io::Result<()>
+    {
+        let root = model_fixture("missing")?;
+        fs::remove_dir_all(root.join("m.mlmodelc"))?;
+        let checks = inspect_installed_models(&root, &manifest_for(FIXTURE_TREE_SHA256, true));
+        fs::remove_dir_all(&root)?;
+        let statuses: Vec<_> = checks.iter().map(|c| c.status.as_str()).collect();
+        assert_eq!(statuses, ["warn", "info"]);
+        assert!(checks.iter().all(|c| c.detail.contains("not installed")));
+        Ok(())
+    }
+
+    #[test]
+    fn model_digests_fails_on_a_symlink_inside_a_bundle() -> std::io::Result<()> {
+        let root = model_fixture("symlink")?;
+        std::os::unix::fs::symlink("weight.bin", root.join("m.mlmodelc/link"))?;
+        let checks = inspect_installed_models(&root, &manifest_for(FIXTURE_TREE_SHA256, false));
+        fs::remove_dir_all(&root)?;
+        assert_eq!(checks[0].status, "fail");
+        assert!(checks[0].detail.contains("symlink"), "{}", checks[0].detail);
+        Ok(())
+    }
+
+    #[test]
+    fn model_digests_fails_on_a_top_level_symlink_or_unknown_format() -> std::io::Result<()> {
+        let root = model_fixture("toplink")?;
+        fs::rename(root.join("m.mlmodelc"), root.join("real"))?;
+        std::os::unix::fs::symlink("real", root.join("m.mlmodelc"))?;
+        let linked = inspect_installed_models(&root, &manifest_for(FIXTURE_TREE_SHA256, false));
+        let unknown = inspect_installed_models(
+            &root,
+            &manifest_for(FIXTURE_TREE_SHA256, false).replace("mlmodelc", "onnx"),
+        );
+        fs::remove_dir_all(&root)?;
+        assert_eq!(linked[0].status, "fail");
+        assert!(linked[0].detail.contains("symlink"), "{}", linked[0].detail);
+        assert_eq!(unknown[0].status, "fail");
+        assert!(
+            unknown[0].detail.contains("unknown model format"),
+            "{}",
+            unknown[0].detail
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_owo_fetch_manifest_parses() {
+        assert!(
+            toml::from_str::<PinnedManifest>(PINNED_MODELS_TOML)
+                .is_ok_and(|m| !m.models.is_empty())
+        );
     }
 }
