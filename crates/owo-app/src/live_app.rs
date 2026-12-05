@@ -38,8 +38,8 @@ use owo_audio::{
     PreRollSnapshot, RouteHandlingOutcome, TARGET_SAMPLE_RATE_HZ, VadAudioFrame, VadEngine,
 };
 use owo_core::{
-    AppContext, DictionaryEntry, FeedbackSettings, KeychainKeyProvider, MAX_CONTEXT_CHARS,
-    SpeakConfig, ToneProfile, disable_core_dumps,
+    AppContext, DictionaryEntry, FeedbackSettings, KeyProvider, KeychainKeyProvider,
+    MAX_CONTEXT_CHARS, SpeakConfig, ToneProfile, disable_core_dumps,
 };
 use owo_core_xpc::{
     BackendConfig, CoreBackends, CoreEngine, OWO_CORE_XPC_SERVICE_ID, RemoteAsrBackend,
@@ -591,14 +591,19 @@ impl LiveDesktopCoordinator {
     /// Sets the menu notice when the active trigger differs from the desired one (Accessibility
     /// not granted), and clears it otherwise.
     fn refresh_trigger_notice(&mut self) {
+        self.menu_state.notice = self.trigger_notice();
+    }
+
+    /// The Accessibility fallback notice, when the active trigger differs from the desired one.
+    fn trigger_notice(&self) -> Option<String> {
         let active = self.hotkey_sm.config().trigger;
-        self.menu_state.notice = (active != self.desired_trigger).then(|| {
+        (active != self.desired_trigger).then(|| {
             format!(
                 "{} needs Accessibility — using {} until granted",
                 trigger_display_label(self.desired_trigger),
                 trigger_display_label(active)
             )
-        });
+        })
     }
 
     /// Applies periodic `EventTapHandle::is_healthy()` and live `check_fn_conflict()` probe
@@ -1060,10 +1065,15 @@ impl LiveDesktopCoordinator {
     }
 
     /// Shows `reason` in the feed's delivery line and as the menu bar notice until the next
-    /// dictation or meeting starts.
+    /// dictation or meeting starts. An Accessibility fallback notice stays first, since it is
+    /// the one the user can act on.
     fn show_last_error(&mut self, reason: &str) {
-        self.feed.set_delivery(format!("Last error: {reason}"));
-        self.menu_state.notice = Some(format!("Last error: {reason}"));
+        let error = format!("Last error: {reason}");
+        self.feed.set_delivery(error.clone());
+        self.menu_state.notice = Some(match self.trigger_notice() {
+            Some(fallback) => format!("{fallback} · {error}"),
+            None => error,
+        });
         self.refresh_feed_status();
     }
 
@@ -1788,34 +1798,42 @@ fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
                 trace_id,
                 reply_tx,
             } => {
-                let log_err = |err: &owo_store::StoreError| {
-                    eprintln!("owo-ui: flagging feedback failed: {err}")
-                };
-                let flagged =
-                    FeedbackStore::open(&feedback_dir, KeychainKeyProvider::default_feedback())
-                        .inspect_err(log_err)
-                        .ok()
-                        .and_then(|store| {
-                            if let Some(id) = trace_id
-                                && store
-                                    .flag_trace(&id, None)
-                                    .inspect_err(log_err)
-                                    .unwrap_or(false)
-                            {
-                                return Some(id);
-                            }
-                            store
-                                .flag_latest_trace(None)
-                                .inspect_err(log_err)
-                                .ok()
-                                .flatten()
-                        });
                 send_while_running(
                     &reply_tx,
-                    WorkerEvent::FeedbackFlagged { trace_id: flagged },
+                    flag_feedback_event(
+                        &feedback_dir,
+                        KeychainKeyProvider::default_feedback(),
+                        trace_id,
+                    ),
                 );
             }
             FeedbackJob::Shutdown => break,
+        }
+    }
+}
+
+/// Flags `trace_id` (or, when it is `None` or not found, the latest trace) in the feedback vault
+/// at `feedback_dir`. A store error comes back as `TranscriptActionFailed` so the menu shows the
+/// real cause instead of "nothing to flag".
+fn flag_feedback_event<K: KeyProvider>(
+    feedback_dir: &Path,
+    key_provider: K,
+    trace_id: Option<String>,
+) -> WorkerEvent {
+    let flagged = FeedbackStore::open(feedback_dir, key_provider).and_then(|store| {
+        if let Some(id) = trace_id
+            && store.flag_trace(&id, None)?
+        {
+            return Ok(Some(id));
+        }
+        store.flag_latest_trace(None)
+    });
+    match flagged {
+        Ok(trace_id) => WorkerEvent::FeedbackFlagged { trace_id },
+        Err(err) => {
+            let reason = format!("flagging the dictation failed: {err}");
+            eprintln!("owo-ui: {reason}");
+            WorkerEvent::TranscriptActionFailed { reason }
         }
     }
 }
@@ -5517,5 +5535,22 @@ mod tests {
         assert_eq!(t2.full_text().expose(), "utterance2");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         Ok(())
+    }
+
+    /// A feedback vault that cannot open (here a regular file) reports the store error, not
+    /// "nothing to flag" (#147).
+    #[test]
+    fn flag_feedback_event_reports_store_error() {
+        let not_a_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let event = flag_feedback_event(
+            &not_a_dir,
+            owo_core::InMemoryKeyProvider::new(),
+            Some("dict-1".to_owned()),
+        );
+        assert!(
+            matches!(&event, WorkerEvent::TranscriptActionFailed { reason }
+                if reason.starts_with("flagging the dictation failed: ")),
+            "{event:?}"
+        );
     }
 }
