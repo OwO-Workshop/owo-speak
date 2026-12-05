@@ -517,6 +517,10 @@ pub fn format_timestamp_ms(ms: u64) -> String {
 ///
 /// Output lines follow `[MM:SS.s] Me: ...` / `[MM:SS.s] Others: ...` / `[MM:SS.s] Speaker N: ...`
 /// in monotonic segment order.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write for String is infallible"
+)]
 pub fn render_transcript_markdown(transcript: &StoredTranscript) -> Zeroizing<String> {
     use std::fmt::Write as _;
 

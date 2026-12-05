@@ -230,7 +230,7 @@ impl Drop for RouteListenerGuard {
             // SAFETY: Each `(object_id, address, coreaudio_property_listener, client_data)` tuple
             // matches the exact registration made in `RouteListenerGuard::install` and `self.bus`
             // remains alive until after this loop finishes.
-            let _ = unsafe {
+            let status = unsafe {
                 AudioObjectRemovePropertyListener(
                     entry.object_id,
                     NonNull::from(&entry.address),
@@ -238,6 +238,12 @@ impl Drop for RouteListenerGuard {
                     client_data,
                 )
             };
+            if status != 0 {
+                eprintln!(
+                    "owo-audio: AudioObjectRemovePropertyListener failed for object {}: OSStatus {status}",
+                    entry.object_id
+                );
+            }
         }
     }
 }

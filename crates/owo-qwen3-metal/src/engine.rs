@@ -1356,7 +1356,7 @@ impl CleanupBackend for Qwen3MetalEngine {
             return Ok(());
         }
         if self.ram_state == RamState::Active && self.high_water_kv_pos > 0 {
-            let _ = self.zero_kv_range(0, self.high_water_kv_pos);
+            self.zero_kv_range(0, self.high_water_kv_pos)?;
         }
         let _ = self.runtime.in_flight_tracker().drain_all();
         self.active = None;

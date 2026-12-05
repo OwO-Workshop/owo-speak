@@ -1075,7 +1075,14 @@ impl SyntheticModelFixture {
 
     /// Removes the generated temporary fixture directory cleanly.
     pub fn cleanup(&self) {
-        let _ = fs::remove_dir_all(&self.model_root);
+        if let Err(err) = fs::remove_dir_all(&self.model_root)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "owo-qwen3-metal: failed to remove fixture dir {}: {err}",
+                self.model_root.display()
+            );
+        }
     }
 }
 
