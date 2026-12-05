@@ -239,7 +239,14 @@ mod tests {
     fn scratch(label: &str) -> PathBuf {
         std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+            .unwrap_or_else(|| {
+                let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+                manifest
+                    .parent()
+                    .and_then(Path::parent)
+                    .unwrap_or(manifest)
+                    .join("target")
+            })
             .join(format!("owo-82-{label}-{}", std::process::id()))
     }
 
