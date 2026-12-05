@@ -2060,7 +2060,8 @@ fn live_backend_checks(live: &DoctorBackendStatus) -> [DoctorCheck; 2] {
 
 /// Doctor row `name` for a private dir: `ok` when `dir` is `0700` and every regular file
 /// directly inside is `0600`, `fail` for a symlink or any other mode, `info` when it does not
-/// exist yet, `warn` when it cannot be inspected. An unreadable listing or entry is `fail`.
+/// exist yet, `warn` when it cannot be inspected. An unreadable listing or entry is `fail`; an
+/// entry that vanished mid-scan is skipped.
 fn inspect_private_dir_perms(name: &str, dir: &Path) -> DoctorCheck {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -2075,9 +2076,17 @@ fn inspect_private_dir_perms(name: &str, dir: &Path) -> DoctorCheck {
             if mode == PRIVATE_DIR_MODE {
                 let listing = fs::read_dir(dir).and_then(|read_dir| {
                     read_dir
-                        .map(|entry| {
-                            let path = entry?.path();
-                            fs::symlink_metadata(&path).map(|fmeta| (path, fmeta))
+                        .filter_map(|entry| {
+                            let path = match entry {
+                                Ok(entry) => entry.path(),
+                                Err(err) => return Some(Err(err)),
+                            };
+                            match fs::symlink_metadata(&path) {
+                                Ok(fmeta) => Some(Ok((path, fmeta))),
+                                // Renamed or removed mid-scan (atomic temp-file writes).
+                                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                                Err(err) => Some(Err(err)),
+                            }
                         })
                         .collect::<std::io::Result<Vec<_>>>()
                 });
@@ -2472,6 +2481,7 @@ mod tests {
             _ => {}
         }
         fs::create_dir_all(&dir)?;
+        let _cleanup = AclDirCleanup(dir.clone());
         fs::set_permissions(&dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
         // An ACL deny keeps the mode at 0700 while `read_dir` fails with EACCES.
         let status = std::process::Command::new("/bin/chmod")
@@ -2482,9 +2492,28 @@ mod tests {
         assert!(status.success(), "chmod +a failed: {status}");
 
         let check = inspect_private_dir_perms("store_dir", &dir);
-        fs::remove_dir(&dir)?;
         assert_eq!(check.status, "fail", "{}", check.detail);
         Ok(())
+    }
+
+    /// Strips the ACLs from the test dir and removes it, even when the test fails.
+    struct AclDirCleanup(PathBuf);
+
+    impl Drop for AclDirCleanup {
+        fn drop(&mut self) {
+            match std::process::Command::new("/bin/chmod")
+                .arg("-N")
+                .arg(&self.0)
+                .status()
+            {
+                Ok(status) if status.success() => {}
+                Ok(status) => eprintln!("test cleanup: chmod -N {}: {status}", self.0.display()),
+                Err(err) => eprintln!("test cleanup: chmod -N {}: {err}", self.0.display()),
+            }
+            if let Err(err) = fs::remove_dir_all(&self.0) {
+                eprintln!("test cleanup: removing {} failed: {err}", self.0.display());
+            }
+        }
     }
 
     /// Builds `<target>/owo-doctor-models-<label>-<pid>/` with one `m.mlmodelc` bundle.
