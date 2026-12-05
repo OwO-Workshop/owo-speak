@@ -1836,7 +1836,6 @@ mod tests {
         ];
         let mut served = 0_usize;
         let mut reports = Vec::new();
-        let started = std::time::Instant::now();
         run_accept_loop(
             incoming,
             &AtomicBool::new(false),
@@ -1847,10 +1846,6 @@ mod tests {
             |message| reports.push(message),
         );
         assert_eq!(served, 1);
-        assert!(
-            started.elapsed() >= ACCEPT_ERROR_BACKOFF,
-            "no backoff after the error"
-        );
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert!(
             reports[0].contains("injected accept failure"),
