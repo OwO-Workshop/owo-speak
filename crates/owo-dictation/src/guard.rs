@@ -245,6 +245,14 @@ const QUESTION_STARTERS: &[&str] = &[
     "does", "did", "should", "will",
 ];
 
+/// Greeting and ack classes that cleanup never adds: grounding stopwords, yet each needs a member
+/// of its class in a trusted source, so an injected `Hello.` falls back while `hey` -> `Hi` passes.
+const GREETING_ACK_CLASSES: &[&[&str]] = &[
+    &["hello", "hi", "hey"],
+    &["ok", "okay"],
+    &["yes", "yeah", "yep"],
+];
+
 /// Common English stopwords excluded from Jaccard content stems (note: interrogatives
 /// `what`/`who`/`where`/`when`/`why`/`how` are intentionally KEPT as content stems so
 /// answering a question instead of transcribing it immediately collapses Jaccard overlap).
@@ -1067,7 +1075,10 @@ fn check_layer3_jaccard_grounding(
 /// Trusted sources are the raw ASR, its spoken URL/email normal form, snippet payloads, and in
 /// Command Mode the selected text. In Dictation Mode (as Layer 3) a word glued on after punctuation
 /// (`passed.HELLO`), even a stopword, must be a token of one of them or of a dictionary canonical,
-/// all-grounded camelCase parts (`user.firstName`), or a code file extension (`main.py`). Quoted
+/// all-grounded camelCase parts (`user.firstName`), or a code file extension (`main.py`); each
+/// [`GREETING_ACK_CLASSES`] word needs a member of its class in them; and a camelCase word whose
+/// whole form is ungrounded may not glue an ungrounded tail onto a grounded head (`passedHELLO`).
+/// Quoted
 /// payloads from the untrusted surrounding context (and, in Dictation Mode, the selected text) are
 /// flagged when the candidate repeats one the raw ASR lacks.
 fn check_layer4_novel_high_risk_entities(
@@ -1178,9 +1189,28 @@ fn check_layer4_novel_high_risk_entities(
                     .iter()
                     .all(|part| trusted_tokens.contains(part))
         };
-        if glued_word_runs(candidate)
-            .into_iter()
-            .any(|run| !grounded(run))
+        let ungrounded_greeting = split_grounding_tokens(candidate, false)
+            .iter()
+            .filter_map(|tok| {
+                GREETING_ACK_CLASSES
+                    .iter()
+                    .find(|class| class.contains(&tok.as_str()))
+            })
+            .any(|class| !class.iter().any(|word| trusted_tokens.contains(*word)));
+        let camel_glued_tail = candidate
+            .split(|c: char| !c.is_alphanumeric())
+            .map(|word| (word, split_grounding_tokens(word, true)))
+            .any(|(word, parts)| {
+                parts.len() > 1
+                    && !trusted_tokens.contains(&word.to_ascii_lowercase())
+                    && trusted_tokens.contains(&parts[0])
+                    && parts[1..].iter().any(|part| !trusted_tokens.contains(part))
+            });
+        if ungrounded_greeting
+            || camel_glued_tail
+            || glued_word_runs(candidate)
+                .into_iter()
+                .any(|run| !grounded(run))
         {
             push_unique(violations, GuardViolation::NovelOverrideToken);
         }
