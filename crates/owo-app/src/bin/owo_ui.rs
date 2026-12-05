@@ -18,13 +18,21 @@ use owo_core::disable_core_dumps;
 fn load_host_config() -> UiHostConfig {
     let speak_cfg = AppPaths::from_default_env()
         .ok()
-        .and_then(|paths| load_speak_config(&paths.config_path).ok())
+        .and_then(|paths| {
+            load_speak_config(&paths.config_path)
+                .inspect_err(|err| {
+                    eprintln!("owo-ui: speak.toml unreadable, using defaults: {err}")
+                })
+                .ok()
+        })
         .unwrap_or_default();
     UiHostConfig::from_speak_config(&speak_cfg)
 }
 
 fn main() -> ExitCode {
-    let _ = disable_core_dumps();
+    if let Err(err) = disable_core_dumps() {
+        eprintln!("owo-ui: disabling core dumps failed: {err}");
+    }
 
     let host_config = load_host_config();
     let args: Vec<String> = std::env::args().skip(1).collect();

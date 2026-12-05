@@ -393,6 +393,11 @@ pub enum WorkerEvent {
         /// Short non-PII error message.
         reason: String,
     },
+    /// Copy or export of the last transcript failed.
+    TranscriptActionFailed {
+        /// Short non-PII error message.
+        reason: String,
+    },
     /// Feedback flag action completed off the UI thread.
     FeedbackFlagged {
         /// Trace ID that was flagged, if one existed.
@@ -405,6 +410,15 @@ pub enum WorkerEvent {
         /// Active git repository basename (never full filesystem path).
         active_repo: Option<String>,
     },
+}
+
+/// Sends `msg` to the other side of a UI channel.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "the receiver only goes away while the app shuts down, so there is no one left to tell"
+)]
+fn send_while_running<T>(tx: &mpsc::Sender<T>, msg: T) {
+    let _ = tx.send(msg);
 }
 
 /// Pure, clock-injected desktop coordinator testable headlessly without an AppKit window server.
@@ -939,14 +953,14 @@ impl LiveDesktopCoordinator {
                 if reason.to_ascii_lowercase().contains("microphone") {
                     self.menu_state.permissions.microphone = MicrophoneTccStatus::Denied;
                 }
-                self.feed.set_delivery(format!("Last error: {reason}"));
-                self.refresh_feed_status();
+                self.show_last_error(&reason);
                 let _ = self.hud_sm.handle_event(HudEvent::ShowError {
                     timestamp_ns: now_ns,
                 });
                 out.push(DesktopCommand::SyncUi);
             }
             WorkerEvent::MeetingStarted { record_id } => {
+                self.refresh_trigger_notice();
                 self.last_transcript_id = Some(record_id);
                 self.menu_state.has_last_transcript = true;
                 self.menu_state.permissions.audio_capture =
@@ -966,12 +980,17 @@ impl LiveDesktopCoordinator {
                 let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
                 out.push(DesktopCommand::SyncUi);
             }
-            WorkerEvent::MeetingFailed { .. } => {
+            WorkerEvent::MeetingFailed { reason } => {
                 self.menu_state.meeting.active = false;
                 self.meeting_started_ns = None;
+                self.show_last_error(&reason);
                 let _ = self.hud_sm.handle_event(HudEvent::ShowError {
                     timestamp_ns: now_ns,
                 });
+                out.push(DesktopCommand::SyncUi);
+            }
+            WorkerEvent::TranscriptActionFailed { reason } => {
+                self.show_last_error(&reason);
                 out.push(DesktopCommand::SyncUi);
             }
             WorkerEvent::FeedbackFlagged { trace_id } => {
@@ -1041,6 +1060,14 @@ impl LiveDesktopCoordinator {
     }
 
     /// Pushes the status line and whether dictation is active into the transcript feed.
+    /// Shows `reason` in the feed's delivery line and as the menu bar notice until the next
+    /// dictation or meeting starts.
+    fn show_last_error(&mut self, reason: &str) {
+        self.feed.set_delivery(format!("Last error: {reason}"));
+        self.menu_state.notice = Some(format!("Last error: {reason}"));
+        self.refresh_feed_status();
+    }
+
     fn refresh_feed_status(&mut self) {
         self.feed.set_status(
             format_status_line(&self.menu_state, &self.backends),
@@ -1083,6 +1110,8 @@ impl LiveDesktopCoordinator {
         } else {
             DictationDisplayState::Listening
         };
+        // A new dictation replaces any last-error notice.
+        self.refresh_trigger_notice();
         self.feed.set_delivery("Opening microphone…".to_owned());
         self.refresh_feed_status();
         let hud_event = if command_mode {
@@ -1298,33 +1327,39 @@ pub fn inject_preroll_snapshot_into_asr(
 
 /// Loop-drains `dsp.poll_once()` until the Tier-1 transfer ring is empty, forwarding every aligned
 /// 16 ms [`VadAudioFrame`] directly to [`ProgressiveAsrSession`] with zero fake VAD fallbacks.
+///
+/// Returns the forwarded sample count. Fails on the first DSP step or ASR push error, since the
+/// audio behind it is lost and the dictation can no longer be trusted.
 pub fn drain_dsp_frames_into_asr(
     dsp: &mut DspWorker,
     asr_session: &mut ProgressiveAsrSession,
     mut on_frame: impl FnMut(&VadAudioFrame),
-) -> usize {
+) -> Result<usize, String> {
     let mut forwarded_samples = 0_usize;
-    while let Ok(report) = dsp.poll_once() {
+    loop {
+        let report = dsp
+            .poll_once()
+            .map_err(|err| format!("audio processing failed: {err}"))?;
         if report.input_samples_drained == 0 {
             break;
         }
         for frame in &report.vad_frames {
             on_frame(frame);
-            if asr_session
+            asr_session
                 .push_frame(&frame.samples_16k, frame.decision, frame.start_host_time)
-                .is_ok()
-            {
-                forwarded_samples += frame.samples_16k.len();
-            }
+                .map_err(|err| format!("ASR dropped audio: {err}"))?;
+            forwarded_samples += frame.samples_16k.len();
         }
     }
-    forwarded_samples
+    Ok(forwarded_samples)
 }
 
 /// Runs the post-release capture tail grace window (`grace_ms`, stopping early once
 /// `silence_stop_ms` of confirmed post-release VAD silence is observed), stops/ends dictation
 /// capture via `on_stop_capture`, loop-drains remaining Tier-1 audio until empty, and flushes any
 /// trailing `< 256`-sample `vad_accum` buffer into `asr_session`.
+///
+/// Fails like [`drain_dsp_frames_into_asr`]; capture is stopped first either way.
 pub fn capture_post_release_tail<F, S>(
     dsp: &mut DspWorker,
     asr_session: &mut ProgressiveAsrSession,
@@ -1333,7 +1368,7 @@ pub fn capture_post_release_tail<F, S>(
     poll_interval: Duration,
     mut on_stop_capture: F,
     mut sleep_step: S,
-) -> usize
+) -> Result<usize, String>
 where
     F: FnMut(),
     S: FnMut(Duration) -> bool,
@@ -1344,7 +1379,7 @@ where
     let mut total_forwarded = 0_usize;
 
     loop {
-        total_forwarded += drain_dsp_frames_into_asr(dsp, asr_session, |frame| {
+        let drained = drain_dsp_frames_into_asr(dsp, asr_session, |frame| {
             let is_silent =
                 !frame.decision.is_speech && frame.decision.probability < VAD_CONTINUE_THRESHOLD;
             if is_silent {
@@ -1354,6 +1389,13 @@ where
                 confirmed_silence_ms = 0;
             }
         });
+        match drained {
+            Ok(samples) => total_forwarded += samples,
+            Err(reason) => {
+                on_stop_capture();
+                return Err(reason);
+            }
+        }
 
         if confirmed_silence_ms >= silence_stop_ms || elapsed_ms >= grace_ms {
             break;
@@ -1366,20 +1408,22 @@ where
 
     on_stop_capture();
 
-    total_forwarded += drain_dsp_frames_into_asr(dsp, asr_session, |_| {});
-    if let Ok(Some(tail_frame)) = dsp.flush_vad_tail()
-        && asr_session
+    total_forwarded += drain_dsp_frames_into_asr(dsp, asr_session, |_| {})?;
+    let tail = dsp
+        .flush_vad_tail()
+        .map_err(|err| format!("audio processing failed: {err}"))?;
+    if let Some(tail_frame) = tail {
+        asr_session
             .push_frame(
                 &tail_frame.samples_16k,
                 tail_frame.decision,
                 tail_frame.start_host_time,
             )
-            .is_ok()
-    {
+            .map_err(|err| format!("ASR dropped audio: {err}"))?;
         total_forwarded += tail_frame.samples_16k.len();
     }
 
-    total_forwarded
+    Ok(total_forwarded)
 }
 
 /// Thread-safe handle reusing one warm [`AsrBackend`] instance across dictation sessions so
@@ -1489,9 +1533,18 @@ impl WarmAudioPipeline {
         }
     }
 
-    /// Stops capture; a stop error is ignored.
+    /// Stops capture; a stop error is logged.
     fn stop(&mut self) {
-        let _ = self.supervisor.stop();
+        if let Err(err) = self.supervisor.stop() {
+            eprintln!("owo-ui: stopping audio capture failed: {err}");
+        }
+    }
+
+    /// Ends the dictation's capture (the mic stays warm in always-warm mode); an error is logged.
+    fn end_capture(&mut self) {
+        if let Err(err) = self.supervisor.end_dictation() {
+            eprintln!("owo-ui: ending dictation capture failed: {err}");
+        }
     }
 }
 
@@ -1597,7 +1650,7 @@ struct FeedbackRecorderWorker {
 }
 
 impl FeedbackRecorderWorker {
-    /// Starts the `owo-ui-feedback` thread; if the spawn fails, jobs are dropped.
+    /// Starts the `owo-ui-feedback` thread; if the spawn fails, that is logged and jobs are dropped.
     fn spawn() -> Self {
         let (tx, rx) = mpsc::channel::<FeedbackJob>();
         let join = thread::Builder::new()
@@ -1605,20 +1658,27 @@ impl FeedbackRecorderWorker {
             .spawn(move || {
                 run_feedback_worker_loop(rx);
             })
+            .inspect_err(|err| eprintln!("owo-ui: feedback thread did not start: {err}"))
             .ok();
         Self { tx, join }
     }
 
-    /// Queues `job`; a closed channel drops it.
+    /// Queues `job`; a stopped worker drops it and that is logged.
     fn send(&self, job: FeedbackJob) {
-        let _ = self.tx.send(job);
+        if self.tx.send(job).is_err() {
+            eprintln!("owo-ui: feedback worker is not running, feedback job dropped");
+        }
     }
 
     /// Sends `Shutdown` and joins the thread; safe to call twice.
     fn shutdown(&mut self) {
-        let _ = self.tx.send(FeedbackJob::Shutdown);
         if let Some(join) = self.join.take() {
-            let _ = join.join();
+            if self.tx.send(FeedbackJob::Shutdown).is_err() {
+                eprintln!("owo-ui: feedback worker already stopped before shutdown");
+            }
+            if join.join().is_err() {
+                eprintln!("owo-ui: feedback worker panicked");
+            }
         }
     }
 }
@@ -1668,14 +1728,15 @@ fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
 
                 if let Some(pcm16) = audio_pcm16
                     && settings.capture_audio
-                {
-                    let _ = store.save_audio_pcm16(
+                    && let Err(err) = store.save_audio_pcm16(
                         &trace_id,
                         &pcm16,
                         FEEDBACK_AUDIO_SAMPLE_RATE_HZ,
                         &settings,
                         paste_completed_unix_ms,
-                    );
+                    )
+                {
+                    eprintln!("owo-ui: saving feedback audio failed: {err}");
                 }
 
                 if should_watch && let Some(focus_snap) = focus {
@@ -1692,7 +1753,7 @@ fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
                     );
                     if !watcher.is_finished() {
                         // Own thread: the 5s/15s edit watch must not delay later traces' saves.
-                        let _ = thread::Builder::new()
+                        let spawned = thread::Builder::new()
                             .name("owo-ui-edit-watch".to_owned())
                             .spawn(move || {
                                 let mut backend = RealAxEditProbeBackend;
@@ -1707,6 +1768,9 @@ fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
                                     outcome,
                                 );
                             });
+                        if let Err(err) = spawned {
+                            eprintln!("owo-ui: post-paste edit watch did not start: {err}");
+                        }
                     }
                 }
             }
@@ -1726,7 +1790,10 @@ fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
                             }
                             store.flag_latest_trace(None).ok().flatten()
                         });
-                let _ = reply_tx.send(WorkerEvent::FeedbackFlagged { trace_id: flagged });
+                send_while_running(
+                    &reply_tx,
+                    WorkerEvent::FeedbackFlagged { trace_id: flagged },
+                );
             }
             FeedbackJob::Shutdown => break,
         }
@@ -1808,19 +1875,23 @@ fn apply_post_paste_outcome(
         ),
     };
 
-    let _ = store.attach_post_paste_edit(trace_id, record);
+    if let Err(err) = store.attach_post_paste_edit(trace_id, record) {
+        eprintln!("owo-ui: saving the post-paste edit outcome failed: {err}");
+    }
 
     if let Some(edited) = maybe_edited {
         let corrections = extract_dictionary_candidates(pasted_text, &edited);
         if !corrections.is_empty() {
             let vocab_kp = KeychainKeyProvider::default_speak();
-            let _ = store.record_learned_corrections(
+            if let Err(err) = store.record_learned_corrections(
                 &corrections,
                 settings,
                 vocab_dir,
                 &vocab_kp,
                 now_unix_ms(),
-            );
+            ) {
+                eprintln!("owo-ui: learning dictionary corrections failed: {err}");
+            }
         }
     }
 }
@@ -1917,9 +1988,11 @@ impl LivePipelineWorker {
         })
     }
 
-    /// Queues `cmd`; a stopped worker drops it.
+    /// Queues `cmd`; a stopped worker drops it and that is logged.
     fn send(&self, cmd: WorkerCommand) {
-        let _ = self.cmd_tx.send(cmd);
+        if self.cmd_tx.send(cmd).is_err() {
+            eprintln!("owo-ui: live pipeline worker is not running, command dropped");
+        }
     }
 
     /// Takes one pending worker event without blocking.
@@ -1929,9 +2002,13 @@ impl LivePipelineWorker {
 
     /// Sends `Shutdown` and joins the thread; safe to call twice.
     fn shutdown(&mut self) {
-        let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
         if let Some(join) = self.join.take() {
-            let _ = join.join();
+            if self.cmd_tx.send(WorkerCommand::Shutdown).is_err() {
+                eprintln!("owo-ui: live pipeline worker already stopped before shutdown");
+            }
+            if join.join().is_err() {
+                eprintln!("owo-ui: live pipeline worker panicked");
+            }
         }
     }
 }
@@ -2007,7 +2084,7 @@ impl PersistentWorkerState {
     /// that fails to open is left `None` and logged.
     fn init(paths: &AppPaths) -> Self {
         let key_provider = KeychainKeyProvider::default_speak();
-        let speak_config = load_speak_config(&paths.config_path).unwrap_or_default();
+        let speak_config = load_speak_config_or_default(&paths.config_path);
         let vocab_stamp = VocabMtimeStamp::capture(paths);
         let dictionary_entries = load_dictionary_entries(paths, &key_provider);
         let (engine, backend_status) = build_persistent_engine(paths, &key_provider, &speak_config);
@@ -2083,7 +2160,7 @@ impl PersistentWorkerState {
         if current_stamp == self.vocab_stamp && self.engine.is_some() {
             return false;
         }
-        let next_config = load_speak_config(&paths.config_path).unwrap_or_default();
+        let next_config = load_speak_config_or_default(&paths.config_path);
         let backend_changed = next_config.dictation.cleanup_provider
             != self.speak_config.dictation.cleanup_provider
             || next_config.models.cleanup_model_id != self.speak_config.models.cleanup_model_id
@@ -2110,11 +2187,22 @@ impl PersistentWorkerState {
         false
     }
 
+    /// Ends `run`'s capture, cancels its ASR session and keeps its audio pipeline warm for the
+    /// next dictation.
+    fn recycle_dictation_run(&mut self, mut run: ActiveDictationRun) {
+        run.audio.end_capture();
+        run.audio.dsp.reset();
+        self.warm_audio = Some(run.audio);
+        run.asr_session.cancel();
+    }
+
     /// Marks activity and wakes the engine from standby or deep sleep.
     fn wake_for_dictation(&mut self) {
         self.last_activity = Instant::now();
-        if let Some(engine) = self.engine.as_mut() {
-            let _ = engine.ensure_active();
+        if let Some(engine) = self.engine.as_mut()
+            && let Err(err) = engine.ensure_active()
+        {
+            eprintln!("owo-ui: waking the dictation engine failed: {err}");
         }
     }
 
@@ -2130,15 +2218,26 @@ impl PersistentWorkerState {
         };
         let idle_ms = u64::try_from(self.last_activity.elapsed().as_millis()).unwrap_or(u64::MAX);
         if idle_ms >= self.lifecycle.deep_sleep_after_ms {
-            if engine.ram_state() != RamState::DeepSleep {
-                let _ = engine.enter_deep_sleep();
+            if engine.ram_state() != RamState::DeepSleep
+                && let Err(err) = engine.enter_deep_sleep()
+            {
+                eprintln!("owo-ui: engine deep sleep failed: {err}");
             }
         } else if idle_ms >= self.lifecycle.standby_after_ms
             && engine.ram_state() == RamState::Active
+            && let Err(err) = engine.enter_standby()
         {
-            let _ = engine.enter_standby();
+            eprintln!("owo-ui: engine standby failed: {err}");
         }
     }
+}
+
+/// Loads `speak.toml`, falling back to the defaults (and logging why) when it cannot be read.
+fn load_speak_config_or_default(config_path: &Path) -> SpeakConfig {
+    load_speak_config(config_path).unwrap_or_else(|err| {
+        eprintln!("owo-ui: speak.toml unreadable, using defaults: {err}");
+        SpeakConfig::default()
+    })
 }
 
 /// Runs `runs` timed S2 (ASR) + S3 (cleanup) passes over a 16 kHz mono WAV through the live
@@ -2156,7 +2255,7 @@ pub fn bench_dictation_wav(wav_path: &Path, runs: usize) -> AppResult<String> {
     }
     let paths = AppPaths::from_default_env()?;
     let key_provider = KeychainKeyProvider::default_speak();
-    let speak_config = load_speak_config(&paths.config_path).unwrap_or_default();
+    let speak_config = load_speak_config_or_default(&paths.config_path);
     let (mut asr, _) = open_remote_asr(&speak_config).map_err(|message| AppError::Config {
         context: "bench-dictation",
         message,
@@ -2630,7 +2729,10 @@ fn format_clause_with_engine(
                 .extend(reply.guard_violations.iter().cloned());
             reply.clean_text.trim().to_owned()
         }
-        Err(_) => trimmed.to_owned(),
+        Err(err) => {
+            eprintln!("owo-ui: live clause cleanup failed, showing the raw clause: {err}");
+            trimmed.to_owned()
+        }
     }
 }
 
@@ -2662,16 +2764,22 @@ fn run_pipeline_worker_loop(
             .and_then(|ex| ContextWorker::spawn(ex).ok());
 
     let mut worker_state = PersistentWorkerState::init(&paths);
-    let _ = event_tx.send(WorkerEvent::BackendsUpdated {
-        status: worker_state.backend_status.clone(),
-    });
+    send_while_running(
+        &event_tx,
+        WorkerEvent::BackendsUpdated {
+            status: worker_state.backend_status.clone(),
+        },
+    );
     let mut feedback_worker = FeedbackRecorderWorker::spawn();
 
     let initial_entries = load_recent_transcript_entries(&paths, 20);
     if !initial_entries.is_empty() {
-        let _ = event_tx.send(WorkerEvent::InitialTranscriptsLoaded {
-            entries: initial_entries,
-        });
+        send_while_running(
+            &event_tx,
+            WorkerEvent::InitialTranscriptsLoaded {
+                entries: initial_entries,
+            },
+        );
     }
 
     let mut active_dictation: Option<ActiveDictationRun> = None;
@@ -2720,16 +2828,16 @@ fn run_pipeline_worker_loop(
                     session_id,
                     command_mode,
                 } => {
-                    if let Some(mut old) = active_dictation.take() {
-                        let _ = old.audio.supervisor.end_dictation();
-                        old.audio.dsp.reset();
-                        worker_state.warm_audio = Some(old.audio);
-                        old.asr_session.cancel();
+                    if let Some(old) = active_dictation.take() {
+                        worker_state.recycle_dictation_run(old);
                     }
                     if worker_state.refresh_if_changed(&paths) {
-                        let _ = event_tx.send(WorkerEvent::BackendsUpdated {
-                            status: worker_state.backend_status.clone(),
-                        });
+                        send_while_running(
+                            &event_tx,
+                            WorkerEvent::BackendsUpdated {
+                                status: worker_state.backend_status.clone(),
+                            },
+                        );
                     }
                     worker_state.wake_for_dictation();
                     match begin_live_dictation(
@@ -2746,9 +2854,12 @@ fn run_pipeline_worker_loop(
                                 worker_state.backend_status.asr_flavor = asr_flavor;
                                 worker_state.backend_status.asr_fallback_reason =
                                     asr_fallback_reason;
-                                let _ = event_tx.send(WorkerEvent::BackendsUpdated {
-                                    status: worker_state.backend_status.clone(),
-                                });
+                                send_while_running(
+                                    &event_tx,
+                                    WorkerEvent::BackendsUpdated {
+                                        status: worker_state.backend_status.clone(),
+                                    },
+                                );
                             }
                             let observed_profile = Some(
                                 app_profile_label(classify_from_context(
@@ -2764,21 +2875,31 @@ fn run_pipeline_worker_loop(
                                 .and_then(|r| r.repo_root.file_name())
                                 .and_then(|n| n.to_str())
                                 .map(ToOwned::to_owned);
-                            let _ = event_tx.send(WorkerEvent::ContextObserved {
-                                active_profile: observed_profile,
-                                active_repo: observed_repo,
-                            });
+                            send_while_running(
+                                &event_tx,
+                                WorkerEvent::ContextObserved {
+                                    active_profile: observed_profile,
+                                    active_repo: observed_repo,
+                                },
+                            );
                             active_dictation = Some(run);
-                            let _ = event_tx.send(WorkerEvent::MicrophoneActive { session_id });
+                            send_while_running(
+                                &event_tx,
+                                WorkerEvent::MicrophoneActive { session_id },
+                            );
                         }
                         Err(DictationStartError::Aborted(reason)) => {
-                            let _ =
-                                event_tx.send(WorkerEvent::DictationAborted { session_id, reason });
+                            send_while_running(
+                                &event_tx,
+                                WorkerEvent::DictationAborted { session_id, reason },
+                            );
                         }
                         Err(DictationStartError::Failed(reason)) => {
                             eprintln!("owo-ui: dictation start failed: {reason}");
-                            let _ =
-                                event_tx.send(WorkerEvent::DictationFailed { session_id, reason });
+                            send_while_running(
+                                &event_tx,
+                                WorkerEvent::DictationFailed { session_id, reason },
+                            );
                         }
                     }
                 }
@@ -2797,9 +2918,12 @@ fn run_pipeline_worker_loop(
                         && let Some(run) = active_dictation.take()
                     {
                         if worker_state.refresh_if_changed(&paths) {
-                            let _ = event_tx.send(WorkerEvent::BackendsUpdated {
-                                status: worker_state.backend_status.clone(),
-                            });
+                            send_while_running(
+                                &event_tx,
+                                WorkerEvent::BackendsUpdated {
+                                    status: worker_state.backend_status.clone(),
+                                },
+                            );
                         }
                         worker_state.record_activity();
                         let outcome = finish_live_dictation(
@@ -2809,19 +2933,16 @@ fn run_pipeline_worker_loop(
                             &shared_meter,
                             &feedback_worker,
                         );
-                        let _ = event_tx.send(outcome);
+                        send_while_running(&event_tx, outcome);
                     }
                 }
                 WorkerCommand::CancelDictation { session_id } => {
                     if active_dictation
                         .as_ref()
                         .is_some_and(|r| r.session_id == session_id)
-                        && let Some(mut run) = active_dictation.take()
+                        && let Some(run) = active_dictation.take()
                     {
-                        let _ = run.audio.supervisor.end_dictation();
-                        run.audio.dsp.reset();
-                        worker_state.warm_audio = Some(run.audio);
-                        run.asr_session.cancel();
+                        worker_state.recycle_dictation_run(run);
                         shared_meter.clear();
                     }
                 }
@@ -2834,30 +2955,66 @@ fn run_pipeline_worker_loop(
                             Ok((session, record_id)) => {
                                 active_meeting = Some(session);
                                 active_meeting_id = Some(record_id.clone());
-                                let _ = event_tx.send(WorkerEvent::MeetingStarted { record_id });
+                                send_while_running(
+                                    &event_tx,
+                                    WorkerEvent::MeetingStarted { record_id },
+                                );
                             }
                             Err(reason) => {
                                 eprintln!("owo-ui: meeting start failed: {reason}");
-                                let _ = event_tx.send(WorkerEvent::MeetingFailed { reason });
+                                send_while_running(
+                                    &event_tx,
+                                    WorkerEvent::MeetingFailed { reason },
+                                );
                             }
                         }
                     }
                 }
                 WorkerCommand::StopMeeting => {
                     if let Some(mut session) = active_meeting.take() {
-                        let _ = session.stop();
                         let record_id = active_meeting_id.take().unwrap_or_default();
-                        let _ = event_tx.send(WorkerEvent::MeetingStopped { record_id });
+                        match session.stop() {
+                            Ok(_) => {
+                                send_while_running(
+                                    &event_tx,
+                                    WorkerEvent::MeetingStopped { record_id },
+                                );
+                            }
+                            Err(err) => {
+                                let reason = format!(
+                                    "meeting stop failed, the record may be incomplete: {err}"
+                                );
+                                eprintln!("owo-ui: {reason}");
+                                send_while_running(
+                                    &event_tx,
+                                    WorkerEvent::MeetingFailed { reason },
+                                );
+                            }
+                        }
                     }
                 }
                 WorkerCommand::CopyLastTranscript { record_id } => {
-                    if let Some(id) = record_id {
-                        let _ = copy_transcript_to_pasteboard(&paths, &id);
+                    if let Some(id) = record_id
+                        && let Err(err) = copy_transcript_to_pasteboard(&paths, &id)
+                    {
+                        let reason = format!("copying the transcript failed: {err}");
+                        eprintln!("owo-ui: {reason}");
+                        send_while_running(
+                            &event_tx,
+                            WorkerEvent::TranscriptActionFailed { reason },
+                        );
                     }
                 }
                 WorkerCommand::ExportLastTranscript { record_id } => {
-                    if let Some(id) = record_id {
-                        let _ = export_transcript_markdown(&paths, &id);
+                    if let Some(id) = record_id
+                        && let Err(err) = export_transcript_markdown(&paths, &id)
+                    {
+                        let reason = format!("exporting the transcript failed: {err}");
+                        eprintln!("owo-ui: {reason}");
+                        send_while_running(
+                            &event_tx,
+                            WorkerEvent::TranscriptActionFailed { reason },
+                        );
                     }
                 }
                 WorkerCommand::FlagLastDictation { record_id } => {
@@ -2875,8 +3032,10 @@ fn run_pipeline_worker_loop(
                     if let Some(mut warm) = worker_state.warm_audio.take() {
                         warm.stop();
                     }
-                    if let Some(mut session) = active_meeting.take() {
-                        let _ = session.stop();
+                    if let Some(mut session) = active_meeting.take()
+                        && let Err(err) = session.stop()
+                    {
+                        eprintln!("owo-ui: meeting stop at shutdown failed: {err}");
                     }
                     feedback_worker.shutdown();
                     break;
@@ -2884,17 +3043,20 @@ fn run_pipeline_worker_loop(
             }
         }
 
+        let mut drain_failure = None;
         if let Some(run) = active_dictation.as_mut() {
             run.audio.handle_route_events();
             let captured_audio = &mut run.captured_audio_16k;
-            let _ = drain_dsp_frames_into_asr(&mut run.audio.dsp, &mut run.asr_session, |frame| {
-                if let Some(audio_buf) = captured_audio.as_mut() {
-                    append_pcm_f32_clamped_i16(audio_buf, &frame.samples_16k);
-                }
-            });
+            let drained =
+                drain_dsp_frames_into_asr(&mut run.audio.dsp, &mut run.asr_session, |frame| {
+                    if let Some(audio_buf) = captured_audio.as_mut() {
+                        append_pcm_f32_clamped_i16(audio_buf, &frame.samples_16k);
+                    }
+                });
+            drain_failure = drained.err();
             let _ = shared_meter.publish_latest_from_consumer(&mut run.audio.meter_consumer);
 
-            if !run.command_mode && run.progressive_enabled {
+            if drain_failure.is_none() && !run.command_mode && run.progressive_enabled {
                 let committed_clauses = run.asr_session.committed_clauses_snapshot();
                 for (seq, raw_clause) in committed_clauses {
                     let session_id = run.session_id;
@@ -2927,21 +3089,50 @@ fn run_pipeline_worker_loop(
                             });
                         }
                         worker_state.record_activity();
-                        let _ = event_tx.send(WorkerEvent::DictationPartial {
-                            session_id,
-                            live_text,
-                        });
+                        send_while_running(
+                            &event_tx,
+                            WorkerEvent::DictationPartial {
+                                session_id,
+                                live_text,
+                            },
+                        );
                     }
                 }
             }
         }
 
-        if let Some(session) = active_meeting.as_mut()
-            && let Ok(events) = session.step()
+        if let Some(reason) = drain_failure
+            && let Some(run) = active_dictation.take()
         {
-            for ev in events {
-                if matches!(ev, MeetingEvent::AudioCapturePermissionDenied { .. }) {
-                    let _ = event_tx.send(WorkerEvent::MeetingAudioCaptureDenied);
+            eprintln!("owo-ui: live dictation failed: {reason}");
+            let session_id = run.session_id;
+            worker_state.recycle_dictation_run(run);
+            shared_meter.clear();
+            send_while_running(
+                &event_tx,
+                WorkerEvent::DictationFailed { session_id, reason },
+            );
+        }
+
+        if let Some(session) = active_meeting.as_mut() {
+            match session.step() {
+                Ok(events) => {
+                    for ev in events {
+                        if matches!(ev, MeetingEvent::AudioCapturePermissionDenied { .. }) {
+                            send_while_running(&event_tx, WorkerEvent::MeetingAudioCaptureDenied);
+                        }
+                    }
+                }
+                Err(err) => {
+                    // A failed step can lose committed segments, so the meeting ends here.
+                    if let Err(stop_err) = session.stop() {
+                        eprintln!("owo-ui: meeting stop after a failed step failed: {stop_err}");
+                    }
+                    active_meeting = None;
+                    active_meeting_id = None;
+                    let reason = format!("meeting recording failed: {err}");
+                    eprintln!("owo-ui: {reason}");
+                    send_while_running(&event_tx, WorkerEvent::MeetingFailed { reason });
                 }
             }
         }
@@ -3002,7 +3193,9 @@ fn begin_live_dictation(
     } else {
         let mut fresh =
             WarmAudioPipeline::open_always_warm().map_err(DictationStartError::Failed)?;
-        let _ = fresh.supervisor.begin_dictation();
+        if let Err(err) = fresh.supervisor.begin_dictation() {
+            eprintln!("owo-ui: starting dictation capture failed: {err}");
+        }
         (fresh, None)
     };
 
@@ -3012,7 +3205,7 @@ fn begin_live_dictation(
         match worker.extract_at(now_ms) {
             Ok(ctx) => Some(ctx),
             Err(ContextExtractError::Aborted(abort)) => {
-                let _ = audio.supervisor.end_dictation();
+                audio.end_capture();
                 audio.dsp.reset();
                 worker_state.warm_audio = Some(audio);
                 return Err(DictationStartError::Aborted(format!("{abort:?}")));
@@ -3092,7 +3285,7 @@ fn begin_live_dictation(
     {
         Ok(res) => res,
         Err(reason) => {
-            let _ = audio.supervisor.end_dictation();
+            audio.end_capture();
             worker_state.warm_audio = Some(audio);
             return Err(DictationStartError::Failed(reason));
         }
@@ -3106,7 +3299,7 @@ fn begin_live_dictation(
     {
         Ok(session) => session,
         Err(err) => {
-            let _ = audio.supervisor.end_dictation();
+            audio.end_capture();
             worker_state.warm_audio = Some(audio);
             return Err(DictationStartError::Failed(format!(
                 "ASR session init failed: {err}"
@@ -3130,11 +3323,18 @@ fn begin_live_dictation(
             HostTimeBase::system(),
         );
     }
-    let _ = drain_dsp_frames_into_asr(&mut audio.dsp, &mut asr_session, |frame| {
+    let drained = drain_dsp_frames_into_asr(&mut audio.dsp, &mut asr_session, |frame| {
         if let Some(audio_buf) = captured_audio_16k.as_mut() {
             append_pcm_f32_clamped_i16(audio_buf, &frame.samples_16k);
         }
     });
+    if let Err(reason) = drained {
+        audio.end_capture();
+        audio.dsp.reset();
+        worker_state.warm_audio = Some(audio);
+        asr_session.cancel();
+        return Err(DictationStartError::Failed(reason));
+    }
 
     Ok((
         ActiveDictationRun {
@@ -3199,14 +3399,17 @@ fn finish_live_dictation(
     let session_id = run.session_id;
     let s1_audio_ms = u64::try_from(run.started_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    let _ = capture_post_release_tail(
+    let tail = capture_post_release_tail(
         &mut run.audio.dsp,
         &mut run.asr_session,
         POST_RELEASE_TAIL_GRACE_MS,
         POST_RELEASE_SILENCE_STOP_MS,
         AUDIO_POLL_SLEEP,
         || {
-            let _ = run.audio.supervisor.end_dictation();
+            // Field-level borrow: `run.audio.dsp` is already lent to the tail capture.
+            if let Err(err) = run.audio.supervisor.end_dictation() {
+                eprintln!("owo-ui: ending dictation capture failed: {err}");
+            }
         },
         |step| {
             let _ = shared_meter.publish_latest_from_consumer(&mut run.audio.meter_consumer);
@@ -3215,6 +3418,12 @@ fn finish_live_dictation(
         },
     );
     shared_meter.clear();
+    if let Err(reason) = tail {
+        run.audio.dsp.reset();
+        worker_state.warm_audio = Some(run.audio);
+        run.asr_session.cancel();
+        return WorkerEvent::DictationFailed { session_id, reason };
+    }
 
     worker_state.warm_audio = Some(run.audio);
 
@@ -3470,8 +3679,11 @@ fn finish_live_dictation(
     ) {
         if let Some(focus) = focus {
             resolved_focus = Some(focus.clone());
-            if let Some(ref prev) = undo_before_reinject {
-                let _ = injector.undo_last_injection(prev.is_terminal, prev.char_count, &focus);
+            if let Some(ref prev) = undo_before_reinject
+                && let Err(err) =
+                    injector.undo_last_injection(prev.is_terminal, prev.char_count, &focus)
+            {
+                eprintln!("owo-ui: undoing the previous injection failed: {err}");
             }
             match injector.inject(&final_text, &focus) {
                 Ok(InjectionResult::Aborted(abort)) => {
@@ -3484,9 +3696,10 @@ fn finish_live_dictation(
                     injection_outcome = InjectionOutcomeKind::InsertedDirectAx;
                     injected_target = Some((focus.bundle_id.clone(), focus.pid));
                     if keep_on_clipboard {
-                        let mut pb = RealPasteboardBackend;
-                        let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
-                        delivery = "Pasted at cursor (AX) + copied to clipboard".to_owned();
+                        delivery = copy_for_user(
+                            &final_text,
+                            "Pasted at cursor (AX) + copied to clipboard",
+                        );
                     } else {
                         delivery = "Pasted at cursor (AX)".to_owned();
                     }
@@ -3499,20 +3712,23 @@ fn finish_live_dictation(
                 Ok(InjectionResult::PastedWithoutRestore { .. }) => {
                     injection_outcome = InjectionOutcomeKind::PastedWithoutRestore;
                     injected_target = Some((focus.bundle_id.clone(), focus.pid));
-                    if keep_on_clipboard {
-                        let mut pb = RealPasteboardBackend;
-                        let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
-                    }
-                    delivery = "Pasted at cursor (Cmd+V) + copied to clipboard".to_owned();
+                    delivery = if keep_on_clipboard {
+                        copy_for_user(
+                            &final_text,
+                            "Pasted at cursor (Cmd+V) + copied to clipboard",
+                        )
+                    } else {
+                        "Pasted at cursor (Cmd+V) + copied to clipboard".to_owned()
+                    };
                 }
                 Ok(InjectionResult::TypedUnicodeChunks { .. }) => {
                     injection_outcome = InjectionOutcomeKind::TypedUnicodeChunks;
                     injected_target = Some((focus.bundle_id.clone(), focus.pid));
-                    if keep_on_clipboard {
-                        let mut pb = RealPasteboardBackend;
-                        let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
-                    }
-                    delivery = "Typed at cursor + copied to clipboard".to_owned();
+                    delivery = if keep_on_clipboard {
+                        copy_for_user(&final_text, "Typed at cursor + copied to clipboard")
+                    } else {
+                        "Typed at cursor + copied to clipboard".to_owned()
+                    };
                 }
                 Ok(InjectionResult::NothingToInject) => {
                     injection_outcome = InjectionOutcomeKind::NothingToInject;
@@ -3523,11 +3739,15 @@ fn finish_live_dictation(
                         FocusMismatchRecovery::RetrySameApp => {
                             if let Ok(live) = RealFocusProbeBackend.probe_security_and_focus() {
                                 resolved_focus = Some(live.focus.clone());
-                                if let Some(ref prev) = undo_before_reinject {
-                                    let _ = injector.undo_last_injection(
+                                if let Some(ref prev) = undo_before_reinject
+                                    && let Err(err) = injector.undo_last_injection(
                                         prev.is_terminal,
                                         prev.char_count,
                                         &live.focus,
+                                    )
+                                {
+                                    eprintln!(
+                                        "owo-ui: undoing the previous injection failed: {err}"
                                     );
                                 }
                                 match injector.inject(&final_text, &live.focus) {
@@ -3541,26 +3761,22 @@ fn finish_live_dictation(
                                         injection_outcome =
                                             InjectionOutcomeKind::CopiedFallbackNoAccessibility;
                                         prompt_accessibility_once();
-                                        let mut pb = RealPasteboardBackend;
-                                        let _ = pb
-                                            .write_transient_string(&final_text, USER_COPY_MARKERS);
-                                        delivery = "Copied to clipboard — enable Accessibility for OwO Speak to auto-paste".to_owned();
+                                        delivery = copy_for_user(
+                                            &final_text,
+                                            "Copied to clipboard — enable Accessibility for OwO Speak to auto-paste",
+                                        );
                                     }
                                     Ok(InjectionResult::FocusChanged(_)) => {
                                         injection_outcome =
                                             InjectionOutcomeKind::CopiedFallbackFocusChanged;
-                                        let mut pb = RealPasteboardBackend;
-                                        let _ = pb
-                                            .write_transient_string(&final_text, USER_COPY_MARKERS);
-                                        delivery = "Copied to clipboard".to_owned();
+                                        delivery =
+                                            copy_for_user(&final_text, "Copied to clipboard");
                                     }
                                     Err(_) => {
                                         injection_outcome =
                                             InjectionOutcomeKind::CopiedFallbackError;
-                                        let mut pb = RealPasteboardBackend;
-                                        let _ = pb
-                                            .write_transient_string(&final_text, USER_COPY_MARKERS);
-                                        delivery = "Copied to clipboard".to_owned();
+                                        delivery =
+                                            copy_for_user(&final_text, "Copied to clipboard");
                                     }
                                     Ok(retry_ok) => {
                                         injection_outcome = match retry_ok {
@@ -3581,13 +3797,10 @@ fn finish_live_dictation(
                                         injected_target =
                                             Some((live.focus.bundle_id.clone(), live.focus.pid));
                                         if keep_on_clipboard {
-                                            let mut pb = RealPasteboardBackend;
-                                            let _ = pb.write_transient_string(
+                                            delivery = copy_for_user(
                                                 &final_text,
-                                                USER_COPY_MARKERS,
+                                                "Pasted at cursor + copied to clipboard",
                                             );
-                                            delivery =
-                                                "Pasted at cursor + copied to clipboard".to_owned();
                                         } else {
                                             delivery = "Pasted at cursor".to_owned();
                                         }
@@ -3595,40 +3808,35 @@ fn finish_live_dictation(
                                 }
                             } else {
                                 injection_outcome = InjectionOutcomeKind::CopiedFallbackNoFocus;
-                                let mut pb = RealPasteboardBackend;
-                                let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
-                                delivery = "Copied to clipboard".to_owned();
+                                delivery = copy_for_user(&final_text, "Copied to clipboard");
                             }
                         }
                         FocusMismatchRecovery::CopyToClipboard => {
                             injection_outcome = InjectionOutcomeKind::CopiedFallbackFocusChanged;
-                            let mut pb = RealPasteboardBackend;
-                            let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
-                            delivery = "Copied to clipboard (focus changed)".to_owned();
+                            delivery =
+                                copy_for_user(&final_text, "Copied to clipboard (focus changed)");
                         }
                     }
                 }
                 Err(MacOsError::Accessibility { .. }) => {
                     injection_outcome = InjectionOutcomeKind::CopiedFallbackNoAccessibility;
                     prompt_accessibility_once();
-                    let mut pb = RealPasteboardBackend;
-                    let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
-                    delivery =
-                        "Copied to clipboard — enable Accessibility for OwO Speak to auto-paste"
-                            .to_owned();
+                    delivery = copy_for_user(
+                        &final_text,
+                        "Copied to clipboard — enable Accessibility for OwO Speak to auto-paste",
+                    );
                 }
                 Err(err) => {
                     injection_outcome = InjectionOutcomeKind::CopiedFallbackError;
-                    let mut pb = RealPasteboardBackend;
-                    let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
-                    delivery = format!("Copied to clipboard (paste fallback: {err})");
+                    delivery = copy_for_user(
+                        &final_text,
+                        &format!("Copied to clipboard (paste fallback: {err})"),
+                    );
                 }
             }
         } else {
             injection_outcome = InjectionOutcomeKind::CopiedFallbackNoFocus;
-            let mut pb = RealPasteboardBackend;
-            let _ = pb.write_transient_string(&final_text, USER_COPY_MARKERS);
-            delivery = "Copied to clipboard (no focused window)".to_owned();
+            delivery = copy_for_user(&final_text, "Copied to clipboard (no focused window)");
         }
     }
     let s4_inject_ms = u64::try_from(s4_started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -3887,6 +4095,19 @@ fn copy_transcript_to_pasteboard(paths: &AppPaths, record_id: &str) -> AppResult
     Ok(())
 }
 
+/// Writes `text` to the clipboard for the user and returns `delivery`, or, when the write fails,
+/// a delivery line saying so (also logged).
+fn copy_for_user(text: &str, delivery: &str) -> String {
+    let mut pb = RealPasteboardBackend;
+    match pb.write_transient_string(text, USER_COPY_MARKERS) {
+        Ok(_) => delivery.to_owned(),
+        Err(err) => {
+            eprintln!("owo-ui: clipboard write failed: {err}");
+            format!("Clipboard write failed: {err}")
+        }
+    }
+}
+
 /// Exports the transcript as `<record_id>.md` into `~/Downloads` (the store dir when that is
 /// missing) and returns the written path. Fails on store or write errors.
 fn export_transcript_markdown(paths: &AppPaths, record_id: &str) -> AppResult<PathBuf> {
@@ -4016,8 +4237,12 @@ impl ControlSocketHelper {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        if let Err(err) = child.kill() {
+            eprintln!("owo-ui: killing the control.sock helper failed: {err}");
+        }
+        if let Err(err) = child.wait() {
+            eprintln!("owo-ui: reaping the control.sock helper failed: {err}");
+        }
     }
 }
 
@@ -4264,8 +4489,10 @@ define_class!(
                         session_id,
                         command_mode,
                     } => {
-                        if let Some(screen) = active_screen_geometry(mtm) {
-                            let _ = state.pill.reanchor_to_screen(screen);
+                        if let Some(screen) = active_screen_geometry(mtm)
+                            && let Err(err) = state.pill.reanchor_to_screen(screen)
+                        {
+                            eprintln!("owo-ui: moving the pill to the active screen failed: {err}");
                         }
                         state.worker.send(WorkerCommand::StartDictation {
                             session_id,
@@ -4288,8 +4515,10 @@ define_class!(
                             .send(WorkerCommand::CancelDictation { session_id });
                     }
                     DesktopCommand::StartMeeting => {
-                        if let Some(screen) = active_screen_geometry(mtm) {
-                            let _ = state.pill.reanchor_to_screen(screen);
+                        if let Some(screen) = active_screen_geometry(mtm)
+                            && let Err(err) = state.pill.reanchor_to_screen(screen)
+                        {
+                            eprintln!("owo-ui: moving the pill to the active screen failed: {err}");
                         }
                         state.worker.send(WorkerCommand::StartMeeting);
                     }
@@ -4344,10 +4573,16 @@ define_class!(
                         }
                     }
                     DesktopCommand::OpenSystemSettings(pane) => {
-                        let _ = open_system_settings_pane(pane);
+                        if let Err(err) = open_system_settings_pane(pane) {
+                            eprintln!("owo-ui: opening System Settings failed: {err}");
+                        }
                     }
                     DesktopCommand::OpenLocalPath(path) => {
-                        let _ = Command::new("/usr/bin/open").arg(&path).status();
+                        match Command::new("/usr/bin/open").arg(&path).status() {
+                            Ok(status) if status.success() => {}
+                            Ok(status) => eprintln!("owo-ui: opening a local path failed: {status}"),
+                            Err(err) => eprintln!("owo-ui: opening a local path failed: {err}"),
+                        }
                     }
                     DesktopCommand::OpenSettings => {
                         let token = state.settings_token.clone();
@@ -4366,7 +4601,9 @@ define_class!(
                     }
                     DesktopCommand::CopyTextNow(text) => {
                         let mut pb = RealPasteboardBackend;
-                        let _ = pb.write_transient_string(&text, USER_COPY_MARKERS);
+                        if let Err(err) = pb.write_transient_string(&text, USER_COPY_MARKERS) {
+                            eprintln!("owo-ui: copying the feed text failed: {err}");
+                        }
                     }
                     DesktopCommand::CopyLastTranscript => {
                         let record_id = state.coordinator.last_transcript_id().map(ToOwned::to_owned);
@@ -4494,7 +4731,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     configure_accessory_activation_policy(mtm);
 
     let paths = AppPaths::from_default_env()?;
-    let speak_cfg = load_speak_config(&paths.config_path).unwrap_or_default();
+    let speak_cfg = load_speak_config_or_default(&paths.config_path);
     let mut config = config;
     config.hud.resting_pill_enabled = speak_cfg.hud.resting_pill_enabled;
 
@@ -4548,7 +4785,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         config.hud,
         initial_screen,
         Arc::new(move |action| {
-            let _ = hud_tx.send(action);
+            send_while_running(&hud_tx, action);
         }),
         mtm,
     )?;
@@ -4580,7 +4817,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     let menubar = NativeMenuBarController::new(
         coordinator.menu_state(),
         Arc::new(move |action| {
-            let _ = menu_tx.send(action);
+            send_while_running(&menu_tx, action);
         }),
         mtm,
     );
@@ -5034,6 +5271,32 @@ mod tests {
     }
 
     #[test]
+    fn drain_dsp_frames_into_asr_returns_the_error_instead_of_dropping_frames()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tb = HostTimeBase::NANOS_1TO1;
+        let (mut tx, rx) = AudioTransferRing::channel(DEFAULT_TRANSFER_RING_CAPACITY);
+        let (meter_tx, _meter_rx) = MeterRing::channel(64);
+        let mut dsp =
+            DspWorker::with_timebase(rx, 48_000, Box::new(RmsTestVad(0.05)), meter_tx, tb)?;
+        let shared = SharedAsrBackend::new(Box::new(RecordingAsrBackend {
+            calls: Arc::new(AtomicUsize::new(0)),
+            received_samples: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let mut asr = ProgressiveAsrSession::start(Box::new(shared), ProgressiveConfig::default())?;
+
+        // A non-finite sample makes the DSP step fail, the same way a dead worker fails the drain.
+        let mut chunk = synth_48k_tone(7_680, 0.25);
+        chunk[100] = f32::NAN;
+        tx.push_chunk(&chunk, 1_000_000);
+        let drained = drain_dsp_frames_into_asr(&mut dsp, &mut asr, |_| {});
+        assert!(
+            drained.is_err(),
+            "a failed DSP step must fail the drain: {drained:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn post_release_tail_grace_captures_trailing_speech_and_flushes_subframe_tail()
     -> Result<(), Box<dyn std::error::Error>> {
         let tb = HostTimeBase::NANOS_1TO1;
@@ -5053,7 +5316,7 @@ mod tests {
         // Initial active speech before hotkey release: 160 ms @ 48 kHz (7680 samples -> 2560 @ 16 kHz = 10 frames).
         let pre_speech = synth_48k_tone(7_680, 0.25);
         tx.push_chunk(&pre_speech, 1_000_000);
-        let pre_forwarded = drain_dsp_frames_into_asr(&mut dsp, &mut asr, |_| {});
+        let pre_forwarded = drain_dsp_frames_into_asr(&mut dsp, &mut asr, |_| {})?;
         assert_eq!(pre_forwarded, 2_560);
 
         // After hotkey release, user finishes their last word for ~80 ms PLUS a 128-sample (<256)
@@ -5079,7 +5342,7 @@ mod tests {
                 step_idx += 1;
                 true
             },
-        );
+        )?;
 
         assert!(stop_called);
         assert_eq!(
@@ -5115,10 +5378,10 @@ mod tests {
         let mut asr1 =
             ProgressiveAsrSession::start(Box::new(shared.clone()), ProgressiveConfig::default())?;
         tx.push_chunk(&synth_48k_tone(7_680, 0.25), 1_000_000);
-        let _ = drain_dsp_frames_into_asr(&mut dsp, &mut asr1, |_| {});
+        drain_dsp_frames_into_asr(&mut dsp, &mut asr1, |_| {})?;
 
         let mut sleep_steps = 0_u64;
-        let _ = capture_post_release_tail(
+        capture_post_release_tail(
             &mut dsp,
             &mut asr1,
             POST_RELEASE_TAIL_GRACE_MS,
@@ -5131,7 +5394,7 @@ mod tests {
                 tx.push_chunk(&[0.0_f32; 384], 200_000_000 + sleep_steps * 8_000_000);
                 true
             },
-        );
+        )?;
         assert!(
             sleep_steps <= 18,
             "expected early exit near 120 ms silence (~16 ticks), ran {sleep_steps} ticks"
@@ -5142,7 +5405,7 @@ mod tests {
         let mut asr2 =
             ProgressiveAsrSession::start(Box::new(shared), ProgressiveConfig::default())?;
         tx.push_chunk(&synth_48k_tone(7_680, 0.25), 500_000_000);
-        let _ = drain_dsp_frames_into_asr(&mut dsp, &mut asr2, |_| {});
+        drain_dsp_frames_into_asr(&mut dsp, &mut asr2, |_| {})?;
         let t2 = asr2.finalize()?;
         assert_eq!(t2.full_text().expose(), "utterance2");
         assert_eq!(calls.load(Ordering::SeqCst), 2);

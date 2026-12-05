@@ -1666,6 +1666,57 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
 }
 
 #[test]
+fn worker_failures_show_their_reason_in_the_pill_and_the_menu_bar() -> TestResult {
+    use owo_app::{LiveDesktopCoordinator, UiHostConfig, WorkerEvent};
+    use owo_macos::{
+        AccessibilityStatus, HudState, MenuBarAction, MenuBarItem, MenuBarPaths, build_menu_model,
+    };
+
+    let root = fresh_test_root("worker-failures")?;
+    let mut coord = LiveDesktopCoordinator::new(
+        &UiHostConfig::default(),
+        MenuBarPaths::from_home(&root),
+        true,
+        AccessibilityStatus::Trusted,
+    )?;
+    let menu_shows = |coord: &LiveDesktopCoordinator, needle: &str| {
+        build_menu_model(coord.menu_state())
+            .iter()
+            .any(|item| matches!(item, MenuBarItem::Info(text) if text.contains(needle)))
+    };
+
+    let _ = coord.on_menu_action(MenuBarAction::StartMeeting, 1_000_000_000);
+    let _ = coord.on_worker_event(
+        WorkerEvent::MeetingFailed {
+            reason: "meeting step failed: tap died".to_owned(),
+        },
+        2_000_000_000,
+    );
+    assert_eq!(coord.hud_state(), HudState::Error);
+    assert!(!coord.menu_state().meeting.active);
+    assert!(
+        menu_shows(&coord, "tap died"),
+        "menu: {:?}",
+        build_menu_model(coord.menu_state())
+    );
+    assert!(coord.feed_model().delivery_line().contains("tap died"));
+
+    let _ = coord.on_menu_action(MenuBarAction::StartDictation, 3_000_000_000);
+    let _ = coord.on_worker_event(
+        WorkerEvent::DictationFailed {
+            session_id: 1,
+            reason: "audio dropped: worker disconnected".to_owned(),
+        },
+        4_000_000_000,
+    );
+    assert_eq!(coord.hud_state(), HudState::Error);
+    assert!(menu_shows(&coord, "worker disconnected"));
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
 fn e2e_feedback_flag_hotkey_and_menu_action_gate_strictly_on_feedback_enabled() -> TestResult {
     use owo_app::{
         DesktopCommand, LiveDesktopCoordinator, UiHostConfig, WorkerEvent,
