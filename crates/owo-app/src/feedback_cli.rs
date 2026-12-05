@@ -50,10 +50,18 @@ use crate::error::{AppError, AppResult};
 use crate::live_app::open_live_asr_backend_for_model;
 use crate::wav::{decode_wav_bytes, encode_wav_pcm16};
 
+/// Milliseconds in a minute, the `m` unit of `--since` windows.
 const MS_PER_MINUTE: u64 = 60_000;
+/// Milliseconds in an hour, the `h` unit of `--since` windows.
 const MS_PER_HOUR: u64 = 3_600_000;
+/// Milliseconds in a day, the `d` unit of `--since` windows.
 const MS_PER_DAY: u64 = 86_400_000;
+/// Milliseconds in a week, the `w` unit of `--since` windows.
 const MS_PER_WEEK: u64 = 7 * MS_PER_DAY;
+/// Slack allowed when `--compare-last` compares a metric with the previous run.
+///
+/// It absorbs float rounding so an identical rerun never fails, while any regression
+/// above 1e-6 (0.0001 percentage point) still does.
 const COMPARE_LAST_EPSILON: f64 = 1e-6;
 
 /// Known secret prefixes matched by the ADR-0002 privacy scanner & redactor.
@@ -170,7 +178,7 @@ pub fn scan_adr0002_leaks(text: &str) -> Vec<LeakKind> {
         }
     }
 
-    // Also catch multi-word phone/card/SSN runs (e.g. `4111 1111 1111 1111` or `(555) 123-4567`).
+    // Per-token checks miss digit groups split by spaces, e.g. `4111 1111 1111 1111` or `(555) 123-4567`.
     if contains_spaced_phone_or_card(text) {
         push_unique(&mut kinds, LeakKind::PhoneOrCardNumber);
     }
@@ -184,7 +192,7 @@ pub fn redact_pii_and_adr0002(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    // Redact PEM private key blocks line-by-line first.
+    // A PEM body is base64 lines the token rules miss, so the whole block goes.
     let mut lines_out = Vec::new();
     let mut in_private_key = false;
     for line in text.split('\n') {
@@ -205,6 +213,7 @@ pub fn redact_pii_and_adr0002(text: &str) -> String {
     lines_out.join("\n")
 }
 
+/// Redacts one line token by token, keeping the original whitespace, then masks spaced digit runs.
 fn redact_line_tokens(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut idx = 0_usize;
@@ -224,10 +233,14 @@ fn redact_line_tokens(line: &str) -> String {
         out.push_str(&redact_single_token(raw_tok));
     }
 
-    // Collapse multi-token phone/card runs (e.g. `4111 1111 1111 1111`) if any remain.
+    // The token pass sees one digit group at a time; spaced card and phone runs need this second pass.
     redact_spaced_digit_runs(&out)
 }
 
+/// Returns `raw_tok` with its core replaced by the first matching `[REDACTED_*]` marker.
+///
+/// Checks run path, IP, secret prefix, email, phone/card, then high-entropy secret, so the
+/// first kind wins. Surrounding punctuation stays; a token with no match comes back unchanged.
 fn redact_single_token(raw_tok: &str) -> String {
     let trimmed = trim_token_edges(raw_tok);
     if trimmed.is_empty() {
@@ -260,6 +273,9 @@ fn redact_single_token(raw_tok: &str) -> String {
     raw_tok.to_owned()
 }
 
+/// Swaps the `trimmed` core inside `raw_tok` for `replacement`, keeping the edge punctuation.
+///
+/// Returns `replacement` alone if `trimmed` is not inside `raw_tok`.
 fn replace_token_core(raw_tok: &str, trimmed: &str, replacement: &str) -> String {
     if let Some(pos) = raw_tok.find(trimmed) {
         let mut out = String::with_capacity(raw_tok.len());
@@ -272,6 +288,9 @@ fn replace_token_core(raw_tok: &str, trimmed: &str, replacement: &str) -> String
     }
 }
 
+/// Replaces each run of two or more space-separated digit groups holding 9+ digits with `[REDACTED_PII]`.
+///
+/// Splits on single spaces only, so the line's other whitespace comes back as it was.
 fn redact_spaced_digit_runs(line: &str) -> String {
     let tokens: Vec<&str> = line.split(' ').collect();
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
@@ -294,6 +313,7 @@ fn redact_spaced_digit_runs(line: &str) -> String {
     out.join(" ")
 }
 
+/// True when `tok` (edges trimmed) has 2+ digits and nothing but digits, `-`, `(`, `)` and `+`.
 fn is_digit_group_token(tok: &str) -> bool {
     let trimmed = trim_token_edges(tok);
     if trimmed.is_empty() {
@@ -306,6 +326,9 @@ fn is_digit_group_token(tok: &str) -> bool {
             .all(|c| c.is_ascii_digit() || matches!(c, '-' | '(' | ')' | '+'))
 }
 
+/// True when `text` has two or more adjacent digit-group tokens totalling 9+ digits.
+///
+/// The scan-side twin of `redact_spaced_digit_runs`, splitting on any whitespace.
 fn contains_spaced_phone_or_card(text: &str) -> bool {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     let mut i = 0_usize;
@@ -324,6 +347,7 @@ fn contains_spaced_phone_or_card(text: &str) -> bool {
     false
 }
 
+/// Strips the punctuation and brackets that dictation wraps around a token, from both ends.
 fn trim_token_edges(tok: &str) -> &str {
     tok.trim_matches(|c: char| {
         matches!(
@@ -346,6 +370,10 @@ fn trim_token_edges(tok: &str) -> &str {
     })
 }
 
+/// True when `lower` has `prefix` followed by a non-empty name segment and a closing `/`.
+///
+/// The closing slash is required, so a bare `/Users/` mention or `/Users/name` at the end
+/// of a sentence does not flag. `lower` must already be ASCII-lowercased.
 fn contains_prefixed_path(lower: &str, prefix: &str) -> bool {
     let mut cursor = 0_usize;
     while let Some(rel) = lower[cursor..].find(prefix) {
@@ -366,6 +394,7 @@ fn contains_prefixed_path(lower: &str, prefix: &str) -> bool {
     false
 }
 
+/// True when `lower` has `begin ` followed within 40 bytes by `private key` (any PEM key armor).
 fn contains_private_key_header(lower: &str) -> bool {
     if let Some(pos) = lower.find("begin ") {
         let tail = &lower[pos + 6..];
@@ -376,6 +405,9 @@ fn contains_private_key_header(lower: &str) -> bool {
     false
 }
 
+/// True when `text` holds a full IPv4 address in RFC 6598 100.64/10, the tailnet range.
+///
+/// The address must not follow another digit, so `1100.64.0.1` does not flag.
 fn contains_tailscale_ip(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0_usize;
@@ -393,6 +425,9 @@ fn contains_tailscale_ip(text: &str) -> bool {
     false
 }
 
+/// Parses a dotted IPv4 address at the start of `s`, ignoring whatever follows it.
+///
+/// Returns `None` on a missing octet or dot, an octet over 255, or a 4th octet longer than 3 digits.
 fn parse_ipv4_prefix(s: &str) -> Option<[u8; 4]> {
     let mut octets = [0_u8; 4];
     let mut cursor = 0_usize;
@@ -425,6 +460,9 @@ fn parse_ipv4_prefix(s: &str) -> Option<[u8; 4]> {
     Some(octets)
 }
 
+/// True when `lower` starts with a `SECRET_PREFIXES` entry followed by 8+ more characters.
+///
+/// The 8-character tail keeps words like `sk-` or `hf_` mentioned on their own from flagging.
 fn has_secret_prefix(lower: &str) -> bool {
     SECRET_PREFIXES.iter().any(|p| {
         if let Some(rest) = lower.strip_prefix(p) {
@@ -435,6 +473,7 @@ fn has_secret_prefix(lower: &str) -> bool {
     })
 }
 
+/// True when `tok` is `local@domain` with one `@` and a dotted domain that neither starts nor ends with `.`.
 fn looks_like_email(tok: &str) -> bool {
     let Some((local, domain)) = tok.split_once('@') else {
         return false;
@@ -448,6 +487,7 @@ fn looks_like_email(tok: &str) -> bool {
         && !domain.ends_with('.')
 }
 
+/// True when `tok` has no letters, 9+ digits, and only digits plus `-`, `.`, `(`, `)` and `+`.
 fn looks_like_phone_or_card_token(tok: &str) -> bool {
     let digits = tok.chars().filter(char::is_ascii_digit).count();
     let alpha = tok.chars().filter(char::is_ascii_alphabetic).count();
@@ -458,6 +498,7 @@ fn looks_like_phone_or_card_token(tok: &str) -> bool {
             .all(|c| c.is_ascii_digit() || matches!(c, '-' | '.' | '(' | ')' | '+'))
 }
 
+/// Appends `kind` unless `list` already holds it, keeping first-seen order.
 fn push_unique(list: &mut Vec<LeakKind>, kind: LeakKind) {
     if !list.contains(&kind) {
         list.push(kind);
@@ -493,42 +534,76 @@ pub fn parse_since_window_ms(spec: &str) -> AppResult<Option<u64>> {
     Ok(Some(count.saturating_mul(mult)))
 }
 
+/// `feedback status` output: the feedback config next to the vault's live summary.
 #[derive(Debug, Clone, Serialize)]
 struct FeedbackStatusView {
+    /// Whether new dictations are recorded into the vault.
     enabled: bool,
+    /// Whether each trace also keeps its encrypted audio.
     capture_audio: bool,
+    /// Whether the app watches what the user does to the text after a paste.
     watch_post_paste_edits: bool,
+    /// Days a trace is kept before `prune` drops it.
     retention_days: u16,
+    /// Most traces the vault keeps; `prune` drops the oldest past this.
     max_traces: usize,
+    /// Most MiB the vault may use; `prune` drops the oldest past this.
     max_disk_mb: u32,
+    /// How learned word corrections reach the dictionary.
     dict_learning: owo_core::DictLearningMode,
+    /// Times a correction must recur before it counts as ready to approve.
     dict_promote_threshold: u8,
+    /// Bytes the vault uses on disk now.
     vault_disk_bytes: u64,
+    /// Trace counts and outcome rates, flattened into the top level of the JSON.
     #[serde(flatten)]
     summary: owo_store::FeedbackSummaryResponse,
 }
 
+/// One trace as `feedback show` and `export traces-jsonl` print it.
+///
+/// Every free-text field is redacted unless `redacted` is false (`--raw`).
 #[derive(Debug, Clone, Serialize)]
 struct RedactedTraceView {
+    /// Trace id, as stored.
     trace_id: String,
+    /// When the dictation was recorded, Unix ms.
     created_at_unix_ms: u64,
+    /// Bundle id of the app the text went into.
     app_bundle_id: String,
+    /// Display name of that app.
     app_name: String,
+    /// False only under `--raw`.
     redacted: bool,
+    /// ASR transcript before cleanup.
     raw_asr: String,
+    /// Pause-by-pause clauses previewed while the user spoke.
     progressive_clauses: Vec<ProgressiveClauseTrace>,
+    /// Text handed to the cleanup model, if cleanup ran.
     cleanup_input: Option<String>,
+    /// Raw cleanup model output, before guards.
     cleanup_output: Option<String>,
+    /// Text that was pasted.
     final_text: String,
+    /// Hand-written correct output, if labelled.
     gold_label: Option<String>,
+    /// Free-form tags from `feedback label`.
     label_tags: Vec<String>,
+    /// Which path produced the text, e.g. `guard_fallback`.
     execution_path: String,
+    /// Guard rules the cleanup output broke.
     guard_violations: Vec<String>,
+    /// Per-stage latency.
     latencies_ms: owo_store::StageLatenciesMs,
+    /// How the paste went.
     injection_outcome: InjectionOutcomeKind,
+    /// What the user did to the text after the paste, if watched.
     post_paste: Option<PostPasteEditRecord>,
+    /// Whether the user flagged this trace.
     flagged: bool,
+    /// Note given with the flag.
     flag_note: Option<String>,
+    /// Whether encrypted audio is stored with the trace.
     has_audio: bool,
 }
 
@@ -577,63 +652,108 @@ fn trace_to_view(trace: &FeedbackTrace, raw: bool) -> RedactedTraceView {
     }
 }
 
+/// One trace `feedback review` lists as friction: flagged, guard fallback, failed paste, or edited after paste.
 #[derive(Debug, Clone, Serialize)]
 struct ReviewFrictionItem {
+    /// Trace id, as stored.
     trace_id: String,
+    /// When the dictation was recorded, Unix ms.
     created_at_unix_ms: u64,
+    /// Bundle id of the app the text went into.
     app_bundle_id: String,
+    /// Which path produced the text, e.g. `guard_fallback`.
     execution_path: String,
+    /// How the paste went.
     injection_outcome: InjectionOutcomeKind,
+    /// What the user did after the paste.
     post_paste_outcome: PostPasteOutcomeKind,
+    /// Whether the user flagged this trace.
     flagged: bool,
+    /// Whether encrypted audio is stored with the trace.
     has_audio: bool,
+    /// ASR transcript, redacted unless `--raw`.
     raw_asr: String,
+    /// Pasted text, redacted unless `--raw`.
     final_text: String,
+    /// Gold label, else the user's edited text, redacted unless `--raw`.
     gold_or_edited: Option<String>,
+    /// Note given with the flag, redacted unless `--raw`.
     flag_note: Option<String>,
 }
 
+/// `feedback review` output: outcome counts, paste health and latency over a `--since` window.
 #[derive(Debug, Clone, Serialize)]
 struct FeedbackReviewReport {
+    /// The `--since` window as typed.
     since: String,
+    /// False only under `--raw`.
     redacted: bool,
+    /// Traces inside the window.
     total_traces: usize,
+    /// Traces the user flagged.
     flagged_count: usize,
+    /// Traces edited after the paste.
     edited_count: usize,
+    /// Traces undone after the paste.
     reverted_count: usize,
+    /// Traces mostly rewritten after the paste.
     major_rewrite_count: usize,
+    /// Traces where a guard threw out the cleanup output.
     guard_fallback_count: usize,
+    /// Traces with stored audio.
     audio_count: usize,
+    /// Share of delivery attempts that auto-pasted; `None` with no attempts.
     auto_paste_success_rate: Option<f64>,
+    /// Median key-release-to-paste latency, ms.
     p50_release_to_paste_ms: u64,
+    /// 90th percentile key-release-to-paste latency, ms.
     p90_release_to_paste_ms: u64,
+    /// Learned corrections neither approved nor rejected yet.
     pending_dict_suggestions: usize,
+    /// Trace count per bundle id.
     by_app: BTreeMap<String, usize>,
+    /// Friction traces in the window, capped at 50 to bound vault reads.
     friction_traces: Vec<ReviewFrictionItem>,
 }
 
+/// One `feedback clusters` bucket: traces sharing a friction key such as `guard_fallback:<rule>`.
 #[derive(Debug, Clone, Serialize)]
 struct FeedbackCluster {
+    /// `<kind>:<detail>` key the traces share.
     cluster_key: String,
+    /// Distinct traces in the bucket.
     count: usize,
+    /// Up to 5 of those trace ids.
     sample_trace_ids: Vec<String>,
+    /// Up to 3 `raw -> corrected` snippets, redacted unless `--raw`.
     sample_examples: Vec<String>,
 }
 
+/// `feedback clusters` output, clusters sorted by count then key.
 #[derive(Debug, Clone, Serialize)]
 struct FeedbackClustersReport {
+    /// The `--since` window as typed; `None` scans every trace.
     since: Option<String>,
+    /// False only under `--raw`.
     redacted: bool,
+    /// Traces inside the window.
     total_traces_scanned: usize,
+    /// Buckets, largest first.
     clusters: Vec<FeedbackCluster>,
 }
 
+/// One pending learned correction as `feedback dict-suggestions list` prints it.
 #[derive(Debug, Clone, Serialize)]
 struct DictSuggestionView {
+    /// The spelling the user corrected to.
     canonical: String,
+    /// What ASR heard instead.
     misrecognized_aliases: Vec<String>,
+    /// Times the correction was seen.
     occurrences: u32,
+    /// Highest similarity score between alias and canonical seen.
     best_score: f32,
+    /// Whether `occurrences` reached `dict_promote_threshold`.
     meets_threshold: bool,
 }
 
@@ -698,6 +818,9 @@ where
     }
 }
 
+/// Opens the feedback vault under `env`'s feedback dir with its own feedback key.
+///
+/// Fails if the dir or key cannot be opened.
 fn open_feedback_store<K, C>(env: &AppEnv<K, C>) -> AppResult<FeedbackStore<K>>
 where
     K: KeyProvider + Clone,
@@ -709,6 +832,9 @@ where
     )?)
 }
 
+/// `feedback status`: config plus vault summary, as text or pretty JSON.
+///
+/// Fails if the config, vault or summary cannot be read.
 fn run_feedback_status<K, C>(env: &AppEnv<K, C>, json: bool) -> AppResult<String>
 where
     K: KeyProvider + Clone,
@@ -773,6 +899,10 @@ where
     ))
 }
 
+/// `feedback enable`: turns recording on and writes `speak.toml`.
+///
+/// `capture_audio` only ever switches audio on; `dict_learning` replaces the mode when given.
+/// Fails if the config cannot be read or written.
 fn run_feedback_enable<K, C>(
     env: &AppEnv<K, C>,
     capture_audio: bool,
@@ -799,6 +929,10 @@ where
     ))
 }
 
+/// `feedback disable`: turns recording off and writes `speak.toml`.
+///
+/// Also turns audio capture off unless `keep_audio`. Stored traces stay. Fails if the config
+/// cannot be read or written.
 fn run_feedback_disable<K, C>(env: &AppEnv<K, C>, keep_audio: bool) -> AppResult<String>
 where
     K: KeyProvider + Clone,
@@ -817,6 +951,10 @@ where
     ))
 }
 
+/// `feedback list`: the newest `limit` trace summaries.
+///
+/// Each `*_only` flag drops traces lacking that property. Text output is one tab-separated
+/// line per trace. Fails if the vault cannot be read.
 fn run_feedback_list<K, C>(
     env: &AppEnv<K, C>,
     limit: usize,
@@ -878,6 +1016,9 @@ where
     Ok(out)
 }
 
+/// `feedback show`: one trace, redacted unless `raw`.
+///
+/// Fails with `CliUsage` on a malformed or unknown `id`, or if the vault cannot be read.
 fn run_feedback_show<K, C>(env: &AppEnv<K, C>, id: &str, raw: bool, json: bool) -> AppResult<String>
 where
     K: KeyProvider + Clone,
@@ -935,6 +1076,9 @@ where
     Ok(out)
 }
 
+/// `feedback flag`: flags trace `id`, or the newest trace when `id` is `None`, with an optional note.
+///
+/// Fails with `CliUsage` on a malformed or unknown `id` or an empty vault.
 fn run_feedback_flag<K, C>(
     env: &AppEnv<K, C>,
     id: Option<&str>,
@@ -965,6 +1109,9 @@ where
     }
 }
 
+/// `feedback label`: sets the gold text, tags and note on trace `id`.
+///
+/// Fails with `CliUsage` on a malformed or unknown `id`.
 fn run_feedback_label<K, C>(
     env: &AppEnv<K, C>,
     id: &str,
@@ -987,6 +1134,10 @@ where
     }
 }
 
+/// `feedback review`: friction report over the `since` window, redacted unless `raw`.
+///
+/// Loads the full trace only for friction traces, at most 50. Fails on a bad `since` window
+/// or if the vault cannot be read.
 fn run_feedback_review<K, C>(
     env: &AppEnv<K, C>,
     since: &str,
@@ -1168,6 +1319,11 @@ where
     Ok(out)
 }
 
+/// `feedback clusters`: groups traces in the window by friction key, largest bucket first.
+///
+/// Keys cover guard fallbacks per rule, failed pastes, reverts and rewrites per app, up to 3
+/// word corrections per edit, flags with no other key, and label tags. Fails on a bad `since`
+/// window or if the vault cannot be read.
 fn run_feedback_clusters<K, C>(
     env: &AppEnv<K, C>,
     since: Option<&str>,
@@ -1323,6 +1479,11 @@ where
     Ok(out)
 }
 
+/// `feedback export`: traces in the window as JSONL, redacted unless `raw`.
+///
+/// `eval-jsonl` skips traces with empty input or gold. With `out_path` it writes the file
+/// atomically at 0600 in a private dir, refusing temp dirs; otherwise it returns the payload.
+/// Fails on a bad window, a path with no filename, or any vault or write error.
 fn run_feedback_export<K, C>(
     env: &AppEnv<K, C>,
     format: FeedbackExportFormat,
@@ -1398,6 +1559,11 @@ where
     }
 }
 
+/// `feedback dict-suggestions`: lists, approves or rejects learned corrections.
+///
+/// Approve marks the candidate promoted and merges it into the encrypted dictionary; it
+/// refuses a secret-like term. Fails with `CliUsage` on an unknown term, or on any vault or
+/// dictionary error.
 fn run_dict_suggestions<K, C>(
     env: &AppEnv<K, C>,
     action: DictSuggestionsCommand,
@@ -1506,6 +1672,11 @@ where
     }
 }
 
+/// `feedback promote --sanitize`: turns trace `id` into an eval case.
+///
+/// Refuses without `sanitize`, and fails closed if the trace or the serialized case shows any
+/// ADR-0002 or PII pattern, naming only the leak kinds. With `out_path` it appends one JSONL
+/// line to a 0600 file (no symlink follow) in a private dir; otherwise it returns the case.
 fn run_feedback_promote<K, C>(
     env: &AppEnv<K, C>,
     id: &str,
@@ -1535,7 +1706,7 @@ where
         message: format!("feedback trace `{id}` not found"),
     })?;
 
-    // Mandatory ADR-0002 & PII leak scan BEFORE promotion (fail closed, zero secret echo).
+    // ADR-0002: scan before promotion and fail closed, naming leak kinds but never their values.
     let gold_raw = resolve_trace_gold(&trace);
     let mut leaks = Vec::new();
     for field in [
@@ -1575,7 +1746,7 @@ where
         })?
     };
 
-    // Defense-in-depth: verify serialized output itself passes ADR-0002 scan.
+    // The case also carries fields not scanned above, so the serialized line gets its own scan.
     let post_leaks = scan_adr0002_leaks(&serialized);
     if !post_leaks.is_empty() {
         let labels: Vec<&str> = post_leaks.iter().map(|k| k.label()).collect();
@@ -1621,6 +1792,7 @@ where
     }
 }
 
+/// `feedback prune`: applies the retention, count and disk limits now and reports what went.
 fn run_feedback_prune<K, C>(env: &AppEnv<K, C>, json: bool) -> AppResult<String>
 where
     K: KeyProvider + Clone,
@@ -1647,6 +1819,9 @@ where
     ))
 }
 
+/// `feedback purge --yes`: crypto-shreds the whole vault by deleting its feedback key.
+///
+/// Normal transcripts are untouched. Refuses without `yes`.
 fn run_feedback_purge<K, C>(env: &AppEnv<K, C>, yes: bool) -> AppResult<String>
 where
     K: KeyProvider + Clone,
@@ -1663,6 +1838,7 @@ where
     Ok("Purged feedback vault (isolated feedback-master-key-v1 shredded; normal transcripts untouched).\n".to_owned())
 }
 
+/// The best reference text for `trace`: a non-blank gold label, else the non-blank post-paste edit, else the pasted text.
 fn resolve_trace_gold(trace: &FeedbackTrace) -> &str {
     trace
         .gold_label
@@ -1678,6 +1854,10 @@ fn resolve_trace_gold(trace: &FeedbackTrace) -> &str {
         .unwrap_or(&trace.final_text)
 }
 
+/// Builds a dictation eval case from `trace`, redacting input and gold when `redact`.
+///
+/// Blank app fields fall back to Notes, and audio duration is floored at 100 ms. Returns
+/// `Ok(None)` when input or gold is blank, and an error if the case fails validation.
 fn trace_to_eval_case(
     trace: &FeedbackTrace,
     category: EvalCategory,
@@ -1739,6 +1919,7 @@ fn trace_to_eval_case(
     Ok(Some(case))
 }
 
+/// Parses a `--category` name (case-insensitive); `CliUsage` lists the valid names on a miss.
 fn parse_eval_category(raw: &str) -> AppResult<EvalCategory> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "filler_removal" => Ok(EvalCategory::FillerRemoval),
@@ -1756,6 +1937,7 @@ fn parse_eval_category(raw: &str) -> AppResult<EvalCategory> {
     }
 }
 
+/// Nearest-rank-below percentile of an ascending slice; 0 when empty. `pct` must be 0..=100.
 fn percentile_u64(sorted: &[u64], pct: usize) -> u64 {
     if sorted.is_empty() {
         return 0;
@@ -1867,6 +2049,7 @@ where
     ))
 }
 
+/// Runs the eval suite: dogfood suites read the vault, every other suite runs the live eval.
 fn execute_eval_in_env<K, C>(
     env: &mut AppEnv<K, C>,
     suite: EvalSuiteFilter,
@@ -1894,6 +2077,9 @@ where
     }
 }
 
+/// Scores the cleanup backend on dogfood text cases from `dataset_override` or the vault.
+///
+/// Fails with `CliUsage` when there are no cases.
 fn execute_dogfood_text_eval<K, C>(
     env: &AppEnv<K, C>,
     dataset_override: Option<&Path>,
@@ -1971,8 +2157,7 @@ where
             });
         };
 
-        // Convert decrypted PCM16 -> transient in-memory RIFF/WAVE -> `decode_wav_bytes`
-        // (100% in-memory, zero plaintext audio ever written to disk).
+        // Zero plaintext audio on disk: PCM16 -> in-memory WAV -> `decode_wav_bytes`, which checks alignment.
         let pcm_f32 = Zeroizing::new(
             pcm16
                 .iter()
@@ -1983,7 +2168,6 @@ where
         let virtual_name = PathBuf::from(format!("{}.owoa", case.id));
         let decoded = decode_wav_bytes(&virtual_name, &wav_bytes)?;
 
-        // Resample to canonical 16 kHz mono when needed.
         let samples_16k = if decoded.sample_rate_hz == TARGET_SAMPLE_RATE_HZ {
             decoded.samples
         } else {
@@ -2021,6 +2205,9 @@ where
     )
 }
 
+/// Transcribes 16 kHz mono samples in `MAX_SEGMENT_SAMPLES` chunks as en-US, joining non-empty chunk texts with spaces.
+///
+/// Returns an empty string for no samples; fails on any ASR error.
 fn transcribe_in_memory_16k(samples_16k: &[f32], asr: &mut dyn AsrBackend) -> AppResult<String> {
     if samples_16k.is_empty() {
         return Ok(String::new());
@@ -2037,6 +2224,10 @@ fn transcribe_in_memory_16k(samples_16k: &[f32], asr: &mut dyn AsrBackend) -> Ap
     Ok(parts.join(" "))
 }
 
+/// Turns vault traces into eval cases, returning the dataset label and the cases.
+///
+/// Uses only traces with a gold label or post-paste edit when any exist, else every usable
+/// trace scored against its own pasted text. `require_audio` keeps only traces with audio.
 fn load_dogfood_cases_from_vault<K, C>(
     env: &AppEnv<K, C>,
     require_audio: bool,
@@ -2086,6 +2277,11 @@ where
     Ok((label, chosen))
 }
 
+/// Runs `cases` through the cleanup backend and scores them against the thresholds.
+///
+/// Thresholds come from `baseline_override` when given, else the defaults. A baseline's
+/// `max_guard_false_rejections` adds a gate. `asr_wer` passes through to the outcome.
+/// Fails if the baseline, filter, backend or any case run fails.
 fn evaluate_case_slice(
     dataset_label: String,
     cases: &[EvalCase],
@@ -2175,6 +2371,11 @@ fn evaluate_case_slice(
     })
 }
 
+/// Adds `--compare-last` gates against the newest history run of the same suite.
+///
+/// Prefers a run on the same backend. Each of e2e WER, ASR WER and formatting score gets a
+/// gate when both runs have it; a failed gate clears `all_gates_passed`. With no previous
+/// run it adds one passing `compare_last_baseline` gate.
 fn apply_compare_last_gates(
     outcome: &mut LiveEvalOutcome,
     entries: &[EvalHistoryEntry],
@@ -2245,7 +2446,7 @@ mod tests {
 
     #[test]
     fn adr0002_scanner_and_redactor_detect_and_strip_all_sensitive_patterns() {
-        // Construct sensitive samples dynamically so source file stays 100% ADR-0002 clean.
+        // Samples are split so this file passes the ADR-0002 gate; 100.64.0.1 is its allowlisted test address.
         let user_path = format!("{}/{}/{}", "/Users", "alice", "Documents/notes.md");
         let vol_path = format!("{}/{}/{}", "/Volumes", "ExternalDrive", "secrets.txt");
         let ts_ip = "100.64.0.1";
@@ -2264,11 +2465,10 @@ mod tests {
         assert!(scan_adr0002_leaks(email).contains(&LeakKind::EmailAddress));
         assert!(scan_adr0002_leaks(card).contains(&LeakKind::PhoneOrCardNumber));
 
-        // Clean dictation text passes with zero findings.
         assert!(
             scan_adr0002_leaks("Run cargo test --workspace and inspect CoreAudio tap.").is_empty()
         );
-        // Non-CGNAT 100.x IP (outside RFC 6598 100.64/10 range) is not misflagged.
+        // 100.10/16 sits outside RFC 6598 100.64/10, so it must not flag.
         assert!(!scan_adr0002_leaks("version 100.10.2.3").contains(&LeakKind::TailscaleIp));
 
         let combined = format!(
