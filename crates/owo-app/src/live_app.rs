@@ -5127,12 +5127,12 @@ fn arm_trigger(trigger: TriggerKey, mtm: MainThreadMarker) -> ArmedTrigger {
 }
 
 /// Registers the temporary Carbon `Cmd+O` fallback when a desired `Fn` tap could not be re-armed
-/// and none is registered yet. Returns `true` when the hotkey switched to `Cmd+O`.
+/// and none is registered yet. Returns `true` when the hotkey switched to `Cmd+O`. A failed
+/// registration is not logged since it repeats every retry; the "No hotkey armed" notice shows it.
 fn arm_cmd_o_fallback(state: &mut LiveLoopState, mtm: MainThreadMarker) -> bool {
     if state.carbon_hotkey.is_some() || state.coordinator.desired_trigger() != TriggerKey::Fn {
         return false;
     }
-    // A failure is not logged: it repeats every retry, and the "No hotkey armed" notice shows it.
     let Ok(handle) = CarbonHotKeyHandle::register_cmd_o(mtm) else {
         return false;
     };

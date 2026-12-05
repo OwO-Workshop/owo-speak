@@ -2581,7 +2581,6 @@ fn tap_death_falls_back_to_cmd_o_or_shows_no_hotkey_notice()
         "a dead tap with no Cmd+O must say so: {notice:?}"
     );
 
-    // A failed re-arm registers the Carbon Cmd+O fallback.
     coord.apply_armed_trigger(
         TriggerKey::Fn,
         false,
