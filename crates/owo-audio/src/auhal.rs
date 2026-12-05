@@ -439,7 +439,8 @@ impl AuhalStream {
     /// Captures mono `f32` at the device's native rate (no OS resampling). The granted buffer size
     /// is verified, not trusted. Fails with the config's validation error,
     /// [`AudioError::AudioComponentNotFound`], [`AudioError::InvalidHardwareParameter`] on a
-    /// granted buffer size or hardware format out of range, or [`AudioError::CoreAudio`] on any
+    /// granted buffer size or hardware format out of range (a buffer larger than the render slice
+    /// or the transfer ring could never land whole), or [`AudioError::CoreAudio`] on any
     /// CoreAudio call; everything created before the failure is torn down.
     pub fn open(
         device: &AudioDeviceInfo,
@@ -453,7 +454,6 @@ impl AuhalStream {
             config.max_frames_per_slice,
             device_max_buffer_frames(device.id),
         );
-        // A buffer larger than the transfer ring could never land whole, so refuse it at open.
         let grant_bound =
             slice_frames.min(u32::try_from(config.transfer_ring_capacity).unwrap_or(u32::MAX));
         let granted_buffer_frames =
