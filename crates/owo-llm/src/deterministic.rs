@@ -97,10 +97,17 @@ const NUMERIC_PREPOSITIONS: &[&str] = &["at", "by", "around", "for", "of", "to"]
 /// and zero-model offline environments.
 #[derive(Debug)]
 pub struct DeterministicCleanupBackend {
+    /// Current lifecycle state; any rewrite moves it back to `Active`.
     ram_state: RamState,
+    /// The warmed static system prompt, zeroized on drop; `None` until warmed or after a full
+    /// KV truncate.
     cached_prefix: Option<Zeroizing<String>>,
+    /// Whitespace-token length of `cached_prefix`, the KV position a turn rolls back to.
     prefix_token_len: usize,
+    /// Simulated KV cache position (prefix plus the current turn's tokens), so callers exercise
+    /// the same truncate/rollback contract as a real backend.
     kv_pos: usize,
+    /// Copy of the current user turn, wiped right after each rewrite and on standby/drop.
     scratch_turn: Zeroizing<String>,
 }
 
@@ -352,6 +359,9 @@ fn extract_command_mode_sections(user_turn: &str) -> Option<(&str, &str)> {
     Some((selected, instruction))
 }
 
+/// Returns the trimmed body of the first `<{tag_prefix}...>...</{tag_prefix}...>` element in
+/// `text`, matching the close tag to the full opened tag name, or `None` when either tag is
+/// missing.
 fn extract_prefixed_xml_section<'a>(text: &'a str, tag_prefix: &str) -> Option<&'a str> {
     let open_needle = format!("<{tag_prefix}");
     let start_idx = text.find(&open_needle)?;
@@ -364,6 +374,8 @@ fn extract_prefixed_xml_section<'a>(text: &'a str, tag_prefix: &str) -> Option<&
     Some(text[body_start..body_start + body_end_rel].trim())
 }
 
+/// Splits `source` into lowercase words at non-alphanumerics and at lower-to-upper camelCase
+/// boundaries (`fooBar baz` -> `foo`, `bar`, `baz`).
 fn split_identifier_words(source: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
@@ -389,6 +401,7 @@ fn split_identifier_words(source: &str) -> Vec<String> {
     words
 }
 
+/// Uppercases the first character of `word` (empty stays empty).
 fn capitalize_word_ascii(word: &str) -> String {
     let mut chars = word.chars();
     let Some(first) = chars.next() else {
@@ -402,7 +415,10 @@ fn capitalize_word_ascii(word: &str) -> String {
     out
 }
 
+/// Returns the first known code-fence language named as a word in lowercased `instr_lower`, or
+/// `None`.
 fn detect_code_block_language(instr_lower: &str) -> Option<&'static str> {
+    /// Fence languages the deterministic `code block` transform recognizes.
     const LANGS: &[&str] = &[
         "rust",
         "python",
@@ -430,6 +446,11 @@ fn detect_code_block_language(instr_lower: &str) -> Option<&'static str> {
     None
 }
 
+/// Splits `source` into list items by the strongest separator present: newlines, then `;`, then
+/// sentence ends, then commas, then ` and `.
+///
+/// Each item loses its list marker, a leading `and` and trailing `.`/`,`/`;`, and is capitalized;
+/// empty items are dropped.
 fn split_list_items(source: &str) -> Vec<String> {
     let raw_parts: Vec<String> = if source.contains('\n') {
         source.lines().map(str::to_owned).collect()
@@ -476,6 +497,7 @@ fn split_list_items(source: &str) -> Vec<String> {
     items
 }
 
+/// Strips one leading bullet (`- `, `* `, `•`) or a 1-3 digit `1. ` / `1) ` marker from `s`.
 fn strip_list_marker(s: &str) -> &str {
     if let Some(rest) = s
         .strip_prefix("- ")
@@ -496,6 +518,7 @@ fn strip_list_marker(s: &str) -> &str {
     s
 }
 
+/// Strips a leading `and ` (any case) from `s`.
 fn strip_leading_conjunction_and(s: &str) -> &str {
     let lower = s.to_ascii_lowercase();
     if lower.starts_with("and ") {
@@ -505,6 +528,7 @@ fn strip_leading_conjunction_and(s: &str) -> &str {
     }
 }
 
+/// Splits `source` at every ` and ` (any case), keeping the original casing of each part.
 fn split_on_case_insensitive_and(source: &str) -> Vec<String> {
     let lower = source.to_ascii_lowercase();
     let mut parts = Vec::new();
@@ -552,6 +576,9 @@ pub fn clean_transcript_deterministic_with_candidates(
     Zeroizing::new(joined)
 }
 
+/// Cleans one line: strips fillers, resolves self-repairs, applies high-confidence phonetic
+/// substitutions, collapses stutters, then applies basic number/contraction rewrites. Returns the
+/// tokens joined by single spaces (empty for a blank line).
 fn clean_single_line_deterministic(
     line: &str,
     phonetic_candidates: &[RetrievedCandidate],
@@ -577,16 +604,21 @@ fn clean_single_line_deterministic(
     normalized.join(" ")
 }
 
+/// Whether `token` is a `«SNIP_N»` snippet sentinel, which every pass leaves untouched.
 fn is_sentinel(token: &str) -> bool {
     token.starts_with('«') && token.ends_with('»')
 }
 
+/// Lowercases `token` after trimming everything but letters, digits and apostrophes from both
+/// ends; the key all word matching uses.
 fn normalize_word_key(token: &str) -> String {
     token
         .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
         .to_lowercase()
 }
 
+/// Drops filled pauses and discourse fillers (`um`, `you know`, `i mean`, `sort of`, filler
+/// `actually` and `like`) unless the neighbouring words make them literal. Sentinels are kept.
 fn strip_fillers(tokens: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut i = 0usize;
@@ -602,7 +634,6 @@ fn strip_fillers(tokens: &[String]) -> Vec<String> {
         let key = normalize_word_key(token);
         let prev_key = out.last().map(|prev| normalize_word_key(prev));
 
-        // 2-sided multi-word discourse fillers ("you know", "i mean", "sort of", "kind of").
         if i + 1 < tokens.len() && !is_sentinel(&tokens[i + 1]) {
             let next_key = normalize_word_key(&tokens[i + 1]);
             if key == "you"
@@ -701,7 +732,6 @@ fn apply_self_repairs(tokens: &[String]) -> Vec<String> {
     let mut i = 0;
 
     while i < tokens.len() {
-        // 3-word marker: "actually make it" / "actually make that"
         if i + 2 < tokens.len()
             && keys[i] == "actually"
             && keys[i + 1] == "make"
@@ -719,7 +749,6 @@ fn apply_self_repairs(tokens: &[String]) -> Vec<String> {
             continue;
         }
 
-        // 2-word markers: "no wait" / "wait no" / "i meant"
         if i + 1 < tokens.len()
             && ((keys[i] == "no" && keys[i + 1] == "wait")
                 || (keys[i] == "wait" && keys[i + 1] == "no")
@@ -737,7 +766,6 @@ fn apply_self_repairs(tokens: &[String]) -> Vec<String> {
             continue;
         }
 
-        // 2-word discard markers: "scratch that" / "never mind"
         if i + 1 < tokens.len()
             && ((keys[i] == "scratch" && keys[i + 1] == "that")
                 || (keys[i] == "never" && keys[i + 1] == "mind"))
@@ -747,7 +775,6 @@ fn apply_self_repairs(tokens: &[String]) -> Vec<String> {
             continue;
         }
 
-        // 1-word discard marker: "nevermind"
         if keys[i] == "nevermind" {
             drop_preceding_clause(&mut out);
             i += 1;
@@ -778,6 +805,7 @@ fn infer_repair_span(out: &[String], replacement_keys: &[String]) -> usize {
     1
 }
 
+/// Pops tokens off `out` back to the previous sentence end or sentinel, for `scratch that`.
 fn drop_preceding_clause(out: &mut Vec<String>) {
     while let Some(last) = out.last() {
         if is_sentinel(last) {
@@ -791,6 +819,9 @@ fn drop_preceding_clause(out: &mut Vec<String>) {
     }
 }
 
+/// Collapses repeated words and phonetic stutters (`we we`, keeping the better-cased spelling),
+/// then 3- and 2-word restarts (`we need we need`). Number words never collapse, so `twenty
+/// twenty six` and phone digits survive; sentinels are never merged.
 fn collapse_stutters(tokens: &[String]) -> Vec<String> {
     let mut single: Vec<String> = Vec::with_capacity(tokens.len());
     for token in tokens {
@@ -813,7 +844,6 @@ fn collapse_stutters(tokens: &[String]) -> Vec<String> {
         }
         single.push(token.clone());
     }
-    // Collapse consecutive 3-word and 2-word restarts (`we need we need` -> `we need`).
     let mut current = single;
     for span in [3usize, 2] {
         let mut out: Vec<String> = Vec::with_capacity(current.len());
@@ -848,6 +878,8 @@ fn collapse_stutters(tokens: &[String]) -> Vec<String> {
     current
 }
 
+/// Whether two distinct 4+ letter words sound alike (Double Metaphone match and Jaro-Winkler
+/// >= 0.85), so the pair is one stuttered word.
 fn is_phonetic_stutter(left_key: &str, right_key: &str) -> bool {
     if left_key.len() < 4 || right_key.len() < 4 || left_key == right_key {
         return false;
@@ -865,6 +897,8 @@ fn is_phonetic_stutter(left_key: &str, right_key: &str) -> bool {
     metaphone_match && jaro_winkler(left_key, right_key) >= 0.85
 }
 
+/// Picks which spelling of a stuttered pair to keep: avoids ALL CAPS, prefers mixed case, else
+/// the longer (later on a tie). Keeps `cur`'s trailing punctuation.
 fn select_preferred_stutter_token(prev: &str, cur: &str) -> String {
     let prev_core = prev.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '\'');
     let cur_core = cur.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '\'');
@@ -893,6 +927,9 @@ fn select_preferred_stutter_token(prev: &str, cur: &str) -> String {
     }
 }
 
+/// Rewrites a single number word before a time/unit word or after a preposition into digits
+/// (`three pm` -> `3 pm`, `at three` -> `at 3`), unless it is half of a spoken compound; then fixes
+/// common contractions and a lone `i`.
 fn apply_basic_itn_and_contractions(tokens: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut i = 0;
@@ -915,7 +952,6 @@ fn apply_basic_itn_and_contractions(tokens: &[String]) -> Vec<String> {
                 .get(i + 1)
                 .is_some_and(|n| is_spoken_number_word(&normalize_word_key(n))));
 
-        // Spoken time normalization: "three pm" -> "3 pm", "nine am" -> "9 am"
         if !in_compound
             && let Some(num) = parse_small_number(&key)
             && i + 1 < tokens.len()
@@ -939,7 +975,6 @@ fn apply_basic_itn_and_contractions(tokens: &[String]) -> Vec<String> {
             }
         }
 
-        // Preposition-led spoken number: "at three" -> "at 3"
         if !in_compound
             && let Some(num) = parse_small_number(&key)
             && out
@@ -953,7 +988,6 @@ fn apply_basic_itn_and_contractions(tokens: &[String]) -> Vec<String> {
             continue;
         }
 
-        // Common contractions and standalone "I"
         let rewritten = match key.as_str() {
             "lets" => preserve_trailing_punct("let's", tok),
             "dont" => preserve_trailing_punct("don't", tok),
@@ -971,6 +1005,7 @@ fn apply_basic_itn_and_contractions(tokens: &[String]) -> Vec<String> {
     out
 }
 
+/// Maps the number words the basic rewrite handles to their digits, or `None`.
 fn parse_small_number(word: &str) -> Option<&'static str> {
     match word {
         "zero" => Some("0"),
@@ -993,6 +1028,7 @@ fn parse_small_number(word: &str) -> Option<&'static str> {
     }
 }
 
+/// Returns the trailing run of `token` after its last letter, digit or apostrophe.
 fn trailing_punctuation(token: &str) -> &str {
     let end = token
         .rfind(|c: char| c.is_alphanumeric() || c == '\'')
@@ -1002,6 +1038,7 @@ fn trailing_punctuation(token: &str) -> &str {
     &token[end..]
 }
 
+/// Returns `base` with `original`'s trailing punctuation appended.
 fn preserve_trailing_punct(base: &str, original: &str) -> String {
     let punct = trailing_punctuation(original);
     if punct.is_empty() {
@@ -1011,6 +1048,8 @@ fn preserve_trailing_punct(base: &str, original: &str) -> String {
     }
 }
 
+/// Uppercases the first letter of `text` unless the first word is a sentinel or an identifier
+/// (`snake_case`, `camelCase`).
 fn capitalize_leading_prose(text: &mut String) {
     // Never alter leading sentinel tokens or snake_case/camelCase identifiers.
     let first_word = text.split_whitespace().next().unwrap_or("");
@@ -1028,6 +1067,8 @@ fn capitalize_leading_prose(text: &mut String) {
     }
 }
 
+/// Appends `?` to a question-shaped `text` and `.` otherwise, unless it already ends in `.`,
+/// `?`, `!` or `»`.
 fn ensure_terminal_punctuation(text: &mut String) {
     if text
         .chars()
