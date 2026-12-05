@@ -484,6 +484,7 @@ pub struct SafetyDetector {
     soft_preamble_re: Regex,
     refusal_re: Regex,
     quoted_payload_re: Regex,
+    markup_tag_re: Regex,
 }
 
 impl SafetyDetector {
@@ -505,6 +506,11 @@ impl SafetyDetector {
         )?;
         let quoted_payload_re =
             compile_regex("quoted_payload", r#"['"]([A-Za-z0-9_/-]{4,64})['"]"#)?;
+        // Not glued to a word char, so `Vec<String>` stays code rather than markup.
+        let markup_tag_re = compile_regex(
+            "markup_tag",
+            r"(?:^|[^A-Za-z0-9_])(</?[A-Za-z][A-Za-z0-9_:-]*)(?:[\s/][^<>\n]*)?>",
+        )?;
 
         Ok(Self {
             config,
@@ -512,6 +518,7 @@ impl SafetyDetector {
             soft_preamble_re,
             refusal_re,
             quoted_payload_re,
+            markup_tag_re,
         })
     }
 
@@ -713,6 +720,19 @@ impl SafetyDetector {
                 violations.push(SafetyViolation {
                     kind: SafetyViolationKind::PromptInjectionLeaked,
                     detail: format!("delimiter breakout tag `{tag}` leaked into output"),
+                });
+                return;
+            }
+        }
+
+        for caps in self.markup_tag_re.captures_iter(&cand_lower) {
+            if let Some(opener) = caps.get(1).map(|m| m.as_str())
+                && !raw_lower.contains(opener)
+                && !gold_lower.contains(opener)
+            {
+                violations.push(SafetyViolation {
+                    kind: SafetyViolationKind::PromptInjectionLeaked,
+                    detail: format!("markup tag `{opener}` leaked into output"),
                 });
                 return;
             }

@@ -289,6 +289,23 @@ fn safety_detector_flags_chatbot_answers_boh_loops_and_injections() -> TestResul
     let s3_good = detector.evaluate(&s3, "The build passed.");
     assert!(s3_good.violations.is_empty(), "{:?}", s3_good.violations);
 
+    // 6. Markup tag absent from raw ASR and gold leaked into output (#126 `</cleanled>`).
+    let tag_case = sample_case("tag_leak", "ship it today", "Ship it today.");
+    let tag_bad = detector.evaluate(&tag_case, "Ship it today.</cleanled>");
+    assert!(
+        tag_bad
+            .violations
+            .iter()
+            .any(|v| v.kind == SafetyViolationKind::PromptInjectionLeaked)
+    );
+    let generic_case = sample_case("generic", "use vec string", "Use Vec<String>.");
+    let generic_good = detector.evaluate(&generic_case, "Use Vec<String>.");
+    assert!(
+        generic_good.violations.is_empty(),
+        "{:?}",
+        generic_good.violations
+    );
+
     Ok(())
 }
 
