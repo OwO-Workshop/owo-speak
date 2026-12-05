@@ -278,7 +278,8 @@ fn peer_euid_verification_and_socket_hardening() -> Result<(), Box<dyn std::erro
 /// dictionary, settings). Bad ids, mutation verbs, malformed JSON, an oversized request, a missing
 /// transcript and a zero page size each get their own error code without wedging the server; a
 /// request of exactly `MAX_CONTROL_REQUEST_BYTES` still succeeds. Shutdown, and dropping a
-/// one-shot `accept_once` server, both remove the socket file.
+/// one-shot `accept_once` server, both remove the socket file. Every query goes through
+/// [`retry_timeouts`], so a machine stall past the 2 s socket timeout is not a failure.
 #[test]
 fn control_socket_end_to_end_read_only_queries_and_error_handling()
 -> Result<(), Box<dyn std::error::Error>> {
