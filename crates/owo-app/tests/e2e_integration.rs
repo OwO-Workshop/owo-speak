@@ -1237,10 +1237,6 @@ fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_ba
     Ok(())
 }
 
-/// Trigger spellings parse (Cmd+Shift+Space does not), and the trigger resolves as
-/// `OWO_SPEAK_TRIGGER` over `speak.toml` over Fn. The feed names the active key, and Fn plus Cmd
-/// upgrades to Command Mode while a late partial is dropped. A Fn conflict is surfaced and cleared,
-/// a dead tap retries, and the Cmd+O fallback returns to Fn once Accessibility is trusted.
 /// `owo-speak eval --json` with an unreachable baseline threshold prints the full JSON report to
 /// stdout, then exits non-zero with "evaluation gate failed" on stderr.
 #[test]
@@ -1273,6 +1269,10 @@ fn e2e_eval_json_prints_the_report_then_exits_nonzero_when_a_gate_fails() -> Tes
     Ok(())
 }
 
+/// Trigger spellings parse (Cmd+Shift+Space does not), and the trigger resolves as
+/// `OWO_SPEAK_TRIGGER` over `speak.toml` over Fn. The feed names the active key, and Fn plus Cmd
+/// upgrades to Command Mode while a late partial is dropped. A Fn conflict is surfaced and cleared,
+/// a dead tap retries, and the Cmd+O fallback returns to Fn once Accessibility is trusted.
 #[test]
 fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> TestResult {
     use owo_app::{
@@ -1734,8 +1734,8 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     Ok(())
 }
 
-/// A failed meeting or dictation puts the HUD in `Error`, ends the meeting, and shows the
-/// worker's reason in the feed and the menu bar.
+/// A meeting that stops with no dropped tap samples leaves no notice. One that dropped samples
+/// ends the meeting with a notice naming the count and the gaps.
 #[test]
 fn meeting_stop_with_dropped_tap_samples_shows_a_notice() -> TestResult {
     use owo_app::{LiveDesktopCoordinator, UiHostConfig, WorkerEvent};
@@ -1777,6 +1777,8 @@ fn meeting_stop_with_dropped_tap_samples_shows_a_notice() -> TestResult {
     Ok(())
 }
 
+/// A failed meeting or dictation puts the HUD in `Error`, ends the meeting, and shows the
+/// worker's reason in the feed and the menu bar.
 #[test]
 fn worker_failures_show_their_reason_in_the_pill_and_the_menu_bar() -> TestResult {
     use owo_app::{LiveDesktopCoordinator, UiHostConfig, WorkerEvent};
@@ -2529,7 +2531,9 @@ fn e2e_cli_ui_export_and_mcp_arg_parsing() -> TestResult {
 
 /// With Accessibility missing, the Fn trigger falls back to Cmd+O with a notice, and a later
 /// worker error shows beside that notice instead of replacing it. A re-arm then applies the
-/// `speak.toml` trigger (Right Option), arms the tap and clears the notice.
+/// `speak.toml` trigger (Right Option), arms the tap and clears the notice. When nothing can be
+/// armed, the notice says "No hotkey armed", plus that the Cmd+O fallback failed when Fn was the
+/// wanted trigger, until the tap comes up.
 #[test]
 fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
 -> Result<(), Box<dyn std::error::Error>> {
