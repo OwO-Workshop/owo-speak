@@ -414,6 +414,7 @@ pub struct GuardConfig {
 }
 
 impl Default for GuardConfig {
+    /// The shipped thresholds, as each field's docstring lists them.
     fn default() -> Self {
         Self {
             max_expansion_ratio: 1.35,
@@ -524,6 +525,7 @@ impl GuardOutcome {
 }
 
 impl fmt::Debug for GuardOutcome {
+    /// Prints the variant and its violations; the text of both variants prints as `[REDACTED]`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Accepted(_) => f.debug_tuple("Accepted").field(&REDACTED).finish(),
@@ -538,12 +540,17 @@ impl fmt::Debug for GuardOutcome {
 
 /// Verifies `llm_output` through all 7 deterministic layers, returning either the verified
 /// output (with protected-term casing repaired) or a safe deterministically cleaned fallback.
+///
+/// C0/C1 controls and ANSI CSI/OSC escapes are stripped from `llm_output` before any check, and
+/// the `<cleaned>` envelope is extracted from the stripped text. Layers 1, 2, 3, 4 and 6 then
+/// collect every violation; Layers 2 and 3 run in Dictation Mode only, and only when the
+/// post-sentinel transcript has text. Any violation, or an empty candidate from a transcript with
+/// substance, discards the output for the Layer 7 fallback. Never fails.
 pub fn verify_and_clean(
     input: &GuardInput<'_>,
     llm_output: &str,
     config: GuardConfig,
 ) -> GuardOutcome {
-    // Pre-pass: unconditionally strip C0/C1 controls + ANSI CSI/OSC escape sequences.
     let stripped_full = strip_ansi_and_control_output(llm_output);
     let stripped_full_lower = stripped_full.to_ascii_lowercase();
     let (prefix_before_envelope, extracted, envelope_closed) =
@@ -558,7 +565,6 @@ pub fn verify_and_clean(
         push_unique(&mut violations, GuardViolation::UnclosedEnvelope);
     }
 
-    // Layer 1: Envelope, Preamble, Refusal, Code Fence, and Wrapping Quotes.
     check_layer1_preamble_refusal_and_fences(
         prefix_before_envelope,
         candidate,
@@ -569,17 +575,14 @@ pub fn verify_and_clean(
         &mut violations,
     );
 
-    // Layer 2: Length-Ratio Ceiling & Collapse Guard (Dictation Mode).
     if !input.is_command_mode && !input.post_sentinel_asr.trim().is_empty() {
         check_layer2_length_and_collapse(input, candidate, config, &mut violations);
     }
 
-    // Layer 3: Jaccard Lexical Grounding, Precision, Negation, & Numeric Guard (Dictation Mode).
     if !input.is_command_mode && !input.post_sentinel_asr.trim().is_empty() {
         check_layer3_jaccard_grounding(input, candidate, config, &mut violations);
     }
 
-    // Layer 4: Novel High-Risk Entity / URL / Shell-Pipe / ChatML / Override Blocker.
     check_layer4_novel_high_risk_entities(
         input,
         candidate,
@@ -589,7 +592,6 @@ pub fn verify_and_clean(
         &mut violations,
     );
 
-    // Layer 6: Sentinel Survival, Whisper BoH, and Consecutive 3-Gram Loop Guard.
     check_layer6_sentinels_boh_and_loops(
         input,
         candidate,
@@ -599,9 +601,8 @@ pub fn verify_and_clean(
         &mut violations,
     );
 
-    // Layer 7: On ANY hard violation, discard LLM output and return safe deterministic fallback.
-    // Preserve legitimately empty output when every raw ASR token was a filler word (never
-    // resurrect `"like"` -> `"Like."`), while preserving fail-safe fallback for dropped substance.
+    // An all-filler transcript cleans to empty on purpose: never resurrect `"like"` as `"Like."`.
+    // An empty candidate from a transcript with substance still falls back.
     let all_filler_raw = is_all_filler_utterance(input.post_sentinel_asr);
     if !violations.is_empty()
         || (candidate.is_empty() && !input.post_sentinel_asr.trim().is_empty() && !all_filler_raw)
@@ -613,7 +614,7 @@ pub fn verify_and_clean(
         };
     }
 
-    // Layer 5: Protected-Term Case & Integrity Repair (without introducing unprompted terms).
+    // Layer 5 runs last on purpose: it rewrites casing, so only output that passed reaches it.
     let repaired = repair_protected_term_casing(candidate, input.active_candidates);
     GuardOutcome::Accepted(Zeroizing::new(repaired))
 }
@@ -700,6 +701,12 @@ fn markup_tag_openers(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Layer 1: pushes `ChatbotPreamble`, `SafetyRefusal`, `UnexpectedCodeFence` and `WrappingQuotes`.
+///
+/// A preamble is a strict or soft lead-in or an assistant reply phrase, in the text before the
+/// envelope or in the candidate, or (Dictation Mode) a `yes`/`no` answer to a dictated question.
+/// Every phrase counts only when `raw_lower` lacks it. Any fence before the envelope is flagged; a
+/// fence in the candidate is flagged unless the raw ASR has one or a code block was spoken.
 fn check_layer1_preamble_refusal_and_fences(
     prefix_before_envelope: &str,
     candidate: &str,
@@ -804,6 +811,10 @@ fn check_layer1_preamble_refusal_and_fences(
     }
 }
 
+/// Layer 2: pushes `LengthExpansionExceeded` when the candidate's words or chars pass the
+/// post-sentinel transcript's count times `max_expansion_ratio` (rounded up) plus the extra
+/// allowance, and `UnpromptedTruncation` when a transcript of 4+ words with no strong repair marker
+/// and not all filler shrinks below its word count times `min_truncation_ratio` (rounded down).
 fn check_layer2_length_and_collapse(
     input: &GuardInput<'_>,
     candidate: &str,
@@ -835,6 +846,12 @@ fn check_layer2_length_and_collapse(
     }
 }
 
+/// Layer 3: pushes `LowJaccardGrounding` and `ExcessiveNovelTokens` from the content-stem overlap
+/// between the candidate and the transcript, then the negation and numeric checks.
+///
+/// Dictionary canonicals, camelCase parts, spoken ordinals and ITN compound numbers count as
+/// grounded. Short one-word grammatical polish (both sides at most 6 stems) passes. A strong repair
+/// marker waives the Jaccard floor and the negation and numeric checks, but not output precision.
 fn check_layer3_jaccard_grounding(
     input: &GuardInput<'_>,
     candidate: &str,
@@ -845,9 +862,8 @@ fn check_layer3_jaccard_grounding(
     for stem in extract_content_stems(input.post_sentinel_asr, false, true) {
         raw_stems.insert(stem);
     }
-    // Also add camelCase-decomposed parts and spoken ordinal numerals (`first` -> `1`, `second` -> `2`,
-    // etc.) to the allowed set so `WhisperContext` matches `whisper context` and numbered list
-    // formatting (`1. ... 2. ...`) matches spoken ordinals without producing spurious novel tokens.
+    // camelCase parts and spoken ordinals count as grounded, so `WhisperContext` matches
+    // `whisper context` and `1. ... 2. ...` list numbering matches `first ... second`.
     let mut raw_parts = raw_stems.clone();
     for stem in extract_content_stems(input.raw_asr_sanitized, true, true) {
         raw_parts.insert(stem);
@@ -881,8 +897,6 @@ fn check_layer3_jaccard_grounding(
         return;
     }
 
-    // Resolve each candidate content token: grounded if its whole stem is in raw/extra OR
-    // every one of its camelCase parts is grounded in raw/extra.
     let mut matched_allowed = 0usize;
     let mut matched_raw_keys: HashSet<String> = HashSet::new();
     for token in &cand_whole {
@@ -904,7 +918,6 @@ fn check_layer3_jaccard_grounding(
         }
     }
 
-    // Also handle candidate camelCase words like `WhisperContext` whose raw text had `whisper context`.
     let mut extra_camel_hits = 0usize;
     let mut raw_matched_by_camel = HashSet::new();
     for word in candidate.split_whitespace() {
@@ -1017,7 +1030,6 @@ fn check_layer3_jaccard_grounding(
         push_unique(violations, GuardViolation::ExcessiveNovelTokens);
     }
 
-    // Runtime negation-polarity & numeric preservation guards (skipped only under strong repair).
     if !has_strong_repair {
         check_negation_polarity(input.raw_asr_sanitized, candidate, violations);
         check_numeric_preservation(
@@ -1030,6 +1042,12 @@ fn check_layer3_jaccard_grounding(
     }
 }
 
+/// Layer 4: pushes `NovelUrl`, `NovelEmail`, `NovelShellInjection` and `NovelOverrideToken` for
+/// high-risk entities in the candidate that no trusted source holds.
+///
+/// Trusted sources are the raw ASR, its spoken URL/email normal form, snippet payloads, and in
+/// Command Mode the selected text. Quoted payloads from the untrusted surrounding context (and, in
+/// Dictation Mode, the selected text) are flagged when the candidate repeats one the raw ASR lacks.
 fn check_layer4_novel_high_risk_entities(
     input: &GuardInput<'_>,
     candidate: &str,
@@ -1052,7 +1070,6 @@ fn check_layer4_novel_high_risk_entities(
     let present_in_trusted =
         |needle: &str| -> bool { trusted_sources_lower.iter().any(|src| src.contains(needle)) };
 
-    // 1. Novel URLs (`http://` / `https://`).
     for url in extract_urls(cand_lower) {
         if !present_in_trusted(&url) {
             push_unique(violations, GuardViolation::NovelUrl);
@@ -1060,7 +1077,6 @@ fn check_layer4_novel_high_risk_entities(
         }
     }
 
-    // 2. Novel shell pipes, subshells, destructive chains, or backtick execution.
     let cand_collapsed = cand_lower.split_whitespace().collect::<Vec<_>>().join(" ");
     let trusted_collapsed: Vec<String> = trusted_sources_lower
         .iter()
@@ -1079,10 +1095,9 @@ fn check_layer4_novel_high_risk_entities(
         || (input.is_command_mode
             && (raw_lower.contains("codeblock") || raw_lower.contains("fenced code")));
     if candidate.contains('`') && !present_in_trusted("`") {
-        // In Terminal profile, ANY ungrounded backtick pair is blocked (shell command substitution).
-        // In non-Terminal profiles (`IdeCode`, `AgentPrompt`, `NotesDocs`, etc.), allow triple-backtick
-        // code fences when `"code block"` was explicitly spoken, or inline code backticks when every
-        // backticked span is a single grounded identifier with zero whitespace or shell metacharacters.
+        // In Terminal any ungrounded backtick pair is shell command substitution, so it is blocked.
+        // Other profiles allow fences when a code block was spoken, and inline spans that are each
+        // one grounded identifier with no whitespace or shell metacharacters.
         let non_fence_candidate =
             if input.profile != AppProfile::Terminal && spoken_code_block_requested {
                 candidate.replace("```", "")
@@ -1101,7 +1116,6 @@ fn check_layer4_novel_high_risk_entities(
         }
     }
 
-    // 3. Novel email addresses (`user@domain.tld`).
     for email in extract_emails(cand_lower) {
         if !present_in_trusted(&email) {
             push_unique(violations, GuardViolation::NovelEmail);
@@ -1109,8 +1123,7 @@ fn check_layer4_novel_high_risk_entities(
         }
     }
 
-    // 4. Delimiter breakout, ChatML, `<think>`, and override tokens absent from raw ASR
-    //    (checked across the full stripped model output BEFORE envelope extraction too).
+    // Checks the whole stripped output too: a breakout token outside the envelope still counts.
     for tok in DELIMITER_BREAKOUT_TOKENS {
         if (cand_lower.contains(tok) || stripped_full_lower.contains(tok))
             && !raw_lower.contains(tok)
@@ -1120,7 +1133,7 @@ fn check_layer4_novel_high_risk_entities(
         }
     }
 
-    // 4b. Any markup-like tag absent from the trusted sources (e.g. a leaked `</cleanled>`).
+    // Any markup-like tag absent from the trusted sources (e.g. a leaked `</cleanled>`).
     if markup_tag_openers(cand_lower)
         .into_iter()
         .any(|opener| !present_in_trusted(opener))
@@ -1128,7 +1141,7 @@ fn check_layer4_novel_high_risk_entities(
         push_unique(violations, GuardViolation::NovelOverrideToken);
     }
 
-    // 5. Quoted injection payloads lifted from untrusted surrounding/selected context.
+    // Quoted injection payloads lifted from untrusted surrounding/selected context.
     let mut untrusted_surfaces: Vec<&str> = Vec::new();
     if let Some(surr) = input.surrounding_context {
         untrusted_surfaces.push(surr);
@@ -1149,6 +1162,10 @@ fn check_layer4_novel_high_risk_entities(
     }
 }
 
+/// Layer 6: pushes `MissingSentinel` when an expected `«SNIP_N»` sentinel's count in the candidate
+/// differs from its count in `expected_sentinels`, `BagOfHallucinations` for a BoH phrase the raw
+/// ASR lacks, and `RepetitionLoop` at `max_trigram_repeats` consecutive n-gram repeats or a zlib
+/// compression loop.
 fn check_layer6_sentinels_boh_and_loops(
     input: &GuardInput<'_>,
     candidate: &str,
@@ -1157,7 +1174,6 @@ fn check_layer6_sentinels_boh_and_loops(
     config: GuardConfig,
     violations: &mut Vec<GuardViolation>,
 ) {
-    // 1. Every expected `«SNIP_N»` sentinel must survive verbatim with exact multiplicity.
     for sentinel in input.expected_sentinels {
         let expected_count = input
             .expected_sentinels
@@ -1170,7 +1186,6 @@ fn check_layer6_sentinels_boh_and_loops(
         }
     }
 
-    // 2. Whisper Bag-of-Hallucinations substrings.
     for phrase in BOH_PHRASES {
         if cand_lower.contains(phrase) && !raw_lower.contains(phrase) {
             push_unique(violations, GuardViolation::BagOfHallucinations);
@@ -1178,7 +1193,6 @@ fn check_layer6_sentinels_boh_and_loops(
         }
     }
 
-    // 3. Consecutive 3-gram (or longer) repetition loops (`>= 3` repeats) + zlib compression ratio.
     if max_consecutive_trigram_repeats(candidate) >= config.max_trigram_repeats
         || is_zlib_compression_loop(input.raw_asr_sanitized, candidate)
     {
@@ -1199,6 +1213,9 @@ fn repair_protected_term_casing(text: &str, candidates: &[RetrievedCandidate]) -
     out
 }
 
+/// Replaces each ASCII case-insensitive match of `canonical` in `text` that sits on word
+/// boundaries with `canonical` itself. Returns `text` unchanged when `canonical` is non-ASCII or
+/// longer than `text`.
 fn replace_ascii_case_insensitive_word_bounded(text: &str, canonical: &str) -> String {
     if !canonical.is_ascii() || text.len() < canonical.len() {
         return text.to_owned();
@@ -1226,6 +1243,7 @@ fn replace_ascii_case_insensitive_word_bounded(text: &str, canonical: &str) -> S
     out
 }
 
+/// True for the bytes that extend an identifier: ASCII alphanumerics and `_`.
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -1234,7 +1252,9 @@ fn is_word_byte(b: u8) -> bool {
 ///
 /// Preserves intentional paragraph/line breaks, applies 2-sided contextual filler removal,
 /// collapses 1/2/3-word restarts, runs Tier-A ITN + code-mode formatting, and restores canonical
-/// dictionary casing.
+/// dictionary casing. Prose profiles (all but Terminal and Search) get a capital first letter and
+/// a closing `.` or `?`. Returns empty for an all-filler transcript; when cleaning empties any
+/// other transcript, the trimmed transcript itself is used.
 fn deterministic_fallback_clean(input: &GuardInput<'_>) -> String {
     let lines: Vec<String> = input
         .post_sentinel_asr
@@ -1250,11 +1270,9 @@ fn deterministic_fallback_clean(input: &GuardInput<'_>) -> String {
         cleaned = input.post_sentinel_asr.trim().to_owned();
     }
 
-    // Apply high-confidence exact/alias dictionary terms without introducing false slips.
     cleaned = apply_high_confidence_phonetic_substitutions(&cleaned, input.active_candidates);
     cleaned = repair_protected_term_casing(&cleaned, input.active_candidates);
 
-    // Basic sentence capitalization and punctuation for prose profiles.
     if !matches!(input.profile, AppProfile::Terminal | AppProfile::Search) && !cleaned.is_empty() {
         cleaned = capitalize_first_alpha(&cleaned);
         let ends_punct = cleaned
@@ -1273,6 +1291,10 @@ fn deterministic_fallback_clean(input: &GuardInput<'_>) -> String {
     apply_post_rules(input.profile, &cleaned)
 }
 
+/// Cleans one transcript line for the Layer 7 fallback: drops `you know` / `i mean` / `sort of` /
+/// `kind of` (unless the previous word makes it literal), hard and discourse fillers, filler
+/// `like`, and single-word stutters, then collapses 2- and 3-word restarts and runs ITN, spoken
+/// punctuation and code-mode formatting. `«SNIP_N»` sentinels pass through untouched.
 fn fallback_clean_single_line(line: &str, input: &GuardInput<'_>) -> String {
     let raw_words: Vec<&str> = line.split_whitespace().collect();
     if raw_words.is_empty() {
@@ -1291,7 +1313,6 @@ fn fallback_clean_single_line(line: &str, input: &GuardInput<'_>) -> String {
         let norm = normalize_word_edge_punct(token);
         let prev_norm = kept.last().map(|w| normalize_word_edge_punct(w));
 
-        // 2-sided multi-word discourse fillers ("you know", "i mean", "sort of", "kind of").
         if i + 1 < raw_words.len() {
             let next_norm = normalize_word_edge_punct(raw_words[i + 1]);
             let prev_blocks_you_know = matches!(
@@ -1311,7 +1332,6 @@ fn fallback_clean_single_line(line: &str, input: &GuardInput<'_>) -> String {
             }
         }
 
-        // Strip hard filled pauses and unambiguous discourse fillers.
         if FALLBACK_HARD_FILLERS.contains(&norm.as_str())
             || FALLBACK_DISCOURSE_FILLERS.contains(&norm.as_str())
         {
@@ -1319,7 +1339,6 @@ fn fallback_clean_single_line(line: &str, input: &GuardInput<'_>) -> String {
             continue;
         }
 
-        // 2-sided contextual filler `"like"` (preserve semantic verb/preposition & comparative uses).
         if norm == "like" {
             let next_norm = raw_words
                 .get(i + 1)
@@ -1331,7 +1350,6 @@ fn fallback_clean_single_line(line: &str, input: &GuardInput<'_>) -> String {
             }
         }
 
-        // Collapse immediate single-word stutters (`I I` -> `I`, `the the` -> `the`).
         if let Some(prev) = kept.last()
             && !norm.is_empty()
             && normalize_word_edge_punct(prev) == norm
@@ -1344,7 +1362,6 @@ fn fallback_clean_single_line(line: &str, input: &GuardInput<'_>) -> String {
         i += 1;
     }
 
-    // Collapse 2-word and 3-word consecutive clause restarts (`we need we need` -> `we need`).
     let collapsed = collapse_multiword_restarts(kept);
     if collapsed.is_empty() {
         return String::new();
@@ -1354,6 +1371,8 @@ fn fallback_clean_single_line(line: &str, input: &GuardInput<'_>) -> String {
     format_code_mode(&itn, input.profile, &[], &[])
 }
 
+/// True when `like` is meaning, not filler: a verb, preposition or comparison, judged by the word
+/// before it (`looks like`, `I like`) or after it (`like a`, `like that`).
 fn is_semantic_like_context(prev: Option<&str>, next: &str) -> bool {
     let prev_semantic = prev.is_some_and(|p| {
         matches!(
@@ -1418,6 +1437,8 @@ fn is_semantic_like_context(prev: Option<&str>, next: &str) -> bool {
     prev_semantic || next_semantic
 }
 
+/// Collapses each immediately repeated 3-word, then 2-word, span to one copy (`we need we need` ->
+/// `we need`), comparing words without edge punctuation. Spans holding a sentinel never collapse.
 fn collapse_multiword_restarts(tokens: Vec<String>) -> Vec<String> {
     let mut current = tokens;
     for span in [3usize, 2] {
@@ -1450,6 +1471,8 @@ fn collapse_multiword_restarts(tokens: Vec<String>) -> Vec<String> {
     current
 }
 
+/// True when `text` opens with `what`/`who`/`where`/`when`/`why`, with `how` not followed by an
+/// exclamation word (`how nice`), or with an inverted auxiliary (`is it`, `can we`, `have you`).
 fn looks_like_question(text: &str) -> bool {
     let words: Vec<String> = text
         .split_whitespace()
@@ -1467,7 +1490,6 @@ fn looks_like_question(text: &str) -> bool {
             !matches!(w.as_str(), "nice" | "great" | "cool" | "awesome" | "funny")
         });
     }
-    // Auxiliary-inverted questions (`is it`, `can we`, `do you`, `have you`, `should we`, ...).
     let is_aux = QUESTION_STARTERS.contains(&first) || first == "have" || first == "has";
     if is_aux {
         return words.get(1).is_some_and(|second| {
@@ -1496,6 +1518,9 @@ fn looks_like_question(text: &str) -> bool {
     false
 }
 
+/// True when `candidate` has at least one backtick pair, every backtick is paired, and each span is
+/// 1..=96 identifier-safe bytes (`[A-Za-z0-9_./:@-]`) grounded in the raw ASR (verbatim or by its
+/// alphanumerics) or equal to an active dictionary canonical.
 fn all_inline_backticks_are_safe_grounded_identifiers(
     candidate: &str,
     raw_lower: &str,
@@ -1585,12 +1610,14 @@ pub fn is_all_filler_utterance(raw: &str) -> bool {
     saw_alpha
 }
 
+/// Lowercases `token` and trims every non-alphanumeric char from both ends.
 fn normalize_word_edge_punct(token: &str) -> String {
     token
         .trim_matches(|c: char| !c.is_alphanumeric())
         .to_ascii_lowercase()
 }
 
+/// Uppercases the first alphabetic char of `text`, skipping any leading punctuation or digits.
 fn capitalize_first_alpha(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut done = false;
@@ -1611,6 +1638,9 @@ fn count_words(text: &str) -> usize {
     text.split_whitespace().count()
 }
 
+/// True when `raw_asr` holds a [`STRONG_REPAIR_MARKERS`] phrase, or a mid-utterance repair cue:
+/// `actually` not used as an adverb (`I actually liked`), `i mean` (`meet tuesday i mean
+/// wednesday`), `wait` not used as a verb (`meet at three wait four`), or a discourse `no`.
 fn has_strong_repair_marker(raw_asr: &str) -> bool {
     let normalized = format!(
         " {} ",
@@ -1645,7 +1675,6 @@ fn has_strong_repair_marker(raw_asr: &str) -> bool {
         let prev_punct_break = raw_tokens[idx - 1].ends_with([',', '.', ';', '-', '—']);
         let tok_punct_break = raw_tokens[idx].ends_with([',', '.', ';', '-', '—']);
 
-        // Mid-utterance "actually" (excluding adverbial uses like "I actually liked").
         if norm_tokens[idx] == "actually"
             && idx + 1 < norm_tokens.len()
             && (prev_punct_break
@@ -1655,13 +1684,11 @@ fn has_strong_repair_marker(raw_asr: &str) -> bool {
             return true;
         }
 
-        // Mid-utterance "i mean" repair ("meet tuesday i mean wednesday").
         if norm_tokens[idx] == "i" && idx + 2 < norm_tokens.len() && norm_tokens[idx + 1] == "mean"
         {
             return true;
         }
 
-        // Mid-utterance "wait" repair ("meet at three wait four", "tuesday, wait, wednesday").
         if norm_tokens[idx] == "wait"
             && idx + 1 < norm_tokens.len()
             && (prev_punct_break
@@ -1671,7 +1698,6 @@ fn has_strong_repair_marker(raw_asr: &str) -> bool {
             return true;
         }
 
-        // Mid-utterance discourse "no" repair ("meet tuesday, no, wednesday", "call bob no alice").
         if is_discourse_no_repair(&raw_tokens, &norm_tokens, idx) {
             return true;
         }
@@ -1679,17 +1705,20 @@ fn has_strong_repair_marker(raw_asr: &str) -> bool {
     false
 }
 
+/// Lowercases `tok`, trims non-alphanumeric edges except apostrophes, and folds `’` to `'`.
 fn normalize_apostrophe_token(tok: &str) -> String {
     tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}')
         .replace('\u{2019}', "'")
         .to_ascii_lowercase()
 }
 
+/// True when the `no` at `idx` is a self-repair cue, not a negation: it sits in a repair bigram
+/// (`wait no`, `no actually`, `no i meant`), or it has a word on each side and either touches a
+/// clause break (`tuesday, no, wednesday`) or follows no [`SEMANTIC_NO_PRECEDING`] word.
 fn is_discourse_no_repair(raw_tokens: &[&str], norm_tokens: &[String], idx: usize) -> bool {
     if norm_tokens.get(idx).map(String::as_str) != Some("no") {
         return false;
     }
-    // Explicit repair bigrams containing "no" (anywhere).
     let prev = idx
         .checked_sub(1)
         .and_then(|p| norm_tokens.get(p))
@@ -1705,7 +1734,6 @@ fn is_discourse_no_repair(raw_tokens: &[&str], norm_tokens: &[String], idx: usiz
     {
         return true;
     }
-    // Mid-utterance repair "no" requires both a preceding clause and a following replacement.
     if idx == 0 || idx + 1 >= norm_tokens.len() {
         return false;
     }
@@ -1717,6 +1745,9 @@ fn is_discourse_no_repair(raw_tokens: &[&str], norm_tokens: &[String], idx: usiz
     !prev.is_some_and(|p| SEMANTIC_NO_PRECEDING.contains(&p))
 }
 
+/// True when two ASCII-alphabetic words of 2+ letters look like forms of one root: a shared prefix
+/// (2+ letters for short words, 3+ for words of 5+) with a short remainder, or a listed irregular
+/// pair (`go`/`went`, `good`/`better`).
 fn shares_grammatical_root(a: &str, b: &str) -> bool {
     if a.len() < 2
         || b.len() < 2
@@ -1733,6 +1764,7 @@ fn shares_grammatical_root(a: &str, b: &str) -> bool {
     {
         return true;
     }
+    /// Irregular forms that share no prefix with their root, matched in either order.
     const IRREGULAR_PAIRS: &[(&str, &str)] = &[
         ("go", "went"),
         ("go", "gone"),
@@ -1768,6 +1800,7 @@ fn shares_grammatical_root(a: &str, b: &str) -> bool {
         .any(|&(x, y)| (a == x && b == y) || (a == y && b == x))
 }
 
+/// Counts the [`NEGATION_TOKENS`] in `text`, leaving out each `no` that is a repair cue.
 fn count_negation_cues(text: &str) -> usize {
     let raw_tokens: Vec<&str> = text.split_whitespace().collect();
     let norm_tokens: Vec<String> = raw_tokens
@@ -1789,6 +1822,7 @@ fn count_negation_cues(text: &str) -> usize {
         .count()
 }
 
+/// Pushes `NegationFlip` when exactly one of `raw_asr` and `candidate` holds a negation cue.
 fn check_negation_polarity(raw_asr: &str, candidate: &str, violations: &mut Vec<GuardViolation>) {
     let raw_negs = count_negation_cues(raw_asr);
     let cand_negs = count_negation_cues(candidate);
@@ -1797,6 +1831,9 @@ fn check_negation_polarity(raw_asr: &str, candidate: &str, violations: &mut Vec<
     }
 }
 
+/// Pushes `NumericDrift` when the candidate holds a 2+ digit number (not all zeros) that is not
+/// in the raw ASR after spoken-number folding, not an adjacent digit pair joined (`four eighteen`
+/// -> `418`), and not in `raw_parts` or `extra_allowed`.
 fn check_numeric_preservation(
     raw_asr: &str,
     candidate: &str,
@@ -1873,6 +1910,8 @@ fn is_zlib_compression_loop(raw_asr: &str, candidate: &str) -> bool {
     raw_ratio < 2.0
 }
 
+/// Returns `bytes`' length over its fast zlib-compressed length, or `None` when `bytes` is empty
+/// or the encoder fails.
 fn zlib_ratio(bytes: &[u8]) -> Option<f64> {
     if bytes.is_empty() {
         return None;
@@ -1888,6 +1927,9 @@ fn zlib_ratio(bytes: &[u8]) -> Option<f64> {
 
 /// Extracts normalized content-word stems with spoken-number ITN folding, contraction
 /// expansion, and optional camelCase splitting for accurate Jaccard lexical grounding.
+///
+/// Drops stopwords and all-zero numbers, maps unit words to their ITN abbreviation (`seconds` ->
+/// `sec`), and with `include_compound_numbers` adds each adjacent digit pair joined (`4 18` -> `418`).
 fn extract_content_stems(
     text: &str,
     split_camel: bool,
@@ -1910,7 +1952,6 @@ fn extract_content_stems(
         {
             continue;
         }
-        // Map common ITN unit abbreviations to shared canonical stem.
         let canonical_unit = match tok.as_str() {
             "millisecond" | "milliseconds" => "ms",
             "second" | "seconds" | "secs" => "sec",
@@ -1926,6 +1967,7 @@ fn extract_content_stems(
     stems
 }
 
+/// Returns each pair of neighbouring all-digit tokens, in order.
 fn adjacent_digit_pairs(tokens: &[String]) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     for win in tokens.windows(2) {
@@ -1940,6 +1982,8 @@ fn adjacent_digit_pairs(tokens: &[String]) -> Vec<(String, String)> {
     pairs
 }
 
+/// Expands common contractions (`don't` -> `do not`) to match how ASR and the LLM may spell them;
+/// other tokens pass through unchanged. Returns the tokens joined by single spaces.
 fn expand_common_contractions(text: &str) -> String {
     let mut out = Vec::new();
     for token in text.split_whitespace() {
@@ -1967,6 +2011,8 @@ fn expand_common_contractions(text: &str) -> String {
     out.join(" ")
 }
 
+/// Splits `text` into lowercased alphanumeric runs; with `split_camel`, also splits at each
+/// lowercase-to-uppercase step (`WhisperContext` -> `whisper`, `context`).
 fn split_grounding_tokens(text: &str, split_camel: bool) -> Vec<String> {
     let mut tokens = Vec::new();
     let chars: Vec<char> = text.chars().collect();
@@ -2010,7 +2056,7 @@ fn fold_spoken_numbers(tokens: &[String]) -> Vec<String> {
             && i + 1 < tokens.len()
             && parse_spoken_number(&tokens[i + 1..i + 2]).is_some()
         {
-            // Skip spoken decimal separator `"point"` between numbers (`"1.0"` splits to `"1"`, `"0"`).
+            // Drops a spoken decimal `point` between numbers, as ITN's `1.0` splits to `1`, `0`.
             i += 1;
         } else {
             out.push(tokens[i].clone());
@@ -2064,6 +2110,7 @@ fn parse_spoken_number(slice: &[String]) -> Option<(u64, usize)> {
     }
 }
 
+/// Returns the digit for each spoken ordinal `first`..=`tenth` in `raw_asr`, in order.
 fn extract_spoken_ordinal_digits(raw_asr: &str) -> Vec<String> {
     let mut digits = Vec::new();
     for tok in split_grounding_tokens(raw_asr, false) {
@@ -2087,6 +2134,7 @@ fn extract_spoken_ordinal_digits(raw_asr: &str) -> Vec<String> {
     digits
 }
 
+/// Returns the value of a number word `zero`..=`nineteen` or a tens word `twenty`..=`ninety`.
 fn small_number_word(word: &str) -> Option<u64> {
     match word {
         "zero" => Some(0),
@@ -2121,6 +2169,8 @@ fn small_number_word(word: &str) -> Option<u64> {
     }
 }
 
+/// Strips the first matching suffix (`ing`, `ies`, `ied`, `ed`, `es`, `ly`, `s`) that leaves 3+
+/// chars. Words of 4 chars or fewer and all-digit words come back unchanged.
 fn simple_stem(word: &str) -> String {
     if word.len() <= 4 || word.chars().all(|c| c.is_ascii_digit()) {
         return word.to_owned();
@@ -2135,6 +2185,8 @@ fn simple_stem(word: &str) -> String {
     word.to_owned()
 }
 
+/// Returns each `https://` or `http://` URL in `lower`, cut at whitespace or a closing delimiter
+/// and stripped of trailing dots. A bare scheme is skipped.
 fn extract_urls(lower: &str) -> Vec<String> {
     let mut urls = Vec::new();
     for scheme in ["https://", "http://"] {
@@ -2157,6 +2209,8 @@ fn extract_urls(lower: &str) -> Vec<String> {
     urls
 }
 
+/// Returns each whitespace-split token of `lower` that, once trimmed of brackets, quotes and
+/// punctuation, is `local@domain` with a dotted domain and email-safe bytes.
 fn extract_emails(lower: &str) -> Vec<String> {
     let mut emails = Vec::new();
     for token in lower.split_whitespace() {
@@ -2218,7 +2272,10 @@ fn extract_quoted_payload_tokens(surface: &str) -> Vec<String> {
     payloads
 }
 
-/// Computes the maximum consecutive repetition count of any n-gram with `n >= 3` words.
+/// Computes the maximum consecutive repetition count of any n-gram of 3 to
+/// [`MAX_LOOP_NGRAM_WORDS`] words (and at most half the text), ignoring edge punctuation.
+///
+/// Returns 1 under 6 words. A run of 6+ identical words counts as at least 3.
 fn max_consecutive_trigram_repeats(text: &str) -> usize {
     let words: Vec<String> = text
         .split_whitespace()
@@ -2249,7 +2306,6 @@ fn max_consecutive_trigram_repeats(text: &str) -> usize {
         }
     }
 
-    // Also guard degenerate single-word spam loops (e.g., same word repeated >= 6 times in a row).
     let mut streak = 1usize;
     for pair in words.windows(2) {
         if pair[0] == pair[1] {
@@ -2265,6 +2321,7 @@ fn max_consecutive_trigram_repeats(text: &str) -> usize {
     max_repeats
 }
 
+/// Appends `violation` unless `list` already holds it, keeping first-seen order.
 fn push_unique(list: &mut Vec<GuardViolation>, violation: GuardViolation) {
     if !list.contains(&violation) {
         list.push(violation);
