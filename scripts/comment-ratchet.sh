@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-CEILING=630
+CEILING=595
 FILES=(
   crates/owo-audio/src/meter.rs
   crates/owo-audio/src/pipeline.rs
@@ -55,6 +55,8 @@ FILES=(
   crates/owo-macos/src/metal_waveform.rs
   crates/owo-macos/Cargo.toml
   crates/owo-llm/src/lib.rs
+  crates/owo-llm/src/error.rs
+  crates/owo-llm/Cargo.toml
   scripts/comment-ratchet.sh
   crates/owo-macos/src/theme.rs
   crates/owo-macos/tests/macos_tests.rs
