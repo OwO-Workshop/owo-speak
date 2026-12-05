@@ -418,7 +418,8 @@ fn silence_only_session_emits_zero_output_without_invoking_backend() -> AsrResul
 }
 
 /// Wall-clock gate on shared CI runners flakes on scheduler noise (#113); the deterministic
-/// twin is `session::tests` in `src/session.rs`. Run this one on an Apple Silicon Mac with
+/// twin is `session::tests::cancel_never_transcribes_clauses_queued_behind_the_in_flight_one`.
+/// Run this one on an Apple Silicon Mac with
 /// `cargo test -p owo-asr --test progressive_session_tests -- --ignored`.
 #[test]
 #[ignore = "wall-clock perf gate; run locally on Apple Silicon with -- --ignored"]
