@@ -1998,11 +1998,19 @@ where
 }
 
 /// `asr_backend` / `cleanup_backend` checks for an already-known backend status.
+///
+/// A fallback is `warn`; an active backend of `unavailable` is `fail`, since nothing opened and
+/// dictation can't run.
 fn live_backend_checks(live: &DoctorBackendStatus) -> [DoctorCheck; 2] {
     let check = |name: &str, active: &str, reason: &Option<String>, extra: String| match reason {
         Some(reason) => DoctorCheck {
             name: name.to_owned(),
-            status: "warn".to_owned(),
+            status: if active == "unavailable" {
+                "fail"
+            } else {
+                "warn"
+            }
+            .to_owned(),
             detail: format!("FALLBACK active={active} ({reason})"),
         },
         None => DoctorCheck {
