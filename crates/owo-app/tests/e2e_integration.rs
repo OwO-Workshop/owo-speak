@@ -2729,3 +2729,176 @@ fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
     assert_eq!(coord.menu_state().notice, None);
     Ok(())
 }
+
+/// While a dictation or meeting runs, neither the 2 s tick nor a dead-tap health check asks for
+/// a tap re-arm, since the re-arm can swap the hotkey mid-session (#184). Once idle, the tick
+/// asks again.
+#[test]
+fn tap_retry_waits_until_the_session_ends() -> TestResult {
+    use owo_app::{DesktopCommand, LiveDesktopCoordinator, WorkerEvent};
+    use owo_macos::{
+        AccessibilityStatus, FnConflictStatus, HotkeyConfig, MenuBarAction, MenuBarPaths,
+        TriggerKey,
+    };
+
+    let paths = MenuBarPaths {
+        transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
+        snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
+        dictionary_path: PathBuf::from("/nonexistent/dictionary.toml"),
+        control_socket_path: PathBuf::from("/nonexistent/control.sock"),
+    };
+    let cfg = UiHostConfig {
+        hotkey: HotkeyConfig {
+            trigger: TriggerKey::Fn,
+            ..HotkeyConfig::default()
+        },
+        ..UiHostConfig::default()
+    };
+    let mut coord =
+        LiveDesktopCoordinator::new(&cfg, paths, false, AccessibilityStatus::NotTrusted)?;
+    coord.apply_armed_trigger(TriggerKey::Fn, false, AccessibilityStatus::NotTrusted, true)?;
+    assert_eq!(coord.trigger_key(), TriggerKey::CommandO);
+
+    let _ = coord.on_menu_action(MenuBarAction::StartDictation, 1_000_000_000);
+    assert!(coord.menu_state().dictation.is_active());
+    let cmds = coord.on_tick(5_000_000_000);
+    assert!(
+        !cmds.contains(&DesktopCommand::RetryEventTap),
+        "re-arm mid-dictation: {cmds:?}"
+    );
+    let _ = coord.on_menu_action(MenuBarAction::StopDictation, 5_100_000_000);
+    let _ = coord.on_worker_event(WorkerEvent::DictationEmpty { session_id: 1 }, 5_150_000_000);
+    assert!(!coord.menu_state().dictation.is_active());
+    let _ = coord.on_menu_action(MenuBarAction::StartMeeting, 5_200_000_000);
+    let cmds = coord.on_tick(9_000_000_000);
+    assert!(
+        !cmds.contains(&DesktopCommand::RetryEventTap),
+        "re-arm mid-meeting: {cmds:?}"
+    );
+
+    coord.apply_armed_trigger(TriggerKey::Fn, true, AccessibilityStatus::Trusted, false)?;
+    let cmds = coord.on_tap_health_check(
+        false,
+        AccessibilityStatus::Trusted,
+        FnConflictStatus::None,
+        true,
+    );
+    assert!(
+        !cmds.contains(&DesktopCommand::RetryEventTap),
+        "re-arm on tap death mid-meeting: {cmds:?}"
+    );
+    assert!(!coord.is_tap_armed());
+
+    let _ = coord.on_menu_action(MenuBarAction::StopMeeting, 9_500_000_000);
+    let cmds = coord.on_tick(13_000_000_000);
+    assert!(cmds.contains(&DesktopCommand::RetryEventTap), "{cmds:?}");
+    Ok(())
+}
+
+/// A tap that dies with Accessibility still granted (sleep) names the dead tap, not a missing
+/// Accessibility grant, in both the "No hotkey armed" and the Cmd+O fallback notice (#184).
+#[test]
+fn dead_tap_notice_names_the_tap_not_accessibility() -> TestResult {
+    use owo_app::LiveDesktopCoordinator;
+    use owo_macos::{
+        AccessibilityStatus, FnConflictStatus, HotkeyConfig, MenuBarPaths, TriggerKey,
+    };
+
+    let paths = MenuBarPaths {
+        transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
+        snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
+        dictionary_path: PathBuf::from("/nonexistent/dictionary.toml"),
+        control_socket_path: PathBuf::from("/nonexistent/control.sock"),
+    };
+    let cfg = UiHostConfig {
+        hotkey: HotkeyConfig {
+            trigger: TriggerKey::Fn,
+            ..HotkeyConfig::default()
+        },
+        ..UiHostConfig::default()
+    };
+    let mut coord = LiveDesktopCoordinator::new(&cfg, paths, true, AccessibilityStatus::Trusted)?;
+    coord.apply_armed_trigger(TriggerKey::Fn, true, AccessibilityStatus::Trusted, false)?;
+
+    let _ = coord.on_tap_health_check(
+        false,
+        AccessibilityStatus::Trusted,
+        FnConflictStatus::None,
+        false,
+    );
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("No hotkey armed") && notice.contains("event tap is down"),
+        "{notice:?}"
+    );
+    assert!(!notice.contains("needs Accessibility"), "{notice:?}");
+
+    coord.apply_armed_trigger(
+        TriggerKey::Fn,
+        false,
+        AccessibilityStatus::TapUnavailable,
+        true,
+    )?;
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("event tap is down") && notice.contains("Cmd+O"),
+        "{notice:?}"
+    );
+    assert!(!notice.contains("needs Accessibility"), "{notice:?}");
+
+    coord.apply_armed_trigger(TriggerKey::Fn, false, AccessibilityStatus::NotTrusted, true)?;
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(notice.contains("needs Accessibility"), "{notice:?}");
+
+    let _ = coord.set_tap_status(false, AccessibilityStatus::TapUnavailable);
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("event tap is down"),
+        "a status-only change must refresh the notice: {notice:?}"
+    );
+    Ok(())
+}
+
+/// Spawns `bin` with `args` and `HOME=root`, its stdout or stderr (per `close_stdout`) wired to a
+/// pipe whose reader is already closed, and returns the exit status and the other stream.
+fn run_with_closed_pipe(
+    bin: &str,
+    args: &[&str],
+    root: &Path,
+    close_stdout: bool,
+) -> Result<(std::process::ExitStatus, String), Box<dyn std::error::Error>> {
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args).env("HOME", root);
+    if close_stdout {
+        cmd.stdout(writer).stderr(std::process::Stdio::piped());
+    } else {
+        cmd.stderr(writer).stdout(std::process::Stdio::piped());
+    }
+    let out = cmd.output()?;
+    let other = if close_stdout { out.stderr } else { out.stdout };
+    Ok((out.status, String::from_utf8_lossy(&other).into_owned()))
+}
+
+/// Both binaries keep their own exit status when stderr (and, for `owo-ui`, stdout) is a pipe
+/// with no reader, where `eprintln!` / `println!` would panic with exit 101 (#184).
+#[test]
+fn binaries_survive_closed_stderr_and_stdout() -> TestResult {
+    let root = fresh_test_root("closed-stderr")?;
+    let speak = env!("CARGO_BIN_EXE_owo-speak");
+    let ui = env!("CARGO_BIN_EXE_owo-ui");
+
+    let (status, _) = run_with_closed_pipe(speak, &["--no-such-flag"], &root, false)?;
+    assert_eq!(status.code(), Some(2), "owo-speak bad args: {status:?}");
+
+    let (status, _) = run_with_closed_pipe(ui, &["--bench-dictation"], &root, false)?;
+    assert_eq!(status.code(), Some(1), "owo-ui usage: {status:?}");
+
+    let (status, stderr) = run_with_closed_pipe(ui, &["--smoke-check"], &root, true)?;
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(status.success(), "owo-ui smoke-check: {status:?} {stderr}");
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}

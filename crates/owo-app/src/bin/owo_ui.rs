@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use owo_app::commands::AppPaths;
 use owo_app::live_app::{bench_dictation_wav, load_speak_config_or_default, run_live_desktop_app};
 use owo_app::ui_host::{UiHostConfig, UiHostController};
+use owo_app::{eprintln, write_stdout};
 use owo_core::{SpeakConfig, disable_core_dumps};
 
 /// Builds the host config from `speak.toml`, using defaults (logged) when the paths or file
@@ -47,8 +48,8 @@ fn main() -> ExitCode {
             }
         };
         let report = controller.smoke_report();
-        println!(
-            "{{\"binary\":\"owo-ui\",\"core_dumps_disabled\":{},\"shmem_ring_bytes\":{},\"status_title\":\"{}\",\"menu_items\":{},\"hud_state\":\"{}\"}}",
+        let line = format!(
+            "{{\"binary\":\"owo-ui\",\"core_dumps_disabled\":{},\"shmem_ring_bytes\":{},\"status_title\":\"{}\",\"menu_items\":{},\"hud_state\":\"{}\"}}\n",
             report.core_dumps_disabled,
             report.shmem_ring_bytes,
             report.status_title,
@@ -56,7 +57,7 @@ fn main() -> ExitCode {
             report.hud_initial_state
         );
         controller.stop_audio_session();
-        return ExitCode::SUCCESS;
+        return write_stdout(&line, ExitCode::SUCCESS);
     }
 
     if let Some(idx) = args.iter().position(|arg| arg == "--bench-dictation") {
@@ -73,10 +74,7 @@ fn main() -> ExitCode {
             }
         };
         return match bench_dictation_wav(std::path::Path::new(wav), runs) {
-            Ok(report) => {
-                println!("{report}");
-                ExitCode::SUCCESS
-            }
+            Ok(report) => write_stdout(&format!("{report}\n"), ExitCode::SUCCESS),
             Err(err) => {
                 eprintln!("owo-ui --bench-dictation failed: {err}");
                 ExitCode::FAILURE
