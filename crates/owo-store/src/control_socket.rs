@@ -1343,19 +1343,23 @@ fn remove_socket_file_best_effort(socket_path: &Path) {
     }
 }
 
-/// Serves each accepted connection until `stop` is set, passing every failure to `report`.
+/// Serves each accepted connection until `stop` is set, passing failures to `report`.
+///
+/// A run of back-to-back accept errors is reported once, with a backoff after each.
 fn run_accept_loop(
     incoming: impl IntoIterator<Item = std::io::Result<UnixStream>>,
     stop: &AtomicBool,
     mut serve: impl FnMut(UnixStream) -> StoreResult<()>,
     mut report: impl FnMut(String),
 ) {
+    let mut accept_failing = false;
     for incoming in incoming {
         if stop.load(Ordering::Acquire) {
             break;
         }
         match incoming {
             Ok(stream) => {
+                accept_failing = false;
                 if let Err(err) = serve(stream) {
                     report(format!("control socket connection failed: {err}"));
                 }
@@ -1365,7 +1369,10 @@ fn run_accept_loop(
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                report(format!("control socket accept failed: {err}"));
+                if !accept_failing {
+                    report(format!("control socket accept failed: {err}"));
+                }
+                accept_failing = true;
                 thread::sleep(ACCEPT_ERROR_BACKOFF);
             }
         }
@@ -1818,11 +1825,12 @@ mod tests {
     }
 
     #[test]
-    fn accept_errors_are_reported_and_the_loop_keeps_serving()
+    fn accept_error_runs_are_reported_once_and_the_loop_keeps_serving()
     -> Result<(), Box<dyn std::error::Error>> {
         let (served_stream, _peer) = UnixStream::pair()?;
         let incoming = vec![
             Err(std::io::Error::other("injected accept failure")),
+            Err(std::io::Error::other("repeat of the same failure")),
             Err(std::io::Error::from(ErrorKind::Interrupted)),
             Ok(served_stream),
         ];
