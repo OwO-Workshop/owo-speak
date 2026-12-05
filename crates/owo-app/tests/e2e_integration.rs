@@ -2538,11 +2538,9 @@ fn e2e_cli_ui_export_and_mcp_arg_parsing() -> TestResult {
     Ok(())
 }
 
-/// With Accessibility missing, the Fn trigger falls back to Cmd+O with a notice, and a later
-/// worker error shows beside that notice instead of replacing it. A re-arm then applies the
-/// `speak.toml` trigger (Right Option), arms the tap and clears the notice. When nothing can be
-/// armed, the notice says "No hotkey armed", plus that the Cmd+O fallback failed when Fn was the
-/// wanted trigger, until the tap comes up.
+/// A tap that dies at runtime with no Carbon Cmd+O shows "No hotkey armed" and asks for a re-arm.
+/// The Cmd+O fallback that a failed re-arm registers replaces that notice, and a re-armed tap
+/// clears it. A dead tap while Carbon still holds a desired Cmd+O shows no notice.
 #[test]
 fn tap_death_falls_back_to_cmd_o_or_shows_no_hotkey_notice()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -2619,6 +2617,8 @@ fn tap_death_falls_back_to_cmd_o_or_shows_no_hotkey_notice()
     Ok(())
 }
 
+/// `owo-speak eval --json` whose stdout reader is already closed exits successfully, without the
+/// `print!` broken-pipe panic.
 #[test]
 fn cli_exits_quietly_when_stdout_reader_is_closed() -> TestResult {
     let root = fresh_test_root("closed-stdout")?;
@@ -2644,6 +2644,11 @@ fn cli_exits_quietly_when_stdout_reader_is_closed() -> TestResult {
     Ok(())
 }
 
+/// With Accessibility missing, the Fn trigger falls back to Cmd+O with a notice, and a later
+/// worker error shows beside that notice instead of replacing it. A re-arm then applies the
+/// `speak.toml` trigger (Right Option), arms the tap and clears the notice. When nothing can be
+/// armed, the notice says "No hotkey armed", plus that the Cmd+O fallback failed when Fn was the
+/// wanted trigger, until the tap comes up.
 #[test]
 fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
 -> Result<(), Box<dyn std::error::Error>> {
