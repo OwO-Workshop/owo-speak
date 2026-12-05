@@ -1249,6 +1249,150 @@ fn guard_and_prompt_hardening_speak_19_regression_suite() -> TestResult {
             .contains(&GuardViolation::NumericDrift)
     );
 
+    let numeric_drift = |raw: &str, candidate: &str| {
+        let input = GuardInput {
+            raw_asr_sanitized: raw,
+            post_sentinel_asr: raw,
+            ..hello_input
+        };
+        verify_and_clean(
+            &input,
+            &format!("<cleaned>{candidate}</cleaned>"),
+            GuardConfig::default(),
+        )
+        .violations()
+        .contains(&GuardViolation::NumericDrift)
+    };
+    let eight_fifty = "it was eight fifty for five items";
+    assert!(numeric_drift(eight_fifty, "It was 8.5 for 5 items."));
+    for good in ["$8.50", "8:50", "$850"] {
+        assert!(
+            !numeric_drift(eight_fifty, &format!("It was {good} for 5 items.")),
+            "{good} should ground in `eight fifty`"
+        );
+    }
+    for (raw, good) in [
+        ("send forty two dollars and fifty cents", "Send $42.50."),
+        (
+            "it took about two and a half hours",
+            "It took about 2.5 hours.",
+        ),
+        ("lets meet at ten oh five", "Let's meet at 10:05."),
+        ("the build code is zero five", "The build code is 05."),
+        ("call five five five zero one nine nine", "Call 555-0199."),
+        (
+            "the invoice is one hundred and fifty dollars",
+            "The invoice is $150.",
+        ),
+        (
+            "we raised two point five million dollars",
+            "We raised $2.5 million.",
+        ),
+        (
+            "the total is one thousand two hundred fifty dollars",
+            "The total is $1,250.",
+        ),
+        ("it costs fifty cents", "It costs $0.50."),
+        (
+            "between one hundred and two hundred dollars",
+            "Between $100 and $200.",
+        ),
+        (
+            "it cost one hundred. and fifty people came",
+            "It cost 100. And 50 people came.",
+        ),
+        ("use sixteen by nine", "Use 16:9."),
+        (
+            "card four one one one one one one one one one one one one one one one",
+            "Card 4111111111111111.",
+        ),
+    ] {
+        assert!(!numeric_drift(raw, good), "{good} should ground in `{raw}`");
+    }
+    for (raw, bad) in [
+        ("items five and six", "Items 56."),
+        ("four and twenty blackbirds", "420 blackbirds."),
+    ] {
+        assert!(numeric_drift(raw, bad), "{bad} should drift from `{raw}`");
+    }
+
+    let phone_raw = "call support at five five five zero one nine nine between nine am and five pm";
+    let phone_ok = verify_and_clean(
+        &GuardInput {
+            raw_asr_sanitized: phone_raw,
+            post_sentinel_asr: phone_raw,
+            ..hello_input
+        },
+        "<cleaned>Call support at 555-0199 between 9:00 AM and 5:00 PM.</cleaned>",
+        GuardConfig::default(),
+    );
+    assert!(
+        phone_ok.violations().is_empty(),
+        "{:?}",
+        phone_ok.violations()
+    );
+
+    let python = owo_dictation::RetrievedCandidate {
+        canonical: "Python 3.12".to_owned(),
+        category: PhoneticCategory::PersonalVocab,
+        score: 0.95,
+        matched_ngram: "python".to_owned(),
+        case_sensitive: true,
+    };
+    let python_input = GuardInput {
+        raw_asr_sanitized: "upgrade to the new python",
+        post_sentinel_asr: "upgrade to the new python",
+        active_candidates: &[python],
+        ..hello_input
+    };
+    assert!(
+        !verify_and_clean(
+            &python_input,
+            "<cleaned>Upgrade to the new Python 3.12.</cleaned>",
+            GuardConfig::default(),
+        )
+        .violations()
+        .contains(&GuardViolation::NumericDrift)
+    );
+
+    let year_input = GuardInput {
+        raw_asr_sanitized: "due april fifteenth twenty twenty six",
+        post_sentinel_asr: "due april fifteenth twenty twenty six",
+        ..hello_input
+    };
+    let year_fallback = verify_and_clean(
+        &year_input,
+        "<cleaned>Sure! Here is your text.</cleaned>",
+        GuardConfig::default(),
+    );
+    assert!(!year_fallback.violations().is_empty());
+    assert_eq!(year_fallback.as_str(), "Due April 15, 2026");
+    let date_input = GuardInput {
+        raw_asr_sanitized: "the code is six dash zero six dash zero one",
+        post_sentinel_asr: "the code is six dash zero six dash zero one",
+        ..hello_input
+    };
+    let date_fallback = verify_and_clean(
+        &date_input,
+        "<cleaned>Sure! Here is your text.</cleaned>",
+        GuardConfig::default(),
+    );
+    assert_eq!(
+        date_fallback.as_str(),
+        "The code is six dash zero six dash zero one"
+    );
+    let phone_input = GuardInput {
+        raw_asr_sanitized: "call five five five oh oh one two",
+        post_sentinel_asr: "call five five five oh oh one two",
+        ..hello_input
+    };
+    let phone_fallback = verify_and_clean(
+        &phone_input,
+        "<cleaned>Sure! Here is your text.</cleaned>",
+        GuardConfig::default(),
+    );
+    assert_eq!(phone_fallback.as_str(), "Call five five five oh oh one two");
+
     let weak_repair = GuardInput {
         raw_asr_sanitized: "actually I think we should ship the whole feature tomorrow morning",
         post_sentinel_asr: "actually I think we should ship the whole feature tomorrow morning",

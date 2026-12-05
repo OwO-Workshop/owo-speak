@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use owo_dictation::{
     RetrievedCandidate, apply_high_confidence_phonetic_substitutions, double_metaphone,
-    jaro_winkler,
+    is_spoken_number_word, jaro_winkler,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -800,7 +800,8 @@ fn collapse_stutters(tokens: &[String]) -> Vec<String> {
         {
             let prev_key = normalize_word_key(prev);
             let cur_key = normalize_word_key(token);
-            if !cur_key.is_empty() && prev_key == cur_key {
+            // Repeated number words are digits (`twenty twenty six`), not stutters.
+            if !cur_key.is_empty() && prev_key == cur_key && !is_spoken_number_word(&cur_key) {
                 continue;
             }
             if !prev.ends_with(['.', '?', '!', ',', ';', ':'])
@@ -829,7 +830,11 @@ fn collapse_stutters(tokens: &[String]) -> Vec<String> {
                     .iter()
                     .map(|t| normalize_word_key(t))
                     .collect();
-                if left == right && left.iter().all(|w| !w.is_empty()) {
+                if left == right
+                    && left
+                        .iter()
+                        .all(|w| !w.is_empty() && !is_spoken_number_word(w))
+                {
                     out.extend_from_slice(&current[i..i + span]);
                     i += span * 2;
                     continue;
@@ -901,9 +906,18 @@ fn apply_basic_itn_and_contractions(tokens: &[String]) -> Vec<String> {
         }
 
         let key = normalize_word_key(tok);
+        // Half of a spoken compound (`four` in `at four thirty`) stays a word: its value is
+        // ambiguous (4:30, 430, 34).
+        let in_compound = out.last().is_some_and(|p| {
+            trailing_punctuation(p).is_empty() && is_spoken_number_word(&normalize_word_key(p))
+        }) || (trailing_punctuation(tok).is_empty()
+            && tokens
+                .get(i + 1)
+                .is_some_and(|n| is_spoken_number_word(&normalize_word_key(n))));
 
         // Spoken time normalization: "three pm" -> "3 pm", "nine am" -> "9 am"
-        if let Some(num) = parse_small_number(&key)
+        if !in_compound
+            && let Some(num) = parse_small_number(&key)
             && i + 1 < tokens.len()
         {
             let next_key = normalize_word_key(&tokens[i + 1]);
@@ -926,7 +940,8 @@ fn apply_basic_itn_and_contractions(tokens: &[String]) -> Vec<String> {
         }
 
         // Preposition-led spoken number: "at three" -> "at 3"
-        if let Some(num) = parse_small_number(&key)
+        if !in_compound
+            && let Some(num) = parse_small_number(&key)
             && out
                 .last()
                 .map(|p| normalize_word_key(p))

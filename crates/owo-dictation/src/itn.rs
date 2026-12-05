@@ -2,9 +2,10 @@
 //!
 //! Tier A (`normalize_itn_pre_llm`) runs deterministically before LLM cleanup (and inside the
 //! deterministic offline path) for unambiguous spoken forms: currency, percentages, clock times,
-//! decimals/semver, calendar dates, and spoken URLs/emails. Tier B (`apply_spoken_punctuation`)
-//! converts explicit spoken punctuation cues while skipping article-preceded literal mentions
-//! (e.g. `"add a comma"`). All `«SNIP_N»` sentinel tokens are preserved verbatim.
+//! decimals/semver, calendar and ISO dates, and spoken URLs/emails. Tier B
+//! (`apply_spoken_punctuation`) converts explicit spoken punctuation cues while skipping
+//! article-preceded literal mentions (e.g. `"add a comma"`). All `«SNIP_N»` sentinel tokens are
+//! preserved verbatim.
 
 /// Month names mapped to canonical capitalized display spelling.
 const MONTHS: &[(&str, &str)] = &[
@@ -82,12 +83,13 @@ pub fn apply_spoken_punctuation(text: &str) -> String {
     lines.join("\n")
 }
 
-/// Runs Tier-A ITN over one line: at each token, tries URL, email, date, currency, percent,
-/// clock time, decimal/semver, then issue reference, in that order, and keeps the first match.
+/// Runs Tier-A ITN over one line: at each token, tries URL, email, date, ISO date, currency,
+/// percent, clock time, decimal/semver, then issue reference, in that order, and keeps the first
+/// match.
 ///
 /// Tokens are re-joined with single spaces. Sentinels pass through untouched. Currency, percent,
-/// clock and decimal rewrites are skipped right after a leftover number word, so half of a
-/// split spoken number never gets rewritten.
+/// clock and decimal rewrites are skipped right after a leftover number word, so half of a split
+/// spoken number never gets rewritten.
 fn normalize_line_itn(line: &str) -> String {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.is_empty() {
@@ -124,6 +126,12 @@ fn normalize_line_itn(line: &str) -> String {
         }
 
         if let Some((date, consumed)) = try_parse_spoken_date(&tokens[i..]) {
+            out.push(date);
+            i += consumed;
+            continue;
+        }
+
+        if let Some((date, consumed)) = try_parse_iso_date(&tokens[i..]) {
             out.push(date);
             i += consumed;
             continue;
@@ -565,6 +573,46 @@ fn try_parse_spoken_date(tokens: &[&str]) -> Option<(String, usize)> {
     Some((format!("{month_name} {day}{day_punct}"), consumed))
 }
 
+/// Parses a spoken ISO date at the start of `tokens`: `twenty twenty six dash zero six dash zero
+/// one` -> `2026-06-01`.
+///
+/// Month and day must be 1..=12 and 1..=31; a single digit may lead with `zero` or `oh`. Only
+/// the last word may carry sentence punctuation. Returns the date (that punctuation kept) and the
+/// tokens consumed, or `None`.
+fn try_parse_iso_date(tokens: &[&str]) -> Option<(String, usize)> {
+    let (year, mut idx, year_punct) = parse_spoken_year(tokens)?;
+    if !year_punct.is_empty() {
+        return None;
+    }
+    let mut parts = [0u64; 2];
+    for (part, max) in parts.iter_mut().zip([12, 31]) {
+        let dash = tokens.get(idx)?;
+        if clean_alpha_key(dash) != "dash" || !trailing_sentence_punct(dash).is_empty() {
+            return None;
+        }
+        idx += 1;
+        let zero_led = matches!(clean_alpha_key(tokens.get(idx)?).as_str(), "zero" | "oh");
+        if zero_led {
+            idx += 1;
+        }
+        let (val, consumed) = parse_cardinal_number(tokens.get(idx..)?)?;
+        if !(1..=max).contains(&val) || (zero_led && val > 9) {
+            return None;
+        }
+        *part = val;
+        idx += consumed;
+    }
+    let (last, inner) = tokens[..idx].split_last()?;
+    if inner.iter().any(|t| !trailing_sentence_punct(t).is_empty()) {
+        return None;
+    }
+    let punct = trailing_sentence_punct(last);
+    Some((
+        format!("{year}-{:02}-{:02}{punct}", parts[0], parts[1]),
+        idx,
+    ))
+}
+
 /// Parses spoken money at the start of `tokens`: `two point five million dollars` -> `$2.5
 /// million`, `three dollars and fifty cents` -> `$3.50`, `five dollars` -> `$5`, `fifty cents`
 /// -> `$0.50`.
@@ -640,7 +688,7 @@ fn try_parse_percentage(tokens: &[&str]) -> Option<(String, usize)> {
 }
 
 /// Parses a spoken clock time at the start of `tokens`: `nine o'clock` -> `9:00`, `ten oh five
-/// pm` -> `10:05 PM`, `three thirty pm` -> `3:30 PM`.
+/// pm` (or `ten zero five pm`) -> `10:05 PM`, `three thirty pm` -> `3:30 PM`.
 ///
 /// The hour must be 1..=12, and every form but `o'clock` needs an AM/PM word. Returns the time
 /// and the tokens consumed, or `None`.
@@ -663,7 +711,7 @@ fn try_parse_clock_time(tokens: &[&str]) -> Option<(String, usize)> {
 
     let mut minutes: Option<u64> = None;
     if idx < tokens.len() {
-        if clean_alpha_key(tokens[idx]) == "oh"
+        if matches!(clean_alpha_key(tokens[idx]).as_str(), "oh" | "zero")
             && let Some(m_tok) = tokens.get(idx + 1)
             && let Some(m_val) = small_cardinal(clean_alpha_key(m_tok).as_str())
             && (1..=9).contains(&m_val)
@@ -828,28 +876,41 @@ fn parse_single_numeric_component(tokens: &[&str]) -> Option<(String, usize)> {
 /// Reads a spoken cardinal at the start of `tokens`: `one thousand two hundred fifty` -> 1250.
 ///
 /// Stops at the first word that can't extend the number (see [`extends_spoken_number`]), so
-/// `four fifty` reads as 4 with one token consumed. Returns the value and the tokens consumed,
-/// or `None` when no number word leads or the value overflows `u64`.
+/// `four fifty` reads as 4 with one token consumed, and `zero` never grows (`zero five` is 0).
+/// `and` joins only right after `hundred`/`thousand` (see [`joins_after_scale`]), and a scale word
+/// never multiplies a number already past it (`one hundred and two hundred` stops). Returns the
+/// value and the tokens consumed, or `None` when no number word leads or the value overflows
+/// `u64`.
 fn parse_cardinal_number(tokens: &[&str]) -> Option<(u64, usize)> {
     let mut total: u64 = 0;
     let mut current: u64 = 0;
     let mut consumed = 0usize;
 
-    for tok in tokens {
+    for (i, tok) in tokens.iter().enumerate() {
         let key = clean_alpha_key(tok);
         if let Some(val) = small_cardinal(&key) {
-            if consumed > 0 && !extends_spoken_number(current, val) {
+            if consumed > 0
+                && ((total == 0 && current == 0) || !extends_spoken_number(current, val))
+            {
                 break;
             }
             current = current.checked_add(val)?;
             consumed += 1;
-        } else if key == "hundred" && consumed > 0 {
-            let base = if current == 0 { 1 } else { current };
-            current = base.checked_mul(100)?;
+        } else if key == "and"
+            && consumed > 0
+            && trailing_sentence_punct(tok).is_empty()
+            && joins_after_scale(
+                tokens[i - 1],
+                tokens.get(i + 1).copied(),
+                tokens.get(i + 2).copied(),
+            )
+        {
             consumed += 1;
-        } else if key == "thousand" && consumed > 0 {
-            let base = if current == 0 { 1 } else { current };
-            total = total.checked_add(base.checked_mul(1_000)?)?;
+        } else if key == "hundred" && consumed > 0 && (1..100).contains(&current) {
+            current = current.checked_mul(100)?;
+            consumed += 1;
+        } else if key == "thousand" && consumed > 0 && current > 0 && total == 0 {
+            total = current.checked_mul(1_000)?;
             current = 0;
             consumed += 1;
         } else {
@@ -871,6 +932,28 @@ fn parse_cardinal_number(tokens: &[&str]) -> Option<(u64, usize)> {
 pub(crate) fn extends_spoken_number(current: u64, val: u64) -> bool {
     let rem = current % 100;
     rem == 0 || (rem >= 20 && rem.is_multiple_of(10) && val < 10)
+}
+
+/// Whether an `and` between `prev` and `next` continues a spoken number: `one hundred and fifty`.
+///
+/// Only after `hundred`/`thousand` with no sentence punctuation, and only before a nonzero
+/// number word that `after` doesn't scale, so `one hundred and dollars` stops at `hundred` and
+/// `one hundred and two hundred` reads as two numbers.
+pub(crate) fn joins_after_scale(prev: &str, next: Option<&str>, after: Option<&str>) -> bool {
+    let scales = |t: &str| matches!(clean_alpha_key(t).as_str(), "hundred" | "thousand");
+    trailing_sentence_punct(prev).is_empty()
+        && scales(prev)
+        && next.is_some_and(|n| small_cardinal(&clean_alpha_key(n)).is_some_and(|v| v > 0))
+        && !after.is_some_and(|a| scales(a) || clean_alpha_key(a) == "million")
+}
+
+/// Whether lowercased `word` is number data: a spoken number word (`zero` through `ninety`,
+/// `oh`) or a digit token.
+#[must_use]
+pub fn is_spoken_number_word(word: &str) -> bool {
+    small_cardinal(word).is_some()
+        || word == "oh"
+        || (!word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether `tok` is a spoken or digit number word with no sentence punctuation after it.
@@ -1187,8 +1270,8 @@ mod tests {
         assert_eq!(normalize_itn_pre_llm("at one oh one pm"), "at 1:01 PM");
         // Leftovers of a split number never start a new rewrite mid-number.
         assert_eq!(
-            normalize_itn_pre_llm("one hundred and fifty dollars"),
-            "one hundred and fifty dollars"
+            normalize_itn_pre_llm("four hundred and four fifty dollars"),
+            "four hundred and four fifty dollars"
         );
         assert_eq!(normalize_itn_pre_llm("4 fifty dollars"), "4 fifty dollars");
         assert_eq!(
@@ -1200,6 +1283,69 @@ mod tests {
             "close hash four fifty"
         );
         assert_eq!(normalize_itn_pre_llm("and five dollars"), "and $5");
+    }
+
+    #[test]
+    fn hundred_and_joins_and_zero_never_leads_a_number() {
+        assert_eq!(
+            normalize_itn_pre_llm("one hundred and fifty dollars"),
+            "$150"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("three hundred and five dollars"),
+            "$305"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("two thousand and twenty six dollars"),
+            "$2026"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("one hundred and dollars"),
+            "one hundred and dollars"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("zero five dollars"),
+            "zero five dollars"
+        );
+        assert_eq!(normalize_itn_pre_llm("zero dollars"), "$0");
+        assert_eq!(normalize_itn_pre_llm("zero point five percent"), "0.5%");
+        assert_eq!(normalize_itn_pre_llm("at ten zero five pm"), "at 10:05 PM");
+        assert_eq!(
+            normalize_itn_pre_llm("before twenty twenty six dash zero six dash zero one."),
+            "before 2026-06-01."
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("twenty twenty six dash twelve dash thirty one"),
+            "2026-12-31"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("twenty twenty six dash thirteen dash one"),
+            "twenty twenty six dash thirteen dash one"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("twenty twenty six dash zero twelve dash one"),
+            "twenty twenty six dash zero twelve dash one"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("twenty twenty six dash zero six dash twenty. five came"),
+            "twenty twenty six dash zero six dash twenty. five came"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("between one hundred and two hundred dollars"),
+            "between one hundred and two hundred dollars"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("one thousand and two thousand dollars"),
+            "one thousand and two thousand dollars"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("zero hundred dollars"),
+            "zero hundred dollars"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("one hundred and. fifty dollars"),
+            "one hundred and. fifty dollars"
+        );
     }
 
     #[test]

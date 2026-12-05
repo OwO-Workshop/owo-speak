@@ -48,7 +48,7 @@ pub use guard::{
     GuardConfig, GuardInput, GuardOutcome, GuardViolation, is_all_filler_utterance,
     verify_and_clean,
 };
-pub use itn::{apply_spoken_punctuation, normalize_itn_pre_llm};
+pub use itn::{apply_spoken_punctuation, is_spoken_number_word, normalize_itn_pre_llm};
 pub use phonetic_rag::{
     DEFAULT_MAX_PHONETIC_CANDIDATES, DEFAULT_MIN_PHONETIC_SCORE,
     HIGH_CONFIDENCE_PHONETIC_THRESHOLD, PhoneticCategory, PhoneticEntry, PhoneticIndex,
