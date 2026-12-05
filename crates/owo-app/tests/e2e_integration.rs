@@ -1699,6 +1699,47 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
 }
 
 #[test]
+fn meeting_stop_with_dropped_tap_samples_shows_a_notice() -> TestResult {
+    use owo_app::{LiveDesktopCoordinator, UiHostConfig, WorkerEvent};
+    use owo_macos::{AccessibilityStatus, MenuBarAction, MenuBarPaths};
+
+    let root = fresh_test_root("meeting-dropped")?;
+    let mut coord = LiveDesktopCoordinator::new(
+        &UiHostConfig::default(),
+        MenuBarPaths::from_home(&root),
+        true,
+        AccessibilityStatus::Trusted,
+    )?;
+    let _ = coord.on_menu_action(MenuBarAction::StartMeeting, 1_000_000_000);
+    let _ = coord.on_worker_event(
+        WorkerEvent::MeetingStopped {
+            record_id: "meeting-1".to_owned(),
+            dropped_samples: 0,
+        },
+        2_000_000_000,
+    );
+    assert_eq!(coord.menu_state().notice, None);
+
+    let _ = coord.on_menu_action(MenuBarAction::StartMeeting, 3_000_000_000);
+    let _ = coord.on_worker_event(
+        WorkerEvent::MeetingStopped {
+            record_id: "meeting-2".to_owned(),
+            dropped_samples: 4_800,
+        },
+        4_000_000_000,
+    );
+    assert!(!coord.menu_state().meeting.active);
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("4800") && notice.contains("gaps"),
+        "{notice:?}"
+    );
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
 fn worker_failures_show_their_reason_in_the_pill_and_the_menu_bar() -> TestResult {
     use owo_app::{LiveDesktopCoordinator, UiHostConfig, WorkerEvent};
     use owo_macos::{
@@ -2473,6 +2514,32 @@ fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
     assert!(
         notice.contains("Last error: copying the transcript failed"),
         "{notice}"
+    );
+
+    coord.apply_armed_trigger(
+        TriggerKey::Fn,
+        false,
+        AccessibilityStatus::NotTrusted,
+        false,
+    )?;
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("No hotkey armed") && notice.contains("Cmd+O"),
+        "a failed Cmd+O fallback must be visible: {notice:?}"
+    );
+    let _ = coord.set_tap_status(true, AccessibilityStatus::Trusted);
+    assert_eq!(coord.menu_state().notice, None);
+
+    coord.apply_armed_trigger(
+        TriggerKey::RightOption,
+        false,
+        AccessibilityStatus::NotTrusted,
+        false,
+    )?;
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("No hotkey armed") && !notice.contains("Cmd+O"),
+        "{notice:?}"
     );
 
     coord.apply_armed_trigger(

@@ -109,6 +109,12 @@ pub trait AudioTapSource: Send {
     /// `Bluetooth` AirPods) so built-in speaker bleed suppression auto-engages or bypasses.
     fn active_output_transport(&self) -> MeetingResult<TransportType>;
 
+    /// Total samples the producer dropped because the ring was full; `0` for sources that
+    /// cannot drop.
+    fn dropped_samples(&self) -> u64 {
+        0
+    }
+
     /// Stops the tap cleanly in deterministic reverse order and releases OS resources.
     fn stop(&mut self) -> MeetingResult<()>;
 }
@@ -567,7 +573,7 @@ struct TapIoProcContext {
 ///
 /// Always returns `kAudioHardwareNoError`. Multichannel buffers are averaged to mono. A null
 /// context, a stopped flag, or an empty, null, or misaligned buffer is skipped. Samples the full
-/// ring cannot take are dropped (the ring counts them).
+/// ring cannot take are dropped and counted; [`AudioTapSource::dropped_samples`] reports them.
 unsafe extern "C-unwind" fn tap_hal_io_proc(
     _in_device: AudioObjectID,
     _in_now: NonNull<AudioTimeStamp>,
@@ -624,7 +630,7 @@ unsafe extern "C-unwind" fn tap_hal_io_proc(
     let rt = unsafe { &mut *ctx.rt.get() };
 
     if channels == 1 {
-        let _ = rt.producer.push_chunk(raw_samples, host_time);
+        rt.producer.push_chunk(raw_samples, host_time);
     } else {
         let frame_count = (float_count / channels).min(rt.scratch.len());
         let inv = 1.0_f32 / (channels as f32);
@@ -633,8 +639,7 @@ unsafe extern "C-unwind" fn tap_hal_io_proc(
             let sum: f32 = raw_samples[base..base + channels].iter().copied().sum();
             *dst = sum * inv;
         }
-        let _ = rt
-            .producer
+        rt.producer
             .push_chunk(&rt.scratch[..frame_count], host_time);
     }
 
@@ -818,6 +823,11 @@ impl AudioTapSource for CoreAudioProcessTap {
     /// Queries the live default output device; see [`query_default_output_transport`].
     fn active_output_transport(&self) -> MeetingResult<TransportType> {
         query_default_output_transport()
+    }
+
+    /// Reads the IOProc ring's overflow counter.
+    fn dropped_samples(&self) -> u64 {
+        self.consumer.stats().dropped_samples()
     }
 
     /// Tears the tap down in reverse order; see [`TapLifecycleGuard::teardown`].
@@ -1678,6 +1688,11 @@ impl AudioTapSource for ShmemAudioRing {
         Ok(self.output_transport)
     }
 
+    /// See [`ShmemAudioRing::dropped_samples`].
+    fn dropped_samples(&self) -> u64 {
+        ShmemAudioRing::dropped_samples(self)
+    }
+
     /// Zeroes the payload and resets the cursors; the mapping stays until drop. Never fails.
     fn stop(&mut self) -> MeetingResult<()> {
         self.wipe_payload();
@@ -1686,7 +1701,7 @@ impl AudioTapSource for ShmemAudioRing {
 }
 
 impl Drop for ShmemAudioRing {
-    /// Zeroes payload and header, then `munmap`s; a `munmap` failure is ignored.
+    /// Zeroes payload and header, then `munmap`s; a `munmap` failure is logged.
     fn drop(&mut self) {
         self.wipe_payload();
         // The header too: a peer that still maps the region keeps the pages after our `munmap`.
@@ -1699,8 +1714,12 @@ impl Drop for ShmemAudioRing {
         }
         // SAFETY: `self.base_ptr` and `self.mapped_len` are the exact pointer and length
         // returned by `libc::mmap` in `ShmemAudioRing::new`.
-        unsafe {
-            let _ = libc::munmap(self.base_ptr.as_ptr().cast::<c_void>(), self.mapped_len);
+        let rc = unsafe { libc::munmap(self.base_ptr.as_ptr().cast::<c_void>(), self.mapped_len) };
+        if rc != 0 {
+            eprintln!(
+                "owo-meeting: munmap of the shared audio ring failed: {}",
+                std::io::Error::last_os_error()
+            );
         }
     }
 }
