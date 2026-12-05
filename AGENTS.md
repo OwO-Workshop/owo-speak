@@ -32,7 +32,7 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter and policies synce
 ## Verification Commands
 
 - `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo clippy --workspace --all-targets -- -D warnings -D clippy::let_underscore_must_use`
 - `cargo test --workspace --locked`
 - `./scripts/ci.sh` (runs fmt, clippy, tests, privacy gate, zero-network dependency check, and spec drift check)
 

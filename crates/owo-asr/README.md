@@ -16,7 +16,7 @@
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings -D clippy::let_underscore_must_use
 cargo test -p owo-asr --locked
 cargo check -p owo-asr --all-features --locked
 cargo test -p owo-asr --all-features --locked

@@ -1940,8 +1940,9 @@ mod tests {
                 });
             let seq = MCP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
             let raw_root = base.join(format!("owo-mcp-test-{label}-{}-{seq}", std::process::id()));
-            if raw_root.exists() {
-                let _ = fs::remove_dir_all(&raw_root);
+            match fs::remove_dir_all(&raw_root) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+                _ => {}
             }
             fs::create_dir_all(&raw_root)?;
             fs::set_permissions(&raw_root, Permissions::from_mode(PRIVATE_DIR_MODE))?;
@@ -1977,7 +1978,9 @@ mod tests {
 
     impl Drop for McpFixture {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
+            if let Err(err) = fs::remove_dir_all(&self.root) {
+                eprintln!("mcp test: removing {} failed: {err}", self.root.display());
+            }
         }
     }
 

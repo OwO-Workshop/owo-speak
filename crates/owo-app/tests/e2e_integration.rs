@@ -302,7 +302,7 @@ fn e2e_dictation_wav_pipeline_snippets_encryption_and_security_gate() -> TestRes
     );
     assert_eq!(pw_mgr_abort, Err(ContextAbort::PasswordManager));
 
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
@@ -427,7 +427,7 @@ fn e2e_dual_channel_meeting_mode_encryption_and_opt_in_control_socket() -> TestR
     }
     drop(live_handle);
 
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
@@ -488,6 +488,37 @@ fn e2e_doctor_warns_when_models_sit_in_the_legacy_unsandboxed_dir() -> TestResul
         "warning should name the sandbox-readable target dir: {}",
         legacy.detail
     );
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn e2e_doctor_fails_an_unparseable_speak_toml_instead_of_using_defaults() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = fresh_test_root("doctor-bad-config")?;
+    let (env, _clipboard) = test_env(&root);
+    let cfg_dir = env
+        .paths
+        .config_path
+        .parent()
+        .ok_or("config path has no parent")?;
+    fs::create_dir_all(cfg_dir)?;
+    fs::set_permissions(cfg_dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
+    fs::write(&env.paths.config_path, "this is = = not toml")?;
+    fs::set_permissions(
+        &env.paths.config_path,
+        fs::Permissions::from_mode(PRIVATE_FILE_MODE),
+    )?;
+
+    let report = build_doctor_report(&env, None, None)?;
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "speak_config")
+        .ok_or("doctor should report the unreadable speak.toml")?;
+    assert_eq!(check.status, "fail", "{}", check.detail);
+    assert!(!report.healthy);
     fs::remove_dir_all(&root)?;
     Ok(())
 }
@@ -614,7 +645,7 @@ fn e2e_doctor_models_meeting_lifecycle_and_ui_host_smoke() -> TestResult {
     assert!(smoke.menu_item_count > 0);
     ui.stop_audio_session();
 
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
@@ -957,7 +988,7 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
     )?;
     let after_snip_owoc = VocabMtimeStamp::capture(&vocab_paths);
     assert_ne!(after_snip_owoc, after_dict_owoc);
-    let _ = fs::remove_dir_all(&vocab_root);
+    fs::remove_dir_all(&vocab_root)?;
 
     let paths = MenuBarPaths {
         transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
@@ -1039,7 +1070,7 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
         parse_args(["control-socket", "serve"])?,
         owo_app::CliCommand::ControlSocketServe
     );
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
@@ -1170,7 +1201,7 @@ fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_ba
         matches!(regressed, Err(AppError::EvalGateFailed { .. })),
         "expected regression gate failure, got {regressed:?}"
     );
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root)?;
 
     Ok(())
 }
@@ -1630,7 +1661,58 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     )?;
     assert_eq!(light_out.trim(), "sounds good");
 
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
+fn worker_failures_show_their_reason_in_the_pill_and_the_menu_bar() -> TestResult {
+    use owo_app::{LiveDesktopCoordinator, UiHostConfig, WorkerEvent};
+    use owo_macos::{
+        AccessibilityStatus, HudState, MenuBarAction, MenuBarItem, MenuBarPaths, build_menu_model,
+    };
+
+    let root = fresh_test_root("worker-failures")?;
+    let mut coord = LiveDesktopCoordinator::new(
+        &UiHostConfig::default(),
+        MenuBarPaths::from_home(&root),
+        true,
+        AccessibilityStatus::Trusted,
+    )?;
+    let menu_shows = |coord: &LiveDesktopCoordinator, needle: &str| {
+        build_menu_model(coord.menu_state())
+            .iter()
+            .any(|item| matches!(item, MenuBarItem::Info(text) if text.contains(needle)))
+    };
+
+    let _ = coord.on_menu_action(MenuBarAction::StartMeeting, 1_000_000_000);
+    let _ = coord.on_worker_event(
+        WorkerEvent::MeetingFailed {
+            reason: "meeting step failed: tap died".to_owned(),
+        },
+        2_000_000_000,
+    );
+    assert_eq!(coord.hud_state(), HudState::Error);
+    assert!(!coord.menu_state().meeting.active);
+    assert!(
+        menu_shows(&coord, "tap died"),
+        "menu: {:?}",
+        build_menu_model(coord.menu_state())
+    );
+    assert!(coord.feed_model().delivery_line().contains("tap died"));
+
+    let _ = coord.on_menu_action(MenuBarAction::StartDictation, 3_000_000_000);
+    let _ = coord.on_worker_event(
+        WorkerEvent::DictationFailed {
+            session_id: 1,
+            reason: "audio dropped: worker disconnected".to_owned(),
+        },
+        4_000_000_000,
+    );
+    assert_eq!(coord.hud_state(), HudState::Error);
+    assert!(menu_shows(&coord, "worker disconnected"));
+
+    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
@@ -1679,7 +1761,7 @@ fn e2e_feedback_flag_hotkey_and_menu_action_gate_strictly_on_feedback_enabled() 
     );
     assert!(flagged_cmds.contains(&DesktopCommand::SyncUi));
 
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
@@ -1823,7 +1905,7 @@ fn issue_57_cli_dictionary_crud_last_injection_and_no_selection_command_mode() -
     let hints = build_hotword_hints_with_repo(&dict_entries, None);
     assert_eq!(hints.as_ref().map(|h| h.entries().len()), Some(2));
 
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
@@ -2093,7 +2175,7 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     let tx_show = dispatch_command(parse_args(["transcripts", "show", "keep-tx-1"])?, &mut env)?;
     assert!(tx_show.contains("Ship the release notes today."));
 
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
@@ -2258,7 +2340,7 @@ fn e2e_eval_dogfood_and_dogfood_audio_with_history_regression_gate() -> TestResu
         "expected regression gate failure, got {cmp_fail:?}"
     );
 
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
@@ -2314,7 +2396,7 @@ fn e2e_cli_ui_export_and_mcp_arg_parsing() -> TestResult {
         "static HTML export must never embed plaintext snippet payloads"
     );
 
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
