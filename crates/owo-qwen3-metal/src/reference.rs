@@ -36,6 +36,11 @@ pub struct RefQuantMatrix {
 
 impl RefQuantMatrix {
     /// Quantizes a row-major FP32 matrix `[out_dim, in_dim]` into MLX affine 4-bit or 8-bit format.
+    ///
+    /// Per group: bias is the minimum and scale spans min to max (a flat group gets
+    /// `1 / max_q`), both rounded to FP16 before quantizing so dequant matches the GPU. Fails
+    /// with [`MetalEngineError::InvalidConfig`] when `data` is not `out_dim * in_dim` long,
+    /// `group_size` is not 32 or 64, or `in_dim` is not a multiple of it.
     pub fn quantize_from_f32(
         data: &[f32],
         out_dim: usize,
@@ -116,6 +121,8 @@ impl RefQuantMatrix {
     }
 
     /// Dequantizes element `(row, col)` using exact FP16 scale/bias and FP32 arithmetic.
+    ///
+    /// Panics when `(row, col)` is outside the matrix.
     #[must_use]
     pub fn dequant_elem(&self, row: usize, col: usize) -> f32 {
         let pack_factor = self.bits.pack_factor();
@@ -135,6 +142,9 @@ impl RefQuantMatrix {
 }
 
 /// Safe Rust FP32 reference for Kernel 1 (`embed_gather`).
+///
+/// Returns `[M, in_dim]` dequantized embedding rows; a token id past the vocab leaves its row
+/// zero.
 #[must_use]
 pub fn ref_embed_gather(token_ids: &[u32], embed: &RefQuantMatrix) -> Vec<f32> {
     let mut out = vec![0.0_f32; token_ids.len() * embed.in_dim];
@@ -151,6 +161,8 @@ pub fn ref_embed_gather(token_ids: &[u32], embed: &RefQuantMatrix) -> Vec<f32> {
 }
 
 /// Safe Rust FP32 reference for Kernel 2a (`rms_norm`).
+///
+/// Returns `x / rms(x) * weight` per row of `[m, hidden_size]`. Panics on short inputs.
 #[must_use]
 pub fn ref_rms_norm(x: &[f32], weight: &[f32], m: usize, hidden_size: usize, eps: f32) -> Vec<f32> {
     let mut out = vec![0.0_f32; m * hidden_size];
@@ -183,6 +195,9 @@ pub fn ref_add_rms_norm(
 }
 
 /// Safe Rust FP32 reference for Kernels 3, 4, and 5 (`qmv_q4`, `qmv_q8`, `qmm_q4`, `qmm_q8`).
+///
+/// Returns `x @ w^T`, `[m, out_dim]`, accumulating with fused multiply-add. Panics when `x` is
+/// shorter than `m * in_dim`.
 #[must_use]
 pub fn ref_quant_matmul(x: &[f32], w: &RefQuantMatrix, m: usize) -> Vec<f32> {
     let mut out = vec![0.0_f32; m * w.out_dim];
@@ -201,6 +216,9 @@ pub fn ref_quant_matmul(x: &[f32], w: &RefQuantMatrix, m: usize) -> Vec<f32> {
 
 /// Safe Rust FP32 reference for Kernel 6 (`qk_norm_rope_kv_write`):
 /// per-head RMSNorm BEFORE NeoX split-half RoPE `(i, i + D/2)` + contiguous KV cache write.
+///
+/// Rewrites `q` and `k` in place and writes rows `start_pos..start_pos + m` of the
+/// `[max_ctx, n_kv_heads, head_dim]` caches (`v` copied as is). Panics past the caches' end.
 #[allow(clippy::too_many_arguments)]
 pub fn ref_qk_norm_rope_kv_write(
     q: &mut [f32],
@@ -268,6 +286,9 @@ pub fn ref_qk_norm_rope_kv_write(
 
 /// Safe Rust FP32 reference for Kernels 7 & 8 (`sdpa_decode_gqa` and `sdpa_prefill_gqa`).
 /// Enforces exact offset causal mask `j <= start_pos + i` for every query `i in 0..m`.
+///
+/// Query head `h` reads KV head `h / (n_q_heads / n_kv_heads)`. Returns `[m, n_q_heads,
+/// head_dim]` with a max-subtracted softmax.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn ref_sdpa_causal_gqa(
@@ -326,6 +347,8 @@ pub fn ref_sdpa_causal_gqa(
 }
 
 /// Safe Rust FP32 reference for Kernel 9 (`silu_mul`).
+///
+/// Returns `silu(gate) * up` element-wise, as long as the shorter input.
 #[must_use]
 pub fn ref_silu_mul(gate: &[f32], up: &[f32]) -> Vec<f32> {
     gate.iter()
@@ -335,6 +358,9 @@ pub fn ref_silu_mul(gate: &[f32], up: &[f32]) -> Vec<f32> {
 }
 
 /// Safe Rust FP32 reference for Kernel 10 (`lora_ab_add`): `y += (alpha / r) * (x @ A^T) @ B^T`.
+///
+/// `scale` is the `alpha / r` factor; `x` is `[m, k]`, `A` `[rank, k]`, `B` `[n, rank]`, `y`
+/// `[m, n]`. Panics on short inputs.
 #[allow(clippy::too_many_arguments)]
 pub fn ref_lora_ab_add(
     x: &[f32],
@@ -369,6 +395,8 @@ pub fn ref_lora_ab_add(
 }
 
 /// Safe Rust FP32 reference for Kernel 11 (`argmax_2stage`), breaking ties by lowest token ID.
+///
+/// Returns `(token_id, logit)` per row; an all-NaN row gives `(u32::MAX, -inf)`.
 #[must_use]
 pub fn ref_argmax_rows(logits: &[f32], m: usize, vocab_size: usize) -> Vec<(u32, f32)> {
     let mut out = Vec::with_capacity(m);
@@ -441,9 +469,10 @@ pub struct RefQwen3Model {
     pub final_norm: Vec<f32>,
     /// Layer weights.
     pub layers: Vec<RefLayerWeights>,
-    /// Optional per-layer LoRA pairs (`(layer_idx, proj) -> pair`) + scale.
+    /// LoRA scale `alpha / rank`; `0.0` with no adapter.
     pub lora_scale: f32,
-    /// Per-layer optional LoRA maps.
+    /// Per layer, the LoRA pair for each adapted projection, keyed by name (`"q_proj"`,
+    /// `"gate_proj"`, ...); empty maps with no adapter.
     pub lora: Vec<BTreeMap<&'static str, RefLoraPair>>,
     /// Reference K cache `[L][max_ctx * n_kv * head_dim]`.
     pub k_cache: Vec<Vec<f32>>,
@@ -466,6 +495,9 @@ impl RefQwen3Model {
 
     /// Executes the full multi-layer Qwen3 forward pass in safe Rust FP32 for `tokens` starting
     /// at KV position `start_pos`, returning `[M, vocab_size]` logits.
+    ///
+    /// Writes KV rows `start_pos..start_pos + M` in every layer, like the engine. Panics past
+    /// `max_ctx`.
     pub fn forward_logits(&mut self, tokens: &[u32], start_pos: usize) -> Vec<f32> {
         let m = tokens.len();
         let h = self.config.hidden_size;
@@ -638,6 +670,7 @@ impl RefQwen3Model {
 /// Deterministic xorshift64* PRNG for reproducible synthetic weights and parity inputs.
 #[derive(Debug, Clone)]
 pub struct DeterministicRng {
+    /// xorshift state; never 0, or the generator would emit 0 forever.
     state: u64,
 }
 
@@ -664,13 +697,15 @@ impl DeterministicRng {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    /// Returns a uniform `f32` in `[-bound, bound]`.
+    /// Returns a uniform `f32` in `[-bound, bound)`, from the top 24 bits of the next `u64`.
     pub fn next_f32_range(&mut self, bound: f32) -> f32 {
         let u = ((self.next_u64() >> 40) as f32) / ((1_u32 << 24) as f32);
         (u * 2.0 - 1.0) * bound
     }
 
-    /// Generates `len` values in `[-bound, bound]` rounded through IEEE-754 FP16.
+    /// Generates `len` values in `[-bound, bound)` rounded through IEEE-754 FP16.
+    ///
+    /// FP16 rounding makes the values exactly what the FP16 weights on disk hold.
     pub fn gen_f16_rounded_vec(&mut self, len: usize, bound: f32) -> Vec<f32> {
         (0..len)
             .map(|_| f16_bits_to_f32(f32_to_f16_bits(self.next_f32_range(bound))))
@@ -679,9 +714,13 @@ impl DeterministicRng {
 }
 
 /// Serializes a map of named tensors into a valid, gap-free `safetensors` binary whose JSON
-/// header is space-padded so `(8 + header_len)` is 16-byte aligned. Orders 4-byte dtypes (`U32`,
-/// `F32`) before 2-byte dtypes (`F16`) so every tensor is naturally aligned for Metal with zero
-/// padding gaps.
+/// header is space-padded so `(8 + header_len)` is 16-byte aligned. Orders 8-byte dtypes, then
+/// 4-byte (`U32`, `F32`), then 2-byte (`F16`), then the rest, so every tensor is naturally
+/// aligned for Metal with zero padding gaps.
+///
+/// Each entry is `(name, dtype, shape, raw little-endian bytes)`; sizes are not checked
+/// against shapes. Fails with [`MetalEngineError::ArithmeticOverflow`] when the payload size
+/// overflows, or [`MetalEngineError::InvalidWeights`] when the header cannot be serialized.
 pub fn serialize_aligned_safetensors(
     tensors: &[(&str, &str, Vec<usize>, Vec<u8>)],
 ) -> MetalResult<Vec<u8>> {
@@ -725,7 +764,6 @@ pub fn serialize_aligned_safetensors(
                 detail: err.to_string(),
             }
         })?;
-    // Pad JSON header with trailing ASCII spaces so (8 + header_len) % 16 == 0.
     while !(8 + header_bytes.len()).is_multiple_of(16) {
         header_bytes.push(b' ');
     }
@@ -744,6 +782,9 @@ pub fn serialize_aligned_safetensors(
 }
 
 /// Writes `bytes` into `path` with `0600` permissions inside an owned `0700` directory.
+///
+/// Creates or truncates the file; the mode applies only when creating. Fails with
+/// [`MetalEngineError::Io`] on an open or write error.
 fn write_private_file(path: &Path, bytes: &[u8]) -> MetalResult<()> {
     let mut file = OpenOptions::new()
         .create(true)
@@ -783,6 +824,11 @@ pub struct SyntheticModelFixture {
 impl SyntheticModelFixture {
     /// Generates a deterministic synthetic MLX-layout Qwen3 model (`config.json` + `model.safetensors`,
     /// plus optional FP16 LoRA `lora.safetensors`) inside `model_root` (`0700`).
+    ///
+    /// The same `seed` always gives the same files and reference. `lora_spec` is `(rank, alpha,
+    /// projections)`, adapting those projections in every layer. Files are `0600`. Fails when
+    /// `config` fails its geometry check, the dir cannot be made private, a matrix cannot be
+    /// quantized, or a file cannot be written.
     pub fn generate(
         model_root: &Path,
         config: Qwen3Config,
@@ -995,7 +1041,6 @@ impl SyntheticModelFixture {
         write_private_file(&model_root.join(&config_rel), &cfg_bytes)?;
         write_private_file(&model_root.join(&weights_rel), &st_bytes)?;
 
-        // Optional synthetic FP16 LoRA adapter
         let mut ref_lora = vec![BTreeMap::new(); config.num_hidden_layers];
         let mut lora_scale = 0.0_f32;
         let mut lora_rel = None;
@@ -1074,6 +1119,8 @@ impl SyntheticModelFixture {
     }
 
     /// Removes the generated temporary fixture directory cleanly.
+    ///
+    /// A failure other than `NotFound` is logged to stderr, not returned.
     pub fn cleanup(&self) {
         if let Err(err) = fs::remove_dir_all(&self.model_root)
             && err.kind() != std::io::ErrorKind::NotFound
@@ -1086,6 +1133,7 @@ impl SyntheticModelFixture {
     }
 }
 
+/// Rounds each value to FP16 and returns the little-endian bytes.
 fn f32_to_f16_le_bytes(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 2);
     for &v in vals {
@@ -1094,6 +1142,7 @@ fn f32_to_f16_le_bytes(vals: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Little-endian bytes of `vals`.
 fn u16_to_le_bytes(vals: &[u16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 2);
     for &v in vals {
@@ -1102,6 +1151,7 @@ fn u16_to_le_bytes(vals: &[u16]) -> Vec<u8> {
     out
 }
 
+/// Little-endian bytes of `vals`.
 fn u32_to_le_bytes(vals: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
@@ -1110,6 +1160,7 @@ fn u32_to_le_bytes(vals: &[u32]) -> Vec<u8> {
     out
 }
 
+/// Queues a 1-D `F16` tensor `name` holding `vals` for [`serialize_aligned_safetensors`].
 fn push_fp16_1d(
     names: &mut Vec<String>,
     meta: &mut Vec<(&'static str, Vec<usize>, Vec<u8>)>,
@@ -1120,6 +1171,8 @@ fn push_fp16_1d(
     meta.push(("F16", vec![vals.len()], f32_to_f16_le_bytes(vals)));
 }
 
+/// Queues the MLX triple for `mat` under `prefix`: `.weight` (`U32` packed), `.scales` and
+/// `.biases` (`F16`).
 fn push_quant_tensors(
     names: &mut Vec<String>,
     meta: &mut Vec<(&'static str, Vec<usize>, Vec<u8>)>,

@@ -928,6 +928,7 @@ fn sha256_base64(bytes: &[u8]) -> String {
 
 /// Standard padded base64 (RFC 4648 alphabet) of `input`.
 fn base64_encode(input: &[u8]) -> String {
+    /// RFC 4648 standard alphabet, indexed by each 6-bit group.
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -957,6 +958,8 @@ mod tests {
     use crate::commands::{DoctorBackendStatus, DoctorCheck};
     use owo_core::SessionMode;
 
+    /// A dark Nord snapshot with one of each row, where the dictionary entry, snippet trigger,
+    /// and transcript title carry `<...>` markup to check escaping.
     fn sample_snapshot() -> SpeakWebViewSnapshot {
         SpeakWebViewSnapshot {
             theme_preset: "nord".to_owned(),

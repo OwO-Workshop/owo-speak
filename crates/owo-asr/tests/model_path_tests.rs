@@ -8,13 +8,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_asr::{ApprovedModelRoot, AsrError, ModelBundleLimits, validate_mlmodelc_bundle};
 
+/// Per-process counter that keeps every [`TempTestDir`] path unique across parallel tests.
 static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Fresh isolated test directory under Cargo's target tmpdir (never `/tmp`), removed on drop.
 struct TempTestDir {
+    /// The directory; removed on drop.
     path: PathBuf,
 }
 
 impl TempTestDir {
+    /// Creates `owo-asr-model-path-<label>-<pid>-<n>` under `CARGO_TARGET_TMPDIR`, replacing any
+    /// leftover from an earlier run. Fails with the underlying I/O error.
     fn new(label: &str) -> Result<Self, std::io::Error> {
         let id = NEXT_TEST_DIR_ID.fetch_add(1, Ordering::Relaxed);
         let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
@@ -47,6 +52,8 @@ impl Drop for TempTestDir {
     }
 }
 
+/// Writes a minimal three-file compiled bundle at `dir`: `metadata.json`, `model.mil`, and
+/// `weights/weight.bin`. Fails with the underlying I/O error.
 fn create_valid_mlmodelc(dir: &Path) -> Result<(), std::io::Error> {
     fs::create_dir_all(dir.join("weights"))?;
     fs::write(dir.join("metadata.json"), b"{\"format\":\"mlprogram\"}")?;
@@ -97,7 +104,7 @@ fn rejects_dot_dot_traversal_and_non_mlmodelc_extensions() -> Result<(), Box<dyn
     );
     assert!(matches!(err, Err(AsrError::InvalidModelPath { .. })));
 
-    // Uncompiled .mlpackage must be rejected (never call MLModel.compileModel into /tmp).
+    // An uncompiled `.mlpackage` would need `MLModel.compileModel`, which writes into `/tmp`.
     let mlpackage = root.join("raw.mlpackage");
     create_valid_mlmodelc(&mlpackage)?;
     let err_pkg = validate_mlmodelc_bundle(
@@ -107,7 +114,7 @@ fn rejects_dot_dot_traversal_and_non_mlmodelc_extensions() -> Result<(), Box<dyn
     );
     assert!(matches!(err_pkg, Err(AsrError::InvalidModelPath { .. })));
 
-    // `/tmp` root must be rejected to enforce com.apple.aned.read-only sandbox discipline.
+    // `/tmp` is outside every root the ANE's `com.apple.aned.read-only` sandbox can read.
     let tmp_root = ApprovedModelRoot::SecurityScopedDirectory(PathBuf::from("/tmp"));
     let err_tmp = validate_mlmodelc_bundle(
         &tmp_root,
@@ -126,7 +133,6 @@ fn rejects_symlinks_at_bundle_or_nested_weight_file() -> Result<(), Box<dyn std:
     create_valid_mlmodelc(&outside)?;
     fs::create_dir_all(&root)?;
 
-    // Symlinked .mlmodelc directory inside approved root must fail closed.
     let link_bundle = root.join("linked.mlmodelc");
     symlink(&outside, &link_bundle)?;
 
@@ -138,7 +144,6 @@ fn rejects_symlinks_at_bundle_or_nested_weight_file() -> Result<(), Box<dyn std:
     );
     assert!(matches!(err, Err(AsrError::InvalidModelPath { .. })));
 
-    // Symlinked file nested inside an otherwise normal .mlmodelc directory must also fail closed.
     let real_bundle = root.join("nested-link.mlmodelc");
     create_valid_mlmodelc(&real_bundle)?;
     let secret_file = tmp.path().join("outside-file.txt");
@@ -170,7 +175,6 @@ fn rejects_pickle_artifacts_and_exceeded_bundle_limits() -> Result<(), Box<dyn s
     );
     assert!(matches!(err, Err(AsrError::InvalidModelPath { .. })));
 
-    // Clean bundle rejected when exceeding max_files limit.
     let clean = root.join("bounded.mlmodelc");
     create_valid_mlmodelc(&clean)?;
     let tiny_limits = ModelBundleLimits {

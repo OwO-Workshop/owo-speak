@@ -12,14 +12,19 @@ use owo_core::{
     ensure_private_dir, read_bounded_private, validate_safe_subpath,
 };
 
+/// Per-process counter that keeps each [`TestDir`] name unique across parallel tests.
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// RAII test workspace directory under Cargo's target tmpdir (never `/tmp`).
 struct TestDir {
+    /// The `0700` workspace directory; removed on drop.
     path: PathBuf,
 }
 
 impl TestDir {
+    /// Creates a fresh `0700` dir `owo-fs-<label>-<pid>-<n>`, wiping any stale one of that name.
+    ///
+    /// Fails on any filesystem error.
     fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         fs::create_dir_all(&base)?;
@@ -40,6 +45,7 @@ impl TestDir {
 }
 
 impl Drop for TestDir {
+    /// Restores `0700` (a test may have loosened it) and removes the tree; errors go to stderr.
     fn drop(&mut self) {
         if let Err(err) = fs::set_permissions(&self.path, Permissions::from_mode(0o700))
             && err.kind() != std::io::ErrorKind::NotFound
@@ -69,7 +75,6 @@ fn ensure_private_dir_creates_0700_and_rejects_symlinks_traversal_and_group_worl
     let mode = fs::symlink_metadata(&created)?.permissions().mode() & 0o777;
     assert_eq!(mode, PRIVATE_DIR_MODE);
 
-    // Group-writable (0o720) must fail closed.
     let group_writable = fixture.path().join("group-writable");
     fs::create_dir(&group_writable)?;
     fs::set_permissions(&group_writable, Permissions::from_mode(0o720))?;
@@ -78,7 +83,6 @@ fn ensure_private_dir_creates_0700_and_rejects_symlinks_traversal_and_group_worl
         Err(OwoError::InsecurePermissions { mode: 0o720, .. })
     ));
 
-    // World-writable (0o702) must fail closed.
     let world_writable = fixture.path().join("world-writable");
     fs::create_dir(&world_writable)?;
     fs::set_permissions(&world_writable, Permissions::from_mode(0o702))?;
@@ -87,7 +91,7 @@ fn ensure_private_dir_creates_0700_and_rejects_symlinks_traversal_and_group_worl
         Err(OwoError::InsecurePermissions { mode: 0o702, .. })
     ));
 
-    // Symlink target (with and without trailing slash) and symlink ancestor must be rejected.
+    // The trailing-slash form matters: on macOS it makes `lstat`/`O_NOFOLLOW` follow the link.
     let link = fixture.path().join("symlink-dir");
     symlink(&created, &link)?;
     assert!(matches!(
@@ -104,7 +108,6 @@ fn ensure_private_dir_creates_0700_and_rejects_symlinks_traversal_and_group_worl
         Err(OwoError::SymlinkRejected { .. })
     ));
 
-    // Traversal `..` must be rejected before touching the filesystem.
     assert!(matches!(
         ensure_private_dir(&fixture.path().join("missing/../target")),
         Err(OwoError::UnsafePath { .. })
@@ -178,14 +181,12 @@ fn atomic_write_private_enforces_0600_checks_before_effects_and_cleans_up()
     assert_eq!(meta.permissions().mode() & 0o777, PRIVATE_FILE_MODE);
     assert_eq!(fs::read(&written)?, payload);
 
-    // Overwrite atomically and confirm no stale temp files remain.
     let updated = b"updated-envelope-bytes";
     atomic_write_private(&dir, "rec_01.owot", updated)?;
     assert_eq!(fs::read(&written)?, updated);
     let entries: Vec<_> = fs::read_dir(&dir)?.collect::<Result<Vec<_>, _>>()?;
     assert_eq!(entries.len(), 1);
 
-    // Explicit RAII drop guard: staged temp file lives inside `dir` (not `/tmp`) and is removed on drop.
     let staged = StagedPrivateFile::create(&dir)?;
     let temp_path = staged
         .temp_path()
@@ -200,8 +201,6 @@ fn atomic_write_private_enforces_0600_checks_before_effects_and_cleans_up()
     drop(staged);
     assert!(!temp_path.exists());
 
-    // Failure path: rename onto an existing directory fails with exact `OwoError::Io` and leaves
-    // `blocking_dir` intact and zero stale temp files.
     let blocking_dir = dir.join("already-a-dir");
     fs::create_dir(&blocking_dir)?;
     fs::set_permissions(&blocking_dir, Permissions::from_mode(PRIVATE_DIR_MODE))?;
@@ -231,7 +230,6 @@ fn read_bounded_private_enforces_size_permissions_symlink_and_fifo_refusal()
     let data = b"0123456789";
     atomic_write_private(&dir, "small.bin", data)?;
 
-    // Exact boundary and `u64::MAX` succeed; one byte smaller fails closed.
     let exact = read_bounded_private(&dir, Path::new("small.bin"), data.len() as u64)?;
     assert_eq!(exact, data);
     let max_ok = read_bounded_private(&dir, Path::new("small.bin"), u64::MAX)?;
@@ -245,7 +243,6 @@ fn read_bounded_private_enforces_size_permissions_symlink_and_fifo_refusal()
         })
     ));
 
-    // Leaf symlink and intermediate directory symlink must both be refused.
     let link = dir.join("alias.bin");
     symlink(dir.join("small.bin"), &link)?;
     assert!(matches!(
@@ -261,7 +258,6 @@ fn read_bounded_private_enforces_size_permissions_symlink_and_fifo_refusal()
         Err(OwoError::SymlinkRejected { .. })
     ));
 
-    // World-readable private file (0o644) must be refused.
     let loose = dir.join("loose.bin");
     fs::write(&loose, b"secret")?;
     fs::set_permissions(&loose, Permissions::from_mode(0o644))?;
@@ -270,7 +266,7 @@ fn read_bounded_private_enforces_size_permissions_symlink_and_fifo_refusal()
         Err(OwoError::InsecurePermissions { mode: 0o644, .. })
     ));
 
-    // FIFO named pipe must be rejected immediately without blocking (`O_NONBLOCK`).
+    // Without `O_NONBLOCK` opening this FIFO would block and hang the test.
     let fifo_path = dir.join("trap.fifo");
     let c_fifo = CString::new(fifo_path.as_os_str().as_bytes())?;
     // SAFETY: `c_fifo` is a valid NUL-terminated path inside our owned test directory.

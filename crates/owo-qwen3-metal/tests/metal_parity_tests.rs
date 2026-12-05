@@ -31,10 +31,14 @@ use owo_qwen3_metal::{
 };
 use sha2::{Digest, Sha256};
 
+/// Per-process sequence number that keeps test dir names unique across parallel tests.
 static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Creates an owned `0700` temp directory under Cargo's target tmp dir (never predictable `/tmp`
 /// and never inside the crate source tree).
+///
+/// Removes any stale dir of the same name first. Panics when that removal or the private dir
+/// creation fails.
 fn create_private_test_dir(tag: &str) -> PathBuf {
     let base = option_env!("CARGO_TARGET_TMPDIR")
         .map(PathBuf::from)
@@ -57,6 +61,7 @@ fn create_private_test_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// Largest element-wise absolute difference; panics when the lengths differ.
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "slice length mismatch");
     a.iter()
@@ -65,6 +70,8 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0_f32, f32::max)
 }
 
+/// The Metal runtime, or `None` (the caller returns early, skipping) on a machine without
+/// Metal. Panics when Metal is reported available but the runtime fails to build.
 fn get_runtime_or_skip() -> Option<Arc<MetalRuntime>> {
     if !MetalRuntime::is_metal_available() {
         return None;
@@ -78,6 +85,9 @@ fn get_runtime_or_skip() -> Option<Arc<MetalRuntime>> {
     rt_res.ok().map(Arc::new)
 }
 
+/// The 0.6B (`q_out = 2 * H`) and 1.7B (`q_out = H`) production configs validate with their
+/// projection widths, and a wrong layer count, attention bias, activation, untied embeddings
+/// or hidden size is rejected.
 #[test]
 fn test_config_validation_qwen3_0_6b_and_1_7b_and_rejections() {
     let cfg_06 = Qwen3Config::qwen3_0_6b(64, QuantBits::Q4);
@@ -118,9 +128,10 @@ fn test_config_validation_qwen3_0_6b_and_1_7b_and_rejections() {
     assert!(bad_dim.validate_production_qwen3().is_err());
 }
 
+/// mlx-lm writes both `quantization` and `quantization_config`; when they disagree the loader
+/// takes `quantization`.
 #[test]
 fn test_real_mlx_config_with_both_quantization_keys_prefers_quantization() {
-    // mlx-lm writes both keys; `quantization` wins when they disagree.
     let dir = create_private_test_dir("mlx-both-quant-keys");
     let json = r#"{
         "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
@@ -144,6 +155,9 @@ fn test_real_mlx_config_with_both_quantization_keys_prefers_quantization() {
     assert!(removed.is_ok(), "remove test dir: {removed:?}");
 }
 
+/// Pickle extensions are banned in any case; and on Metal, weight loading fails closed on a
+/// symlink escaping the root, a header-length bomb (as `InvalidWeights`) and a wrong SHA-256
+/// pin, while the right pin loads.
 #[test]
 fn test_security_pickle_ban_symlink_escape_sha256_and_corrupt_safetensors() {
     for ext in ["pt", "pth", "bin", "ckpt", "pkl", "pickle", "PT", "PKL"] {
@@ -172,7 +186,6 @@ fn test_security_pickle_ban_symlink_escape_sha256_and_corrupt_safetensors() {
     assert!(synth_cfg.is_ok());
     let Ok(synth_cfg) = synth_cfg else { return };
 
-    // Symlink escape must fail closed.
     let escape_res = LoadedQwen3Weights::load(
         rt.device(),
         rt.in_flight_tracker(),
@@ -183,7 +196,6 @@ fn test_security_pickle_ban_symlink_escape_sha256_and_corrupt_safetensors() {
     );
     assert!(escape_res.is_err());
 
-    // Oversized safetensors header length bomb must fail closed.
     let bomb_path = root.join("bomb.safetensors");
     let mut bomb_bytes = Vec::new();
     bomb_bytes.extend_from_slice(&(u64::MAX / 2).to_le_bytes());
@@ -203,7 +215,6 @@ fn test_security_pickle_ban_symlink_escape_sha256_and_corrupt_safetensors() {
         Err(MetalEngineError::InvalidWeights { .. })
     ));
 
-    // Valid fixture with wrong SHA-256 pin must fail closed.
     let fixture_res = SyntheticModelFixture::generate(
         &root.join("pin_model"),
         synth_cfg.clone(),
@@ -260,6 +271,9 @@ fn test_security_pickle_ban_symlink_escape_sha256_and_corrupt_safetensors() {
     assert!(removed.is_ok(), "remove test dir: {removed:?}");
 }
 
+/// Sizes round up to whole 16 KB pages (0 is an error). Files of odd sizes map with their exact
+/// bytes and a page-aligned length, survive standby and wake, and dropping the mapping while a
+/// GPU command still reads it drains that command first.
 #[test]
 fn test_16kb_mmap_odd_file_sizes_and_drop_drain_guard() {
     assert_eq!(
@@ -310,8 +324,7 @@ fn test_16kb_mmap_odd_file_sizes_and_drop_drain_guard() {
         assert!(mapped.aligned_len() >= file_size);
         assert_eq!(mapped.as_file_bytes(), payload.as_slice());
 
-        // Dispatch an async GPU command referencing the mapped weight buffer, then drop `mapped`
-        // immediately so `Drop` must drain the in-flight command buffer before `munmap`.
+        // The command is still in flight at the drop, so `Drop` must drain it before `munmap`.
         let out_res = rt.alloc_shared::<u16>(64, "drain_test_out");
         assert!(out_res.is_ok());
         let Ok(out_buf) = out_res else { return };
@@ -347,6 +360,8 @@ fn test_16kb_mmap_odd_file_sizes_and_drop_drain_guard() {
     assert!(removed.is_ok(), "remove test dir: {removed:?}");
 }
 
+/// `embed_gather` matches the FP32 reference within `1e-2` for Q4 and Q8, group sizes 32 and
+/// 64, and 1, 5 and 17 rows.
 #[test]
 fn test_kernel_01_embed_gather_q4_and_q8() {
     let Some(rt) = get_runtime_or_skip() else {
@@ -416,6 +431,8 @@ fn test_kernel_01_embed_gather_q4_and_q8() {
     }
 }
 
+/// `rms_norm` and `add_rms_norm` (output and updated residual) match the reference within
+/// `1e-2` from 1x128 up to 32x2048.
 #[test]
 fn test_kernel_02_rms_norm_and_add_rms_norm() {
     let Some(rt) = get_runtime_or_skip() else {
@@ -429,7 +446,6 @@ fn test_kernel_02_rms_norm_and_add_rms_norm() {
         let w = rng.gen_f16_rounded_vec(h, 1.2);
         let eps = 1e-6_f32;
 
-        // 2a: rms_norm
         let exp_rms = ref_rms_norm(&x, &w, m, h, eps);
         let Ok(x_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&x), "x") else {
             return;
@@ -465,7 +481,6 @@ fn test_kernel_02_rms_norm_and_add_rms_norm() {
         let diff_rms = max_abs_diff(&got_rms, &exp_rms);
         assert!(diff_rms < 1e-2, "rms_norm (M={m}, H={h}) diff={diff_rms}");
 
-        // 2b: add_rms_norm
         let mut exp_res = res_in.clone();
         let exp_add_rms = ref_add_rms_norm(&mut exp_res, &x, &w, m, h, eps);
         let Ok(res_buf) = rt.alloc_shared_from_slice(&f32_slice_to_f16_bits(&res_in), "res") else {
@@ -501,6 +516,9 @@ fn test_kernel_02_rms_norm_and_add_rms_norm() {
     }
 }
 
+/// Quantized matmul matches the reference within `1e-2` for Q4 and Q8, group sizes 32 and 64,
+/// a ragged and a square shape, at `M = 1` (`qmv`), PLD widths 2 to 17 and prefill 32 and 64
+/// (`qmm`).
 #[test]
 fn test_kernels_03_04_05_qmv_and_qmm_q4_q8_pld_and_prefill() {
     let Some(rt) = get_runtime_or_skip() else {
@@ -526,7 +544,6 @@ fn test_kernels_03_04_05_qmv_and_qmm_q4_q8_pld_and_prefill() {
                     return;
                 };
 
-                // Test M = 1 (qmv), narrow PLD batches (2, 5, 9, 12, 13, 17), and prefill (32, 64).
                 for m in [1_usize, 2, 5, 9, 12, 13, 17, 32, 64] {
                     let x = rng.gen_f16_rounded_vec(m * k, 0.4);
                     let expected = ref_quant_matmul(&x, &qm, m);
@@ -603,6 +620,8 @@ fn test_kernels_03_04_05_qmv_and_qmm_q4_q8_pld_and_prefill() {
     }
 }
 
+/// The fused QK-norm + RoPE + KV write matches the reference within `1e-2` for Q, K and both
+/// caches, for a first decode token and a 13-row chunk at offset 19.
 #[test]
 fn test_kernel_06_qk_norm_rope_kv_write() {
     let Some(rt) = get_runtime_or_skip() else {
@@ -703,6 +722,9 @@ fn test_kernel_06_qk_norm_rope_kv_write() {
     }
 }
 
+/// Decode attention matches the reference within `1e-2` single-pass up to 128 positions and
+/// split-K at 320; causal prefill attention matches it for PLD and prefill widths at nonzero
+/// offsets, with poisoned slots past the window proving the mask holds.
 #[test]
 fn test_kernels_07_08_sdpa_decode_splitk_and_prefill_causal_mask() {
     let Some(rt) = get_runtime_or_skip() else {
@@ -714,7 +736,6 @@ fn test_kernels_07_08_sdpa_decode_splitk_and_prefill_causal_mask() {
     let d = 128_usize;
     let scale = 1.0 / (d as f32).sqrt();
 
-    // Kernel 7a (single-pass decode) + 7b/7c (split-K decode)
     for (seq_len, use_splitk) in [(1_usize, false), (17, false), (128, false), (320, true)] {
         let q = rng.gen_f16_rounded_vec(n_q * d, 0.8);
         let k_cache = rng.gen_f16_rounded_vec(seq_len * n_kv * d, 0.8);
@@ -799,7 +820,6 @@ fn test_kernels_07_08_sdpa_decode_splitk_and_prefill_causal_mask() {
         );
     }
 
-    // Kernel 8: tiled Flash-style causal GQA across PLD and prefill with offset causal mask.
     for (m, start_pos) in [
         (2_usize, 0_usize),
         (5, 7),
@@ -808,12 +828,12 @@ fn test_kernels_07_08_sdpa_decode_splitk_and_prefill_causal_mask() {
         (32, 0),
         (64, 15),
     ] {
-        let total_kv = start_pos + m + 8; // +8 future poisoned slots beyond causal window!
+        let total_kv = start_pos + m + 8;
         let q = rng.gen_f16_rounded_vec(m * n_q * d, 0.7);
         let mut k_cache = rng.gen_f16_rounded_vec(total_kv * n_kv * d, 0.7);
         let mut v_cache = rng.gen_f16_rounded_vec(total_kv * n_kv * d, 0.7);
 
-        // Poison slots strictly beyond `start_pos + m - 1` to catch any causal mask leak.
+        // The 8 slots past the causal window are poisoned, so a mask leak shows in the output.
         let poison_start = (start_pos + m) * n_kv * d;
         for val in &mut k_cache[poison_start..] {
             *val = 100.0;
@@ -872,6 +892,9 @@ fn test_kernels_07_08_sdpa_decode_splitk_and_prefill_causal_mask() {
     }
 }
 
+/// `silu_mul` and LoRA (fused, and two-stage A then B, ranks 8 to 32) match the reference
+/// within `1e-2`; 2-stage argmax over the full 151,936 vocab matches it and breaks ties to
+/// the lowest id; and `kv_zero_range` zeroes exactly its range in every layer.
 #[test]
 fn test_kernels_09_10_11_silu_mul_lora_argmax_and_kv_zero() {
     let Some(rt) = get_runtime_or_skip() else {
@@ -879,7 +902,6 @@ fn test_kernels_09_10_11_silu_mul_lora_argmax_and_kv_zero() {
     };
     let mut rng = DeterministicRng::new(606);
 
-    // Kernel 9: silu_mul
     let n_elems = 1027_usize;
     let gate = rng.gen_f16_rounded_vec(n_elems, 3.0);
     let up = rng.gen_f16_rounded_vec(n_elems, 2.0);
@@ -915,7 +937,6 @@ fn test_kernels_09_10_11_silu_mul_lora_argmax_and_kv_zero() {
     assert!(rt.commit_and_wait(cb, "silu").is_ok());
     assert!(max_abs_diff(&f16_bits_slice_to_f32(out_buf.as_slice()), &exp_swiglu) < 1e-2);
 
-    // Kernel 10: lora_ab_add (single-dispatch) and lora_a_proj + lora_b_add across r in {8, 16, 32}
     for rank in [8_usize, 16, 32] {
         for m in [1_usize, 12] {
             let k = 128_usize;
@@ -963,7 +984,6 @@ fn test_kernels_09_10_11_silu_mul_lora_argmax_and_kv_zero() {
             let Ok(enc_l) = MetalRuntime::new_compute_encoder(&cb_l, "lora") else {
                 return;
             };
-            // Single-dispatch fused `lora_ab_add`
             enc_l.setComputePipelineState(&rt.pipelines().lora_ab_add);
             bind_buffer(&enc_l, x_buf.mtl_buffer(), 0, 0);
             bind_buffer(&enc_l, a_buf.mtl_buffer(), 0, 1);
@@ -974,7 +994,6 @@ fn test_kernels_09_10_11_silu_mul_lora_argmax_and_kv_zero() {
                 mtl_size(div_ceil_usize(n, 64), m, 1),
                 mtl_size(64, 1, 1),
             );
-            // Two-stage `lora_a_proj` + `lora_b_add`
             enc_l.setComputePipelineState(&rt.pipelines().lora_a_proj);
             bind_buffer(&enc_l, x_buf.mtl_buffer(), 0, 0);
             bind_buffer(&enc_l, a_buf.mtl_buffer(), 0, 1);
@@ -1001,13 +1020,12 @@ fn test_kernels_09_10_11_silu_mul_lora_argmax_and_kv_zero() {
         }
     }
 
-    // Kernel 11a/11b: 2-stage GPU argmax at full production Qwen3 vocab_size = 151,936 + tie-break!
     let m_arg = 3_usize;
     let vocab = 151_936_usize;
     let mut logits = vec![-1.0_f32; m_arg * vocab];
     logits[42] = 7.5;
     logits[vocab + 151_935] = 9.25;
-    // Exact tie on row 2: indices 1000 and 120_000 both equal 5.5 -> lowest index (1000) MUST win!
+    // Row 2 ties at ids 1000 and 120_000; the lowest id must win.
     logits[2 * vocab + 1000] = 5.5;
     logits[2 * vocab + 120_000] = 5.5;
 
@@ -1058,7 +1076,6 @@ fn test_kernels_09_10_11_silu_mul_lora_argmax_and_kv_zero() {
         assert!((arg_out.as_slice()[row].value - exp_val).abs() < 1e-2);
     }
 
-    // Kernel 11c: kv_zero_range leaves prefix intact and writes 100% 0x00 bytes to wiped range.
     let (layers, max_ctx, n_kv, d) = (2_usize, 16_usize, 4_usize, 32_usize);
     let total = layers * max_ctx * n_kv * d;
     let Ok(mut k_buf) = rt.alloc_shared::<u16>(total, "zk") else {
@@ -1112,14 +1129,16 @@ fn test_kernels_09_10_11_silu_mul_lora_argmax_and_kv_zero() {
     }
 }
 
+/// For a 2-layer 0.6B-shaped model (`q_out = 2 * H`, Q8 embed, Q4 layers, LoRA on Q, V and
+/// down) and a 1.7B-shaped one (`q_out = H`, all Q4, no LoRA): a 13-token prefill and three
+/// decode steps each run in one command buffer and one encoder, with logits within `1e-2` of
+/// the reference and identical argmax.
 #[test]
 fn test_synthetic_multilayer_qwen3_0_6b_and_1_7b_geometries_single_encoder_and_lora() {
     let Some(rt) = get_runtime_or_skip() else {
         return;
     };
 
-    // Case A: Qwen3-0.6B geometry rule (q_out = 2 * H), 2 layers, hybrid Q8 embed + Q4 layers, LoRA on!
-    // Case B: Qwen3-1.7B geometry rule (q_out = H), 2 layers, pure Q4, LoRA off!
     let cases = [
         (
             "geom_0_6b_lora",
@@ -1184,7 +1203,6 @@ fn test_synthetic_multilayer_qwen3_0_6b_and_1_7b_geometries_single_encoder_and_l
             );
         }
 
-        // 1. Batched prefill (M = 13) in ONE command buffer and ONE encoder!
         let prompt: Vec<u32> = (0..13).map(|i| (i * 5 + 3) % 120).collect();
         let ref_prefill_logits = fixture.reference.forward_logits(&prompt, 0);
         let ref_prefill_argmax: Vec<u32> =
@@ -1210,7 +1228,6 @@ fn test_synthetic_multilayer_qwen3_0_6b_and_1_7b_geometries_single_encoder_and_l
             "{tag} prefill argmax mismatch"
         );
 
-        // 2. Follow-up M = 1 decode steps (pos = 13, 14, 15) verifying single-encoder + bit-exact argmax!
         let mut next_tok = gpu_argmax[gpu_argmax.len() - 1];
         for step in 0..3 {
             let pos = prompt.len() + step;
@@ -1240,6 +1257,10 @@ fn test_synthetic_multilayer_qwen3_0_6b_and_1_7b_geometries_single_encoder_and_l
     }
 }
 
+/// On the GPU: PLD decoding with a draft that diverges midway emits exactly the vanilla greedy
+/// tokens in fewer forward steps; after a cleanup turn every KV byte past the static prefix is
+/// zero in every layer while the prefix stays populated; and cleanup fails in `Standby` and
+/// `DeepSleep` and works again after each wake.
 #[test]
 fn test_pld_bit_exact_equivalence_gpu_kv_zeroing_and_ram_lifecycle() {
     let Some(rt) = get_runtime_or_skip() else {
@@ -1277,7 +1298,6 @@ fn test_pld_bit_exact_equivalence_gpu_kv_zeroing_and_ram_lifecycle() {
     assert!(eng_res.is_ok(), "engine load failed: {eng_res:?}");
     let Ok(mut engine) = eng_res else { return };
 
-    // 1. Vanilla M=1 greedy decode vs PLD M=2..17 batch verification MUST be 100% bit-exact!
     let prompt: Vec<u32> = (10..26).collect();
     let prefill_preds = engine.eval_batch_argmax(&prompt, 0);
     assert!(prefill_preds.is_ok());
@@ -1291,10 +1311,8 @@ fn test_pld_bit_exact_equivalence_gpu_kv_zeroing_and_ram_lifecycle() {
     let Ok(vanilla) = vanilla_res else { return };
     assert!(!vanilla.tokens.is_empty());
 
-    // Build a haystack containing the exact vanilla continuation so PLD drafts M=2..13 batches
-    // AND verifies partial/full acceptance + rollback against the live Metal GPU!
     let mut haystack = vanilla.tokens.clone();
-    // Perturb one token in the middle of the haystack to force a real PLD mismatch + KV rollback!
+    // One wrong token midway forces a rejected draft and a real KV rollback on the GPU.
     if haystack.len() > 8 {
         haystack[8] = (haystack[8] + 1) % 256;
     }
@@ -1340,7 +1358,6 @@ fn test_pld_bit_exact_equivalence_gpu_kv_zeroing_and_ram_lifecycle() {
         vanilla.forward_steps
     );
 
-    // 2. CleanupBackend warm_static_prefix + rewrite_with_pld + post-turn GPU KV-zeroing 0x00 proof!
     let prefix_res = engine.warm_static_prefix("Clean transcript.");
     assert!(prefix_res.is_ok());
     let Ok(prefix) = prefix_res else { return };
@@ -1352,7 +1369,6 @@ fn test_pld_bit_exact_equivalence_gpu_kv_zeroing_and_ram_lifecycle() {
     let Ok(resp) = resp_res else { return };
     assert!(resp.telemetry.prefill_tokens > 0);
 
-    // Verify 100% 0x00 bytes across ALL user-turn KV slots [prefix.token_len..max_ctx) in ALL layers!
     for layer in 0..cfg.num_hidden_layers {
         let kv_res = engine.read_kv_slot_bytes(layer, prefix.token_len, max_ctx);
         assert!(kv_res.is_ok());
@@ -1369,7 +1385,6 @@ fn test_pld_bit_exact_equivalence_gpu_kv_zeroing_and_ram_lifecycle() {
             "layer {layer} V cache had non-zero byte after post-turn zero_kv_cache()"
         );
 
-        // Static prefix KV slots [0..prefix.token_len) remain warm (non-zero)!
         let prefix_kv = engine.read_kv_slot_bytes(layer, 0, prefix.token_len);
         assert!(prefix_kv.is_ok());
         let Ok((pk, _pv)) = prefix_kv else { return };
@@ -1379,7 +1394,6 @@ fn test_pld_bit_exact_equivalence_gpu_kv_zeroing_and_ram_lifecycle() {
         );
     }
 
-    // 3. Full 3-state RAM lifecycle transitions: Active -> Standby -> Active -> DeepSleep -> Active.
     assert_eq!(engine.ram_state(), RamState::Active);
     assert!(engine.enter_standby().is_ok());
     assert_eq!(engine.ram_state(), RamState::Standby);
@@ -1400,12 +1414,13 @@ fn test_pld_bit_exact_equivalence_gpu_kv_zeroing_and_ram_lifecycle() {
     fixture.cleanup();
 }
 
+/// `serialize_aligned_safetensors` pads the header so the payload starts 16-byte aligned. Runs
+/// only on a Metal machine, though it touches no GPU; despite the name, it rejects nothing.
 #[test]
 fn test_misaligned_safetensors_rejected_cleanly() {
     let Some(rt) = get_runtime_or_skip() else {
         return;
     };
-    // Verify serialize_aligned_safetensors always produces 16-byte aligned payload base.
     let raw_bytes = vec![0_u8; 64];
     let st_res = serialize_aligned_safetensors(&[("t", "U32", vec![16], raw_bytes)]);
     assert!(st_res.is_ok());
@@ -1417,6 +1432,9 @@ fn test_misaligned_safetensors_rejected_cleanly() {
     let _ = rt;
 }
 
+/// BF16 weights with a `quantization_config` alias load (converted in memory), give logits
+/// within `0.25` of the F16 engine, and leave the file on disk untouched; the same file with
+/// every tensor 2 bytes off alignment loads and gives identical logits.
 #[test]
 fn test_bf16_weights_cow_conversion_and_quantization_config_alias() {
     let Some(rt) = get_runtime_or_skip() else {
@@ -1441,8 +1459,7 @@ fn test_bf16_weights_cow_conversion_and_quantization_config_alias() {
     assert!(fixture_res.is_ok());
     let Ok(fixture) = fixture_res else { return };
 
-    // Rewrite every F16 tensor in the synthetic safetensors file to BF16 to mirror upstream
-    // `mlx-community/Qwen3-*-4bit` checkpoints.
+    // BF16 mirrors upstream `mlx-community/Qwen3-*-4bit` checkpoints.
     let orig_path = fixture.model_root.join(&fixture.weights_rel);
     let orig_bytes_res = std::fs::read(&orig_path);
     assert!(orig_bytes_res.is_ok());
@@ -1492,7 +1509,6 @@ fn test_bf16_weights_cow_conversion_and_quantization_config_alias() {
     let bf16_path = fixture.model_root.join(&bf16_rel);
     assert!(std::fs::write(&bf16_path, &bf16_st_bytes).is_ok());
 
-    // Write config.json using `quantization_config` alias instead of `quantization`.
     let cfg_json = format!(
         r#"{{
             "num_hidden_layers": {},
@@ -1535,7 +1551,6 @@ fn test_bf16_weights_cow_conversion_and_quantization_config_alias() {
     assert!(eng_res.is_ok(), "BF16 engine load failed: {eng_res:?}");
     let Ok(mut engine) = eng_res else { return };
 
-    // Verify BF16 forward produces close logits vs the F16 engine.
     let f16_cfg = Qwen3MetalConfig::synthetic(
         fixture.model_root.clone(),
         fixture.weights_rel.clone(),
@@ -1562,7 +1577,6 @@ fn test_bf16_weights_cow_conversion_and_quantization_config_alias() {
         "BF16->F16 logits diverged too far from F16: {diff}"
     );
 
-    // Verify disk file was never mutated by COW conversion.
     let on_disk_after = std::fs::read(&bf16_path);
     assert!(on_disk_after.is_ok());
     if let Ok(bytes_after) = on_disk_after {
@@ -1611,6 +1625,9 @@ fn shift_safetensors_payload(st_bytes: &[u8], pad: usize) -> Vec<u8> {
     out
 }
 
+/// A 13-token prefill over two chunks gives the same final argmax and layer-0 KV bytes whether
+/// every row is evaluated or only the last, and a KV-only chunk runs exactly 4 fewer dispatches
+/// (final norm, `lm_head`, two argmax stages).
 #[test]
 fn test_logits_mode_prefill_parity_and_dispatch_reduction() {
     let Some(rt) = get_runtime_or_skip() else {
@@ -1652,7 +1669,6 @@ fn test_logits_mode_prefill_parity_and_dispatch_reduction() {
 
     let prompt: Vec<u32> = (0..13).map(|i| (i * 7 + 5) % 120).collect();
 
-    // Baseline: full AllRows argmax across both chunks.
     let all_rows = engine.eval_batch_argmax(&prompt, 0);
     assert!(all_rows.is_ok());
     let Ok(all_preds) = all_rows else { return };
@@ -1662,7 +1678,6 @@ fn test_logits_mode_prefill_parity_and_dispatch_reduction() {
     assert!(baseline_kv.is_ok());
     let Ok(baseline_kv) = baseline_kv else { return };
 
-    // Fast path: LogitsMode::None on chunk 0 + LogitsMode::LastRowOnly on chunk 1.
     assert!(engine.zero_kv_cache().is_ok());
     let last_only = engine.eval_prefill_last_argmax(&prompt, 0);
     assert!(last_only.is_ok());
@@ -1673,7 +1688,6 @@ fn test_logits_mode_prefill_parity_and_dispatch_reduction() {
     let Ok(fast_kv) = fast_kv else { return };
     assert_eq!(fast_kv, baseline_kv);
 
-    // LogitsMode::None skips final RMSNorm + lm_head + 2-stage argmax (4 fewer dispatches).
     assert!(engine.zero_kv_cache().is_ok());
     assert!(engine.eval_prefill_kv_only(&prompt[..5], 0).is_ok());
     let kv_only_dispatches = engine.last_step_stats().dispatches;
@@ -1686,6 +1700,10 @@ fn test_logits_mode_prefill_parity_and_dispatch_reduction() {
     fixture.cleanup();
 }
 
+/// An `mlx-lm` adapter (every PEFT tensor transposed, rank and scale in `adapter_config.json`)
+/// reads as rank 8, alpha 16, and gives logits within `1e-5` of the PEFT adapter with the same
+/// argmax, without changing the file on disk. A file mixing PEFT A with MLX B fails as
+/// `InvalidWeights`.
 #[test]
 fn test_mlx_lora_auto_transpose_matches_peft_logits_and_preserves_disk_file() {
     use owo_qwen3_metal::{
@@ -1730,7 +1748,6 @@ fn test_mlx_lora_auto_transpose_matches_peft_logits_and_preserves_disk_file() {
         return;
     };
 
-    // Transpose every 2D FP16 tensor in the PEFT LoRA file into `mlx-lm` shape (`[in, rank]` / `[rank, out]`).
     let Ok(peft_bytes) = std::fs::read(fixture.model_root.join(&peft_rel)) else {
         fixture.cleanup();
         return;
@@ -1763,7 +1780,7 @@ fn test_mlx_lora_auto_transpose_matches_peft_logits_and_preserves_disk_file() {
         mlx_names.push(name.clone());
         mlx_meta.push(("F16", vec![cols, rows], transposed.clone()));
 
-        // Build a deliberately corrupted mixed-layout file (PEFT A + MLX B) for negative testing.
+        // The mixed file pairs PEFT-layout A with MLX-layout B, which must be rejected.
         mixed_names.push(name.clone());
         if name.ends_with(".lora_b") {
             mixed_meta.push(("F16", vec![cols, rows], transposed));
@@ -1794,7 +1811,6 @@ fn test_mlx_lora_auto_transpose_matches_peft_logits_and_preserves_disk_file() {
         .is_ok()
     );
 
-    // Verify metadata parser extracts `rank = 8` and `alpha = scale * rank = 16.0`.
     let meta_res = read_lora_adapter_metadata(&fixture.model_root, &mlx_rel);
     assert!(meta_res.is_ok(), "metadata read failed: {meta_res:?}");
     if let Ok((meta_rank, meta_alpha)) = meta_res {
@@ -1850,14 +1866,12 @@ fn test_mlx_lora_auto_transpose_matches_peft_logits_and_preserves_disk_file() {
         );
     }
 
-    // Verify disk file remained byte-for-byte immutable after COW transpose.
     let after_bytes = std::fs::read(&mlx_abs);
     assert!(after_bytes.is_ok());
     if let Ok(disk_bytes) = after_bytes {
         assert_eq!(disk_bytes, mlx_bytes);
     }
 
-    // Mixed PEFT/MLX shape corruption must fail closed.
     let bad_attach = mlx_engine.attach_lora(mixed_rel, rank, alpha, None);
     assert!(
         matches!(bad_attach, Err(MetalEngineError::InvalidWeights { .. })),

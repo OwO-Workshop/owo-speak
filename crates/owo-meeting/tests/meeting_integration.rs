@@ -26,14 +26,19 @@ use owo_meeting::{
 };
 use owo_store::{INDEX_FILENAME, TranscriptStore};
 
+/// Per-process counter that keeps each [`TestDir`] name unique across parallel tests.
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Isolated `0700` test directory under Cargo's target tmpdir (never `/tmp`).
 struct TestDir {
+    /// The `0700` workspace directory; removed on drop.
     path: PathBuf,
 }
 
 impl TestDir {
+    /// Creates a fresh `0700` dir `owo-mtg-<label>-<pid>-<n>`, wiping any stale one of that name.
+    ///
+    /// Fails on any filesystem error.
     fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         fs::create_dir_all(&base)?;
@@ -54,6 +59,7 @@ impl TestDir {
 }
 
 impl Drop for TestDir {
+    /// Restores `0700` and removes the tree; errors go to stderr.
     fn drop(&mut self) {
         if let Err(err) = fs::set_permissions(&self.path, Permissions::from_mode(0o700))
             && err.kind() != std::io::ErrorKind::NotFound
@@ -74,7 +80,10 @@ impl Drop for TestDir {
     }
 }
 
-/// Synthesizes 48 kHz voiced formant speech guaranteed to trigger VAD cleanly.
+/// Synthesizes `num_samples` of 48 kHz voiced formant speech at pitch `f0` Hz that triggers VAD.
+///
+/// 18 harmonics shaped by three vowel formants, with slow pitch and amplitude wobble, clamped to
+/// `±0.95`. Deterministic.
 fn synth_speech_48k(num_samples: usize, f0: f32) -> Vec<f32> {
     let sr = 48_000.0_f32;
     (0..num_samples)
@@ -98,13 +107,18 @@ fn synth_speech_48k(num_samples: usize, f0: f32) -> Vec<f32> {
 
 /// Scripted ASR backend tracking max concurrency (`<= 1`) and returning canned texts.
 struct ScriptedSingleAsr {
+    /// Texts returned in call order; `"fallback segment"` once empty.
     responses: VecDeque<String>,
+    /// Calls in flight right now.
     active: Arc<AtomicUsize>,
+    /// Highest `active` seen; shared so the test can read it after the session takes the backend.
     max_active: Arc<AtomicUsize>,
+    /// Total calls; shared for the same reason.
     calls: Arc<AtomicUsize>,
 }
 
 impl ScriptedSingleAsr {
+    /// Builds a backend that answers with `texts` in order, all counters at zero.
     fn new(texts: impl IntoIterator<Item = &'static str>) -> Self {
         Self {
             responses: texts.into_iter().map(str::to_owned).collect(),
@@ -116,6 +130,9 @@ impl ScriptedSingleAsr {
 }
 
 impl AsrBackend for ScriptedSingleAsr {
+    /// Returns the next scripted text as one segment and one word spanning the whole request.
+    ///
+    /// Fails only if the span is rejected, which leaves `active` incremented.
     fn transcribe_segment(&mut self, request: &AsrRequest) -> AsrResult<AsrTranscript> {
         let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_active.fetch_max(cur, Ordering::SeqCst);
@@ -149,6 +166,9 @@ impl AsrBackend for ScriptedSingleAsr {
     }
 }
 
+/// Recursively lists every non-directory path under `root`.
+///
+/// Fails on any `read_dir` error.
 fn collect_all_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for entry in fs::read_dir(root)? {
@@ -170,12 +190,12 @@ fn end_to_end_dual_channel_meeting_streams_encrypted_segments_with_zero_plaintex
     let store = TranscriptStore::open(dir.path(), InMemoryKeyProvider::new())?;
 
     let timebase = HostTimeBase::APPLE_SILICON_24MHZ;
-    let origin_ht = 24_000_000_u64; // 1.000 s
-    let chunk_48k = 4_800_usize; // 100 ms @ 48 kHz
+    let origin_ht = 24_000_000_u64;
+    let chunk_48k = 4_800_usize;
     let ticks_per_100ms = timebase.samples_to_ticks(chunk_48k as u64, 48_000)?;
 
-    let me_voice = synth_speech_48k(chunk_48k * 6, 130.0); // 600 ms
-    let others_voice = synth_speech_48k(chunk_48k * 6, 210.0); // 600 ms
+    let me_voice = synth_speech_48k(chunk_48k * 6, 130.0);
+    let others_voice = synth_speech_48k(chunk_48k * 6, 210.0);
     let silence = vec![0.0_f32; chunk_48k];
 
     // Timeline (30 x 100 ms = 3.0 s total):
@@ -256,11 +276,9 @@ fn end_to_end_dual_channel_meeting_streams_encrypted_segments_with_zero_plaintex
             .any(|e| matches!(e, MeetingEvent::SessionStopped { total_segments: 3 }))
     );
 
-    // Single shared AsrBackend invariant: max in-flight calls == 1.
     assert_eq!(session.max_asr_in_flight(), 1);
     assert_eq!(asr_max_active.load(Ordering::SeqCst), 1);
 
-    // Verify encrypted transcript stored in owo-store has all 3 chronological segments.
     let loaded = session
         .store()
         .load("meeting-e2e-001")?
@@ -285,8 +303,6 @@ fn end_to_end_dual_channel_meeting_streams_encrypted_segments_with_zero_plaintex
     assert!(loaded.record.segments[0].start_ms < loaded.record.segments[1].start_ms);
     assert!(loaded.record.segments[1].start_ms < loaded.record.segments[2].start_ms);
 
-    // Verify ONLY encrypted `.owot` and `index.enc` exist on disk:
-    // zero plaintext `.md`/`.json`, zero raw audio `.wav`/`.pcm`/`.raw`/`.caf`, and zero plaintext text in raw file bytes!
     let files = collect_all_files(dir.path())?;
     assert_eq!(
         files.len(),
@@ -321,10 +337,10 @@ fn end_to_end_builtin_speaker_bleed_suppresses_delayed_ch1_leakage_into_ch0()
 
     let timebase = HostTimeBase::NANOS_1TO1;
     let origin_ht = 1_000_000_000_u64;
-    let chunk_16k = 1_600_usize; // 100 ms @ 16 kHz (direct 16 kHz fixture)
-    let delay_samples = 960_usize; // 60 ms acoustic speaker-to-mic delay (upper half of 10-80 ms range)
+    let chunk_16k = 1_600_usize;
+    // 60 ms: the far end of the speaker-to-mic delay the bleed gate must catch.
+    let delay_samples = 960_usize;
 
-    // Build 1.6 s broadband voiced-like Ch1 speech + trailing silence.
     let mut seed = 0x4242_1337_9999_0001_u64;
     let ch1_speech: Vec<f32> = (0..chunk_16k * 10)
         .map(|n| {
@@ -343,7 +359,7 @@ fn end_to_end_builtin_speaker_bleed_suppresses_delayed_ch1_leakage_into_ch0()
     let mut ch1_full = vec![0.0_f32; total_samples];
     ch1_full[chunk_16k..chunk_16k * 11].copy_from_slice(&ch1_speech);
 
-    // Ch0 receives pure 60 ms delayed attenuated speaker bleed of Ch1 (0.40 gain).
+    // Ch0 hears only Ch1's bleed (60 ms late, 0.40 gain), never speech of its own.
     let mut ch0_full = vec![0.0_f32; total_samples];
     for (dst, &src) in ch0_full[delay_samples..]
         .iter_mut()
@@ -504,7 +520,7 @@ fn long_others_utterance_with_overlapping_short_me_crosstalk_preserves_chronolog
 
     let timebase = HostTimeBase::NANOS_1TO1;
     let origin_ht = 1_000_000_000_u64;
-    let chunk_48k = 4_800_usize; // 100 ms @ 48 kHz
+    let chunk_48k = 4_800_usize;
 
     // Others speaks continuously from t = 100 ms .. 1900 ms (1.8 s).
     // Me interjects briefly from t = 500 ms .. 900 ms (400 ms) -> finishes VAD BEFORE Others!
@@ -591,7 +607,7 @@ fn end_to_end_earshot_vad_dual_channel_session_commits_clean_encrypted_transcrip
 
     let timebase = HostTimeBase::APPLE_SILICON_24MHZ;
     let origin_ht = 48_000_000_u64;
-    let chunk_48k = 4_800_usize; // 100 ms @ 48 kHz
+    let chunk_48k = 4_800_usize;
     let ticks_per_100ms = timebase.samples_to_ticks(chunk_48k as u64, 48_000)?;
 
     let voice = synth_speech_48k(chunk_48k * 6, 135.0);

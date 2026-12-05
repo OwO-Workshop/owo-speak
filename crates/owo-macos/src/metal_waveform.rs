@@ -3,7 +3,8 @@
 //!
 //! Enforces strict `0 Hz / 0 mW` idle power gating via `CAMetalDisplayLink::setPaused(true)`,
 //! zero per-frame heap allocations inside `metalDisplayLink:needsUpdate:`, and triple-buffered
-//! 256-byte-aligned uniform slots so CPU writes never race in-flight GPU frames.
+//! 256-byte-aligned uniform slots so CPU writes stay clear of the two frames that can be in
+//! flight.
 
 use std::cell::RefCell;
 use std::mem::{align_of, offset_of, size_of};
@@ -45,8 +46,11 @@ pub const OWO_PILL_VERTEX_FN: &str = "owo_pill_vertex";
 /// Fragment entry point name in [`OWO_PILL_MSL_SOURCE`].
 pub const OWO_PILL_FRAGMENT_FN: &str = "owo_pill_fragment";
 /// Number of triple-buffered uniform slots inside the single `StorageModeShared` buffer.
+///
+/// Three keeps the CPU's slot apart from the two frames Core Animation may still have queued.
 pub const UNIFORM_RING_SLOTS: usize = 3;
-/// Metal constant-buffer offset alignment on Apple Silicon (`256` bytes).
+/// Byte stride between uniform slots: Metal's constant-buffer offset alignment (`256`), which
+/// also covers the 96-byte [`OwoPillUniforms`].
 pub const UNIFORM_SLOT_STRIDE_BYTES: usize = 256;
 
 /// `#[repr(C)]` uniform payload matching `struct OwoPillUniforms` in `shaders/owo_pill.metal`
@@ -81,6 +85,8 @@ pub struct OwoPillUniforms {
 impl OwoPillUniforms {
     /// Builds a sanitized, finite [`OwoPillUniforms`] struct from HUD state and waveform data
     /// using the canonical [`HudState::theme`].
+    ///
+    /// Sanitizes as [`Self::from_frame_with_colors`] does.
     pub fn from_frame(
         state: HudState,
         snapshot: WaveformSnapshot,
@@ -93,6 +99,9 @@ impl OwoPillUniforms {
     }
 
     /// Builds a sanitized, finite [`OwoPillUniforms`] struct using an explicit resolved [`HudTheme`].
+    ///
+    /// Tint is the theme's accent, secondary its secondary ink; sanitizes as
+    /// [`Self::from_frame_with_colors`] does.
     pub fn from_frame_with_theme(
         state: HudState,
         theme: HudTheme,
@@ -114,6 +123,12 @@ impl OwoPillUniforms {
 
     /// Builds a sanitized, finite [`OwoPillUniforms`] struct from pre-resolved RGBA accent and
     /// secondary colors (used wait-free inside `metalDisplayLink:needsUpdate:`).
+    ///
+    /// Colors, bands, RMS, peak and pulse clamp to `0.0..=1.0` (non-finite → `0.0`). Time wraps
+    /// at one hour so `sin` keeps its precision, non-finite → `0.0`. A non-finite or non-positive
+    /// viewport side becomes `1.0`; a scale below `1.0` or non-finite becomes `1.0`. Pulse is a
+    /// sine per state for Processing/Error/Sleeping, `1.0` for Committed, RMS-driven while
+    /// listening or recording, and `0.0` when hidden or resting.
     pub fn from_frame_with_colors(
         state: HudState,
         tint_color: [f32; 4],
@@ -191,7 +206,8 @@ impl OwoPillUniforms {
     }
 }
 
-/// Converts a [`DisplayRefreshProfile`] to QuartzCore's [`CAFrameRateRange`].
+/// Converts a [`DisplayRefreshProfile`] to QuartzCore's [`CAFrameRateRange`] (min, max,
+/// preferred), field for field.
 pub fn to_ca_frame_rate_range(profile: DisplayRefreshProfile) -> CAFrameRateRange {
     CAFrameRateRange::new(
         profile.minimum_fps,
@@ -219,6 +235,9 @@ pub enum ShaderCompileOutcome {
 
 /// Compiles [`OWO_PILL_MSL_SOURCE`] via the active Apple Silicon Metal device (if available) and
 /// confirms both `owo_pill_vertex` and `owo_pill_fragment` functions resolve cleanly.
+///
+/// Returns [`ShaderCompileOutcome::SkippedUnavailable`] when there is no Metal device. Fails
+/// with [`MacOsError::PlatformApi`] on a compile error or a missing entry point.
 pub fn verify_shader_runtime_compilation() -> MacOsResult<ShaderCompileOutcome> {
     let Some(device) = MTLCreateSystemDefaultDevice() else {
         return Ok(ShaderCompileOutcome::SkippedUnavailable {
@@ -257,6 +276,11 @@ pub fn verify_shader_runtime_compilation() -> MacOsResult<ShaderCompileOutcome> 
 
 /// Compiles `shader_path` via `xcrun -sdk macosx metal` -> `.air` -> `metallib` into `scratch_dir`
 /// whenever the Xcode `MetalToolchain` CLI is installed on the host.
+///
+/// Writes `owo_pill.air` and `owo_pill.metallib` into `scratch_dir`, which must exist. Returns
+/// [`ShaderCompileOutcome::SkippedUnavailable`] when `xcrun` or the toolchain is missing. Fails
+/// with [`MacOsError::Io`] when `xcrun` cannot be spawned, or [`MacOsError::PlatformApi`] with
+/// its stderr when a step exits non-zero.
 pub fn verify_shader_xcrun_compilation(
     shader_path: &Path,
     scratch_dir: &Path,
@@ -320,16 +344,24 @@ pub fn verify_shader_xcrun_compilation(
 }
 
 /// Shared atomic HUD state handle read wait-free inside `metalDisplayLink:needsUpdate:`.
+///
+/// Colors and scale are stored as `f32` bits. Writers store colors before `mode` (`Release`)
+/// and readers load `mode` first (`Acquire`), so a reader that sees a new mode sees its colors.
 #[derive(Debug)]
 pub struct SharedHudRenderState {
+    /// [`HudState::shader_mode`] of the state to render.
     mode: AtomicU32,
+    /// Backing scale factor, as `f32` bits; always finite and `>= 1.0`.
     scale_bits: AtomicU32,
+    /// Accent RGBA, as `f32` bits.
     tint_bits: [AtomicU32; 4],
+    /// Secondary ink RGBA, as `f32` bits.
     secondary_bits: [AtomicU32; 4],
 }
 
 impl SharedHudRenderState {
-    /// Creates a render state initialized to [`HudState::Hidden`] at `scale_factor`.
+    /// Creates a render state initialized to [`HudState::Hidden`] and its theme colors at
+    /// `scale_factor` (`2.0` when non-finite or below `1.0`).
     pub fn new(scale_factor: f32) -> Self {
         let safe_scale = if scale_factor.is_finite() && scale_factor >= 1.0 {
             scale_factor
@@ -365,7 +397,8 @@ impl SharedHudRenderState {
         self.mode.store(state.shader_mode(), Ordering::Release);
     }
 
-    /// Updates the display scale factor wait-free.
+    /// Updates the display scale factor wait-free; a non-finite value or one below `1.0` is
+    /// ignored.
     pub fn set_scale_factor(&self, scale_factor: f32) {
         if scale_factor.is_finite() && scale_factor >= 1.0 {
             self.scale_bits
@@ -373,7 +406,7 @@ impl SharedHudRenderState {
         }
     }
 
-    /// Loads the current [`HudState`].
+    /// Loads the current [`HudState`]; an unknown mode reads as [`HudState::Hidden`].
     pub fn state(&self) -> HudState {
         match self.mode.load(Ordering::Acquire) {
             1 => HudState::Listening,
@@ -389,6 +422,9 @@ impl SharedHudRenderState {
     }
 
     /// Loads the current tint and secondary RGBA colors wait-free.
+    ///
+    /// Each channel loads on its own, so a read racing [`Self::set_state_with_theme`] can mix
+    /// old and new channels for one frame.
     pub fn colors(&self) -> ([f32; 4], [f32; 4]) {
         let tint =
             std::array::from_fn(|i| f32::from_bits(self.tint_bits[i].load(Ordering::Relaxed)));
@@ -403,20 +439,34 @@ impl SharedHudRenderState {
     }
 }
 
+/// Everything [`render_single_frame`] needs, built once in
+/// [`MetalWaveformRenderer::attach_to_view`] and owned by the delegate.
 struct RenderDelegateState {
+    /// Queue each frame's command buffer comes from.
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    /// Compiled pill pipeline (BGRA8, premultiplied-alpha blending).
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// Shared buffer of [`UNIFORM_RING_SLOTS`] slots, [`UNIFORM_SLOT_STRIDE_BYTES`] apart.
     uniform_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// Audio meter the capture side publishes into.
     meter: Arc<SharedMeterBuffer>,
+    /// HUD state, colors and scale set from the main thread.
     render_state: Arc<SharedHudRenderState>,
+    /// Envelope smoother between raw meter snapshots and the shader.
     smoother: WaveformSmoother,
+    /// Whether the last frame was animating; a change resets the smoother.
     was_visible: bool,
+    /// Meter generation last fed to the smoother; an unchanged one decays instead.
     last_generation: u64,
+    /// Presentation timestamp of the first frame, the zero of the shader clock.
     first_timestamp: Option<f64>,
+    /// Frame counter; modulo [`UNIFORM_RING_SLOTS`] picks the slot.
     slot_index: usize,
 }
 
+/// Instance variables of [`OwOMetalDisplayLinkDelegate`].
 struct DisplayLinkDelegateIvars {
+    /// Render state; `RefCell` because the delegate callback gets `&self`.
     inner: RefCell<RenderDelegateState>,
 }
 
@@ -429,6 +479,7 @@ define_class!(
     unsafe impl NSObjectProtocol for OwOMetalDisplayLinkDelegate {}
 
     unsafe impl CAMetalDisplayLinkDelegate for OwOMetalDisplayLinkDelegate {
+        /// Renders one frame; a re-entrant call (state already borrowed) skips the frame.
         #[unsafe(method(metalDisplayLink:needsUpdate:))]
         fn metal_display_link_needs_update(
             &self,
@@ -444,6 +495,7 @@ define_class!(
 );
 
 impl OwOMetalDisplayLinkDelegate {
+    /// Allocates and initializes a delegate owning `inner`.
     fn new(inner: RenderDelegateState) -> Retained<Self> {
         let alloc = Self::alloc().set_ivars(DisplayLinkDelegateIvars {
             inner: RefCell::new(inner),
@@ -454,6 +506,11 @@ impl OwOMetalDisplayLinkDelegate {
 }
 
 /// Encodes and presents a single 120 Hz Metal SDF waveform frame with zero Rust heap allocations.
+///
+/// Draws nothing for a non-animating state (resetting the smoother on the way out) or a drawable
+/// under one pixel. Steps the smoother on a new meter generation, else decays it. Writes the
+/// uniforms into the next ring slot and draws one 3-vertex triangle. A missing command buffer
+/// or encoder skips the frame silently.
 fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayLinkUpdate) {
     let hud_state = state.render_state.state();
     if !hud_state.is_animating() {
@@ -509,10 +566,10 @@ fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayL
     }
 
     let base_ptr = state.uniform_buffer.contents().as_ptr().cast::<u8>();
-    // SAFETY: `uniform_buffer` was allocated with `StorageModeShared` and length
-    // `UNIFORM_RING_SLOTS * UNIFORM_SLOT_STRIDE_BYTES`. `byte_offset` is a multiple of 256
-    // (exceeding `align_of::<OwoPillUniforms>() == 16`), bounds were verified above, and the
-    // 3-slot ring prevents overwriting a slot still being read by an in-flight drawable pass.
+    // SAFETY: `uniform_buffer` is `StorageModeShared` CPU-visible memory, the write is
+    // bounds-checked above, and `byte_offset` is a multiple of 256, so it meets
+    // `align_of::<OwoPillUniforms>() == 16`. Nothing waits on the GPU: a frame more than two
+    // behind could read a slot mid-write, which tears that frame's plain-`f32` uniforms only.
     unsafe {
         let dst = base_ptr.add(byte_offset).cast::<OwoPillUniforms>();
         ptr::write(dst, uniforms);
@@ -553,19 +610,32 @@ fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayL
 }
 
 /// Native 120 Hz `CAMetalLayer` + `CAMetalDisplayLink` renderer attached to the pill's center view.
+///
+/// Main-thread only. Dropping it pauses and invalidates the display link.
 pub struct MetalWaveformRenderer {
+    /// Layer installed as the host view's backing layer.
     layer: Retained<CAMetalLayer>,
+    /// Display link driving frames; paused whenever the state is not animating.
     display_link: Retained<CAMetalDisplayLink>,
+    /// Keeps the delegate alive; the display link holds it only weakly.
     _delegate: Retained<OwOMetalDisplayLinkDelegate>,
+    /// Meter shared with the renderer; cleared when the pill stops animating.
     meter: Arc<SharedMeterBuffer>,
+    /// State shared with the delegate.
     render_state: Arc<SharedHudRenderState>,
+    /// Theme the per-state colors come from.
     unified_theme: UnifiedTheme,
+    /// Last state applied, so unchanged states are no-ops.
     last_state: Option<HudState>,
 }
 
 impl MetalWaveformRenderer {
     /// Initializes Metal pipeline, shared triple-buffered uniforms, `CAMetalLayer`, and a paused
     /// (`0 Hz / 0 mW`) `CAMetalDisplayLink` attached to `host_view`.
+    ///
+    /// Replaces `host_view`'s layer. `scale_factor` below `1.0` or non-finite becomes `2.0`.
+    /// Fails with [`MacOsError::PlatformApi`] when there is no Metal device, or the queue,
+    /// shader library, entry points, pipeline or uniform buffer cannot be created.
     pub fn attach_to_view(
         host_view: &NSView,
         meter: Arc<SharedMeterBuffer>,
@@ -698,6 +768,8 @@ impl MetalWaveformRenderer {
     }
 
     /// Updates the resolved [`UnifiedTheme`] used for Metal waveform accents and highlights.
+    ///
+    /// Recolors the current state at once; an unchanged theme is a no-op.
     pub fn set_theme(&mut self, theme: UnifiedTheme) {
         if self.unified_theme == theme {
             return;
@@ -727,6 +799,9 @@ impl MetalWaveformRenderer {
     }
 
     /// Updates `CAMetalLayer` backing scale & drawable dimensions after a display DPI change.
+    ///
+    /// A non-finite scale or one below `1.0` becomes `1.0`; each drawable side is at least one
+    /// pixel.
     pub fn resize(&self, logical_width: f64, logical_height: f64, scale_factor: f64) {
         let safe_scale = if scale_factor.is_finite() && scale_factor >= 1.0 {
             scale_factor
@@ -742,6 +817,8 @@ impl MetalWaveformRenderer {
     }
 
     /// Cleanly pauses and invalidates the `CAMetalDisplayLink` during shutdown.
+    ///
+    /// Permanent: an invalidated link never fires again, even if unpaused.
     pub fn invalidate(&self) {
         self.display_link.setPaused(true);
         self.display_link.invalidate();
@@ -749,14 +826,17 @@ impl MetalWaveformRenderer {
 }
 
 impl DisplayLinkBackend for MetalWaveformRenderer {
+    /// Pauses or resumes the display link directly, bypassing the HUD state.
     fn set_paused(&mut self, paused: bool) {
         self.display_link.setPaused(paused);
     }
 
+    /// Whether the display link is paused.
     fn is_paused(&self) -> bool {
         self.display_link.isPaused()
     }
 
+    /// Applies `profile`'s frame-rate range and frame latency to the display link.
     fn set_refresh_profile(&mut self, profile: DisplayRefreshProfile) {
         self.display_link
             .setPreferredFrameRateRange(to_ca_frame_rate_range(profile));
@@ -766,6 +846,7 @@ impl DisplayLinkBackend for MetalWaveformRenderer {
 }
 
 impl Drop for MetalWaveformRenderer {
+    /// Calls [`MetalWaveformRenderer::invalidate`].
     fn drop(&mut self) {
         self.invalidate();
     }
@@ -860,8 +941,7 @@ mod tests {
     #[test]
     fn metal_shader_compiles_with_runtime_device_and_optional_xcrun_toolchain()
     -> Result<(), Box<dyn std::error::Error>> {
-        // 1. Live Apple Silicon Metal runtime compiler check (always compiles on M-series Macs;
-        //    skips gracefully only when no GPU device exists on headless CI VMs).
+        // Skips only on a headless CI VM with no GPU device.
         let runtime_outcome = verify_shader_runtime_compilation()?;
         match runtime_outcome {
             ShaderCompileOutcome::CompiledRuntime { device_name } => {
@@ -871,7 +951,6 @@ mod tests {
             ShaderCompileOutcome::CompiledOfflineToolchain => {}
         }
 
-        // 2. Offline xcrun metal -> .air -> .metallib check whenever MetalToolchain is installed.
         let shader_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/owo_pill.metal");
         assert!(shader_path.is_file());
         let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(

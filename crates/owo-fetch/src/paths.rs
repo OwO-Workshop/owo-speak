@@ -81,6 +81,9 @@ pub struct ResolvedDestination {
 
 /// Resolves the target models directory using precedence:
 /// `--dest` > `OWO_SPEAK_MODELS_DIR` > `OWO_SPEAK_APP_GROUP_DIR/models` > XPC container default.
+///
+/// Lexical checks only; nothing is created. Fails with [`FetchError::InvalidDestination`] when
+/// no tier applies (`HOME` unset too) or the path is empty, has control chars, or has `..`.
 pub fn resolve_destination(
     cli_dest: Option<&Path>,
     env: &PathEnv,
@@ -155,6 +158,8 @@ pub fn check_ane_sandbox_compatibility(path: &Path, home_dir: Option<&Path>) -> 
 /// Validates that `dest` and its existing parent directory are free of traversal, symlinks,
 /// and group/world-writable permissions (`mode & 0o022 != 0`), then creates/tightens `dest`
 /// to `0700` owned by the current user via [`owo_core::ensure_private_dir`].
+///
+/// Returns the canonical path. Fails on the first check that does not hold.
 pub fn prepare_destination_dir(dest: &Path) -> FetchResult<PathBuf> {
     validate_destination_lexical(dest)?;
     let normalized = strip_trailing_slashes(dest);
@@ -167,6 +172,8 @@ pub fn prepare_destination_dir(dest: &Path) -> FetchResult<PathBuf> {
 ///
 /// Rejects traversal, symlinks (including trailing-slash symlinks on macOS), group/world-writable
 /// parents (`mode & 0o022 != 0`), wrong ownership, and insecure permissions (`mode != 0o700`).
+///
+/// Returns the canonical path; also fails when `dir` is missing or not a directory.
 pub fn validate_existing_models_dir(dir: &Path) -> FetchResult<PathBuf> {
     validate_destination_lexical(dir)?;
     let normalized = strip_trailing_slashes(dir);
@@ -302,6 +309,8 @@ mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::symlink;
 
+    /// Creates a fresh `0700` `owo-fetch-paths-<label>-<pid>` under the user temp dir
+    /// (`$TMPDIR`, never `/tmp`), clearing any leftover. Fails with the underlying I/O error.
     fn test_temp_root(label: &str) -> FetchResult<PathBuf> {
         let base =
             std::env::temp_dir().join(format!("owo-fetch-paths-{label}-{}", std::process::id()));

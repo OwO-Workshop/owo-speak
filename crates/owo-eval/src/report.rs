@@ -17,6 +17,8 @@ const ASCII_CONTROL_MAX: u8 = 0x1F;
 const ASCII_DEL: u8 = 0x7F;
 
 /// Serializes an [`EvalReport`] into deterministic pretty-printed JSON.
+///
+/// Fails with [`EvalError::JsonSerialize`] when serialization fails.
 pub fn render_json_report(report: &EvalReport) -> EvalResult<String> {
     serde_json::to_string_pretty(report).map_err(|err| EvalError::JsonSerialize {
         message: err.to_string(),
@@ -196,6 +198,9 @@ pub fn render_markdown_report(report: &EvalReport) -> String {
 /// Atomically writes `content` to `path` via `owo_core::atomic_write_private` (`0700` dir,
 /// `0600` file, `sync_all`, atomic `rename`), refusing `/tmp`, `/private/tmp`, `/var/tmp`,
 /// symlinks, `..` traversal, and bare filenames without an explicit parent directory.
+///
+/// Also refuses control characters and a parent that canonicalizes into a system tmp dir.
+/// Fails with [`EvalError::UnsafePath`] for any of these, or the write's own error.
 pub fn write_report_atomic(path: &Path, content: &str) -> EvalResult<()> {
     validate_output_path(path)?;
 
@@ -223,6 +228,8 @@ pub fn write_report_atomic(path: &Path, content: &str) -> EvalResult<()> {
     Ok(())
 }
 
+/// Lexically checks a report path: non-empty, no ASCII or Unicode control characters, no `..`,
+/// and not under a system tmp dir. Fails with [`EvalError::UnsafePath`] naming the problem.
 fn validate_output_path(path: &Path) -> EvalResult<()> {
     let raw = path.as_os_str().as_encoded_bytes();
     if raw.is_empty() {
@@ -258,6 +265,7 @@ fn validate_output_path(path: &Path) -> EvalResult<()> {
     Ok(())
 }
 
+/// Whether `path` lies lexically under `/tmp`, `/var/tmp`, or their `/private` forms.
 fn is_system_tmp_path(path: &Path) -> bool {
     path.starts_with(Path::new("/tmp"))
         || path.starts_with(Path::new("/private/tmp"))
@@ -265,6 +273,7 @@ fn is_system_tmp_path(path: &Path) -> bool {
         || path.starts_with(Path::new("/private/var/tmp"))
 }
 
+/// Formats a `0.0..=1.0` ratio as a two-decimal percentage, or `n/a` when absent.
 fn format_opt_pct(val: Option<f64>) -> String {
     match val {
         Some(v) => format!("{:.2}%", v * 100.0),

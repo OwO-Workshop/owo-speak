@@ -9,6 +9,11 @@ use owo_fetch::manifest::ModelManifest;
 use owo_fetch::paths::PathEnv;
 use owo_fetch::transport::RustlsTls13Transport;
 
+/// Parses argv, runs the command with the embedded manifest and a TLS 1.3 transport, prints
+/// warnings to stderr and the result to stdout.
+///
+/// Disables core dumps first. Fails on a bad argument, manifest, transport, command, or stdout
+/// write.
 fn run() -> FetchResult<()> {
     owo_core::disable_core_dumps()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -34,6 +39,7 @@ fn run() -> FetchResult<()> {
     Ok(())
 }
 
+/// Exits `0` on success; otherwise prints `error: <err>` to stderr and exits `1`.
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,

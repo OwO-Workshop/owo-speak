@@ -57,6 +57,9 @@ pub struct TranscriptAppContext {
 
 impl TranscriptAppContext {
     /// Validates identifier length and rejects control characters.
+    ///
+    /// Both fields must be non-blank and at most [`MAX_APP_IDENTIFIER_CHARS`]; `bundle_id` must
+    /// also have no edge whitespace. Fails with the first violation.
     pub fn validate(&self) -> StoreResult<()> {
         validate_single_line(
             "app_context.bundle_id",
@@ -107,6 +110,8 @@ pub struct StoredTranscript {
 
 impl StoredTranscript {
     /// Constructs and validates a new [`StoredTranscript`] at [`TRANSCRIPT_PAYLOAD_VERSION`].
+    ///
+    /// Fails as [`Self::validate`] does.
     pub fn new(
         record: TranscriptRecord,
         updated_at_unix_ms: u64,
@@ -127,6 +132,11 @@ impl StoredTranscript {
     }
 
     /// Validates payload version, record ID, monotonic segment timestamps, and field bounds.
+    ///
+    /// Also requires `updated_at_unix_ms >= created_at_unix_ms`, at most
+    /// [`MAX_SEGMENTS_PER_TRANSCRIPT`] segments, and a `clean_text` within
+    /// [`MAX_CLEAN_TEXT_BYTES`] whose only control chars are `\n`, `\r`, `\t`. Fails with the
+    /// first violation.
     pub fn validate(&self) -> StoreResult<()> {
         if self.payload_version != TRANSCRIPT_PAYLOAD_VERSION {
             return Err(StoreError::Core(OwoError::UnsupportedFormatVersion {
@@ -202,6 +212,8 @@ impl StoredTranscript {
     }
 
     /// Derives a [`TranscriptSummary`] for storage inside encrypted `index.enc`.
+    ///
+    /// `duration_ms` is the largest segment `end_ms`, or `0` with no segments.
     pub fn summary(&self) -> TranscriptSummary {
         let duration_ms = self
             .record
@@ -274,6 +286,9 @@ pub struct TranscriptSummary {
 
 impl TranscriptSummary {
     /// Validates summary identifier, timestamps, and optional metadata bounds.
+    ///
+    /// Fails with the first violation: a bad id, `updated < created`, or a title or app field
+    /// that is blank, too long, or has control characters.
     pub fn validate(&self) -> StoreResult<()> {
         validate_transcript_id(&self.id)?;
         if self.updated_at_unix_ms < self.created_at_unix_ms {
@@ -342,6 +357,8 @@ impl Default for StoreIndex {
 
 impl StoreIndex {
     /// Validates index schema version, entry count ceiling, and every entry.
+    ///
+    /// Also fails on a duplicate transcript id.
     pub fn validate(&self) -> StoreResult<()> {
         if self.schema_version != INDEX_SCHEMA_VERSION {
             return Err(StoreError::Core(OwoError::UnsupportedFormatVersion {
@@ -370,6 +387,9 @@ impl StoreIndex {
     }
 
     /// Inserts or replaces a transcript summary and maintains deterministic descending sort order.
+    ///
+    /// Fails, leaving the index unchanged, when `summary` is invalid or a new id would pass
+    /// [`MAX_INDEX_ENTRIES`].
     pub fn upsert(&mut self, summary: TranscriptSummary) -> StoreResult<()> {
         summary.validate()?;
         if let Some(existing) = self.entries.iter_mut().find(|e| e.id == summary.id) {
@@ -378,7 +398,7 @@ impl StoreIndex {
             if self.entries.len() >= MAX_INDEX_ENTRIES {
                 return Err(StoreError::LimitExceeded {
                     field: "index.entries",
-                    // saturating_add - clamping diagnostic count at `usize::MAX` if at bound.
+                    // saturating_add - only the count in the error; it cannot overflow here.
                     actual: self.entries.len().saturating_add(1),
                     max: MAX_INDEX_ENTRIES,
                 });
@@ -401,6 +421,9 @@ impl StoreIndex {
     }
 
     /// Slices a bounded page of summaries after validating pagination bounds.
+    ///
+    /// An `offset` past the end gives an empty page. Fails with
+    /// [`StoreError::InvalidPagination`] when `limit` is outside `1..=MAX_PAGE_LIMIT`.
     pub fn page(&self, offset: usize, limit: usize) -> StoreResult<TranscriptPage> {
         if limit == 0 || limit > MAX_PAGE_LIMIT {
             return Err(StoreError::InvalidPagination {
@@ -475,12 +498,17 @@ pub fn validate_transcript_id(id: &str) -> StoreResult<()> {
 }
 
 /// Returns the canonical encrypted filename `<id>.owot` after validating `id`.
+///
+/// Fails as [`validate_transcript_id`] does.
 pub fn transcript_filename(id: &str) -> StoreResult<String> {
     validate_transcript_id(id)?;
     Ok(format!("{id}.{TRANSCRIPT_FILE_EXTENSION}"))
 }
 
 /// Rejects paths pointing at or inside `/tmp` or `/private/tmp` (`.owo-spec/policies/security.md` §6).
+///
+/// A lexical check: a relative path is joined to the cwd, but symlinks are not resolved, so
+/// callers canonicalize first where that matters. Fails with [`OwoError::UnsafePath`].
 pub fn validate_non_tmp_dir(path: &Path) -> StoreResult<()> {
     if path.starts_with(Path::new("/tmp")) || path.starts_with(Path::new("/private/tmp")) {
         return Err(StoreError::Core(OwoError::UnsafePath {
@@ -504,6 +532,8 @@ pub fn validate_non_tmp_dir(path: &Path) -> StoreResult<()> {
 }
 
 /// Formats a millisecond offset as `MM:SS.s` (tenths of a second, zero-padded minutes/seconds).
+///
+/// Truncates to the tenth; minutes do not wrap into hours, so `MM` can grow past two digits.
 pub fn format_timestamp_ms(ms: u64) -> String {
     let total_tenths = ms / 100;
     let tenths = total_tenths % 10;
@@ -516,7 +546,8 @@ pub fn format_timestamp_ms(ms: u64) -> String {
 /// Renders a clean timestamped Markdown view of `transcript` into a zeroizing string buffer.
 ///
 /// Output lines follow `[MM:SS.s] Me: ...` / `[MM:SS.s] Others: ...` / `[MM:SS.s] Speaker N: ...`
-/// in monotonic segment order.
+/// in monotonic segment order, under a heading (title, else id) and ID/mode/created/app lines.
+/// A transcript with no segments renders `clean_text` as its body instead.
 #[expect(
     clippy::let_underscore_must_use,
     reason = "fmt::Write for String is infallible"
@@ -574,6 +605,10 @@ pub fn render_transcript_markdown(transcript: &StoredTranscript) -> Zeroizing<St
 }
 
 /// Validates a non-empty, bounded single-line string with no control characters.
+///
+/// `field` names the value in errors; `max_chars` counts chars, not bytes; with
+/// `reject_edge_whitespace` leading or trailing whitespace also fails. Fails with the first
+/// violation.
 fn validate_single_line(
     field: &'static str,
     value: &str,

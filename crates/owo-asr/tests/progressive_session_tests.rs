@@ -84,6 +84,7 @@ fn push_silence_ms(
 
 /// Custom backend recording the exact duration (ms) of every received clause.
 /// Each call answers with one `clause<N>` word spanning the clause, at `5 ms` inference.
+/// A poisoned shared list fails the call with `WorkerDisconnected`.
 struct ClauseRecorderBackend {
     /// Duration of every clause received, in call order; shared with the test.
     clause_durations_ms: Arc<std::sync::Mutex<Vec<u64>>>,
@@ -551,6 +552,7 @@ fn variable_clause_latencies_preserve_strict_chronological_order_and_propagate_e
 
 /// Backend capturing raw 16 kHz PCM slices delivered per clause for onset/overlap/padding assertions.
 /// Each call answers with one `seg<N>` word, `N` being the clause's 1-based capture index.
+/// A poisoned shared list fails the call with `WorkerDisconnected`.
 struct PcmCaptureBackend {
     /// PCM of every clause received, in call order; shared with the test.
     clauses: Arc<std::sync::Mutex<Vec<Vec<f32>>>>,
@@ -803,7 +805,8 @@ fn max_window_split_preserves_320ms_audio_overlap_across_boundary() -> AsrResult
 fn progressive_session_marks_dispatched_requests_as_progressive_chunks() -> AsrResult<()> {
     let seen_flags = Arc::new(std::sync::Mutex::new(Vec::new()));
 
-    /// Records each request's progressive-chunk flag on the shared list.
+    /// Records each request's progressive-chunk flag on the shared list; a poisoned list fails
+    /// the call with `WorkerDisconnected`.
     struct FlagRecorderBackend(Arc<std::sync::Mutex<Vec<bool>>>);
     impl AsrBackend for FlagRecorderBackend {
         fn transcribe_segment(&mut self, request: &AsrRequest) -> AsrResult<AsrTranscript> {

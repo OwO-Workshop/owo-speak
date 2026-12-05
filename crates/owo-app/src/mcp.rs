@@ -468,7 +468,7 @@ impl McpServer {
                 break;
             }
             if line.len() > MAX_MCP_FRAME_BYTES {
-                // Drain remaining bytes of the oversized line until newline or EOF.
+                // Skip the rest of the oversized line so the next read starts on a new line.
                 let mut discard = Vec::new();
                 while !line.ends_with(b"\n") {
                     discard.clear();
@@ -619,7 +619,7 @@ impl McpServer {
             }));
         };
 
-        // 1. Enforce profile denylist / allowlist first (denylist always wins).
+        // The denylist wins: it runs before the allowlist, the tier, and any approval.
         if self.config.policy.tool_denylist.iter().any(|t| t == name) {
             return mcp_tool_error(json!({
                 "status": "policy_denied",
@@ -639,7 +639,6 @@ impl McpServer {
             }));
         }
 
-        // 2. Enforce service capability tier.
         match self.config.policy.mode {
             PolicyTier::Off => {
                 return mcp_tool_error(json!({
@@ -665,7 +664,7 @@ impl McpServer {
             PolicyTier::ReadOnly | PolicyTier::PromptUser | PolicyTier::Allow => {}
         }
 
-        // 3. Trust-boundary tools ALWAYS enforce fail-closed `prompt_user` approval gate.
+        // Trust-boundary tools need an approval token under every tier, `allow` included.
         if kind == ToolKind::TrustBoundary {
             let presented = args.get("approval_token").and_then(Value::as_str);
             if !self.is_approved(presented) {
@@ -1891,8 +1890,10 @@ mod tests {
     use super::*;
     use crate::commands::AppPaths;
 
+    /// Per-process counter that keeps every [`McpFixture`] root unique across parallel tests.
     static MCP_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
+    /// Cloneable in-memory key provider: clones share one key, as the Keychain would.
     #[derive(Clone, Default)]
     struct SharedKey(Arc<InMemoryKeyProvider>);
 
@@ -1910,6 +1911,7 @@ mod tests {
         }
     }
 
+    /// Clipboard that records every copied string instead of touching the pasteboard.
     #[derive(Default)]
     struct DummyClipboard(Mutex<Vec<String>>);
 
@@ -1922,12 +1924,18 @@ mod tests {
         }
     }
 
+    /// Private `0700` app layout (config, support, models dirs) under the target dir, with an
+    /// [`AppEnv`] wired to it. Removed on drop.
     struct McpFixture {
+        /// Canonical fixture root; `cfg/` and `support/` live under it.
         root: PathBuf,
+        /// App environment whose paths all point inside `root`.
         env: AppEnv<SharedKey, DummyClipboard>,
     }
 
     impl McpFixture {
+        /// Creates `owo-mcp-test-<label>-<pid>-<n>` under `CARGO_TARGET_DIR` (else the workspace
+        /// `target/`), replacing any leftover. Fails with the underlying I/O error.
         fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
             let base = std::env::var_os("CARGO_TARGET_DIR")
                 .map(PathBuf::from)
@@ -1984,6 +1992,10 @@ mod tests {
         }
     }
 
+    /// Sends one `tools/call` for `name` with `args` and returns `(isError, parsed text body)`.
+    ///
+    /// Fails when there is no response, the result lacks `isError` or text content, or the text
+    /// is not JSON.
     fn call_tool_json(
         server: &McpServer,
         env: &mut AppEnv<SharedKey, DummyClipboard>,
@@ -2179,7 +2191,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut fx = McpFixture::new("trust")?;
 
-        // Seed encrypted transcript > 16 KiB to verify max_window_bytes ceiling.
+        // Over 16 KiB, so the read must stop at the `max_window_bytes` ceiling.
         let store = TranscriptStore::open(&fx.env.paths.store_dir, fx.env.key_provider.clone())?;
         let long_text = "alpha beta gamma ".repeat(1_500);
         let record = TranscriptRecord {
@@ -2322,7 +2334,7 @@ mod tests {
         assert_eq!(purged["status"], "purged");
         assert_eq!(fb_store.list_traces()?.len(), 0);
 
-        // Normal encrypted transcript vault MUST remain intact and decryptable!
+        // The purge shreds only the feedback vault; transcripts must still decrypt.
         assert!(store.load("rec-long")?.is_some());
         Ok(())
     }

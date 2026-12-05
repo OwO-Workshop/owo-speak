@@ -29,22 +29,36 @@ use crate::weights::{
 };
 
 /// Maximum supported LoRA rank for pre-allocated scratch buffers (`r in {8, 16, 32}`).
+///
+/// The largest supported rank, so `lora_tmp` holds any adapter's A-projection per row.
 const MAX_LORA_RANK: usize = 32;
 /// Context length threshold above which `sdpa_decode_gqa` switches to 2-pass split-K.
+///
+/// Up to this length one threadgroup per head walks the whole cache; past it the walk is split.
 const SDPA_SPLITK_THRESHOLD: usize = 256;
 /// Maximum split-K partitions used for long-context decode SDPA (`n_ctx <= 2048`).
+///
+/// `2048 / 128`: each split covers 128 positions, so the longest context needs 16.
 const MAX_SDPA_SPLITS: usize = 16;
 /// Maximum parallel vocabulary chunks in `argmax_stage1` (fits within 1 threadgroup of stage 2).
+///
+/// Stage 2 reduces every chunk of a row in one 256-thread threadgroup.
 const MAX_ARGMAX_CHUNKS: usize = 256;
 /// Default maximum tokens per single-encoder chunk (`<= 64` keeps scratch RAM minimal).
+///
+/// Every activation scratch buffer is sized `max_batch` rows, so this bounds scratch RAM.
 pub const DEFAULT_MAX_BATCH: usize = 64;
 
 /// Narrow tokenizer seam decoupling `owo-qwen3-metal` from any C++ tokenizer runtime.
 pub trait Qwen3Tokenizer: Send + Sync {
     /// Encodes UTF-8 text into model token IDs strictly `< vocab_size`.
+    ///
+    /// Fails when the text cannot be tokenized.
     fn tokenize(&self, text: &str, add_bos: bool) -> LlmResult<Vec<u32>>;
 
     /// Decodes token IDs into a zeroizing UTF-8 string.
+    ///
+    /// Fails when the ids cannot be decoded.
     fn detokenize(&self, tokens: &[u32]) -> LlmResult<Zeroizing<String>>;
 
     /// Returns all EOS token IDs terminating generation immediately.
@@ -55,12 +69,17 @@ pub trait Qwen3Tokenizer: Send + Sync {
 /// smoke runs with zero external tokenizer dependencies.
 #[derive(Debug, Clone)]
 pub struct ByteFallbackTokenizer {
+    /// Every byte maps to `byte % vocab_size`; at least 1.
     vocab_size: usize,
+    /// Ids reported as EOS and dropped on decode.
     eos_ids: Vec<u32>,
 }
 
 impl ByteFallbackTokenizer {
     /// Creates a byte-level tokenizer mapped modulo `vocab_size` with explicit `eos_ids`.
+    ///
+    /// Fails with [`MetalEngineError::InvalidConfig`] when `vocab_size` is 0; `eos_ids` is not
+    /// checked.
     pub fn new(vocab_size: usize, eos_ids: Vec<u32>) -> MetalResult<Self> {
         if vocab_size == 0 {
             return Err(MetalEngineError::InvalidConfig {
@@ -76,11 +95,14 @@ impl ByteFallbackTokenizer {
 }
 
 impl Qwen3Tokenizer for ByteFallbackTokenizer {
+    /// One id per UTF-8 byte, `byte % vocab_size`; `_add_bos` is ignored. Never fails.
     fn tokenize(&self, text: &str, _add_bos: bool) -> LlmResult<Vec<u32>> {
         let modulo = self.vocab_size as u32;
         Ok(text.bytes().map(|b| u32::from(b) % modulo).collect())
     }
 
+    /// Drops EOS ids, takes the low byte of each other id, and decodes lossily (bad UTF-8
+    /// becomes U+FFFD). Never fails.
     fn detokenize(&self, tokens: &[u32]) -> LlmResult<Zeroizing<String>> {
         let bytes: Vec<u8> = tokens
             .iter()
@@ -148,6 +170,9 @@ pub struct Qwen3MetalConfig {
 
 impl Qwen3MetalConfig {
     /// Builds a production-hardened configuration for a Qwen3 model directory.
+    ///
+    /// Loads `config.json` against the production constants, with no manifest pin, a 2048-token
+    /// context, [`DEFAULT_MAX_BATCH`] and default PLD settings.
     #[must_use]
     pub fn production(
         model_root: PathBuf,
@@ -168,6 +193,9 @@ impl Qwen3MetalConfig {
     }
 
     /// Builds a configuration for a synthetic test model inside `model_root`.
+    ///
+    /// Uses `config` as given (geometry-checked only, no pin) and caps `max_batch` at
+    /// `max_ctx`, floored at 1.
     #[must_use]
     pub fn synthetic(
         model_root: PathBuf,
@@ -189,6 +217,9 @@ impl Qwen3MetalConfig {
     }
 
     /// Validates configuration bounds before touching disk or Metal (`PROG-075`).
+    ///
+    /// Fails with [`MetalEngineError::InvalidConfig`] unless `max_ctx` is in `1..=2048` and
+    /// `max_batch` in `1..=max_ctx`, or with the PLD config's own error.
     pub fn validate(&self) -> MetalResult<()> {
         if self.max_ctx == 0 || self.max_ctx > DEFAULT_CONTEXT_TOKENS {
             return Err(MetalEngineError::InvalidConfig {
@@ -211,30 +242,57 @@ impl Qwen3MetalConfig {
 }
 
 /// Pre-allocated fixed `StorageModeShared` activation scratch and contiguous FP16 KV cache.
+///
+/// Sized once for `max_batch` rows and `max_ctx` positions, so a forward pass never allocates.
+/// `u16` buffers hold FP16 bits; `H`, `I`, `V` are hidden, intermediate and vocab sizes.
 struct ScratchAndKvBuffers {
+    /// `[max_batch]` input token ids of the chunk.
     token_ids: SharedBuffer<u32>,
+    /// `[max_batch, H]` residual stream.
     hidden: SharedBuffer<u16>,
+    /// `[max_batch, H]` RMSNorm output feeding the projections.
     norm_buf: SharedBuffer<u16>,
+    /// `[max_batch, n_q * head_dim]` Q projection, QK-normed and roped in place.
     q_buf: SharedBuffer<u16>,
+    /// `[max_batch, n_kv * head_dim]` K projection before the cache write.
     k_buf: SharedBuffer<u16>,
+    /// `[max_batch, n_kv * head_dim]` V projection before the cache write.
     v_buf: SharedBuffer<u16>,
+    /// `[max_batch, n_q * head_dim]` attention output.
     attn_out: SharedBuffer<u16>,
+    /// `[max_batch, H]` output projection, added to the residual by the next norm.
     proj_out: SharedBuffer<u16>,
+    /// `[max_batch, I]` gate projection, overwritten in place by the SwiGLU product.
     gate_buf: SharedBuffer<u16>,
+    /// `[max_batch, I]` up projection.
     up_buf: SharedBuffer<u16>,
+    /// `[max_batch, H]` MLP output, added to the residual by the next norm.
     ffn_out: SharedBuffer<u16>,
+    /// `[max_batch, MAX_LORA_RANK]` FP32 LoRA A-projection between the two LoRA kernels.
     lora_tmp: SharedBuffer<f32>,
+    /// `n_q * MAX_SDPA_SPLITS * (head_dim + 2)` FP32 split-K partials for long-context decode.
     sdpa_partials: SharedBuffer<f32>,
+    /// `[max_batch, V]` logits.
     logits_buf: SharedBuffer<u16>,
+    /// `[max_batch, argmax_chunks]` per-chunk argmax from stage 1.
     argmax_partials: SharedBuffer<ArgmaxPair>,
+    /// `[max_batch]` final argmax per row; the only result read back to the CPU.
     argmax_out: SharedBuffer<ArgmaxPair>,
+    /// `[layers, max_ctx, n_kv * head_dim]` K cache, one contiguous block per layer.
     k_cache: SharedBuffer<u16>,
+    /// `[layers, max_ctx, n_kv * head_dim]` V cache, laid out like `k_cache`.
     v_cache: SharedBuffer<u16>,
+    /// Vocab chunks of 256 per row in argmax stage 1, `1..=MAX_ARGMAX_CHUNKS`.
     argmax_chunks: usize,
+    /// Bytes per layer in each cache; the byte stride between layers.
     layer_kv_bytes: usize,
 }
 
 impl ScratchAndKvBuffers {
+    /// Allocates every buffer zeroed for `config` at `max_ctx` and `max_batch`.
+    ///
+    /// Fails with [`MetalEngineError::ArithmeticOverflow`] when a KV or partials size
+    /// overflows, or with the allocation error when Metal cannot allocate a buffer.
     fn allocate(
         runtime: &MetalRuntime,
         config: &Qwen3Config,
@@ -299,6 +357,8 @@ impl ScratchAndKvBuffers {
         })
     }
 
+    /// Sets `state` on every buffer. Returns `true` when none had been purged (`Empty`), so
+    /// their contents, including the KV cache, are still valid.
     fn set_all_purgeable(&self, state: MTLPurgeableState) -> bool {
         let mut all_intact = true;
         all_intact &= self.token_ids.set_purgeable_state(state) != MTLPurgeableState::Empty;
@@ -325,28 +385,49 @@ impl ScratchAndKvBuffers {
 
 /// Active GPU resources dropped cleanly on `RamState::DeepSleep`.
 struct ActiveGpuState {
+    /// Zero-copy mapped base weights.
     weights: LoadedQwen3Weights,
+    /// Hot-swapped LoRA adapter, if one is attached.
     lora: Option<LoraAdapterWeights>,
+    /// Activation scratch and KV cache.
     scratch: ScratchAndKvBuffers,
 }
 
 /// Pure-Rust + custom MSL 3.2 Qwen3 Metal inference engine implementing both
 /// [`TokenStepBackend`] and [`CleanupBackend`].
+///
+/// KV slots past the static prefix are wiped on the GPU after every cleanup turn, on standby
+/// and before deep sleep, so no user turn outlives its request.
 pub struct Qwen3MetalEngine {
+    /// Device, queue, compiled kernels and in-flight tracker.
     runtime: Arc<MetalRuntime>,
+    /// Engine config as validated at load.
     config: Qwen3MetalConfig,
+    /// Validated model geometry.
     model_config: Qwen3Config,
+    /// Text to token ids and back.
     tokenizer: Box<dyn Qwen3Tokenizer>,
+    /// GPU state; `None` in `DeepSleep` or after a failed reload.
     active: Option<ActiveGpuState>,
+    /// `(adapter_root, relative_path, rank, alpha, pin)` of the attached adapter, so a reload
+    /// re-attaches it.
     lora_reload_spec: Option<(PathBuf, PathBuf, usize, f32, Option<ModelManifestPin>)>,
+    /// Current lifecycle state; the GPU entry points run only in `Active`.
     ram_state: RamState,
+    /// KV positions held by the warmed system prefix, kept across turns.
     static_prefix_len: usize,
+    /// Next KV write position; positions before it are live.
     kv_pos: usize,
+    /// Furthest KV position written since the last wipe. Rollback moves only `kv_pos`, so the
+    /// wipe uses this to reach every dirty slot.
     high_water_kv_pos: usize,
+    /// Dispatch counts of the last forward chunk.
     last_step_stats: StepDispatchStats,
 }
 
 impl std::fmt::Debug for Qwen3MetalEngine {
+    /// Prints only the lifecycle state, KV cursors and last step stats; never weights, buffers
+    /// or the tokenizer.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Qwen3MetalEngine")
             .field("ram_state", &self.ram_state)
@@ -360,6 +441,9 @@ impl std::fmt::Debug for Qwen3MetalEngine {
 impl Qwen3MetalEngine {
     /// Initializes the Metal runtime, validates & zero-copy maps the model weights, pre-allocates
     /// all scratch and KV cache buffers, and starts in [`RamState::Active`].
+    ///
+    /// Fails when `config` does not validate, the model config fails its checks, or the
+    /// weights fail to load (root jail, pin, layout) or a buffer cannot be allocated.
     pub fn load(
         runtime: Arc<MetalRuntime>,
         config: Qwen3MetalConfig,
@@ -416,6 +500,8 @@ impl Qwen3MetalEngine {
 
     /// Hot-swaps an FP16/BF16 PEFT or `mlx-lm` LoRA adapter (`r in {8, 16, 32}`) stored inside
     /// `self.config.model_root` onto the live engine without reloading base weights.
+    ///
+    /// Same contract as [`Self::attach_lora_from_root`] with `model_root` as the root.
     pub fn attach_lora(
         &mut self,
         relative_adapter_path: PathBuf,
@@ -429,6 +515,10 @@ impl Qwen3MetalEngine {
 
     /// Hot-swaps an FP16/BF16 PEFT or `mlx-lm` LoRA adapter (`r in {8, 16, 32}`) validated inside
     /// `adapter_root` onto the live engine without reloading base weights.
+    ///
+    /// Replaces any attached adapter and remembers the spec so a reload re-attaches it. Fails
+    /// with [`MetalEngineError::EngineNotActive`] outside `Active`, or when the adapter fails to
+    /// load or validate against the model; the old adapter then stays.
     pub fn attach_lora_from_root(
         &mut self,
         adapter_root: PathBuf,
@@ -460,6 +550,8 @@ impl Qwen3MetalEngine {
     }
 
     /// Detaches any currently attached hot-swap LoRA adapter cleanly.
+    ///
+    /// Also forgets the reload spec, so a later reload comes back without it.
     pub fn detach_lora(&mut self) {
         if let Some(active) = self.active.as_mut() {
             active.lora = None;
@@ -470,6 +562,10 @@ impl Qwen3MetalEngine {
     /// Executes a single-command-buffer, single-encoder forward pass for `tokens` (`1..=max_batch`)
     /// starting at `start_pos` and returns both full `[M, vocab_size]` FP32 logits and on-GPU
     /// argmax token IDs (used for numerical parity verification against the safe Rust FP32 reference).
+    ///
+    /// Advances the KV cursor to `start_pos + tokens.len()`. Fails when `tokens` exceeds
+    /// `max_batch`, runs past `max_ctx` or holds an id `>= vocab_size`, outside `Active`, or on
+    /// a command buffer error.
     pub fn forward_batch_logits(
         &mut self,
         tokens: &[u32],
@@ -487,6 +583,10 @@ impl Qwen3MetalEngine {
     /// Prefills `tokens` starting at `start_pos`, skipping tied `lm_head`/argmax on intermediate
     /// chunks ([`LogitsMode::None`]) and evaluating only the final token row
     /// ([`LogitsMode::LastRowOnly`]) on the final chunk.
+    ///
+    /// Splits `tokens` into `max_batch` chunks and returns the argmax after the last token, or
+    /// `None` for no tokens. Advances the KV cursor; fails as a chunk does or on position
+    /// overflow.
     pub fn eval_prefill_last_argmax(
         &mut self,
         tokens: &[u32],
@@ -521,6 +621,9 @@ impl Qwen3MetalEngine {
 
     /// Prefills `tokens` into the KV cache starting at `start_pos` without dispatching final
     /// RMSNorm, tied `lm_head`, or argmax ([`LogitsMode::None`]).
+    ///
+    /// Splits `tokens` into `max_batch` chunks and advances the KV cursor; fails as a chunk does
+    /// or on position overflow.
     pub fn eval_prefill_kv_only(&mut self, tokens: &[u32], start_pos: usize) -> MetalResult<()> {
         if tokens.is_empty() {
             return Ok(());
@@ -540,6 +643,10 @@ impl Qwen3MetalEngine {
 
     /// Explicitly dispatches the GPU `kv_zero_range` kernel across `[start_pos, end_pos)` for all
     /// layers in both K and V caches, writing `0x00` bytes on GPU.
+    ///
+    /// Waits for the GPU and leaves the KV cursors alone. An empty range is a no-op. Fails with
+    /// [`MetalEngineError::ContextCapacityExceeded`] when `end_pos > max_ctx`,
+    /// [`MetalEngineError::EngineNotActive`] outside `Active`, or a command buffer error.
     pub fn zero_kv_range(&mut self, start_pos: usize, end_pos: usize) -> MetalResult<()> {
         if end_pos <= start_pos {
             return Ok(());
@@ -580,6 +687,10 @@ impl Qwen3MetalEngine {
 
     /// Reads raw bytes of the shared K and V cache buffers for a given `(layer, pos_range)` so
     /// privacy tests can verify 100% `0x00` bytes after `zero_kv_cache()`.
+    ///
+    /// Returns copies of the K and V bytes for positions `start_pos..end_pos`. Fails with
+    /// [`MetalEngineError::EngineNotActive`] outside `Active`, and with
+    /// [`MetalEngineError::ContextCapacityExceeded`] for a bad layer or range.
     pub fn read_kv_slot_bytes(
         &self,
         layer: usize,
@@ -606,6 +717,8 @@ impl Qwen3MetalEngine {
         ))
     }
 
+    /// The GPU state, failing with [`MetalEngineError::EngineNotActive`] outside `Active` or
+    /// when it is missing.
     fn active_ref(&self) -> MetalResult<&ActiveGpuState> {
         if self.ram_state != RamState::Active {
             return Err(MetalEngineError::EngineNotActive {
@@ -619,6 +732,7 @@ impl Qwen3MetalEngine {
             })
     }
 
+    /// Mutable [`Self::active_ref`], with the same failures.
     fn active_mut(&mut self) -> MetalResult<&mut ActiveGpuState> {
         if self.ram_state != RamState::Active {
             return Err(MetalEngineError::EngineNotActive {
@@ -635,6 +749,18 @@ impl Qwen3MetalEngine {
     /// Encodes all Transformer layers plus optional final norm + tied `lm_head` + 2-stage on-GPU
     /// argmax (controlled by `logits_mode`) into **one** `MTLCommandBuffer` and **one**
     /// `MTLComputeCommandEncoder`.
+    ///
+    /// Order per layer: RMSNorm (fused with the previous layer's MLP residual add after layer
+    /// 0), Q/K/V projections with optional LoRA, fused QK-norm + RoPE + KV write, GQA attention
+    /// (decode, split-K decode past [`SDPA_SPLITK_THRESHOLD`], or causal prefill), output
+    /// projection, residual add + RMSNorm, then the SwiGLU MLP. Waits for the GPU, then sets
+    /// the KV cursor to `start_pos + M`, raises the high-water mark and records step stats.
+    ///
+    /// Returns one argmax pair per evaluated row (none for [`LogitsMode::None`] or no tokens).
+    /// Fails before encoding with [`MetalEngineError::InvalidConfig`] when `M > max_batch`,
+    /// [`MetalEngineError::ContextCapacityExceeded`] past `max_ctx`,
+    /// [`MetalEngineError::TokenOutOfBounds`] for an id `>= vocab_size`, or
+    /// [`MetalEngineError::EngineNotActive`]; or with a command buffer error.
     fn run_single_encoder_chunk(
         &mut self,
         tokens: &[u32],
@@ -702,7 +828,6 @@ impl Qwen3MetalEngine {
         let encoder = MetalRuntime::new_compute_encoder(&cmd_buf, "qwen3_forward")?;
         let mut dispatches: usize = 0;
 
-        // 1. Tied quantized embedding gather: token_ids [M] -> hidden [M, H]
         {
             let params = EmbedParams {
                 m: m as u32,
@@ -725,9 +850,8 @@ impl Qwen3MetalEngine {
             dispatches += 1;
         }
 
-        // 2. All Transformer decoder layers in one encoder.
         for (layer_idx, layer) in weights.layers.iter().enumerate() {
-            // 2a. Pre-attention RMSNorm (layer 0) or fused residual-add + RMSNorm (layer > 0)
+            // After layer 0 the previous layer's MLP residual add is fused into this norm.
             let rms_params = RmsNormParams {
                 m: m as u32,
                 hidden_size: h as u32,
@@ -751,7 +875,6 @@ impl Qwen3MetalEngine {
                 .dispatchThreadgroups_threadsPerThreadgroup(mtl_size(m, 1, 1), mtl_size(256, 1, 1));
             dispatches += 1;
 
-            // 2b. Q, K, V projections (+ optional hot-swap LoRA)
             encode_quant_proj(
                 &encoder,
                 pipelines,
@@ -818,7 +941,6 @@ impl Qwen3MetalEngine {
                 m,
             );
 
-            // 2c. 3-way fused QK-Norm -> NeoX RoPE -> contiguous KV cache write
             let layer_kv_off = layer_idx * scratch.layer_kv_bytes;
             {
                 let qk_params = QkNormRopeKvParams {
@@ -847,7 +969,6 @@ impl Qwen3MetalEngine {
                 dispatches += 1;
             }
 
-            // 2d. Grouped-Query Attention (decode M = 1 or causal prefill/PLD M >= 2)
             if m == 1 {
                 let seq_len = end_pos;
                 if seq_len <= SDPA_SPLITK_THRESHOLD {
@@ -923,7 +1044,6 @@ impl Qwen3MetalEngine {
                 dispatches += 1;
             }
 
-            // 2e. Output projection (+ optional LoRA) -> proj_out [M, H]
             encode_quant_proj(
                 &encoder,
                 pipelines,
@@ -946,7 +1066,6 @@ impl Qwen3MetalEngine {
                 m,
             );
 
-            // 2f. Fused residual add + post-attention RMSNorm
             encoder.setComputePipelineState(&pipelines.add_rms_norm);
             bind_buffer(&encoder, scratch.hidden.mtl_buffer(), 0, 0);
             bind_buffer(&encoder, scratch.proj_out.mtl_buffer(), 0, 1);
@@ -962,7 +1081,6 @@ impl Qwen3MetalEngine {
                 .dispatchThreadgroups_threadsPerThreadgroup(mtl_size(m, 1, 1), mtl_size(256, 1, 1));
             dispatches += 1;
 
-            // 2g. SwiGLU MLP: gate_proj, up_proj, silu_mul, down_proj (+ optional LoRA)
             encode_quant_proj(
                 &encoder,
                 pipelines,
@@ -1047,7 +1165,6 @@ impl Qwen3MetalEngine {
             );
         }
 
-        // 3-5. Optional final RMSNorm + tied `lm_head` + 2-stage on-GPU argmax.
         let out_m = match logits_mode {
             LogitsMode::None => 0,
             LogitsMode::LastRowOnly => 1,
@@ -1059,7 +1176,7 @@ impl Qwen3MetalEngine {
                 LogitsMode::AllRows | LogitsMode::None => 0,
             };
 
-            // 3. Final fused residual add + final RMSNorm
+            // The last layer's MLP residual add is fused into the final norm.
             {
                 let rms_params = RmsNormParams {
                     m: out_m as u32,
@@ -1079,7 +1196,7 @@ impl Qwen3MetalEngine {
                 dispatches += 1;
             }
 
-            // 4. Tied `lm_head` projection reusing `embed_tokens` quantized weights -> logits_buf [out_m, V]
+            // Qwen3 ties `lm_head` to `embed_tokens`, so the logits reuse the embedding weights.
             encode_quant_proj(
                 &encoder,
                 pipelines,
@@ -1091,7 +1208,7 @@ impl Qwen3MetalEngine {
             );
             dispatches += 1;
 
-            // 5. 2-stage on-GPU argmax writing ONLY `out_m * 8` bytes to shared `argmax_out`.
+            // Argmax stays on the GPU so only `out_m * 8` bytes are read back, not the logits.
             {
                 let stage1 = ArgmaxStage1Params {
                     m: out_m as u32,
@@ -1145,14 +1262,18 @@ impl Qwen3MetalEngine {
 }
 
 impl TokenStepBackend for Qwen3MetalEngine {
+    /// Delegates to the engine's tokenizer.
     fn tokenize(&self, text: &str, add_bos: bool) -> LlmResult<Vec<u32>> {
         self.tokenizer.tokenize(text, add_bos)
     }
 
+    /// Delegates to the engine's tokenizer.
     fn detokenize(&self, tokens: &[u32]) -> LlmResult<Zeroizing<String>> {
         self.tokenizer.detokenize(tokens)
     }
 
+    /// Runs `tokens` in `max_batch` chunks with every row evaluated and returns each row's
+    /// argmax. Advances the KV cursor; fails as a chunk does or on position overflow.
     fn eval_batch_argmax(&mut self, tokens: &[u32], start_pos: usize) -> LlmResult<Vec<u32>> {
         if tokens.is_empty() {
             return Ok(Vec::new());
@@ -1173,6 +1294,8 @@ impl TokenStepBackend for Qwen3MetalEngine {
         Ok(all_preds)
     }
 
+    /// O(1) rollback of the KV cursor to `keep_tokens`; slots past it stay dirty until the
+    /// next wipe. Fails with [`LlmError::KvCacheOutOfBounds`] past the cursor.
     fn truncate_kv(&mut self, keep_tokens: usize) -> LlmResult<()> {
         if keep_tokens > self.kv_pos {
             return Err(LlmError::KvCacheOutOfBounds {
@@ -1180,7 +1303,7 @@ impl TokenStepBackend for Qwen3MetalEngine {
                 current_pos: self.kv_pos,
             });
         }
-        // O(1) rollback: retain `high_water_kv_pos` so `zero_kv_cache()` wipes every dirty slot.
+        // `high_water_kv_pos` stays put so `zero_kv_cache()` still wipes every dirty slot.
         self.kv_pos = keep_tokens;
         Ok(())
     }
@@ -1191,6 +1314,11 @@ impl TokenStepBackend for Qwen3MetalEngine {
 }
 
 impl CleanupBackend for Qwen3MetalEngine {
+    /// Wakes the engine, wipes the whole KV cache up to the high-water mark, then prefills the
+    /// formatted system prefix as the new static prefix.
+    ///
+    /// Fails with [`LlmError::ContextCapacityExceeded`] when the prefix fills `max_ctx`, or when
+    /// waking, the wipe or the prefill fails (the old prefix may then be gone).
     fn warm_static_prefix(&mut self, system_prompt: &str) -> LlmResult<PrefixHandle> {
         self.ensure_active()?;
         let formatted = format_qwen3_system_prefix(system_prompt);
@@ -1202,7 +1330,6 @@ impl CleanupBackend for Qwen3MetalEngine {
             });
         }
 
-        // Wipe entire KV range prior to warming a new static system prefix.
         let prev_high = self.high_water_kv_pos.max(self.kv_pos);
         if prev_high > 0 {
             self.zero_kv_range(0, prev_high)?;
@@ -1220,10 +1347,19 @@ impl CleanupBackend for Qwen3MetalEngine {
         })
     }
 
+    /// Same as [`TokenStepBackend::truncate_kv`].
     fn truncate_kv(&mut self, keep_tokens: usize) -> LlmResult<()> {
         TokenStepBackend::truncate_kv(self, keep_tokens)
     }
 
+    /// One cleanup turn: rolls back to the static prefix, prefills the user turn, PLD-decodes
+    /// drafting from the raw ASR, and wipes the user-turn KV on the GPU even when decoding failed.
+    ///
+    /// `max_tokens` defaults to [`compute_max_tokens`] of the longer of transcript and prompt,
+    /// capped at the context left. Does not wake the engine: fails with
+    /// [`MetalEngineError::EngineNotActive`] outside `Active`. Also fails on an empty user-turn
+    /// prompt, a prompt past `max_ctx`, a prefill with no token, or a decode or wipe error; a
+    /// decode error wins over a wipe error.
     fn rewrite_with_pld(&mut self, request: &CleanupRequest) -> LlmResult<CleanupResponse> {
         if self.ram_state != RamState::Active {
             return Err(MetalEngineError::EngineNotActive {
@@ -1232,7 +1368,6 @@ impl CleanupBackend for Qwen3MetalEngine {
             .into());
         }
 
-        // Roll back to cached static prefix before dynamic prefill.
         self.kv_pos = self.static_prefix_len;
 
         let dynamic_prompt =
@@ -1268,7 +1403,6 @@ impl CleanupBackend for Qwen3MetalEngine {
         let remaining_ctx = self.config.max_ctx.saturating_sub(decode_start_pos);
         let capped_max_tokens = max_tokens.min(remaining_ctx);
 
-        // Run prefill + PLD decode, then ALWAYS wipe user-turn KV slots on GPU (even on error).
         let run_result: LlmResult<(f64, f64, owo_llm::PldOutput)> = (|| {
             let prefill_start = Instant::now();
             let first_token =
@@ -1295,7 +1429,7 @@ impl CleanupBackend for Qwen3MetalEngine {
             Ok((prefill_ms, decode_ms, pld_output))
         })();
 
-        // Always wipe user-turn KV slots on GPU after every turn (fail-closed privacy hygiene).
+        // Wipe before surfacing any decode error: a failed turn must not leave user text in KV.
         let wipe_res = self.zero_kv_cache();
         let (prefill_ms, decode_ms, pld_output) = run_result?;
         wipe_res?;
@@ -1313,6 +1447,10 @@ impl CleanupBackend for Qwen3MetalEngine {
         })
     }
 
+    /// Wipes KV slots from the static prefix to the high-water mark on the GPU and resets both
+    /// cursors to the prefix. With no GPU state it only resets the cursors to 0.
+    ///
+    /// Fails as [`Self::zero_kv_range`] does, e.g. when dirty slots exist outside `Active`.
     fn zero_kv_cache(&mut self) -> LlmResult<()> {
         if self.active.is_none() {
             self.kv_pos = 0;
@@ -1332,6 +1470,12 @@ impl CleanupBackend for Qwen3MetalEngine {
         self.ram_state
     }
 
+    /// `Active -> Standby`: wipes the user-turn KV, `madvise`s and marks the weights (and any
+    /// adapter) `Volatile`, and marks all scratch `Volatile`. The static prefix KV is kept, so
+    /// a wake with nothing purged is free.
+    ///
+    /// A no-op from `Standby` or `DeepSleep`. Fails when the wipe or a weight buffer fails; the
+    /// state then stays `Active`.
     fn enter_standby(&mut self) -> LlmResult<()> {
         match self.ram_state {
             RamState::DeepSleep | RamState::Standby => return Ok(()),
@@ -1351,6 +1495,10 @@ impl CleanupBackend for Qwen3MetalEngine {
         Ok(())
     }
 
+    /// `* -> DeepSleep`: wipes the whole KV if `Active`, waits for in-flight GPU work, drops all
+    /// GPU state and resets the cursors.
+    ///
+    /// A no-op from `DeepSleep`. Always ends in `DeepSleep`; a failed wipe is returned after.
     fn enter_deep_sleep(&mut self) -> LlmResult<()> {
         if self.ram_state == RamState::DeepSleep {
             return Ok(());
@@ -1371,6 +1519,12 @@ impl CleanupBackend for Qwen3MetalEngine {
         Ok(())
     }
 
+    /// Returns to `Active`. From `Standby` marks every buffer `NonVolatile` and keeps them if
+    /// none was purged; otherwise, and from `DeepSleep`, reloads weights, the remembered
+    /// adapter and fresh scratch, dropping the static prefix.
+    ///
+    /// Fails when a buffer state change or the reload fails; the state then stays as it was,
+    /// with GPU state dropped if the reload failed.
     fn ensure_active(&mut self) -> LlmResult<()> {
         match self.ram_state {
             RamState::Active => Ok(()),
@@ -1427,6 +1581,11 @@ impl CleanupBackend for Qwen3MetalEngine {
     }
 }
 
+/// The model geometry: `explicit_config` if set, else `config.json` under `model_root`,
+/// checked against the production constants when `require_production_config`, else geometry
+/// only.
+///
+/// Fails when the file cannot be read or parsed, or the config fails its checks.
 fn resolve_model_config(config: &Qwen3MetalConfig) -> MetalResult<Qwen3Config> {
     if let Some(explicit) = config.explicit_config.as_ref() {
         if config.require_production_config {
@@ -1446,6 +1605,10 @@ fn resolve_model_config(config: &Qwen3MetalConfig) -> MetalResult<Qwen3Config> {
     }
 }
 
+/// Loads the base weights (pinned if `config.manifest_pin`), the adapter in `lora_spec` if
+/// any, and fresh zeroed scratch and KV buffers.
+///
+/// Fails when the weights or adapter fail to load or validate, or a buffer cannot be allocated.
 fn build_active_state(
     runtime: &Arc<MetalRuntime>,
     config: &Qwen3MetalConfig,
@@ -1482,6 +1645,10 @@ fn build_active_state(
     })
 }
 
+/// Encodes `y = x @ tensor^T` for `m` rows of `x_buf` into `y_buf`: the `qmv` matrix-vector
+/// kernel for one row, the tiled `qmm` kernel otherwise, picked by the tensor's bit width.
+///
+/// One dispatch; encodes only, never commits.
 fn encode_quant_proj(
     encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     pipelines: &crate::metal_runtime::KernelPipelines,
@@ -1537,6 +1704,11 @@ fn encode_quant_proj(
     }
 }
 
+/// Encodes the LoRA delta `y += scale * B(A(x))` for `proj` of layer `layer_idx`, using
+/// `tmp_buf` for `A(x)`.
+///
+/// Returns the dispatch count: 2, or 0 with nothing encoded when no adapter is attached or it
+/// does not touch this projection.
 #[allow(clippy::too_many_arguments)]
 fn encode_optional_lora(
     encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,

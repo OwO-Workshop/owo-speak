@@ -124,6 +124,7 @@ pub trait CaptureFactory: Send + Sync {
 pub struct AuhalCaptureFactory;
 
 impl CaptureFactory for AuhalCaptureFactory {
+    /// Opens a live AUHAL stream; see [`AuhalStream::open`].
     fn open_stream(
         &self,
         device: &AudioDeviceInfo,
@@ -140,7 +141,10 @@ impl CaptureFactory for AuhalCaptureFactory {
 /// while the AUHAL unit is running, and reclaimed on the supervisor thread strictly after
 /// `AudioOutputUnitStop` + `AudioComponentInstanceDispose`.
 struct IoProcRtState {
+    /// Ring the callback pushes each rendered buffer into.
     producer: AudioTransferProducer,
+    /// Render target, `max_frames_per_slice` long so the callback never allocates; a callback
+    /// asking for more frames is counted as a render error and skipped.
     scratch: Zeroizing<Box<[f32]>>,
 }
 
@@ -150,26 +154,42 @@ struct IoProcRtState {
 ///
 /// Zero heap allocations, zero locks, and zero logging occur inside [`auhal_input_callback`].
 struct IoProcContext {
+    /// The AUHAL unit `AudioUnitRender` pulls input from.
     unit: AudioUnit,
+    /// State only the RT thread touches while the unit runs.
     rt: UnsafeCell<IoProcRtState>,
+    /// Callbacks whose `mHostTime` was invalid and got the current host time instead.
     synthesized_host_times: AtomicU64,
+    /// Callbacks skipped for a bad frame count or a failed render.
     render_errors: AtomicU64,
+    /// Set before teardown stops the unit; the callback returns at once when set.
     stopped: AtomicBool,
 }
 
+/// One property listener [`RouteListenerGuard`] registered, kept to remove it with the same
+/// arguments.
 struct RegisteredListener {
+    /// Object the listener is on (system object or the input device).
     object_id: AudioObjectID,
+    /// Property address it listens to.
     address: AudioObjectPropertyAddress,
 }
 
 /// RAII guard unregistering all CoreAudio `AudioObjectAddPropertyListener` callbacks before
 /// releasing the `Arc<RouteEventBus>` whose pointer was passed as `in_client_data`.
 struct RouteListenerGuard {
+    /// Keeps the bus alive while CoreAudio holds its pointer as listener client data.
     bus: Arc<RouteEventBus>,
+    /// Listeners registered so far; all removed on drop.
     listeners: Vec<RegisteredListener>,
 }
 
 impl RouteListenerGuard {
+    /// Registers listeners for default-input and device-list changes on the system object and
+    /// sample-rate, buffer-size and is-alive changes on `device_id`, all signalling `bus`.
+    ///
+    /// Fails with [`AudioError::CoreAudio`] on the first registration error; the ones already
+    /// made are removed when the partial guard drops.
     fn install(device_id: AudioObjectID, bus: Arc<RouteEventBus>) -> AudioResult<Self> {
         let mut guard = Self {
             bus,
@@ -224,6 +244,7 @@ impl RouteListenerGuard {
 }
 
 impl Drop for RouteListenerGuard {
+    /// Removes every registered listener; a removal error goes to stderr.
     fn drop(&mut self) {
         let client_data = Arc::as_ptr(&self.bus) as *mut c_void;
         for entry in &self.listeners {
@@ -293,6 +314,11 @@ unsafe extern "C-unwind" fn coreaudio_property_listener(
 /// Hard-RT CoreAudio AUHAL input callback.
 ///
 /// Enforces real-time discipline: zero heap allocations, zero locks/mutexes, zero logging.
+///
+/// Renders `in_number_frames` mono `f32` frames into the scratch buffer and pushes them with
+/// their host time. Returns the render status when `AudioUnitRender` fails, otherwise
+/// `kAudioHardwareNoError`. Skips (counting a render error) a frame count of zero or over the
+/// scratch length. Does nothing once `stopped` is set.
 unsafe extern "C-unwind" fn auhal_input_callback(
     in_ref_con: NonNull<c_void>,
     io_action_flags: NonNull<AudioUnitRenderActionFlags>,
@@ -371,26 +397,42 @@ unsafe extern "C-unwind" fn auhal_input_callback(
 }
 
 /// Live macOS CoreAudio AUHAL input stream with ordered RT teardown.
+///
+/// Stopping or dropping tears down in order: listeners, stop flag, `AudioOutputUnitStop`,
+/// uninitialize, dispose, then the callback context.
 pub struct AuhalStream {
+    /// The AUHAL unit; `None` once disposed.
     unit: Option<AudioUnit>,
+    /// Whether `AudioUnitInitialize` succeeded and needs undoing.
     initialized: bool,
+    /// Whether `AudioOutputUnitStart` succeeded and needs undoing.
     running: bool,
+    /// The negotiated format, returned by `granted_format`.
     granted: GrantedHardwareFormat,
+    /// Route listeners; dropped first in teardown.
     listeners: Option<RouteListenerGuard>,
-    // Raw pointer from `Box::into_raw`; reclaimed via `Box::from_raw` strictly AFTER
-    // `AudioOutputUnitStop` + `AudioComponentInstanceDispose` so moving `AuhalStream`
-    // never retags unique `Box` ownership while the RT thread is active.
+    /// Callback context from `Box::into_raw`, or null once reclaimed. A raw pointer, not a
+    /// `Box`, so moving `AuhalStream` never retags unique `Box` ownership while the RT thread
+    /// holds it; reclaimed only after `AudioOutputUnitStop` + `AudioComponentInstanceDispose`.
     io_ctx: *mut IoProcContext,
+    /// `synthesized_host_times` copied out when the context is freed, so the count survives stop.
     final_synthesized_host_times: u64,
 }
 
-// SAFETY: `AuhalStream` owns its `AudioUnit` exclusively and controls lifecycle transitions
-// sequentially from the off-RT supervisor thread; the RT thread only accesses `io_ctx` while
-// `running == true` and stops completely before `io_ctx` is dropped or moved.
+// SAFETY: `AuhalStream` owns its `AudioUnit` and `io_ctx` exclusively and only changes their
+// lifecycle through `&mut self`, so one thread at a time drives it. The context is heap-pinned,
+// so moving the stream never moves what the RT thread reads, and teardown stops and disposes the
+// unit before freeing it.
 unsafe impl Send for AuhalStream {}
 
 impl AuhalStream {
     /// Opens, configures, verifies, and starts a direct CoreAudio AUHAL input stream.
+    ///
+    /// Captures mono `f32` at the device's native rate (no OS resampling). The granted buffer size
+    /// is verified, not trusted. Fails with the config's validation error,
+    /// [`AudioError::AudioComponentNotFound`], [`AudioError::InvalidHardwareParameter`] on a
+    /// granted buffer size or hardware format out of range, or [`AudioError::CoreAudio`] on any
+    /// CoreAudio call; everything created before the failure is torn down.
     pub fn open(
         device: &AudioDeviceInfo,
         config: &AudioConfig,
@@ -399,14 +441,12 @@ impl AuhalStream {
     ) -> AudioResult<Self> {
         config.validate()?;
 
-        // 1. Negotiate hardware buffer frame size (128 or 256) and verify the granted value.
         let granted_buffer_frames = negotiate_buffer_frame_size(
             device.id,
             config.buffer_frames,
             config.max_frames_per_slice,
         )?;
 
-        // 2. Instantiate `kAudioUnitSubType_HALOutput` (never `VoiceProcessingIO`).
         let mut desc = auhal_component_description();
         // SAFETY: `desc` is a valid initialized `AudioComponentDescription`; null `in_component`
         // requests the first matching Apple HALOutput component.
@@ -455,7 +495,6 @@ impl AuhalStream {
             final_synthesized_host_times: 0,
         };
 
-        // 3. Enable input on bus 1, disable output on bus 0.
         set_unit_property(
             unit,
             kAudioOutputUnitProperty_EnableIO,
@@ -473,7 +512,6 @@ impl AuhalStream {
             "EnableIO(Output, bus 0)",
         )?;
 
-        // 4. Bind the selected AudioObjectID (CoreAudio device ID).
         let dev_id: AudioObjectID = device.id;
         set_unit_property(
             unit,
@@ -484,7 +522,6 @@ impl AuhalStream {
             "CurrentDevice",
         )?;
 
-        // 5. Query native hardware input stream format (bus 1, input scope).
         let hw_asbd = get_unit_stream_format(unit, kAudioUnitScope_Input, AUHAL_INPUT_BUS)?;
         if !hw_asbd.mSampleRate.is_finite()
             || hw_asbd.mSampleRate < (MIN_INPUT_SAMPLE_RATE_HZ as f64)
@@ -502,8 +539,7 @@ impl AuhalStream {
             });
         }
 
-        // 6. Configure client mono `f32` non-interleaved format at native device sample rate
-        //    (bus 1, output scope) so CoreAudio never inserts hidden OS resampling latency.
+        // The native rate, so CoreAudio never inserts hidden OS resampling latency.
         let client_asbd = AudioStreamBasicDescription {
             mSampleRate: hw_asbd.mSampleRate,
             mFormatID: kAudioFormatLinearPCM,
@@ -526,7 +562,6 @@ impl AuhalStream {
             "StreamFormat(Output, bus 1)",
         )?;
 
-        // 7. Set `kAudioUnitProperty_MaximumFramesPerSlice`.
         set_unit_property(
             unit,
             kAudioUnitProperty_MaximumFramesPerSlice,
@@ -539,7 +574,6 @@ impl AuhalStream {
         stream.granted.sample_rate_hz = hw_asbd.mSampleRate.round() as u32;
         stream.granted.hardware_channels = hw_asbd.mChannelsPerFrame;
 
-        // 8. Register hard-RT input callback pointing to the heap-stable `io_ctx`.
         let cb = AURenderCallbackStruct {
             inputProc: Some(auhal_input_callback),
             inputProcRefCon: stream.io_ctx.cast::<c_void>(),
@@ -553,7 +587,6 @@ impl AuhalStream {
             "SetInputCallback",
         )?;
 
-        // 9. Initialize AUHAL unit.
         // SAFETY: `unit` is a valid configured AUHAL AudioUnit instance.
         let init_status = unsafe { AudioUnitInitialize(unit) };
         if init_status != AUDIO_NO_ERROR {
@@ -564,10 +597,8 @@ impl AuhalStream {
         }
         stream.initialized = true;
 
-        // 10. Install CoreAudio property listeners for hot-swap and stream changes.
         stream.listeners = Some(RouteListenerGuard::install(device.id, route_bus)?);
 
-        // 11. Start real-time AUHAL capture.
         // SAFETY: `unit` is initialized with a valid `io_ctx` pointer kept alive until teardown.
         let start_status = unsafe { AudioOutputUnitStart(unit) };
         if start_status != AUDIO_NO_ERROR {
@@ -581,16 +612,19 @@ impl AuhalStream {
         Ok(stream)
     }
 
+    /// Tears down whatever `open` built, in order, running every step even after an error.
+    ///
+    /// Returns the first CoreAudio error. Idempotent: a second call does nothing.
     fn teardown(&mut self) -> AudioResult<()> {
-        // 1. Unregister CoreAudio property listeners first so no route callback fires mid-teardown.
+        // Listeners go first so no route callback fires mid-teardown.
         self.listeners.take();
 
         let mut first_err: Option<AudioError> = None;
 
-        // 2. Signal stop via shared atomic ref before stopping and disposing the AudioUnit.
+        // Flag first, so a callback racing `AudioOutputUnitStop` returns without rendering.
         if !self.io_ctx.is_null() {
-            // SAFETY: `self.io_ctx` remains alive until step 3 below; shared access to `stopped`
-            // does not alias the RT thread's exclusive `rt` `UnsafeCell`.
+            // SAFETY: a non-null `self.io_ctx` is not freed until the end of this fn; shared
+            // access to the atomic `stopped` does not alias the RT thread's `rt` `UnsafeCell`.
             unsafe {
                 (*self.io_ctx).stopped.store(true, Ordering::Release);
             }
@@ -629,7 +663,6 @@ impl AuhalStream {
             }
         }
 
-        // 3. Reclaim and zeroize `io_ctx` strictly after the RT thread is guaranteed stopped.
         if !self.io_ctx.is_null() {
             let ptr = std::mem::replace(&mut self.io_ctx, std::ptr::null_mut());
             // SAFETY: `ptr` was created with `Box::into_raw`, CoreAudio's RT thread has been
@@ -652,6 +685,7 @@ impl CaptureStream for AuhalStream {
         self.granted
     }
 
+    /// Live count while running; the count at teardown after `stop`.
     fn synthesized_host_time_count(&self) -> u64 {
         if self.io_ctx.is_null() {
             self.final_synthesized_host_times
@@ -666,12 +700,14 @@ impl CaptureStream for AuhalStream {
         }
     }
 
+    /// Tears down in order, running every step even after an error; returns the first error.
     fn stop(&mut self) -> AudioResult<()> {
         self.teardown()
     }
 }
 
 impl Drop for AuhalStream {
+    /// Tears down; an error goes to stderr, since `drop` cannot return it.
     fn drop(&mut self) {
         if let Err(err) = self.teardown() {
             eprintln!("owo-audio: failed to tear down AUHAL stream on drop: {err}");
@@ -679,6 +715,12 @@ impl Drop for AuhalStream {
     }
 }
 
+/// Asks the device for `requested` buffer frames, then reads back what it granted.
+///
+/// The request may be refused (a read-only size on some virtual or locked devices); only the
+/// read-back counts. Fails with [`AudioError::CoreAudio`] when the read-back fails, or
+/// [`AudioError::InvalidHardwareParameter`] when the granted size is outside
+/// `1..=max_frames_per_slice`.
 fn negotiate_buffer_frame_size(
     device_id: AudioObjectID,
     requested: RequestedBufferFrames,
@@ -690,10 +732,9 @@ fn negotiate_buffer_frame_size(
         mElement: kAudioObjectPropertyElementMain,
     };
     let mut desired = requested.as_u32();
-    // SAFETY: `address` and `desired` are valid stack locals matching `u32` property schema.
-    // Some virtual/locked devices expose a read-only buffer frame size; we always verify
-    // the actual granted frame size below via `AudioObjectGetPropertyData` and fail closed
-    // if querying fails or returns a frame size outside `1..=max_frames_per_slice`.
+    // SAFETY: `address` and `desired` are valid stack locals matching the `u32` property schema.
+    // The status is ignored on purpose: some devices refuse the set, and the read-back below is
+    // checked instead.
     let _set_status = unsafe {
         AudioObjectSetPropertyData(
             device_id,
@@ -733,6 +774,9 @@ fn negotiate_buffer_frame_size(
     Ok(granted)
 }
 
+/// Sets AudioUnit property `property_id` to `value`'s bytes. `T` must be the property's C type.
+///
+/// Fails with [`AudioError::CoreAudio`] tagged `operation` on a non-zero status.
 fn set_unit_property<T>(
     unit: AudioUnit,
     property_id: u32,
@@ -759,6 +803,9 @@ fn set_unit_property<T>(
     Ok(())
 }
 
+/// Reads the unit's stream format for `scope` / `element`.
+///
+/// Fails with [`AudioError::CoreAudio`] on a non-zero status.
 fn get_unit_stream_format(
     unit: AudioUnit,
     scope: u32,

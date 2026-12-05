@@ -52,6 +52,7 @@ const POSIX_MODE_MASK: u32 = 0o7777;
 /// Process-wide umask mutex serializing temporary `umask(0o077)` transitions around `bind()`.
 static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
+/// Serde default for `list_transcripts.limit`: [`DEFAULT_PAGE_LIMIT`].
 fn default_page_limit() -> usize {
     DEFAULT_PAGE_LIMIT
 }
@@ -387,6 +388,8 @@ pub fn build_feedback_summary<K: KeyProvider>(
 }
 
 /// Pure effective-UID match check used by [`verify_peer_credentials`].
+///
+/// Fails with [`StoreError::PeerUidMismatch`] when `peer_euid != expected_euid`.
 pub fn check_peer_euid(peer_euid: u32, expected_euid: u32) -> StoreResult<()> {
     if peer_euid != expected_euid {
         return Err(StoreError::PeerUidMismatch {
@@ -398,6 +401,9 @@ pub fn check_peer_euid(peer_euid: u32, expected_euid: u32) -> StoreResult<()> {
 }
 
 /// Verifies via macOS `getpeereid(2)` that the connected Unix socket peer matches `geteuid()`.
+///
+/// Returns the peer's effective UID. Fails with [`StoreError::PeerAuthFailed`] when
+/// `getpeereid` fails, or [`StoreError::PeerUidMismatch`] for another user's process.
 pub fn verify_peer_credentials(stream: &UnixStream) -> StoreResult<u32> {
     let mut peer_euid: libc::uid_t = 0;
     let mut peer_egid: libc::gid_t = 0;
@@ -418,6 +424,9 @@ pub fn verify_peer_credentials(stream: &UnixStream) -> StoreResult<u32> {
 
 /// Dispatches a single raw JSON request frame against `store` and `config_dir`, returning
 /// a newline-terminated JSON response inside a zeroizing buffer.
+///
+/// Uses an empty live state and no feedback provider. Never fails: every error, including a
+/// malformed or oversized frame, comes back as an `{"ok":false,...}` line.
 pub fn handle_raw_request<K: KeyProvider>(
     store: &TranscriptStore<K>,
     config_dir: &Path,
@@ -435,6 +444,9 @@ pub fn handle_raw_request<K: KeyProvider>(
 }
 
 /// Dispatches a single raw JSON request frame with optional live state and feedback metrics provider.
+///
+/// Frames over [`MAX_CONTROL_REQUEST_BYTES`] answer `request_too_large`; empty or unparsable
+/// frames answer `invalid_request`. Trailing `\r`/`\n` are ignored. Never fails.
 pub fn handle_raw_request_with_context<K: KeyProvider>(
     store: &TranscriptStore<K>,
     config_dir: &Path,
@@ -476,6 +488,11 @@ pub fn handle_raw_request_with_context<K: KeyProvider>(
     )
 }
 
+/// Runs one parsed read-only `request` and encodes its response line.
+///
+/// `get_feedback_summary` with no provider answers an all-zero summary; `watch_events` answers
+/// `stream_required`, as only a live socket connection can stream. Store errors map to stable
+/// codes via [`encode_store_error_line`].
 fn dispatch_parsed_request<K: KeyProvider>(
     store: &TranscriptStore<K>,
     config_dir: &Path,
@@ -549,6 +566,10 @@ fn dispatch_parsed_request<K: KeyProvider>(
     }
 }
 
+/// Reads `speak.toml` from the parent of `vocab_dir` for `get_settings`.
+///
+/// Returns defaults when `vocab_dir` has no parent or the file is absent. Fails when the parent
+/// is a temp dir, or the file is unreadable, not private, over [`MAX_CONFIG_BYTES`], or invalid.
 fn load_readonly_speak_config(vocab_dir: &Path) -> StoreResult<SpeakConfig> {
     let Some(parent) = vocab_dir.parent() else {
         return Ok(SpeakConfig::default());
@@ -570,6 +591,7 @@ fn load_readonly_speak_config(vocab_dir: &Path) -> StoreResult<SpeakConfig> {
     Ok(cfg)
 }
 
+/// Builds the `get_transcript` view of `transcript`, adding its rendered Markdown.
 fn transcript_to_view(transcript: &crate::model::StoredTranscript) -> TranscriptViewResponse {
     let markdown = render_transcript_markdown(transcript);
     TranscriptViewResponse {
@@ -582,6 +604,10 @@ fn transcript_to_view(transcript: &crate::model::StoredTranscript) -> Transcript
     }
 }
 
+/// Walks the index page by page and returns the first [`SessionMode::Dictation`] transcript.
+///
+/// The index is sorted most recently updated first, so that is the latest dictation. Returns
+/// `None` when there is none; fails on an index or record load error.
 fn find_latest_dictation<K: KeyProvider>(
     store: &TranscriptStore<K>,
 ) -> StoreResult<Option<TranscriptViewResponse>> {
@@ -602,20 +628,30 @@ fn find_latest_dictation<K: KeyProvider>(
     }
 }
 
+/// One registered `watch_events` subscriber's event queue.
 struct WatcherSlot {
+    /// Unique id from [`ControlRuntimeState::next_watcher_id`], used to unregister.
     id: u64,
+    /// Bounded sender ([`MAX_WATCH_EVENT_QUEUE`]) feeding the subscriber's writer thread.
     tx: mpsc::SyncSender<ControlEvent>,
 }
 
+/// State shared by the accept loop, every connection, and the stdin pipe of a running server.
 struct ControlRuntimeState {
+    /// Latest live desktop state from the `owo-ui` pipe, surfaced in `status`.
     live_state: Mutex<ControlLiveState>,
+    /// Source of `get_feedback_summary` metrics; `None` answers an all-zero summary.
     feedback_provider: Option<FeedbackSummaryProvider>,
+    /// Active `watch_events` subscribers, at most [`MAX_WATCH_EVENT_CLIENTS`].
     watchers: Mutex<Vec<WatcherSlot>>,
+    /// Writer threads of `watch_events` subscribers, joined on shutdown.
     watcher_threads: Mutex<Vec<JoinHandle<()>>>,
+    /// Next subscriber id; starts at 1 and only grows.
     next_watcher_id: AtomicU64,
 }
 
 impl ControlRuntimeState {
+    /// Empty live state and no subscribers, serving `feedback_provider` for feedback summaries.
     fn new(feedback_provider: Option<FeedbackSummaryProvider>) -> Self {
         Self {
             live_state: Mutex::new(ControlLiveState::default()),
@@ -626,6 +662,7 @@ impl ControlRuntimeState {
         }
     }
 
+    /// Returns a copy of the live state; a poisoned lock reads as the empty default.
     fn snapshot_live_state(&self) -> ControlLiveState {
         self.live_state
             .lock()
@@ -633,6 +670,7 @@ impl ControlRuntimeState {
             .unwrap_or_default()
     }
 
+    /// Replaces the live state (skipped if the lock is poisoned) and broadcasts `StateChanged`.
     fn update_live_state(&self, state: ControlLiveState, timestamp_unix_ms: u64) {
         if let Ok(mut guard) = self.live_state.lock() {
             *guard = state.clone();
@@ -643,6 +681,9 @@ impl ControlRuntimeState {
         });
     }
 
+    /// Offers `event` to every subscriber without blocking.
+    ///
+    /// A full queue drops the event for that subscriber only; a disconnected one is removed.
     fn publish_event(&self, event: ControlEvent) {
         if let Ok(mut slots) = self.watchers.lock() {
             slots.retain(|slot| match slot.tx.try_send(event.clone()) {
@@ -652,6 +693,9 @@ impl ControlRuntimeState {
         }
     }
 
+    /// Adds a subscriber with a fresh id and a bounded queue, returning the id and receiver.
+    ///
+    /// Returns `None` at [`MAX_WATCH_EVENT_CLIENTS`] subscribers or on a poisoned lock.
     fn register_watcher(&self) -> Option<(u64, mpsc::Receiver<ControlEvent>)> {
         let mut slots = self.watchers.lock().ok()?;
         if slots.len() >= MAX_WATCH_EVENT_CLIENTS {
@@ -663,12 +707,14 @@ impl ControlRuntimeState {
         Some((id, rx))
     }
 
+    /// Removes subscriber `id`, if present.
     fn unregister_watcher(&self, id: u64) {
         if let Ok(mut slots) = self.watchers.lock() {
             slots.retain(|slot| slot.id != id);
         }
     }
 
+    /// Drops every subscriber's sender, then joins each writer thread, logging any that panicked.
     fn clear_watchers_and_join(&self) {
         if let Ok(mut slots) = self.watchers.lock() {
             slots.clear();
@@ -685,20 +731,33 @@ impl ControlRuntimeState {
 
 /// Hardened opt-in Unix domain socket server exposing read-only transcript/snippet/feedback queries
 /// and bounded `watch_events` NDJSON streaming.
+///
+/// Dropping an unspawned server unlinks the socket file it bound.
 pub struct ControlSocketServer<K: KeyProvider> {
+    /// Bound listener; `None` once [`Self::spawn`] has moved it to the accept thread.
     listener: Option<UnixListener>,
+    /// Canonical path of the bound `0600` socket.
     socket_path: PathBuf,
+    /// Encrypted transcript store the read-only queries serve.
     store: Arc<TranscriptStore<K>>,
+    /// Vocab dir (`~/.config/owo/speak`) for snippets and the dictionary; its parent holds
+    /// `speak.toml`.
     config_dir: PathBuf,
+    /// Whether vocab loads may fall back to plaintext files.
     vocab_mode: VocabLoadMode,
+    /// Source of `get_feedback_summary` metrics; `None` answers an all-zero summary.
     feedback_provider: Option<FeedbackSummaryProvider>,
+    /// Whether `Drop` must unlink the socket; cleared when the handle takes ownership.
     owns_socket_file: bool,
 }
 
 impl<K: KeyProvider + 'static> ControlSocketServer<K> {
     /// Binds `control.sock` ONLY when `config.mux_control_socket_enabled == true`.
     ///
-    /// Returns `Ok(None)` without touching the filesystem when disabled (default).
+    /// Returns `Ok(None)` without touching the filesystem when disabled (default). When enabled,
+    /// creates the `0700` parent if needed and replaces a stale socket the user owns. Fails on a
+    /// temp-dir path, a path with no parent or filename, a symlink or non-socket in the way,
+    /// or a bind whose result is not a `0600` socket owned by this user.
     pub fn bind_if_enabled(
         config: &SpeakConfig,
         socket_path: impl AsRef<Path>,
@@ -769,6 +828,9 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
     }
 
     /// Accepts, authenticates (`getpeereid()`), and serves one connection synchronously.
+    ///
+    /// Uses a fresh empty live state. Fails when the listener was already spawned, or on an
+    /// accept, auth, or I/O error.
     pub fn accept_once(&self) -> StoreResult<()> {
         let listener = self.listener.as_ref().ok_or_else(|| StoreError::Io {
             context: "control socket listener unavailable",
@@ -791,6 +853,10 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
     }
 
     /// Spawns a background accept loop until [`ControlSocketHandle::shutdown`] is called.
+    ///
+    /// The returned handle owns the socket file from here on. A failed connection is logged and
+    /// the loop keeps accepting. Fails when the listener was already taken or the thread
+    /// cannot spawn.
     pub fn spawn(mut self) -> StoreResult<ControlSocketHandle> {
         let listener = self.listener.take().ok_or_else(|| StoreError::Io {
             context: "spawn control socket server",
@@ -860,10 +926,16 @@ impl<K: KeyProvider> Drop for ControlSocketServer<K> {
 }
 
 /// Handle to a running background [`ControlSocketServer`] thread.
+///
+/// Dropping it stops the server and unlinks the socket, like [`Self::shutdown`].
 pub struct ControlSocketHandle {
+    /// Canonical path of the bound socket, unlinked on shutdown.
     socket_path: PathBuf,
+    /// Set to stop the accept loop and every `watch_events` writer.
     stop_flag: Arc<AtomicBool>,
+    /// Live state and subscribers shared with the accept thread.
     runtime: Arc<ControlRuntimeState>,
+    /// Accept-loop thread; `None` once joined.
     worker: Option<JoinHandle<()>>,
 }
 
@@ -922,15 +994,20 @@ impl ControlSocketHandle {
     }
 
     /// Signals the accept loop and all `watch_events` streams to stop, joins threads, and unlinks `control.sock`.
+    ///
+    /// Fails with [`StoreError::LockPoisoned`] when the accept thread panicked.
     pub fn shutdown(mut self) -> StoreResult<()> {
         self.stop_worker()?;
         remove_socket_file_best_effort(&self.socket_path);
         Ok(())
     }
 
+    /// Sets the stop flag, wakes and joins the accept thread, then drops and joins every
+    /// subscriber. Idempotent. Fails with [`StoreError::LockPoisoned`] when the accept thread
+    /// panicked.
     fn stop_worker(&mut self) -> StoreResult<()> {
         self.stop_flag.store(true, Ordering::Release);
-        // Best-effort self-connect unblocks the blocking `accept()` syscall immediately.
+        // The accept thread is parked in `accept()`; a self-connect wakes it to see the stop flag.
         #[expect(
             clippy::let_underscore_must_use,
             reason = "wake-up only; if the listener is already gone there is nothing to unblock"
@@ -960,6 +1037,10 @@ pub struct ControlSocketClient;
 
 impl ControlSocketClient {
     /// Sends raw request bytes to `socket_path` and reads a bounded zeroizing response.
+    ///
+    /// Half-closes the write side, then reads to EOF. Fails on a temp-dir path, a symlink or
+    /// non-socket at the path, a connect or I/O error (including the 2 s timeout), or a response
+    /// over [`MAX_CONTROL_RESPONSE_BYTES`].
     pub fn send_raw(socket_path: &Path, payload: &[u8]) -> StoreResult<Zeroizing<Vec<u8>>> {
         validate_non_tmp_dir(socket_path)?;
         if let Some(parent) = socket_path.parent()
@@ -1049,6 +1130,8 @@ impl ControlSocketClient {
     }
 
     /// Serializes `request` as JSON and returns the raw zeroizing JSON response bytes.
+    ///
+    /// Fails as [`Self::send_raw`] does, or when `request` cannot serialize.
     pub fn request(
         socket_path: &Path,
         request: &ControlRequest,
@@ -1064,6 +1147,9 @@ impl ControlSocketClient {
 
     /// Opens a streaming `watch_events` NDJSON connection to `socket_path` (validated non-`/tmp`,
     /// non-symlink Unix socket) and sends the `{"op":"watch_events"}\n` subscribe frame.
+    ///
+    /// The stream keeps the 2 s read timeout, so a quiet server surfaces as a timed-out read.
+    /// Fails on the same path checks as [`Self::send_raw`], or a connect or write error.
     pub fn subscribe_events(socket_path: &Path) -> StoreResult<UnixStream> {
         validate_non_tmp_dir(socket_path)?;
         if let Some(parent) = socket_path.parent()
@@ -1120,10 +1206,14 @@ impl ControlSocketClient {
 
 /// RAII guard restoring the previous process umask on drop.
 struct UmaskGuard {
+    /// Umask in force before [`Self::apply`], restored on drop.
     previous: libc::mode_t,
 }
 
 impl UmaskGuard {
+    /// Sets the process umask to `mask` and remembers the old one.
+    ///
+    /// The umask is process-wide: hold `UMASK_LOCK` for the guard's whole life.
     fn apply(mask: libc::mode_t) -> Self {
         // SAFETY: `libc::umask` is always safe to call; callers hold `UMASK_LOCK` to serialize
         // process-wide umask updates and restore the prior value deterministically on drop.
@@ -1142,6 +1232,9 @@ impl Drop for UmaskGuard {
 }
 
 /// Binds a `0600` Unix domain socket under a serialized `umask(0o077)` and verifies its metadata.
+///
+/// Fails, unlinking what it bound where it safely can, when the bind or chmod fails, or the
+/// result is a symlink, not a socket, owned by another user, or not exactly `0600`.
 fn bind_private_unix_listener(socket_path: &Path) -> StoreResult<UnixListener> {
     let _umask_lock = UMASK_LOCK.lock().map_err(|_| StoreError::LockPoisoned {
         context: "control socket umask guard",
@@ -1193,6 +1286,8 @@ fn bind_private_unix_listener(socket_path: &Path) -> StoreResult<UnixListener> {
 }
 
 /// Removes an existing owned stale socket at `socket_path`, failing closed on symlinks or regular files.
+///
+/// An absent path is fine. Also fails on a socket owned by another user, or an I/O error.
 fn remove_stale_socket_if_present(socket_path: &Path) -> StoreResult<()> {
     match fs::symlink_metadata(socket_path) {
         Ok(meta) => {
@@ -1230,6 +1325,8 @@ fn remove_stale_socket_if_present(socket_path: &Path) -> StoreResult<()> {
 }
 
 /// Best-effort cleanup removing `socket_path` only when it is a non-symlink Unix socket.
+///
+/// Logs a failed unlink (other than not-found) to stderr; never fails.
 fn remove_socket_file_best_effort(socket_path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(socket_path)
         && !meta.file_type().is_symlink()
@@ -1247,6 +1344,9 @@ fn remove_socket_file_best_effort(socket_path: &Path) {
 /// Authenticates an accepted peer via `getpeereid()` BEFORE reading payload bytes,
 /// reads one bounded request frame, and either writes a structured JSON response or
 /// upgrades the connection into a bounded `watch_events` NDJSON stream (max 4 clients).
+///
+/// An oversized frame gets a `request_too_large` reply, not an error. Fails on a timeout setup,
+/// auth, read, or write error.
 fn serve_connection<K: KeyProvider>(
     mut stream: UnixStream,
     store: &TranscriptStore<K>,
@@ -1268,7 +1368,7 @@ fn serve_connection<K: KeyProvider>(
             source,
         })?;
 
-    // Mandatory peer authentication BEFORE reading any payload bytes.
+    // Auth before the first read: another user's process never gets a byte parsed.
     verify_peer_credentials(&stream)?;
 
     let frame = match read_bounded_request_frame(&mut stream) {
@@ -1306,6 +1406,9 @@ fn serve_connection<K: KeyProvider>(
     write_and_close(stream, &response)
 }
 
+/// Writes `response`, flushes, and shuts the stream down both ways.
+///
+/// Fails on a write or flush error.
 fn write_and_close(mut stream: UnixStream, response: &[u8]) -> StoreResult<()> {
     stream
         .write_all(response)
@@ -1325,6 +1428,12 @@ fn write_and_close(mut stream: UnixStream, response: &[u8]) -> StoreResult<()> {
     Ok(())
 }
 
+/// Turns an accepted `watch_events` connection into a subscriber served on its own thread.
+///
+/// Answers `too_many_clients` at [`MAX_WATCH_EVENT_CLIENTS`]. Otherwise writes the current live
+/// state as an initial `StateChanged` (timestamp `0`), then streams events until stop, a write
+/// error, the peer closing, or the queue disconnecting. A failed first write or thread spawn
+/// drops the subscriber quietly. Fails only when the `too_many_clients` reply cannot be written.
 fn attach_watch_events_client(
     mut stream: UnixStream,
     runtime: &Arc<ControlRuntimeState>,
@@ -1423,6 +1532,9 @@ fn peer_closed_nonblocking(stream: &UnixStream) -> bool {
 }
 
 /// Reads at most `MAX_CONTROL_REQUEST_BYTES` bytes (stopping at `\n` or EOF) into a zeroizing buffer.
+///
+/// The newline is not kept; bytes after it in the same read are dropped. Fails with
+/// [`StoreError::RequestTooLarge`] past the limit, or on a read error or timeout.
 fn read_bounded_request_frame(stream: &mut UnixStream) -> StoreResult<Zeroizing<Vec<u8>>> {
     let mut frame = Zeroizing::new(Vec::new());
     let mut chunk = Zeroizing::new([0_u8; READ_CHUNK_BYTES]);
@@ -1473,6 +1585,7 @@ fn read_bounded_request_frame(stream: &mut UnixStream) -> StoreResult<Zeroizing<
     Ok(frame)
 }
 
+/// Strips every trailing `\r` and `\n` from `raw`.
 fn trim_frame_line_endings(mut raw: &[u8]) -> &[u8] {
     while let Some((&last, rest)) = raw.split_last() {
         if last == b'\n' || last == b'\r' {
@@ -1484,6 +1597,8 @@ fn trim_frame_line_endings(mut raw: &[u8]) -> &[u8] {
     raw
 }
 
+/// Encodes `{"ok":true,"data":...}` plus `\n`; a serialization failure encodes a
+/// `serialization_error` line instead.
 fn encode_ok_line<T: Serialize>(data: &T) -> Zeroizing<Vec<u8>> {
     let envelope = ControlResponse::Ok { ok: true, data };
     let mut bytes = Zeroizing::new(Vec::with_capacity(1024));
@@ -1496,6 +1611,9 @@ fn encode_ok_line<T: Serialize>(data: &T) -> Zeroizing<Vec<u8>> {
     }
 }
 
+/// Encodes `{"ok":false,"error":{code,message}}` plus `\n`.
+///
+/// Falls back to a fixed `internal_error` line if encoding fails, so it never fails.
 fn encode_error_line(code: &str, message: String) -> Zeroizing<Vec<u8>> {
     let envelope: ControlResponse<()> = ControlResponse::Err {
         ok: false,
@@ -1512,6 +1630,8 @@ fn encode_error_line(code: &str, message: String) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(bytes)
 }
 
+/// Encodes `err` as an error line, mapping it to a stable wire code (`not_found`,
+/// `crypto_error`, `security_error`, ...; `store_error` for the rest).
 fn encode_store_error_line(err: &StoreError) -> Zeroizing<Vec<u8>> {
     let code = match err {
         StoreError::InvalidTranscriptId { .. } => "invalid_transcript_id",
@@ -1537,6 +1657,7 @@ fn encode_store_error_line(err: &StoreError) -> Zeroizing<Vec<u8>> {
     encode_error_line(code, err.to_string())
 }
 
+/// Effective UID of this process.
 fn current_euid() -> u32 {
     // SAFETY: `geteuid(2)` takes no arguments, has no preconditions, and never fails.
     unsafe { libc::geteuid() }
