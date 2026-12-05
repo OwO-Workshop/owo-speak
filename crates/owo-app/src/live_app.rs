@@ -21,10 +21,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
-use objc2::runtime::NSObject;
+use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::NSApplication;
-use objc2_foundation::{NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSTimer};
+use objc2_foundation::{NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer};
 use owo_asr::{
     AppleSpeechBackend, AppleSpeechConfig, ApprovedModelRoot, AsrBackend, AsrError, AsrRequest,
     CoreMlParakeetBackend, CoreMlParakeetConfig, FixtureAsrBackend, HotwordEntry, HotwordHints,
@@ -83,11 +83,13 @@ use crate::commands::{
     save_speak_config,
 };
 use crate::error::{AppError, AppResult};
-use crate::transcript_window::{
-    TranscriptEntry, TranscriptFeedModel, TranscriptWindow, TranscriptWindowAction,
-    ready_delivery_line,
+use crate::settings_ui::{
+    new_settings_token, open_settings, parse_settings_url, settings_bundle_path, trigger_slug,
 };
-use crate::ui_host::UiHostConfig;
+use crate::transcript_feed::{
+    TranscriptEntry, TranscriptFeedModel, ready_delivery_line, trigger_display_label,
+};
+use crate::ui_host::{UiHostConfig, resolve_trigger_with_override};
 
 /// Main-thread UI poll cadence (`16 ms` ≈ 60 Hz polling of lock-free rings & worker replies).
 const UI_TICK_INTERVAL_SECS: f64 = 0.016;
@@ -95,7 +97,7 @@ const UI_TICK_INTERVAL_SECS: f64 = 0.016;
 const ACCESSIBILITY_RETRY_INTERVAL_NS: u64 = 2_000_000_000;
 /// Periodic live `CGEventTap` health & `AppleFnUsageType` conflict poll cadence (`2 s`).
 const TAP_HEALTH_CHECK_INTERVAL_NS: u64 = 2_000_000_000;
-/// Hot-reload poll cadence for `~/.config/owo/owo.toml` theme changes (`500 ms`).
+/// Hot-reload poll cadence for `owo.toml` theme and `speak.toml` trigger changes (`500 ms`).
 const THEME_POLL_INTERVAL_NS: u64 = 500_000_000;
 /// Audio/DSP worker sleep between empty SPSC polls while dictating (`8 ms`).
 const AUDIO_POLL_SLEEP: Duration = Duration::from_millis(8);
@@ -329,8 +331,8 @@ pub enum DesktopCommand {
     OpenSystemSettings(SystemSettingsPane),
     /// Reveal a local config or transcripts path in Finder / default editor.
     OpenLocalPath(PathBuf),
-    /// Show and bring forward the native Live Transcripts & Status window.
-    ShowTranscriptsWindow,
+    /// Open the local settings web app (OwO Mux `owo-ui://speak/` or the default browser).
+    OpenSettings,
     /// Copy plain text directly to the macOS clipboard on the main thread.
     CopyTextNow(String),
     /// Copy the most recent encrypted transcript to the clipboard.
@@ -377,7 +379,7 @@ pub enum WorkerEvent {
         session_id: u64,
         /// Encrypted `owo-store` record ID if persisted.
         record_id: Option<String>,
-        /// Cleaned transcript text displayed in the Live Transcripts window.
+        /// Cleaned transcript text held in the live feed for Copy Last Transcript.
         clean_text: String,
         /// Human-readable paste/clipboard delivery summary.
         delivery: String,
@@ -443,7 +445,6 @@ pub struct LiveDesktopCoordinator {
     active_repo: Option<String>,
     feed: TranscriptFeedModel,
     paths: MenuBarPaths,
-    config_path: PathBuf,
     tap_armed: bool,
     last_tap_retry_ns: u64,
     meeting_started_ns: Option<u64>,
@@ -458,7 +459,6 @@ impl LiveDesktopCoordinator {
     pub fn new(
         config: &UiHostConfig,
         paths: MenuBarPaths,
-        config_path: PathBuf,
         tap_armed: bool,
         initial_accessibility: AccessibilityStatus,
     ) -> AppResult<Self> {
@@ -487,7 +487,6 @@ impl LiveDesktopCoordinator {
             active_repo: None,
             feed: TranscriptFeedModel::with_trigger(status_line, config.hotkey.trigger),
             paths,
-            config_path,
             tap_armed,
             last_tap_retry_ns: 0,
             meeting_started_ns: None,
@@ -526,7 +525,7 @@ impl LiveDesktopCoordinator {
         }
     }
 
-    /// Current live transcript feed model backing [`TranscriptWindow`].
+    /// Current live transcript feed model (copy-last, status and delivery lines).
     #[must_use]
     pub const fn feed_model(&self) -> &TranscriptFeedModel {
         &self.feed
@@ -545,8 +544,8 @@ impl LiveDesktopCoordinator {
         self.desired_trigger
     }
 
-    /// Switches the active [`HotkeyStateMachine`], Menu Bar summary, and Live Transcripts copy
-    /// to `trigger` (used for temporary Carbon `Cmd+O` fallback and promotion back to `Fn`).
+    /// Switches the active [`HotkeyStateMachine`], Menu Bar summary, and feed copy to `trigger`
+    /// (used for temporary Carbon `Cmd+O` fallback and promotion back to `Fn`).
     pub fn set_active_trigger(&mut self, trigger: TriggerKey) -> AppResult<bool> {
         if self.hotkey_sm.config().trigger == trigger {
             return Ok(false);
@@ -560,8 +559,41 @@ impl LiveDesktopCoordinator {
         if self.active_dictation_id.is_none() {
             self.feed.set_delivery(ready_delivery_line(trigger));
         }
+        self.refresh_trigger_notice();
         self.refresh_feed_status();
         Ok(true)
+    }
+
+    /// Records a fresh hotkey arming result for `desired` (startup or `speak.toml` reload):
+    /// `Fn` without an armed tap but with the Carbon fallback runs on `Cmd+O` and says so in the menu.
+    pub fn apply_armed_trigger(
+        &mut self,
+        desired: TriggerKey,
+        tap_armed: bool,
+        ax_status: AccessibilityStatus,
+        cmd_o_fallback: bool,
+    ) -> AppResult<()> {
+        self.desired_trigger = desired;
+        let active = if desired == TriggerKey::Fn && !tap_armed && cmd_o_fallback {
+            TriggerKey::CommandO
+        } else {
+            desired
+        };
+        self.set_active_trigger(active)?;
+        self.set_tap_status(tap_armed, ax_status);
+        self.refresh_trigger_notice();
+        Ok(())
+    }
+
+    fn refresh_trigger_notice(&mut self) {
+        let active = self.hotkey_sm.config().trigger;
+        self.menu_state.notice = (active != self.desired_trigger).then(|| {
+            format!(
+                "{} needs Accessibility — using {} until granted",
+                trigger_display_label(self.desired_trigger),
+                trigger_display_label(active)
+            )
+        });
     }
 
     /// Applies periodic `EventTapHandle::is_healthy()` and live `check_fn_conflict()` probe
@@ -656,34 +688,6 @@ impl LiveDesktopCoordinator {
         changed
     }
 
-    /// Handles a button click inside [`TranscriptWindow`].
-    pub fn on_window_action(
-        &mut self,
-        action: TranscriptWindowAction,
-        now_ns: u64,
-    ) -> Vec<DesktopCommand> {
-        match action {
-            TranscriptWindowAction::CopyLatest => {
-                if let Some(text) = self.feed.latest_text() {
-                    let owned = text.to_owned();
-                    self.feed
-                        .set_delivery("Copied latest transcript to clipboard.".to_owned());
-                    vec![DesktopCommand::CopyTextNow(owned), DesktopCommand::SyncUi]
-                } else {
-                    vec![DesktopCommand::CopyLastTranscript]
-                }
-            }
-            TranscriptWindowAction::ToggleDictation => {
-                let menu_action = if self.active_dictation_id.is_some() {
-                    MenuBarAction::StopDictation
-                } else {
-                    MenuBarAction::StartDictation
-                };
-                self.on_menu_action(menu_action, now_ns)
-            }
-        }
-    }
-
     /// Feeds one raw `CGEventTap` event through [`HotkeyStateMachine`] and maps actions to commands.
     pub fn on_tap_event(&mut self, event: RawTapEvent) -> Vec<DesktopCommand> {
         let immediate_cancel = matches!(
@@ -767,9 +771,6 @@ impl LiveDesktopCoordinator {
                     out.push(DesktopCommand::SyncUi);
                 }
             }
-            MenuBarAction::ShowTranscriptsWindow => {
-                out.push(DesktopCommand::ShowTranscriptsWindow);
-            }
             MenuBarAction::CopyLastTranscript => {
                 if let Some(text) = self.feed.latest_text() {
                     let owned = text.to_owned();
@@ -811,9 +812,7 @@ impl LiveDesktopCoordinator {
             MenuBarAction::OpenSystemSettings(pane) => {
                 out.push(DesktopCommand::OpenSystemSettings(pane));
             }
-            MenuBarAction::OpenPreferences => {
-                out.push(DesktopCommand::OpenLocalPath(self.config_path.clone()));
-            }
+            MenuBarAction::OpenSettings => out.push(DesktopCommand::OpenSettings),
             MenuBarAction::FlagLastDictation => {
                 if self.menu_state.feedback_enabled {
                     self.feed.set_delivery(
@@ -4037,12 +4036,13 @@ struct LiveLoopState {
     event_tap: Option<EventTapHandle>,
     hud_rx: mpsc::Receiver<HudAction>,
     menu_rx: mpsc::Receiver<MenuBarAction>,
-    window_rx: mpsc::Receiver<TranscriptWindowAction>,
     pill: OwOPillWindow,
-    transcript_window: TranscriptWindow,
     waveform: Option<MetalWaveformRenderer>,
     theme_watcher: Option<ThemeWatcher>,
     last_theme_poll_ns: u64,
+    speak_config_mtime: Option<SystemTime>,
+    settings_token: Option<String>,
+    app_support_dir: PathBuf,
     last_health_check_ns: u64,
     menubar: NativeMenuBarController,
     worker: LivePipelineWorker,
@@ -4062,6 +4062,32 @@ define_class!(
     unsafe impl NSObjectProtocol for LiveTickTarget {}
 
     impl LiveTickTarget {
+        /// `kAEGetURL` handler for `owo-speak://` settings write-back from the web app.
+        #[unsafe(method(handleGetURLEvent:withReplyEvent:))]
+        fn handle_get_url_event(&self, event: &AnyObject, _reply: &AnyObject) {
+            // SAFETY: `event` is the `NSAppleEventDescriptor` AppKit passes to Apple Event
+            // handlers; `paramDescriptorForKeyword:` / `stringValue` return nil-able objects.
+            let url: Option<Retained<NSString>> = unsafe {
+                let param: Option<Retained<AnyObject>> =
+                    msg_send![event, paramDescriptorForKeyword: KEY_DIRECT_OBJECT];
+                match param {
+                    Some(param) => msg_send![&*param, stringValue],
+                    None => None,
+                }
+            };
+            let Some(url) = url else {
+                return;
+            };
+            match self.ivars().state.try_borrow_mut() {
+                Ok(mut guard) => {
+                    if let Some(state) = guard.as_mut() {
+                        apply_settings_url(state, &url.to_string());
+                    }
+                }
+                Err(_) => eprintln!("owo-ui: settings URL arrived mid-tick; ignored"),
+            }
+        }
+
         #[unsafe(method(onTick:))]
         fn on_tick(&self, _timer: &NSTimer) {
             let Some(mtm) = MainThreadMarker::new() else {
@@ -4100,9 +4126,6 @@ define_class!(
             }
             while let Ok(menu_action) = state.menu_rx.try_recv() {
                 commands.extend(state.coordinator.on_menu_action(menu_action, now_ns));
-            }
-            while let Ok(win_action) = state.window_rx.try_recv() {
-                commands.extend(state.coordinator.on_window_action(win_action, now_ns));
             }
             while let Some(worker_ev) = state.worker.try_recv_event() {
                 match &worker_ev {
@@ -4259,9 +4282,19 @@ define_class!(
                     DesktopCommand::OpenLocalPath(path) => {
                         let _ = Command::new("/usr/bin/open").arg(&path).status();
                     }
-                    DesktopCommand::ShowTranscriptsWindow => {
-                        state.transcript_window.show(true);
-                        NSApplication::sharedApplication(mtm).activate();
+                    DesktopCommand::OpenSettings => {
+                        let token = state.settings_token.clone();
+                        let notice = state.coordinator.menu_state().notice.clone();
+                        let spawned = thread::Builder::new()
+                            .name("owo-open-settings".to_owned())
+                            .spawn(move || {
+                                if let Err(err) = open_settings(token, notice) {
+                                    eprintln!("owo-ui: Open Settings failed: {err}");
+                                }
+                            });
+                        if let Err(err) = spawned {
+                            eprintln!("owo-ui: failed to spawn Open Settings thread: {err}");
+                        }
                     }
                     DesktopCommand::CopyTextNow(text) => {
                         let mut pb = RealPasteboardBackend;
@@ -4317,6 +4350,9 @@ define_class!(
                         wf.set_theme(updated_theme);
                     }
                 }
+                if reload_trigger_if_config_changed(state, mtm) {
+                    need_sync = true;
+                }
             }
 
             if need_sync {
@@ -4326,9 +4362,6 @@ define_class!(
                     wf.set_hud_state(hud_state);
                 }
                 state.menubar.update(state.coordinator.menu_state(), mtm);
-                state
-                    .transcript_window
-                    .update(state.coordinator.feed_model());
                 state
                     .control_socket_helper
                     .sync_state(state.coordinator.control_live_state());
@@ -4351,6 +4384,12 @@ define_class!(
                     wf.invalidate();
                 }
                 state.menubar.shutdown();
+                match std::fs::remove_file(settings_bundle_path(&state.app_support_dir)) {
+                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                        eprintln!("owo-ui: failed to remove settings bundle: {err}");
+                    }
+                    _ => {}
+                }
                 NSApplication::sharedApplication(mtm).terminate(None);
             }
         }
@@ -4388,63 +4427,12 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         control_socket_path: paths.control_socket_path.clone(),
     };
 
-    let (carbon_hotkey, event_tap, tap_armed, ax_status) = if config.hotkey.trigger
-        == TriggerKey::CommandO
-    {
-        let carbon = match CarbonHotKeyHandle::register_cmd_o(mtm) {
-            Ok(handle) => Some(handle),
-            Err(err) => {
-                eprintln!("owo-ui: Carbon Cmd+O hotkey registration failed: {err}");
-                None
-            }
-        };
-        // When Carbon handles Cmd+O directly, keep CGEventTap in non-Cmd+O mode so Escape
-        // cancel works without duplicate Cmd+O events.
-        let tap_trigger = if carbon.is_some() {
-            TriggerKey::Fn
-        } else {
-            TriggerKey::CommandO
-        };
-        match EventTapHandle::start_for_trigger(tap_trigger) {
-            Ok(handle) => (carbon, Some(handle), true, AccessibilityStatus::Trusted),
-            Err(_) => {
-                let status = accessibility_status();
-                let reported = if status == AccessibilityStatus::Trusted {
-                    AccessibilityStatus::TapUnavailable
-                } else {
-                    status
-                };
-                (carbon, None, false, reported)
-            }
-        }
-    } else {
-        match EventTapHandle::start_for_trigger(config.hotkey.trigger) {
-            Ok(handle) => (None, Some(handle), true, AccessibilityStatus::Trusted),
-            Err(_) => {
-                let status = accessibility_status();
-                let reported = if status == AccessibilityStatus::Trusted {
-                    AccessibilityStatus::TapUnavailable
-                } else {
-                    status
-                };
-                let fallback_carbon = if config.hotkey.trigger == TriggerKey::Fn {
-                    prompt_accessibility_once();
-                    match CarbonHotKeyHandle::register_cmd_o(mtm) {
-                        Ok(handle) => Some(handle),
-                        Err(err) => {
-                            eprintln!(
-                                "owo-ui: temporary Carbon Cmd+O fallback registration failed: {err}"
-                            );
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                (fallback_carbon, None, false, reported)
-            }
-        }
-    };
+    let ArmedTrigger {
+        carbon_hotkey,
+        event_tap,
+        tap_armed,
+        ax_status,
+    } = arm_trigger(config.hotkey.trigger, mtm);
 
     let flag_hotkey = if should_register_flag_hotkey(speak_cfg.feedback.enabled) {
         match CarbonHotKeyHandle::register_flag_feedback(mtm) {
@@ -4457,16 +4445,13 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     } else {
         None
     };
-    let mut coordinator = LiveDesktopCoordinator::new(
-        &config,
-        menu_paths,
-        paths.config_path.clone(),
+    let mut coordinator = LiveDesktopCoordinator::new(&config, menu_paths, tap_armed, ax_status)?;
+    coordinator.apply_armed_trigger(
+        config.hotkey.trigger,
         tap_armed,
         ax_status,
+        carbon_hotkey.is_some(),
     )?;
-    if config.hotkey.trigger == TriggerKey::Fn && !tap_armed && carbon_hotkey.is_some() {
-        let _ = coordinator.set_active_trigger(TriggerKey::CommandO);
-    }
     coordinator.set_control_socket_enabled(speak_cfg.mux_control_socket_enabled);
     coordinator.set_feedback_enabled(speak_cfg.feedback.enabled);
     let mut control_socket_helper = ControlSocketHelper::new();
@@ -4476,7 +4461,6 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     }
     let (hud_tx, hud_rx) = mpsc::channel::<HudAction>();
     let (menu_tx, menu_rx) = mpsc::channel::<MenuBarAction>();
-    let (window_tx, window_rx) = mpsc::channel::<TranscriptWindowAction>();
 
     let initial_screen = active_screen_geometry(mtm).unwrap_or(ScreenGeometry {
         visible_frame: Rect::new(0.0, 0.0, 1440.0, 900.0),
@@ -4490,15 +4474,6 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         }),
         mtm,
     )?;
-
-    let transcript_window = TranscriptWindow::new(
-        coordinator.feed_model(),
-        Arc::new(move |action| {
-            let _ = window_tx.send(action);
-        }),
-        mtm,
-    );
-    transcript_window.show(false);
 
     let shared_meter = Arc::new(SharedMeterBuffer::new());
     let mut waveform = MetalWaveformRenderer::attach_to_view(
@@ -4534,6 +4509,15 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     );
 
     let config_path = paths.config_path.clone();
+    let app_support_dir = paths.app_support_dir.clone();
+    let speak_config_mtime = file_mtime(&config_path);
+    let settings_token = match new_settings_token() {
+        Ok(token) => Some(token),
+        Err(err) => {
+            eprintln!("owo-ui: settings web app will be read-only: {err}");
+            None
+        }
+    };
     let worker = LivePipelineWorker::spawn(paths, shared_meter)?;
     let shutting_down = Arc::new(AtomicBool::new(false));
     let last_theme_poll_ns = monotonic_uptime_ns();
@@ -4548,12 +4532,13 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
             event_tap,
             hud_rx,
             menu_rx,
-            window_rx,
             pill,
-            transcript_window,
             waveform,
             theme_watcher,
             last_theme_poll_ns,
+            speak_config_mtime,
+            settings_token,
+            app_support_dir,
             last_health_check_ns: last_theme_poll_ns,
             menubar,
             worker,
@@ -4573,6 +4558,20 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
             true,
         )
     };
+    // SAFETY: `tick_target` implements `handleGetURLEvent:withReplyEvent:` and outlives
+    // `NSApplication::run()`; the handler is registered on the main thread before the runloop starts.
+    unsafe {
+        let manager: Retained<AnyObject> =
+            msg_send![objc2::class!(NSAppleEventManager), sharedAppleEventManager];
+        let () = msg_send![
+            &*manager,
+            setEventHandler: &*tick_target,
+            andSelector: sel!(handleGetURLEvent:withReplyEvent:),
+            forEventClass: K_INTERNET_EVENT_CLASS,
+            andEventID: K_AE_GET_URL,
+        ];
+    }
+
     let main_run_loop = NSRunLoop::mainRunLoop();
     // SAFETY: Adding the timer to `NSRunLoopCommonModes` on the main thread keeps hotkey/meter
     // polling alive even while the `NSStatusItem` menu is pulled down.
@@ -4583,6 +4582,159 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     NSApplication::sharedApplication(mtm).run();
     timer.invalidate();
     Ok(())
+}
+
+/// Apple Event class/ID for `owo-speak://` URL opens (`kInternetEventClass` / `kAEGetURL`).
+const K_INTERNET_EVENT_CLASS: u32 = u32::from_be_bytes(*b"GURL");
+const K_AE_GET_URL: u32 = u32::from_be_bytes(*b"GURL");
+/// `keyDirectObject` holding the URL string inside a `kAEGetURL` event.
+const KEY_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+
+/// Hotkey handles produced by arming a trigger (Carbon `Cmd+O` and/or `CGEventTap`).
+struct ArmedTrigger {
+    carbon_hotkey: Option<CarbonHotKeyHandle>,
+    event_tap: Option<EventTapHandle>,
+    tap_armed: bool,
+    ax_status: AccessibilityStatus,
+}
+
+/// Arms `trigger`: Carbon for `Cmd+O`, `CGEventTap` otherwise, with a temporary Carbon `Cmd+O`
+/// fallback when `Fn` cannot get a tap (Accessibility not granted).
+fn arm_trigger(trigger: TriggerKey, mtm: MainThreadMarker) -> ArmedTrigger {
+    let unarmed_status = || {
+        let status = accessibility_status();
+        if status == AccessibilityStatus::Trusted {
+            AccessibilityStatus::TapUnavailable
+        } else {
+            status
+        }
+    };
+    let register_cmd_o = |what: &str| match CarbonHotKeyHandle::register_cmd_o(mtm) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            eprintln!("owo-ui: {what} registration failed: {err}");
+            None
+        }
+    };
+    if trigger == TriggerKey::CommandO {
+        let carbon_hotkey = register_cmd_o("Carbon Cmd+O hotkey");
+        // When Carbon handles Cmd+O directly, keep CGEventTap in non-Cmd+O mode so Escape
+        // cancel works without duplicate Cmd+O events.
+        let tap_trigger = if carbon_hotkey.is_some() {
+            TriggerKey::Fn
+        } else {
+            TriggerKey::CommandO
+        };
+        return match EventTapHandle::start_for_trigger(tap_trigger) {
+            Ok(handle) => ArmedTrigger {
+                carbon_hotkey,
+                event_tap: Some(handle),
+                tap_armed: true,
+                ax_status: AccessibilityStatus::Trusted,
+            },
+            Err(_) => ArmedTrigger {
+                carbon_hotkey,
+                event_tap: None,
+                tap_armed: false,
+                ax_status: unarmed_status(),
+            },
+        };
+    }
+    match EventTapHandle::start_for_trigger(trigger) {
+        Ok(handle) => ArmedTrigger {
+            carbon_hotkey: None,
+            event_tap: Some(handle),
+            tap_armed: true,
+            ax_status: AccessibilityStatus::Trusted,
+        },
+        Err(_) => {
+            let ax_status = unarmed_status();
+            let carbon_hotkey = if trigger == TriggerKey::Fn {
+                prompt_accessibility_once();
+                register_cmd_o("temporary Carbon Cmd+O fallback")
+            } else {
+                None
+            };
+            ArmedTrigger {
+                carbon_hotkey,
+                event_tap: None,
+                tap_armed: false,
+                ax_status,
+            }
+        }
+    }
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Re-arms the hotkey when `speak.toml`'s effective dictation trigger changed on disk (web app,
+/// `owo_speak_config_set`, `owo` CLI). Returns `true` when the menu bar needs a sync.
+fn reload_trigger_if_config_changed(state: &mut LiveLoopState, mtm: MainThreadMarker) -> bool {
+    let mtime = file_mtime(&state.config_path);
+    if mtime == state.speak_config_mtime {
+        return false;
+    }
+    state.speak_config_mtime = mtime;
+    let cfg = match load_speak_config(&state.config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("owo-ui: keeping current trigger; speak.toml reload failed: {err}");
+            return false;
+        }
+    };
+    let env_override = std::env::var("OWO_SPEAK_TRIGGER").ok();
+    let desired = resolve_trigger_with_override(env_override.as_deref(), &cfg);
+    if desired == state.coordinator.desired_trigger() {
+        return false;
+    }
+    if let Some(mut carbon) = state.carbon_hotkey.take() {
+        carbon.stop();
+    }
+    if let Some(mut tap) = state.event_tap.take() {
+        tap.stop();
+    }
+    let armed = arm_trigger(desired, mtm);
+    let cmd_o_fallback = armed.carbon_hotkey.is_some();
+    state.carbon_hotkey = armed.carbon_hotkey;
+    state.event_tap = armed.event_tap;
+    if let Err(err) = state.coordinator.apply_armed_trigger(
+        desired,
+        armed.tap_armed,
+        armed.ax_status,
+        cmd_o_fallback,
+    ) {
+        eprintln!("owo-ui: failed to apply reloaded trigger: {err}");
+    }
+    true
+}
+
+/// Applies a token-checked `owo-speak://settings/set` URL by writing `speak.toml`; the
+/// `speak.toml` reload poll then re-arms the hotkey.
+fn apply_settings_url(state: &mut LiveLoopState, url: &str) {
+    let Some(token) = state.settings_token.as_deref() else {
+        eprintln!("owo-ui: settings URL rejected: no settings token this session");
+        return;
+    };
+    let trigger = match parse_settings_url(url, token) {
+        Ok(trigger) => trigger,
+        Err(err) => {
+            eprintln!("owo-ui: settings URL rejected: {err}");
+            return;
+        }
+    };
+    let mut cfg = match load_speak_config(&state.config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("owo-ui: not overwriting unreadable speak.toml: {err}");
+            return;
+        }
+    };
+    cfg.hotkeys.dictation_shortcut = trigger_slug(trigger).to_owned();
+    if let Err(err) = save_speak_config(&state.config_path, &cfg) {
+        eprintln!("owo-ui: failed to save dictation trigger to speak.toml: {err}");
+    }
 }
 
 fn prompt_accessibility_once() {
