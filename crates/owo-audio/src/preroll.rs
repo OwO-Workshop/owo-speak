@@ -251,6 +251,13 @@ impl AudioTransferProducer {
         to_write
     }
 
+    /// Adds `samples` the caller could not push at all to [`TransferStats::dropped_samples`].
+    pub(crate) fn count_dropped(&self, samples: usize) {
+        self.stats
+            .dropped_samples
+            .fetch_add(samples as u64, Ordering::Relaxed);
+    }
+
     /// Returns a handle to the shared lock-free transfer counters.
     pub fn stats(&self) -> Arc<TransferStats> {
         Arc::clone(&self.stats)
