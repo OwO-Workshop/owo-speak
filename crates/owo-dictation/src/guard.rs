@@ -1948,6 +1948,11 @@ fn fold_spoken_numbers(tokens: &[String]) -> Vec<String> {
     out
 }
 
+/// Reads a spoken cardinal (up to `million`) at the start of lowercased `slice`.
+///
+/// Stops where [`extends_spoken_number`] says the next word starts a new number, so `four fifty`
+/// reads as 4. Returns the value and the tokens consumed, or `None` when no number word leads or
+/// the value overflows `u64`.
 fn parse_spoken_number(slice: &[String]) -> Option<(u64, usize)> {
     let mut total: u64 = 0;
     let mut current: u64 = 0;
