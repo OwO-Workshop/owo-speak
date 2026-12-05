@@ -504,6 +504,47 @@ fn e2e_doctor_echoes_live_xpc_backends_without_opening_models() -> TestResult {
 }
 
 #[test]
+fn e2e_doctor_fails_when_the_xpc_has_no_usable_asr() -> TestResult {
+    let root = fresh_test_root("doctor-asr-unavailable")?;
+    let (env, _clipboard) = test_env(&root);
+    let live = owo_app::DoctorBackendStatus {
+        asr: "unavailable".to_owned(),
+        asr_fallback_reason: Some("Apple on-device Speech failed".to_owned()),
+        cleanup: "qwen3-metal".to_owned(),
+        cleanup_fallback_reason: None,
+        lora_adapter: None,
+    };
+
+    let report = build_doctor_report(&env, None, Some(&live))?;
+    let asr = report
+        .checks
+        .iter()
+        .find(|c| c.name == "asr_backend")
+        .ok_or("missing asr_backend check")?;
+    assert_eq!(asr.status, "fail");
+    assert_eq!(
+        asr.detail,
+        "FALLBACK active=unavailable (Apple on-device Speech failed)"
+    );
+    assert!(!report.healthy);
+
+    let no_reason = owo_app::DoctorBackendStatus {
+        asr_fallback_reason: None,
+        ..live
+    };
+    let report = build_doctor_report(&env, None, Some(&no_reason))?;
+    let asr = report
+        .checks
+        .iter()
+        .find(|c| c.name == "asr_backend")
+        .ok_or("missing asr_backend check")?;
+    assert_eq!(asr.status, "fail");
+    assert_eq!(asr.detail, "active=unavailable");
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
 fn e2e_doctor_models_meeting_lifecycle_and_ui_host_smoke() -> TestResult {
     let root = fresh_test_root("misc")?;
     let (mut env, _clipboard) = test_env(&root);

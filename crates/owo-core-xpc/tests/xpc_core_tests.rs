@@ -373,3 +373,22 @@ fn default_xpc_models_rel_is_the_xpc_container_models_dir() {
     let home = Path::new("/h");
     assert_eq!(xpc_models_dir(home), home.join(DEFAULT_XPC_MODELS_REL));
 }
+
+/// Returns the `<string>` value following `<key>{key}</key>` in plist `xml`, if any.
+fn plist_string<'a>(xml: &'a str, key: &str) -> Option<&'a str> {
+    let after_key = xml.split_once(&format!("<key>{key}</key>"))?.1;
+    let after_open = after_key.split_once("<string>")?.1;
+    Some(after_open.split_once("</string>")?.0)
+}
+
+#[test]
+fn xpc_info_plist_carries_the_apps_speech_recognition_usage_description() -> TestResult {
+    let xpc = include_str!("../../../bundle/owo-core-xpc.Info.plist");
+    let app = include_str!("../../../bundle/OwO-Speak.Info.plist");
+    let key = "NSSpeechRecognitionUsageDescription";
+    let app_text = plist_string(app, key).ok_or("app Info.plist lacks the key")?;
+    let xpc_text = plist_string(xpc, key).ok_or("owo-core-xpc Info.plist lacks the key")?;
+    assert!(!xpc_text.trim().is_empty());
+    assert_eq!(xpc_text, app_text);
+    Ok(())
+}

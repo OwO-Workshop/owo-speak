@@ -1736,8 +1736,8 @@ fn apple_fn_doctor_check(trigger: TriggerKey, conflict: FnConflictStatus) -> Doc
 /// the `control.sock` opt-in default, the XPC bundle, one `model_digests` row per pinned model
 /// plus a warning for a legacy models dir, then the active ASR and cleanup backends.
 ///
-/// A backend running on a fallback is a `warn` row naming the reason. `healthy` is false when
-/// any row is `fail`. An unreadable `speak.toml` is read as the defaults. Setting
+/// A backend running on a fallback is a `warn` row naming the reason; a live backend of
+/// `unavailable` (nothing opened) is `fail`. `healthy` is false when any row is `fail`. An unreadable `speak.toml` is read as the defaults. Setting
 /// `RLIMIT_CORE = 0` is a side effect of the check. Never returns `Err`.
 ///
 /// `live` is the backend status `owo-core.xpc` already reported (from `owo-ui`); when given, the
@@ -1998,17 +1998,21 @@ where
 }
 
 /// `asr_backend` / `cleanup_backend` checks for an already-known backend status.
+///
+/// A fallback is `warn`; an active backend of `unavailable` is `fail`, since nothing opened and
+/// dictation can't run.
 fn live_backend_checks(live: &DoctorBackendStatus) -> [DoctorCheck; 2] {
-    let check = |name: &str, active: &str, reason: &Option<String>, extra: String| match reason {
-        Some(reason) => DoctorCheck {
-            name: name.to_owned(),
-            status: "warn".to_owned(),
-            detail: format!("FALLBACK active={active} ({reason})"),
-        },
-        None => DoctorCheck {
-            name: name.to_owned(),
-            status: "ok".to_owned(),
-            detail: format!("active={active}{extra}"),
+    let check = |name: &str, active: &str, reason: &Option<String>, extra: String| DoctorCheck {
+        name: name.to_owned(),
+        status: match (active, reason) {
+            ("unavailable", _) => "fail",
+            (_, Some(_)) => "warn",
+            (_, None) => "ok",
+        }
+        .to_owned(),
+        detail: match reason {
+            Some(reason) => format!("FALLBACK active={active} ({reason})"),
+            None => format!("active={active}{extra}"),
         },
     };
     let lora = live

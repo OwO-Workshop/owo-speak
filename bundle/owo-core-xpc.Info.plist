@@ -22,6 +22,8 @@
 	<string>2</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>OwO Speak uses Apple on-device speech recognition exclusively when no local CoreML Parakeet model is installed. On-device recognition is strictly enforced and audio never leaves your Mac.</string>
 	<key>XPCService</key>
 	<dict>
 		<key>ServiceType</key>

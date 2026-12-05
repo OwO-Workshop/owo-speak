@@ -6,10 +6,7 @@
 //! service. Never links networking libraries or `ControlSocketServer`.
 
 use owo_core::{SpeakConfig, disable_core_dumps};
-use owo_core_xpc::{
-    CoreRequest, CoreResponse, CoreTransport, DualChannelShmemRing, OWO_CORE_XPC_SERVICE_ID,
-    XpcClientConnection, XpcCoreClient, XpcPeerAuthPolicy,
-};
+use owo_core_xpc::{DualChannelShmemRing, OWO_CORE_XPC_SERVICE_ID};
 use owo_macos::{
     AudioCaptureTccStatus, DictationDisplayState, HotkeyConfig, HotkeyStateMachine, HotkeySummary,
     HudConfig, HudStateMachine, MenuBarState, MicrophoneTccStatus, TccPermissionsState, TriggerKey,
@@ -130,7 +127,6 @@ pub struct UiSmokeReport {
 /// Thin zero-network UI host state machine bundling Menu Bar, HUD, Hotkeys, and the 256 KiB
 /// `mmap` `xpc_shmem` dual-channel PCM ring.
 pub struct UiHostController {
-    config: UiHostConfig,
     hotkey_sm: HotkeyStateMachine,
     hud_sm: HudStateMachine,
     menu_state: MenuBarState,
@@ -159,7 +155,6 @@ impl UiHostController {
         };
 
         Ok(Self {
-            config,
             hotkey_sm,
             hud_sm,
             menu_state,
@@ -195,16 +190,6 @@ impl UiHostController {
     /// Returns mutable access to the pure `HudStateMachine`.
     pub fn hud_mut(&mut self) -> &mut HudStateMachine {
         &mut self.hud_sm
-    }
-
-    /// Connects to the embedded App-Sandboxed `dev.constdecimalserrno.owo-speak.core.xpc`
-    /// service using kernel-verified peer code-signing authentication and sends a `Ping`.
-    pub fn connect_and_ping_xpc(&self) -> AppResult<CoreResponse> {
-        let policy = XpcPeerAuthPolicy::bundle_identifier_pinned(&self.config.xpc_service_id);
-        let conn = XpcClientConnection::connect(&self.config.xpc_service_id, &policy)?;
-        let mut client = XpcCoreClient::new(conn);
-        let resp = client.call(&CoreRequest::Ping)?;
-        Ok(resp)
     }
 
     /// Explicitly volatile-zeroizes the shared PCM ring on session teardown.
