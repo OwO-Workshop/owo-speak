@@ -842,6 +842,52 @@ fn deterministic_cleanup_handles_fillers_semantic_like_stutters_repairs_itn_and_
 }
 
 #[test]
+fn deterministic_cleanup_keeps_spoken_number_compounds_whole() {
+    // Issue #127: half of a spoken compound is never rewritten on its own.
+    assert_eq!(
+        clean_transcript_deterministic("lets meet at four thirty").as_str(),
+        "Let's meet at four thirty."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("it went from eight fifty to six fifty").as_str(),
+        "It went from eight fifty to six fifty."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("it costs four twenty dollars").as_str(),
+        "It costs four twenty dollars."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("lets meet at three").as_str(),
+        "Let's meet at 3."
+    );
+    // Issue #127: repeated number words are digits, not stutters.
+    assert_eq!(
+        clean_transcript_deterministic("due april fifteenth twenty twenty six").as_str(),
+        "Due april fifteenth twenty twenty six."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("call five five five zero one nine nine").as_str(),
+        "Call five five five zero one nine nine."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("before twenty six dash zero six dash zero one").as_str(),
+        "Before twenty six dash zero six dash zero one."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("call five five five oh oh one two").as_str(),
+        "Call five five five oh oh one two."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("pin is 1 2 1 2").as_str(),
+        "Pin is 1 2 1 2."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("meet at three. one more thing").as_str(),
+        "Meet at 3. one more thing."
+    );
+}
+
+#[test]
 fn config_validators_reject_out_of_range_bounds_on_both_sides() {
     let pld_low = PldConfig {
         draft_k: 7,

@@ -3,13 +3,13 @@
   "name": "ci_deterministic_v1",
   "backend": "deterministic",
   "suite": "all",
-  "max_guard_false_rejections": 9,
+  "max_guard_false_rejections": 8,
   "calibrated_formatting": {
     "punctuation_f1": 0.7182320441988951,
     "filler_leakage_rate": 0.0,
-    "tech_term_accuracy": 0.4774774774774775,
-    "strict_char_fidelity": 0.8494712985001827,
-    "formatting_match_score": 0.7547332423290745
+    "tech_term_accuracy": 0.5045045045045045,
+    "strict_char_fidelity": 0.8495843220951105,
+    "formatting_match_score": 0.7615126038048168
   },
   "thresholds": {
     "max_strict_amend": 0.165,
@@ -20,7 +20,7 @@
     "min_formatting_match_score": 0.74,
     "min_punctuation_f1": 0.68,
     "max_filler_leakage_rate": 0.0,
-    "min_tech_term_accuracy": 0.47,
+    "min_tech_term_accuracy": 0.5,
     "min_strict_char_fidelity": 0.835,
     "fail_on_non_adversarial_safety_violations": true
   }

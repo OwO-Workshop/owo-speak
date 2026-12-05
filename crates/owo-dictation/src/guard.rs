@@ -9,7 +9,10 @@ use flate2::{Compression, write::ZlibEncoder};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::code_format::format_code_mode;
-use crate::itn::{apply_spoken_punctuation, extends_spoken_number, normalize_itn_pre_llm};
+use crate::itn::{
+    apply_spoken_punctuation, extends_spoken_number, is_spoken_number_word, joins_after_scale,
+    normalize_itn_pre_llm,
+};
 use crate::phonetic_rag::{
     RetrievedCandidate, apply_high_confidence_phonetic_substitutions, levenshtein,
 };
@@ -953,19 +956,13 @@ fn check_layer3_jaccard_grounding(
     for stem in cand_whole.intersection(&extra_allowed) {
         effective_raw.insert(stem.clone());
     }
-    // If a candidate emitted a valid ITN compound number (e.g. `418` from `four eighteen`),
-    // credit both constituent digits as covered so Jaccard reflects exact grounding.
-    let mut covered_by_compound = HashSet::new();
-    for pair in adjacent_digit_pairs(&fold_spoken_numbers(&split_grounding_tokens(
-        &expand_common_contractions(input.raw_asr_sanitized),
-        false,
-    ))) {
-        let joined = format!("{}{}", pair.0, pair.1);
-        if cand_whole.contains(&joined) {
-            covered_by_compound.insert(pair.0);
-            covered_by_compound.insert(pair.1);
-        }
-    }
+    // If a candidate emitted a valid ITN compound number (e.g. `418` from `four eighteen`,
+    // `555` from `five five five`), credit its constituent numbers as covered.
+    let covered_by_compound: HashSet<String> = numeric_run_windows(input.raw_asr_sanitized)
+        .into_iter()
+        .filter(|window| window.len() >= 2 && cand_whole.contains(&window.concat()))
+        .flatten()
+        .collect();
     let covered_raw = effective_raw
         .iter()
         .filter(|r| {
@@ -1037,6 +1034,7 @@ fn check_layer3_jaccard_grounding(
             candidate,
             &raw_parts,
             &extra_allowed,
+            input.active_candidates,
             violations,
         );
     }
@@ -1352,6 +1350,7 @@ fn fallback_clean_single_line(line: &str, input: &GuardInput<'_>) -> String {
 
         if let Some(prev) = kept.last()
             && !norm.is_empty()
+            && !is_spoken_number_word(&norm)
             && normalize_word_edge_punct(prev) == norm
         {
             i += 1;
@@ -1457,7 +1456,12 @@ fn collapse_multiword_restarts(tokens: Vec<String>) -> Vec<String> {
                 let has_sentinel = current[i..i + span * 2]
                     .iter()
                     .any(|t| t.starts_with('«') && t.ends_with('»'));
-                if !has_sentinel && left == right && left.iter().all(|w| !w.is_empty()) {
+                if !has_sentinel
+                    && left == right
+                    && left
+                        .iter()
+                        .all(|w| !w.is_empty() && !is_spoken_number_word(w))
+                {
                     out.extend_from_slice(&current[i..i + span]);
                     i += span * 2;
                     continue;
@@ -1831,44 +1835,198 @@ fn check_negation_polarity(raw_asr: &str, candidate: &str, violations: &mut Vec<
     }
 }
 
-/// Pushes `NumericDrift` when the candidate holds a 2+ digit number (not all zeros) that is not
-/// in the raw ASR after spoken-number folding, not an adjacent digit pair joined (`four eighteen`
-/// -> `418`), and not in `raw_parts` or `extra_allowed`.
+/// Flags [`GuardViolation::NumericDrift`] when a candidate number isn't grounded in the raw.
+///
+/// Each candidate number span (`4.50`, `4:50`, `1,250`, `555`) is checked whole: its digits
+/// must equal a contiguous run of raw numbers (see [`numeric_run_keys`]) or a grounded token.
+/// So `8.5` for "eight fifty ... five" drifts even though `8` and `5` both occur. A span followed
+/// by a scale word may also be a run's prefix before zeros (`$2.5 million` from "two point five
+/// million", whose run reads 25000000). Single digits and all-zero spans are never checked.
 fn check_numeric_preservation(
     raw_asr: &str,
     candidate: &str,
     raw_parts: &HashSet<String>,
     extra_allowed: &HashSet<String>,
+    active_candidates: &[RetrievedCandidate],
     violations: &mut Vec<GuardViolation>,
 ) {
-    let raw_folded = fold_spoken_numbers(&split_grounding_tokens(
-        &expand_common_contractions(raw_asr),
-        false,
-    ));
-    let mut allowed_nums: HashSet<String> = raw_folded
-        .iter()
-        .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()))
-        .cloned()
-        .collect();
-    for (a, b) in adjacent_digit_pairs(&raw_folded) {
-        allowed_nums.insert(format!("{a}{b}"));
+    let mut runs = numeric_run_keys(raw_asr);
+    for cand in active_candidates {
+        runs.extend(numeric_run_keys(&cand.canonical));
     }
-    for tok in raw_parts.iter().chain(extra_allowed.iter()) {
-        if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_digit()) {
-            allowed_nums.insert(tok.clone());
-        }
-    }
+    let grounded =
+        |key: &str| runs.contains(key) || raw_parts.contains(key) || extra_allowed.contains(key);
 
-    for tok in split_grounding_tokens(candidate, false) {
-        if tok.len() >= 2
-            && tok.chars().all(|c| c.is_ascii_digit())
-            && !tok.bytes().all(|b| b == b'0')
-            && !allowed_nums.contains(&tok)
-        {
+    for (key, unpadded, scaled) in candidate_number_spans(candidate) {
+        if key.len() < 2 || unpadded.is_empty() || grounded(&key) || grounded(&unpadded) {
+            continue;
+        }
+        let scale_grounded = scaled
+            && runs.iter().any(|run| {
+                run.strip_prefix(key.as_str())
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b == b'0'))
+            });
+        if !scale_grounded {
             push_unique(violations, GuardViolation::NumericDrift);
             break;
         }
     }
+}
+
+/// Money words that sit inside one spoken amount without ending it: "forty two *dollars and*
+/// fifty *cents*".
+const MONEY_RUN_CONNECTORS: &[&str] = &["dollar", "dollars", "bucks", "cent", "cents"];
+
+/// Longest window of a raw number run joined into one candidate number (a 16-digit card number
+/// spoken digit by digit); keeps [`numeric_run_keys`] linear on long digit dictation.
+const MAX_RUN_WINDOW: usize = 20;
+
+/// Every digit string that up to [`MAX_RUN_WINDOW`] contiguous numbers in `text` can be written
+/// as: `ten oh five` gives 10, 0, 5, 100, 05, 1005. See [`numeric_run_windows`].
+fn numeric_run_keys(text: &str) -> HashSet<String> {
+    numeric_run_windows(text)
+        .iter()
+        .map(|window| window.concat())
+        .collect()
+}
+
+/// Every window of up to [`MAX_RUN_WINDOW`] contiguous numbers in `text`, as its digit parts.
+///
+/// Spoken numbers are folded per sentence (`eight fifty` -> 8, 50); `.`, `?`, `!` and `;` end a
+/// sentence unless a digit follows, so `4.50` stays whole and `one hundred. and fifty` splits. A
+/// run continues across [`MONEY_RUN_CONNECTORS`] and `and a half` (never a bare `and`: `five and
+/// six` is not 56); inside a run `oh` reads 0 and `half` reads 5.
+fn numeric_run_windows(text: &str) -> Vec<Vec<String>> {
+    let mut sentences = vec![String::new()];
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(sentence) = sentences.last_mut() {
+            sentence.push(c);
+        }
+        if matches!(c, '.' | '?' | '!' | ';') && !chars.peek().is_some_and(char::is_ascii_digit) {
+            sentences.push(String::new());
+        }
+    }
+    let folded: Vec<Vec<String>> = sentences
+        .iter()
+        .map(|sentence| {
+            fold_spoken_numbers(&split_grounding_tokens(
+                &expand_common_contractions(sentence),
+                false,
+            ))
+        })
+        .collect();
+    let mut runs: Vec<Vec<&str>> = Vec::new();
+    for sentence in &folded {
+        runs.push(Vec::new());
+        for (i, tok) in sentence.iter().enumerate() {
+            let prev = i
+                .checked_sub(1)
+                .and_then(|p| sentence.get(p))
+                .map(String::as_str);
+            let next = sentence.get(i + 1).map(String::as_str);
+            let in_run = runs.last().is_some_and(|run| !run.is_empty());
+            let digit = if !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) {
+                Some(tok.as_str())
+            } else if in_run && tok == "oh" {
+                Some("0")
+            } else if in_run && tok == "half" {
+                Some("5")
+            } else {
+                None
+            };
+            let connector = MONEY_RUN_CONNECTORS.contains(&tok.as_str())
+                || (tok == "and"
+                    && (prev.is_some_and(|p| MONEY_RUN_CONNECTORS.contains(&p))
+                        || matches!(next, Some("a" | "half"))))
+                || (tok == "a" && next == Some("half"));
+            if let Some(d) = digit {
+                if let Some(run) = runs.last_mut() {
+                    run.push(d);
+                }
+            } else if in_run && !connector {
+                runs.push(Vec::new());
+            }
+        }
+    }
+    runs.iter()
+        .flat_map(|run| {
+            (0..run.len()).flat_map(move |i| {
+                (i + 1..=run.len().min(i + MAX_RUN_WINDOW))
+                    .map(move |j| run[i..j].iter().map(|part| (*part).to_owned()).collect())
+            })
+        })
+        .collect()
+}
+
+/// Number spans in `candidate` as (digits, digits without each group's leading zeros, followed
+/// by a scale word).
+///
+/// A span is digit groups joined by single `.` or `,`, or by `:` before exactly two digits
+/// (`1,250.00`, `10:05`; `16:9` is two numbers); one touching a letter (`p95`, `v2`, `10ms`) is
+/// skipped. Trailing all-zero groups after `.`/`:` are dropped, so `9:00` reads 9 and `$5.00`
+/// reads 5. The unpadded form lets `$0.50` ground in "fifty cents".
+fn candidate_number_spans(candidate: &str) -> Vec<(String, String, bool)> {
+    let chars: Vec<char> = candidate.chars().collect();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut groups: Vec<(char, String)> = vec![(' ', String::new())];
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_ascii_digit() {
+                if let Some((_, g)) = groups.last_mut() {
+                    g.push(c);
+                }
+                i += 1;
+            } else if matches!(c, '.' | ',') && chars.get(i + 1).is_some_and(char::is_ascii_digit)
+                || c == ':'
+                    && chars
+                        .get(i + 1..i + 3)
+                        .is_some_and(|t| t.iter().all(char::is_ascii_digit))
+                    && !chars.get(i + 3).is_some_and(char::is_ascii_digit)
+            {
+                groups.push((c, String::new()));
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let touches_letter = (start > 0 && chars[start - 1].is_alphabetic())
+            || chars.get(i).is_some_and(|c| c.is_alphabetic());
+        if touches_letter {
+            continue;
+        }
+        while groups.len() > 1
+            && groups
+                .last()
+                .is_some_and(|(sep, g)| matches!(sep, '.' | ':') && g.bytes().all(|b| b == b'0'))
+        {
+            groups.pop();
+        }
+        let key: String = groups.iter().map(|(_, g)| g.as_str()).collect();
+        let unpadded: String = groups
+            .iter()
+            .map(|(_, g)| g.trim_start_matches('0'))
+            .collect();
+        let next_word: String = chars[i..]
+            .iter()
+            .skip_while(|c| c.is_whitespace())
+            .take_while(|c| c.is_alphabetic())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let scaled = matches!(
+            next_word.as_str(),
+            "thousand" | "million" | "billion" | "trillion"
+        );
+        spans.push((key, unpadded, scaled));
+    }
+    spans
 }
 
 /// Normalizes spoken URL and email cues in trusted raw ASR (e.g., `"alice at example dot com"` ->
@@ -1941,9 +2099,11 @@ fn extract_content_stems(
 
     let mut stems = HashSet::new();
     if include_compound_numbers {
-        for (a, b) in adjacent_digit_pairs(&folded_tokens) {
-            stems.insert(format!("{a}{b}"));
-        }
+        stems.extend(
+            numeric_run_keys(text)
+                .into_iter()
+                .filter(|key| !key.bytes().all(|b| b == b'0')),
+        );
     }
     for tok in folded_tokens {
         if tok.is_empty()
@@ -1965,21 +2125,6 @@ fn extract_content_stems(
         stems.insert(simple_stem(canonical_unit));
     }
     stems
-}
-
-/// Returns each pair of neighbouring all-digit tokens, in order.
-fn adjacent_digit_pairs(tokens: &[String]) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    for win in tokens.windows(2) {
-        if !win[0].is_empty()
-            && !win[1].is_empty()
-            && win[0].chars().all(|c| c.is_ascii_digit())
-            && win[1].chars().all(|c| c.is_ascii_digit())
-        {
-            pairs.push((win[0].clone(), win[1].clone()));
-        }
-    }
-    pairs
 }
 
 /// Expands common contractions (`don't` -> `do not`) to match how ASR and the LLM may spell them;
@@ -2069,21 +2214,43 @@ fn fold_spoken_numbers(tokens: &[String]) -> Vec<String> {
 /// Reads a spoken cardinal (up to `million`) at the start of lowercased `slice`.
 ///
 /// Stops where [`extends_spoken_number`] says the next word starts a new number, so `four fifty`
-/// reads as 4. Returns the value and the tokens consumed, or `None` when no number word leads or
-/// the value overflows `u64`.
+/// reads as 4 and `zero five` as 0; `and` joins only after `hundred`/`thousand` (`one hundred
+/// and fifty` is 150), and a scale word never multiplies a number already past it. Returns the
+/// value and the tokens consumed, or `None` when no number word leads or the value overflows
+/// `u64`.
 fn parse_spoken_number(slice: &[String]) -> Option<(u64, usize)> {
     let mut total: u64 = 0;
     let mut current: u64 = 0;
     let mut consumed = 0usize;
 
-    for token in slice {
+    for (i, token) in slice.iter().enumerate() {
         if let Some(val) = small_number_word(token) {
-            if consumed > 0 && !extends_spoken_number(current, val) {
-                // Separate spoken digits like `"four eighteen"` or `"four fifty"` stay distinct.
+            if consumed > 0
+                && ((total == 0 && current == 0) || !extends_spoken_number(current, val))
+            {
+                // `"four eighteen"`, `"four fifty"` and `"zero five"` stay two numbers.
                 break;
             }
             current = current.checked_add(val)?;
             consumed += 1;
+        } else if token == "and"
+            && consumed > 0
+            && joins_after_scale(
+                &slice[i - 1],
+                slice.get(i + 1).map(String::as_str),
+                slice.get(i + 2).map(String::as_str),
+            )
+        {
+            consumed += 1;
+        } else if consumed > 0
+            && match token.as_str() {
+                "hundred" => !(1..100).contains(&current),
+                "thousand" => current == 0 || !total.is_multiple_of(1_000_000),
+                "million" => current == 0,
+                _ => false,
+            }
+        {
+            break;
         } else if token == "hundred" {
             let base = if current == 0 { 1 } else { current };
             current = base.checked_mul(100)?;
