@@ -49,7 +49,7 @@ extracted_sha256 = "9aad9f96dfefdeab01922870e0374add81e403d63afd0ecaee8dfb34c262
 license_spdx = "Apache-2.0"
 license_url = "https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/LICENSE"
 attribution = "Qwen3-0.6B by Alibaba Cloud Qwen Team (Apache-2.0); MLX 4-bit conversion by mlx-community."
-optional = false
+optional = true
 
 [[models]]
 id = "qwen3-1.7b"
@@ -64,4 +64,4 @@ extracted_sha256 = "9804dbdd2ce03f2a38e6be2cf9188f24823085aacdcbc854578834a1b345
 license_spdx = "Apache-2.0"
 license_url = "https://huggingface.co/Qwen/Qwen3-1.7B/blob/main/LICENSE"
 attribution = "Qwen3-1.7B by Alibaba Cloud Qwen Team (Apache-2.0); MLX 4-bit conversion by mlx-community."
-optional = true
+optional = false
