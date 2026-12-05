@@ -730,7 +730,8 @@ impl Drop for AuhalStream {
 ///
 /// The request may be refused (a read-only size on some virtual or locked devices); only the
 /// read-back counts. Fails with [`AudioError::CoreAudio`] when the read-back fails, or
-/// [`AudioError::InvalidHardwareParameter`] when the granted size is outside `1..=slice_frames`.
+/// [`AudioError::InvalidHardwareParameter`] when the granted size is outside `1..=slice_frames`
+/// (the caller passes the render slice capped at the transfer ring capacity).
 fn negotiate_buffer_frame_size(
     device_id: AudioObjectID,
     requested: RequestedBufferFrames,
@@ -778,7 +779,8 @@ fn negotiate_buffer_frame_size(
     check_granted_buffer_frames(granted, slice_frames)
 }
 
-/// Accepts a granted buffer size of `1..=slice_frames`, the most the render scratch holds.
+/// Returns `granted` when it is in `1..=slice_frames`, the largest buffer that both fits the render
+/// scratch and can land whole in the transfer ring.
 ///
 /// Fails with [`AudioError::InvalidHardwareParameter`] otherwise.
 fn check_granted_buffer_frames(granted: u32, slice_frames: u32) -> AudioResult<u32> {
