@@ -351,6 +351,9 @@ private func runLegacyOnDeviceSpeechRecognizer(
 
 /// Checks whether on-device Apple Speech (`DictationTranscriber` on macOS 26+ or strict on-device
 /// `SFSpeechRecognizer` on macOS 15+) is available for `localeCstr` (never downloads assets).
+///
+/// Returns `kSpeechOk` when either path can run, `kSpeechAssetMissing` when neither can, or
+/// `kSpeechInvalidArg` for a null locale. Blocks the calling thread while the async probe runs.
 @_cdecl("owo_apple_speech_is_available")
 public func owo_apple_speech_is_available(localeCstr: UnsafePointer<CChar>?) -> Int32 {
     guard let localeCstr else { return kSpeechInvalidArg }
@@ -377,6 +380,15 @@ public func owo_apple_speech_is_available(localeCstr: UnsafePointer<CChar>?) -> 
 
 /// Transcribes a validated 16 kHz mono PCM segment via macOS 26 `DictationTranscriber` or
 /// macOS 15+ strict on-device `SFSpeechRecognizer` (`requiresOnDeviceRecognition = true`).
+///
+/// Tries `DictationTranscriber` first (which reserves its locale with `AssetInventory`) and falls
+/// back to the legacy recognizer only on `kSpeechAssetMissing`. Forwards at most 100 non-empty
+/// hotwords. Blocks the calling thread until recognition ends.
+///
+/// Returns `kSpeechOk` with the NUL-terminated text (truncated to `outTextCap - 1` bytes) in
+/// `outTextBuf` and its byte length in `outTextLen`. Otherwise returns the failing status and
+/// writes a message to `errBuf`. `kSpeechInvalidArg` covers null pointers, empty audio and
+/// `outTextCap` below 2 and leaves `outTextLen` untouched; later failures set it to 0.
 @_cdecl("owo_apple_speech_transcribe")
 public func owo_apple_speech_transcribe(
     localeCstr: UnsafePointer<CChar>?,
