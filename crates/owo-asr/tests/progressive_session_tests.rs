@@ -456,10 +456,11 @@ fn cancel_aborts_queued_clauses_cleanly_without_hanging() -> AsrResult<()> {
 
 #[test]
 fn finalize_returns_error_when_worker_thread_panics() -> AsrResult<()> {
+    /// Backend whose every call unwinds, standing in for a backend bug that `finalize` must
+    /// surface as an error. `resume_unwind` skips the panic hook and the `clippy::panic` lint.
     struct PanickingBackend;
     impl AsrBackend for PanickingBackend {
         fn transcribe_segment(&mut self, _request: &AsrRequest) -> AsrResult<AsrTranscript> {
-            // Simulates a backend bug: finalize must surface it, not return a partial transcript.
             std::panic::resume_unwind(Box::new("simulated ASR backend panic"))
         }
         fn supports_hotwords(&self) -> bool {
