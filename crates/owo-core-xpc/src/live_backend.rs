@@ -16,7 +16,8 @@ use owo_qwen3_metal::{
     read_lora_adapter_metadata,
 };
 
-/// Live cleanup backend hosted persistently by `owo-core-xpc` and `owo-ui`.
+/// Live cleanup backend hosted persistently by `owo-core-xpc` (the `owo-speak` CLI and eval open
+/// it in-process).
 #[derive(Debug)]
 pub enum LiveCleanupBackend {
     /// Native Apple Silicon Metal Qwen3 micro-LLM (`owo-qwen3-metal`).
@@ -154,7 +155,8 @@ fn clone_request(request: &CleanupRequest, user_turn: &str, transcript: &str) ->
 
 /// Models dir inside the sandboxed XPC's own container: the one place `owo-core.xpc` can read
 /// and issue `com.apple.aned.read-only` for, and `owo-fetch`'s default `--dest`. Same path
-/// whether `home` is the real home (`owo-ui`, CLI) or already the container (`owo-core.xpc`).
+/// whether `home` is the real home (`owo-fetch`, CLI, eval, `doctor`) or already the container
+/// (`owo-core.xpc`).
 #[must_use]
 pub fn xpc_models_dir(home: &Path) -> PathBuf {
     let rel = Path::new(owo_core::DEFAULT_XPC_MODELS_REL);
