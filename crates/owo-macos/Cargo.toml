@@ -11,6 +11,7 @@ description = "Apple Silicon-native macOS integration for OwO Speak: Fn/Right-Op
 workspace = true
 
 [dependencies]
+block2 = { version = "=0.6.2", default-features = false, features = ["alloc"] }
 dispatch2.workspace = true
 libc.workspace = true
 objc2.workspace = true
@@ -56,6 +57,7 @@ objc2-foundation = { workspace = true, features = [
 ] }
 objc2-metal = { version = "=0.3.2", default-features = false, features = [
     "std",
+    "block2",
     "MTLAllocation",
     "MTLBuffer",
     "MTLCommandBuffer",

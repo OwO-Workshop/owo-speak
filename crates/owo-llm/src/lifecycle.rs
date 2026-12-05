@@ -1,6 +1,7 @@
 //! 3-state 16 GB Apple Silicon RAM lifecycle coordinator wired to macOS
-//! `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, 16 KB-aligned `MADV_DONTNEED`, Metal purgeable
-//! state hooks, and `QOS_CLASS_USER_INITIATED` speech-overlapped async reload.
+//! `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, 16 KB-aligned `MADV_DONTNEED`, and
+//! `QOS_CLASS_USER_INITIATED` speech-overlapped async reload. Metal purgeability belongs to the
+//! backend's own `enter_standby` / `ensure_active`, which hold the buffers.
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -46,19 +47,6 @@ pub enum MemoryPressureLevel {
     Warning = 1,
     /// Critical memory pressure (`DISPATCH_MEMORYPRESSURE_CRITICAL`).
     Critical = 2,
-}
-
-/// Apple Metal resource purgeability state mirror (`MTLPurgeableState`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetalPurgeableState {
-    /// Preserve current purgeable state.
-    KeepCurrent,
-    /// Pin buffer pages in unified memory (`Active`).
-    NonVolatile,
-    /// Mark pages reclaimable by macOS without swap (`Standby`).
-    Volatile,
-    /// Discard backing pages (`DeepSleep`).
-    Empty,
 }
 
 /// Configuration thresholds for 3-state RAM lifecycle transitions.
@@ -198,18 +186,13 @@ pub fn align_madvise_range(addr: usize, len: usize) -> Option<(usize, usize)> {
     Some((aligned_start, aligned_end - aligned_start))
 }
 
-/// Seam for applying OS page advice (`MADV_DONTNEED`) and Metal purgeable state transitions.
+/// Seam for applying OS page advice (`MADV_DONTNEED`).
 pub trait MemoryAdviceHook: Send + Sync {
     /// Advises the kernel that pages in `region` may be reclaimed without swap.
     ///
     /// Returns `Ok(false)` when `region` holds no whole page to advise; fails when the OS call
     /// fails.
     fn advise_dontneed_region(&self, region: MappedWeightRegion) -> LlmResult<bool>;
-
-    /// Updates the Metal resource purgeability state for GPU weight/scratch buffers.
-    ///
-    /// Fails when the hook cannot apply `state`.
-    fn set_metal_purgeable(&self, state: MetalPurgeableState) -> LlmResult<()>;
 }
 
 /// Production macOS memory-advice hook using 16 KB-aligned `libc::madvise(..., MADV_DONTNEED)`.
@@ -245,12 +228,6 @@ impl MemoryAdviceHook for OsMemoryAdvice {
             });
         }
         Ok(true)
-    }
-
-    /// No-op that always succeeds: this hook owns no Metal buffers. The Metal backend sets
-    /// purgeability on its own weight buffer in its `enter_standby` / `ensure_active`.
-    fn set_metal_purgeable(&self, _state: MetalPurgeableState) -> LlmResult<()> {
-        Ok(())
     }
 }
 
@@ -458,7 +435,7 @@ where
     backend: Arc<Mutex<B>>,
     /// Monotonic clock idle time is measured on.
     clock: Arc<C>,
-    /// Page advice and Metal purgeability hook; shared with the reload task.
+    /// Page advice hook.
     advice: Arc<dyn MemoryAdviceHook>,
     /// Runs wake reloads off the caller's thread.
     dispatcher: D,
@@ -616,18 +593,12 @@ where
         }
 
         let backend = Arc::clone(&self.backend);
-        let advice = Arc::clone(&self.advice);
         let flag_guard = ReloadFlagGuard {
             flag: Arc::clone(&self.reload_in_flight),
         };
 
         self.dispatcher.dispatch_reload(Box::new(move || {
             let _guard = flag_guard;
-            if let Err(err) = advice.set_metal_purgeable(MetalPurgeableState::NonVolatile) {
-                eprintln!(
-                    "owo-llm: background reload failed to mark Metal buffers non-volatile: {err}"
-                );
-            }
             match backend.lock() {
                 Ok(mut guard) => {
                     if let Err(err) = guard.ensure_active() {
@@ -661,8 +632,8 @@ where
         })
     }
 
-    /// `Active -> Standby`: backend `enter_standby`, `MADV_DONTNEED` on every registered region,
-    /// then Metal `Volatile`.
+    /// `Active -> Standby`: backend `enter_standby`, then `MADV_DONTNEED` on every registered
+    /// region.
     ///
     /// A no-op returning the current state when already `Standby` or `DeepSleep`. Fails when a
     /// lock is poisoned or the backend or advice hook fails; a later step is then skipped.
@@ -691,13 +662,10 @@ where
         for region in regions {
             let _ = self.advice.advise_dontneed_region(region)?;
         }
-        self.advice
-            .set_metal_purgeable(MetalPurgeableState::Volatile)?;
         Ok(RamState::Standby)
     }
 
-    /// `* -> DeepSleep`: clears the registered regions, backend `enter_deep_sleep`, then Metal
-    /// `Empty`.
+    /// `* -> DeepSleep`: clears the registered regions, then backend `enter_deep_sleep`.
     ///
     /// A no-op when already `DeepSleep`. Fails when a lock is poisoned or the backend or advice
     /// hook fails; a later step is then skipped.
@@ -712,10 +680,6 @@ where
         // be passed to `madvise` on any future `Standby` transition.
         self.clear_weight_regions()?;
         backend.enter_deep_sleep()?;
-        drop(backend);
-
-        self.advice
-            .set_metal_purgeable(MetalPurgeableState::Empty)?;
         Ok(RamState::DeepSleep)
     }
 }

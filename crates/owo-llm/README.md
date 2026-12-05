@@ -19,5 +19,5 @@ Zero-network Apple Silicon (`aarch64-apple-darwin`) local cleanup LLM orchestrat
 | Token-step speculative engine | `backend::TokenStepBackend` | `LlamaMetalBackend` / `owo-qwen3-metal` | Deterministic oracle mock in `tests/llm_tests.rs` |
 | Native `libllama` C-ABI | `llama_metal::LlamaRuntimeOps` | `llama_metal::DynamicLibLlama` (`dlopen`) | `SimLlamaRuntime` in `tests/llama_metal_tests.rs` |
 | Monotonic lifecycle clock | `lifecycle::LifecycleClock` | `lifecycle::SystemLifecycleClock` | Atomic `MockClock` in `tests/llm_tests.rs` |
-| OS page & Metal purgeability | `lifecycle::MemoryAdviceHook` | `lifecycle::OsMemoryAdvice` (`madvise`) | `MockMemoryAdvice` in `tests/llm_tests.rs` |
+| OS page advice | `lifecycle::MemoryAdviceHook` | `lifecycle::OsMemoryAdvice` (`madvise`) | `MockMemoryAdvice` in `tests/llm_tests.rs` |
 | Async wake reload queue | `lifecycle::ReloadDispatcher` | `lifecycle::GcdUserInitiatedDispatcher` (`QOS_CLASS_USER_INITIATED`) | `RecordingImmediateDispatcher` in `tests/llm_tests.rs` |

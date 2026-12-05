@@ -3,17 +3,18 @@
 //!
 //! Enforces strict `0 Hz / 0 mW` idle power gating via `CAMetalDisplayLink::setPaused(true)`,
 //! zero per-frame heap allocations inside `metalDisplayLink:needsUpdate:`, and triple-buffered
-//! 256-byte-aligned uniform slots so CPU writes stay clear of the two frames that can be in
-//! flight.
+//! 256-byte-aligned uniform slots, each fenced until the GPU frame reading it completes.
 
 use std::cell::RefCell;
 use std::mem::{align_of, offset_of, size_of};
 use std::path::Path;
 use std::process::Command;
 use std::ptr;
+use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
@@ -439,6 +440,69 @@ impl SharedHudRenderState {
     }
 }
 
+/// Per-slot GPU fence for the uniform ring: a slot is busy from `commit` until its command
+/// buffer's completed handler runs, so the CPU never rewrites uniforms the GPU may still read.
+#[derive(Debug, Default)]
+struct UniformSlotFences {
+    /// `true` while a committed frame may still read the slot.
+    busy: [AtomicBool; UNIFORM_RING_SLOTS],
+}
+
+impl UniformSlotFences {
+    /// Whether `slot` may still be read by the GPU; a slot outside the ring counts as busy.
+    fn is_busy(&self, slot: usize) -> bool {
+        self.busy
+            .get(slot)
+            .is_none_or(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Marks `slot` as read by a frame about to be committed.
+    fn mark_busy(&self, slot: usize) {
+        if let Some(flag) = self.busy.get(slot) {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Frees `slot` once the GPU has finished the frame that read it.
+    fn release(&self, slot: usize) {
+        if let Some(flag) = self.busy.get(slot) {
+            flag.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Completed handler for one ring slot, called by Metal on a GPU completion thread.
+type SlotReleaseHandler = RcBlock<dyn Fn(NonNull<ProtocolObject<dyn MTLCommandBuffer>>)>;
+
+/// Builds one completed handler per ring slot, each releasing its slot in `fences`.
+///
+/// Built once at attach time so the render loop reuses them without a per-frame allocation.
+fn slot_release_handlers(
+    fences: &Arc<UniformSlotFences>,
+) -> [SlotReleaseHandler; UNIFORM_RING_SLOTS] {
+    std::array::from_fn(|slot| {
+        let fences = Arc::clone(fences);
+        RcBlock::new(
+            move |_cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                fences.release(slot);
+            },
+        )
+    })
+}
+
+/// Fences `slot` until the GPU finishes `cmd_buf`, then commits it.
+fn commit_fenced(
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    fences: &UniformSlotFences,
+    handler: &SlotReleaseHandler,
+    slot: usize,
+) {
+    fences.mark_busy(slot);
+    // SAFETY: `handler` is a live heap block Metal retains; its closure only stores an atomic.
+    unsafe { cmd_buf.addCompletedHandler(RcBlock::as_ptr(handler)) };
+    cmd_buf.commit();
+}
+
 /// Everything [`render_single_frame`] needs, built once in
 /// [`MetalWaveformRenderer::attach_to_view`] and owned by the delegate.
 struct RenderDelegateState {
@@ -460,8 +524,12 @@ struct RenderDelegateState {
     last_generation: u64,
     /// Presentation timestamp of the first frame, the zero of the shader clock.
     first_timestamp: Option<f64>,
-    /// Frame counter; modulo [`UNIFORM_RING_SLOTS`] picks the slot.
+    /// Committed-frame counter; modulo [`UNIFORM_RING_SLOTS`] picks the slot.
     slot_index: usize,
+    /// Busy flag per ring slot, cleared by `slot_handlers`.
+    fences: Arc<UniformSlotFences>,
+    /// Completed handler per ring slot, attached to the command buffer that reads it.
+    slot_handlers: [SlotReleaseHandler; UNIFORM_RING_SLOTS],
 }
 
 /// Instance variables of [`OwOMetalDisplayLinkDelegate`].
@@ -508,9 +576,10 @@ impl OwOMetalDisplayLinkDelegate {
 /// Encodes and presents a single 120 Hz Metal SDF waveform frame with zero Rust heap allocations.
 ///
 /// Draws nothing for a non-animating state (resetting the smoother on the way out) or a drawable
-/// under one pixel. Steps the smoother on a new meter generation, else decays it. Writes the
-/// uniforms into the next ring slot and draws one 3-vertex triangle. A missing command buffer
-/// or encoder skips the frame silently.
+/// under one pixel. Skips the frame, before touching the smoother, while the GPU still reads the
+/// next ring slot. Steps the smoother on a new meter generation, else decays it. Writes the
+/// uniforms into that slot and draws one 3-vertex triangle. A missing command buffer or encoder
+/// skips the frame silently.
 fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayLinkUpdate) {
     let hud_state = state.render_state.state();
     if !hud_state.is_animating() {
@@ -530,6 +599,11 @@ fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayL
     let width_px = texture.width() as f32;
     let height_px = texture.height() as f32;
     if width_px < 1.0 || height_px < 1.0 {
+        return;
+    }
+
+    let slot = state.slot_index % UNIFORM_RING_SLOTS;
+    if state.fences.is_busy(slot) {
         return;
     }
 
@@ -556,8 +630,6 @@ fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayL
         state.render_state.scale_factor(),
     );
 
-    let slot = state.slot_index % UNIFORM_RING_SLOTS;
-    state.slot_index = state.slot_index.wrapping_add(1);
     let byte_offset = slot * UNIFORM_SLOT_STRIDE_BYTES;
 
     let buf_len = state.uniform_buffer.length();
@@ -568,8 +640,8 @@ fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayL
     let base_ptr = state.uniform_buffer.contents().as_ptr().cast::<u8>();
     // SAFETY: `uniform_buffer` is `StorageModeShared` CPU-visible memory, the write is
     // bounds-checked above, and `byte_offset` is a multiple of 256, so it meets
-    // `align_of::<OwoPillUniforms>() == 16`. Nothing waits on the GPU: a frame more than two
-    // behind could read a slot mid-write, which tears that frame's plain-`f32` uniforms only.
+    // `align_of::<OwoPillUniforms>() == 16`. The slot's fence is clear, so no in-flight frame
+    // reads these bytes.
     unsafe {
         let dst = base_ptr.add(byte_offset).cast::<OwoPillUniforms>();
         ptr::write(dst, uniforms);
@@ -606,7 +678,11 @@ fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayL
 
     let mtl_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
     cmd_buf.presentDrawable(mtl_drawable);
-    cmd_buf.commit();
+    let Some(handler) = state.slot_handlers.get(slot) else {
+        return;
+    };
+    commit_fenced(&cmd_buf, &state.fences, handler, slot);
+    state.slot_index = state.slot_index.wrapping_add(1);
 }
 
 /// Native 120 Hz `CAMetalLayer` + `CAMetalDisplayLink` renderer attached to the pill's center view.
@@ -725,6 +801,7 @@ impl MetalWaveformRenderer {
         host_view.setLayer(Some(&layer));
 
         let render_state = Arc::new(SharedHudRenderState::new(safe_scale as f32));
+        let fences = Arc::new(UniformSlotFences::default());
         let delegate = OwOMetalDisplayLinkDelegate::new(RenderDelegateState {
             command_queue,
             pipeline,
@@ -736,6 +813,8 @@ impl MetalWaveformRenderer {
             last_generation: 0,
             first_timestamp: None,
             slot_index: 0,
+            slot_handlers: slot_release_handlers(&fences),
+            fences,
         });
 
         let display_link =
@@ -923,6 +1002,52 @@ mod tests {
         );
         assert_eq!(err_u.tint_color, OwOTokens::ALERT_CORAL.to_rgba_f32());
         assert_eq!(err_u.mode, 5);
+    }
+
+    /// A slot outside the ring counts as busy, so it is never written.
+    #[test]
+    fn uniform_slot_fences_hold_a_slot_until_its_gpu_frame_completes() {
+        let fences = UniformSlotFences::default();
+        assert!((0..UNIFORM_RING_SLOTS).all(|slot| !fences.is_busy(slot)));
+
+        fences.mark_busy(0);
+        fences.mark_busy(1);
+        assert!(fences.is_busy(0));
+        assert!(fences.is_busy(1));
+        assert!(!fences.is_busy(2));
+
+        fences.release(0);
+        assert!(!fences.is_busy(0));
+        assert!(fences.is_busy(1));
+
+        assert!(fences.is_busy(UNIFORM_RING_SLOTS));
+    }
+
+    /// Skips on a machine with no GPU device. Metal may run the completed handler just after
+    /// `waitUntilCompleted` returns, hence the bounded wait.
+    #[test]
+    fn completed_handler_releases_its_slot_after_the_gpu_finishes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            return Ok(());
+        };
+        let queue = device.newCommandQueue().ok_or("no command queue")?;
+        let fences = Arc::new(UniformSlotFences::default());
+        let handlers = slot_release_handlers(&fences);
+
+        for (slot, handler) in handlers.iter().enumerate() {
+            let cmd_buf = queue.commandBuffer().ok_or("no command buffer")?;
+            commit_fenced(&cmd_buf, &fences, handler, slot);
+            cmd_buf.waitUntilCompleted();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (0..UNIFORM_RING_SLOTS).any(|slot| fences.is_busy(slot))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        assert!((0..UNIFORM_RING_SLOTS).all(|slot| !fences.is_busy(slot)));
+        Ok(())
     }
 
     #[test]

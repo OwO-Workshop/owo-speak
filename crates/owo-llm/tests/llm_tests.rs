@@ -25,8 +25,8 @@ use owo_llm::{
     DEFAULT_DEEP_SLEEP_IDLE_MS, DEFAULT_STANDBY_IDLE_MS, DeterministicCleanupBackend, GGUF_MAGIC,
     GgufLimits, LifecycleClock, LifecycleConfig, LlmError, LlmResult, MappedWeightRegion,
     MemoryAdviceHook, MemoryLifecycleCoordinator, MemoryPressureLevel, MemoryPressureMonitor,
-    MetalPurgeableState, ModelManifestPin, PldConfig, RamState, ReloadDispatcher, TokenStepBackend,
-    align_madvise_range, clean_transcript_deterministic, compute_max_tokens, decode_pressure_flags,
+    ModelManifestPin, PldConfig, RamState, ReloadDispatcher, TokenStepBackend, align_madvise_range,
+    clean_transcript_deterministic, compute_max_tokens, decode_pressure_flags,
     decode_vanilla_greedy, decode_with_pld, find_pld_draft, format_qwen3_full_prompt,
     format_qwen3_system_prefix, format_qwen3_user_turn_and_prefill, reject_pickle_extension,
     validate_gguf_bytes, validate_gguf_file,
@@ -1418,8 +1418,6 @@ impl LifecycleClock for MockClock {
 struct MockMemoryAdvice {
     /// Page-aligned `(addr, len)` ranges that would have been `MADV_DONTNEED`ed.
     madvise_ranges: Mutex<Vec<(usize, usize)>>,
-    /// Metal purgeable states set, in order.
-    metal_states: Mutex<Vec<MetalPurgeableState>>,
 }
 
 impl MemoryAdviceHook for MockMemoryAdvice {
@@ -1435,16 +1433,6 @@ impl MemoryAdviceHook for MockMemoryAdvice {
             })?
             .push((aligned_addr, aligned_len));
         Ok(true)
-    }
-
-    fn set_metal_purgeable(&self, state: MetalPurgeableState) -> LlmResult<()> {
-        self.metal_states
-            .lock()
-            .map_err(|_| LlmError::LockPoisoned {
-                context: "mock metal_states",
-            })?
-            .push(state);
-        Ok(())
     }
 }
 
@@ -1543,7 +1531,7 @@ fn lifecycle_coordinator_enforces_idle_thresholds_pressure_escalation_and_hotkey
     clock.advance_ms(DEFAULT_STANDBY_IDLE_MS - 1);
     assert_eq!(coordinator.poll_idle_transitions()?, RamState::Active);
 
-    // 90.000 s idle -> Standby + 16 KB MADV_DONTNEED + Metal Volatile
+    // 90.000 s idle -> Standby + 16 KB MADV_DONTNEED
     clock.advance_ms(1);
     assert_eq!(coordinator.poll_idle_transitions()?, RamState::Standby);
     {
@@ -1558,24 +1546,15 @@ fn lifecycle_coordinator_enforces_idle_thresholds_pressure_escalation_and_hotkey
         assert_eq!(ranges[0].1 % APPLE_SILICON_PAGE_SIZE, 0);
         assert!(ranges[0].1 >= APPLE_SILICON_PAGE_SIZE * 2);
     }
-    {
-        let states = advice
-            .metal_states
-            .lock()
-            .map_err(|_| LlmError::LockPoisoned {
-                context: "assert metal_states",
-            })?;
-        assert_eq!(states.last().copied(), Some(MetalPurgeableState::Volatile));
-    }
 
     clock.advance_ms((DEFAULT_DEEP_SLEEP_IDLE_MS - DEFAULT_STANDBY_IDLE_MS) - 1);
     assert_eq!(coordinator.poll_idle_transitions()?, RamState::Standby);
 
-    // 300.000 s idle -> DeepSleep + Metal Empty
+    // 300.000 s idle -> DeepSleep
     clock.advance_ms(1);
     assert_eq!(coordinator.poll_idle_transitions()?, RamState::DeepSleep);
 
-    // on_hotkey_down() triggers async reload back to Active + Metal NonVolatile
+    // on_hotkey_down() triggers async reload back to Active
     let woke = coordinator.on_hotkey_down()?;
     assert!(woke);
     assert_eq!(dispatcher.dispatches.load(Ordering::SeqCst), 1);

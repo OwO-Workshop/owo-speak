@@ -790,6 +790,7 @@ dependencies = [
 name = "owo-macos"
 version = "0.2.0"
 dependencies = [
+ "block2",
  "dispatch2",
  "libc",
  "objc2",
