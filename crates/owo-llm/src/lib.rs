@@ -48,8 +48,8 @@ pub use lifecycle::{
     APPLE_SILICON_PAGE_SIZE, DEFAULT_DEEP_SLEEP_IDLE_MS, DEFAULT_STANDBY_IDLE_MS,
     GcdUserInitiatedDispatcher, LifecycleClock, LifecycleConfig, MappedWeightRegion,
     MemoryAdviceHook, MemoryLifecycleCoordinator, MemoryPressureLevel, MemoryPressureMonitor,
-    MetalPurgeableState, OsMemoryAdvice, ReloadDispatcher, SystemLifecycleClock,
-    align_madvise_range, decode_pressure_flags,
+    OsMemoryAdvice, ReloadDispatcher, SystemLifecycleClock, align_madvise_range,
+    decode_pressure_flags,
 };
 #[cfg(feature = "llama-metal")]
 pub use llama_metal::{
