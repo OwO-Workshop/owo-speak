@@ -27,10 +27,13 @@ use owo_core::{
 use owo_macos::{ContextAbort, SecuritySignals, evaluate_security_gate};
 use owo_store::{ControlResponse, ControlSocketClient, StatusResponse};
 
+/// Result of a test or helper that fails with any error.
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Per-process counter that keeps each `fresh_test_root` directory unique.
 static E2E_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// In-memory key provider whose clones share one key, as the Keychain would across opens.
 #[derive(Clone)]
 struct SharedInMemoryKeyProvider(Arc<InMemoryKeyProvider>);
 
@@ -52,12 +55,15 @@ impl KeyProvider for SharedInMemoryKeyProvider {
     }
 }
 
+/// Clipboard that keeps the last copied text in memory instead of touching the pasteboard.
 #[derive(Clone, Default)]
 struct MockClipboard {
+    /// Last copied text, shared by clones so the test reads what `AppEnv` copied.
     last: Arc<Mutex<Option<String>>>,
 }
 
 impl MockClipboard {
+    /// The last copied text; `None` if nothing was copied or the lock is poisoned.
     fn copied_text(&self) -> Option<String> {
         self.last.lock().ok().and_then(|g| g.clone())
     }
@@ -72,6 +78,9 @@ impl ClipboardCopier for MockClipboard {
     }
 }
 
+/// Creates a new empty directory named after `label`, the pid and `E2E_SEQ`.
+///
+/// Fails if the directory can't be created.
 fn fresh_test_root(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     // Anchor under cargo's target root (2 levels above CARGO_TARGET_TMPDIR) so Unix domain
     // socket paths stay well within macOS `sockaddr_un.sun_path` (104 bytes) and never use `/tmp`.
@@ -87,6 +96,10 @@ fn fresh_test_root(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(root)
 }
 
+/// Builds an `AppEnv` with every path under `root`, fresh in-memory keys and no fixture ASR.
+///
+/// Returns a clone of its `MockClipboard` so the test can read what was copied. Creates nothing
+/// on disk; short path names keep `c.sock` under the `sun_path` limit.
 fn test_env(
     root: &Path,
 ) -> (
@@ -129,6 +142,10 @@ fn synth_speech_16k(voiced_ms: usize, trailing_silence_ms: usize, freq_hz: f32) 
     pcm
 }
 
+/// Asserts the store at `store_dir` is `0700`, holds only `0600` regular files (at least two:
+/// a transcript and `index.enc`), and that no file's raw bytes contain any `forbidden_needles`.
+///
+/// Fails on an I/O error; panics on a broken assertion.
 fn assert_zero_plaintext_in_store(store_dir: &Path, forbidden_needles: &[&str]) -> TestResult {
     let dir_meta = fs::symlink_metadata(store_dir)?;
     assert_eq!(
@@ -1193,8 +1210,8 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert_eq!(parse_trigger_key("Cmd+O"), Some(TriggerKey::CommandO));
     assert_eq!(parse_trigger_key("Fn"), Some(TriggerKey::Fn));
 
-    // 2. UiHostConfig::from_speak_config enforces OWO_SPEAK_TRIGGER > speak.toml > TriggerKey::Fn
-    //    and wires enable_command_mode + resting_pill_enabled.
+    // UiHostConfig::from_speak_config enforces OWO_SPEAK_TRIGGER > speak.toml > TriggerKey::Fn
+    // and wires enable_command_mode + resting_pill_enabled.
     let default_speak = SpeakConfig::default();
     let cfg_default = UiHostConfig::from_speak_config_with_env(&default_speak, None);
     assert_eq!(cfg_default.hotkey.trigger, TriggerKey::Fn);
@@ -1382,6 +1399,8 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     Ok(())
 }
 
+/// Writes a stub `.mlmodelc` at `dir` (`coremldata.bin` + `weights/weight.bin`), enough for
+/// layout discovery and digests but not for CoreML to load.
 fn write_fake_mlmodelc(dir: &Path) -> TestResult {
     fs::create_dir_all(dir.join("weights"))?;
     fs::write(dir.join("coremldata.bin"), b"coreml-program")?;
@@ -1389,6 +1408,8 @@ fn write_fake_mlmodelc(dir: &Path) -> TestResult {
     Ok(())
 }
 
+/// Fills `target_dir` with the four Parakeet TDT stub `.mlmodelc` bundles and a 1024-token
+/// `parakeet_vocab.json`, the layout model discovery looks for.
 fn populate_parakeet_layout(target_dir: &Path) -> TestResult {
     for name in ["Preprocessor", "Encoder", "Decoder", "JointDecision"] {
         write_fake_mlmodelc(&target_dir.join(format!("{name}.mlmodelc")))?;
@@ -1843,9 +1864,8 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     assert!(cfg.feedback.enabled);
     assert!(cfg.feedback.capture_audio);
 
-    // 3. Seed encrypted feedback traces:
-    //    - `fb-clean`: clean trace eligible for `promote --sanitize`
-    //    - `fb-leaky`: trace containing dynamically built PII & ADR-0002 patterns
+    // Seed `fb-clean` (eligible for `promote --sanitize`) and `fb-leaky` (PII and ADR-0002
+    // patterns) as encrypted feedback traces.
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(10_000, |d| u64::try_from(d.as_millis()).unwrap_or(10_000));
