@@ -594,14 +594,15 @@ impl LiveDesktopCoordinator {
         Ok(())
     }
 
-    /// Sets the menu notice when no hotkey is armed or the active trigger differs from the
-    /// desired one (Accessibility not granted), and clears it otherwise.
+    /// Sets the menu notice to [`Self::trigger_notice`], clearing it when that is `None`.
     fn refresh_trigger_notice(&mut self) {
         self.menu_state.notice = self.trigger_notice();
     }
 
-    /// The "No hotkey armed" notice, or the Accessibility fallback notice when the active
-    /// trigger differs from the desired one.
+    /// The "No hotkey armed" notice, or the fallback notice when the active trigger differs from
+    /// the desired one; `None` otherwise. The cause reads "event tap is down" when the stored
+    /// Accessibility status is `TapUnavailable` (granted, but the tap died), else
+    /// "needs Accessibility".
     fn trigger_notice(&self) -> Option<String> {
         let (cause, until) =
             if self.menu_state.permissions.accessibility == AccessibilityStatus::TapUnavailable {
@@ -638,6 +639,7 @@ impl LiveDesktopCoordinator {
     /// results, scheduling immediate tap recreation when a post-sleep dead tap or TCC revocation
     /// is detected and refreshing the `Fn` conflict banner without requiring a restart.
     /// A dead tap with no Carbon `Cmd+O` (`cmd_o_armed == false`) shows "No hotkey armed".
+    /// While a session runs, the re-arm is left to [`Self::on_tick`] once it ends.
     pub fn on_tap_health_check(
         &mut self,
         tap_healthy: bool,
@@ -727,7 +729,8 @@ impl LiveDesktopCoordinator {
         vec![DesktopCommand::FlagLastDictation, DesktopCommand::SyncUi]
     }
 
-    /// Updates `CGEventTap` armed status after an initial start or retry attempt.
+    /// Updates `CGEventTap` armed status after an initial start or retry attempt, refreshing the
+    /// trigger notice and feed status line. Returns `true` when the armed flag or status changed.
     pub fn set_tap_status(&mut self, armed: bool, status: AccessibilityStatus) -> bool {
         let changed =
             self.tap_armed != armed || self.menu_state.permissions.accessibility != status;
@@ -1077,6 +1080,8 @@ impl LiveDesktopCoordinator {
     }
 
     /// Periodic monotonic tick advancing hotkey hold promotion, HUD timers, Meeting clock, and tap retries.
+    /// A tap retry is asked for every [`ACCESSIBILITY_RETRY_INTERVAL_NS`] while the tap is down
+    /// and no session runs.
     pub fn on_tick(&mut self, now_ns: u64) -> Vec<DesktopCommand> {
         let mut out = self.on_tap_event(RawTapEvent::Tick {
             timestamp_ns: now_ns,
