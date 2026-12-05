@@ -1864,9 +1864,8 @@ where
         detail: sock_detail,
     });
 
-    let bundle = bundle_override
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("target/bundle/OwO Speak.app"));
+    let running_exe = std::env::current_exe().and_then(fs::canonicalize).ok();
+    let bundle = resolve_app_bundle(bundle_override, running_exe.as_deref());
     let xpc_plist = bundle
         .join("Contents/XPCServices/dev.constdecimalserrno.owo-speak.core.xpc/Contents/Info.plist");
     if xpc_plist.is_file() {
@@ -1880,7 +1879,7 @@ where
             name: "xpc_service_bundle".to_owned(),
             status: "info".to_owned(),
             detail: format!(
-                "bundle not built at {} (run `./scripts/bundle-app.sh`)",
+                "no app bundle at {} (install OwO Speak.app or pass `--bundle <path>`)",
                 bundle.display()
             ),
         });
@@ -2349,9 +2348,27 @@ fn render_models_guidance(subcommand: Option<&str>) -> String {
            owo-fetch --{sub}\n\
            owo-fetch --list\n\
            owo-fetch --download parakeet-tdt-0.6b-v2\n\
-           owo-fetch --download qwen3-0.6b\n\
+           owo-fetch --download qwen3-1.7b\n\
            owo-fetch --import <local-archive-path> --id <model-id>\n"
     )
+}
+
+/// The `.app` doctor inspects: `--bundle`, else the bundle `exe` runs from
+/// (`<name>.app/Contents/MacOS/<bin>`), else `/Applications/OwO Speak.app`.
+fn resolve_app_bundle(bundle_override: Option<&Path>, exe: Option<&Path>) -> PathBuf {
+    let enclosing_app = || {
+        let macos = exe?.parent()?;
+        let contents = macos.parent()?;
+        let app = contents.parent()?;
+        (macos.file_name()? == "MacOS"
+            && contents.file_name()? == "Contents"
+            && app.extension()? == "app")
+            .then(|| app.to_path_buf())
+    };
+    bundle_override
+        .map(Path::to_path_buf)
+        .or_else(enclosing_app)
+        .unwrap_or_else(|| PathBuf::from("/Applications/OwO Speak.app"))
 }
 
 /// Wall-clock Unix milliseconds; 0 if the clock is before the epoch.
@@ -2364,6 +2381,30 @@ pub(crate) fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_bundle_is_the_app_the_cli_runs_from() {
+        let exe = Path::new("/Applications/Custom/OwO Speak.app/Contents/MacOS/owo-speak");
+        assert_eq!(
+            resolve_app_bundle(None, Some(exe)),
+            PathBuf::from("/Applications/Custom/OwO Speak.app")
+        );
+        let flag = Path::new("/var/empty/Other.app");
+        assert_eq!(resolve_app_bundle(Some(flag), Some(exe)), flag);
+    }
+
+    #[test]
+    fn doctor_bundle_falls_back_to_the_installed_app_outside_a_bundle() {
+        let installed = PathBuf::from("/Applications/OwO Speak.app");
+        for exe in [
+            Some(Path::new("/opt/owo/target/release/owo-speak")),
+            Some(Path::new("/opt/owo/Contents/MacOS/owo-speak")),
+            Some(Path::new("/owo-speak")),
+            None,
+        ] {
+            assert_eq!(resolve_app_bundle(None, exe), installed, "{exe:?}");
+        }
+    }
 
     #[test]
     fn apple_fn_doctor_check_warns_only_for_a_conflicted_fn_trigger() {

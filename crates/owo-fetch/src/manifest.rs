@@ -327,13 +327,34 @@ mod tests {
         assert_eq!(qwen06.format, ModelFormat::MlxBundle);
         assert_eq!(qwen06.installed_name(), "qwen3-0.6b");
         assert!(qwen06.is_archive_download());
-        assert!(!qwen06.optional);
+        assert!(qwen06.optional);
 
         let qwen17 = manifest.find("qwen3-1.7b")?;
         assert_eq!(qwen17.format, ModelFormat::MlxBundle);
         assert_eq!(qwen17.installed_name(), "qwen3-1.7b");
         assert!(qwen17.is_archive_download());
-        assert!(qwen17.optional);
+        assert!(!qwen17.optional);
+        Ok(())
+    }
+
+    /// `--verify` must pass on a machine holding exactly the app's default models (#117).
+    #[test]
+    fn required_models_equal_the_app_default_models() -> FetchResult<()> {
+        let manifest = ModelManifest::embedded()?;
+        let defaults = owo_core::ModelSelection::default();
+        let mut required: Vec<&str> = manifest
+            .models
+            .iter()
+            .filter(|m| !m.optional)
+            .map(|m| m.id.as_str())
+            .collect();
+        required.sort_unstable();
+        let mut expected = vec![
+            defaults.asr_model_id.as_str(),
+            defaults.cleanup_model_id.as_str(),
+        ];
+        expected.sort_unstable();
+        assert_eq!(required, expected);
         Ok(())
     }
 
