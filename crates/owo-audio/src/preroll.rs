@@ -165,25 +165,36 @@ impl AudioTransferProducer {
     /// Returns the number of samples written. Any overflow samples are accounted in
     /// [`TransferStats::dropped_samples`] without blocking or corrupting SPSC invariants.
     pub fn push_chunk(&mut self, samples: &[f32], host_time: u64) -> usize {
-        if samples.is_empty() {
+        self.push_with(samples.len(), host_time, |i| samples[i])
+    }
+
+    /// Like [`Self::push_chunk`], but sample `i` of the `len`-sample chunk is `sample_at(i)`, so
+    /// callers can transform (e.g. downmix) straight into the ring without a scratch buffer.
+    pub fn push_with(
+        &mut self,
+        len: usize,
+        host_time: u64,
+        sample_at: impl Fn(usize) -> f32,
+    ) -> usize {
+        if len == 0 {
             return 0;
         }
 
         let start_index = self.next_sample_index;
         let available = self.pcm.slots();
-        let to_write = available.min(samples.len());
-        let dropped = samples.len() - to_write;
+        let to_write = available.min(len);
+        let dropped = len - to_write;
 
         if to_write > 0
             && let Ok(mut chunk) = self.pcm.write_chunk_uninit(to_write)
         {
             let (first, second) = chunk.as_mut_slices();
             let first_len = first.len();
-            for (dst, &src) in first.iter_mut().zip(&samples[..first_len]) {
-                dst.write(src);
+            for (i, dst) in first.iter_mut().enumerate() {
+                dst.write(sample_at(i));
             }
-            for (dst, &src) in second.iter_mut().zip(&samples[first_len..to_write]) {
-                dst.write(src);
+            for (i, dst) in second.iter_mut().enumerate() {
+                dst.write(sample_at(first_len + i));
             }
             // SAFETY: Every element across `first` and `second` (`first.len() + second.len() == to_write`)
             // was initialized above before committing `to_write` slots to the SPSC ring.
@@ -506,6 +517,31 @@ impl ZeroizeOnDrop for PreRollRing {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_with_wraps_the_ring_in_order_and_counts_overflow() {
+        let (mut tx, mut rx) = AudioTransferRing::channel(16);
+        assert_eq!(tx.push_with(12, 1_000, |_| 9.0), 12);
+        let mut drained = [0.0_f32; 8];
+        assert_eq!(rx.pop_chunk(&mut drained).0, 8);
+
+        assert_eq!(tx.push_with(14, 2_000, |i| i as f32), 12);
+        assert_eq!(tx.stats().dropped_samples(), 2);
+
+        let mut out = [0.0_f32; 16];
+        let (read, anchor) = rx.pop_chunk(&mut out);
+        assert_eq!(read, 16);
+        let wrapped: Vec<f32> = (0..12).map(|i| i as f32).collect();
+        assert_eq!(&out[..4], &[9.0; 4]);
+        assert_eq!(&out[4..16], wrapped.as_slice());
+        assert_eq!(
+            anchor,
+            Some(HostTimeAnchor {
+                sample_index: 12,
+                host_time: 2_000,
+            })
+        );
+    }
 
     #[test]
     fn transfer_ring_preserves_samples_anchors_and_tracks_overruns_lock_free() {
