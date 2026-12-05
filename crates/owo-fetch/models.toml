@@ -2,7 +2,7 @@
 # Every model uses an OSI-permissive or CC-BY-4.0 license (zero non-OSI defaults).
 # Every pin is computed from the bytes published on its release (`models-v0.1.0` Qwen3,
 # `models-v0.2.0` Parakeet); never hand-type one.
-# Each bundle ships byte-identical upstream files plus the upstream LICENSE and a NOTICE.
+# Each bundle ships byte-identical upstream files plus its license texts and a NOTICE.
 
 schema_version = 1
 

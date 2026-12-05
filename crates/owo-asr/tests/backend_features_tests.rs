@@ -38,7 +38,6 @@ mod coreml_ane_tests {
                 "Encoder.mlmodelc",
                 "Decoder.mlmodelc",
                 "JointDecision.mlmodelc",
-                "ctc_spotter.mlmodelc",
             ] {
                 let dir = root.join(name);
                 fs::create_dir_all(&dir)?;
@@ -63,7 +62,6 @@ mod coreml_ane_tests {
 
     struct SimCoreMlRuntime {
         compute_units: i32,
-        has_ctc: bool,
         in_flight: Arc<AtomicBool>,
         calls: Arc<AtomicUsize>,
         tokens: Vec<TdtEmittedToken>,
@@ -74,10 +72,6 @@ mod coreml_ane_tests {
             self.compute_units
         }
 
-        fn has_ctc_spotter(&self) -> bool {
-            self.has_ctc
-        }
-
         fn run_serialized_prediction(
             &mut self,
             _samples_16k: &[f32],
@@ -86,7 +80,7 @@ mod coreml_ane_tests {
             if was_busy {
                 return Err(AsrError::InferenceFailed {
                     backend: "sim-coreml",
-                    detail: "concurrent MLState access detected".to_owned(),
+                    detail: "concurrent CoreML runtime access detected".to_owned(),
                 });
             }
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -107,7 +101,7 @@ mod coreml_ane_tests {
     fn coreml_backend_validates_bundles_decodes_tdt_and_applies_hotwords()
     -> Result<(), Box<dyn std::error::Error>> {
         let bundles = TempBundles::new("tdt")?;
-        let mut cfg = CoreMlParakeetConfig::new(
+        let cfg = CoreMlParakeetConfig::new(
             ApprovedModelRoot::XpcContainerLibrary(bundles.root.clone()),
             PathBuf::from("Preprocessor.mlmodelc"),
             PathBuf::from("Encoder.mlmodelc"),
@@ -119,12 +113,10 @@ mod coreml_ane_tests {
                 "▁engine".to_owned(),
             ],
         );
-        cfg.ctc_spotter_rel = Some(PathBuf::from("ctc_spotter.mlmodelc"));
 
         let calls = Arc::new(AtomicUsize::new(0));
         let sim = SimCoreMlRuntime {
             compute_units: COREML_COMPUTE_UNITS_CPU_AND_ANE,
-            has_ctc: true,
             in_flight: Arc::new(AtomicBool::new(false)),
             calls: Arc::clone(&calls),
             tokens: vec![
@@ -150,7 +142,8 @@ mod coreml_ane_tests {
         };
 
         let mut backend = CoreMlParakeetBackend::with_runtime(cfg, Box::new(sim))?;
-        assert!(backend.supports_hotwords());
+        // Greedy TDT has no decode-time biasing; hotwords still canonicalize decoded words.
+        assert!(!backend.supports_hotwords());
         assert_eq!(backend.backend_name(), "coreml-ane-parakeet-tdt");
 
         let hotwords = HotwordHints::new(vec![HotwordEntry::new(
@@ -182,7 +175,6 @@ mod coreml_ane_tests {
         // Compute units = 0 (All / includes GPU) must be rejected.
         let bad_runtime = SimCoreMlRuntime {
             compute_units: 0,
-            has_ctc: false,
             in_flight: Arc::new(AtomicBool::new(false)),
             calls: Arc::new(AtomicUsize::new(0)),
             tokens: Vec::new(),
@@ -201,7 +193,6 @@ mod coreml_ane_tests {
         );
         let good_runtime = SimCoreMlRuntime {
             compute_units: COREML_COMPUTE_UNITS_CPU_AND_ANE,
-            has_ctc: false,
             in_flight: Arc::new(AtomicBool::new(false)),
             calls: Arc::new(AtomicUsize::new(0)),
             tokens: Vec::new(),

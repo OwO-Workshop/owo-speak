@@ -3,7 +3,8 @@
 //! Enforces:
 //! - `MLComputeUnits.cpuAndNeuralEngine` (`= 3`), keeping Metal GPU uncontended.
 //! - `MLOptimizationHints.specializationStrategy = .fastPrediction` on macOS 15+.
-//! - Strict single-writer serialization on stateful `MLState` via `&mut self` + `Mutex` + Swift `NSLock`.
+//! - One transcription at a time per model set via `&mut self` + `Mutex` + Swift `NSLock`
+//!   (decoder LSTM state is explicit `h`/`c` tensors, fresh per call).
 //! - App Sandbox `com.apple.aned.read-only` path compliance via [`validate_mlmodelc_bundle`].
 //! - Public `CoreML.framework` exclusively (zero private ANE APIs, zero runtime `.mlmodel` compile).
 
@@ -77,8 +78,6 @@ pub struct CoreMlParakeetConfig {
     pub decoder_rel: PathBuf,
     /// Relative path to the precompiled TDT joint `.mlmodelc` (emits arg-maxed token + duration).
     pub joint_rel: PathBuf,
-    /// Optional relative path to a CTC custom-vocabulary keyword spotter `.mlmodelc`.
-    pub ctc_spotter_rel: Option<PathBuf>,
     /// Compute-unit routing policy (locked to [`CoreMlComputeUnits::CpuAndNeuralEngine`]).
     pub compute_units: CoreMlComputeUnits,
     /// `MLOptimizationHints` specialization strategy (defaults to [`CoreMlOptimizationStrategy::FastPrediction`]).
@@ -107,7 +106,6 @@ impl CoreMlParakeetConfig {
             encoder_rel,
             decoder_rel,
             joint_rel,
-            ctc_spotter_rel: None,
             compute_units: CoreMlComputeUnits::CpuAndNeuralEngine,
             optimization_strategy: CoreMlOptimizationStrategy::FastPrediction,
             bundle_limits: ModelBundleLimits::default(),
@@ -121,12 +119,6 @@ impl CoreMlParakeetConfig {
             return Err(AsrError::InvalidConfig {
                 field: "vocab",
                 reason: "Parakeet TDT vocabulary must not be empty".to_owned(),
-            });
-        }
-        if i32::try_from(self.vocab.len()).is_err() {
-            return Err(AsrError::InvalidConfig {
-                field: "vocab",
-                reason: format!("vocabulary size {} exceeds i32 blank id", self.vocab.len()),
             });
         }
         Ok(())
@@ -144,8 +136,6 @@ pub struct ValidatedParakeetBundles {
     pub decoder: ValidatedModelBundle,
     /// Verified TDT joint bundle.
     pub joint: ValidatedModelBundle,
-    /// Optional verified CTC custom-vocabulary spotter bundle.
-    pub ctc_spotter: Option<ValidatedModelBundle>,
 }
 
 /// Single emitted token frame from a Parakeet TDT greedy decode pass.
@@ -165,9 +155,6 @@ pub struct TdtEmittedToken {
 pub trait CoreMlRuntime: Send {
     /// Reports the active `MLComputeUnits` raw value configured on the loaded models.
     fn compute_units_raw(&self) -> i32;
-
-    /// Reports whether an optional CTC custom-vocabulary spotter bundle is loaded.
-    fn has_ctc_spotter(&self) -> bool;
 
     /// Executes one strictly serialized inference pass over 16 kHz mono PCM samples.
     fn run_serialized_prediction(&mut self, samples_16k: &[f32])
@@ -236,7 +223,7 @@ impl AsrBackend for CoreMlParakeetBackend {
         let duration_ms = request.duration_ms();
         let start = Instant::now();
 
-        // Single-writer lock guarantees stateful MLState can never be entered concurrently.
+        // One transcription at a time: the Swift handle owns per-call decoder state.
         let tokens = {
             let mut guard = self.runtime.lock().map_err(|_| AsrError::InferenceFailed {
                 backend: self.backend_name(),
@@ -265,7 +252,8 @@ impl AsrBackend for CoreMlParakeetBackend {
     }
 
     fn supports_hotwords(&self) -> bool {
-        self.bundles.ctc_spotter.is_some()
+        // Greedy TDT has no decode-time biasing; hotwords only canonicalize decoded words.
+        false
     }
 
     fn backend_name(&self) -> &'static str {
@@ -295,20 +283,11 @@ fn validate_parakeet_bundles(config: &CoreMlParakeetConfig) -> AsrResult<Validat
         &config.joint_rel,
         &config.bundle_limits,
     )?;
-    let ctc_spotter = match &config.ctc_spotter_rel {
-        Some(rel) => Some(validate_mlmodelc_bundle(
-            &config.approved_root,
-            rel,
-            &config.bundle_limits,
-        )?),
-        None => None,
-    };
     Ok(ValidatedParakeetBundles {
         preprocessor,
         encoder,
         decoder,
         joint,
-        ctc_spotter,
     })
 }
 
@@ -357,8 +336,8 @@ pub fn parse_parakeet_vocab_json(json: &str) -> AsrResult<Vec<String>> {
         .collect())
 }
 
-/// Decodes Parakeet TDT `(token_id, duration_steps, confidence)` emissions into word-timed
-/// [`AsrSegment`] spans with monotonic timestamps and optional hotword canonicalization.
+/// Decodes Parakeet TDT `(token_id, start_frame, duration_steps, confidence)` emissions into
+/// word-timed [`AsrSegment`] spans with monotonic timestamps and optional hotword canonicalization.
 pub fn decode_tdt_tokens(
     tokens: &[TdtEmittedToken],
     vocab: &[String],
@@ -487,16 +466,15 @@ pub fn coreml_sdk_cpu_and_ane_raw() -> i32 {
     unsafe { owo_coreml_compute_units_cpu_and_ane() }
 }
 
-/// Live Swift FFI runtime wrapping public `CoreML.framework` (`MLModel` + `MLState`).
+/// Live Swift FFI runtime wrapping the four public `CoreML.framework` `MLModel`s.
 struct SwiftCoreMlRuntime {
     handle: *mut c_void,
     compute_units: CoreMlComputeUnits,
-    has_ctc_spotter: bool,
 }
 
 // SAFETY: `SwiftCoreMlRuntime` exclusively accesses its opaque handle via `&mut self`
 // (and inside `CoreMlParakeetBackend`, additionally under a `Mutex`), and the Swift shim
-// guards every `MLState` prediction with `NSLock`.
+// serializes every transcription on the handle with `NSLock`.
 unsafe impl Send for SwiftCoreMlRuntime {}
 
 impl SwiftCoreMlRuntime {
@@ -514,11 +492,6 @@ impl SwiftCoreMlRuntime {
             field: "vocab",
             reason: "vocabulary size exceeds i32 blank id".to_owned(),
         })?;
-        let ctc_c = match &bundles.ctc_spotter {
-            Some(bundle) => Some(path_to_cstring(&bundle.canonical_path)?),
-            None => None,
-        };
-        let ctc_ptr = ctc_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
         let fast_pred: u8 = match optimization_strategy {
             CoreMlOptimizationStrategy::FastPrediction => 1,
             CoreMlOptimizationStrategy::Default => 0,
@@ -533,7 +506,6 @@ impl SwiftCoreMlRuntime {
                 enc_c.as_ptr(),
                 dec_c.as_ptr(),
                 joint_c.as_ptr(),
-                ctc_ptr,
                 blank_id,
                 compute_units.raw_value(),
                 fast_pred,
@@ -550,7 +522,6 @@ impl SwiftCoreMlRuntime {
         Ok(Self {
             handle,
             compute_units,
-            has_ctc_spotter: bundles.ctc_spotter.is_some(),
         })
     }
 }
@@ -570,10 +541,6 @@ impl Drop for SwiftCoreMlRuntime {
 impl CoreMlRuntime for SwiftCoreMlRuntime {
     fn compute_units_raw(&self) -> i32 {
         self.compute_units.raw_value()
-    }
-
-    fn has_ctc_spotter(&self) -> bool {
-        self.has_ctc_spotter
     }
 
     fn run_serialized_prediction(
@@ -651,7 +618,6 @@ unsafe extern "C" {
         encoder_path: *const c_char,
         decoder_path: *const c_char,
         joint_path: *const c_char,
-        ctc_spotter_path: *const c_char,
         blank_id: i32,
         compute_units: i32,
         fast_prediction: u8,

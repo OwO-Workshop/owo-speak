@@ -286,8 +286,6 @@ pub struct LiveAsrProbe {
     pub flavor: LiveAsrFlavor,
     /// Canonical or discovered bundle directory when `CoreMlParakeetAne` is ready.
     pub bundle_path: Option<PathBuf>,
-    /// Whether an optional CTC spotter `.mlmodelc` bundle was discovered alongside Parakeet TDT.
-    pub has_ctc_spotter: bool,
     /// Explicit discovery/validation failure reason when falling back to Apple on-device Speech.
     pub fallback_reason: Option<String>,
 }
@@ -1276,7 +1274,6 @@ pub fn discover_coreml_parakeet_config(
         let enc_rel = prefix.join("Encoder.mlmodelc");
         let dec_rel = prefix.join("Decoder.mlmodelc");
         let joint_rel = prefix.join("JointDecision.mlmodelc");
-        let ctc_rel = prefix.join("ctc_spotter.mlmodelc");
         let vocab_path = base_dir.join(PARAKEET_VOCAB_FILE);
 
         let required = [&pre_rel, &enc_rel, &dec_rel, &joint_rel]
@@ -1327,11 +1324,8 @@ pub fn discover_coreml_parakeet_config(
         };
 
         let approved_root = approved_model_root_for(models_dir);
-        let mut cfg =
+        let cfg =
             CoreMlParakeetConfig::new(approved_root, pre_rel, enc_rel, dec_rel, joint_rel, vocab);
-        if models_dir.join(&ctc_rel).is_dir() {
-            cfg.ctc_spotter_rel = Some(ctc_rel);
-        }
 
         if let Err(err) = validate_coreml_parakeet_config(&cfg, &limits) {
             if first_error.is_none() {
@@ -1366,10 +1360,6 @@ fn validate_coreml_parakeet_config(
         validate_mlmodelc_bundle(&cfg.approved_root, rel, limits)
             .map_err(|err| format!("{}: {err}", rel_file_name(rel)))?;
     }
-    if let Some(ctc_rel) = &cfg.ctc_spotter_rel {
-        validate_mlmodelc_bundle(&cfg.approved_root, ctc_rel, limits)
-            .map_err(|err| format!("ctc_spotter.mlmodelc: {err}"))?;
-    }
     Ok(())
 }
 
@@ -1384,7 +1374,6 @@ pub fn probe_live_asr_backend(
         return LiveAsrProbe {
             flavor: LiveAsrFlavor::AppleOnDeviceSpeech,
             bundle_path: None,
-            has_ctc_spotter: false,
             fallback_reason: Some("no local models directory configured or discovered".to_owned()),
         };
     };
@@ -1393,7 +1382,6 @@ pub fn probe_live_asr_backend(
         return LiveAsrProbe {
             flavor: LiveAsrFlavor::AppleOnDeviceSpeech,
             bundle_path: None,
-            has_ctc_spotter: false,
             fallback_reason: Some(format!(
                 "models directory `{}` does not exist",
                 dir.display()
@@ -1411,14 +1399,12 @@ pub fn probe_live_asr_backend(
             LiveAsrProbe {
                 flavor: LiveAsrFlavor::CoreMlParakeetAne,
                 bundle_path: Some(bundle_dir),
-                has_ctc_spotter: cfg.ctc_spotter_rel.is_some(),
                 fallback_reason: None,
             }
         }
         Ok(None) => LiveAsrProbe {
             flavor: LiveAsrFlavor::AppleOnDeviceSpeech,
             bundle_path: None,
-            has_ctc_spotter: false,
             fallback_reason: Some(format!(
                 "no CoreML Parakeet TDT .mlmodelc bundle found in `{}`",
                 dir.display()
@@ -1427,7 +1413,6 @@ pub fn probe_live_asr_backend(
         Err(reason) => LiveAsrProbe {
             flavor: LiveAsrFlavor::AppleOnDeviceSpeech,
             bundle_path: None,
-            has_ctc_spotter: false,
             fallback_reason: Some(reason),
         },
     }

@@ -29,6 +29,8 @@ private let kWindowSamples: Int = 240_000
 private let kCutSearchSamples: Int = 48_000
 /// Energy frame (20 ms) used when searching for the quietest cut point.
 private let kCutFrameSamples: Int = 320
+/// Samples per encoder frame (80 ms at 16 kHz: 10 ms mel hop x 8 subsampling).
+private let kSamplesPerEncoderFrame: Int = 1_280
 /// NeMo greedy TDT `max_symbols` per encoder frame before forcing a frame advance.
 private let kMaxSymbolsPerEncoderStep: Int = 10
 
@@ -37,7 +39,6 @@ private final class CoreMlParakeetHandle {
     let encoder: MLModel
     let decoder: MLModel
     let joint: MLModel
-    let ctcSpotter: MLModel?
     let blankId: Int32
     let lock = NSLock()
 
@@ -46,14 +47,12 @@ private final class CoreMlParakeetHandle {
         encoder: MLModel,
         decoder: MLModel,
         joint: MLModel,
-        ctcSpotter: MLModel?,
         blankId: Int32
     ) {
         self.preprocessor = preprocessor
         self.encoder = encoder
         self.decoder = decoder
         self.joint = joint
-        self.ctcSpotter = ctcSpotter
         self.blankId = blankId
     }
 }
@@ -115,10 +114,10 @@ private func multiArrayOutput(_ provider: MLFeatureProvider, _ name: String) thr
     return arr
 }
 
-private func scalarInt(_ provider: MLFeatureProvider, _ name: String) throws -> Int {
+private func scalar(_ provider: MLFeatureProvider, _ name: String) throws -> NSNumber {
     let arr = try multiArrayOutput(provider, name)
     guard arr.count > 0 else { throw ShimDecodeError.missingOutput(name) }
-    return arr[0].intValue
+    return arr[0]
 }
 
 /// Recurrent prediction-network state carried across tokens and across 15 s windows.
@@ -170,7 +169,7 @@ private func encodeWindow(
     handle: CoreMlParakeetHandle,
     samples: UnsafePointer<Float>,
     count: Int
-) throws -> (encoder: MLMultiArray, frames: Int, encOut: MLFeatureProvider) {
+) throws -> (encoder: MLMultiArray, frames: Int) {
     let audio = try MLMultiArray(shape: [1, NSNumber(value: kWindowSamples)], dataType: .float32)
     let dst = audio.dataPointer.assumingMemoryBound(to: Float.self)
     dst.update(from: samples, count: count)
@@ -189,11 +188,11 @@ private func encodeWindow(
         throw ShimDecodeError.missingOutput("encoder [1, D, T]")
     }
     let maxFrames = encoder.shape[2].intValue
-    let frames = min(max(try scalarInt(encOut, "encoder_length"), 0), maxFrames)
-    return (encoder, frames, encOut)
+    let frames = min(max(try scalar(encOut, "encoder_length").intValue, 0), maxFrames)
+    return (encoder, frames)
 }
 
-/// NeMo greedy TDT decode over one encoder window, continuing from `state` / `lastToken`.
+/// NeMo greedy TDT decode over one encoder window, continuing from the carried decoder `state`.
 private func decodeWindow(
     handle: CoreMlParakeetHandle,
     encoder: MLMultiArray,
@@ -223,9 +222,10 @@ private func decodeWindow(
             "encoder_step": MLFeatureValue(multiArray: encStep),
             "decoder_step": MLFeatureValue(multiArray: state.output),
         ]))
-        let token = Int32(try scalarInt(out, "token_id"))
-        let duration = max(try scalarInt(out, "duration"), 0)
-        let prob = try multiArrayOutput(out, "token_prob")[0].floatValue
+        let token = Int32(clamping: try scalar(out, "token_id").intValue)
+        // TDT duration bins are 0...4; clamp so a malformed export can't stall or overflow.
+        let duration = min(max(try scalar(out, "duration").intValue, 0), 4)
+        let prob = try scalar(out, "token_prob").floatValue
 
         if token == handle.blankId {
             frame += max(duration, 1)
@@ -258,64 +258,6 @@ private func decodeWindow(
     return entries
 }
 
-private func isLengthKey(_ key: String) -> Bool {
-    let lower = key.lowercased()
-    return lower.contains("length") || lower.hasSuffix("_len") || lower == "len"
-}
-
-private func mapProviderForModel(
-    source: MLFeatureProvider,
-    targetModel: MLModel
-) throws -> MLFeatureProvider {
-    let targetInputs = targetModel.modelDescription.inputDescriptionsByName
-    if targetInputs.isEmpty {
-        return source
-    }
-
-    let sourceNames = source.featureNames.sorted()
-    var mapped: [String: MLFeatureValue] = [:]
-
-    // 1. Exact feature-name matches take priority.
-    for inputName in targetInputs.keys.sorted() {
-        if let val = source.featureValue(for: inputName) {
-            mapped[inputName] = val
-        }
-    }
-
-    // 2. Role-based fallback mapping for remaining unmatched inputs (length vs tensor payload).
-    let unmatchedInputs = targetInputs.keys.sorted().filter { mapped[$0] == nil }
-    if !unmatchedInputs.isEmpty {
-        let unusedSources = sourceNames.filter { srcName in
-            !mapped.keys.contains(srcName)
-        }
-        let unusedLengthSources = unusedSources.filter { isLengthKey($0) }
-        let unusedDataSources = unusedSources.filter { !isLengthKey($0) }
-
-        var lenIdx = 0
-        var dataIdx = 0
-        for inputName in unmatchedInputs {
-            if isLengthKey(inputName) {
-                if lenIdx < unusedLengthSources.count,
-                    let val = source.featureValue(for: unusedLengthSources[lenIdx])
-                {
-                    mapped[inputName] = val
-                    lenIdx += 1
-                }
-            } else if dataIdx < unusedDataSources.count,
-                let val = source.featureValue(for: unusedDataSources[dataIdx])
-            {
-                mapped[inputName] = val
-                dataIdx += 1
-            }
-        }
-    }
-
-    if mapped.isEmpty {
-        return source
-    }
-    return try MLDictionaryFeatureProvider(dictionary: mapped)
-}
-
 private func readFloatValue(_ array: MLMultiArray, linearIndex: Int) -> Float {
     switch array.dataType {
     case .float32:
@@ -324,165 +266,12 @@ private func readFloatValue(_ array: MLMultiArray, linearIndex: Int) -> Float {
     case .double:
         let ptr = array.dataPointer.assumingMemoryBound(to: Double.self)
         return Float(ptr[linearIndex])
-    case .int32:
-        let ptr = array.dataPointer.assumingMemoryBound(to: Int32.self)
+    case .float16:
+        let ptr = array.dataPointer.assumingMemoryBound(to: Float16.self)
         return Float(ptr[linearIndex])
     default:
-        return array[linearIndex].floatValue
-    }
-}
-
-private func argmaxWithSoftmaxConfidence(
-    _ array: MLMultiArray,
-    start: Int,
-    count: Int
-) -> (index: Int, probability: Float) {
-    guard count > 0, start >= 0, start + count <= array.count else {
-        return (0, 0.0)
-    }
-    var bestIdx = 0
-    var bestVal = -Float.infinity
-    for offset in 0..<count {
-        let val = readFloatValue(array, linearIndex: start + offset)
-        if val > bestVal {
-            bestVal = val
-            bestIdx = offset
-        }
-    }
-    if !bestVal.isFinite {
-        return (bestIdx, 0.0)
-    }
-    var sumExp: Double = 0.0
-    for offset in 0..<count {
-        let val = readFloatValue(array, linearIndex: start + offset)
-        if val.isFinite {
-            sumExp += exp(Double(val - bestVal))
-        }
-    }
-    let prob: Float = sumExp > 0.0 ? Float(1.0 / sumExp) : 0.0
-    return (bestIdx, min(max(prob, 0.0), 1.0))
-}
-
-private func decodeFrameLogitsGreedy(
-    logits: MLMultiArray,
-    outCapacity: Int
-) throws -> [DecodedTokenEntry] {
-    let shape = logits.shape.map { $0.intValue }
-    let frames: Int
-    let vocabSize: Int
-    if shape.count == 3, shape[0] == 1 {
-        frames = shape[1]
-        vocabSize = shape[2]
-    } else if shape.count == 2 {
-        frames = shape[0]
-        vocabSize = shape[1]
-    } else {
-        return []
-    }
-    guard frames > 0, vocabSize > 1 else { return [] }
-    let blankId = vocabSize - 1
-    var entries: [DecodedTokenEntry] = []
-    var prevToken = -1
-
-    for t in 0..<frames {
-        let pick = argmaxWithSoftmaxConfidence(logits, start: t * vocabSize, count: vocabSize)
-        if pick.index == blankId || pick.index == prevToken {
-            prevToken = pick.index
-            continue
-        }
-        if entries.count >= outCapacity {
-            throw ShimDecodeError.bufferTooSmall
-        }
-        entries.append(
-            DecodedTokenEntry(
-                tokenId: Int32(pick.index),
-                durationSteps: 1,
-                confidence: pick.probability,
-                frameIndex: t
-            )
-        )
-        prevToken = pick.index
-    }
-    return entries
-}
-
-private func applyOptionalCtcSpotter(
-    ctcSpotter: MLModel,
-    encOut: MLFeatureProvider,
-    entries: inout [DecodedTokenEntry],
-    outCapacity: Int
-) throws {
-    let ctcProvider = try mapProviderForModel(source: encOut, targetModel: ctcSpotter)
-    let ctcOut = try ctcSpotter.prediction(from: ctcProvider)
-
-    // If TDT produced tokens, fuse per-token CTC confidence boosts when available.
-    if !entries.isEmpty {
-        if let ctcConf = ctcOut.featureValue(for: "confidences")?.multiArrayValue {
-            for idx in 0..<min(entries.count, ctcConf.count) {
-                let boosted = min(max(ctcConf[idx].floatValue, 0.0), 1.0)
-                if boosted > entries[idx].confidence {
-                    entries[idx].confidence = boosted
-                }
-            }
-            return
-        }
-        if let ctcLogits = (ctcOut.featureValue(for: "ctc_logits")
-            ?? ctcOut.featureValue(for: "logits"))?.multiArrayValue
-        {
-            let shape = ctcLogits.shape.map { $0.intValue }
-            let frames: Int
-            let vocabSize: Int
-            if shape.count == 3, shape[0] == 1 {
-                frames = shape[1]
-                vocabSize = shape[2]
-            } else if shape.count == 2 {
-                frames = shape[0]
-                vocabSize = shape[1]
-            } else {
-                return
-            }
-            guard frames > 0, vocabSize > 0 else { return }
-            for idx in 0..<entries.count {
-                let tok = Int(entries[idx].tokenId)
-                let frame = min(max(entries[idx].frameIndex, 0), frames - 1)
-                if tok >= 0 && tok < vocabSize {
-                    let rowStart = frame * vocabSize
-                    let peak = argmaxWithSoftmaxConfidence(ctcLogits, start: rowStart, count: vocabSize)
-                    if peak.index == tok && peak.probability > entries[idx].confidence {
-                        entries[idx].confidence = peak.probability
-                    }
-                }
-            }
-        }
-        return
-    }
-
-    // If TDT emitted zero tokens, allow CTC spotter fallback tokens when present.
-    if let ctcTokens = ctcOut.featureValue(for: "tokens")?.multiArrayValue {
-        let count = ctcTokens.count
-        if count > outCapacity {
-            throw ShimDecodeError.bufferTooSmall
-        }
-        let confArray = ctcOut.featureValue(for: "confidences")?.multiArrayValue
-        for idx in 0..<count {
-            let conf: Float = if let confArray, idx < confArray.count {
-                min(max(confArray[idx].floatValue, 0.0), 1.0)
-            } else {
-                1.0
-            }
-            entries.append(
-                DecodedTokenEntry(
-                    tokenId: ctcTokens[idx].int32Value,
-                    durationSteps: 1,
-                    confidence: conf,
-                    frameIndex: idx
-                )
-            )
-        }
-    } else if let ctcLogits = (ctcOut.featureValue(for: "ctc_logits")
-        ?? ctcOut.featureValue(for: "logits"))?.multiArrayValue
-    {
-        entries = try decodeFrameLogitsGreedy(logits: ctcLogits, outCapacity: outCapacity)
+        // Unreachable for the pinned export (f32 encoder); never index a strided offset logically.
+        return 0
     }
 }
 
@@ -499,7 +288,6 @@ public func owo_coreml_parakeet_open(
     encoderPath: UnsafePointer<CChar>?,
     decoderPath: UnsafePointer<CChar>?,
     jointPath: UnsafePointer<CChar>?,
-    ctcSpotterPath: UnsafePointer<CChar>?,
     blankId: Int32,
     computeUnits: Int32,
     fastPrediction: UInt8,
@@ -526,15 +314,11 @@ public func owo_coreml_parakeet_open(
 
     let config = makeAneConfiguration(fastPrediction: fastPrediction != 0)
     do {
-        let ctcModel: MLModel? = try ctcSpotterPath.map {
-            try loadPrecompiledModel(at: String(cString: $0), config: config)
-        }
         let handle = CoreMlParakeetHandle(
             preprocessor: try loadPrecompiledModel(at: String(cString: preprocessorPath), config: config),
             encoder: try loadPrecompiledModel(at: String(cString: encoderPath), config: config),
             decoder: try loadPrecompiledModel(at: String(cString: decoderPath), config: config),
             joint: try loadPrecompiledModel(at: String(cString: jointPath), config: config),
-            ctcSpotter: ctcModel,
             blankId: blankId
         )
         return Unmanaged.passRetained(handle).toOpaque()
@@ -594,32 +378,23 @@ public func owo_coreml_parakeet_transcribe(
         var state = try stepDecoder(handle.decoder, token: handle.blankId, h: zeroH, c: zeroC)
 
         var entries: [DecodedTokenEntry] = []
-        var frameOffset = 0
         var windowStart = 0
         while windowStart < sampleCount {
             let count = windowLength(samplesPtr + windowStart, available: sampleCount - windowStart)
             let window = try encodeWindow(handle: handle, samples: samplesPtr + windowStart, count: count)
-            var windowEntries = try decodeWindow(
+            let windowEntries = try decodeWindow(
                 handle: handle,
                 encoder: window.encoder,
                 frames: window.frames,
                 state: &state,
                 remainingCapacity: outCapacity - entries.count
             )
-            if let ctcSpotter = handle.ctcSpotter {
-                try applyOptionalCtcSpotter(
-                    ctcSpotter: ctcSpotter,
-                    encOut: window.encOut,
-                    entries: &windowEntries,
-                    outCapacity: outCapacity - entries.count
-                )
-            }
             entries += windowEntries.map { entry in
                 var shifted = entry
-                shifted.frameIndex += frameOffset
+                // Offset from the sample position: encoder_length rounds up, so summing it drifts.
+                shifted.frameIndex += windowStart / kSamplesPerEncoderFrame
                 return shifted
             }
-            frameOffset += window.frames
             windowStart += count
         }
 
