@@ -249,7 +249,7 @@ impl DspWorker {
         if report.vad_decisions.is_empty() {
             let meter_frame =
                 self.meter_analyzer
-                    .analyze(out_16k, self.last_host_time, self.last_speech);
+                    .analyze_partial(out_16k, self.last_host_time, self.last_speech);
             if self.meter_producer.publish(meter_frame) {
                 report.meter_frames_published += 1;
             }

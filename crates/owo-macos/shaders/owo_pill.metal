@@ -110,7 +110,7 @@ fragment float4 owo_pill_fragment(
         } else {
             // Listening / MeetingRecording: live 8-band voice envelope + subtle idle breath.
             float idle_micro = 0.020f * (0.5f + 0.5f * sin(u.time_sec * 3.0f + fi * 0.85f));
-            float reactive = max(b, u.rms * 0.55f) * (0.68f + 0.32f * arch);
+            float reactive = max(b, u.rms * 0.3f) * (0.68f + 0.32f * arch);
             h = clamp(0.042f + idle_micro + reactive * 0.29f, 0.032f, 0.34f);
         }
 
