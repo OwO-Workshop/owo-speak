@@ -18,9 +18,13 @@
 import CoreML
 import Foundation
 
+/// FFI status: success; output buffers hold `outLen` tokens.
 private let kStatusOk: Int32 = 0
+/// FFI status: a null pointer, empty audio or zero capacity was passed.
 private let kStatusInvalidArg: Int32 = -1
+/// FFI status: CoreML threw, or a model output was missing; the message is in `errBuf`.
 private let kStatusInferenceFailed: Int32 = -2
+/// FFI status: more tokens decoded than the caller's output capacity.
 private let kStatusBufferTooSmall: Int32 = -3
 
 /// Samples per encoder window (15 s at 16 kHz); the encoder input shape is fixed to this length.
@@ -34,14 +38,22 @@ private let kSamplesPerEncoderFrame: Int = 1_280
 /// NeMo greedy TDT `max_symbols` per encoder frame before forcing a frame advance.
 private let kMaxSymbolsPerEncoderStep: Int = 10
 
+/// Loaded Parakeet model set behind the opaque FFI handle; retained by `open`, released by `close`.
 private final class CoreMlParakeetHandle {
+    /// Waveform -> log-mel features.
     let preprocessor: MLModel
+    /// Log-mel -> encoder frames, one 15 s window per call.
     let encoder: MLModel
+    /// LSTM prediction network; its state is passed in and out explicitly.
     let decoder: MLModel
+    /// Joint network returning the arg-maxed token, its probability and duration bin.
     let joint: MLModel
+    /// Blank token ID (= vocabulary size), never emitted.
     let blankId: Int32
+    /// Serializes transcriptions so two callers never interleave predictions on one handle.
     let lock = NSLock()
 
+    /// Wraps already-loaded models; performs no I/O.
     init(
         preprocessor: MLModel,
         encoder: MLModel,
@@ -57,18 +69,28 @@ private final class CoreMlParakeetHandle {
     }
 }
 
+/// One emitted non-blank token, copied out to the caller's parallel output buffers.
 private struct DecodedTokenEntry {
+    /// Vocabulary token ID (`< blankId`).
     var tokenId: Int32
+    /// Duration bin (0...4 frames) the joint predicted after this token.
     var durationSteps: Int32
+    /// Joint softmax probability of the token, clamped to 0...1.
     var confidence: Float
+    /// Encoder frame where the token was emitted; window-local until shifted to segment time.
     var frameIndex: Int
 }
 
+/// Decode failures mapped to FFI status codes.
 private enum ShimDecodeError: Error {
+    /// Decoded tokens would exceed the caller's output capacity.
     case bufferTooSmall
+    /// A model output feature was absent or empty (names the feature).
     case missingOutput(String)
 }
 
+/// Copies `message` as a NUL-terminated UTF-8 string into `buffer`, truncating to
+/// `capacity - 1` bytes; does nothing for a null buffer or capacity below 2.
 private func writeErrorMessage(
     _ message: String,
     buffer: UnsafeMutablePointer<UInt8>?,
@@ -82,6 +104,8 @@ private func writeErrorMessage(
     buffer[bytes.count] = 0
 }
 
+/// Builds the CPU + Neural Engine configuration (never GPU), with `.fastPrediction`
+/// specialization when `fastPrediction` is set and the OS supports hints.
 private func makeAneConfiguration(fastPrediction: Bool) -> MLModelConfiguration {
     let config = MLModelConfiguration()
     config.computeUnits = .cpuAndNeuralEngine
@@ -96,17 +120,20 @@ private func makeAneConfiguration(fastPrediction: Bool) -> MLModelConfiguration 
     return config
 }
 
+/// Loads a compiled `.mlmodelc` directory; throws CoreML's load error.
 private func loadPrecompiledModel(at path: String, config: MLModelConfiguration) throws -> MLModel {
     let url = URL(fileURLWithPath: path, isDirectory: true)
     return try MLModel(contentsOf: url, configuration: config)
 }
 
+/// Allocates an int32 tensor of `shape` with every element set to `value`.
 private func int32Tensor(_ shape: [NSNumber], value: Int32) throws -> MLMultiArray {
     let arr = try MLMultiArray(shape: shape, dataType: .int32)
     arr.dataPointer.assumingMemoryBound(to: Int32.self).update(repeating: value, count: arr.count)
     return arr
 }
 
+/// Returns output feature `name` as a multi-array, or throws `missingOutput(name)`.
 private func multiArrayOutput(_ provider: MLFeatureProvider, _ name: String) throws -> MLMultiArray {
     guard let arr = provider.featureValue(for: name)?.multiArrayValue else {
         throw ShimDecodeError.missingOutput(name)
@@ -114,6 +141,7 @@ private func multiArrayOutput(_ provider: MLFeatureProvider, _ name: String) thr
     return arr
 }
 
+/// Returns element 0 of output `name`, or throws `missingOutput(name)` if absent or empty.
 private func scalar(_ provider: MLFeatureProvider, _ name: String) throws -> NSNumber {
     let arr = try multiArrayOutput(provider, name)
     guard arr.count > 0 else { throw ShimDecodeError.missingOutput(name) }
@@ -122,8 +150,11 @@ private func scalar(_ provider: MLFeatureProvider, _ name: String) throws -> NSN
 
 /// Recurrent prediction-network state carried across tokens and across 15 s windows.
 private struct DecoderState {
+    /// LSTM hidden state `[2, 1, 640]`.
     var h: MLMultiArray
+    /// LSTM cell state `[2, 1, 640]`.
     var c: MLMultiArray
+    /// Prediction-network output `[1, 640, 1]` for the last emitted token, fed to the joint.
     var output: MLMultiArray
 }
 
@@ -165,6 +196,9 @@ private func windowLength(_ samples: UnsafePointer<Float>, available: Int) -> In
 }
 
 /// Runs preprocessor + encoder over one zero-padded 15 s window of `count` real samples.
+///
+/// Returns the encoder output `[1, D, T]` and its valid frame count (`encoder_length`, capped
+/// at `T`). Throws on a CoreML error or a missing/misshaped output.
 private func encodeWindow(
     handle: CoreMlParakeetHandle,
     samples: UnsafePointer<Float>,
@@ -193,6 +227,9 @@ private func encodeWindow(
 }
 
 /// NeMo greedy TDT decode over one encoder window, continuing from the carried decoder `state`.
+///
+/// Returns non-blank tokens with window-local frame indices and leaves `state` after the last
+/// one. Throws `bufferTooSmall` past `remainingCapacity`, or on a CoreML/output error.
 private func decodeWindow(
     handle: CoreMlParakeetHandle,
     encoder: MLMultiArray,
@@ -258,6 +295,8 @@ private func decodeWindow(
     return entries
 }
 
+/// Reads the element at memory offset `linearIndex` (already stride-adjusted) as `Float`;
+/// returns 0 for element types the pinned export never produces.
 private func readFloatValue(_ array: MLMultiArray, linearIndex: Int) -> Float {
     switch array.dataType {
     case .float32:
@@ -282,6 +321,9 @@ public func owo_coreml_compute_units_cpu_and_ane() -> Int32 {
 }
 
 /// Opens the four precompiled Parakeet TDT `.mlmodelc` bundles configured for `cpuAndNeuralEngine`.
+///
+/// Returns a retained handle for `owo_coreml_parakeet_close`, or nil with a message in `errBuf`
+/// when `computeUnits` isn't `cpuAndNeuralEngine`, a path is null, `blankId <= 0`, or a load fails.
 @_cdecl("owo_coreml_parakeet_open")
 public func owo_coreml_parakeet_open(
     preprocessorPath: UnsafePointer<CChar>?,
@@ -333,6 +375,11 @@ public func owo_coreml_parakeet_open(
 }
 
 /// Runs a serialized CoreML ANE Parakeet TDT inference pass over validated 16 kHz mono PCM.
+///
+/// Writes up to `outCapacity` tokens (ID, start frame from segment start, duration bin,
+/// probability) into the parallel output buffers and their count into `outLen`. Returns
+/// `kStatusOk`, or `kStatusInvalidArg` / `kStatusBufferTooSmall` / `kStatusInferenceFailed`
+/// with a message in `errBuf`.
 ///
 /// Audio longer than one 15 s encoder window is split into consecutive windows; the decoder
 /// state and frame offset carry across windows so the transcript stays one token stream.

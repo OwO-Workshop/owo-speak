@@ -344,11 +344,17 @@ pub fn decode_tdt_tokens(
     hotwords: Option<&HotwordHints>,
     audio_duration_ms: u64,
 ) -> AsrResult<Vec<AsrSegment>> {
+    /// One word being assembled from its SentencePiece pieces.
     struct WordAcc {
+        /// Word text so far, boundary markers stripped.
         text: Zeroizing<String>,
+        /// Start of the word's first piece.
         start_ms: u64,
+        /// End of the word's latest piece.
         end_ms: u64,
+        /// Sum of piece confidences, averaged by `token_count` at the end.
         conf_sum: f32,
+        /// Pieces merged into this word.
         token_count: usize,
     }
 
@@ -443,6 +449,8 @@ pub fn decode_tdt_tokens(
     Ok(vec![segment])
 }
 
+/// Returns the hotword's canonical term when `word` matches a term or alias
+/// (ASCII case-insensitive), else `word` unchanged.
 fn apply_hotword_canonicalization(word: &str, hotwords: Option<&HotwordHints>) -> String {
     let Some(hints) = hotwords else {
         return word.to_owned();
@@ -468,7 +476,9 @@ pub fn coreml_sdk_cpu_and_ane_raw() -> i32 {
 
 /// Live Swift FFI runtime wrapping the four public `CoreML.framework` `MLModel`s.
 struct SwiftCoreMlRuntime {
+    /// Retained `CoreMlParakeetHandle` from `owo_coreml_parakeet_open`; released once in `Drop`.
     handle: *mut c_void,
+    /// Compute units the models were loaded with (always CPU + Neural Engine).
     compute_units: CoreMlComputeUnits,
 }
 
@@ -478,6 +488,10 @@ struct SwiftCoreMlRuntime {
 unsafe impl Send for SwiftCoreMlRuntime {}
 
 impl SwiftCoreMlRuntime {
+    /// Loads the four validated bundles through the Swift shim with `blank_id` = vocab size.
+    ///
+    /// Fails with `InvalidModelPath` for a path holding NUL, `InvalidConfig` when `blank_id`
+    /// exceeds `i32`, or `InferenceFailed` carrying the shim's load error.
     fn open(
         bundles: &ValidatedParakeetBundles,
         blank_id: usize,
@@ -592,12 +606,15 @@ impl CoreMlRuntime for SwiftCoreMlRuntime {
     }
 }
 
+/// Converts a canonical bundle path for FFI; fails with `InvalidModelPath` on an interior NUL.
 fn path_to_cstring(path: &Path) -> AsrResult<CString> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| AsrError::InvalidModelPath {
         reason: "canonical model path contains interior NUL byte".to_owned(),
     })
 }
 
+/// Reads the shim's NUL-terminated error message (lossy UTF-8, trimmed), with a fallback
+/// when it is empty.
 fn read_c_err_buf(buf: &[u8]) -> String {
     let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     let msg = String::from_utf8_lossy(&buf[..nul_pos]).trim().to_owned();
@@ -611,8 +628,10 @@ fn read_c_err_buf(buf: &[u8]) -> String {
 // SAFETY: Signatures match the `@_cdecl` entry points compiled in `swift/coreml_ane_shim.swift`
 // and statically linked by `build.rs` when feature `coreml-ane` is enabled.
 unsafe extern "C" {
+    /// Apple SDK raw value of `MLComputeUnits.cpuAndNeuralEngine`.
     fn owo_coreml_compute_units_cpu_and_ane() -> i32;
 
+    /// Loads the four models; returns a retained handle, or null with a message in `err_buf`.
     fn owo_coreml_parakeet_open(
         preprocessor_path: *const c_char,
         encoder_path: *const c_char,
@@ -625,6 +644,8 @@ unsafe extern "C" {
         err_buf_len: usize,
     ) -> *mut c_void;
 
+    /// Transcribes `sample_count` samples into the parallel output buffers; returns 0 or a
+    /// negative status with a message in `err_buf`.
     fn owo_coreml_parakeet_transcribe(
         raw_handle: *mut c_void,
         samples_ptr: *const c_float,
@@ -639,5 +660,6 @@ unsafe extern "C" {
         err_buf_len: usize,
     ) -> i32;
 
+    /// Releases a handle from `owo_coreml_parakeet_open`; must be called exactly once.
     fn owo_coreml_parakeet_close(raw_handle: *mut c_void);
 }
