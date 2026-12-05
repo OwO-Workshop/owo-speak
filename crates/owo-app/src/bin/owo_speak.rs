@@ -38,15 +38,17 @@ fn main() -> ExitCode {
     match dispatch_command(cmd, &mut env) {
         Ok(output) => write_stdout(&output, ExitCode::SUCCESS),
         Err(err) => {
-            if let AppError::EvalGateFailed {
+            let status = if let AppError::EvalGateFailed {
                 report_json: Some(json),
                 ..
             } = &err
             {
-                write_stdout(json, ExitCode::FAILURE);
-            }
+                write_stdout(json, ExitCode::FAILURE)
+            } else {
+                ExitCode::FAILURE
+            };
             eprintln!("error: {err}");
-            ExitCode::FAILURE
+            status
         }
     }
 }
