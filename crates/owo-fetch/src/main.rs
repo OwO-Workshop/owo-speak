@@ -19,10 +19,11 @@ fn run() -> FetchResult<()> {
 
     let output = execute_command(command, &manifest, &env, &transport)?;
     for warning in &output.warnings {
-        writeln!(io::stderr(), "{warning}").map_err(|source| owo_fetch::FetchError::Io {
-            context: "write CLI warning to stderr",
-            source,
-        })?;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the install already succeeded; a lost warning must not turn it into a failure"
+        )]
+        let _ = writeln!(io::stderr(), "{warning}");
     }
     io::stdout()
         .write_all(output.stdout.as_bytes())
