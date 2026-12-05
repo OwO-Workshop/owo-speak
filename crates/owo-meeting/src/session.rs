@@ -89,6 +89,8 @@ pub struct MeetingStats {
     pub segments_committed: usize,
     /// Total incremental encrypted `owo-store` writes performed during the session.
     pub incremental_store_writes: usize,
+    /// Total `Ch1` samples the tap dropped because this session fell behind its ring.
+    pub ch1_dropped_samples: u64,
 }
 
 /// Per-channel streaming 16 kHz VAD segmenter backed strictly by RAM-only [`Zeroizing`] buffers
@@ -542,6 +544,7 @@ where
 
         // `Ch1` drains first so its reference is queued before the `Ch0` frames it must gate.
         let mut ch1_safe_wm_ht = None;
+        self.stats.ch1_dropped_samples = self.tap.dropped_samples();
         if let Some((n_ch1, ch1_ht)) = self.tap.drain_chunk(&mut self.drain_scratch)? {
             self.clock.observe_origin(ch1_ht)?;
             if self.record.segments.is_empty() {

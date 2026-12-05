@@ -22,7 +22,7 @@ use owo_audio::{EnergySpectralVad, HostTimeBase, TransportType};
 use owo_core::{InMemoryKeyProvider, PRIVATE_DIR_MODE, SessionMode, SpeakerLabel};
 use owo_meeting::{
     AUDIO_CAPTURE_PERMISSION_SETTINGS_PATH, FixtureAudioChunk, FixtureMicSource, FixtureTapSource,
-    MeetingConfig, MeetingEvent, MeetingSession, PermissionMonitorConfig,
+    MeetingConfig, MeetingEvent, MeetingSession, PermissionMonitorConfig, ShmemAudioRing,
 };
 use owo_store::{INDEX_FILENAME, TranscriptStore};
 
@@ -435,6 +435,33 @@ fn end_to_end_builtin_speaker_bleed_suppresses_delayed_ch1_leakage_into_ch0()
         "pure built-in speaker bleed must NEVER produce ghost Me segments"
     );
 
+    Ok(())
+}
+
+#[test]
+fn tap_ring_overflow_surfaces_as_ch1_dropped_samples_in_meeting_stats()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new("tap-dropped")?;
+    let store = TranscriptStore::open(dir.path(), InMemoryKeyProvider::new())?;
+
+    let tap = ShmemAudioRing::new(1_024, 16_000, TransportType::BuiltIn)?;
+    assert_eq!(tap.push_chunk(&[0.0_f32; 1_500], 1_000_000_000), 1_024);
+    let mic = FixtureMicSource::new(16_000, Vec::new());
+
+    let mut session = MeetingSession::start(
+        MeetingConfig::new("meeting-dropped-001"),
+        mic,
+        tap,
+        Box::new(EnergySpectralVad::new()),
+        Box::new(EnergySpectralVad::new()),
+        ScriptedSingleAsr::new([]),
+        store,
+        HostTimeBase::NANOS_1TO1,
+    )?;
+    let _ = session.step()?;
+    assert_eq!(session.stats().ch1_dropped_samples, 476);
+
+    let _ = session.stop()?;
     Ok(())
 }
 

@@ -387,6 +387,8 @@ pub enum WorkerEvent {
     MeetingStopped {
         /// Saved encrypted record ID.
         record_id: String,
+        /// `Ch1` samples the tap ring dropped because the worker fell behind; `0` when none.
+        dropped_samples: u64,
     },
     /// Meeting Mode failed to start or run.
     MeetingFailed {
@@ -443,6 +445,8 @@ pub struct LiveDesktopCoordinator {
     paths: MenuBarPaths,
     /// Whether the `CGEventTap` is armed.
     tap_armed: bool,
+    /// Whether the last arming left no hotkey at all (tap unarmed and Carbon `Cmd+O` failed).
+    hotkey_unarmed: bool,
     /// Monotonic ns of the last tap re-arm attempt, to rate-limit retries.
     last_tap_retry_ns: u64,
     /// Monotonic ns when the running meeting started; `None` when no meeting runs.
@@ -491,6 +495,7 @@ impl LiveDesktopCoordinator {
             feed: TranscriptFeedModel::with_trigger(status_line, config.hotkey.trigger),
             paths,
             tap_armed,
+            hotkey_unarmed: false,
             last_tap_retry_ns: 0,
             meeting_started_ns: None,
             last_transcript_id: None,
@@ -577,6 +582,9 @@ impl LiveDesktopCoordinator {
         cmd_o_fallback: bool,
     ) -> AppResult<()> {
         self.desired_trigger = desired;
+        self.hotkey_unarmed = !tap_armed
+            && !cmd_o_fallback
+            && matches!(desired, TriggerKey::Fn | TriggerKey::CommandO);
         let active = if desired == TriggerKey::Fn && !tap_armed && cmd_o_fallback {
             TriggerKey::CommandO
         } else {
@@ -588,14 +596,21 @@ impl LiveDesktopCoordinator {
         Ok(())
     }
 
-    /// Sets the menu notice when the active trigger differs from the desired one (Accessibility
-    /// not granted), and clears it otherwise.
+    /// Sets the menu notice when no hotkey is armed or the active trigger differs from the
+    /// desired one (Accessibility not granted), and clears it otherwise.
     fn refresh_trigger_notice(&mut self) {
         self.menu_state.notice = self.trigger_notice();
     }
 
-    /// The Accessibility fallback notice, when the active trigger differs from the desired one.
+    /// The "No hotkey armed" notice, or the Accessibility fallback notice when the active
+    /// trigger differs from the desired one.
     fn trigger_notice(&self) -> Option<String> {
+        if self.hotkey_unarmed {
+            return Some(format!(
+                "No hotkey armed: Cmd+O registration failed and {} needs Accessibility",
+                trigger_display_label(self.desired_trigger)
+            ));
+        }
         let active = self.hotkey_sm.config().trigger;
         (active != self.desired_trigger).then(|| {
             format!(
@@ -692,6 +707,10 @@ impl LiveDesktopCoordinator {
             self.tap_armed != armed || self.menu_state.permissions.accessibility != status;
         self.tap_armed = armed;
         self.menu_state.permissions.accessibility = status;
+        if armed && self.hotkey_unarmed {
+            self.hotkey_unarmed = false;
+            self.refresh_trigger_notice();
+        }
         if changed {
             self.refresh_feed_status();
         }
@@ -977,11 +996,19 @@ impl LiveDesktopCoordinator {
                     AudioCaptureTccStatus::SilentZeroDetected;
                 out.push(DesktopCommand::SyncUi);
             }
-            WorkerEvent::MeetingStopped { record_id } => {
+            WorkerEvent::MeetingStopped {
+                record_id,
+                dropped_samples,
+            } => {
                 self.menu_state.meeting.active = false;
                 self.meeting_started_ns = None;
                 self.last_transcript_id = Some(record_id);
                 self.menu_state.has_last_transcript = true;
+                if dropped_samples > 0 {
+                    self.show_last_error(&format!(
+                        "meeting audio dropped {dropped_samples} samples; the transcript may have gaps"
+                    ));
+                }
                 let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
                 out.push(DesktopCommand::SyncUi);
             }
@@ -3054,9 +3081,18 @@ fn run_pipeline_worker_loop(
                         let record_id = active_meeting_id.take().unwrap_or_default();
                         match session.stop() {
                             Ok(_) => {
+                                let dropped_samples = session.stats().ch1_dropped_samples;
+                                if dropped_samples > 0 {
+                                    eprintln!(
+                                        "owo-ui: meeting tap dropped {dropped_samples} samples"
+                                    );
+                                }
                                 send_while_running(
                                     &event_tx,
-                                    WorkerEvent::MeetingStopped { record_id },
+                                    WorkerEvent::MeetingStopped {
+                                        record_id,
+                                        dropped_samples,
+                                    },
                                 );
                             }
                             Err(err) => {
@@ -4530,7 +4566,7 @@ define_class!(
                             },
                         );
                     }
-                    WorkerEvent::MeetingStopped { record_id } => {
+                    WorkerEvent::MeetingStopped { record_id, .. } => {
                         state.control_socket_helper.send_event(
                             ControlEvent::MeetingStateChanged {
                                 timestamp_unix_ms: now_unix_ms(),

@@ -831,13 +831,10 @@ impl CarbonHotKeyHandle {
                 &mut handler_ref,
             )
         };
-        if install_status != 0 {
+        if let Err(err) = carbon_status("InstallEventHandler", install_status) {
             // SAFETY: Handler installation failed so HIToolbox holds no reference to `ctx_ptr`.
             unsafe { drop(Box::from_raw(ctx_ptr)) };
-            return Err(MacOsError::PlatformApi {
-                api: "InstallEventHandler",
-                reason: format!("OSStatus {install_status}"),
-            });
+            return Err(err);
         }
 
         let hotkey_id = EventHotKeyID {
@@ -855,19 +852,16 @@ impl CarbonHotKeyHandle {
                 &mut hotkey_ref,
             )
         };
-        if reg_status != 0 {
+        if let Err(err) = carbon_status("RegisterEventHotKey", reg_status) {
             // SAFETY: `handler_ref` came from the successful `InstallEventHandler` above; removing
             // it first means HIToolbox holds no reference to `ctx_ptr` when it is freed.
             unsafe {
                 if !handler_ref.is_null() {
-                    let _ = RemoveEventHandler(handler_ref);
+                    log_carbon_status("RemoveEventHandler", RemoveEventHandler(handler_ref));
                 }
                 drop(Box::from_raw(ctx_ptr));
             }
-            return Err(MacOsError::PlatformApi {
-                api: "RegisterEventHotKey",
-                reason: format!("OSStatus {reg_status}"),
-            });
+            return Err(err);
         }
 
         Ok(Self {
@@ -885,18 +879,21 @@ impl CarbonHotKeyHandle {
 
     /// Unregisters the Carbon hotkey and removes its handler cleanly.
     ///
-    /// Idempotent; Carbon's status codes are ignored. Events already in the ring can still be
-    /// read.
+    /// Idempotent; a non-zero Carbon status is logged, never fatal. Events already in the ring
+    /// can still be read.
     pub fn stop(&mut self) {
         // SAFETY: Unregistering the hotkey and removing the event handler guarantees HIToolbox
         // will never invoke `carbon_hotkey_handler` again before `ctx_ptr` is reclaimed.
         unsafe {
             if !self.hotkey_ref.is_null() {
-                let _ = UnregisterEventHotKey(self.hotkey_ref);
+                log_carbon_status(
+                    "UnregisterEventHotKey",
+                    UnregisterEventHotKey(self.hotkey_ref),
+                );
                 self.hotkey_ref = ptr::null_mut();
             }
             if !self.handler_ref.is_null() {
-                let _ = RemoveEventHandler(self.handler_ref);
+                log_carbon_status("RemoveEventHandler", RemoveEventHandler(self.handler_ref));
                 self.handler_ref = ptr::null_mut();
             }
             if !self.ctx_ptr.is_null() {
@@ -904,6 +901,25 @@ impl CarbonHotKeyHandle {
                 self.ctx_ptr = ptr::null_mut();
             }
         }
+    }
+}
+
+/// Maps a Carbon `OSStatus` to `Ok` (`noErr`) or [`MacOsError::PlatformApi`] naming `api`.
+fn carbon_status(api: &'static str, status: i32) -> MacOsResult<()> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(MacOsError::PlatformApi {
+            api,
+            reason: format!("OSStatus {status}"),
+        })
+    }
+}
+
+/// Logs a non-zero Carbon teardown status; teardown has no caller to return it to.
+fn log_carbon_status(api: &'static str, status: i32) {
+    if let Err(err) = carbon_status(api, status) {
+        eprintln!("owo-macos: Carbon hotkey teardown: {err}");
     }
 }
 
@@ -917,6 +933,16 @@ impl Drop for CarbonHotKeyHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carbon_status_maps_no_err_to_ok_and_anything_else_to_platform_api_error() {
+        assert!(carbon_status("RegisterEventHotKey", 0).is_ok());
+        assert!(matches!(
+            carbon_status("RegisterEventHotKey", -9878),
+            Err(MacOsError::PlatformApi { api: "RegisterEventHotKey", reason })
+                if reason == "OSStatus -9878"
+        ));
+    }
 
     #[test]
     fn tap_health_requires_live_thread_valid_enabled_port_and_ax_trust() {
