@@ -3,7 +3,7 @@
 //! driven through `InProcessCoreTransport` so they exercise the exact wire codec.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use owo_asr::{
@@ -13,7 +13,7 @@ use owo_asr::{
 use owo_core::{AppContext, CleanupProvider, InMemoryKeyProvider, ToneProfile};
 use owo_core_xpc::{
     BackendConfig, CoreBackends, CoreEngine, CoreRequest, CoreResponse, CoreTransport,
-    InProcessCoreTransport, MAX_XPC_PCM_BYTES, Reconfigured, RemoteAsrBackend,
+    InProcessCoreTransport, MAX_XPC_PCM_BYTES, ReconfigureHook, Reconfigured, RemoteAsrBackend,
     RemoteCleanupBackend, WireCandidate, XpcCoreError, XpcCoreResult, decode_request,
     decode_response, encode_pcm_sidecar,
 };
@@ -37,20 +37,39 @@ fn temp_test_dir(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(dir)
 }
 
+fn empty_dictation() -> Result<DictationPipeline, Box<dyn std::error::Error>> {
+    Ok(DictationPipeline::new(
+        SnippetEngine::compile(Vec::new())?,
+        PhoneticIndex::build(Vec::new())?,
+        PipelineConfig::default(),
+    ))
+}
+
 fn engine_with<A: AsrBackend>(
     label: &str,
     asr: A,
 ) -> Result<TestEngine<A>, Box<dyn std::error::Error>> {
     let store = TranscriptStore::open(temp_test_dir(label)?, InMemoryKeyProvider::new())?;
-    let dictation = DictationPipeline::new(
-        SnippetEngine::compile(Vec::new())?,
-        PhoneticIndex::build(Vec::new())?,
-        PipelineConfig::default(),
-    );
     Ok(CoreEngine::new(
         asr,
         DeterministicCleanupBackend::new(),
-        dictation,
+        empty_dictation()?,
+        store,
+        false,
+    ))
+}
+
+/// The XPC's shape: backends opened by `hook` for `test_config()`, unconfigured until the
+/// first `Configure`.
+fn reconfigurable<A: AsrBackend>(
+    label: &str,
+    hook: ReconfigureHook<A, DeterministicCleanupBackend>,
+) -> Result<TestEngine<A>, Box<dyn std::error::Error>> {
+    let store = TranscriptStore::open(temp_test_dir(label)?, InMemoryKeyProvider::new())?;
+    Ok(CoreEngine::reconfigurable(
+        test_config(),
+        hook,
+        empty_dictation()?,
         store,
         false,
     ))
@@ -65,24 +84,22 @@ fn test_config() -> BackendConfig {
     }
 }
 
-/// Engine with a counting reconfigure hook that has `test_config()` applied.
+/// Reconfigurable engine whose hook counts every (re)open.
 fn reconfigurable_engine(
     label: &str,
     reopens: Arc<AtomicUsize>,
 ) -> Result<TestEngine<FixtureAsrBackend>, Box<dyn std::error::Error>> {
-    Ok(
-        engine_with(label, FixtureAsrBackend::new(Vec::new()))?.with_reconfigure(
-            test_config(),
-            Box::new(move |config: &BackendConfig| {
-                reopens.fetch_add(1, Ordering::SeqCst);
-                Reconfigured {
-                    asr: FixtureAsrBackend::new(Vec::new()).with_hotwords_support(false),
-                    llm: DeterministicCleanupBackend::new(),
-                    asr_fallback_reason: Some(format!("no parakeet for {}", config.asr_model_id)),
-                    cleanup_fallback_reason: None,
-                }
-            }),
-        ),
+    reconfigurable(
+        label,
+        Box::new(move |config: &BackendConfig| {
+            reopens.fetch_add(1, Ordering::SeqCst);
+            Reconfigured {
+                asr: FixtureAsrBackend::new(Vec::new()).with_hotwords_support(false),
+                llm: DeterministicCleanupBackend::new(),
+                asr_fallback_reason: Some(format!("no parakeet for {}", config.asr_model_id)),
+                cleanup_fallback_reason: None,
+            }
+        }),
     )
 }
 
@@ -170,23 +187,18 @@ fn error_code(resp: &CoreResponse) -> Option<&str> {
 #[test]
 fn transcribe_segment_round_trips_through_remote_asr_with_hotwords() -> TestResult {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let engine = engine_with(
+    let hook_seen = Arc::clone(&seen);
+    let engine = reconfigurable(
         "asr-roundtrip",
-        RecordingAsr {
-            seen: Arc::clone(&seen),
-        },
-    )?
-    .with_reconfigure(
-        test_config(),
-        Box::new(|_: &BackendConfig| Reconfigured {
+        Box::new(move |_: &BackendConfig| Reconfigured {
             asr: RecordingAsr {
-                seen: Arc::new(Mutex::new(Vec::new())),
+                seen: Arc::clone(&hook_seen),
             },
             llm: DeterministicCleanupBackend::new(),
             asr_fallback_reason: None,
             cleanup_fallback_reason: None,
         }),
-    );
+    )?;
     let (mut asr, backends) =
         RemoteAsrBackend::connect(InProcessCoreTransport::new(engine), test_config())?;
     assert_eq!(backends.asr_backend.as_deref(), Some("fixture-asr"));
@@ -376,41 +388,49 @@ fn rewrite_on_never_warmed_engine_warms_first() -> TestResult {
 #[test]
 fn configure_reopens_only_on_change_and_pong_reports_fallbacks() -> TestResult {
     let reopens = Arc::new(AtomicUsize::new(0));
-    let mut engine = reconfigurable_engine("configure", Arc::clone(&reopens))?
-        .with_fallback_reasons(Some("no parakeet at startup".to_owned()), None);
+    let mut engine = reconfigurable_engine("configure", Arc::clone(&reopens))?;
+    // The warm-start open at construction.
+    assert_eq!(reopens.load(Ordering::SeqCst), 1);
 
     let pong = |resp: CoreResponse| -> Result<CoreBackends, Box<dyn std::error::Error>> {
         Ok(CoreBackends::from_pong(&resp)?)
     };
     let same = pong(engine.handle_request(CoreRequest::Configure(test_config()))?)?;
-    assert_eq!(reopens.load(Ordering::SeqCst), 0);
+    assert_eq!(reopens.load(Ordering::SeqCst), 1);
     assert_eq!(
         same.asr_fallback_reason.as_deref(),
-        Some("no parakeet at startup")
+        Some("no parakeet for parakeet-tdt-0.6b-v2")
     );
-    assert!(same.asr_supports_hotwords);
+    assert!(!same.asr_supports_hotwords);
 
     let changed = BackendConfig {
-        cleanup_provider: CleanupProvider::Deterministic,
+        asr_model_id: "parakeet-tdt-0.6b-v3".to_owned(),
         ..test_config()
     };
     let after = pong(engine.handle_request(CoreRequest::Configure(changed.clone()))?)?;
-    assert_eq!(reopens.load(Ordering::SeqCst), 1);
+    assert_eq!(reopens.load(Ordering::SeqCst), 2);
     assert_eq!(
         after.asr_fallback_reason.as_deref(),
-        Some("no parakeet for parakeet-tdt-0.6b-v2")
+        Some("no parakeet for parakeet-tdt-0.6b-v3")
     );
     assert_eq!(after.cleanup_fallback_reason, None);
-    assert!(!after.asr_supports_hotwords);
 
     pong(engine.handle_request(CoreRequest::Configure(changed))?)?;
-    assert_eq!(reopens.load(Ordering::SeqCst), 1);
+    assert_eq!(reopens.load(Ordering::SeqCst), 2);
 
     let mut no_hook = engine_with("configure-nohook", FixtureAsrBackend::new(Vec::new()))?;
     let bytes = owo_core_xpc::encode_request(&CoreRequest::Configure(test_config()))?;
     let reply = decode_response(&no_hook.handle_raw_frame(&bytes))?;
     assert_eq!(error_code(&reply), Some("unsupported"));
     Ok(())
+}
+
+fn op_name(request: &CoreRequest) -> String {
+    format!("{request:?}")
+        .split(['(', ' ', '{'])
+        .next()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Wraps a real transport, fails the first non-`Configure` call with a transport error and logs
@@ -427,11 +447,7 @@ impl<T: CoreTransport> CoreTransport for FlakyTransport<T> {
         request: &CoreRequest,
         pcm: Option<&[u8]>,
     ) -> XpcCoreResult<CoreResponse> {
-        let op = format!("{request:?}")
-            .split(['(', ' ', '{'])
-            .next()
-            .unwrap_or_default()
-            .to_owned();
+        let op = op_name(request);
         if let Ok(mut ops) = self.ops.lock() {
             ops.push(op.clone());
         }
@@ -535,5 +551,88 @@ fn new_ops_reject_unknown_fields_and_redact_text_in_debug() -> TestResult {
         metrics: owo_asr::AsrMetrics::default(),
     });
     assert!(!format!("{:?}", CoreResponse::Transcript(wire)).contains(secret));
+    Ok(())
+}
+
+#[test]
+fn unconfigured_engine_rejects_ops_until_configure() -> TestResult {
+    let mut engine = reconfigurable_engine("unconfigured", Arc::new(AtomicUsize::new(0)))?;
+    let bytes = owo_core_xpc::encode_request(&CoreRequest::CleanupZeroKv)?;
+    let reply = decode_response(&engine.handle_raw_frame(&bytes))?;
+    assert_eq!(error_code(&reply), Some("not_configured"));
+    let pcm = encode_pcm_sidecar(&speech_samples(800));
+    let reply = reply_for(&mut engine, &transcribe_request(), Some(&pcm))?;
+    assert_eq!(error_code(&reply), Some("not_configured"));
+    assert!(matches!(
+        engine.handle_request(CoreRequest::Ping)?,
+        CoreResponse::Pong { .. }
+    ));
+
+    engine.handle_request(CoreRequest::Configure(test_config()))?;
+    assert!(matches!(
+        engine.handle_request(CoreRequest::CleanupZeroKv)?,
+        CoreResponse::CleanupAck { .. }
+    ));
+    Ok(())
+}
+
+/// Swaps in a fresh (unconfigured) engine before the next call, the way libxpc silently
+/// relaunches an idle-killed service; logs every op sent.
+struct RelaunchingTransport {
+    inner:
+        InProcessCoreTransport<FixtureAsrBackend, DeterministicCleanupBackend, InMemoryKeyProvider>,
+    relaunch_next: Arc<AtomicBool>,
+    ops: Arc<Mutex<Vec<String>>>,
+}
+
+impl CoreTransport for RelaunchingTransport {
+    fn call_with_pcm(
+        &mut self,
+        request: &CoreRequest,
+        pcm: Option<&[u8]>,
+    ) -> XpcCoreResult<CoreResponse> {
+        if self.relaunch_next.swap(false, Ordering::SeqCst) {
+            let fresh = reconfigurable_engine("relaunched", Arc::new(AtomicUsize::new(0)))
+                .map_err(|err| XpcCoreError::Transport {
+                    operation: "test relaunch",
+                    detail: err.to_string(),
+                })?;
+            self.inner = InProcessCoreTransport::new(fresh);
+        }
+        if let Ok(mut ops) = self.ops.lock() {
+            ops.push(op_name(request));
+        }
+        self.inner.call_with_pcm(request, pcm)
+    }
+}
+
+#[test]
+fn proxy_reconfigures_a_silently_relaunched_xpc() -> TestResult {
+    let ops = Arc::new(Mutex::new(Vec::new()));
+    let relaunch = Arc::new(AtomicBool::new(false));
+    let transport = RelaunchingTransport {
+        inner: InProcessCoreTransport::new(reconfigurable_engine(
+            "relaunch",
+            Arc::new(AtomicUsize::new(0)),
+        )?),
+        relaunch_next: Arc::clone(&relaunch),
+        ops: Arc::clone(&ops),
+    };
+    let (mut cleanup, _) = RemoteCleanupBackend::connect(transport, test_config())?;
+    cleanup.warm_static_prefix(STATIC_SYSTEM_PROMPT)?;
+    relaunch.store(true, Ordering::SeqCst);
+    cleanup.warm_static_prefix(STATIC_SYSTEM_PROMPT)?;
+
+    let ops = ops.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(
+        ops,
+        [
+            "CoreRequest::Configure",
+            "CoreRequest::CleanupWarm",
+            "CoreRequest::CleanupWarm",
+            "CoreRequest::Configure",
+            "CoreRequest::CleanupWarm",
+        ]
+    );
     Ok(())
 }

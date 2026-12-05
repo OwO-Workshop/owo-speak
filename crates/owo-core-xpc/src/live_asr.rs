@@ -18,6 +18,8 @@ pub enum LiveAsrFlavor {
     CoreMlParakeetAne,
     /// Apple on-device Speech (`DictationTranscriber` on macOS 26+ / on-device `SFSpeechRecognizer` on macOS 15+).
     AppleOnDeviceSpeech,
+    /// No usable ASR (`owo-core.xpc` unreachable, or neither backend opened inside it).
+    Unavailable,
 }
 
 impl LiveAsrFlavor {
@@ -27,6 +29,7 @@ impl LiveAsrFlavor {
         match self {
             Self::CoreMlParakeetAne => "coreml-parakeet-ane",
             Self::AppleOnDeviceSpeech => "apple-on-device-speech",
+            Self::Unavailable => "unavailable",
         }
     }
 }
@@ -295,19 +298,10 @@ pub fn probe_live_asr_backend(
     }
 }
 
-/// Resolves the best available 100% local ASR backend with zero cloud calls:
-/// 1. CoreML ANE Parakeet TDT `.mlmodelc` bundle if installed locally (flat or nested);
-/// 2. Apple on-device Speech (`DictationTranscriber` on macOS 26+ or strict on-device
-///    `SFSpeechRecognizer` with `requiresOnDeviceRecognition = true` on macOS 15+).
-pub fn open_live_asr_backend(
-    models_dir: Option<&Path>,
-) -> XpcCoreResult<(Box<dyn AsrBackend>, LiveAsrFlavor)> {
-    let (backend, flavor, _fallback_reason) = open_live_asr_backend_for_model(models_dir, None)?;
-    Ok((backend, flavor))
-}
-
-/// Resolves the best available 100% local ASR backend for `preferred_model_id`, logging and
-/// returning any CoreML ANE discovery, validation, or load error instead of swallowing it silently.
+/// Resolves the best available 100% local ASR backend for `preferred_model_id` with zero cloud
+/// calls: CoreML ANE Parakeet TDT if installed locally (flat or nested), else Apple on-device
+/// Speech. Logs and returns any CoreML ANE discovery, validation, or load error instead of
+/// swallowing it silently.
 pub fn open_live_asr_backend_for_model(
     models_dir: Option<&Path>,
     preferred_model_id: Option<&str>,

@@ -25,7 +25,7 @@ pub const MAX_XPC_PCM_BYTES: usize = MAX_SEGMENT_SAMPLES * 4;
 /// Redaction sentinel for `Debug` formatting on sensitive payloads.
 const REDACTED: &str = "[REDACTED]";
 
-/// Request sent from `owo-ui` (or CLI / in-process test harness) to `owo-core.xpc`.
+/// Request sent from `owo-ui` (or the in-process test harness) to `owo-core.xpc`.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CoreRequest {

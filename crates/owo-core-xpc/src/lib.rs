@@ -28,8 +28,7 @@ pub use engine::{
 pub use error::{XpcCoreError, XpcCoreResult};
 pub use live_asr::{
     LiveAsrBox, LiveAsrFlavor, LiveAsrProbe, approved_model_root_for,
-    discover_coreml_parakeet_config, open_live_asr_backend, open_live_asr_backend_for_model,
-    probe_live_asr_backend,
+    discover_coreml_parakeet_config, open_live_asr_backend_for_model, probe_live_asr_backend,
 };
 pub use live_backend::{
     LiveCleanupBackend, LiveCleanupResolution, default_models_dir, discover_qwen3_model_dir,

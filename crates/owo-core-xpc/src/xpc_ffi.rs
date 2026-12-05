@@ -328,7 +328,7 @@ impl XpcClientConnection {
         shmem: Option<&XpcShmemHandle>,
         pcm: Option<&[u8]>,
         max_reply_bytes: usize,
-    ) -> XpcCoreResult<Vec<u8>> {
+    ) -> XpcCoreResult<Zeroizing<Vec<u8>>> {
         if let Some(pcm) = pcm
             && pcm.len() > MAX_XPC_PCM_BYTES
         {
@@ -419,7 +419,9 @@ impl XpcClientConnection {
                         max: max_reply_bytes,
                     })
                 } else {
-                    Ok(std::slice::from_raw_parts(data_ptr, out_len).to_vec())
+                    Ok(Zeroizing::new(
+                        std::slice::from_raw_parts(data_ptr, out_len).to_vec(),
+                    ))
                 }
             }
         };
@@ -476,10 +478,10 @@ pub unsafe fn accept_authenticated_peer(
 /// Mapped `(base_ptr, byte_len)` shared-memory view obtained via `xpc_shmem_map`.
 pub type MappedShmemRegion = (NonNull<u8>, usize);
 
-/// Extracted XPC request bytes paired with an optional mapped `xpc_shmem` region and an optional
+/// Extracted XPC request bytes (zeroized on drop) paired with an optional mapped `xpc_shmem` region and an optional
 /// `owo_pcm` sidecar copy (zeroized on drop).
 pub type ExtractedEventPayload = (
-    Vec<u8>,
+    Zeroizing<Vec<u8>>,
     Option<MappedShmemRegion>,
     Option<Zeroizing<Vec<u8>>>,
 );
@@ -518,7 +520,7 @@ pub unsafe fn extract_event_payload(
         }));
     }
     // SAFETY: `data_ptr` is valid for `len` bytes for the duration of this event handler call.
-    let bytes = unsafe { std::slice::from_raw_parts(data_ptr, len).to_vec() };
+    let bytes = Zeroizing::new(unsafe { std::slice::from_raw_parts(data_ptr, len).to_vec() });
 
     let Ok(key_pcm) = CString::new(XPC_KEY_PCM) else {
         return None;

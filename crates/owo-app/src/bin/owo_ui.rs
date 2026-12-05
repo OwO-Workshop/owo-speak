@@ -53,11 +53,14 @@ fn main() -> ExitCode {
             eprintln!("usage: owo-ui --bench-dictation <16k-mono.wav> [runs]");
             return ExitCode::FAILURE;
         };
-        let runs = args
-            .get(idx + 2)
-            .and_then(|r| r.parse::<usize>().ok())
-            .unwrap_or(10)
-            .clamp(1, 100);
+        let runs = match args.get(idx + 2).map(|r| r.parse::<usize>()) {
+            None => 10,
+            Some(Ok(runs)) => runs.clamp(1, 100),
+            Some(Err(err)) => {
+                eprintln!("owo-ui --bench-dictation: invalid runs value: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
         return match bench_dictation_wav(std::path::Path::new(wav), runs) {
             Ok(report) => {
                 println!("{report}");

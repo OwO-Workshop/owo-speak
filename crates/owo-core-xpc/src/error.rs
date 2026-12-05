@@ -54,6 +54,9 @@ pub enum XpcCoreError {
         /// Operation name.
         operation: &'static str,
     },
+    /// The XPC engine has not received a `Configure` since it (re)launched.
+    #[error("owo-core.xpc is not configured yet")]
+    NotConfigured,
     /// `owo-core.xpc` answered with a typed error reply.
     #[error("owo-core.xpc error ({code}): {message}")]
     Remote {

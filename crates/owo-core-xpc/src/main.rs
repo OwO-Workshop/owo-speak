@@ -11,6 +11,8 @@ use std::ffi::c_void;
 use std::process::ExitCode;
 use std::sync::{Mutex, OnceLock};
 
+use zeroize::Zeroizing;
+
 use owo_asr::{AsrBackend, AsrError, AsrRequest, AsrResult, AsrTranscript};
 use owo_core::{CleanupProvider, KeychainKeyProvider, ModelSelection, disable_core_dumps};
 use owo_dictation::{DictationPipeline, PhoneticIndex, PipelineConfig, SnippetEngine};
@@ -133,18 +135,19 @@ fn init_engine(core_dumps_disabled: bool) -> Result<(), String> {
         cleanup_model_id: defaults.cleanup_model_id,
         lora_adapter_path: None,
     };
-    let opened = open_backends(&config);
-    let engine = CoreEngine::new(
-        opened.asr,
-        opened.llm,
+    let engine = CoreEngine::reconfigurable(
+        config,
+        Box::new(open_backends),
         dictation,
         store,
         core_dumps_disabled,
-    )
-    .with_fallback_reasons(opened.asr_fallback_reason, opened.cleanup_fallback_reason)
-    .with_reconfigure(config, Box::new(open_backends));
-    let _ = ENGINE.set(Mutex::new(engine));
-    let _ = ACTIVE_SHMEM.set(Mutex::new(None));
+    );
+    ENGINE
+        .set(Mutex::new(engine))
+        .map_err(|_| "core engine already initialized".to_owned())?;
+    ACTIVE_SHMEM
+        .set(Mutex::new(None))
+        .map_err(|_| "shared-memory slot already initialized".to_owned())?;
     Ok(())
 }
 
@@ -189,19 +192,26 @@ unsafe extern "C" fn handle_peer_event(peer: RawXpcObject, event: RawXpcObject, 
             if let Some(engine_lock) = ENGINE.get()
                 && let Ok(mut engine) = engine_lock.lock()
             {
-                engine.handle_raw_frame_with_pcm(&req_bytes, pcm.as_ref().map(|p| p.as_slice()))
+                Zeroizing::new(
+                    engine
+                        .handle_raw_frame_with_pcm(&req_bytes, pcm.as_ref().map(|p| p.as_slice())),
+                )
             } else {
-                br#"{"kind":"error","code":"unavailable","message":"core engine unavailable"}"#
-                    .to_vec()
+                Zeroizing::new(
+                    br#"{"kind":"error","code":"unavailable","message":"core engine unavailable"}"#
+                        .to_vec(),
+                )
             }
         }
-        Err(err) => encode_response(&CoreResponse::Error {
-            code: "invalid_frame".to_owned(),
-            message: err.to_string(),
-        })
-        .unwrap_or_else(|_| {
-            br#"{"kind":"error","code":"invalid_frame","message":"invalid xpc frame"}"#.to_vec()
-        }),
+        Err(err) => Zeroizing::new(
+            encode_response(&CoreResponse::Error {
+                code: "invalid_frame".to_owned(),
+                message: err.to_string(),
+            })
+            .unwrap_or_else(|_| {
+                br#"{"kind":"error","code":"invalid_frame","message":"invalid xpc frame"}"#.to_vec()
+            }),
+        ),
     };
 
     // SAFETY: `peer` and `event` are valid live XPC objects for the duration of this handler.

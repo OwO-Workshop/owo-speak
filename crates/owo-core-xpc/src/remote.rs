@@ -13,7 +13,7 @@ use owo_llm::{
 };
 use zeroize::Zeroizing;
 
-use crate::engine::CoreTransport;
+use crate::engine::{CoreTransport, NOT_CONFIGURED};
 use crate::error::{XpcCoreError, XpcCoreResult};
 use crate::protocol::{
     BackendConfig, CleanupLifecycleAction, CoreRequest, CoreResponse, WireHotword,
@@ -123,7 +123,15 @@ impl<T: CoreTransport> RemoteCore<T> {
 
     fn call(&mut self, request: &CoreRequest, pcm: Option<&[u8]>) -> XpcCoreResult<CoreResponse> {
         self.ensure_configured()?;
-        self.send(request, pcm)
+        match self.send(request, pcm) {
+            // A silently relaunched XPC starts unconfigured: configure it and retry once.
+            Err(XpcCoreError::Remote { code, .. }) if code == NOT_CONFIGURED => {
+                self.needs_configure = true;
+                self.ensure_configured()?;
+                self.send(request, pcm)
+            }
+            other => other,
+        }
     }
 }
 
@@ -138,12 +146,6 @@ impl<T: CoreTransport> RemoteAsrBackend<T> {
         let core = RemoteCore::connect(transport, config)?;
         let backends = core.backends.clone();
         Ok((Self { core }, backends))
-    }
-
-    /// Backends reported by the last `Configure`.
-    #[must_use]
-    pub fn backends(&self) -> &CoreBackends {
-        &self.core.backends
     }
 }
 
@@ -197,7 +199,8 @@ impl<T: CoreTransport> AsrBackend for RemoteAsrBackend<T> {
     }
 }
 
-/// [`CleanupBackend`] that runs cleanup inside `owo-core.xpc`.
+/// [`CleanupBackend`] that runs cleanup inside `owo-core.xpc`. Cleanup telemetry is not carried
+/// over the wire, so its `CleanupResponse::telemetry` is all zeros.
 pub struct RemoteCleanupBackend<T: CoreTransport> {
     core: RemoteCore<T>,
     system_prompt: Option<String>,
@@ -217,12 +220,6 @@ impl<T: CoreTransport> RemoteCleanupBackend<T> {
             },
             backends,
         ))
-    }
-
-    /// Backends reported by the last `Configure`.
-    #[must_use]
-    pub fn backends(&self) -> &CoreBackends {
-        &self.core.backends
     }
 
     fn ack(&mut self, request: &CoreRequest) -> LlmResult<()> {

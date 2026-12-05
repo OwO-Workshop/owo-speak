@@ -48,15 +48,14 @@ use owo_core_xpc::{
 };
 pub use owo_core_xpc::{
     LiveAsrBox, LiveAsrFlavor, LiveAsrProbe, approved_model_root_for,
-    discover_coreml_parakeet_config, open_live_asr_backend, open_live_asr_backend_for_model,
-    probe_live_asr_backend,
+    discover_coreml_parakeet_config, open_live_asr_backend_for_model, probe_live_asr_backend,
 };
 use owo_dictation::{
     AppProfile, ProfileSignalsOwned, ProgressiveClauseFormatter, UndoStrategy, VoiceCommand,
     classify_profile_with_agent, extract_dictionary_candidates, parse_voice_command,
     profiles::classify_from_context, select_undo_strategy, stitch_at_caret,
 };
-use owo_llm::{LifecycleConfig, RamState};
+use owo_llm::{LifecycleConfig, LlmError, RamState};
 use owo_macos::{
     AccessibilityStatus, AudioCaptureTccStatus, CarbonHotKeyHandle, ContextExtractError,
     ContextExtractor, ContextExtractorConfig, ContextWorker, DictationDisplayState, EditOutcome,
@@ -1851,9 +1850,14 @@ impl PersistentWorkerState {
         let vocab_stamp = VocabMtimeStamp::capture(paths);
         let dictionary_entries = load_dictionary_entries(paths, &key_provider);
         let (engine, backend_status) = build_persistent_engine(paths, &key_provider, &speak_config);
-        let cached_asr = open_remote_asr(&speak_config)
-            .ok()
-            .map(|(asr, _)| SharedAsrBackend::new(Box::new(asr)));
+        let cached_asr = match open_remote_asr(&speak_config) {
+            Ok((asr, _)) => Some(SharedAsrBackend::new(Box::new(asr))),
+            Err(reason) => {
+                // Retried at the next dictation start, which fails with this reason if it persists.
+                eprintln!("owo-ui: live ASR unavailable at startup: {reason}");
+                None
+            }
+        };
         eprintln!(
             "owo-ui: active backends — asr={} cleanup={}{}",
             backend_status.asr_flavor.label(),
@@ -1878,6 +1882,13 @@ impl PersistentWorkerState {
             last_activity: Instant::now(),
             lifecycle: LifecycleConfig::default(),
         }
+    }
+
+    /// Drops the XPC-backed engine and ASR after a transport failure, so the next dictation
+    /// reconnects instead of reusing a dead connection.
+    fn drop_xpc_clients(&mut self) {
+        self.engine = None;
+        self.cached_asr = None;
     }
 
     fn get_or_open_asr_backend(
@@ -2088,19 +2099,27 @@ fn connect_core() -> XpcCoreResult<XpcCoreClient> {
 }
 
 /// Connects a [`RemoteAsrBackend`] on its own XPC connection, configured from `speak_config`.
+/// Fails when `owo-core.xpc` has no usable ASR, so dictation fails at start with the reason.
 fn open_remote_asr(
     speak_config: &SpeakConfig,
 ) -> Result<(RemoteAsrBackend<XpcCoreClient>, CoreBackends), String> {
-    connect_core()
+    let (asr, backends) = connect_core()
         .and_then(|client| RemoteAsrBackend::connect(client, backend_config(speak_config)))
-        .map_err(|err| xpc_unavailable(&err))
+        .map_err(|err| xpc_unavailable(&err))?;
+    if asr_flavor_of(&backends) == LiveAsrFlavor::Unavailable {
+        return Err(backends
+            .asr_fallback_reason
+            .unwrap_or_else(|| "owo-core.xpc has no usable ASR backend".to_owned()));
+    }
+    Ok((asr, backends))
 }
 
+/// `"unavailable"` is the stand-in ASR `owo-core.xpc` installs when nothing opens.
 fn asr_flavor_of(backends: &CoreBackends) -> LiveAsrFlavor {
-    if backends.asr_backend.as_deref() == Some("coreml-ane-parakeet-tdt") {
-        LiveAsrFlavor::CoreMlParakeetAne
-    } else {
-        LiveAsrFlavor::AppleOnDeviceSpeech
+    match backends.asr_backend.as_deref() {
+        Some("coreml-ane-parakeet-tdt") => LiveAsrFlavor::CoreMlParakeetAne,
+        Some("unavailable") | None => LiveAsrFlavor::Unavailable,
+        Some(_) => LiveAsrFlavor::AppleOnDeviceSpeech,
     }
 }
 
@@ -2141,7 +2160,7 @@ fn build_persistent_engine(
             let reason = xpc_unavailable(&err);
             eprintln!("owo-ui: {reason}");
             let status = RuntimeBackendStatus {
-                asr_flavor: LiveAsrFlavor::AppleOnDeviceSpeech,
+                asr_flavor: LiveAsrFlavor::Unavailable,
                 cleanup_backend: "unavailable".to_owned(),
                 lora_adapter: None,
                 asr_fallback_reason: Some(reason.clone()),
@@ -3004,6 +3023,15 @@ fn finish_live_dictation(
     let transcript = match run.asr_session.finalize() {
         Ok(t) => t,
         Err(err) => {
+            if matches!(
+                err,
+                AsrError::BackendUnavailable {
+                    backend: "owo-core.xpc",
+                    ..
+                }
+            ) {
+                worker_state.drop_xpc_clients();
+            }
             return WorkerEvent::DictationFailed {
                 session_id,
                 reason: format!("ASR finalize failed: {err}"),
@@ -3187,6 +3215,10 @@ fn finish_live_dictation(
                 reply.used_snippet_hydration,
             ),
             Err(err) => {
+                // The remote cleanup maps transport failures to `BackendUnavailable`.
+                if matches!(err, XpcCoreError::Llm(LlmError::BackendUnavailable { .. })) {
+                    worker_state.drop_xpc_clients();
+                }
                 return WorkerEvent::DictationFailed {
                     session_id,
                     reason: format!("dictation cleanup failed: {err}"),
@@ -4627,6 +4659,27 @@ mod tests {
                 amplitude * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
             })
             .collect()
+    }
+
+    #[test]
+    fn xpc_asr_flavor_reports_a_missing_asr_as_unavailable() {
+        let with = |name: Option<&str>| CoreBackends {
+            asr_backend: name.map(str::to_owned),
+            ..CoreBackends::default()
+        };
+        assert_eq!(
+            asr_flavor_of(&with(Some("coreml-ane-parakeet-tdt"))),
+            LiveAsrFlavor::CoreMlParakeetAne
+        );
+        assert_eq!(
+            asr_flavor_of(&with(Some("apple-speech-macos26"))),
+            LiveAsrFlavor::AppleOnDeviceSpeech
+        );
+        assert_eq!(
+            asr_flavor_of(&with(Some("unavailable"))),
+            LiveAsrFlavor::Unavailable
+        );
+        assert_eq!(asr_flavor_of(&with(None)), LiveAsrFlavor::Unavailable);
     }
 
     #[test]

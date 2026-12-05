@@ -35,7 +35,7 @@ use crate::protocol::{
 };
 use crate::xpc_ffi::{OWO_CORE_XPC_SERVICE_ID, XpcClientConnection, XpcShmemHandle};
 
-/// Narrow transport seam between `owo-ui` / CLI and `owo-core.xpc`.
+/// Narrow transport seam between `owo-ui` and `owo-core.xpc`.
 ///
 /// Production macOS `.app` bundles use [`XpcCoreClient`]; headless integration tests and
 /// single-process CLI subcommands use [`InProcessCoreTransport`].
@@ -86,6 +86,7 @@ where
     asr_fallback_reason: Option<String>,
     cleanup_fallback_reason: Option<String>,
     reconfigure: Option<(BackendConfig, ReconfigureHook<A, L>)>,
+    configured: bool,
 }
 
 impl<A, L, K> CoreEngine<A, L, K>
@@ -114,27 +115,42 @@ where
             asr_fallback_reason: None,
             cleanup_fallback_reason: None,
             reconfigure: None,
+            configured: true,
         }
     }
 
-    /// Records why the preferred ASR / cleanup backends fell back, reported in `Pong`.
-    #[must_use]
-    pub fn with_fallback_reasons(
-        mut self,
-        asr_fallback_reason: Option<String>,
-        cleanup_fallback_reason: Option<String>,
+    /// Builds the `owo-core.xpc` engine: `hook` opens the `defaults` backends now (warm start) and
+    /// reopens them whenever [`CoreRequest::Configure`] brings a different config. Every op but
+    /// `Ping` and `Configure` fails with `not_configured` until the first `Configure`, so a
+    /// relaunched XPC never silently serves the defaults instead of the user's config.
+    pub fn reconfigurable(
+        defaults: BackendConfig,
+        mut hook: ReconfigureHook<A, L>,
+        dictation: DictationPipeline,
+        store: TranscriptStore<K>,
+        core_dumps_disabled: bool,
     ) -> Self {
-        self.asr_fallback_reason = asr_fallback_reason;
-        self.cleanup_fallback_reason = cleanup_fallback_reason;
-        self
+        let opened = hook(&defaults);
+        let mut engine = Self::new(
+            opened.asr,
+            opened.llm,
+            dictation,
+            store,
+            core_dumps_disabled,
+        );
+        engine.asr_fallback_reason = opened.asr_fallback_reason;
+        engine.cleanup_fallback_reason = opened.cleanup_fallback_reason;
+        engine.reconfigure = Some((defaults, hook));
+        engine.configured = false;
+        engine
     }
 
-    /// Enables [`CoreRequest::Configure`]: `applied` is the config the current backends were
-    /// opened with, and `hook` reopens them whenever a different config arrives.
-    #[must_use]
-    pub fn with_reconfigure(mut self, applied: BackendConfig, hook: ReconfigureHook<A, L>) -> Self {
-        self.reconfigure = Some((applied, hook));
-        self
+    fn check_configured(&self, request: &CoreRequest) -> XpcCoreResult<()> {
+        if self.configured || matches!(request, CoreRequest::Ping | CoreRequest::Configure(_)) {
+            Ok(())
+        } else {
+            Err(XpcCoreError::NotConfigured)
+        }
     }
 
     /// Returns the warmed static system-prompt prefix length in tokens (if warm).
@@ -279,6 +295,7 @@ where
         pcm: Option<&[u8]>,
     ) -> Vec<u8> {
         let response = decode_request(request_bytes)
+            .and_then(|req| self.check_configured(&req).map(|()| req))
             .and_then(|req| match (req, pcm) {
                 (
                     CoreRequest::TranscribeSegment {
@@ -364,6 +381,7 @@ where
 
     /// Dispatches a typed [`CoreRequest`], wiping LLM KV caches after every inference turn.
     pub fn handle_request(&mut self, request: CoreRequest) -> XpcCoreResult<CoreResponse> {
+        self.check_configured(&request)?;
         match request {
             CoreRequest::Ping => Ok(self.pong()),
             CoreRequest::Configure(config) => {
@@ -373,14 +391,19 @@ where
                     });
                 };
                 if *applied != config {
+                    // Drop the old weights first so two model sets are never resident at once.
+                    self.static_prefix_len = None;
+                    if let Err(err) = self.llm.enter_deep_sleep() {
+                        eprintln!("owo-core-xpc: deep sleep before reconfigure failed: {err}");
+                    }
                     let next = hook(&config);
                     *applied = config;
                     self.asr = next.asr;
                     self.llm = next.llm;
                     self.asr_fallback_reason = next.asr_fallback_reason;
                     self.cleanup_fallback_reason = next.cleanup_fallback_reason;
-                    self.static_prefix_len = None;
                 }
+                self.configured = true;
                 Ok(self.pong())
             }
             CoreRequest::TranscribeSegment { .. } => Err(missing_pcm()),
@@ -777,7 +800,7 @@ impl XpcCoreClient {
         request: &CoreRequest,
         shmem: Option<&XpcShmemHandle>,
     ) -> XpcCoreResult<CoreResponse> {
-        let req_bytes = encode_request(request)?;
+        let req_bytes = Zeroizing::new(encode_request(request)?);
         let reply_bytes =
             self.connection
                 .send_request_sync(&req_bytes, shmem, None, MAX_XPC_FRAME_BYTES)?;
@@ -791,7 +814,7 @@ impl CoreTransport for XpcCoreClient {
         request: &CoreRequest,
         pcm: Option<&[u8]>,
     ) -> XpcCoreResult<CoreResponse> {
-        let req_bytes = encode_request(request)?;
+        let req_bytes = Zeroizing::new(encode_request(request)?);
         let reply_bytes =
             self.connection
                 .send_request_sync(&req_bytes, None, pcm, MAX_XPC_FRAME_BYTES)?;
@@ -842,17 +865,20 @@ where
         request: &CoreRequest,
         pcm: Option<&[u8]>,
     ) -> XpcCoreResult<CoreResponse> {
-        let req_bytes = encode_request(request)?;
-        let reply_bytes = {
+        let req_bytes = Zeroizing::new(encode_request(request)?);
+        let reply_bytes = Zeroizing::new({
             let mut guard = self.engine.lock().map_err(|_| XpcCoreError::Transport {
                 operation: "in_process_lock",
                 detail: "core engine mutex poisoned".to_owned(),
             })?;
             guard.handle_raw_frame_with_pcm(&req_bytes, pcm)
-        };
+        });
         decode_response(&reply_bytes)
     }
 }
+
+/// Error code for ops sent to a reconfigurable engine before its first `Configure`.
+pub const NOT_CONFIGURED: &str = "not_configured";
 
 fn missing_pcm() -> XpcCoreError {
     XpcCoreError::InvalidArgument {
@@ -880,6 +906,7 @@ fn error_code(err: &XpcCoreError) -> &'static str {
         XpcCoreError::Codec { .. } => "codec_error",
         XpcCoreError::ArithmeticOverflow { .. } => "arithmetic_overflow",
         XpcCoreError::Unsupported { .. } => "unsupported",
+        XpcCoreError::NotConfigured => NOT_CONFIGURED,
         XpcCoreError::Remote { .. } => "remote_error",
         XpcCoreError::Core(_) => "core_error",
         XpcCoreError::Audio(_) => "audio_error",
