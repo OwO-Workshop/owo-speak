@@ -4,6 +4,7 @@
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
 
+use std::io::{ErrorKind, Write};
 use std::process::ExitCode;
 
 use owo_app::{AppEnv, AppError, dispatch_command, parse_args};
@@ -35,19 +36,30 @@ fn main() -> ExitCode {
     };
 
     match dispatch_command(cmd, &mut env) {
-        Ok(output) => {
-            print!("{output}");
-            ExitCode::SUCCESS
-        }
+        Ok(output) => write_stdout(&output, ExitCode::SUCCESS),
         Err(err) => {
             if let AppError::EvalGateFailed {
                 report_json: Some(json),
                 ..
             } = &err
             {
-                print!("{json}");
+                let _ = write_stdout(json, ExitCode::FAILURE);
             }
             eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Writes `text` to stdout and returns `status`; a closed reader (`EPIPE`, e.g. `| head`)
+/// exits quietly instead of panicking like `print!`.
+fn write_stdout(text: &str, status: ExitCode) -> ExitCode {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => status,
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => status,
+        Err(err) => {
+            eprintln!("error: writing stdout failed: {err}");
             ExitCode::FAILURE
         }
     }

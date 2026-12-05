@@ -633,6 +633,7 @@ impl LiveDesktopCoordinator {
         tap_healthy: bool,
         ax_status: AccessibilityStatus,
         fn_conflict: FnConflictStatus,
+        cmd_o_armed: bool,
     ) -> Vec<DesktopCommand> {
         let mut out = Vec::new();
         let mut changed = false;
@@ -644,6 +645,11 @@ impl LiveDesktopCoordinator {
 
         if self.tap_armed && !tap_healthy {
             self.tap_armed = false;
+            self.hotkey_unarmed = !cmd_o_armed;
+            if cmd_o_armed && let Err(err) = self.set_active_trigger(TriggerKey::CommandO) {
+                eprintln!("owo-ui: switching to the Cmd+O fallback failed: {err}");
+            }
+            self.refresh_trigger_notice();
             let reported = if ax_status == AccessibilityStatus::Trusted {
                 AccessibilityStatus::TapUnavailable
             } else {
@@ -4610,14 +4616,26 @@ define_class!(
                     .is_some_and(EventTapHandle::is_healthy);
                 if !tap_healthy && let Some(mut dead_tap) = state.event_tap.take() {
                     dead_tap.stop();
+                    if state.carbon_hotkey.is_none()
+                        && state.coordinator.desired_trigger() == TriggerKey::Fn
+                    {
+                        state.carbon_hotkey = match CarbonHotKeyHandle::register_cmd_o(mtm) {
+                            Ok(handle) => Some(handle),
+                            Err(err) => {
+                                eprintln!("owo-ui: Carbon Cmd+O fallback registration failed: {err}");
+                                None
+                            }
+                        };
+                    }
                 }
                 let ax = accessibility_status();
                 let fn_conflict = check_fn_conflict(state.coordinator.trigger_key());
-                commands.extend(
-                    state
-                        .coordinator
-                        .on_tap_health_check(tap_healthy, ax, fn_conflict),
-                );
+                commands.extend(state.coordinator.on_tap_health_check(
+                    tap_healthy,
+                    ax,
+                    fn_conflict,
+                    state.carbon_hotkey.is_some(),
+                ));
             }
 
             let mut need_sync = false;
