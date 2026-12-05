@@ -82,6 +82,12 @@ pub fn apply_spoken_punctuation(text: &str) -> String {
     lines.join("\n")
 }
 
+/// Runs Tier-A ITN over one line: at each token, tries URL, email, date, currency, percent,
+/// clock time, decimal/semver, then issue reference, in that order, and keeps the first match.
+///
+/// Tokens are re-joined with single spaces. Sentinels pass through untouched. Currency, percent,
+/// clock and decimal rewrites are skipped right after a leftover number word, so half of a
+/// split spoken number never gets rewritten.
 fn normalize_line_itn(line: &str) -> String {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.is_empty() {
@@ -105,56 +111,48 @@ fn normalize_line_itn(line: &str) -> String {
             continue;
         }
 
-        // 1. Spoken URL: `https colon slash slash example dot com [slash path...]`
         if let Some((url, consumed)) = try_parse_spoken_url(&tokens[i..]) {
             out.push(url);
             i += consumed;
             continue;
         }
 
-        // 2. Spoken Email: `alice [dot smith] at example dot com`
         if let Some((email, consumed)) = try_parse_spoken_email(&tokens[i..]) {
             out.push(email);
             i += consumed;
             continue;
         }
 
-        // 3. Calendar Date: `march fifth [twenty twenty six]` / `may twenty first`
         if let Some((date, consumed)) = try_parse_spoken_date(&tokens[i..]) {
             out.push(date);
             i += consumed;
             continue;
         }
 
-        // 4. Currency: `three dollars and fifty cents`, `two point five million dollars`, `five dollars`, `fifty cents`
         if !loose_number && let Some((money, consumed)) = try_parse_currency(&tokens[i..]) {
             out.push(money);
             i += consumed;
             continue;
         }
 
-        // 5. Percentage: `twenty five percent`, `ninety nine point nine percent`, `5 percent`
         if !loose_number && let Some((pct, consumed)) = try_parse_percentage(&tokens[i..]) {
             out.push(pct);
             i += consumed;
             continue;
         }
 
-        // 6. Clock Time: `three thirty pm`, `nine am`, `nine o'clock`, `ten oh five pm`
         if !loose_number && let Some((time, consumed)) = try_parse_clock_time(&tokens[i..]) {
             out.push(time);
             i += consumed;
             continue;
         }
 
-        // 7. Decimal / Semver: `two point one point zero` -> `2.1.0`, `three point one four` -> `3.14`
         if !loose_number && let Some((dec, consumed)) = try_parse_decimal_or_semver(&tokens[i..]) {
             out.push(dec);
             i += consumed;
             continue;
         }
 
-        // 8. Issue / PR reference: `hash 51` -> `#51`, `hash fifty one` -> `#51`.
         if let Some((issue_ref, consumed)) = try_parse_issue_ref(&tokens[i..]) {
             out.push(issue_ref);
             i += consumed;
@@ -168,6 +166,11 @@ fn normalize_line_itn(line: &str) -> String {
     out.join(" ")
 }
 
+/// Applies Tier-B spoken punctuation to one line: structural cues (`new line`, `new paragraph`,
+/// `bullet point`, `numbered item`, `code block` ... `end code block`) and single-word marks.
+///
+/// Cues right after an article (see [`LITERAL_PUNCT_PRECEDING`]) stay literal. Numbered items
+/// count from 1 per line. Sentinels pass through untouched.
 fn apply_spoken_punct_line(line: &str) -> String {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.is_empty() {
@@ -194,7 +197,6 @@ fn apply_spoken_punct_line(line: &str) -> String {
         let next_lower = tokens.get(i + 1).map(|t| clean_alpha_key(t));
         let prev_is_literal_det = LITERAL_PUNCT_PRECEDING.contains(&prev_norm.as_str());
 
-        // Three-word structural directive: `"end code block"` closes an open fenced code block.
         if in_code_block
             && lower == "end"
             && next_lower.as_deref() == Some("code")
@@ -212,7 +214,6 @@ fn apply_spoken_punct_line(line: &str) -> String {
             continue;
         }
 
-        // Two-word structural / punctuation directives.
         if let Some(ref next) = next_lower {
             if lower == "new" && next == "paragraph" && !prev_is_literal_det {
                 trim_trailing_space(&mut out);
@@ -316,7 +317,6 @@ fn apply_spoken_punct_line(line: &str) -> String {
             }
         }
 
-        // Single-word conservative directives.
         if lower == "newline" && !prev_is_literal_det {
             trim_trailing_space(&mut out);
             out.push('\n');
@@ -354,6 +354,8 @@ fn apply_spoken_punct_line(line: &str) -> String {
     out
 }
 
+/// Appends `tok` to `out`, with a space first unless `out` is empty, ends in a newline, or
+/// `attach_next` is set. Clears `attach_next`.
 fn push_token(out: &mut String, tok: &str, attach_next: &mut bool) {
     if !out.is_empty() && !*attach_next && !out.ends_with('\n') {
         out.push(' ');
@@ -362,12 +364,14 @@ fn push_token(out: &mut String, tok: &str, attach_next: &mut bool) {
     *attach_next = false;
 }
 
+/// Removes trailing spaces (not newlines) from `out`.
 fn trim_trailing_space(out: &mut String) {
     while out.ends_with(' ') {
         out.pop();
     }
 }
 
+/// Attaches `ch` to the end of `out` with no space before it, unless `out` already ends in `ch`.
 fn append_attached_punct(out: &mut String, ch: char) {
     trim_trailing_space(out);
     if !out.ends_with(ch) {
@@ -375,6 +379,12 @@ fn append_attached_punct(out: &mut String, ch: char) {
     }
 }
 
+/// Parses a spoken URL at the start of `tokens`: `https colon slash slash example dot com
+/// slash docs` -> `https://example.com/docs`.
+///
+/// Needs `http`/`https`, then `colon` and/or `slash slash`, then a host with at least one `dot`.
+/// Returns the URL (lowercased, trailing sentence punctuation kept) and the tokens consumed, or
+/// `None` when the tokens are not a URL.
 fn try_parse_spoken_url(tokens: &[&str]) -> Option<(String, usize)> {
     let first = clean_alpha_key(tokens[0]);
     if first != "https" && first != "http" {
@@ -389,8 +399,8 @@ fn try_parse_spoken_url(tokens: &[&str]) -> Option<(String, usize)> {
     {
         idx += 2;
     } else if idx == 1 {
-        // Require explicit `colon slash slash` or `slash slash` after `http`/`https` so normal
-        // prose like `"https is required"` is untouched.
+        // Bare `http`/`https` with neither `colon` nor `slash slash` is prose
+        // (`"https is required"`), not a URL.
         return None;
     }
 
@@ -429,8 +439,7 @@ fn try_parse_spoken_url(tokens: &[&str]) -> Option<(String, usize)> {
             idx += 1;
             continue;
         }
-        // Stop once we have a valid host with dot and encounter a regular space-separated word
-        // that is neither preceded by `.` / `/` / `-` nor followed by `dot` / `slash`.
+        // A plain word not glued on by `://`, `.`, `/` or `-` is prose again, so the URL ends.
         let attached_sep =
             url.ends_with("://") || url.ends_with('.') || url.ends_with('/') || url.ends_with('-');
         if !attached_sep {
@@ -456,8 +465,12 @@ fn try_parse_spoken_url(tokens: &[&str]) -> Option<(String, usize)> {
     Some((url, idx))
 }
 
+/// Parses a spoken email at the start of `tokens`: `<local> [dot <local2>] at <domain> dot
+/// <tld>` -> `local.local2@domain.tld`.
+///
+/// The TLD must be in [`KNOWN_TLDS`]. Returns the address (lowercased, trailing sentence
+/// punctuation kept) and the tokens consumed, or `None`.
 fn try_parse_spoken_email(tokens: &[&str]) -> Option<(String, usize)> {
-    // Pattern: `<local_part> [dot <local_part2>] at <domain> dot <tld>`
     if tokens.len() < 5 {
         return None;
     }
@@ -476,7 +489,6 @@ fn try_parse_spoken_email(tokens: &[&str]) -> Option<(String, usize)> {
     local.push_str(&first.to_ascii_lowercase());
     idx += 1;
 
-    // Optional `dot <part>` inside local part (e.g. `alice dot smith at ...`).
     if tokens.get(idx).map(|t| clean_alpha_key(t)).as_deref() == Some("dot")
         && let Some(part2) = tokens.get(idx + 1)
     {
@@ -525,6 +537,11 @@ fn try_parse_spoken_email(tokens: &[&str]) -> Option<(String, usize)> {
     ))
 }
 
+/// Parses a spoken date at the start of `tokens`: `march fifth` -> `March 5`, `may twenty first
+/// twenty twenty six` -> `May 21, 2026`.
+///
+/// The day must be 1..=31. The year is read only when no sentence punctuation follows the day.
+/// Returns the date and the tokens consumed, or `None`.
 fn try_parse_spoken_date(tokens: &[&str]) -> Option<(String, usize)> {
     let first = clean_alpha_key(tokens[0]);
     let (_, month_name) = MONTHS.iter().find(|(k, _)| *k == first)?;
@@ -538,7 +555,6 @@ fn try_parse_spoken_date(tokens: &[&str]) -> Option<(String, usize)> {
     }
     let mut consumed = 1 + day_consumed;
 
-    // Optional spoken 4-digit year (e.g. `twenty twenty six` -> `2026`, `nineteen ninety nine` -> `1999`).
     if day_punct.is_empty()
         && let Some((year, yr_consumed, yr_punct)) = parse_spoken_year(&tokens[consumed..])
     {
@@ -549,8 +565,12 @@ fn try_parse_spoken_date(tokens: &[&str]) -> Option<(String, usize)> {
     Some((format!("{month_name} {day}{day_punct}"), consumed))
 }
 
+/// Parses spoken money at the start of `tokens`: `two point five million dollars` -> `$2.5
+/// million`, `three dollars and fifty cents` -> `$3.50`, `five dollars` -> `$5`, `fifty cents`
+/// -> `$0.50`.
+///
+/// Cents must be under 100. Returns the amount and the tokens consumed, or `None`.
 fn try_parse_currency(tokens: &[&str]) -> Option<(String, usize)> {
-    // 1. Scale phrase: `two point five million dollars` -> `$2.5 million`
     if let Some((dec_str, dec_consumed, _)) = parse_number_or_decimal(tokens)
         && let Some(scale_tok) = tokens.get(dec_consumed)
     {
@@ -564,7 +584,6 @@ fn try_parse_currency(tokens: &[&str]) -> Option<(String, usize)> {
         }
     }
 
-    // 2. Integer dollars (+ optional `and <N> cents`) or standalone `<N> cents`.
     let (amount, num_consumed) = parse_cardinal_number(tokens)?;
     let unit_tok = tokens.get(num_consumed)?;
     let unit_key = clean_alpha_key(unit_tok);
@@ -603,6 +622,10 @@ fn try_parse_currency(tokens: &[&str]) -> Option<(String, usize)> {
     None
 }
 
+/// Parses `<number> percent` at the start of `tokens`: `ninety nine point nine percent` ->
+/// `99.9%`, `5 percent` -> `5%`.
+///
+/// Returns `None` when sentence punctuation sits between the number and `percent`.
 fn try_parse_percentage(tokens: &[&str]) -> Option<(String, usize)> {
     let (num_str, consumed, num_punct) = parse_number_or_decimal(tokens)?;
     if !num_punct.is_empty() {
@@ -616,6 +639,11 @@ fn try_parse_percentage(tokens: &[&str]) -> Option<(String, usize)> {
     Some((format!("{num_str}%{punct}"), consumed + 1))
 }
 
+/// Parses a spoken clock time at the start of `tokens`: `nine o'clock` -> `9:00`, `ten oh five
+/// pm` -> `10:05 PM`, `three thirty pm` -> `3:30 PM`.
+///
+/// The hour must be 1..=12, and every form but `o'clock` needs an AM/PM word. Returns the time
+/// and the tokens consumed, or `None`.
 fn try_parse_clock_time(tokens: &[&str]) -> Option<(String, usize)> {
     let (hour, h_consumed) = parse_hour_token(tokens[0])?;
     if !(1..=12).contains(&hour) {
@@ -623,7 +651,6 @@ fn try_parse_clock_time(tokens: &[&str]) -> Option<(String, usize)> {
     }
     let mut idx = h_consumed;
 
-    // `nine o'clock` -> `9:00`
     if let Some(next) = tokens.get(idx) {
         let nk = next
             .trim_end_matches(['.', ',', '?', '!', ';', ':'])
@@ -634,7 +661,6 @@ fn try_parse_clock_time(tokens: &[&str]) -> Option<(String, usize)> {
         }
     }
 
-    // Optional minutes: `oh five`, `thirty`, `forty five`, `15`
     let mut minutes: Option<u64> = None;
     if idx < tokens.len() {
         if clean_alpha_key(tokens[idx]) == "oh"
@@ -660,8 +686,13 @@ fn try_parse_clock_time(tokens: &[&str]) -> Option<(String, usize)> {
     Some((format!("{hour}:{min_val:02} {meridiem}{punct}"), idx))
 }
 
+/// Parses a spoken decimal or dotted version at the start of `tokens`: `three point one four`
+/// -> `3.14`, `two point one point zero` -> `2.1.0`.
+///
+/// Needs at least one `point`. After each `point` it reads a run of single digits, or else one
+/// digit token or one cardinal. Returns the text (trailing sentence punctuation kept) and the
+/// tokens consumed, or `None`.
 fn try_parse_decimal_or_semver(tokens: &[&str]) -> Option<(String, usize)> {
-    // Must contain at least one `point` between numeric components (`two point one point zero`).
     let (first_num, mut idx) = parse_single_numeric_component(tokens)?;
     if tokens.get(idx).map(|t| clean_alpha_key(t)).as_deref() != Some("point") {
         return None;
@@ -676,8 +707,6 @@ fn try_parse_decimal_or_semver(tokens: &[&str]) -> Option<(String, usize)> {
         if after_point.is_empty() {
             break;
         }
-        // After `point`, either read consecutive single digits (`one four` -> `14`) or a single
-        // cardinal/digit component (`zero` -> `0`, `14` -> `14`).
         let mut frac = String::new();
         let mut frac_consumed = 0usize;
         while let Some(tok) = after_point.get(frac_consumed) {
@@ -730,7 +759,8 @@ fn try_parse_decimal_or_semver(tokens: &[&str]) -> Option<(String, usize)> {
 
 /// Parses spoken issue/PR numbers (`"hash 51"` -> `"#51"`, `"hash fifty one"` -> `"#51"`),
 /// strictly requiring a positive numeric token immediately following `"hash"` so prose such as
-/// `"hash collisions"` is untouched.
+/// `"hash collisions"` is untouched. Returns `None` when another number word follows the parsed
+/// number (`"hash four fifty"`), so a split number never becomes a wrong reference.
 fn try_parse_issue_ref(tokens: &[&str]) -> Option<(String, usize)> {
     if tokens.len() < 2 || clean_alpha_key(tokens[0]) != "hash" {
         return None;
@@ -756,6 +786,10 @@ fn try_parse_issue_ref(tokens: &[&str]) -> Option<(String, usize)> {
     None
 }
 
+/// Reads a decimal, a spoken cardinal, or a digit token at the start of `tokens`.
+///
+/// Returns the number text without trailing punctuation, the tokens consumed, and that
+/// punctuation separately, or `None`.
 fn parse_number_or_decimal(tokens: &[&str]) -> Option<(String, usize, String)> {
     if let Some((dec, consumed)) = try_parse_decimal_or_semver(tokens) {
         let punct = trailing_sentence_punct(&dec).to_owned();
@@ -779,6 +813,8 @@ fn parse_number_or_decimal(tokens: &[&str]) -> Option<(String, usize, String)> {
     None
 }
 
+/// Reads one digit token, or else one spoken cardinal, at the start of `tokens`. Returns its
+/// digits and the tokens consumed, or `None`.
 fn parse_single_numeric_component(tokens: &[&str]) -> Option<(String, usize)> {
     let first = tokens.first()?;
     let key = clean_alnum_key(first);
@@ -789,6 +825,11 @@ fn parse_single_numeric_component(tokens: &[&str]) -> Option<(String, usize)> {
     Some((val.to_string(), consumed))
 }
 
+/// Reads a spoken cardinal at the start of `tokens`: `one thousand two hundred fifty` -> 1250.
+///
+/// Stops at the first word that can't extend the number (see [`extends_spoken_number`]), so
+/// `four fifty` reads as 4 with one token consumed. Returns the value and the tokens consumed,
+/// or `None` when no number word leads or the value overflows `u64`.
 fn parse_cardinal_number(tokens: &[&str]) -> Option<(u64, usize)> {
     let mut total: u64 = 0;
     let mut current: u64 = 0;
@@ -841,6 +882,7 @@ fn is_loose_number_word(tok: &str) -> bool {
             || (!key.is_empty() && key.bytes().all(|b| b.is_ascii_digit())))
 }
 
+/// Reads an hour from one digit token or one spoken cardinal word, unchecked for range.
 fn parse_hour_token(tok: &str) -> Option<(u64, usize)> {
     let key = clean_alnum_key(tok);
     if let Ok(n) = key.parse::<u64>() {
@@ -849,6 +891,8 @@ fn parse_hour_token(tok: &str) -> Option<(u64, usize)> {
     small_cardinal(&key).map(|n| (n, 1))
 }
 
+/// Reads minutes at the start of `tokens`: a digit token under 60, or a spoken cardinal in
+/// 10..60. Returns the value and the tokens consumed, or `None`.
 fn parse_minute_number(tokens: &[&str]) -> Option<(u64, usize)> {
     let first = tokens.first()?;
     let key = clean_alnum_key(first);
@@ -865,6 +909,8 @@ fn parse_minute_number(tokens: &[&str]) -> Option<(u64, usize)> {
     }
 }
 
+/// Reads `am`/`pm` (with or without dots) from one token. Returns `AM`/`PM` and any trailing
+/// sentence punctuation, or `None`.
 fn parse_meridiem(tok: &str) -> Option<(&'static str, String)> {
     let trimmed = tok.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -883,9 +929,12 @@ fn parse_meridiem(tok: &str) -> Option<(&'static str, String)> {
     }
 }
 
+/// Reads an ordinal day at the start of `tokens`: `fifth` -> 5, `twenty first`..`thirty
+/// ninth` -> 21..39 (the caller range-checks).
+///
+/// Returns the day, the tokens consumed, and trailing sentence punctuation, or `None`.
 fn parse_spoken_ordinal_day(tokens: &[&str]) -> Option<(u64, usize, String)> {
     let first = clean_alpha_key(tokens[0]);
-    // Compound ordinals: `twenty first`..`thirty first`
     if (first == "twenty" || first == "thirty")
         && let Some(second_tok) = tokens.get(1)
     {
@@ -907,8 +956,11 @@ fn parse_spoken_ordinal_day(tokens: &[&str]) -> Option<(u64, usize, String)> {
     None
 }
 
+/// Reads a year at the start of `tokens`: a 4-digit token in 1900..=2099, or `nineteen` /
+/// `twenty` plus a cardinal under 100 (`twenty twenty six` -> 2026).
+///
+/// Returns the year, the tokens consumed, and trailing sentence punctuation, or `None`.
 fn parse_spoken_year(tokens: &[&str]) -> Option<(u64, usize, String)> {
-    // Handles `"twenty twenty six"` -> `2026`, `"nineteen ninety nine"` -> `1999`, `"2026"`.
     if tokens.is_empty() {
         return None;
     }
@@ -935,6 +987,7 @@ fn parse_spoken_year(tokens: &[&str]) -> Option<(u64, usize, String)> {
     None
 }
 
+/// Maps `first`..`twentieth` and `thirtieth` to their values.
 fn simple_ordinal(word: &str) -> Option<u64> {
     match word {
         "first" => Some(1),
@@ -962,6 +1015,7 @@ fn simple_ordinal(word: &str) -> Option<u64> {
     }
 }
 
+/// Maps `zero`/`oh`..`nine` to a digit character.
 fn single_digit_word(word: &str) -> Option<char> {
     match word {
         "zero" | "oh" => Some('0'),
@@ -978,6 +1032,7 @@ fn single_digit_word(word: &str) -> Option<char> {
     }
 }
 
+/// Maps `zero`..`nineteen` and the tens words `twenty`..`ninety` to their values.
 fn small_cardinal(word: &str) -> Option<u64> {
     match word {
         "zero" => Some(0),
@@ -1012,25 +1067,30 @@ fn small_cardinal(word: &str) -> Option<u64> {
     }
 }
 
+/// Whether `tok` is a `«SNIP_N»` snippet sentinel that every pass must leave untouched.
 fn is_sentinel(tok: &str) -> bool {
     tok.starts_with('«') && tok.ends_with('»')
 }
 
+/// Lowercases `tok` after trimming non-letters from both ends.
 fn clean_alpha_key(tok: &str) -> String {
     tok.trim_matches(|c: char| !c.is_ascii_alphabetic())
         .to_ascii_lowercase()
 }
 
+/// Lowercases `tok` after trimming non-alphanumerics from both ends.
 fn clean_alnum_key(tok: &str) -> String {
     tok.trim_matches(|c: char| !c.is_ascii_alphanumeric())
         .to_ascii_lowercase()
 }
 
+/// Lowercases `tok` after trimming everything but alphanumerics, `-` and `_` from both ends.
 fn clean_alnum_url_key(tok: &str) -> String {
     tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
         .to_ascii_lowercase()
 }
 
+/// Returns the run of `. , ? ! ; :` at the end of `tok` (empty if none).
 fn trailing_sentence_punct(tok: &str) -> &str {
     let trimmed = tok.trim_end_matches(['.', ',', '?', '!', ';', ':']);
     &tok[trimmed.len()..]
@@ -1074,7 +1134,6 @@ mod tests {
             normalize_itn_pre_llm("visit https colon slash slash example dot com slash docs"),
             "visit https://example.com/docs"
         );
-        // Sentinels untouched.
         assert_eq!(
             normalize_itn_pre_llm("send «SNIP_0» at three pm"),
             "send «SNIP_0» at 3:00 PM"
@@ -1112,7 +1171,6 @@ mod tests {
             normalize_itn_pre_llm("meet at four fifty"),
             "meet at four fifty"
         );
-        // Years: `nineteen ninety` is never 109.
         assert_eq!(
             normalize_itn_pre_llm("born march fifth nineteen ninety nine"),
             "born March 5, 1999"
@@ -1121,7 +1179,6 @@ mod tests {
             normalize_itn_pre_llm("nineteen ninety dollars"),
             "nineteen ninety dollars"
         );
-        // Phone-like digit runs and `one oh one` stay as spoken digits.
         assert_eq!(
             normalize_itn_pre_llm("call five five five one two one two"),
             "call five five five one two one two"
