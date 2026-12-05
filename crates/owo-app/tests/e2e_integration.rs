@@ -1922,7 +1922,7 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     // Build sensitive strings dynamically so this test file passes ADR-0002 privacy gate.
     let leak_path = format!("{}/{}/{}", "/Users", "alice", "secret.txt");
     let leak_token = format!("{}{}", "ghp_", "AbCdEfGhIjKlMnOpQrStUvWx");
-    let leak_ip = format!("{}.{}.{}.{}", 100, 77, 135, 18);
+    let leak_ip = "100.64.0.1";
     let leak_email = "alice@example.com";
     let leaky_raw = format!("open {leak_path} on {leak_ip} with {leak_token} email {leak_email}");
     let mut leaky_trace = clean_trace.clone();

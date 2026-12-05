@@ -2248,7 +2248,7 @@ mod tests {
         // Construct sensitive samples dynamically so source file stays 100% ADR-0002 clean.
         let user_path = format!("{}/{}/{}", "/Users", "alice", "Documents/notes.md");
         let vol_path = format!("{}/{}/{}", "/Volumes", "ExternalDrive", "secrets.txt");
-        let ts_ip = format!("{}.{}.{}.{}", 100, 77, 135, 18);
+        let ts_ip = "100.64.0.1";
         let gh_tok = format!("{}{}", "ghp_", "AbCdEfGhIjKlMnOpQrStUvWx");
         let ant_tok = format!("{}-{}-{}", "sk", "ant", "1234567890abcdef");
         let priv_key = format!("-----{} RSA {}-----", "BEGIN", "PRIVATE KEY");
@@ -2257,7 +2257,7 @@ mod tests {
 
         assert!(scan_adr0002_leaks(&user_path).contains(&LeakKind::UsersPath));
         assert!(scan_adr0002_leaks(&vol_path).contains(&LeakKind::VolumesPath));
-        assert!(scan_adr0002_leaks(&ts_ip).contains(&LeakKind::TailscaleIp));
+        assert!(scan_adr0002_leaks(ts_ip).contains(&LeakKind::TailscaleIp));
         assert!(scan_adr0002_leaks(&gh_tok).contains(&LeakKind::SecretToken));
         assert!(scan_adr0002_leaks(&ant_tok).contains(&LeakKind::SecretToken));
         assert!(scan_adr0002_leaks(&priv_key).contains(&LeakKind::PrivateKey));
