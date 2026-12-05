@@ -1,12 +1,18 @@
 // Public CoreML ANE shim for OwO Speak Parakeet TDT 0.6B (`coreml-ane` feature).
 //
+// Drives the FluidInference CoreML export of NVIDIA Parakeet TDT 0.6B v2/v3 (4 models):
+// - `Preprocessor`: audio_signal [1, 240000] + audio_length -> mel [1, 128, 1501] + mel_length
+// - `Encoder`: mel + mel_length -> encoder [1, 1024, 188] + encoder_length (one 15 s window)
+// - `Decoder`: targets [1, 1] + target_length + h_in/c_in [2, 1, 640] -> decoder [1, 640, 1] + h_out/c_out
+// - `JointDecision`: encoder_step [1, 1024, 1] + decoder_step [1, 640, 1] -> token_id, token_prob, duration
+//
 // Constraints enforced here:
 // - Public `CoreML` framework exclusively (zero private `_ANEClient` / `AppleNeuralEngine`).
 // - Always configures `MLComputeUnits.cpuAndNeuralEngine` (rawValue == 3) so Metal GPU
 //   stays uncontended for LLM cleanup and 120 Hz OwO Pill rendering.
 // - Applies `MLOptimizationHints.specializationStrategy = .fastPrediction` on macOS 15+.
 // - Loads precompiled `.mlmodelc` bundles directly (never invokes runtime `MLModel.compileModel`).
-// - Enforces strict single-writer serialization on stateful `MLState` via `NSLock`.
+// - Serializes every transcription on one handle via `NSLock` (decoder LSTM state is per call).
 // - Zero force unwraps or `try!`.
 
 import CoreML
@@ -17,29 +23,38 @@ private let kStatusInvalidArg: Int32 = -1
 private let kStatusInferenceFailed: Int32 = -2
 private let kStatusBufferTooSmall: Int32 = -3
 
-private let kDefaultTdtDurationBins: Int = 5
+/// Samples per encoder window (15 s at 16 kHz); the encoder input shape is fixed to this length.
+private let kWindowSamples: Int = 240_000
+/// Tail of a full window (3 s) searched for the quietest cut point when audio spans windows.
+private let kCutSearchSamples: Int = 48_000
+/// Energy frame (20 ms) used when searching for the quietest cut point.
+private let kCutFrameSamples: Int = 320
+/// NeMo greedy TDT `max_symbols` per encoder frame before forcing a frame advance.
 private let kMaxSymbolsPerEncoderStep: Int = 10
 
 private final class CoreMlParakeetHandle {
     let preprocessor: MLModel
     let encoder: MLModel
-    let decoderJoint: MLModel
+    let decoder: MLModel
+    let joint: MLModel
     let ctcSpotter: MLModel?
-    let stateLock = NSLock()
-    var decoderStateBox: AnyObject?
+    let blankId: Int32
+    let lock = NSLock()
 
     init(
         preprocessor: MLModel,
         encoder: MLModel,
-        decoderJoint: MLModel,
+        decoder: MLModel,
+        joint: MLModel,
         ctcSpotter: MLModel?,
-        decoderStateBox: AnyObject?
+        blankId: Int32
     ) {
         self.preprocessor = preprocessor
         self.encoder = encoder
-        self.decoderJoint = decoderJoint
+        self.decoder = decoder
+        self.joint = joint
         self.ctcSpotter = ctcSpotter
-        self.decoderStateBox = decoderStateBox
+        self.blankId = blankId
     }
 }
 
@@ -52,7 +67,7 @@ private struct DecodedTokenEntry {
 
 private enum ShimDecodeError: Error {
     case bufferTooSmall
-    case invalidTensorLayout(String)
+    case missingOutput(String)
 }
 
 private func writeErrorMessage(
@@ -87,96 +102,165 @@ private func loadPrecompiledModel(at path: String, config: MLModelConfiguration)
     return try MLModel(contentsOf: url, configuration: config)
 }
 
-private func makeScalarLengthArray(
-    value: Int,
-    description: MLFeatureDescription?
-) throws -> MLMultiArray {
-    let dtype = description?.multiArrayConstraint?.dataType ?? .int32
-    let targetShape: [NSNumber]
-    if let constraintShape = description?.multiArrayConstraint?.shape, !constraintShape.isEmpty {
-        targetShape = constraintShape.map { dim in
-            dim.intValue > 0 ? dim : NSNumber(value: 1)
-        }
-    } else {
-        targetShape = [1]
-    }
-    let arr = try MLMultiArray(shape: targetShape, dataType: dtype)
-    if arr.count > 0 {
-        arr[0] = NSNumber(value: value)
+private func int32Tensor(_ shape: [NSNumber], value: Int32) throws -> MLMultiArray {
+    let arr = try MLMultiArray(shape: shape, dataType: .int32)
+    arr.dataPointer.assumingMemoryBound(to: Int32.self).update(repeating: value, count: arr.count)
+    return arr
+}
+
+private func multiArrayOutput(_ provider: MLFeatureProvider, _ name: String) throws -> MLMultiArray {
+    guard let arr = provider.featureValue(for: name)?.multiArrayValue else {
+        throw ShimDecodeError.missingOutput(name)
     }
     return arr
 }
 
-private func makeTokenArray(
-    tokenId: Int,
-    description: MLFeatureDescription?
-) throws -> MLMultiArray {
-    let dtype = description?.multiArrayConstraint?.dataType ?? .int32
-    let targetShape: [NSNumber]
-    if let constraintShape = description?.multiArrayConstraint?.shape, !constraintShape.isEmpty {
-        targetShape = constraintShape.map { dim in
-            dim.intValue > 0 ? dim : NSNumber(value: 1)
-        }
-    } else {
-        targetShape = [1, 1]
-    }
-    let arr = try MLMultiArray(shape: targetShape, dataType: dtype)
-    for idx in 0..<arr.count {
-        arr[idx] = NSNumber(value: tokenId)
-    }
-    return arr
+private func scalarInt(_ provider: MLFeatureProvider, _ name: String) throws -> Int {
+    let arr = try multiArrayOutput(provider, name)
+    guard arr.count > 0 else { throw ShimDecodeError.missingOutput(name) }
+    return arr[0].intValue
 }
 
-private func makeZeroArray(description: MLFeatureDescription) throws -> MLMultiArray {
-    let dtype = description.multiArrayConstraint?.dataType ?? .float32
-    let rawShape = description.multiArrayConstraint?.shape ?? [1]
-    let resolvedShape: [NSNumber] = rawShape.isEmpty
-        ? [1]
-        : rawShape.map { dim in dim.intValue > 0 ? dim : NSNumber(value: 1) }
-    let arr = try MLMultiArray(shape: resolvedShape, dataType: dtype)
-    for idx in 0..<arr.count {
-        arr[idx] = 0
+/// Recurrent prediction-network state carried across tokens and across 15 s windows.
+private struct DecoderState {
+    var h: MLMultiArray
+    var c: MLMultiArray
+    var output: MLMultiArray
+}
+
+/// Feeds `token` through the LSTM prediction network, returning its output and next state.
+private func stepDecoder(_ model: MLModel, token: Int32, h: MLMultiArray, c: MLMultiArray) throws -> DecoderState {
+    let provider = try MLDictionaryFeatureProvider(dictionary: [
+        "targets": MLFeatureValue(multiArray: try int32Tensor([1, 1], value: token)),
+        "target_length": MLFeatureValue(multiArray: try int32Tensor([1], value: 1)),
+        "h_in": MLFeatureValue(multiArray: h),
+        "c_in": MLFeatureValue(multiArray: c),
+    ])
+    let out = try model.prediction(from: provider)
+    return DecoderState(
+        h: try multiArrayOutput(out, "h_out"),
+        c: try multiArrayOutput(out, "c_out"),
+        output: try multiArrayOutput(out, "decoder")
+    )
+}
+
+/// Picks how many samples of `samples[0..<available]` go into the next window: everything if it
+/// fits, else a cut at the quietest 20 ms frame in the window's last 3 s so no word is split.
+private func windowLength(_ samples: UnsafePointer<Float>, available: Int) -> Int {
+    guard available > kWindowSamples else { return available }
+    var bestEnd = kWindowSamples
+    var bestEnergy = Float.infinity
+    var frameEnd = kWindowSamples
+    while frameEnd - kCutFrameSamples >= kWindowSamples - kCutSearchSamples {
+        var energy: Float = 0
+        for idx in (frameEnd - kCutFrameSamples)..<frameEnd {
+            energy += samples[idx] * samples[idx]
+        }
+        if energy < bestEnergy {
+            bestEnergy = energy
+            bestEnd = frameEnd - kCutFrameSamples / 2
+        }
+        frameEnd -= kCutFrameSamples
     }
-    return arr
+    return bestEnd
+}
+
+/// Runs preprocessor + encoder over one zero-padded 15 s window of `count` real samples.
+private func encodeWindow(
+    handle: CoreMlParakeetHandle,
+    samples: UnsafePointer<Float>,
+    count: Int
+) throws -> (encoder: MLMultiArray, frames: Int, encOut: MLFeatureProvider) {
+    let audio = try MLMultiArray(shape: [1, NSNumber(value: kWindowSamples)], dataType: .float32)
+    let dst = audio.dataPointer.assumingMemoryBound(to: Float.self)
+    dst.update(from: samples, count: count)
+    (dst + count).update(repeating: 0, count: kWindowSamples - count)
+
+    let prepOut = try handle.preprocessor.prediction(from: MLDictionaryFeatureProvider(dictionary: [
+        "audio_signal": MLFeatureValue(multiArray: audio),
+        "audio_length": MLFeatureValue(multiArray: try int32Tensor([1], value: Int32(count))),
+    ]))
+    let encOut = try handle.encoder.prediction(from: MLDictionaryFeatureProvider(dictionary: [
+        "mel": MLFeatureValue(multiArray: try multiArrayOutput(prepOut, "mel")),
+        "mel_length": MLFeatureValue(multiArray: try multiArrayOutput(prepOut, "mel_length")),
+    ]))
+    let encoder = try multiArrayOutput(encOut, "encoder")
+    guard encoder.shape.count == 3 else {
+        throw ShimDecodeError.missingOutput("encoder [1, D, T]")
+    }
+    let maxFrames = encoder.shape[2].intValue
+    let frames = min(max(try scalarInt(encOut, "encoder_length"), 0), maxFrames)
+    return (encoder, frames, encOut)
+}
+
+/// NeMo greedy TDT decode over one encoder window, continuing from `state` / `lastToken`.
+private func decodeWindow(
+    handle: CoreMlParakeetHandle,
+    encoder: MLMultiArray,
+    frames: Int,
+    state: inout DecoderState,
+    remainingCapacity: Int
+) throws -> [DecodedTokenEntry] {
+    let featureDim = encoder.shape[1].intValue
+    let dimStride = encoder.strides[1].intValue
+    let timeStride = encoder.strides[2].intValue
+    let encStep = try MLMultiArray(shape: [1, NSNumber(value: featureDim), 1], dataType: .float32)
+    let stepPtr = encStep.dataPointer.assumingMemoryBound(to: Float.self)
+
+    var entries: [DecodedTokenEntry] = []
+    var frame = 0
+    var symbolsOnFrame = 0
+    var loadedFrame = -1
+
+    while frame < frames {
+        if loadedFrame != frame {
+            for d in 0..<featureDim {
+                stepPtr[d] = readFloatValue(encoder, linearIndex: d * dimStride + frame * timeStride)
+            }
+            loadedFrame = frame
+        }
+        let out = try handle.joint.prediction(from: MLDictionaryFeatureProvider(dictionary: [
+            "encoder_step": MLFeatureValue(multiArray: encStep),
+            "decoder_step": MLFeatureValue(multiArray: state.output),
+        ]))
+        let token = Int32(try scalarInt(out, "token_id"))
+        let duration = max(try scalarInt(out, "duration"), 0)
+        let prob = try multiArrayOutput(out, "token_prob")[0].floatValue
+
+        if token == handle.blankId {
+            frame += max(duration, 1)
+            symbolsOnFrame = 0
+            continue
+        }
+
+        if entries.count >= remainingCapacity {
+            throw ShimDecodeError.bufferTooSmall
+        }
+        entries.append(DecodedTokenEntry(
+            tokenId: token,
+            durationSteps: Int32(duration),
+            confidence: prob.isFinite ? min(max(prob, 0), 1) : 0,
+            frameIndex: frame
+        ))
+        state = try stepDecoder(handle.decoder, token: token, h: state.h, c: state.c)
+
+        if duration > 0 {
+            frame += duration
+            symbolsOnFrame = 0
+        } else {
+            symbolsOnFrame += 1
+            if symbolsOnFrame >= kMaxSymbolsPerEncoderStep {
+                frame += 1
+                symbolsOnFrame = 0
+            }
+        }
+    }
+    return entries
 }
 
 private func isLengthKey(_ key: String) -> Bool {
     let lower = key.lowercased()
     return lower.contains("length") || lower.hasSuffix("_len") || lower == "len"
-}
-
-private func buildPreprocessorProvider(
-    model: MLModel,
-    audioArray: MLMultiArray,
-    sampleCount: Int
-) throws -> MLFeatureProvider {
-    let inputs = model.modelDescription.inputDescriptionsByName
-    var dict: [String: MLFeatureValue] = [:]
-
-    // Pick audio signal key deterministically (prefer canonical Parakeet names).
-    let sortedKeys = inputs.keys.sorted()
-    let audioKey: String
-    if inputs["audio_signal"] != nil {
-        audioKey = "audio_signal"
-    } else if inputs["audio"] != nil {
-        audioKey = "audio"
-    } else if let nonLength = sortedKeys.first(where: { !isLengthKey($0) }) {
-        audioKey = nonLength
-    } else {
-        audioKey = "audio_signal"
-    }
-    dict[audioKey] = MLFeatureValue(multiArray: audioArray)
-
-    // Populate explicit `audio_length` (or length-named input) whenever the preprocessor declares one.
-    let lengthCandidates = ["audio_length", "audio_signal_length", "length"]
-    if let matchedLenKey = lengthCandidates.first(where: { inputs[$0] != nil })
-        ?? sortedKeys.first(where: { $0 != audioKey && isLengthKey($0) })
-    {
-        let lenArray = try makeScalarLengthArray(value: sampleCount, description: inputs[matchedLenKey])
-        dict[matchedLenKey] = MLFeatureValue(multiArray: lenArray)
-    }
-
-    return try MLDictionaryFeatureProvider(dictionary: dict)
 }
 
 private func mapProviderForModel(
@@ -277,334 +361,6 @@ private func argmaxWithSoftmaxConfidence(
     }
     let prob: Float = sumExp > 0.0 ? Float(1.0 / sumExp) : 0.0
     return (bestIdx, min(max(prob, 0.0), 1.0))
-}
-
-private func findPrimaryEncoderArray(_ encOut: MLFeatureProvider) -> (name: String, array: MLMultiArray)? {
-    let preferredNames = ["encoder_outputs", "encoder_output", "encoder", "encoded"]
-    for name in preferredNames {
-        if let arr = encOut.featureValue(for: name)?.multiArrayValue {
-            return (name, arr)
-        }
-    }
-    for name in encOut.featureNames.sorted() where !isLengthKey(name) {
-        if let arr = encOut.featureValue(for: name)?.multiArrayValue {
-            return (name, arr)
-        }
-    }
-    return nil
-}
-
-private func extractEncoderLength(_ encOut: MLFeatureProvider, defaultFrames: Int) -> Int {
-    let lenNames = ["encoder_length", "encoded_length", "encoder_lengths", "length"]
-    for name in lenNames {
-        if let arr = encOut.featureValue(for: name)?.multiArrayValue, arr.count > 0 {
-            let v = arr[0].intValue
-            if v > 0 {
-                return min(v, defaultFrames)
-            }
-        }
-    }
-    return defaultFrames
-}
-
-private func sliceEncoderFrame(
-    encoderArray: MLMultiArray,
-    frameIndex: Int,
-    featureDim: Int,
-    timeIsLastAxis: Bool,
-    targetDescription: MLFeatureDescription?
-) throws -> MLMultiArray {
-    let targetShape: [NSNumber] = timeIsLastAxis
-        ? [1, NSNumber(value: featureDim), 1]
-        : [1, 1, NSNumber(value: featureDim)]
-    let dtype = targetDescription?.multiArrayConstraint?.dataType ?? .float32
-    let frameArray = try MLMultiArray(shape: targetShape, dataType: dtype)
-    let strides = encoderArray.strides.map { $0.intValue }
-
-    if encoderArray.shape.count == 3, strides.count == 3 {
-        let s1 = strides[1]
-        let s2 = strides[2]
-        for d in 0..<featureDim {
-            let srcIdx = timeIsLastAxis ? (d * s1 + frameIndex * s2) : (frameIndex * s1 + d * s2)
-            let val = readFloatValue(encoderArray, linearIndex: srcIdx)
-            frameArray[d] = NSNumber(value: val)
-        }
-    } else if encoderArray.shape.count == 2, strides.count == 2 {
-        let s0 = strides[0]
-        let s1 = strides[1]
-        for d in 0..<featureDim {
-            let srcIdx = timeIsLastAxis ? (d * s0 + frameIndex * s1) : (frameIndex * s0 + d * s1)
-            let val = readFloatValue(encoderArray, linearIndex: srcIdx)
-            frameArray[d] = NSNumber(value: val)
-        }
-    } else {
-        throw ShimDecodeError.invalidTensorLayout("unsupported encoder rank \(encoderArray.shape.count)")
-    }
-    return frameArray
-}
-
-private func decoderExpectsAutoregressiveStep(_ model: MLModel) -> Bool {
-    let inputs = model.modelDescription.inputDescriptionsByName
-    let targetKeys = ["targets", "target", "decoder_input", "target_tokens", "token"]
-    return targetKeys.contains(where: { inputs[$0] != nil })
-}
-
-private func runAutoregressiveTdtDecode(
-    handle: CoreMlParakeetHandle,
-    encOut: MLFeatureProvider,
-    outCapacity: Int
-) throws -> [DecodedTokenEntry]? {
-    guard let (_, encoderArray) = findPrimaryEncoderArray(encOut) else {
-        return nil
-    }
-    let shape = encoderArray.shape.map { $0.intValue }
-    let featureDim: Int
-    let maxFrames: Int
-    let timeIsLastAxis: Bool
-
-    let decInputs = handle.decoderJoint.modelDescription.inputDescriptionsByName
-    let encInputKey = ["encoder_step", "encoder_outputs", "encoder_frame", "encoder"]
-        .first(where: { decInputs[$0] != nil })
-        ?? decInputs.keys.sorted().first(where: { $0.lowercased().contains("enc") && !isLengthKey($0) })
-    guard let encInputKey else {
-        return nil
-    }
-
-    if shape.count == 3 {
-        let d1 = shape[1]
-        let d2 = shape[2]
-        // Infer [1, D, T] vs [1, T, D] from decoder input constraint when available.
-        let constraintShape = decInputs[encInputKey]?.multiArrayConstraint?.shape.map { $0.intValue } ?? []
-        if constraintShape.count == 3, constraintShape[1] == d1, constraintShape[2] == 1 {
-            featureDim = d1
-            maxFrames = d2
-            timeIsLastAxis = true
-        } else if constraintShape.count == 3, constraintShape[2] == d2, constraintShape[1] == 1 {
-            featureDim = d2
-            maxFrames = d1
-            timeIsLastAxis = false
-        } else {
-            // NeMo/FluidAudio Parakeet CoreML default layout is [1, D=1024, T].
-            featureDim = d1
-            maxFrames = d2
-            timeIsLastAxis = true
-        }
-    } else if shape.count == 2 {
-        featureDim = shape[0]
-        maxFrames = shape[1]
-        timeIsLastAxis = true
-    } else {
-        return nil
-    }
-
-    let totalFrames = extractEncoderLength(encOut, defaultFrames: maxFrames)
-    if totalFrames <= 0 || featureDim <= 0 {
-        return []
-    }
-
-    guard let targetKey = ["targets", "target", "decoder_input", "target_tokens", "token"]
-        .first(where: { decInputs[$0] != nil })
-    else {
-        return nil
-    }
-    let targetLenKey = ["target_length", "targets_length", "decoder_length"]
-        .first(where: { decInputs[$0] != nil })
-
-    // Initialize explicit recurrent state tensors (e.g. h_in / c_in) when the model is not using MLState.
-    let hInKey = ["h_in", "hidden_in", "state_h", "h"].first(where: { decInputs[$0] != nil })
-    let cInKey = ["c_in", "cell_in", "state_c", "c"].first(where: { decInputs[$0] != nil })
-    var hState: MLMultiArray? = nil
-    var cState: MLMultiArray? = nil
-    if let hInKey, let desc = decInputs[hInKey] {
-        hState = try makeZeroArray(description: desc)
-    }
-    if let cInKey, let desc = decInputs[cInKey] {
-        cState = try makeZeroArray(description: desc)
-    }
-
-    var results: [DecodedTokenEntry] = []
-    var lastToken = 0
-    var frameIdx = 0
-    var symbolsOnStep = 0
-
-    while frameIdx < totalFrames {
-        let encFrame = try sliceEncoderFrame(
-            encoderArray: encoderArray,
-            frameIndex: frameIdx,
-            featureDim: featureDim,
-            timeIsLastAxis: timeIsLastAxis,
-            targetDescription: decInputs[encInputKey]
-        )
-
-        var stepDict: [String: MLFeatureValue] = [
-            encInputKey: MLFeatureValue(multiArray: encFrame),
-            targetKey: MLFeatureValue(
-                multiArray: try makeTokenArray(tokenId: lastToken, description: decInputs[targetKey])
-            ),
-        ]
-        if let targetLenKey {
-            stepDict[targetLenKey] = MLFeatureValue(
-                multiArray: try makeScalarLengthArray(value: 1, description: decInputs[targetLenKey])
-            )
-        }
-        if let hInKey, let hState {
-            stepDict[hInKey] = MLFeatureValue(multiArray: hState)
-        }
-        if let cInKey, let cState {
-            stepDict[cInKey] = MLFeatureValue(multiArray: cState)
-        }
-
-        let stepProvider = try MLDictionaryFeatureProvider(dictionary: stepDict)
-        let stepOut: MLFeatureProvider
-        if #available(macOS 15.0, *), let state = handle.decoderStateBox as? MLState {
-            stepOut = try handle.decoderJoint.prediction(from: stepProvider, using: state)
-        } else {
-            stepOut = try handle.decoderJoint.prediction(from: stepProvider)
-        }
-
-        let tokenId: Int
-        let tokenProb: Float
-        let durationStep: Int
-        let blankId: Int
-
-        if let tokLogits = stepOut.featureValue(for: "token_logits")?.multiArrayValue {
-            let vocabCount = tokLogits.count
-            blankId = max(vocabCount - 1, 0)
-            let picked = argmaxWithSoftmaxConfidence(tokLogits, start: 0, count: vocabCount)
-            tokenId = picked.index
-            tokenProb = picked.probability
-            if let durLogits = stepOut.featureValue(for: "duration_logits")?.multiArrayValue,
-                durLogits.count > 0
-            {
-                let durPick = argmaxWithSoftmaxConfidence(durLogits, start: 0, count: durLogits.count)
-                durationStep = durPick.index
-            } else {
-                durationStep = 1
-            }
-        } else if let jointLogits = (stepOut.featureValue(for: "logits")
-            ?? stepOut.featureValue(for: "joint_logits"))?.multiArrayValue,
-            jointLogits.count > kDefaultTdtDurationBins
-        {
-            let vocabCount = jointLogits.count - kDefaultTdtDurationBins
-            blankId = max(vocabCount - 1, 0)
-            let picked = argmaxWithSoftmaxConfidence(jointLogits, start: 0, count: vocabCount)
-            tokenId = picked.index
-            tokenProb = picked.probability
-            let durPick = argmaxWithSoftmaxConfidence(
-                jointLogits,
-                start: vocabCount,
-                count: kDefaultTdtDurationBins
-            )
-            durationStep = durPick.index
-        } else {
-            // Output schema does not expose step logits; defer to single-shot extraction fallback.
-            return nil
-        }
-
-        if tokenId == blankId {
-            frameIdx += max(1, durationStep)
-            symbolsOnStep = 0
-            continue
-        }
-
-        if results.count >= outCapacity {
-            throw ShimDecodeError.bufferTooSmall
-        }
-        results.append(
-            DecodedTokenEntry(
-                tokenId: Int32(tokenId),
-                durationSteps: Int32(max(1, durationStep)),
-                confidence: tokenProb,
-                frameIndex: frameIdx
-            )
-        )
-        lastToken = tokenId
-
-        // Commit updated recurrent state only after emitting a non-blank token.
-        if let nextH = (stepOut.featureValue(for: "h_out")
-            ?? stepOut.featureValue(for: "hidden_out")
-            ?? stepOut.featureValue(for: "h_next"))?.multiArrayValue
-        {
-            hState = nextH
-        }
-        if let nextC = (stepOut.featureValue(for: "c_out")
-            ?? stepOut.featureValue(for: "cell_out")
-            ?? stepOut.featureValue(for: "c_next"))?.multiArrayValue
-        {
-            cState = nextC
-        }
-
-        if durationStep > 0 {
-            frameIdx += durationStep
-            symbolsOnStep = 0
-        } else {
-            symbolsOnStep += 1
-            if symbolsOnStep >= kMaxSymbolsPerEncoderStep {
-                frameIdx += 1
-                symbolsOnStep = 0
-            }
-        }
-    }
-
-    return results
-}
-
-private func runSingleShotDecode(
-    handle: CoreMlParakeetHandle,
-    encOut: MLFeatureProvider,
-    outCapacity: Int
-) throws -> [DecodedTokenEntry] {
-    let decProvider = try mapProviderForModel(source: encOut, targetModel: handle.decoderJoint)
-    let decOut: MLFeatureProvider
-    if #available(macOS 15.0, *), let state = handle.decoderStateBox as? MLState {
-        decOut = try handle.decoderJoint.prediction(from: decProvider, using: state)
-    } else {
-        decOut = try handle.decoderJoint.prediction(from: decProvider)
-    }
-
-    if let tokenFeature = decOut.featureValue(for: "tokens")?.multiArrayValue {
-        let count = tokenFeature.count
-        if count > outCapacity {
-            throw ShimDecodeError.bufferTooSmall
-        }
-        let durArray = decOut.featureValue(for: "durations")?.multiArrayValue
-        let confArray = decOut.featureValue(for: "confidences")?.multiArrayValue
-        var entries: [DecodedTokenEntry] = []
-        entries.reserveCapacity(count)
-        var cursor = 0
-        for idx in 0..<count {
-            let tok = tokenFeature[idx].int32Value
-            let dur: Int32 = if let durArray, idx < durArray.count {
-                max(1, durArray[idx].int32Value)
-            } else {
-                1
-            }
-            let conf: Float = if let confArray, idx < confArray.count {
-                confArray[idx].floatValue
-            } else {
-                1.0
-            }
-            entries.append(
-                DecodedTokenEntry(
-                    tokenId: tok,
-                    durationSteps: dur,
-                    confidence: conf,
-                    frameIndex: cursor
-                )
-            )
-            cursor += Int(dur)
-        }
-        return entries
-    }
-
-    // Fallback: greedy argmax over frame-level `[1, T, V]` or `[T, V]` logits if present.
-    if let logits = (decOut.featureValue(for: "logits")
-        ?? decOut.featureValue(for: "token_logits"))?.multiArrayValue
-    {
-        return try decodeFrameLogitsGreedy(logits: logits, outCapacity: outCapacity)
-    }
-
-    return []
 }
 
 private func decodeFrameLogitsGreedy(
@@ -736,13 +492,15 @@ public func owo_coreml_compute_units_cpu_and_ane() -> Int32 {
     return Int32(MLComputeUnits.cpuAndNeuralEngine.rawValue)
 }
 
-/// Opens precompiled Parakeet TDT `.mlmodelc` bundles configured for `cpuAndNeuralEngine`.
+/// Opens the four precompiled Parakeet TDT `.mlmodelc` bundles configured for `cpuAndNeuralEngine`.
 @_cdecl("owo_coreml_parakeet_open")
 public func owo_coreml_parakeet_open(
     preprocessorPath: UnsafePointer<CChar>?,
     encoderPath: UnsafePointer<CChar>?,
-    decoderJointPath: UnsafePointer<CChar>?,
+    decoderPath: UnsafePointer<CChar>?,
+    jointPath: UnsafePointer<CChar>?,
     ctcSpotterPath: UnsafePointer<CChar>?,
+    blankId: Int32,
     computeUnits: Int32,
     fastPrediction: UInt8,
     errBuf: UnsafeMutablePointer<UInt8>?,
@@ -757,50 +515,27 @@ public func owo_coreml_parakeet_open(
         return nil
     }
 
-    guard
-        let preprocessorPath,
-        let encoderPath,
-        let decoderJointPath
-    else {
+    guard let preprocessorPath, let encoderPath, let decoderPath, let jointPath, blankId > 0 else {
         writeErrorMessage(
-            "required .mlmodelc bundle path pointer was null",
+            "required .mlmodelc bundle path pointer was null or blank id was not positive",
             buffer: errBuf,
             capacity: errBufLen
         )
         return nil
     }
 
-    let prepStr = String(cString: preprocessorPath)
-    let encStr = String(cString: encoderPath)
-    let decStr = String(cString: decoderJointPath)
     let config = makeAneConfiguration(fastPrediction: fastPrediction != 0)
-
     do {
-        let prepModel = try loadPrecompiledModel(at: prepStr, config: config)
-        let encModel = try loadPrecompiledModel(at: encStr, config: config)
-        let decModel = try loadPrecompiledModel(at: decStr, config: config)
-
-        let ctcModel: MLModel?
-        if let ctcSpotterPath {
-            let ctcStr = String(cString: ctcSpotterPath)
-            ctcModel = try loadPrecompiledModel(at: ctcStr, config: config)
-        } else {
-            ctcModel = nil
+        let ctcModel: MLModel? = try ctcSpotterPath.map {
+            try loadPrecompiledModel(at: String(cString: $0), config: config)
         }
-
-        var stateBox: AnyObject? = nil
-        if #available(macOS 15.0, *) {
-            if decModel.modelDescription.stateDescriptionsByName.isEmpty == false {
-                stateBox = decModel.makeState()
-            }
-        }
-
         let handle = CoreMlParakeetHandle(
-            preprocessor: prepModel,
-            encoder: encModel,
-            decoderJoint: decModel,
+            preprocessor: try loadPrecompiledModel(at: String(cString: preprocessorPath), config: config),
+            encoder: try loadPrecompiledModel(at: String(cString: encoderPath), config: config),
+            decoder: try loadPrecompiledModel(at: String(cString: decoderPath), config: config),
+            joint: try loadPrecompiledModel(at: String(cString: jointPath), config: config),
             ctcSpotter: ctcModel,
-            decoderStateBox: stateBox
+            blankId: blankId
         )
         return Unmanaged.passRetained(handle).toOpaque()
     } catch {
@@ -814,12 +549,16 @@ public func owo_coreml_parakeet_open(
 }
 
 /// Runs a serialized CoreML ANE Parakeet TDT inference pass over validated 16 kHz mono PCM.
+///
+/// Audio longer than one 15 s encoder window is split into consecutive windows; the decoder
+/// state and frame offset carry across windows so the transcript stays one token stream.
 @_cdecl("owo_coreml_parakeet_transcribe")
 public func owo_coreml_parakeet_transcribe(
     rawHandle: UnsafeMutableRawPointer?,
     samplesPtr: UnsafePointer<Float>?,
     sampleCount: Int,
     outTokens: UnsafeMutablePointer<Int32>?,
+    outFrames: UnsafeMutablePointer<Int32>?,
     outDurations: UnsafeMutablePointer<Int32>?,
     outConfidences: UnsafeMutablePointer<Float>?,
     outCapacity: Int,
@@ -832,6 +571,7 @@ public func owo_coreml_parakeet_transcribe(
         let samplesPtr,
         sampleCount > 0,
         let outTokens,
+        let outFrames,
         let outDurations,
         let outConfidences,
         outCapacity > 0,
@@ -842,72 +582,55 @@ public func owo_coreml_parakeet_transcribe(
     }
 
     let handle = Unmanaged<CoreMlParakeetHandle>.fromOpaque(rawHandle).takeUnretainedValue()
-    // Strict single-writer serialization on MLState (Apple MLState.h requirement).
-    handle.stateLock.lock()
-    defer { handle.stateLock.unlock() }
+    handle.lock.lock()
+    defer { handle.lock.unlock() }
 
     do {
-        let shape: [NSNumber] = [1, NSNumber(value: sampleCount)]
-        let audioArray = try MLMultiArray(shape: shape, dataType: .float32)
-        let dstPtr = audioArray.dataPointer.assumingMemoryBound(to: Float.self)
-        dstPtr.update(from: samplesPtr, count: sampleCount)
+        // NeMo starts the prediction network from the blank token with zero LSTM state.
+        let zeroH = try MLMultiArray(shape: [2, 1, 640], dataType: .float32)
+        let zeroC = try MLMultiArray(shape: [2, 1, 640], dataType: .float32)
+        zeroH.dataPointer.assumingMemoryBound(to: Float.self).update(repeating: 0, count: zeroH.count)
+        zeroC.dataPointer.assumingMemoryBound(to: Float.self).update(repeating: 0, count: zeroC.count)
+        var state = try stepDecoder(handle.decoder, token: handle.blankId, h: zeroH, c: zeroC)
 
-        let prepProvider = try buildPreprocessorProvider(
-            model: handle.preprocessor,
-            audioArray: audioArray,
-            sampleCount: sampleCount
-        )
-        let prepOut = try handle.preprocessor.prediction(from: prepProvider)
-
-        let encProvider = try mapProviderForModel(source: prepOut, targetModel: handle.encoder)
-        let encOut = try handle.encoder.prediction(from: encProvider)
-
-        // Reset stateful decoder MLState at the start of each segment if applicable.
-        if #available(macOS 15.0, *),
-            handle.decoderJoint.modelDescription.stateDescriptionsByName.isEmpty == false
-        {
-            handle.decoderStateBox = handle.decoderJoint.makeState()
-        }
-
-        var entries: [DecodedTokenEntry]
-        if decoderExpectsAutoregressiveStep(handle.decoderJoint),
-            let stepped = try runAutoregressiveTdtDecode(
+        var entries: [DecodedTokenEntry] = []
+        var frameOffset = 0
+        var windowStart = 0
+        while windowStart < sampleCount {
+            let count = windowLength(samplesPtr + windowStart, available: sampleCount - windowStart)
+            let window = try encodeWindow(handle: handle, samples: samplesPtr + windowStart, count: count)
+            var windowEntries = try decodeWindow(
                 handle: handle,
-                encOut: encOut,
-                outCapacity: outCapacity
+                encoder: window.encoder,
+                frames: window.frames,
+                state: &state,
+                remainingCapacity: outCapacity - entries.count
             )
-        {
-            entries = stepped
-        } else {
-            entries = try runSingleShotDecode(
-                handle: handle,
-                encOut: encOut,
-                outCapacity: outCapacity
-            )
-        }
-
-        if let ctcSpotter = handle.ctcSpotter {
-            try applyOptionalCtcSpotter(
-                ctcSpotter: ctcSpotter,
-                encOut: encOut,
-                entries: &entries,
-                outCapacity: outCapacity
-            )
+            if let ctcSpotter = handle.ctcSpotter {
+                try applyOptionalCtcSpotter(
+                    ctcSpotter: ctcSpotter,
+                    encOut: window.encOut,
+                    entries: &windowEntries,
+                    outCapacity: outCapacity - entries.count
+                )
+            }
+            entries += windowEntries.map { entry in
+                var shifted = entry
+                shifted.frameIndex += frameOffset
+                return shifted
+            }
+            frameOffset += window.frames
+            windowStart += count
         }
 
         if entries.count > outCapacity {
-            writeErrorMessage(
-                "decoded token count exceeds caller output buffer capacity",
-                buffer: errBuf,
-                capacity: errBufLen
-            )
-            return kStatusBufferTooSmall
+            throw ShimDecodeError.bufferTooSmall
         }
-
-        for idx in 0..<entries.count {
-            outTokens[idx] = entries[idx].tokenId
-            outDurations[idx] = entries[idx].durationSteps
-            outConfidences[idx] = entries[idx].confidence
+        for (idx, entry) in entries.enumerated() {
+            outTokens[idx] = entry.tokenId
+            outFrames[idx] = Int32(clamping: entry.frameIndex)
+            outDurations[idx] = entry.durationSteps
+            outConfidences[idx] = entry.confidence
         }
         outLen.pointee = entries.count
         return kStatusOk
@@ -920,7 +643,7 @@ public func owo_coreml_parakeet_transcribe(
         return kStatusBufferTooSmall
     } catch {
         writeErrorMessage(
-            "CoreML ANE inference failed: \(error.localizedDescription)",
+            "CoreML ANE inference failed: \(error)",
             buffer: errBuf,
             capacity: errBufLen
         )

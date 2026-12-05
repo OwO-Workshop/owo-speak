@@ -37,6 +37,7 @@ pub use coreml_ane::{
     COREML_COMPUTE_UNITS_CPU_AND_ANE, CoreMlComputeUnits, CoreMlOptimizationStrategy,
     CoreMlParakeetBackend, CoreMlParakeetConfig, CoreMlRuntime, PARAKEET_FRAME_STRIDE_MS,
     TdtEmittedToken, ValidatedParakeetBundles, coreml_sdk_cpu_and_ane_raw, decode_tdt_tokens,
+    parse_parakeet_vocab_json,
 };
 pub use error::{AsrError, AsrResult};
 pub use filter::{

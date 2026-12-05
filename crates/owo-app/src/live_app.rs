@@ -29,8 +29,8 @@ use owo_asr::{
     AppleSpeechBackend, AppleSpeechConfig, ApprovedModelRoot, AsrBackend, AsrError, AsrRequest,
     CoreMlParakeetBackend, CoreMlParakeetConfig, FixtureAsrBackend, HotwordEntry, HotwordHints,
     MAX_CLAUSE_PAUSE_MS, MAX_HOTWORD_ALIASES, MIN_CLAUSE_PAUSE_MS, ModelBundleLimits,
-    ProgressiveAsrSession, ProgressiveConfig, VAD_CONTINUE_THRESHOLD, samples_to_duration_ms,
-    validate_mlmodelc_bundle,
+    ProgressiveAsrSession, ProgressiveConfig, VAD_CONTINUE_THRESHOLD, parse_parakeet_vocab_json,
+    samples_to_duration_ms, validate_mlmodelc_bundle,
 };
 use owo_audio::{
     AudioConfig, AudioSupervisor, AudioTransferConsumer, AuhalCaptureFactory, CaptureMode,
@@ -1210,10 +1210,21 @@ pub fn approved_model_root_for(dir: &Path) -> ApprovedModelRoot {
     ApprovedModelRoot::SecurityScopedDirectory(dir.to_path_buf())
 }
 
+/// Upstream FluidAudio token table shipped next to the four Parakeet `.mlmodelc` bundles.
+const PARAKEET_VOCAB_FILE: &str = "parakeet_vocab.json";
+
+fn rel_file_name(rel: &Path) -> &str {
+    rel.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_default()
+}
+
 /// Discovers and validates a local CoreML ANE Parakeet TDT `.mlmodelc` layout under `models_dir`,
 /// supporting BOTH:
-/// - flat layout (`<models_dir>/{preprocessor,encoder,decoder_joint}.mlmodelc` + `vocab.txt`), and
-/// - nested layout (`<models_dir>/parakeet-tdt-0.6b-v{2,3}.mlmodelc/{preprocessor,encoder,decoder_joint}.mlmodelc` + `vocab.txt`, plus optional `preferred_model_id`).
+/// - flat layout (`<models_dir>/{Preprocessor,Encoder,Decoder,JointDecision}.mlmodelc` + `parakeet_vocab.json`), and
+/// - nested layout (`<models_dir>/parakeet-tdt-0.6b-v{2,3}.mlmodelc/` holding the same files, plus optional `preferred_model_id`).
+///
+/// This is the upstream FluidInference CoreML export layout, shipped unmodified by `owo-fetch`.
 ///
 /// Returns `Ok(None)` when no Parakeet bundle is installed, `Ok(Some(cfg))` when all required
 /// bundles pass [`validate_mlmodelc_bundle`], or `Err(reason)` when a partial/corrupt/unapproved
@@ -1261,42 +1272,34 @@ pub fn discover_coreml_parakeet_config(
             continue;
         }
 
-        let pre_rel = prefix.join("preprocessor.mlmodelc");
-        let enc_rel = prefix.join("encoder.mlmodelc");
-        let dec_rel = prefix.join("decoder_joint.mlmodelc");
+        let pre_rel = prefix.join("Preprocessor.mlmodelc");
+        let enc_rel = prefix.join("Encoder.mlmodelc");
+        let dec_rel = prefix.join("Decoder.mlmodelc");
+        let joint_rel = prefix.join("JointDecision.mlmodelc");
         let ctc_rel = prefix.join("ctc_spotter.mlmodelc");
-        let vocab_path = base_dir.join("vocab.txt");
+        let vocab_path = base_dir.join(PARAKEET_VOCAB_FILE);
 
-        let pre_exists = models_dir.join(&pre_rel).is_dir();
-        let enc_exists = models_dir.join(&enc_rel).is_dir();
-        let dec_exists = models_dir.join(&dec_rel).is_dir();
+        let required = [&pre_rel, &enc_rel, &dec_rel, &joint_rel]
+            .map(|rel| (rel_file_name(rel), models_dir.join(rel).is_dir()));
         let vocab_exists = vocab_path.is_file();
 
-        let any_present = pre_exists || enc_exists || dec_exists || vocab_exists;
-        if !any_present {
+        if !vocab_exists && required.iter().all(|(_, present)| !present) {
             if !prefix.as_os_str().is_empty() && first_error.is_none() {
                 first_error = Some(format!(
-                    "Parakeet bundle directory `{}` is missing preprocessor.mlmodelc, encoder.mlmodelc, decoder_joint.mlmodelc, and vocab.txt",
+                    "Parakeet bundle directory `{}` is missing Preprocessor, Encoder, Decoder and JointDecision .mlmodelc and {PARAKEET_VOCAB_FILE}",
                     base_dir.display()
                 ));
             }
             continue;
         }
 
-        if !(pre_exists && enc_exists && dec_exists && vocab_exists) {
-            let mut missing = Vec::new();
-            if !pre_exists {
-                missing.push("preprocessor.mlmodelc");
-            }
-            if !enc_exists {
-                missing.push("encoder.mlmodelc");
-            }
-            if !dec_exists {
-                missing.push("decoder_joint.mlmodelc");
-            }
-            if !vocab_exists {
-                missing.push("vocab.txt");
-            }
+        let missing: Vec<&str> = required
+            .iter()
+            .filter(|(_, present)| !present)
+            .map(|(name, _)| *name)
+            .chain((!vocab_exists).then_some(PARAKEET_VOCAB_FILE))
+            .collect();
+        if !missing.is_empty() {
             if first_error.is_none() {
                 first_error = Some(format!(
                     "incomplete CoreML Parakeet layout in `{}` (missing: {})",
@@ -1307,31 +1310,25 @@ pub fn discover_coreml_parakeet_config(
             continue;
         }
 
-        let vocab_text = match std::fs::read_to_string(&vocab_path) {
-            Ok(t) => t,
+        let vocab = match std::fs::read_to_string(&vocab_path)
+            .map_err(|err| err.to_string())
+            .and_then(|text| parse_parakeet_vocab_json(&text).map_err(|err| err.to_string()))
+        {
+            Ok(vocab) => vocab,
             Err(err) => {
                 if first_error.is_none() {
                     first_error = Some(format!(
-                        "failed to read Parakeet vocab `{}`: {err}",
+                        "invalid Parakeet vocab `{}`: {err}",
                         vocab_path.display()
                     ));
                 }
                 continue;
             }
         };
-        let vocab: Vec<String> = vocab_text.lines().map(ToOwned::to_owned).collect();
-        if vocab.is_empty() {
-            if first_error.is_none() {
-                first_error = Some(format!(
-                    "Parakeet vocab `{}` is empty",
-                    vocab_path.display()
-                ));
-            }
-            continue;
-        }
 
         let approved_root = approved_model_root_for(models_dir);
-        let mut cfg = CoreMlParakeetConfig::new(approved_root, pre_rel, enc_rel, dec_rel, vocab);
+        let mut cfg =
+            CoreMlParakeetConfig::new(approved_root, pre_rel, enc_rel, dec_rel, joint_rel, vocab);
         if models_dir.join(&ctc_rel).is_dir() {
             cfg.ctc_spotter_rel = Some(ctc_rel);
         }
@@ -1360,12 +1357,15 @@ fn validate_coreml_parakeet_config(
     limits: &ModelBundleLimits,
 ) -> Result<(), String> {
     cfg.validate().map_err(|err| err.to_string())?;
-    validate_mlmodelc_bundle(&cfg.approved_root, &cfg.preprocessor_rel, limits)
-        .map_err(|err| format!("preprocessor.mlmodelc: {err}"))?;
-    validate_mlmodelc_bundle(&cfg.approved_root, &cfg.encoder_rel, limits)
-        .map_err(|err| format!("encoder.mlmodelc: {err}"))?;
-    validate_mlmodelc_bundle(&cfg.approved_root, &cfg.decoder_joint_rel, limits)
-        .map_err(|err| format!("decoder_joint.mlmodelc: {err}"))?;
+    for rel in [
+        &cfg.preprocessor_rel,
+        &cfg.encoder_rel,
+        &cfg.decoder_rel,
+        &cfg.joint_rel,
+    ] {
+        validate_mlmodelc_bundle(&cfg.approved_root, rel, limits)
+            .map_err(|err| format!("{}: {err}", rel_file_name(rel)))?;
+    }
     if let Some(ctc_rel) = &cfg.ctc_spotter_rel {
         validate_mlmodelc_bundle(&cfg.approved_root, ctc_rel, limits)
             .map_err(|err| format!("ctc_spotter.mlmodelc: {err}"))?;

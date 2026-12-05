@@ -13,6 +13,7 @@ mod coreml_ane_tests {
         ApprovedModelRoot, AsrBackend, AsrError, AsrRequest, AsrResult,
         COREML_COMPUTE_UNITS_CPU_AND_ANE, CoreMlParakeetBackend, CoreMlParakeetConfig,
         CoreMlRuntime, HotwordEntry, HotwordHints, TdtEmittedToken, coreml_sdk_cpu_and_ane_raw,
+        decode_tdt_tokens, parse_parakeet_vocab_json,
     };
 
     static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -33,9 +34,10 @@ mod coreml_ane_tests {
                 .join("Application Support")
                 .join("models");
             for name in [
-                "preprocessor.mlmodelc",
-                "encoder.mlmodelc",
-                "decoder_joint.mlmodelc",
+                "Preprocessor.mlmodelc",
+                "Encoder.mlmodelc",
+                "Decoder.mlmodelc",
+                "JointDecision.mlmodelc",
                 "ctc_spotter.mlmodelc",
             ] {
                 let dir = root.join(name);
@@ -107,9 +109,10 @@ mod coreml_ane_tests {
         let bundles = TempBundles::new("tdt")?;
         let mut cfg = CoreMlParakeetConfig::new(
             ApprovedModelRoot::XpcContainerLibrary(bundles.root.clone()),
-            PathBuf::from("preprocessor.mlmodelc"),
-            PathBuf::from("encoder.mlmodelc"),
-            PathBuf::from("decoder_joint.mlmodelc"),
+            PathBuf::from("Preprocessor.mlmodelc"),
+            PathBuf::from("Encoder.mlmodelc"),
+            PathBuf::from("Decoder.mlmodelc"),
+            PathBuf::from("JointDecision.mlmodelc"),
             vec![
                 "▁hello".to_owned(),
                 "▁parakeet".to_owned(),
@@ -127,16 +130,19 @@ mod coreml_ane_tests {
             tokens: vec![
                 TdtEmittedToken {
                     token_id: 0,
+                    start_frame: 0,
                     duration_steps: 2,
                     confidence: 0.97,
                 },
                 TdtEmittedToken {
                     token_id: 1,
+                    start_frame: 2,
                     duration_steps: 3,
                     confidence: 0.91,
                 },
                 TdtEmittedToken {
                     token_id: 2,
+                    start_frame: 5,
                     duration_steps: 2,
                     confidence: 0.95,
                 },
@@ -166,9 +172,10 @@ mod coreml_ane_tests {
         let bundles = TempBundles::new("reject")?;
         let cfg = CoreMlParakeetConfig::new(
             ApprovedModelRoot::XpcContainerLibrary(bundles.root.clone()),
-            PathBuf::from("preprocessor.mlmodelc"),
-            PathBuf::from("encoder.mlmodelc"),
-            PathBuf::from("decoder_joint.mlmodelc"),
+            PathBuf::from("Preprocessor.mlmodelc"),
+            PathBuf::from("Encoder.mlmodelc"),
+            PathBuf::from("Decoder.mlmodelc"),
+            PathBuf::from("JointDecision.mlmodelc"),
             vec!["▁ok".to_owned()],
         );
 
@@ -187,8 +194,9 @@ mod coreml_ane_tests {
         let bad_path_cfg = CoreMlParakeetConfig::new(
             ApprovedModelRoot::XpcContainerLibrary(bundles.root.clone()),
             PathBuf::from("../escape.mlmodelc"),
-            PathBuf::from("encoder.mlmodelc"),
-            PathBuf::from("decoder_joint.mlmodelc"),
+            PathBuf::from("Encoder.mlmodelc"),
+            PathBuf::from("Decoder.mlmodelc"),
+            PathBuf::from("JointDecision.mlmodelc"),
             vec!["▁ok".to_owned()],
         );
         let good_runtime = SimCoreMlRuntime {
@@ -200,6 +208,148 @@ mod coreml_ane_tests {
         };
         let err_path = CoreMlParakeetBackend::with_runtime(bad_path_cfg, Box::new(good_runtime));
         assert!(matches!(err_path, Err(AsrError::InvalidModelPath { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn tdt_word_timing_follows_emitted_start_frames_across_blank_gaps() -> AsrResult<()> {
+        let vocab = vec!["▁hi".to_owned(), "▁there".to_owned(), "s".to_owned()];
+        // Blanks between tokens advance frames without emitting; timing must use start_frame.
+        let tokens = [
+            TdtEmittedToken {
+                token_id: 0,
+                start_frame: 10,
+                duration_steps: 2,
+                confidence: 0.9,
+            },
+            TdtEmittedToken {
+                token_id: 1,
+                start_frame: 30,
+                duration_steps: 0,
+                confidence: 0.8,
+            },
+            TdtEmittedToken {
+                token_id: 2,
+                start_frame: 30,
+                duration_steps: 3,
+                confidence: 0.7,
+            },
+            // Blank id (== vocab.len()) is never a word even if a runtime reports it.
+            TdtEmittedToken {
+                token_id: 3,
+                start_frame: 40,
+                duration_steps: 1,
+                confidence: 0.9,
+            },
+        ];
+        let segments = decode_tdt_tokens(&tokens, &vocab, None, 10_000)?;
+        assert_eq!(segments.len(), 1);
+        let words = &segments[0].words;
+        assert_eq!(segments[0].text.expose(), "hi theres");
+        assert_eq!((words[0].start_ms, words[0].end_ms), (800, 960));
+        assert_eq!((words[1].start_ms, words[1].end_ms), (2_400, 2_640));
+        Ok(())
+    }
+
+    fn vocab_json(entries: usize, stray: &[&str]) -> String {
+        let pieces = (0..entries)
+            .map(|i| format!("\"{i}\": \"p{i}\""))
+            .chain(
+                stray
+                    .iter()
+                    .enumerate()
+                    .map(|(k, piece)| format!("\"{}\" : \"{piece}\"", entries + k)),
+            )
+            .collect::<Vec<_>>();
+        format!("{{{}}}", pieces.join(",\n"))
+    }
+
+    #[test]
+    fn parakeet_vocab_json_keeps_sentencepiece_ids_and_drops_v2_stray_tail() -> AsrResult<()> {
+        // v3: 8192 pieces, blank = 8192.
+        assert_eq!(
+            parse_parakeet_vocab_json(&vocab_json(8_192, &[]))?.len(),
+            8_192
+        );
+        // v2 FluidAudio JSON: 1024 pieces + 7 stray entries the joint can never emit; blank = 1024.
+        let stray = [
+            "▁warming",
+            "▁global",
+            "▁issue",
+            "▁stay",
+            "▁together",
+            "▁bipartisan",
+            "▁urge",
+        ];
+        let v2 = parse_parakeet_vocab_json(&vocab_json(1_024, &stray))?;
+        assert_eq!(v2.len(), 1_024);
+        assert_eq!(v2[1_023], "p1023");
+        Ok(())
+    }
+
+    #[test]
+    fn parakeet_vocab_json_fails_closed_on_unknown_size_gaps_and_garbage() {
+        for bad in [
+            vocab_json(1_000, &[]),
+            "{\"0\": \"a\", \"2\": \"b\"}".to_owned(),
+            "[\"a\"]".to_owned(),
+            "{\"x\": \"a\"}".to_owned(),
+            "not json".to_owned(),
+        ] {
+            assert!(
+                matches!(
+                    parse_parakeet_vocab_json(&bad),
+                    Err(AsrError::InvalidConfig { .. })
+                ),
+                "expected rejection for {bad:.40}"
+            );
+        }
+    }
+
+    /// Real-model smoke test: set `OWO_SPEAK_PARAKEET_TEST_DIR` to an installed
+    /// `parakeet-tdt-0.6b-v*.mlmodelc` bundle and `OWO_SPEAK_PARAKEET_TEST_WAV` to a 16 kHz mono
+    /// PCM16 WAV with `OWO_SPEAK_PARAKEET_TEST_EXPECT` (lowercase words that must appear).
+    #[test]
+    fn real_parakeet_bundle_transcribes_when_configured() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (Some(dir), Some(wav), Some(expect)) = (
+            std::env::var_os("OWO_SPEAK_PARAKEET_TEST_DIR"),
+            std::env::var_os("OWO_SPEAK_PARAKEET_TEST_WAV"),
+            std::env::var_os("OWO_SPEAK_PARAKEET_TEST_EXPECT"),
+        ) else {
+            return Ok(());
+        };
+        let dir = PathBuf::from(dir);
+        let vocab_json = fs::read_to_string(dir.join("parakeet_vocab.json"))?;
+        let vocab = parse_parakeet_vocab_json(&vocab_json)?;
+        let cfg = CoreMlParakeetConfig::new(
+            ApprovedModelRoot::SecurityScopedDirectory(dir),
+            PathBuf::from("Preprocessor.mlmodelc"),
+            PathBuf::from("Encoder.mlmodelc"),
+            PathBuf::from("Decoder.mlmodelc"),
+            PathBuf::from("JointDecision.mlmodelc"),
+            vocab,
+        );
+        let mut backend = CoreMlParakeetBackend::open(cfg)?;
+        let bytes = fs::read(wav)?;
+        let data_at = bytes
+            .windows(4)
+            .position(|w| w == b"data")
+            .ok_or("wav has no data chunk")?;
+        let pcm = bytes.get(data_at + 8..).ok_or("wav data chunk truncated")?;
+        let samples: Vec<f32> = pcm
+            .chunks_exact(2)
+            .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32_768.0)
+            .collect();
+        let transcript = backend.transcribe_segment(&AsrRequest::new(samples, None, None, 0)?)?;
+        let text = transcript.full_text().expose().to_lowercase();
+        eprintln!(
+            "parakeet: `{text}` in {:.1} ms (rtfx {:.1})",
+            transcript.metrics.inference_ms, transcript.metrics.rtfx
+        );
+        for word in expect.to_string_lossy().split_whitespace() {
+            assert!(text.contains(word), "missing `{word}` in `{text}`");
+        }
         Ok(())
     }
 }

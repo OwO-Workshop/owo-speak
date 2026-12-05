@@ -689,6 +689,7 @@ dependencies = [
  "libc",
  "owo-audio",
  "owo-core",
+ "serde_json",
  "thiserror",
  "zeroize",
 ]

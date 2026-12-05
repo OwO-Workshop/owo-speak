@@ -1374,13 +1374,20 @@ fn write_fake_mlmodelc(dir: &Path) -> TestResult {
 }
 
 fn populate_parakeet_layout(target_dir: &Path, with_ctc_spotter: bool) -> TestResult {
-    write_fake_mlmodelc(&target_dir.join("preprocessor.mlmodelc"))?;
-    write_fake_mlmodelc(&target_dir.join("encoder.mlmodelc"))?;
-    write_fake_mlmodelc(&target_dir.join("decoder_joint.mlmodelc"))?;
+    for name in ["Preprocessor", "Encoder", "Decoder", "JointDecision"] {
+        write_fake_mlmodelc(&target_dir.join(format!("{name}.mlmodelc")))?;
+    }
     if with_ctc_spotter {
         write_fake_mlmodelc(&target_dir.join("ctc_spotter.mlmodelc"))?;
     }
-    fs::write(target_dir.join("vocab.txt"), "▁hello\n▁world\n")?;
+    let vocab = (0..1_024)
+        .map(|id| format!("\"{id}\": \"▁w{id}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    fs::write(
+        target_dir.join("parakeet_vocab.json"),
+        format!("{{{vocab}}}"),
+    )?;
     Ok(())
 }
 
@@ -1425,7 +1432,7 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     ));
     assert_eq!(
         flat_cfg.preprocessor_rel,
-        PathBuf::from("preprocessor.mlmodelc")
+        PathBuf::from("Preprocessor.mlmodelc")
     );
     assert!(flat_cfg.ctc_spotter_rel.is_none());
 
@@ -1440,8 +1447,13 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     ));
     assert_eq!(
         nested_cfg.encoder_rel,
-        PathBuf::from("parakeet-tdt-0.6b-v3.mlmodelc/encoder.mlmodelc")
+        PathBuf::from("parakeet-tdt-0.6b-v3.mlmodelc/Encoder.mlmodelc")
     );
+    assert_eq!(
+        nested_cfg.joint_rel,
+        PathBuf::from("parakeet-tdt-0.6b-v3.mlmodelc/JointDecision.mlmodelc")
+    );
+    assert_eq!(nested_cfg.vocab.len(), 1_024);
     assert_eq!(
         nested_cfg.ctc_spotter_rel,
         Some(PathBuf::from(
@@ -1451,7 +1463,19 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
 
     // 3. Partial/corrupt bundle fails loud (never silently returns Ok(None)).
     let broken_models = root.join("models-broken");
-    fs::create_dir_all(broken_models.join("parakeet-tdt-0.6b-v2.mlmodelc/preprocessor.mlmodelc"))?;
+    fs::create_dir_all(broken_models.join("parakeet-tdt-0.6b-v2.mlmodelc/Preprocessor.mlmodelc"))?;
+    let bad_vocab_models = root.join("Library/Application Support/owo-speak/models-bad-vocab");
+    populate_parakeet_layout(&bad_vocab_models, false)?;
+    fs::write(
+        bad_vocab_models.join("parakeet_vocab.json"),
+        "{\"0\": \"▁a\"}",
+    )?;
+    let bad_vocab = discover_coreml_parakeet_config(&bad_vocab_models, None);
+    assert!(
+        bad_vocab.as_ref().is_err_and(|e| e.contains("vocab")),
+        "expected loud vocab error, got {bad_vocab:?}"
+    );
+
     let broken_res = discover_coreml_parakeet_config(&broken_models, None);
     assert!(
         broken_res.is_err(),
