@@ -4,10 +4,9 @@
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
 
-use std::io::{ErrorKind, Write};
 use std::process::ExitCode;
 
-use owo_app::{AppEnv, AppError, dispatch_command, parse_args};
+use owo_app::{AppEnv, AppError, dispatch_command, eprintln, parse_args, write_stdout};
 use owo_core::disable_core_dumps;
 
 /// Parses argv, runs the command and prints its output to stdout.
@@ -50,22 +49,6 @@ fn main() -> ExitCode {
             };
             eprintln!("error: {err}");
             status
-        }
-    }
-}
-
-/// Writes and flushes `text` to stdout, then returns `status`.
-///
-/// A closed reader (`EPIPE`, e.g. `| head`) also returns `status`, silently, where `print!` would
-/// panic. Any other write error goes to stderr and returns `ExitCode::FAILURE`.
-fn write_stdout(text: &str, status: ExitCode) -> ExitCode {
-    let mut out = std::io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        Ok(()) => status,
-        Err(err) if err.kind() == ErrorKind::BrokenPipe => status,
-        Err(err) => {
-            eprintln!("error: writing stdout failed: {err}");
-            ExitCode::FAILURE
         }
     }
 }

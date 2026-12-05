@@ -603,6 +603,12 @@ impl LiveDesktopCoordinator {
     /// The "No hotkey armed" notice, or the Accessibility fallback notice when the active
     /// trigger differs from the desired one.
     fn trigger_notice(&self) -> Option<String> {
+        let (cause, until) =
+            if self.menu_state.permissions.accessibility == AccessibilityStatus::TapUnavailable {
+                ("event tap is down", "it re-arms")
+            } else {
+                ("needs Accessibility", "granted")
+            };
         if self.hotkey_unarmed {
             let fallback = if matches!(self.desired_trigger, TriggerKey::Fn | TriggerKey::CommandO)
             {
@@ -611,14 +617,14 @@ impl LiveDesktopCoordinator {
                 ""
             };
             return Some(format!(
-                "No hotkey armed: {} needs Accessibility{fallback}",
+                "No hotkey armed: {} {cause}{fallback}",
                 trigger_display_label(self.desired_trigger)
             ));
         }
         let active = self.hotkey_sm.config().trigger;
         (active != self.desired_trigger).then(|| {
             format!(
-                "{} needs Accessibility — using {} until granted",
+                "{} {cause} — using {} until {until}",
                 trigger_display_label(self.desired_trigger),
                 trigger_display_label(active)
             )
@@ -647,16 +653,18 @@ impl LiveDesktopCoordinator {
         if self.tap_armed && !tap_healthy {
             self.tap_armed = false;
             self.hotkey_unarmed = !cmd_o_armed;
-            self.refresh_trigger_notice();
             let reported = if ax_status == AccessibilityStatus::Trusted {
                 AccessibilityStatus::TapUnavailable
             } else {
                 ax_status
             };
             self.menu_state.permissions.accessibility = reported;
+            self.refresh_trigger_notice();
             self.refresh_feed_status();
             changed = true;
-            out.push(DesktopCommand::RetryEventTap);
+            if !self.is_session_active() {
+                out.push(DesktopCommand::RetryEventTap);
+            }
         }
 
         if changed {
@@ -675,6 +683,13 @@ impl LiveDesktopCoordinator {
     #[must_use]
     pub const fn menu_state(&self) -> &MenuBarState {
         &self.menu_state
+    }
+
+    /// Whether a dictation or meeting runs. Hotkey swaps (`speak.toml` reload, tap re-arm) wait
+    /// until it ends, since a swap mid-session drops its key-up / stop trigger.
+    #[must_use]
+    pub const fn is_session_active(&self) -> bool {
+        self.menu_state.dictation.is_active() || self.menu_state.meeting.active
     }
 
     /// Whether the `CGEventTap` is currently armed.
@@ -1087,6 +1102,7 @@ impl LiveDesktopCoordinator {
         }
 
         if !self.tap_armed
+            && !self.is_session_active()
             && now_ns.saturating_sub(self.last_tap_retry_ns) >= ACCESSIBILITY_RETRY_INTERVAL_NS
         {
             self.last_tap_retry_ns = now_ns;
@@ -5156,10 +5172,8 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 /// `owo_speak_config_set`, `owo` CLI). Returns `true` when the menu bar needs a sync.
 fn reload_trigger_if_config_changed(state: &mut LiveLoopState, mtm: MainThreadMarker) -> bool {
     let mtime = file_mtime(&state.config_path);
-    let menu = state.coordinator.menu_state();
-    // Keep the old mtime while a session runs so the change applies once it ends; swapping the
-    // hotkey mid-session would drop its key-up / stop trigger.
-    if mtime == state.speak_config_mtime || menu.dictation.is_active() || menu.meeting.active {
+    // Keep the old mtime while a session runs so the change applies once it ends.
+    if mtime == state.speak_config_mtime || state.coordinator.is_session_active() {
         return false;
     }
     state.speak_config_mtime = mtime;

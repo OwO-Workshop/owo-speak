@@ -3,6 +3,15 @@
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
 
+/// Shadows std `eprintln!` for this crate and, via `use owo_app::eprintln;`, both binaries:
+/// std's panics when stderr is a pipe with no reader (RULE-025); this one drops the line.
+#[macro_export]
+macro_rules! eprintln {
+    ($($arg:tt)*) => {
+        $crate::write_stderr(::std::format_args!($($arg)*))
+    };
+}
+
 /// Zero-dependency strict CLI argument parser.
 pub mod cli;
 /// End-to-end CLI command orchestrators with injectable test seams.
@@ -72,3 +81,28 @@ pub use ui_webview::{
     SpeakWebViewSnapshot, render_speak_webview_html,
 };
 pub use wav::{DecodedWav, MAX_WAV_BYTES, decode_wav_bytes, encode_wav_pcm16, read_wav_mono_f32};
+
+/// Writes `line` plus a newline to stderr. A failed write is dropped, since stderr is where it
+/// would be reported.
+pub fn write_stderr(line: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    std::io::stderr().write_fmt(format_args!("{line}\n")).ok();
+}
+
+/// Writes and flushes `text` to stdout, then returns `status`.
+///
+/// A closed reader (`EPIPE`, e.g. `| head`) also returns `status`, silently, where `print!` would
+/// panic. Any other write error goes to stderr and returns `ExitCode::FAILURE`.
+#[must_use]
+pub fn write_stdout(text: &str, status: std::process::ExitCode) -> std::process::ExitCode {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => status,
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => status,
+        Err(err) => {
+            eprintln!("error: writing stdout failed: {err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
