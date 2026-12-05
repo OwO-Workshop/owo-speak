@@ -1312,6 +1312,10 @@ fn guard_and_prompt_hardening_speak_19_regression_suite() -> TestResult {
     for (raw, bad) in [
         ("items five and six", "Items 56."),
         ("four and twenty blackbirds", "420 blackbirds."),
+        (
+            "it cost one hundred. and fifty people came",
+            "It cost 150 people came.",
+        ),
     ] {
         assert!(numeric_drift(raw, bad), "{bad} should drift from `{raw}`");
     }
