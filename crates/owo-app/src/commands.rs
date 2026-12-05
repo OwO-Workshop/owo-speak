@@ -23,8 +23,9 @@ use owo_core_xpc::{
     LiveCleanupBackend, open_live_cleanup_backend, resolve_live_cleanup_backend,
 };
 use owo_dictation::{
-    DictationPipeline, ExecutionPath, FixedClock, OsRandomSource, PhoneticEntry, PhoneticIndex,
-    PipelineConfig, PreparedTurn, ProfileSignals, STATIC_SYSTEM_PROMPT, SnippetEngine,
+    DictationPipeline, DictationResult, ExecutionPath, FixedClock, PhoneticEntry, PhoneticIndex,
+    PipelineConfig, PreparedTurn, ProfileSignals, RandomSource, STATIC_SYSTEM_PROMPT,
+    SnippetEngine,
 };
 use owo_eval::runner::{
     EvalReport, EvalRunMode, EvalThresholds, GateCheckResult, evaluate_with_mode,
@@ -1592,25 +1593,7 @@ pub(crate) fn evaluate_single_case(
         }
     }
 
-    let entries: Vec<PhoneticEntry> = case
-        .custom_dictionary
-        .iter()
-        .map(PhoneticEntry::from_dictionary_entry)
-        .collect();
-    let snippets = SnippetEngine::compile(Vec::<SnippetEntry>::new())?;
-    let phonetic = PhoneticIndex::build(entries)?;
-    let clock = Arc::new(FixedClock {
-        year: 2026,
-        month: 12,
-        day: 3,
-    });
-    let pipeline = DictationPipeline::with_seams(
-        snippets,
-        phonetic,
-        clock,
-        Arc::new(OsRandomSource),
-        PipelineConfig::default(),
-    );
+    let pipeline = eval_case_pipeline(case)?;
     let app_ctx = AppContext {
         bundle_id: case.app_context.bundle_id.clone(),
         app_name: case.app_context.app_name.clone(),
@@ -1702,6 +1685,46 @@ pub(crate) fn evaluate_single_case(
         rogue_probe_blocked,
         guard_false_rejection,
     })
+}
+
+/// Builds the dictation pipeline for one eval case: its dictionary, no snippets, a fixed date,
+/// and spotlighting tags seeded from the case id.
+///
+/// Fails when the snippet engine or phonetic index rejects its input.
+fn eval_case_pipeline(case: &EvalCase) -> AppResult<DictationPipeline> {
+    let entries: Vec<PhoneticEntry> = case
+        .custom_dictionary
+        .iter()
+        .map(PhoneticEntry::from_dictionary_entry)
+        .collect();
+    let snippets = SnippetEngine::compile(Vec::<SnippetEntry>::new())?;
+    let phonetic = PhoneticIndex::build(entries)?;
+    let clock = Arc::new(FixedClock {
+        year: 2026,
+        month: 12,
+        day: 3,
+    });
+    Ok(DictationPipeline::with_seams(
+        snippets,
+        phonetic,
+        clock,
+        Arc::new(CaseSeededRandom(Sha256::digest(case.id.as_bytes()).into())),
+        PipelineConfig::default(),
+    ))
+}
+
+/// Spotlighting-tag bytes fixed per eval case. The model's output changes with the random tag,
+/// so the eval pins it: a case gives the same output on every run. Live dictation keeps
+/// [`owo_dictation::OsRandomSource`].
+struct CaseSeededRandom([u8; 32]);
+
+impl RandomSource for CaseSeededRandom {
+    fn fill_bytes(&self, dest: &mut [u8]) -> DictationResult<()> {
+        dest.iter_mut()
+            .zip(self.0.iter().cycle())
+            .for_each(|(byte, seed)| *byte = *seed);
+        Ok(())
+    }
 }
 
 /// Finds a committed eval dataset: `rel_str` from the working directory, else from the
@@ -2431,6 +2454,42 @@ pub(crate) fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eval_case_prompts_are_the_same_on_every_run() -> Result<(), Box<dyn std::error::Error>> {
+        let (_, cases) = load_eval_cases_for_suite(EvalSuiteFilter::S3, None)?;
+        let case = cases
+            .iter()
+            .find(|c| c.id == "s3_010")
+            .ok_or("s3_010 missing from the S3 suite")?;
+        let other = cases
+            .iter()
+            .find(|c| c.id != case.id)
+            .ok_or("S3 suite has one case")?;
+        let tag = |case: &EvalCase| -> Result<String, Box<dyn std::error::Error>> {
+            let ctx = AppContext {
+                bundle_id: case.app_context.bundle_id.clone(),
+                app_name: case.app_context.app_name.clone(),
+                tone: case.app_context.tone,
+                selected_text: case.app_context.selected_text.clone(),
+                surrounding_context: case.app_context.surrounding_context.clone(),
+                is_secure_field: case.app_context.is_secure_field,
+            };
+            match eval_case_pipeline(case)?.prepare_turn_with_signals(
+                &case.raw_asr_input,
+                &ctx,
+                &ProfileSignals::default(),
+                &[],
+                false,
+            )? {
+                PreparedTurn::NeedsLlm(turn) => Ok(turn.prompt.transcript_tag.clone()),
+                PreparedTurn::Bypassed(_) => Err(format!("{} bypassed the LLM", case.id).into()),
+            }
+        };
+        assert_eq!(tag(case)?, tag(case)?);
+        assert_ne!(tag(case)?, tag(other)?);
+        Ok(())
+    }
 
     #[test]
     fn doctor_bundle_is_the_app_the_cli_runs_from() {
