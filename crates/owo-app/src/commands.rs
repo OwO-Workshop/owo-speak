@@ -1951,13 +1951,14 @@ struct PinnedModel {
 }
 
 impl PinnedModel {
-    /// Mirrors `owo-fetch`'s `ModelEntry::installed_name`.
-    fn installed_name(&self) -> String {
+    /// Mirrors `owo-fetch`'s `ModelEntry::installed_name`; `None` for a format it would reject.
+    fn installed_name(&self) -> Option<String> {
         match self.format.as_str() {
-            "mlmodelc" => format!("{}.mlmodelc", self.id),
-            "safetensors" => format!("{}.safetensors", self.id),
-            "gguf" => format!("{}.gguf", self.id),
-            _ => self.id.clone(),
+            "mlmodelc" => Some(format!("{}.mlmodelc", self.id)),
+            "mlx_bundle" => Some(self.id.clone()),
+            "safetensors" => Some(format!("{}.safetensors", self.id)),
+            "gguf" => Some(format!("{}.gguf", self.id)),
+            _ => None,
         }
     }
 }
@@ -1990,7 +1991,13 @@ fn inspect_installed_models(models_dir: &Path, manifest_toml: &str) -> Vec<Docto
         .models
         .iter()
         .map(|model| {
-            let path = models_dir.join(model.installed_name());
+            let Some(name) = model.installed_name() else {
+                return check(
+                    "fail",
+                    format!("{}: unknown model format `{}`", model.id, model.format),
+                );
+            };
+            let path = models_dir.join(name);
             let expected = model.extracted_sha256.as_deref().unwrap_or(&model.sha256);
             match fs::symlink_metadata(&path) {
                 Err(err) if err.kind() == ErrorKind::NotFound => check(
@@ -2009,8 +2016,12 @@ fn inspect_installed_models(models_dir: &Path, manifest_toml: &str) -> Vec<Docto
                 Ok(meta) => {
                     let hashed = if meta.is_dir() {
                         hash_model_tree(&path)
-                    } else {
+                    } else if meta.is_file() {
                         hash_model_file(&path)
+                    } else {
+                        Err(std::io::Error::other(
+                            "symlink or special file, not a model",
+                        ))
                     };
                     match hashed {
                         Ok(actual) if actual == expected => {
@@ -2267,6 +2278,28 @@ mod tests {
         fs::remove_dir_all(&root)?;
         assert_eq!(checks[0].status, "fail");
         assert!(checks[0].detail.contains("symlink"), "{}", checks[0].detail);
+        Ok(())
+    }
+
+    #[test]
+    fn model_digests_fails_on_a_top_level_symlink_or_unknown_format() -> std::io::Result<()> {
+        let root = model_fixture("toplink")?;
+        fs::rename(root.join("m.mlmodelc"), root.join("real"))?;
+        std::os::unix::fs::symlink("real", root.join("m.mlmodelc"))?;
+        let linked = inspect_installed_models(&root, &manifest_for(FIXTURE_TREE_SHA256, false));
+        let unknown = inspect_installed_models(
+            &root,
+            &manifest_for(FIXTURE_TREE_SHA256, false).replace("mlmodelc", "onnx"),
+        );
+        fs::remove_dir_all(&root)?;
+        assert_eq!(linked[0].status, "fail");
+        assert!(linked[0].detail.contains("symlink"), "{}", linked[0].detail);
+        assert_eq!(unknown[0].status, "fail");
+        assert!(
+            unknown[0].detail.contains("unknown model format"),
+            "{}",
+            unknown[0].detail
+        );
         Ok(())
     }
 
