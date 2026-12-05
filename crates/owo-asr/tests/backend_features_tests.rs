@@ -251,6 +251,24 @@ mod coreml_ane_tests {
         Ok(())
     }
 
+    #[test]
+    fn tdt_lone_word_boundary_piece_starts_the_next_word() -> AsrResult<()> {
+        // Parakeet emits a bare `▁` (v2) / ` ` (v3) piece before digits and some subwords.
+        let vocab = ["▁at", "▁", "3", "▁no", " ", "ver", "ify"]
+            .map(str::to_owned)
+            .to_vec();
+        let tokens = [0, 1, 2, 3, 4, 5, 6].map(|token_id| TdtEmittedToken {
+            token_id,
+            start_frame: token_id,
+            duration_steps: 1,
+            confidence: 0.9,
+        });
+        let segments = decode_tdt_tokens(&tokens, &vocab, None, 10_000)?;
+        assert_eq!(segments[0].text.expose(), "at 3 no verify");
+        assert_eq!(segments[0].words.len(), 4);
+        Ok(())
+    }
+
     fn vocab_json(entries: usize, stray: &[&str]) -> String {
         let pieces = (0..entries)
             .map(|i| format!("\"{i}\": \"p{i}\""))

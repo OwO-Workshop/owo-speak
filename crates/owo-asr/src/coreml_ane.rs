@@ -374,6 +374,7 @@ pub fn decode_tdt_tokens(
     }
 
     let mut words_acc: Vec<WordAcc> = Vec::new();
+    let mut pending_boundary = false;
 
     for emitted in tokens {
         let start_frame = u64::try_from(emitted.start_frame).unwrap_or(0);
@@ -403,9 +404,12 @@ pub fn decode_tdt_tokens(
             0.0
         };
 
-        let starts_new_word = piece.starts_with('▁') || piece.starts_with(' ');
+        let starts_new_word =
+            std::mem::take(&mut pending_boundary) || piece.starts_with(['▁', ' ']);
         let clean_piece = piece.trim_start_matches(['▁', ' ']);
         if clean_piece.is_empty() {
+            // A bare boundary piece carries no text but starts the next word.
+            pending_boundary = true;
             continue;
         }
 
