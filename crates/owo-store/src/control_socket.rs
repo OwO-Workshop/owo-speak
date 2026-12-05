@@ -1463,10 +1463,11 @@ fn write_and_close(mut stream: UnixStream, response: &[u8]) -> StoreResult<()> {
 
 /// Turns an accepted `watch_events` connection into a subscriber served on its own thread.
 ///
-/// Answers `too_many_clients` at [`MAX_WATCH_EVENT_CLIENTS`]. Otherwise writes the current live
-/// state as an initial `StateChanged` (timestamp `0`), then streams events until stop, a write
-/// error, the peer closing, or the queue disconnecting. A failed first write or thread spawn
-/// drops the subscriber quietly. Fails only when the `too_many_clients` reply cannot be written.
+/// Answers `too_many_clients` at [`MAX_WATCH_EVENT_CLIENTS`], and `lock_poisoned` when the
+/// live state is poisoned. Otherwise writes the current live state as an initial `StateChanged`
+/// (timestamp `0`), then streams events until stop, a write error, the peer closing, or the queue
+/// disconnecting. A failed first write or thread spawn drops the subscriber quietly. Fails only
+/// when the `too_many_clients` or `lock_poisoned` reply cannot be written.
 fn attach_watch_events_client(
     mut stream: UnixStream,
     runtime: &Arc<ControlRuntimeState>,
@@ -1680,7 +1681,7 @@ fn encode_store_error_line(err: &StoreError) -> Zeroizing<Vec<u8>> {
         StoreError::MissingMasterKey => "missing_master_key",
         StoreError::RecordIdMismatch { .. } => "record_id_mismatch",
         StoreError::LimitExceeded { .. } => "limit_exceeded",
-        StoreError::LockPoisoned { .. } => "state_unavailable",
+        StoreError::LockPoisoned { .. } => "lock_poisoned",
         StoreError::Core(
             OwoError::DecryptionFailed
             | OwoError::InvalidEnvelope { .. }
@@ -1742,23 +1743,21 @@ mod tests {
         client.set_read_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT))?;
         client.write_all(request.as_bytes())?;
         client.write_all(b"\n")?;
-        let stop = Arc::new(AtomicBool::new(false));
-        serve_connection(
+        let served = serve_connection(
             server,
             &store,
             &root.join("vocab"),
             VocabLoadMode::default(),
             runtime,
-            &stop,
-        )?;
+            &Arc::new(AtomicBool::new(false)),
+        );
+        fs::remove_dir_all(&root)?;
+        served?;
         let mut line = Vec::new();
         let mut byte = [0_u8; 1];
         while client.read(&mut byte)? == 1 && byte[0] != b'\n' {
             line.push(byte[0]);
         }
-        stop.store(true, Ordering::Release);
-        runtime.clear_watchers_and_join();
-        fs::remove_dir_all(&root)?;
         Ok(String::from_utf8(line)?)
     }
 
@@ -1770,7 +1769,7 @@ mod tests {
             poison(&runtime.live_state);
             let reply = serve_one(&runtime, request)?;
             assert!(
-                reply.contains(r#""ok":false"#) && reply.contains("state_unavailable"),
+                reply.contains(r#""ok":false"#) && reply.contains("lock_poisoned"),
                 "{request} answered {reply}"
             );
         }
@@ -1829,6 +1828,7 @@ mod tests {
         ];
         let mut served = 0_usize;
         let mut reports = Vec::new();
+        let started = std::time::Instant::now();
         run_accept_loop(
             incoming,
             &AtomicBool::new(false),
@@ -1839,6 +1839,10 @@ mod tests {
             |message| reports.push(message),
         );
         assert_eq!(served, 1);
+        assert!(
+            started.elapsed() >= ACCEPT_ERROR_BACKOFF,
+            "no backoff after the error"
+        );
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert!(
             reports[0].contains("injected accept failure"),
