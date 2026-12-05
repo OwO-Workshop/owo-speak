@@ -855,7 +855,8 @@ where
         .get("bundle_path")
         .and_then(Value::as_str)
         .map(PathBuf::from);
-    let report = build_doctor_report(env, bundle_path.as_deref()).map_err(|e| e.to_string())?;
+    let report =
+        build_doctor_report(env, bundle_path.as_deref(), None).map_err(|e| e.to_string())?;
     serde_json::to_value(&report).map_err(|e| e.to_string())
 }
 

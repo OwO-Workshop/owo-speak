@@ -467,7 +467,7 @@ fn e2e_doctor_warns_when_models_sit_in_the_legacy_unsandboxed_dir() -> TestResul
     let (env, _clipboard) = test_env(&root);
     fs::create_dir_all(env.paths.app_support_dir.join("models").join("qwen3-0.6b"))?;
 
-    let report = build_doctor_report(&env, None)?;
+    let report = build_doctor_report(&env, None, None)?;
     let legacy = report
         .checks
         .iter()
@@ -486,11 +486,39 @@ fn e2e_doctor_warns_when_models_sit_in_the_legacy_unsandboxed_dir() -> TestResul
 }
 
 #[test]
+fn e2e_doctor_echoes_live_xpc_backends_without_opening_models() -> TestResult {
+    let root = fresh_test_root("doctor-live-backends")?;
+    let (env, _clipboard) = test_env(&root);
+    let live = owo_app::DoctorBackendStatus {
+        asr: "coreml-parakeet-ane".to_owned(),
+        asr_fallback_reason: None,
+        cleanup: "deterministic".to_owned(),
+        cleanup_fallback_reason: Some("qwen3-metal load failed in owo-core.xpc".to_owned()),
+        lora_adapter: None,
+    };
+
+    let report = build_doctor_report(&env, None, Some(&live))?;
+    assert_eq!(report.backends, live);
+    let check = |name: &str| report.checks.iter().find(|c| c.name == name).cloned();
+    let asr = check("asr_backend").ok_or("missing asr_backend check")?;
+    assert_eq!(asr.status, "ok");
+    assert_eq!(asr.detail, "active=coreml-parakeet-ane");
+    let cleanup = check("cleanup_backend").ok_or("missing cleanup_backend check")?;
+    assert_eq!(cleanup.status, "warn");
+    assert_eq!(
+        cleanup.detail,
+        "FALLBACK active=deterministic (qwen3-metal load failed in owo-core.xpc)"
+    );
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
 fn e2e_doctor_models_meeting_lifecycle_and_ui_host_smoke() -> TestResult {
     let root = fresh_test_root("misc")?;
     let (mut env, _clipboard) = test_env(&root);
 
-    let report = build_doctor_report(&env, None)?;
+    let report = build_doctor_report(&env, None, None)?;
     assert!(
         report.healthy,
         "doctor should report healthy: {:?}",

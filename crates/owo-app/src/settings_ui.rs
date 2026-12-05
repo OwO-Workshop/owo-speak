@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use owo_core::{atomic_write_private, ensure_private_dir};
 use owo_macos::TriggerKey;
 
-use crate::commands::AppEnv;
+use crate::commands::{AppEnv, DoctorBackendStatus};
 use crate::error::{AppError, AppResult};
 use crate::ui_webview::{SpeakWebViewSnapshot, render_speak_webview_html};
 
@@ -199,7 +199,12 @@ pub fn open_in_browser(path: &Path) -> AppResult<()> {
 /// "Open Settings…": OwO Mux when live, else the offline bundle in the default browser.
 ///
 /// Blocking (Keychain reads, child process); call off the main thread.
-pub fn open_settings(token: Option<String>, notice: Option<String>) -> AppResult<()> {
+/// `live` is `owo-ui`'s current backend status, shown instead of re-probing models in-process.
+pub fn open_settings(
+    token: Option<String>,
+    notice: Option<String>,
+    live: Option<DoctorBackendStatus>,
+) -> AppResult<()> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
@@ -215,7 +220,7 @@ pub fn open_settings(token: Option<String>, notice: Option<String>) -> AppResult
         }
     }
     let env = AppEnv::production()?;
-    let mut snapshot = SpeakWebViewSnapshot::collect(&env, None, None)?;
+    let mut snapshot = SpeakWebViewSnapshot::collect(&env, None, None, live.as_ref())?;
     snapshot.settings_token = token;
     snapshot.notice = notice;
     // Never persist decrypted vault contents: this page is written without an explicit export.

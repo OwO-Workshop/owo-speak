@@ -85,8 +85,8 @@ use owo_store::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::commands::{
-    AppPaths, add_dictionary_entry, build_dictation_pipeline_with_config, load_speak_config,
-    save_speak_config,
+    AppPaths, DoctorBackendStatus, add_dictionary_entry, build_dictation_pipeline_with_config,
+    load_speak_config, save_speak_config,
 };
 use crate::error::{AppError, AppResult};
 use crate::settings_ui::{
@@ -2072,6 +2072,20 @@ fn load_dictionary_entries(
         VocabLoadMode::EncryptedPreferred,
     )
     .unwrap_or_default()
+}
+
+/// The worker's XPC-reported backends in the doctor's shape (for Settings).
+fn doctor_backend_status(status: &RuntimeBackendStatus) -> DoctorBackendStatus {
+    DoctorBackendStatus {
+        asr: status.asr_flavor.label().to_owned(),
+        asr_fallback_reason: status.asr_fallback_reason.clone(),
+        cleanup: status.cleanup_backend.clone(),
+        cleanup_fallback_reason: status.cleanup_fallback_reason.clone(),
+        lora_adapter: status
+            .lora_adapter
+            .as_ref()
+            .map(|p| p.display().to_string()),
+    }
 }
 
 /// Prefixes an `owo-core.xpc` connect/configure error the way dictation failures report it.
@@ -4094,10 +4108,11 @@ define_class!(
                     DesktopCommand::OpenSettings => {
                         let token = state.settings_token.clone();
                         let notice = state.coordinator.menu_state().notice.clone();
+                        let live = doctor_backend_status(state.coordinator.runtime_backends());
                         let spawned = thread::Builder::new()
                             .name("owo-open-settings".to_owned())
                             .spawn(move || {
-                                if let Err(err) = open_settings(token, notice) {
+                                if let Err(err) = open_settings(token, notice, Some(live)) {
                                     eprintln!("owo-ui: Open Settings failed: {err}");
                                 }
                             });
