@@ -1064,10 +1064,11 @@ mod tests {
         assert_eq!(ext.preferred, 60.0);
     }
 
+    /// The runtime compile skips only on a headless CI VM with no GPU device; the `xcrun` build
+    /// is checked only where the offline Metal toolchain is installed.
     #[test]
     fn metal_shader_compiles_with_runtime_device_and_optional_xcrun_toolchain()
     -> Result<(), Box<dyn std::error::Error>> {
-        // Skips only on a headless CI VM with no GPU device.
         let runtime_outcome = verify_shader_runtime_compilation()?;
         match runtime_outcome {
             ShaderCompileOutcome::CompiledRuntime { device_name } => {
