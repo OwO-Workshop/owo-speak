@@ -1949,6 +1949,7 @@ fn percentile_u64(sorted: &[u64], pct: usize) -> u64 {
 /// Runs `owo-speak eval` inside an `AppEnv`, supporting `--suite dogfood`, `--suite dogfood-audio`
 /// (in-memory `.owoa` decrypt -> `decode_wav_bytes` -> ASR + cleanup), `--compare-last`, and
 /// `--record-history` backed by encrypted `eval_history.enc`.
+/// A failed gate under `--json` still carries the report in `EvalGateFailed::report_json`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_eval_in_env<K, C>(
     env: &mut AppEnv<K, C>,

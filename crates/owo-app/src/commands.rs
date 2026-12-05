@@ -1240,7 +1240,8 @@ pub struct LiveEvalOutcome {
 
 /// Runs the live `owo-dictation` + `LiveCleanupBackend` + `owo-asr::HallucinationFilter` pipeline
 /// across the Wispr-parity & zero-tolerance safety evaluation datasets and enforces S1/S2/S3
-/// plus optional baseline gates.
+/// plus optional baseline gates. A failed gate under `json_output` still carries the report in
+/// `EvalGateFailed::report_json`.
 pub fn run_eval(
     suite: EvalSuiteFilter,
     dataset_override: Option<&Path>,
