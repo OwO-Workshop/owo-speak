@@ -3,8 +3,8 @@
 //! Defines the narrow, backend-agnostic [`CleanupBackend`] and [`TokenStepBackend`] seams,
 //! a generic pure-Rust Prompt Lookup Decoding (PLD) engine, an always-available zero-weight
 //! [`DeterministicCleanupBackend`], a safe-Rust GGUF pre-validator, a feature-gated
-//! `--features llama-metal` Metal prototype backend, and the 3-state 16 GB Apple Silicon
-//! unified-memory lifecycle coordinator wired to macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`.
+//! `--features llama-metal` Metal prototype backend, and the idle thresholds for the 3-state
+//! RAM lifecycle.
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
@@ -18,7 +18,7 @@ pub mod deterministic;
 pub mod error;
 /// Safe-Rust GGUF binary header/tensor/SHA-256 pre-validator and pickle ban.
 pub mod gguf_validate;
-/// Three-state 16 GB Apple Silicon RAM lifecycle coordinator and macOS memory-pressure source.
+/// Idle thresholds for the 3-state RAM lifecycle and the Apple Silicon page size.
 pub mod lifecycle;
 /// Feature-gated (`--features llama-metal`) security-hardened `llama.cpp` Metal backend.
 #[cfg(feature = "llama-metal")]
@@ -45,11 +45,7 @@ pub use gguf_validate::{
     reject_pickle_extension, validate_gguf_bytes, validate_gguf_file,
 };
 pub use lifecycle::{
-    APPLE_SILICON_PAGE_SIZE, DEFAULT_DEEP_SLEEP_IDLE_MS, DEFAULT_STANDBY_IDLE_MS,
-    GcdUserInitiatedDispatcher, LifecycleClock, LifecycleConfig, MappedWeightRegion,
-    MemoryAdviceHook, MemoryLifecycleCoordinator, MemoryPressureLevel, MemoryPressureMonitor,
-    OsMemoryAdvice, ReloadDispatcher, SystemLifecycleClock, align_madvise_range,
-    decode_pressure_flags,
+    APPLE_SILICON_PAGE_SIZE, DEFAULT_DEEP_SLEEP_IDLE_MS, DEFAULT_STANDBY_IDLE_MS, LifecycleConfig,
 };
 #[cfg(feature = "llama-metal")]
 pub use llama_metal::{

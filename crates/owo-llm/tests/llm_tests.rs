@@ -4,16 +4,13 @@
 //! - `DeterministicCleanupBackend` filler/stutter/self-repair/ITN/sentinel cleanup, KV/RAM
 //!   lifecycle, and end-to-end integration with `owo_dictation::DictationPipeline`
 //! - Safe-Rust GGUF binary pre-validator adversarial/overflow/pickle/symlink/SHA-256 tests
-//! - 3-state 16 GB Apple Silicon RAM lifecycle transitions, 16 KB `madvise` alignment,
-//!   pressure escalation, `on_hotkey_down()` async reload, and live macOS pressure source smoke
 
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_core::{AppContext, PRIVATE_DIR_MODE, ToneProfile};
 use owo_dictation::{
@@ -21,15 +18,12 @@ use owo_dictation::{
     RandomSource, STATIC_SYSTEM_PROMPT, SnippetEngine,
 };
 use owo_llm::{
-    APPLE_SILICON_PAGE_SIZE, CLEANED_CLOSE_TAG, CleanupBackend, CleanupRequest,
-    DEFAULT_DEEP_SLEEP_IDLE_MS, DEFAULT_STANDBY_IDLE_MS, DeterministicCleanupBackend, GGUF_MAGIC,
-    GgufLimits, LifecycleClock, LifecycleConfig, LlmError, LlmResult, MappedWeightRegion,
-    MemoryAdviceHook, MemoryLifecycleCoordinator, MemoryPressureLevel, MemoryPressureMonitor,
-    ModelManifestPin, PldConfig, RamState, ReloadDispatcher, TokenStepBackend, align_madvise_range,
-    clean_transcript_deterministic, compute_max_tokens, decode_pressure_flags,
-    decode_vanilla_greedy, decode_with_pld, find_pld_draft, format_qwen3_full_prompt,
-    format_qwen3_system_prefix, format_qwen3_user_turn_and_prefill, reject_pickle_extension,
-    validate_gguf_bytes, validate_gguf_file,
+    CLEANED_CLOSE_TAG, CleanupBackend, CleanupRequest, DeterministicCleanupBackend, GGUF_MAGIC,
+    GgufLimits, LifecycleConfig, LlmError, LlmResult, ModelManifestPin, PldConfig, RamState,
+    TokenStepBackend, clean_transcript_deterministic, compute_max_tokens, decode_vanilla_greedy,
+    decode_with_pld, find_pld_draft, format_qwen3_full_prompt, format_qwen3_system_prefix,
+    format_qwen3_user_turn_and_prefill, reject_pickle_extension, validate_gguf_bytes,
+    validate_gguf_file,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -1383,215 +1377,6 @@ fn gguf_file_validator_enforces_root_jail_symlink_rejection_and_sha256_pin() -> 
         ),
         Err(LlmError::PickleFormatBanned { .. })
     ));
-
-    Ok(())
-}
-
-/// A manually advanced [`LifecycleClock`] for idle-timeout tests.
-struct MockClock {
-    /// Current time in milliseconds.
-    now_ms: AtomicU64,
-}
-
-impl MockClock {
-    /// Starts the clock at `start_ms`.
-    fn new(start_ms: u64) -> Self {
-        Self {
-            now_ms: AtomicU64::new(start_ms),
-        }
-    }
-
-    /// Moves the clock forward by `delta_ms`.
-    fn advance_ms(&self, delta_ms: u64) {
-        self.now_ms.fetch_add(delta_ms, Ordering::SeqCst);
-    }
-}
-
-impl LifecycleClock for MockClock {
-    fn now_ms(&self) -> u64 {
-        self.now_ms.load(Ordering::SeqCst)
-    }
-}
-
-/// A [`MemoryAdviceHook`] that records calls instead of touching memory.
-#[derive(Default)]
-struct MockMemoryAdvice {
-    /// Page-aligned `(addr, len)` ranges that would have been `MADV_DONTNEED`ed.
-    madvise_ranges: Mutex<Vec<(usize, usize)>>,
-}
-
-impl MemoryAdviceHook for MockMemoryAdvice {
-    fn advise_dontneed_region(&self, region: MappedWeightRegion) -> LlmResult<bool> {
-        let Some((aligned_addr, aligned_len)) = align_madvise_range(region.addr(), region.len())
-        else {
-            return Ok(false);
-        };
-        self.madvise_ranges
-            .lock()
-            .map_err(|_| LlmError::LockPoisoned {
-                context: "mock madvise_ranges",
-            })?
-            .push((aligned_addr, aligned_len));
-        Ok(true)
-    }
-}
-
-/// A [`ReloadDispatcher`] that runs each reload inline and counts them.
-#[derive(Default)]
-struct RecordingImmediateDispatcher {
-    /// Reloads dispatched so far.
-    dispatches: AtomicUsize,
-}
-
-impl ReloadDispatcher for RecordingImmediateDispatcher {
-    fn dispatch_reload(&self, task: Box<dyn FnOnce() + Send + 'static>) {
-        self.dispatches.fetch_add(1, Ordering::SeqCst);
-        task();
-    }
-}
-
-#[test]
-fn madvise_16kb_alignment_math_stays_strictly_interior() {
-    let page = APPLE_SILICON_PAGE_SIZE;
-    assert_eq!(page, 16_384);
-
-    assert_eq!(
-        align_madvise_range(page * 4, page * 2),
-        Some((page * 4, page * 2))
-    );
-
-    // Unaligned start + end spanning 3 raw pages -> interior 1 complete page
-    assert_eq!(
-        align_madvise_range(page * 4 + 128, page * 2 + 64),
-        Some((page * 5, page))
-    );
-
-    assert_eq!(align_madvise_range(page * 4 + 1, page), None);
-    assert_eq!(align_madvise_range(page * 4, page - 1), None);
-    assert_eq!(align_madvise_range(page * 4, 0), None);
-
-    // Overflow guard -> None
-    assert_eq!(align_madvise_range(usize::MAX - 10, 4096), None);
-}
-
-#[test]
-fn decode_pressure_flags_prioritizes_highest_severity() {
-    assert_eq!(decode_pressure_flags(0), None);
-    assert_eq!(
-        decode_pressure_flags(0x1),
-        Some(MemoryPressureLevel::Normal)
-    );
-    assert_eq!(
-        decode_pressure_flags(0x2),
-        Some(MemoryPressureLevel::Warning)
-    );
-    assert_eq!(
-        decode_pressure_flags(0x4),
-        Some(MemoryPressureLevel::Critical)
-    );
-    // Coalesced WARN + CRITICAL => Critical wins
-    assert_eq!(
-        decode_pressure_flags(0x1 | 0x2 | 0x4),
-        Some(MemoryPressureLevel::Critical)
-    );
-    assert_eq!(
-        decode_pressure_flags(0x1 | 0x2),
-        Some(MemoryPressureLevel::Warning)
-    );
-}
-
-#[test]
-fn lifecycle_coordinator_enforces_idle_thresholds_pressure_escalation_and_hotkey_wake()
--> LlmResult<()> {
-    let backend = Arc::new(Mutex::new(DeterministicCleanupBackend::new()));
-    let clock = Arc::new(MockClock::new(1_000));
-    let advice = Arc::new(MockMemoryAdvice::default());
-    let dispatcher = Arc::new(RecordingImmediateDispatcher::default());
-
-    let coordinator = Arc::new(MemoryLifecycleCoordinator::new(
-        Arc::clone(&backend),
-        Arc::clone(&clock),
-        advice.clone(),
-        Arc::clone(&dispatcher),
-        LifecycleConfig::default(),
-    )?);
-
-    // Register a synthetic weight buffer spanning > 2 Apple Silicon 16 KB pages.
-    let mut backing = vec![0_u8; APPLE_SILICON_PAGE_SIZE * 3];
-    let ptr = NonNull::new(backing.as_mut_ptr()).ok_or(LlmError::InferenceFailed {
-        context: "test vec ptr",
-        detail: "null pointer".to_owned(),
-    })?;
-    // SAFETY: `backing` lives until the end of this test and outlives all mock advice calls.
-    let region = unsafe { MappedWeightRegion::from_raw_parts(ptr, backing.len()) };
-    coordinator.register_weight_region(region)?;
-
-    assert_eq!(coordinator.ram_state()?, RamState::Active);
-
-    clock.advance_ms(DEFAULT_STANDBY_IDLE_MS - 1);
-    assert_eq!(coordinator.poll_idle_transitions()?, RamState::Active);
-
-    // 90.000 s idle -> Standby + 16 KB MADV_DONTNEED
-    clock.advance_ms(1);
-    assert_eq!(coordinator.poll_idle_transitions()?, RamState::Standby);
-    {
-        let ranges = advice
-            .madvise_ranges
-            .lock()
-            .map_err(|_| LlmError::LockPoisoned {
-                context: "assert madvise_ranges",
-            })?;
-        assert_eq!(ranges.len(), 1);
-        assert_eq!(ranges[0].0 % APPLE_SILICON_PAGE_SIZE, 0);
-        assert_eq!(ranges[0].1 % APPLE_SILICON_PAGE_SIZE, 0);
-        assert!(ranges[0].1 >= APPLE_SILICON_PAGE_SIZE * 2);
-    }
-
-    clock.advance_ms((DEFAULT_DEEP_SLEEP_IDLE_MS - DEFAULT_STANDBY_IDLE_MS) - 1);
-    assert_eq!(coordinator.poll_idle_transitions()?, RamState::Standby);
-
-    clock.advance_ms(1);
-    assert_eq!(coordinator.poll_idle_transitions()?, RamState::DeepSleep);
-
-    let woke = coordinator.on_hotkey_down()?;
-    assert!(woke);
-    assert_eq!(dispatcher.dispatches.load(Ordering::SeqCst), 1);
-    assert_eq!(coordinator.ram_state()?, RamState::Active);
-
-    assert!(!coordinator.on_hotkey_down()?);
-    assert_eq!(dispatcher.dispatches.load(Ordering::SeqCst), 1);
-
-    // Immediate pressure escalation: Warning -> Standby, Critical -> DeepSleep
-    // Because DeepSleep cleared stale weight regions earlier, transitioning back to Standby
-    // without re-registering must NOT invoke `madvise` on the old unmapped region!
-    assert_eq!(
-        coordinator.handle_memory_pressure(MemoryPressureLevel::Warning)?,
-        RamState::Standby
-    );
-    {
-        let ranges = advice
-            .madvise_ranges
-            .lock()
-            .map_err(|_| LlmError::LockPoisoned {
-                context: "assert stale regions cleared after deep sleep",
-            })?;
-        assert_eq!(ranges.len(), 1);
-    }
-    assert_eq!(
-        coordinator.handle_memory_pressure(MemoryPressureLevel::Critical)?,
-        RamState::DeepSleep
-    );
-    assert_eq!(
-        coordinator.handle_memory_pressure(MemoryPressureLevel::Normal)?,
-        RamState::DeepSleep
-    );
-    assert!(coordinator.on_hotkey_down()?);
-    assert_eq!(coordinator.ram_state()?, RamState::Active);
-
-    let monitor = MemoryPressureMonitor::start(|_level| {})?;
-    drop(monitor);
-    let attached = coordinator.attach_macos_pressure_monitor()?;
-    drop(attached);
 
     Ok(())
 }

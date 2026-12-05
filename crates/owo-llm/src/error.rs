@@ -169,16 +169,6 @@ pub enum LlmError {
         detail: String,
     },
 
-    /// OS virtual-memory advice (`madvise`) failed.
-    #[error("memory advice failed during {context}: {source}")]
-    MemoryAdviceFailed {
-        /// Static description of the syscall.
-        context: &'static str,
-        /// Underlying OS error.
-        #[source]
-        source: std::io::Error,
-    },
-
     /// An internal synchronization mutex was poisoned by a panicked thread.
     #[error("synchronization lock poisoned during {context}")]
     LockPoisoned {

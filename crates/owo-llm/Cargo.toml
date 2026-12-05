@@ -15,7 +15,6 @@ default = []
 llama-metal = []
 
 [dependencies]
-dispatch2.workspace = true
 libc.workspace = true
 owo-core = { path = "../owo-core", version = "=0.2.0" }
 owo-dictation = { path = "../owo-dictation", version = "=0.2.0" }
