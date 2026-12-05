@@ -1737,8 +1737,9 @@ fn apple_fn_doctor_check(trigger: TriggerKey, conflict: FnConflictStatus) -> Doc
 /// plus a warning for a legacy models dir, then the active ASR and cleanup backends.
 ///
 /// A backend running on a fallback is a `warn` row naming the reason; a live backend of
-/// `unavailable` (nothing opened) is `fail`. `healthy` is false when any row is `fail`. An unreadable `speak.toml` is read as the defaults. Setting
-/// `RLIMIT_CORE = 0` is a side effect of the check. Never returns `Err`.
+/// `unavailable` (nothing opened) is `fail`. `healthy` is false when any row is `fail`. An
+/// unreadable `speak.toml` is read as the defaults. Setting `RLIMIT_CORE = 0` is a side effect of
+/// the check. Never returns `Err`.
 ///
 /// `live` is the backend status `owo-core.xpc` already reported (from `owo-ui`); when given, the
 /// backend rows echo it instead of probing bundles and loading the cleanup model in-process.

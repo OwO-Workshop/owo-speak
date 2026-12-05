@@ -18,10 +18,14 @@ use owo_dictation::{DictationPipeline, PhoneticIndex, PipelineConfig, SnippetEng
 use owo_llm::DeterministicCleanupBackend;
 use owo_store::TranscriptStore;
 
+/// Result of a test that fails with any error.
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Per-process counter that keeps each `temp_test_dir` unique.
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Creates a new directory under `CARGO_TARGET_TMPDIR` named after `label`, the pid and
+/// `TEST_DIR_SEQ`; fails if it can't be created.
 fn temp_test_dir(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);

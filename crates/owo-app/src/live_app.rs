@@ -4006,8 +4006,8 @@ impl ControlSocketHelper {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        // Closing stdin signals clean EOF so `owo-speak control-socket serve` drops its
-        // `ControlSocketHandle` and unlinks `control.sock` cleanly without orphans.
+        // Closing stdin is the EOF `owo-speak control-socket serve` waits for to drop its
+        // `ControlSocketHandle`, which unlinks `control.sock`.
         drop(child.stdin.take());
         let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
@@ -4091,6 +4091,9 @@ struct LiveTimerIvars {
 }
 
 define_class!(
+    /// Main-thread `NSObject` the UI tick timer and the `kAEGetURL` handler call into.
+    ///
+    /// Owns the whole live loop state through its ivars, so AppKit callbacks reach it only here.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = LiveTimerIvars]
@@ -4125,6 +4128,16 @@ define_class!(
             }
         }
 
+        /// One UI tick (`UI_TICK_INTERVAL_SECS`): drains hotkey, HUD, menu and worker events into
+        /// the coordinator and runs the commands it returns.
+        ///
+        /// Registers the `kAEGetURL` handler on the first tick. Forwards committed dictations,
+        /// meeting changes and feedback flags to the control socket. Every
+        /// `TAP_HEALTH_CHECK_INTERVAL_NS` it drops a dead event tap and re-probes Accessibility
+        /// and the `Fn` conflict; every `THEME_POLL_INTERVAL_NS` it reloads the theme and the
+        /// trigger from `speak.toml`. On `Quit` it stops the hotkeys, worker and menu, removes
+        /// the settings page and terminates the app. Does nothing off the main thread, after
+        /// teardown, or once shutting down.
         #[unsafe(method(onTick:))]
         fn on_tick(&self, _timer: &NSTimer) {
             let Some(mtm) = MainThreadMarker::new() else {
@@ -4558,7 +4571,6 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         }
     }
 
-    // Show the resting capsule above the Dock from launch.
     let initial_hud_state = coordinator.hud_state();
     pill.apply_state(initial_hud_state);
     if let Some(wf) = waveform.as_mut() {
@@ -4807,6 +4819,7 @@ fn apply_settings_url(state: &mut LiveLoopState, url: &str) {
 
 /// Shows the system Accessibility prompt once per process.
 fn prompt_accessibility_once() {
+    /// Set by the first call; later calls skip the prompt so it never nags twice.
     static ACCESSIBILITY_PROMPTED: AtomicBool = AtomicBool::new(false);
     if !ACCESSIBILITY_PROMPTED.swap(true, Ordering::Relaxed) {
         let _ = request_accessibility_trust_prompt();
@@ -4823,6 +4836,7 @@ fn now_unix_ms() -> u64 {
 /// Monotonic uptime in ns, the clock `CGEvent` and `AudioTimeStamp::mHostTime` use.
 fn monotonic_uptime_ns() -> u64 {
     unsafe extern "C" {
+        /// Darwin libSystem: nanoseconds on `clock_id`; never fails for a valid clock id.
         fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
     }
     // SAFETY: `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` is a Darwin libSystem syscall returning
@@ -4844,8 +4858,11 @@ mod tests {
 
     use super::*;
 
+    /// Fake ASR that records each request's sample count and answers `utterance<n>` for the n-th call.
     struct RecordingAsrBackend {
+        /// Calls so far, shared so the test reads it after the backend moves into the session.
         calls: Arc<AtomicUsize>,
+        /// 16 kHz sample count of each request, in call order.
         received_samples: Arc<Mutex<Vec<usize>>>,
     }
 
@@ -4908,6 +4925,8 @@ mod tests {
         fn reset(&mut self) {}
     }
 
+    /// `samples` of a 440 Hz sine at 48 kHz with peak `amplitude`; loud enough at 0.25 to pass
+    /// `RmsTestVad(0.05)` as speech.
     fn synth_48k_tone(samples: usize, amplitude: f32) -> Vec<f32> {
         (0..samples)
             .map(|i| {
@@ -5053,7 +5072,7 @@ mod tests {
             |_| {
                 let ts = 200_000_000 + step_idx * 8_000_000;
                 if step_idx < 11 {
-                    // 11 * 8 ms = 88 ms = 1408 samples @ 16 kHz (5 full frames + 128-sample tail!).
+                    // 11 * 8 ms = 88 ms = 1408 samples @ 16 kHz (5 full frames + 128-sample tail).
                     let chunk = synth_48k_tone(384, 0.25);
                     tx.push_chunk(&chunk, ts);
                 }
@@ -5108,7 +5127,7 @@ mod tests {
             || {},
             |_| {
                 sleep_steps += 1;
-                // Push 8 ms of silence per tick (16 ticks = 128 ms >= 120 ms -> early exit!).
+                // Push 8 ms of silence per tick (16 ticks = 128 ms >= 120 ms -> early exit).
                 tx.push_chunk(&[0.0_f32; 384], 200_000_000 + sleep_steps * 8_000_000);
                 true
             },

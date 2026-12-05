@@ -58,7 +58,8 @@ pub fn resolve_trigger_with_override(
 /// Immutable runtime configuration for the thin `owo-ui` host.
 #[derive(Debug, Clone)]
 pub struct UiHostConfig {
-    /// Target embedded XPC service identifier.
+    /// Always `OWO_CORE_XPC_SERVICE_ID`. Nothing reads it since `connect_and_ping_xpc` went;
+    /// `live_app::connect_core` uses the constant directly.
     pub xpc_service_id: String,
     /// Hotkey state-machine configuration (`Fn`, `RightOption`, or `Cmd+O` hold / double-tap).
     pub hotkey: HotkeyConfig,
@@ -127,10 +128,15 @@ pub struct UiSmokeReport {
 /// Thin zero-network UI host state machine bundling Menu Bar, HUD, Hotkeys, and the 256 KiB
 /// `mmap` `xpc_shmem` dual-channel PCM ring.
 pub struct UiHostController {
+    /// Hotkey state machine built from the config's trigger.
     hotkey_sm: HotkeyStateMachine,
+    /// `OwO Pill` HUD state machine.
     hud_sm: HudStateMachine,
+    /// Menu Bar state at startup: idle, the trigger, its `Fn` conflict and TCC status.
     menu_state: MenuBarState,
+    /// The 256 KiB dual-channel PCM ring; zeroized by `stop_audio_session`.
     shmem_ring: DualChannelShmemRing,
+    /// Whether `setrlimit(RLIMIT_CORE, 0)` succeeded at `initialize`.
     core_dumps_disabled: bool,
 }
 
