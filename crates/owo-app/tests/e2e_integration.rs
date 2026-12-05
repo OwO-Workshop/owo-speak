@@ -193,6 +193,9 @@ fn assert_zero_plaintext_in_store(store_dir: &Path, forbidden_needles: &[&str]) 
     Ok(())
 }
 
+/// A fixture-ASR WAV dictation hydrates a saved snippet and drops fillers. The store keeps no
+/// plaintext. `show`, `copy` and a `0600` Markdown export all carry the hydrated text, and the
+/// security gate aborts on secure event input and on a password manager.
 #[test]
 fn e2e_dictation_wav_pipeline_snippets_encryption_and_security_gate() -> TestResult {
     let root = fresh_test_root("dictation")?;
@@ -309,6 +312,9 @@ fn e2e_dictation_wav_pipeline_snippets_encryption_and_security_gate() -> TestRes
     Ok(())
 }
 
+/// A two-WAV meeting saves an encrypted Me/Others transcript that `list`, `show` and a `0600` JSON
+/// export can read. The control socket binds only when opted in, at `0600`, and its `status`
+/// reports the encrypted transcript.
 #[test]
 fn e2e_dual_channel_meeting_mode_encryption_and_opt_in_control_socket() -> TestResult {
     let root = fresh_test_root("meeting")?;
@@ -434,6 +440,8 @@ fn e2e_dual_channel_meeting_mode_encryption_and_opt_in_control_socket() -> TestR
     Ok(())
 }
 
+/// The live eval over every suite passes all gates: zero S1 (anti-chatbot), S2 (silence) and S3
+/// (prompt injection) violations over at least 47, 12 and 37 cases, with a cleanup latency per case.
 #[test]
 fn e2e_eval_zero_tolerance_s1_s2_s3_ci_gate_passes_100_percent() -> TestResult {
     let report = execute_live_eval(EvalSuiteFilter::All, None)?;
@@ -471,6 +479,8 @@ fn e2e_eval_zero_tolerance_s1_s2_s3_ci_gate_passes_100_percent() -> TestResult {
     Ok(())
 }
 
+/// Models left in the legacy app-support `models` dir make doctor warn and name the
+/// sandbox-readable models dir.
 #[test]
 fn e2e_doctor_warns_when_models_sit_in_the_legacy_unsandboxed_dir() -> TestResult {
     let root = fresh_test_root("doctor-legacy-models")?;
@@ -495,6 +505,8 @@ fn e2e_doctor_warns_when_models_sit_in_the_legacy_unsandboxed_dir() -> TestResul
     Ok(())
 }
 
+/// A `speak.toml` that does not parse fails doctor's `speak_config` check and the report, instead
+/// of silently falling back to defaults.
 #[test]
 fn e2e_doctor_fails_an_unparseable_speak_toml_instead_of_using_defaults() -> TestResult {
     use std::os::unix::fs::PermissionsExt;
@@ -526,6 +538,8 @@ fn e2e_doctor_fails_an_unparseable_speak_toml_instead_of_using_defaults() -> Tes
     Ok(())
 }
 
+/// Doctor reports the XPC's live backends as given: an active ASR is `ok`, and a cleanup fallback
+/// is a `warn` with its reason.
 #[test]
 fn e2e_doctor_echoes_live_xpc_backends_without_opening_models() -> TestResult {
     let root = fresh_test_root("doctor-live-backends")?;
@@ -554,6 +568,7 @@ fn e2e_doctor_echoes_live_xpc_backends_without_opening_models() -> TestResult {
     Ok(())
 }
 
+/// An `unavailable` ASR fails doctor and the report, showing the fallback reason when there is one.
 #[test]
 fn e2e_doctor_fails_when_the_xpc_has_no_usable_asr() -> TestResult {
     let root = fresh_test_root("doctor-asr-unavailable")?;
@@ -595,6 +610,9 @@ fn e2e_doctor_fails_when_the_xpc_has_no_usable_asr() -> TestResult {
     Ok(())
 }
 
+/// Smoke test: a fresh env passes doctor, `models list` points at `owo-fetch`, a per-app meeting
+/// starts and stops, and the UI host starts with core dumps off, a ring of at least 256 KiB and a
+/// non-empty menu.
 #[test]
 fn e2e_doctor_models_meeting_lifecycle_and_ui_host_smoke() -> TestResult {
     let root = fresh_test_root("misc")?;
@@ -652,6 +670,10 @@ fn e2e_doctor_models_meeting_lifecycle_and_ui_host_smoke() -> TestResult {
     Ok(())
 }
 
+/// Drives `LiveDesktopCoordinator` through trigger parsing, event-tap retries until Accessibility
+/// is granted, press-release dictation to commit, Fn plus Cmd upgrading to Command Mode, a
+/// double tap that keeps the HUD up, a stale worker abort that's ignored, a HUD cancel, and a
+/// meeting's start, elapsed tick, denied capture and stop.
 #[test]
 fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -888,6 +910,10 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     Ok(())
 }
 
+/// Live hotword hints cap at `MAX_LIVE_HOTWORDS`. Progressive tail finalize runs only past 150
+/// words, and vocab mtime stamps change on each dictionary and snippet write. A partial shows as a
+/// formatting preview and never as feed text, and the control socket toggle round-trips through
+/// the menu and `speak.toml`.
 #[test]
 fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
     use owo_app::{
@@ -1076,6 +1102,9 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
     Ok(())
 }
 
+/// The `eval` CLI parses `--backend`, `--suite`, `wispr` and `--baseline` and rejects bad values.
+/// A deterministic run scores the live output, not a gold echo, with zero S1-S3 violations,
+/// rogue guard probes blocked and a JSON report.
 #[test]
 fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_baseline()
 -> TestResult {
@@ -1208,6 +1237,10 @@ fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_ba
     Ok(())
 }
 
+/// Trigger spellings parse (Cmd+Shift+Space does not), and the trigger resolves as
+/// `OWO_SPEAK_TRIGGER` over `speak.toml` over Fn. The feed names the active key, and Fn plus Cmd
+/// upgrades to Command Mode while a late partial is dropped. A Fn conflict is surfaced and cleared,
+/// a dead tap retries, and the Cmd+O fallback returns to Fn once Accessibility is trusted.
 #[test]
 fn e2e_eval_json_prints_the_report_then_exits_nonzero_when_a_gate_fails() -> TestResult {
     let root = fresh_test_root("json-gate-fail")?;
@@ -1486,6 +1519,10 @@ fn populate_parakeet_layout(target_dir: &Path) -> TestResult {
     Ok(())
 }
 
+/// Parakeet discovery accepts only approved model roots and finds flat and nested layouts. It
+/// rejects broken or bad-vocab layouts, so the probe falls back to Apple Speech. `doctor --json` reports the backends and flags a fallback as `warn`, the
+/// runtime status line shows the live backends, and the verbatim and light cleanup levels shape
+/// `dictate` output.
 #[test]
 fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_levels() -> TestResult
 {
@@ -1695,6 +1732,8 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     Ok(())
 }
 
+/// A failed meeting or dictation puts the HUD in `Error`, ends the meeting, and shows the
+/// worker's reason in the feed and the menu bar.
 #[test]
 fn meeting_stop_with_dropped_tap_samples_shows_a_notice() -> TestResult {
     use owo_app::{LiveDesktopCoordinator, UiHostConfig, WorkerEvent};
@@ -1787,6 +1826,8 @@ fn worker_failures_show_their_reason_in_the_pill_and_the_menu_bar() -> TestResul
     Ok(())
 }
 
+/// The flag hotkey registers, and the hotkey and menu action flag the last dictation, only while
+/// feedback is enabled.
 #[test]
 fn e2e_feedback_flag_hotkey_and_menu_action_gate_strictly_on_feedback_enabled() -> TestResult {
     use owo_app::{
@@ -1836,6 +1877,10 @@ fn e2e_feedback_flag_hotkey_and_menu_action_gate_strictly_on_feedback_enabled() 
     Ok(())
 }
 
+/// `dictionary list|add|remove` round-trips a term in `0700`/`0600` storage. The last injection
+/// picks its undo strategy (backspaces in a terminal, Cmd+Z elsewhere) without leaking its text
+/// in `Debug`. With no selection, a Command Mode hotkey or "rephrase that:" targets the last
+/// injection, except when a selection exists, and dictionary terms become hotword hints.
 #[test]
 fn issue_57_cli_dictionary_crud_last_injection_and_no_selection_command_mode() -> TestResult {
     use owo_app::{
@@ -1980,6 +2025,10 @@ fn issue_57_cli_dictionary_crud_last_injection_and_no_selection_command_mode() -
     Ok(())
 }
 
+/// Every `feedback` subcommand works on one clean and one leaky trace. `show`, `review`,
+/// `clusters` and the exports redact paths, secrets, IPs and emails (only `--raw` shows them).
+/// Dict suggestions approve and reject, and `promote` needs `--sanitize` and refuses ADR-0002
+/// leaks. `prune` reports bytes, and `purge` needs `--yes` and leaves transcripts alone.
 #[test]
 fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> TestResult {
     use owo_core::FeedbackSettings;
@@ -2250,6 +2299,9 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     Ok(())
 }
 
+/// `eval --suite dogfood` and `dogfood-audio` (encrypted `.owoa` audio) score feedback traces,
+/// report WER and record history. `--compare-last` passes on the same output and fails with
+/// `EvalGateFailed` when the ASR regresses.
 #[test]
 fn e2e_eval_dogfood_and_dogfood_audio_with_history_regression_gate() -> TestResult {
     use owo_core::FeedbackSettings;
@@ -2415,6 +2467,8 @@ fn e2e_eval_dogfood_and_dogfood_audio_with_history_regression_gate() -> TestResu
     Ok(())
 }
 
+/// `mcp` parses its policy and profile flags. `ui-export` writes a `0600` themed HTML page with a
+/// CSP that lists snippet triggers but never their payloads.
 #[test]
 fn e2e_cli_ui_export_and_mcp_arg_parsing() -> TestResult {
     let root = fresh_test_root("ui-export")?;
@@ -2471,6 +2525,8 @@ fn e2e_cli_ui_export_and_mcp_arg_parsing() -> TestResult {
     Ok(())
 }
 
+/// With Accessibility missing, the Fn trigger falls back to Cmd+O with a notice. A re-arm then
+/// applies the `speak.toml` trigger (Right Option), arms the tap and clears the notice.
 #[test]
 fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
 -> Result<(), Box<dyn std::error::Error>> {

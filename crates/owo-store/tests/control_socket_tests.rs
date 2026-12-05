@@ -114,6 +114,8 @@ fn sample_transcript(id: &str, ts: u64, title: &str) -> Result<StoredTranscript,
     )
 }
 
+/// The default `SpeakConfig` leaves the socket off: `bind_if_enabled` returns `None` and creates
+/// neither the socket nor its parent dir.
 #[test]
 fn control_socket_disabled_by_default_binds_nothing() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ShortTestDir::new("off")?;
@@ -229,6 +231,11 @@ fn peer_euid_verification_and_socket_hardening() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// A bound `0600` socket answers every v1 read query (status, transcript list and view, snippets,
+/// dictionary, settings). Bad ids, mutation verbs, malformed JSON, an oversized request, a missing
+/// transcript and a zero page size each get their own error code without wedging the server; a
+/// request of exactly `MAX_CONTROL_REQUEST_BYTES` still succeeds. Shutdown, and dropping a
+/// one-shot `accept_once` server, both remove the socket file.
 #[test]
 fn control_socket_end_to_end_read_only_queries_and_error_handling()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -506,6 +513,10 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
     Ok(())
 }
 
+/// Protocol v2: a pipe `StateUpdate` shows in `status`, `get_latest_dictation` skips a newer
+/// meeting, and the feedback summary gives counts without trace text. Watchers cap at
+/// `MAX_WATCH_EVENT_CLIENTS` (the next gets `too_many_clients`), all receive a piped event, and a
+/// dropped watcher's slot is reclaimed.
 #[test]
 fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
 -> Result<(), Box<dyn std::error::Error>> {
