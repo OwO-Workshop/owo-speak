@@ -13,16 +13,20 @@ CGNAT_2ND='(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])'
 VERBATIM='/Users/[a-zA-Z0-9._-]+/|/Volumes/[a-zA-Z0-9._-]+/|BEGIN .* PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9]{10,}|sk-proj-[A-Za-z0-9]{10,}|fd7a:115c:a1e0:|\.ts\.net([^a-zA-Z0-9]|$)'
 # Any dotted 100.x.y.z, not only CGNAT: version-looking tailnet addresses slipped through before.
 DOTTED_100='(^|[^0-9.])100\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}([^0-9]|$)'
-# A format string that rebuilds an IPv4 from four placeholders, bare or named, whatever its args:
-# real code formats addresses through Ipv4Addr, so the shape alone is the leak.
-PH='\{[^{}"]*\}'
+# A format string that rebuilds an IPv4 from four placeholders, whatever its args: Rust `{}`/`{a}`,
+# shell `$a`/`${a}`, printf `%d`, Swift `\(a)`. Real code formats addresses through Ipv4Addr, so
+# the shape alone is the leak.
+PH='(\{[^{}"]*\}|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[0-9]*[du]|\\\([^()]*\))'
 DOTTED_FMT="${PH}\\.${PH}\\.${PH}\\.${PH}"
-# An IPv4 in 100.64/10 packed into a u32: hex (with `_` separators), decimal, or shifted into place.
+# An IPv4 in 100.64/10 packed into a u32: hex, decimal (scan strips digit `_` separators first;
+# 2023 Unix timestamps fall in this range, so expect the odd false positive), or shifted into place.
 HEX_CGNAT='(^|[^0-9a-zA-Z_])0[xX]6_?4_?[4-7](_?[0-9a-fA-F]){5}([^0-9a-fA-F]|$)'
 DEC_CGNAT='(^|[^0-9a-zA-Z_.])(168191590[4-9]|16819159[1-9][0-9]|168191[6-9][0-9]{3}|16819[2-9][0-9]{4}|168[2-5][0-9]{6}|16860[0-9]{5}|168610[0-9]{4}|1686110[01][0-9]{2}|168611020[0-7])([^0-9]|$)'
-SHIFT_100="(^|[^0-9a-zA-Z_.])100(_?u32)?${WS}<<${WS}24([^0-9]|\$)"
+SHIFT_100="(^|[^0-9a-zA-Z_.])100[a-z0-9_ )]{0,10}<<${WS}24([^0-9]|\$)"
+# One split octet's tail: an optional `u8` suffix and closing quote.
+SFX='(_?u8)?"?'
 # Four comma-separated CGNAT octets: arrays, Ipv4Addr::new(..), split args.
-SPLIT_OCTETS="(^|[^0-9.])100(_?u8)?${WS},${WS}${CGNAT_2ND}${WS},${WS}[0-9]+${WS},${WS}[0-9]+"
+SPLIT_OCTETS="(^|[^0-9.])\"?100${SFX}${WS},${WS}\"?${CGNAT_2ND}${SFX}${WS},${WS}\"?[0-9]+${SFX}${WS},${WS}\"?[0-9]+"
 # git grep reports a match inside a binary file as one "Binary file ... matches" line; that fails closed.
 PATTERN="${VERBATIM}|${DOTTED_100}|${DOTTED_FMT}|${HEX_CGNAT}|${DEC_CGNAT}|${SHIFT_100}|${SPLIT_OCTETS}|^Binary file .* matches$"
 # Exact-token fixtures: RFC 6598 test address and the non-CGNAT negative case in feedback_cli tests.
@@ -33,13 +37,15 @@ ALLOWED_100='100\.64\.0\.1|100\.10\.2\.3'
 scan() {
   # Applied twice: the trailing separator is consumed, so back-to-back allowed tokens need a second pass.
   local allow="s/(^|[^0-9.])(${ALLOWED_100})([^0-9]|\$)/\\1allowed-ip\\3/g"
-  sed -E -e "$allow" -e "$allow" | { grep -E "$PATTERN" || [ "$?" -eq 1 ]; }
+  local digit_sep='s/([0-9])_([0-9])/\1\2/g'
+  sed -E -e "$allow" -e "$allow" -e "$digit_sep" -e "$digit_sep" | { grep -E "$PATTERN" || [ "$?" -eq 1 ]; }
 }
 
-# Perl (-0777 -n) program printing each input file as one `<file>:<text>` line with every line
-# break collapsed to a space, so octets rustfmt split across lines line up for scan. The second
-# pass of the real scan runs it over every text file and reports only the file name.
-FLATTEN='s/\s*\n\s*/ /g; print "$ARGV:$_\n"'
+# Perl (-0777 -n) program printing each input file as one `<file>:<text>` line with `//` comments
+# dropped and every line break collapsed to a space, so octets rustfmt split across lines line up
+# for scan. Any warning (an unreadable file) dies, so no file is skipped silently. The second pass
+# of the real scan runs it over every text file and reports only the file name.
+FLATTEN='BEGIN { $SIG{__WARN__} = sub { die @_ } } s{//[^\n]*}{}g; s/\s*\n\s*/ /g; print "$ARGV:$_\n"'
 
 if [ "${1:-}" = "--self-test" ]; then
   must_flag=(
@@ -67,6 +73,15 @@ if [ "${1:-}" = "--self-test" ]; then
     'let n: u32 = 0x64410403;'
     'Ipv4Addr::from(1681978371_u32)'
     'let n = (100 << 24) | (65 << 16) | (4 << 8) | 3;'
+    'let n = ((100 as u32) << 24) | 3;'
+    'let n = 1_681_978_371_u32;'
+    'const HOST: [u8; 4] = [100u8, 65u8, 4u8, 3u8];'
+    '["100", "65", "4", "3"]'
+    $'Ipv4Addr::new(\n    100, // a\n    65,  // b\n    4,\n    3,\n)'
+    'ip="$a.$b.$c.$d"'
+    'ip="${a}.${b}.${c}.${d}"'
+    "printf '%d.%d.%d.%d' 100 65 4 3"
+    'let ip = "\(a).\(b).\(c).\(d)"'
   )
   must_pass=(
     'let ip = "100.64.0.1";'
@@ -79,6 +94,8 @@ if [ "${1:-}" = "--self-test" ]; then
     'let ts = [1681915903, 1686110208];'
     'let mask = 0x6480_0000;'
     'let x = 1_u32 << 24;'
+    'echo "$version.$build"'
+    'let price = 1_000_000;'
   )
   failed=0
   for sample in "${must_flag[@]}"; do
