@@ -3180,6 +3180,20 @@ fn begin_live_dictation(
     ))
 }
 
+/// Empty text after clauses passed the pre-ASR speech gate is a backend failure, surfaced
+/// as an error; empty text with nothing dispatched is plain silence.
+fn empty_transcript_event(session_id: u64, clauses_dispatched: usize) -> WorkerEvent {
+    if clauses_dispatched == 0 {
+        return WorkerEvent::DictationEmpty { session_id };
+    }
+    WorkerEvent::DictationFailed {
+        session_id,
+        reason: format!(
+            "speech detected but ASR returned no text ({clauses_dispatched} clause(s))"
+        ),
+    }
+}
+
 fn finish_live_dictation(
     mut run: ActiveDictationRun,
     worker_state: &mut PersistentWorkerState,
@@ -3224,7 +3238,7 @@ fn finish_live_dictation(
 
     let raw_text = transcript.full_text().expose().trim().to_owned();
     if raw_text.is_empty() {
-        return WorkerEvent::DictationEmpty { session_id };
+        return empty_transcript_event(session_id, transcript.metrics.clauses_dispatched);
     }
 
     let focus = run
@@ -4831,6 +4845,18 @@ mod tests {
                 amplitude * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
             })
             .collect()
+    }
+
+    #[test]
+    fn empty_transcript_after_dispatched_speech_is_a_failure_not_silence() {
+        assert!(matches!(
+            empty_transcript_event(7, 0),
+            WorkerEvent::DictationEmpty { session_id: 7 }
+        ));
+        assert!(matches!(
+            empty_transcript_event(7, 2),
+            WorkerEvent::DictationFailed { session_id: 7, ref reason } if reason.contains("no text")
+        ));
     }
 
     #[test]

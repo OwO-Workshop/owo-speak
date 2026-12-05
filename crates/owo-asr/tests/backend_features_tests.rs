@@ -485,35 +485,6 @@ mod apple_speech_tests {
         ));
     }
 
-    fn sim_backend(reply: &str) -> AsrResult<AppleSpeechBackend> {
-        AppleSpeechBackend::with_runtime(
-            AppleSpeechConfig::default(),
-            Box::new(SimAppleSpeech {
-                availability: AppleSpeechAvailability::Available,
-                captured_terms: Arc::new(Mutex::new(Vec::new())),
-                captured_adds_punctuation: Arc::new(Mutex::new(Vec::new())),
-                reply: reply.to_owned(),
-            }),
-        )
-    }
-
-    #[test]
-    fn apple_speech_empty_text_from_non_silent_audio_is_an_error() -> AsrResult<()> {
-        let mut backend = sim_backend("  ")?;
-        let speech = AsrRequest::new(vec![0.1_f32; 8_000], None, None, 0)?;
-        assert!(matches!(
-            backend.transcribe_segment(&speech),
-            Err(AsrError::InferenceFailed {
-                backend: "apple-speech-macos26",
-                ..
-            })
-        ));
-
-        let silence = AsrRequest::new(vec![0.0_f32; 8_000], None, None, 0)?;
-        assert!(backend.transcribe_segment(&silence)?.is_empty());
-        Ok(())
-    }
-
     /// Live smoke test of the real shim: set `OWO_SPEAK_APPLE_SPEECH_LIVE=1` on macOS 26 with
     /// the en-US dictation assets installed. Synthesizes speech with `say`.
     #[test]
