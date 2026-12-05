@@ -15,8 +15,10 @@ pub mod feedback_cli;
 pub mod live_app;
 /// Zero-network local MCP server (`owo-speak mcp`, JSON-RPC 2.0 over stdio).
 pub mod mcp;
-/// Native dark AppKit Live Transcripts & Status window for `OwO Speak.app`.
-pub mod transcript_window;
+/// "Open Settings…": OwO Mux `owo-ui://speak/` or offline browser bundle + `owo-speak://` write-back.
+pub mod settings_ui;
+/// Pure live transcript feed state (copy-last, delivery and status lines) for `OwO Speak.app`.
+pub mod transcript_feed;
 /// Thin non-sandboxed, zero-network macOS GUI host (`owo-ui`).
 pub mod ui_host;
 /// Zero-network offline single-file HTML WebView exporter (`owo-speak ui-export`).
@@ -57,9 +59,9 @@ pub use mcp::{
     MIN_TRANSCRIPT_WINDOW_BYTES, McpServer, McpServerConfig, PolicyTier, SpeakMcpPolicy,
     load_speak_mcp_policy, mcp_tool_catalog,
 };
-pub use transcript_window::{
-    MAX_FEED_ENTRIES, TranscriptEntry, TranscriptFeedModel, TranscriptWindow,
-    TranscriptWindowAction, ready_delivery_line, trigger_display_label,
+pub use transcript_feed::{
+    MAX_FEED_ENTRIES, TranscriptEntry, TranscriptFeedModel, ready_delivery_line,
+    trigger_display_label,
 };
 pub use ui_host::{
     UiHostConfig, UiHostController, UiSmokeReport, parse_trigger_key, resolve_trigger_from_env,

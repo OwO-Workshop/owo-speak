@@ -581,7 +581,6 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     let mut coord = LiveDesktopCoordinator::new(
         &cmd_o_cfg,
         paths.clone(),
-        PathBuf::from("/nonexistent/speak.toml"),
         false,
         AccessibilityStatus::NotTrusted,
     )?;
@@ -639,11 +638,10 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
             .contains("Hello from OwO Speak.")
     );
     assert_eq!(
-        coord.on_menu_action(MenuBarAction::ShowTranscriptsWindow, 3_800_000_000),
-        vec![DesktopCommand::ShowTranscriptsWindow]
+        coord.on_menu_action(MenuBarAction::OpenSettings, 3_800_000_000),
+        vec![DesktopCommand::OpenSettings]
     );
-    let copy_cmds =
-        coord.on_window_action(owo_app::TranscriptWindowAction::CopyLatest, 3_850_000_000);
+    let copy_cmds = coord.on_menu_action(MenuBarAction::CopyLastTranscript, 3_850_000_000);
     assert!(copy_cmds.contains(&DesktopCommand::CopyTextNow(
         "Hello from OwO Speak.".to_owned()
     )));
@@ -656,13 +654,8 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
         },
         ..UiHostConfig::default()
     };
-    let mut fn_coord = LiveDesktopCoordinator::new(
-        &fn_cfg,
-        paths,
-        PathBuf::from("/nonexistent/speak.toml"),
-        true,
-        AccessibilityStatus::Trusted,
-    )?;
+    let mut fn_coord =
+        LiveDesktopCoordinator::new(&fn_cfg, paths, true, AccessibilityStatus::Trusted)?;
     assert_eq!(fn_coord.menu_state().hotkey, HotkeySummary::HoldFn);
     let fn_press = fn_coord.on_tap_event(RawTapEvent::FlagsChanged {
         keycode: KVK_FUNCTION,
@@ -896,13 +889,7 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
         },
         ..UiHostConfig::default()
     };
-    let mut coord = LiveDesktopCoordinator::new(
-        &cfg,
-        paths,
-        PathBuf::from("/nonexistent/speak.toml"),
-        true,
-        AccessibilityStatus::Trusted,
-    )?;
+    let mut coord = LiveDesktopCoordinator::new(&cfg, paths, true, AccessibilityStatus::Trusted)?;
 
     let cmds = coord.on_tap_event(RawTapEvent::KeyDown {
         keycode: KVK_ANSI_O,
@@ -1138,6 +1125,18 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert_eq!(parse_trigger_key("⌘o"), Some(TriggerKey::CommandO));
     assert_eq!(parse_trigger_key("⌘O"), Some(TriggerKey::CommandO));
     assert_eq!(parse_trigger_key("Cmd+Shift+Space"), None);
+    // `owo_speak_config_set` and hand-written speak.toml use CamelCase / spaced spellings.
+    assert_eq!(
+        parse_trigger_key("RightOption"),
+        Some(TriggerKey::RightOption)
+    );
+    assert_eq!(
+        parse_trigger_key("Right Option"),
+        Some(TriggerKey::RightOption)
+    );
+    assert_eq!(parse_trigger_key("CommandO"), Some(TriggerKey::CommandO));
+    assert_eq!(parse_trigger_key("Cmd+O"), Some(TriggerKey::CommandO));
+    assert_eq!(parse_trigger_key("Fn"), Some(TriggerKey::Fn));
 
     // 2. UiHostConfig::from_speak_config enforces OWO_SPEAK_TRIGGER > speak.toml > TriggerKey::Fn
     //    and wires enable_command_mode + resting_pill_enabled.
@@ -1188,7 +1187,6 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     let mut coord = LiveDesktopCoordinator::new(
         &cfg_default,
         paths.clone(),
-        PathBuf::from("/nonexistent/speak.toml"),
         true,
         AccessibilityStatus::Trusted,
     )?;
@@ -1297,13 +1295,8 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert!(dead_tap_cmds.contains(&DesktopCommand::SyncUi));
 
     // 7. Startup without Accessibility arms temporary Cmd+O fallback, then promotes cleanly to Fn.
-    let mut fallback_coord = LiveDesktopCoordinator::new(
-        &cfg_default,
-        paths,
-        PathBuf::from("/nonexistent/speak.toml"),
-        false,
-        AccessibilityStatus::NotTrusted,
-    )?;
+    let mut fallback_coord =
+        LiveDesktopCoordinator::new(&cfg_default, paths, false, AccessibilityStatus::NotTrusted)?;
     assert_eq!(fallback_coord.desired_trigger(), TriggerKey::Fn);
     assert!(fallback_coord.set_active_trigger(TriggerKey::CommandO)?);
     assert_eq!(fallback_coord.trigger_key(), TriggerKey::CommandO);
@@ -1486,7 +1479,6 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     let mut coord = LiveDesktopCoordinator::new(
         &UiHostConfig::default(),
         menu_paths,
-        env.paths.config_path.clone(),
         true,
         AccessibilityStatus::Trusted,
     )?;
@@ -1556,7 +1548,6 @@ fn e2e_feedback_flag_hotkey_and_menu_action_gate_strictly_on_feedback_enabled() 
     let mut coord = LiveDesktopCoordinator::new(
         &UiHostConfig::default(),
         MenuBarPaths::from_home(&root),
-        root.join("speak.toml"),
         true,
         AccessibilityStatus::Trusted,
     )?;
@@ -2251,5 +2242,49 @@ fn e2e_cli_ui_export_and_mcp_arg_parsing() -> TestResult {
     );
 
     let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_app::LiveDesktopCoordinator;
+    use owo_macos::{AccessibilityStatus, HotkeyConfig, MenuBarPaths, TriggerKey};
+
+    let paths = MenuBarPaths {
+        transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
+        snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
+        dictionary_path: PathBuf::from("/nonexistent/dictionary.toml"),
+        control_socket_path: PathBuf::from("/nonexistent/control.sock"),
+    };
+    let cfg = UiHostConfig {
+        hotkey: HotkeyConfig {
+            trigger: TriggerKey::Fn,
+            ..HotkeyConfig::default()
+        },
+        ..UiHostConfig::default()
+    };
+    let mut coord =
+        LiveDesktopCoordinator::new(&cfg, paths, false, AccessibilityStatus::NotTrusted)?;
+    assert_eq!(coord.menu_state().notice, None);
+
+    // Fn without Accessibility falls back to Carbon Cmd+O; the menu bar says so.
+    coord.apply_armed_trigger(TriggerKey::Fn, false, AccessibilityStatus::NotTrusted, true)?;
+    assert_eq!(coord.desired_trigger(), TriggerKey::Fn);
+    assert_eq!(coord.trigger_key(), TriggerKey::CommandO);
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(notice.contains("Fn") && notice.contains("Accessibility") && notice.contains("Cmd+O"));
+
+    // A speak.toml edit (web app, MCP, CLI) switching to Right Option re-arms and clears the notice.
+    coord.apply_armed_trigger(
+        TriggerKey::RightOption,
+        true,
+        AccessibilityStatus::Trusted,
+        false,
+    )?;
+    assert_eq!(coord.desired_trigger(), TriggerKey::RightOption);
+    assert_eq!(coord.trigger_key(), TriggerKey::RightOption);
+    assert!(coord.is_tap_armed());
+    assert_eq!(coord.menu_state().notice, None);
     Ok(())
 }

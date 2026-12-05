@@ -1504,7 +1504,7 @@ fn is_valid_approval_token(token: &str) -> bool {
         && token.bytes().all(|b| (0x21..=0x7E).contains(&b))
 }
 
-fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

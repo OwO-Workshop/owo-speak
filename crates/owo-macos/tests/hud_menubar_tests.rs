@@ -302,6 +302,7 @@ fn pill_layout_and_menu_bar_end_to_end_dispatch_contract() -> MacOsResult<()> {
             accessibility: AccessibilityStatus::Trusted,
             audio_capture: AudioCaptureTccStatus::ActiveAudioDetected,
         },
+        notice: None,
     };
 
     assert_eq!(format_elapsed_timer(3_723), "01:02:03");

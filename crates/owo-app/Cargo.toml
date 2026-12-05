@@ -50,6 +50,7 @@ owo-llm = { version = "=0.1.0", path = "../owo-llm" }
 owo-macos = { version = "=0.1.0", path = "../owo-macos" }
 owo-meeting = { version = "=0.1.0", path = "../owo-meeting" }
 owo-store = { version = "=0.1.0", path = "../owo-store" }
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

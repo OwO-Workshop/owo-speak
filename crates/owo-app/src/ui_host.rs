@@ -18,17 +18,19 @@ use owo_macos::{
 
 use crate::error::AppResult;
 
-/// Parses a trigger key identifier (`fn`, `globe`, `right-option`, `right+option`, `cmd+o`, `⌘o`, etc.).
+/// Parses a trigger key identifier (`fn`, `globe`, `right-option`, `RightOption`, `cmd+o`, `⌘o`, etc.),
+/// ignoring case and ` `, `-`, `_`, `+` separators.
 #[must_use]
 pub fn parse_trigger_key(raw: &str) -> Option<TriggerKey> {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    let key: String = raw
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_' | '+'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    match key.as_str() {
         "fn" | "globe" => Some(TriggerKey::Fn),
-        "right-option" | "right_option" | "right+option" | "option" => {
-            Some(TriggerKey::RightOption)
-        }
-        "cmd-o" | "cmd_o" | "cmd+o" | "command-o" | "command_o" | "command+o" | "⌘o" => {
-            Some(TriggerKey::CommandO)
-        }
+        "rightoption" | "option" => Some(TriggerKey::RightOption),
+        "cmdo" | "commando" | "⌘o" => Some(TriggerKey::CommandO),
         _ => None,
     }
 }

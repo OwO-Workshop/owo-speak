@@ -3,7 +3,7 @@
 //! Exposes Dictation status + hotkey summary, `AppleFnUsageType` conflict banner, Meeting Mode
 //! toggle with live tabular elapsed timer (`MM:SS` / `HH:MM:SS`) and silent-zero `AudioCapture`
 //! trap alert, quick actions (Copy/Export Last Transcript, Transcripts Folder, Snippets,
-//! Personal Dictionary, opt-in `OwO Mux` `control.sock` toggle defaulting OFF, Preferences),
+//! Personal Dictionary, opt-in `OwO Mux` `control.sock` toggle defaulting OFF, Open Settings),
 //! TCC permissions status with System Settings deep links, and clean Quit.
 
 use std::cell::RefCell;
@@ -285,6 +285,9 @@ pub struct MenuBarState {
     pub feedback_enabled: bool,
     /// Live TCC permissions snapshot.
     pub permissions: TccPermissionsState,
+    /// Onboarding notice shown under the status row (e.g. `Fn` unavailable until Accessibility is granted).
+    #[serde(default)]
+    pub notice: Option<String>,
 }
 
 impl Default for MenuBarState {
@@ -298,6 +301,7 @@ impl Default for MenuBarState {
             control_socket_enabled: false,
             feedback_enabled: false,
             permissions: TccPermissionsState::default(),
+            notice: None,
         }
     }
 }
@@ -321,8 +325,6 @@ pub enum MenuBarAction {
     StartMeeting,
     /// Stop active Meeting Mode recording.
     StopMeeting,
-    /// Open the live decrypted transcripts & status window.
-    ShowTranscriptsWindow,
     /// Explicitly copy the last transcript from the local encrypted store.
     CopyLastTranscript,
     /// Trigger explicit manual transcript export.
@@ -337,8 +339,8 @@ pub enum MenuBarAction {
     ToggleControlSocket,
     /// Open macOS System Settings for a specific TCC or Keyboard pane.
     OpenSystemSettings(SystemSettingsPane),
-    /// Open OwO Speak preferences.
-    OpenPreferences,
+    /// Open the local settings web app (`owo ui speak`: OwO Mux `WKWebView` or default browser).
+    OpenSettings,
     /// Flag the most recent dictation trace in the opt-in local feedback vault (`Cmd+Shift+B`).
     FlagLastDictation,
     /// Cleanly shut down OwO Speak (releasing event taps, display links, and XPC sessions).
@@ -363,8 +365,7 @@ impl MenuBarAction {
             Self::OpenSystemSettings(SystemSettingsPane::Accessibility) => 112,
             Self::OpenSystemSettings(SystemSettingsPane::AudioCapture) => 113,
             Self::OpenSystemSettings(SystemSettingsPane::Keyboard) => 114,
-            Self::OpenPreferences => 115,
-            Self::ShowTranscriptsWindow => 116,
+            Self::OpenSettings => 115,
             Self::FlagLastDictation => 117,
             Self::Quit => 199,
         }
@@ -387,8 +388,7 @@ impl MenuBarAction {
             112 => Some(Self::OpenSystemSettings(SystemSettingsPane::Accessibility)),
             113 => Some(Self::OpenSystemSettings(SystemSettingsPane::AudioCapture)),
             114 => Some(Self::OpenSystemSettings(SystemSettingsPane::Keyboard)),
-            115 => Some(Self::OpenPreferences),
-            116 => Some(Self::ShowTranscriptsWindow),
+            115 => Some(Self::OpenSettings),
             117 => Some(Self::FlagLastDictation),
             199 => Some(Self::Quit),
             _ => None,
@@ -443,6 +443,9 @@ pub fn build_menu_model(state: &MenuBarState) -> Vec<MenuBarItem> {
         state.dictation.label(),
         state.hotkey.label()
     )));
+    if let Some(notice) = &state.notice {
+        items.push(MenuBarItem::Info(format!("Notice: {notice}")));
+    }
     if state.dictation.is_active() {
         items.push(MenuBarItem::Action {
             title: "Stop Dictation".to_owned(),
@@ -518,13 +521,6 @@ pub fn build_menu_model(state: &MenuBarState) -> Vec<MenuBarItem> {
 
     // 3. Quick Actions + Opt-in OwO Mux Control Socket Toggle (default OFF).
     items.push(MenuBarItem::SectionHeader("Quick Actions".to_owned()));
-    items.push(MenuBarItem::Action {
-        title: "Show Live Transcripts Window".to_owned(),
-        action: MenuBarAction::ShowTranscriptsWindow,
-        enabled: true,
-        checked: None,
-        key_equivalent: "",
-    });
     items.push(MenuBarItem::Action {
         title: "Copy Last Transcript".to_owned(),
         action: MenuBarAction::CopyLastTranscript,
@@ -613,10 +609,10 @@ pub fn build_menu_model(state: &MenuBarState) -> Vec<MenuBarItem> {
 
     items.push(MenuBarItem::Separator);
 
-    // 5. Preferences & Clean Quit.
+    // 5. Settings web app & Clean Quit.
     items.push(MenuBarItem::Action {
-        title: "Preferences…".to_owned(),
-        action: MenuBarAction::OpenPreferences,
+        title: "Open Settings…".to_owned(),
+        action: MenuBarAction::OpenSettings,
         enabled: true,
         checked: None,
         key_equivalent: ",",
@@ -871,6 +867,39 @@ mod tests {
     }
 
     #[test]
+    fn menu_opens_settings_web_app_and_has_no_native_window_row() {
+        let mut state = MenuBarState::default();
+        let items = build_menu_model(&state);
+
+        assert!(items.iter().any(|it| matches!(
+            it,
+            MenuBarItem::Action {
+                title,
+                action: MenuBarAction::OpenSettings,
+                key_equivalent: ",",
+                enabled: true,
+                ..
+            } if title == "Open Settings…"
+        )));
+        assert!(!items.iter().any(|it| matches!(
+            it,
+            MenuBarItem::Action { title, .. } if title.contains("Window")
+        )));
+        assert!(
+            !items
+                .iter()
+                .any(|it| matches!(it, MenuBarItem::Info(t) if t.starts_with("Notice:")))
+        );
+
+        state.notice = Some("Fn unavailable until Accessibility is granted".to_owned());
+        let items = build_menu_model(&state);
+        assert!(items.iter().any(|it| matches!(
+            it,
+            MenuBarItem::Info(t) if t == "Notice: Fn unavailable until Accessibility is granted"
+        )));
+    }
+
+    #[test]
     fn default_menu_model_has_control_socket_off_and_honest_tcc_rows() {
         let state = MenuBarState::default();
         assert!(!state.control_socket_enabled);
@@ -951,6 +980,7 @@ mod tests {
                 accessibility: AccessibilityStatus::TapUnavailable,
                 audio_capture: AudioCaptureTccStatus::SilentZeroDetected,
             },
+            notice: None,
         };
 
         assert!(state.should_show_fn_conflict_warning());
@@ -1005,7 +1035,6 @@ mod tests {
             MenuBarAction::StopDictation,
             MenuBarAction::StartMeeting,
             MenuBarAction::StopMeeting,
-            MenuBarAction::ShowTranscriptsWindow,
             MenuBarAction::CopyLastTranscript,
             MenuBarAction::ExportLastTranscript,
             MenuBarAction::OpenTranscriptsFolder,
@@ -1016,7 +1045,7 @@ mod tests {
             MenuBarAction::OpenSystemSettings(SystemSettingsPane::Accessibility),
             MenuBarAction::OpenSystemSettings(SystemSettingsPane::AudioCapture),
             MenuBarAction::OpenSystemSettings(SystemSettingsPane::Keyboard),
-            MenuBarAction::OpenPreferences,
+            MenuBarAction::OpenSettings,
             MenuBarAction::FlagLastDictation,
             MenuBarAction::Quit,
         ];
