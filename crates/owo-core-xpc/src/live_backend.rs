@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::xpc_ffi::OWO_CORE_XPC_SERVICE_ID;
 use owo_core::CleanupProvider;
 use owo_llm::{
     CleanupBackend, CleanupRequest, CleanupResponse, DeterministicCleanupBackend, LlmResult,
@@ -110,6 +111,36 @@ pub struct LiveCleanupResolution {
     pub lora_adapter: Option<PathBuf>,
     /// Explicit diagnostic reason when falling back from `qwen3-metal` to `deterministic`.
     pub fallback_reason: Option<String>,
+}
+
+/// Models dir inside the sandboxed XPC's own container: the one place `owo-core.xpc` can read
+/// and issue `com.apple.aned.read-only` for, and `owo-fetch`'s default `--dest`. Same path
+/// whether `home` is the real home (`owo-ui`, CLI) or already the container (`owo-core.xpc`).
+#[must_use]
+pub fn xpc_models_dir(home: &Path) -> PathBuf {
+    let container = Path::new("Library/Containers")
+        .join(OWO_CORE_XPC_SERVICE_ID)
+        .join("Data");
+    let data = if home.ends_with(&container) {
+        home.to_path_buf()
+    } else {
+        home.join(container)
+    };
+    data.join("Library/Application Support/owo-speak/models")
+}
+
+/// Resolves the models dir with `owo-fetch`'s precedence: `OWO_SPEAK_MODELS_DIR`, then
+/// `OWO_SPEAK_APP_GROUP_DIR/models`, then [`xpc_models_dir`] of `$HOME`. Relative values are ignored.
+#[must_use]
+pub fn default_models_dir() -> Option<PathBuf> {
+    let from_env = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    from_env("OWO_SPEAK_MODELS_DIR")
+        .or_else(|| from_env("OWO_SPEAK_APP_GROUP_DIR").map(|group| group.join("models")))
+        .or_else(|| from_env("HOME").map(|home| xpc_models_dir(&home)))
 }
 
 /// Checks whether `dir` contains a complete local Qwen3 MLX bundle (`config.json`,

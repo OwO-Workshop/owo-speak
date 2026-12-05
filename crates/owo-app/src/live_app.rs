@@ -41,9 +41,7 @@ use owo_core::{
     AppContext, DictionaryEntry, FeedbackSettings, KeychainKeyProvider, MAX_CONTEXT_CHARS,
     SpeakConfig, ToneProfile, disable_core_dumps,
 };
-use owo_core_xpc::{
-    CoreEngine, LiveCleanupBackend, OWO_CORE_XPC_SERVICE_ID, resolve_live_cleanup_backend,
-};
+use owo_core_xpc::{CoreEngine, LiveCleanupBackend, resolve_live_cleanup_backend};
 use owo_dictation::{
     AppProfile, ProfileSignalsOwned, ProgressiveClauseFormatter, UndoStrategy, VoiceCommand,
     classify_profile_with_agent, extract_dictionary_candidates, parse_voice_command,
@@ -1499,32 +1497,10 @@ fn try_open_coreml_parakeet(
     Ok(Some(Box::new(backend)))
 }
 
-/// Discovers the local models directory from `OWO_SPEAK_MODELS_DIR`, the sandboxed XPC
-/// container models directory, or Application Support.
+/// Returns [`owo_core_xpc::default_models_dir`] when it exists on disk.
 #[must_use]
 pub fn discover_models_dir() -> Option<PathBuf> {
-    if let Some(override_dir) = std::env::var_os("OWO_SPEAK_MODELS_DIR") {
-        let p = PathBuf::from(override_dir);
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    let candidates = [
-        home.join("Library")
-            .join("Containers")
-            .join(OWO_CORE_XPC_SERVICE_ID)
-            .join("Data")
-            .join("Library")
-            .join("Application Support")
-            .join("owo-speak")
-            .join("models"),
-        home.join("Library")
-            .join("Application Support")
-            .join("owo-speak")
-            .join("models"),
-    ];
-    candidates.into_iter().find(|p| p.is_dir())
+    owo_core_xpc::default_models_dir().filter(|dir| dir.is_dir())
 }
 
 enum WorkerCommand {

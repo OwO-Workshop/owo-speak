@@ -2,7 +2,7 @@
 //! real `libxpc` `xpc_shmem_create` -> `xpc_shmem_map` round-trip, zeroization on stop/Drop,
 //! peer auth policy validation, and `CoreEngine` KV-wipe + encrypted persistence.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_asr::FixtureAsrBackend;
@@ -11,7 +11,7 @@ use owo_core_xpc::{
     CoreEngine, CoreRequest, CoreResponse, CoreTransport, DUAL_SHMEM_CHANNEL_SAMPLES,
     DUAL_SHMEM_MIN_BYTES, DualChannelShmemRing, InProcessCoreTransport, MAX_XPC_FRAME_BYTES,
     OWO_CORE_XPC_SERVICE_ID, OWO_UI_BUNDLE_ID, ShmemChannel, XpcCoreError, XpcPeerAuthPolicy,
-    decode_request, encode_request,
+    decode_request, encode_request, xpc_models_dir,
 };
 use owo_dictation::{DictationPipeline, PhoneticIndex, PipelineConfig, SnippetEngine};
 use owo_llm::DeterministicCleanupBackend;
@@ -361,4 +361,17 @@ fn core_engine_honors_cleanup_levels_and_style_presets_end_to_end() -> TestResul
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
+}
+
+#[test]
+fn xpc_models_dir_is_the_same_container_path_inside_and_outside_the_sandbox() {
+    let home = Path::new("/h");
+    let expected = home.join(
+        "Library/Containers/dev.constdecimalserrno.owo-speak.core/Data/Library/Application Support/owo-speak/models",
+    );
+    assert_eq!(xpc_models_dir(home), expected);
+
+    // Inside the App Sandbox `$HOME` already is the XPC container's `Data` dir.
+    let sandboxed_home = home.join("Library/Containers/dev.constdecimalserrno.owo-speak.core/Data");
+    assert_eq!(xpc_models_dir(&sandboxed_home), expected);
 }

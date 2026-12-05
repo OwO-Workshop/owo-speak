@@ -8,7 +8,6 @@
 compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
 
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Mutex, OnceLock};
 
@@ -20,7 +19,7 @@ use owo_store::{TranscriptStore, default_transcript_store_dir};
 use owo_core_xpc::{
     CoreEngine, CoreResponse, DualChannelShmemRing, LiveCleanupBackend, MAX_XPC_FRAME_BYTES,
     OWO_CORE_XPC_SERVICE_ID, OWO_UI_BUNDLE_ID, RawXpcObject, XpcPeerAuthPolicy,
-    accept_authenticated_peer, encode_response, extract_event_payload,
+    accept_authenticated_peer, default_models_dir, encode_response, extract_event_payload,
     resolve_live_cleanup_backend, run_xpc_main, send_reply_payload,
 };
 
@@ -60,7 +59,7 @@ fn init_engine(core_dumps_disabled: bool) -> Result<(), String> {
     let snippets = SnippetEngine::compile(Vec::new()).map_err(|e| e.to_string())?;
     let phonetic = PhoneticIndex::build(Vec::new()).map_err(|e| e.to_string())?;
     let dictation = DictationPipeline::new(snippets, phonetic, PipelineConfig::default());
-    let models_dir = discover_xpc_models_dir();
+    let models_dir = default_models_dir().filter(|dir| dir.is_dir());
     let cleanup = resolve_live_cleanup_backend(
         models_dir.as_deref(),
         CleanupProvider::Auto,
@@ -86,31 +85,6 @@ fn init_engine(core_dumps_disabled: bool) -> Result<(), String> {
     let _ = ENGINE.set(Mutex::new(engine));
     let _ = ACTIVE_SHMEM.set(Mutex::new(None));
     Ok(())
-}
-
-fn discover_xpc_models_dir() -> Option<PathBuf> {
-    if let Some(override_dir) = std::env::var_os("OWO_SPEAK_MODELS_DIR") {
-        let p = PathBuf::from(override_dir);
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    let candidates = [
-        home.join("Library")
-            .join("Containers")
-            .join(OWO_CORE_XPC_SERVICE_ID)
-            .join("Data")
-            .join("Library")
-            .join("Application Support")
-            .join("owo-speak")
-            .join("models"),
-        home.join("Library")
-            .join("Application Support")
-            .join("owo-speak")
-            .join("models"),
-    ];
-    candidates.into_iter().find(|p| p.is_dir())
 }
 
 fn peer_auth_policy() -> XpcPeerAuthPolicy {
