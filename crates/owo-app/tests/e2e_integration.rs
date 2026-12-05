@@ -2001,7 +2001,7 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     };
     fb_store.save_trace(&clean_trace, &fb_sec, &fb_settings, now_ms)?;
 
-    // Build sensitive strings dynamically so this test file passes ADR-0002 privacy gate.
+    // Samples are split so this file passes the ADR-0002 gate; 100.64.0.1 is its allowlisted test address.
     let leak_path = format!("{}/{}/{}", "/Users", "alice", "secret.txt");
     let leak_token = format!("{}{}", "ghp_", "AbCdEfGhIjKlMnOpQrStUvWx");
     let leak_ip = "100.64.0.1";

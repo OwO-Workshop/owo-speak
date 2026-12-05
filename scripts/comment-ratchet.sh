@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-CEILING=218
+CEILING=232
 FILES=(
   crates/owo-audio/src/meter.rs
   crates/owo-audio/src/pipeline.rs
@@ -27,6 +27,9 @@ FILES=(
   crates/owo-dictation/tests/dictation_tests.rs
   crates/owo-eval/src/safety.rs
   crates/owo-eval/tests/eval_suite.rs
+  crates/owo-app/src/feedback_cli.rs
+  scripts/ci.sh
+  scripts/privacy-gate.sh
 )
 
 # `//` not preceded by `/` or `:` (skips `///` and `https://`) and not followed by a docstring
@@ -39,13 +42,20 @@ count_comments() {
   case "$1" in
     *.rs) grep -cE "$RS_RE" "$2" || true ;;
     *.metal | *.swift) grep -cE "$METAL_RE" "$2" || true ;;
+    # Shell has no docstring syntax: a comment block above an UPPER_CASE constant or a
+    # function is its docstring, and so is the header right under the shebang.
+    *.sh) awk 'NR == 1 && /^#!/ { next }
+      /^[[:space:]]*#/ { if (!run) start = NR; run++; next }
+      { if (run && start != 2 && $0 !~ /^[A-Z_][A-Z0-9_]*=/ && $0 !~ /^[a-z_][a-z0-9_]*\(\)/) n += run; run = 0 }
+      END { if (run && start != 2) n += run; print n + 0 }' "$2" ;;
     *) echo "ERROR: comment ratchet has no rule for $1" >&2; return 1 ;;
   esac
 }
 
 rs_sample="$(count_comments s.rs <(printf '%s\n' '//! doc' '/// doc' '// one' 'x(); // two' 'u("https://a");'))"
 metal_sample="$(count_comments s.metal <(printf '%s\n' '/// doc' '// one' '//! one'))"
-if [ "$rs_sample" -ne 2 ] || [ "$metal_sample" -ne 2 ]; then
+sh_sample="$(count_comments s.sh <(printf '%s\n' '#!/bin/bash' '# header' 'set -e' '# doc' 'X=1' '# doc' 'f() {' '  # one' '  y=2' '}' '# two' 'z=3'))"
+if [ "$rs_sample" -ne 2 ] || [ "$metal_sample" -ne 2 ] || [ "$sh_sample" -ne 2 ]; then
   echo "ERROR: comment ratchet self-test failed" >&2
   exit 1
 fi
