@@ -16,6 +16,9 @@ use crate::error::{OwoError, OwoResult};
 pub const PRIVATE_DIR_MODE: u32 = 0o700;
 /// Required POSIX mode for all private OwO Speak files and sockets (`rw-------`).
 pub const PRIVATE_FILE_MODE: u32 = 0o600;
+/// Models dir relative to the real `$HOME`, inside the sandboxed `owo-core.xpc` container (the
+/// one place it can read and issue `com.apple.aned.read-only` for).
+pub const DEFAULT_XPC_MODELS_REL: &str = "Library/Containers/dev.constdecimalserrno.owo-speak.core/Data/Library/Application Support/owo-speak/models";
 /// Full 12-bit POSIX permission mask (`setuid`/`setgid`/`sticky` + `rwx` for user/group/other).
 const POSIX_MODE_MASK: u32 = 0o7777;
 /// Bitmask detecting forbidden group- or world-writable directory permissions (`----w--w-`).

@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use owo_asr::{AsrBackend, AsrRequest};
+use owo_asr::{AsrBackend, AsrRequest, HotwordEntry, HotwordHints};
 use owo_audio::{
     AudioResampler, EnergySpectralVad, HighPassBiquad, TARGET_SAMPLE_RATE_HZ, VAD_FRAME_SAMPLES,
     VadEngine,
@@ -29,19 +29,45 @@ use zeroize::Zeroizing;
 
 use crate::error::{XpcCoreError, XpcCoreResult};
 use crate::protocol::{
-    CoreRequest, CoreResponse, DictationReply, MAX_INLINE_PCM_SAMPLES, MAX_XPC_FRAME_BYTES,
-    decode_request, decode_response, encode_request, encode_response,
+    BackendConfig, CleanupLifecycleAction, CleanupTextReply, CoreRequest, CoreResponse,
+    DictationReply, MAX_INLINE_PCM_SAMPLES, MAX_XPC_FRAME_BYTES, WireHotword, WireTranscript,
+    decode_pcm_sidecar, decode_request, decode_response, encode_request, encode_response,
 };
 use crate::xpc_ffi::{OWO_CORE_XPC_SERVICE_ID, XpcClientConnection, XpcShmemHandle};
 
-/// Narrow transport seam between `owo-ui` / CLI and `owo-core.xpc`.
+/// Narrow transport seam between `owo-ui` and `owo-core.xpc`.
 ///
 /// Production macOS `.app` bundles use [`XpcCoreClient`]; headless integration tests and
 /// single-process CLI subcommands use [`InProcessCoreTransport`].
 pub trait CoreTransport: Send {
+    /// Sends a typed [`CoreRequest`] plus an optional `owo_pcm` sidecar (f32 little-endian) and
+    /// returns the typed [`CoreResponse`].
+    fn call_with_pcm(
+        &mut self,
+        request: &CoreRequest,
+        pcm: Option<&[u8]>,
+    ) -> XpcCoreResult<CoreResponse>;
+
     /// Sends a typed [`CoreRequest`] and returns the typed [`CoreResponse`].
-    fn call(&mut self, request: &CoreRequest) -> XpcCoreResult<CoreResponse>;
+    fn call(&mut self, request: &CoreRequest) -> XpcCoreResult<CoreResponse> {
+        self.call_with_pcm(request, None)
+    }
 }
+
+/// Backends (re)opened by a [`ReconfigureHook`], with why each fell back (if it did).
+pub struct Reconfigured<A, L> {
+    /// New ASR backend.
+    pub asr: A,
+    /// New cleanup backend.
+    pub llm: L,
+    /// Why the preferred ASR backend is not the active one.
+    pub asr_fallback_reason: Option<String>,
+    /// Why the preferred cleanup backend is not the active one.
+    pub cleanup_fallback_reason: Option<String>,
+}
+
+/// Reopens live backends for a [`CoreRequest::Configure`] (only called when the config changed).
+pub type ReconfigureHook<A, L> = Box<dyn FnMut(&BackendConfig) -> Reconfigured<A, L> + Send>;
 
 /// Core inference & encrypted storage service hosted inside `dev.constdecimalserrno.owo-speak.core.xpc`.
 pub struct CoreEngine<A, L, K>
@@ -57,6 +83,10 @@ where
     core_dumps_disabled: bool,
     kv_cache_clears: u64,
     static_prefix_len: Option<usize>,
+    asr_fallback_reason: Option<String>,
+    cleanup_fallback_reason: Option<String>,
+    reconfigure: Option<(BackendConfig, ReconfigureHook<A, L>)>,
+    configured: bool,
 }
 
 impl<A, L, K> CoreEngine<A, L, K>
@@ -82,6 +112,44 @@ where
             core_dumps_disabled,
             kv_cache_clears: 0,
             static_prefix_len: None,
+            asr_fallback_reason: None,
+            cleanup_fallback_reason: None,
+            reconfigure: None,
+            configured: true,
+        }
+    }
+
+    /// Builds the `owo-core.xpc` engine: `hook` opens the `defaults` backends now (warm start) and
+    /// reopens them whenever [`CoreRequest::Configure`] brings a different config. Every op but
+    /// `Ping` and `Configure` fails with `not_configured` until the first `Configure`, so a
+    /// relaunched XPC never silently serves the defaults instead of the user's config.
+    pub fn reconfigurable(
+        defaults: BackendConfig,
+        mut hook: ReconfigureHook<A, L>,
+        dictation: DictationPipeline,
+        store: TranscriptStore<K>,
+        core_dumps_disabled: bool,
+    ) -> Self {
+        let opened = hook(&defaults);
+        let mut engine = Self::new(
+            opened.asr,
+            opened.llm,
+            dictation,
+            store,
+            core_dumps_disabled,
+        );
+        engine.asr_fallback_reason = opened.asr_fallback_reason;
+        engine.cleanup_fallback_reason = opened.cleanup_fallback_reason;
+        engine.reconfigure = Some((defaults, hook));
+        engine.configured = false;
+        engine
+    }
+
+    fn check_configured(&self, request: &CoreRequest) -> XpcCoreResult<()> {
+        if self.configured || matches!(request, CoreRequest::Ping | CoreRequest::Configure(_)) {
+            Ok(())
+        } else {
+            Err(XpcCoreError::NotConfigured)
         }
     }
 
@@ -216,36 +284,178 @@ where
 
     /// Handles a raw JSON-encoded IPC request frame and returns a bounded JSON reply frame.
     pub fn handle_raw_frame(&mut self, request_bytes: &[u8]) -> Vec<u8> {
-        let response = match decode_request(request_bytes) {
-            Ok(req) => match self.handle_request(req) {
-                Ok(resp) => resp,
-                Err(err) => CoreResponse::Error {
-                    code: error_code(&err).to_owned(),
-                    message: err.to_string(),
-                },
-            },
-            Err(err) => CoreResponse::Error {
+        self.handle_raw_frame_with_pcm(request_bytes, None)
+    }
+
+    /// Handles a raw request frame plus its optional `owo_pcm` sidecar. The sidecar is required
+    /// on `TranscribeSegment` and rejected on every other op (fail closed).
+    pub fn handle_raw_frame_with_pcm(
+        &mut self,
+        request_bytes: &[u8],
+        pcm: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let response = decode_request(request_bytes)
+            .and_then(|req| self.check_configured(&req).map(|()| req))
+            .and_then(|req| match (req, pcm) {
+                (
+                    CoreRequest::TranscribeSegment {
+                        hotwords,
+                        language_tag,
+                        start_host_time,
+                        progressive_chunk,
+                    },
+                    Some(pcm),
+                ) => self.transcribe_segment(
+                    &hotwords,
+                    language_tag,
+                    start_host_time,
+                    progressive_chunk,
+                    decode_pcm_sidecar(pcm)?,
+                ),
+                (CoreRequest::TranscribeSegment { .. }, None) => Err(missing_pcm()),
+                (_, Some(_)) => Err(XpcCoreError::InvalidArgument {
+                    field: "pcm",
+                    reason: "a PCM sidecar is only accepted on transcribe_segment".to_owned(),
+                }),
+                (req, None) => self.handle_request(req),
+            })
+            .unwrap_or_else(|err| CoreResponse::Error {
                 code: error_code(&err).to_owned(),
                 message: err.to_string(),
-            },
-        };
+            });
         encode_response(&response).unwrap_or_else(|_| {
             br#"{"kind":"error","code":"encode_error","message":"failed to encode response"}"#
                 .to_vec()
         })
     }
 
+    fn transcribe_segment(
+        &mut self,
+        hotwords: &[WireHotword],
+        language_tag: Option<String>,
+        start_host_time: u64,
+        progressive_chunk: bool,
+        mut samples: Zeroizing<Vec<f32>>,
+    ) -> XpcCoreResult<CoreResponse> {
+        let hints = if hotwords.is_empty() {
+            None
+        } else {
+            let entries = hotwords
+                .iter()
+                .map(|h| HotwordEntry::new(h.term.clone(), h.aliases.clone()))
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(HotwordHints::new(entries)?)
+        };
+        let request = AsrRequest::new(
+            std::mem::take(&mut *samples),
+            hints,
+            language_tag,
+            start_host_time,
+        )?
+        .with_progressive_chunk(progressive_chunk);
+        let transcript = self.asr.transcribe_segment(&request)?;
+        Ok(CoreResponse::Transcript(WireTranscript::from_transcript(
+            &transcript,
+        )))
+    }
+
+    fn pong(&self) -> CoreResponse {
+        CoreResponse::Pong {
+            service_id: OWO_CORE_XPC_SERVICE_ID.to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            core_dumps_disabled: self.core_dumps_disabled,
+            kv_cache_clears: self.kv_cache_clears,
+            asr_backend: Some(self.asr.backend_name().to_owned()),
+            cleanup_backend: Some(self.llm.backend_name().to_owned()),
+            asr_fallback_reason: self.asr_fallback_reason.clone(),
+            cleanup_fallback_reason: self.cleanup_fallback_reason.clone(),
+            asr_supports_hotwords: self.asr.supports_hotwords(),
+        }
+    }
+
+    fn cleanup_ack(&self) -> CoreResponse {
+        CoreResponse::CleanupAck {
+            ram_state: self.llm.ram_state().into(),
+        }
+    }
+
     /// Dispatches a typed [`CoreRequest`], wiping LLM KV caches after every inference turn.
     pub fn handle_request(&mut self, request: CoreRequest) -> XpcCoreResult<CoreResponse> {
+        self.check_configured(&request)?;
         match request {
-            CoreRequest::Ping => Ok(CoreResponse::Pong {
-                service_id: OWO_CORE_XPC_SERVICE_ID.to_owned(),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-                core_dumps_disabled: self.core_dumps_disabled,
-                kv_cache_clears: self.kv_cache_clears,
-                asr_backend: Some(self.asr.backend_name().to_owned()),
-                cleanup_backend: Some(self.llm.backend_name().to_owned()),
-            }),
+            CoreRequest::Ping => Ok(self.pong()),
+            CoreRequest::Configure(config) => {
+                let Some((applied, hook)) = self.reconfigure.as_mut() else {
+                    return Err(XpcCoreError::Unsupported {
+                        operation: "configure",
+                    });
+                };
+                if *applied != config {
+                    // Drop the old weights first so two model sets are never resident at once.
+                    self.static_prefix_len = None;
+                    if let Err(err) = self.llm.enter_deep_sleep() {
+                        eprintln!("owo-core-xpc: deep sleep before reconfigure failed: {err}");
+                    }
+                    let next = hook(&config);
+                    *applied = config;
+                    self.asr = next.asr;
+                    self.llm = next.llm;
+                    self.asr_fallback_reason = next.asr_fallback_reason;
+                    self.cleanup_fallback_reason = next.cleanup_fallback_reason;
+                }
+                self.configured = true;
+                Ok(self.pong())
+            }
+            CoreRequest::TranscribeSegment { .. } => Err(missing_pcm()),
+            CoreRequest::CleanupWarm { system_prompt } => {
+                let handle = self.llm.warm_static_prefix(&system_prompt)?;
+                self.static_prefix_len = Some(handle.token_len);
+                Ok(CoreResponse::PrefixWarmed {
+                    token_len: handle.token_len,
+                })
+            }
+            CoreRequest::CleanupRewrite {
+                system_prompt,
+                user_turn,
+                transcript,
+                phonetic_candidates,
+                max_tokens,
+            } => {
+                // A relaunched XPC (or one woken from deep sleep) has a cold prefix: warm first.
+                if self.static_prefix_len.is_none() {
+                    let handle = self.llm.warm_static_prefix(&system_prompt)?;
+                    self.static_prefix_len = Some(handle.token_len);
+                }
+                let (user_turn, transcript) =
+                    (Zeroizing::new(user_turn), Zeroizing::new(transcript));
+                let request = CleanupRequest::new(user_turn.as_str(), transcript.as_str())
+                    .with_phonetic_candidates(phonetic_candidates.iter().map(Into::into).collect());
+                let request = match max_tokens {
+                    Some(max) => request.with_max_tokens(max),
+                    None => request,
+                };
+                let response = self.llm.rewrite_with_pld(&request)?;
+                Ok(CoreResponse::CleanupText(CleanupTextReply {
+                    text: response.text.as_str().to_owned(),
+                }))
+            }
+            CoreRequest::CleanupTruncate { keep_tokens } => {
+                self.llm.truncate_kv(keep_tokens)?;
+                Ok(self.cleanup_ack())
+            }
+            CoreRequest::CleanupZeroKv => {
+                self.static_prefix_len = None;
+                self.llm.zero_kv_cache()?;
+                Ok(self.cleanup_ack())
+            }
+            CoreRequest::CleanupLifecycle { action } => {
+                match action {
+                    CleanupLifecycleAction::Standby => self.enter_standby()?,
+                    CleanupLifecycleAction::DeepSleep => self.enter_deep_sleep()?,
+                    CleanupLifecycleAction::EnsureActive => self.ensure_active()?,
+                }
+                Ok(self.cleanup_ack())
+            }
             CoreRequest::DictateText {
                 record_id,
                 raw_asr,
@@ -590,17 +800,25 @@ impl XpcCoreClient {
         request: &CoreRequest,
         shmem: Option<&XpcShmemHandle>,
     ) -> XpcCoreResult<CoreResponse> {
-        let req_bytes = encode_request(request)?;
+        let req_bytes = Zeroizing::new(encode_request(request)?);
         let reply_bytes =
             self.connection
-                .send_request_sync(&req_bytes, shmem, MAX_XPC_FRAME_BYTES)?;
+                .send_request_sync(&req_bytes, shmem, None, MAX_XPC_FRAME_BYTES)?;
         decode_response(&reply_bytes)
     }
 }
 
 impl CoreTransport for XpcCoreClient {
-    fn call(&mut self, request: &CoreRequest) -> XpcCoreResult<CoreResponse> {
-        self.call_with_shmem(request, None)
+    fn call_with_pcm(
+        &mut self,
+        request: &CoreRequest,
+        pcm: Option<&[u8]>,
+    ) -> XpcCoreResult<CoreResponse> {
+        let req_bytes = Zeroizing::new(encode_request(request)?);
+        let reply_bytes =
+            self.connection
+                .send_request_sync(&req_bytes, None, pcm, MAX_XPC_FRAME_BYTES)?;
+        decode_response(&reply_bytes)
     }
 }
 
@@ -642,16 +860,30 @@ where
     L: CleanupBackend,
     K: KeyProvider,
 {
-    fn call(&mut self, request: &CoreRequest) -> XpcCoreResult<CoreResponse> {
-        let req_bytes = encode_request(request)?;
-        let reply_bytes = {
+    fn call_with_pcm(
+        &mut self,
+        request: &CoreRequest,
+        pcm: Option<&[u8]>,
+    ) -> XpcCoreResult<CoreResponse> {
+        let req_bytes = Zeroizing::new(encode_request(request)?);
+        let reply_bytes = Zeroizing::new({
             let mut guard = self.engine.lock().map_err(|_| XpcCoreError::Transport {
                 operation: "in_process_lock",
                 detail: "core engine mutex poisoned".to_owned(),
             })?;
-            guard.handle_raw_frame(&req_bytes)
-        };
+            guard.handle_raw_frame_with_pcm(&req_bytes, pcm)
+        });
         decode_response(&reply_bytes)
+    }
+}
+
+/// Error code for ops sent to a reconfigurable engine before its first `Configure`.
+pub const NOT_CONFIGURED: &str = "not_configured";
+
+fn missing_pcm() -> XpcCoreError {
+    XpcCoreError::InvalidArgument {
+        field: "pcm",
+        reason: "transcribe_segment requires a PCM sidecar".to_owned(),
     }
 }
 
@@ -673,6 +905,9 @@ fn error_code(err: &XpcCoreError) -> &'static str {
         XpcCoreError::FrameTooLarge { .. } => "frame_too_large",
         XpcCoreError::Codec { .. } => "codec_error",
         XpcCoreError::ArithmeticOverflow { .. } => "arithmetic_overflow",
+        XpcCoreError::Unsupported { .. } => "unsupported",
+        XpcCoreError::NotConfigured => NOT_CONFIGURED,
+        XpcCoreError::Remote { .. } => "remote_error",
         XpcCoreError::Core(_) => "core_error",
         XpcCoreError::Audio(_) => "audio_error",
         XpcCoreError::Asr(_) => "asr_error",

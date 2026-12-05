@@ -20,7 +20,8 @@ use owo_store::{
 use sha2::{Digest, Sha256};
 
 use crate::commands::{
-    AppEnv, ClipboardCopier, DoctorReport, build_doctor_report, load_speak_config,
+    AppEnv, ClipboardCopier, DoctorBackendStatus, DoctorReport, build_doctor_report,
+    load_speak_config,
 };
 use crate::error::AppResult;
 use crate::settings_ui::settings_url;
@@ -71,17 +72,19 @@ pub struct SpeakWebViewSnapshot {
 
 impl SpeakWebViewSnapshot {
     /// Collects a read-only local snapshot from `env`, optionally overriding the active theme preset.
+    /// `live` is a known backend status (from `owo-ui`) passed to the doctor report.
     pub fn collect<K, C>(
         env: &AppEnv<K, C>,
         theme_override: Option<&str>,
         theme_paths: Option<&ThemePaths>,
+        live: Option<&DoctorBackendStatus>,
     ) -> AppResult<Self>
     where
         K: KeyProvider + Clone,
         C: ClipboardCopier,
     {
         let config = load_speak_config(&env.paths.config_path)?;
-        let doctor = build_doctor_report(env, None)?;
+        let doctor = build_doctor_report(env, None, live)?;
         let dictionary = load_dictionary(
             &env.paths.vocab_dir,
             Some(&env.key_provider),

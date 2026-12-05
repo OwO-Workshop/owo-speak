@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 libc.workspace = true
-owo-asr = { version = "=0.2.0", path = "../owo-asr" }
+owo-asr = { version = "=0.2.0", path = "../owo-asr", features = ["coreml-ane", "apple-speech-macos26"] }
 owo-audio = { version = "=0.2.0", path = "../owo-audio" }
 owo-core.workspace = true
 owo-dictation.workspace = true

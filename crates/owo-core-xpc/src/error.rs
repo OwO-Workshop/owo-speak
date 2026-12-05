@@ -48,6 +48,23 @@ pub enum XpcCoreError {
         /// Non-sensitive error detail.
         message: String,
     },
+    /// The operation is not supported by this engine (e.g. `Configure` without a reconfigure hook).
+    #[error("unsupported operation: {operation}")]
+    Unsupported {
+        /// Operation name.
+        operation: &'static str,
+    },
+    /// The XPC engine has not received a `Configure` since it (re)launched.
+    #[error("owo-core.xpc is not configured yet")]
+    NotConfigured,
+    /// `owo-core.xpc` answered with a typed error reply.
+    #[error("owo-core.xpc error ({code}): {message}")]
+    Remote {
+        /// Stable machine-readable error code from the reply.
+        code: String,
+        /// Non-sensitive diagnostic message from the reply.
+        message: String,
+    },
     /// Checked arithmetic overflow guard (`PROG-072`).
     #[error("arithmetic overflow in {context}")]
     ArithmeticOverflow {

@@ -40,7 +40,7 @@ pub use domain::{
 };
 pub use error::{OwoError, OwoResult};
 pub use fs::{
-    PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, StagedPrivateFile, atomic_write_private,
-    ensure_private_dir, read_bounded_private, validate_safe_subpath,
+    DEFAULT_XPC_MODELS_REL, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, StagedPrivateFile,
+    atomic_write_private, ensure_private_dir, read_bounded_private, validate_safe_subpath,
 };
 pub use memory::{FixedBuffer, SensitiveBytes, SensitivePcm, SensitiveText, disable_core_dumps};

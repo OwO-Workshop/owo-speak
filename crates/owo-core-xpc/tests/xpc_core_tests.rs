@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_asr::FixtureAsrBackend;
+use owo_core::DEFAULT_XPC_MODELS_REL;
 use owo_core::{AppContext, InMemoryKeyProvider, SnippetEntry, ToneProfile, disable_core_dumps};
 use owo_core_xpc::{
     CoreEngine, CoreRequest, CoreResponse, CoreTransport, DUAL_SHMEM_CHANNEL_SAMPLES,
@@ -374,4 +375,11 @@ fn xpc_models_dir_is_the_same_container_path_inside_and_outside_the_sandbox() {
     // Inside the App Sandbox `$HOME` already is the XPC container's `Data` dir.
     let sandboxed_home = home.join("Library/Containers/dev.constdecimalserrno.owo-speak.core/Data");
     assert_eq!(xpc_models_dir(&sandboxed_home), expected);
+}
+
+#[test]
+fn default_xpc_models_rel_is_the_xpc_container_models_dir() {
+    assert!(DEFAULT_XPC_MODELS_REL.contains(OWO_CORE_XPC_SERVICE_ID));
+    let home = Path::new("/h");
+    assert_eq!(xpc_models_dir(home), home.join(DEFAULT_XPC_MODELS_REL));
 }

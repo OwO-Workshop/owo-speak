@@ -1,12 +1,15 @@
 //! Typed, size-bounded, redacted XPC IPC protocol between `owo-ui` and `owo-core.xpc`.
 
 use std::fmt;
+use std::path::PathBuf;
 
-use owo_core::AppContext;
-use owo_dictation::ProfileSignalsOwned;
+use owo_asr::{AsrMetrics, AsrResult, AsrSegment, AsrTranscript, MAX_SEGMENT_SAMPLES, WordSpan};
+use owo_core::{AppContext, CleanupProvider};
+use owo_dictation::{PhoneticCategory, ProfileSignalsOwned, RetrievedCandidate};
+use owo_llm::RamState;
 use owo_store::TranscriptSummary;
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{XpcCoreError, XpcCoreResult};
 
@@ -16,10 +19,13 @@ pub const MAX_XPC_FRAME_BYTES: usize = 256 * 1024;
 /// Maximum PCM samples accepted in an inline `DictatePcm` fallback request (`10 s @ 16 kHz`).
 pub const MAX_INLINE_PCM_SAMPLES: usize = 160_000;
 
+/// Maximum `owo_pcm` sidecar size: one ASR segment of `f32` little-endian samples.
+pub const MAX_XPC_PCM_BYTES: usize = MAX_SEGMENT_SAMPLES * 4;
+
 /// Redaction sentinel for `Debug` formatting on sensitive payloads.
 const REDACTED: &str = "[REDACTED]";
 
-/// Request sent from `owo-ui` (or CLI / in-process test harness) to `owo-core.xpc`.
+/// Request sent from `owo-ui` (or the in-process test harness) to `owo-core.xpc`.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CoreRequest {
@@ -84,6 +90,348 @@ pub enum CoreRequest {
         /// Validated transcript slug ID.
         id: String,
     },
+    /// (Re)opens the live ASR and cleanup backends; a no-op when nothing changed. Replies `Pong`.
+    Configure(BackendConfig),
+    /// Transcribes one 16 kHz mono segment carried in the `owo_pcm` sidecar (never in JSON).
+    TranscribeSegment {
+        /// Custom-vocabulary hotwords.
+        #[serde(default)]
+        hotwords: Vec<WireHotword>,
+        /// Optional BCP-47 language tag.
+        #[serde(default)]
+        language_tag: Option<String>,
+        /// Mach host-time anchor of the first sample.
+        start_host_time: u64,
+        /// Whether the segment is a progressive pause/window split chunk.
+        #[serde(default)]
+        progressive_chunk: bool,
+    },
+    /// Warms the static system-prompt KV prefix. Replies `PrefixWarmed`.
+    CleanupWarm {
+        /// Static system prompt.
+        system_prompt: String,
+    },
+    /// Rewrites one user turn, warming `system_prompt` first if the prefix is cold. Replies
+    /// `CleanupText`.
+    CleanupRewrite {
+        /// Static system prompt (re-warmed after an XPC relaunch or deep sleep).
+        system_prompt: String,
+        /// Dynamic user turn.
+        user_turn: String,
+        /// Raw ASR transcript haystack for Prompt Lookup Decoding.
+        transcript: String,
+        /// Retrieved Phonetic RAG candidates.
+        #[serde(default)]
+        phonetic_candidates: Vec<WireCandidate>,
+        /// Optional explicit output token ceiling.
+        #[serde(default)]
+        max_tokens: Option<usize>,
+    },
+    /// Rolls the cleanup KV cache back to `keep_tokens`. Replies `CleanupAck`.
+    CleanupTruncate {
+        /// Tokens to keep.
+        keep_tokens: usize,
+    },
+    /// Zeroes the whole cleanup KV cache. Replies `CleanupAck`.
+    CleanupZeroKv,
+    /// Moves the cleanup backend between RAM states. Replies `CleanupAck`.
+    CleanupLifecycle {
+        /// Target transition.
+        action: CleanupLifecycleAction,
+    },
+}
+
+/// Live backend selection carried by [`CoreRequest::Configure`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackendConfig {
+    /// Preferred ASR model id (e.g. `parakeet-tdt-0.6b-v2`).
+    pub asr_model_id: String,
+    /// Cleanup provider selector.
+    pub cleanup_provider: CleanupProvider,
+    /// Qwen3 cleanup model id.
+    pub cleanup_model_id: String,
+    /// Optional LoRA adapter path.
+    #[serde(default)]
+    pub lora_adapter_path: Option<PathBuf>,
+}
+
+/// Cleanup RAM lifecycle transition requested by [`CoreRequest::CleanupLifecycle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupLifecycleAction {
+    /// Enter [`RamState::Standby`].
+    Standby,
+    /// Enter [`RamState::DeepSleep`].
+    DeepSleep,
+    /// Ensure [`RamState::Active`].
+    EnsureActive,
+}
+
+/// Wire form of [`RamState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireRamState {
+    /// [`RamState::Active`].
+    Active,
+    /// [`RamState::Standby`].
+    Standby,
+    /// [`RamState::DeepSleep`].
+    DeepSleep,
+}
+
+impl From<RamState> for WireRamState {
+    fn from(state: RamState) -> Self {
+        match state {
+            RamState::Active => Self::Active,
+            RamState::Standby => Self::Standby,
+            RamState::DeepSleep => Self::DeepSleep,
+        }
+    }
+}
+
+impl From<WireRamState> for RamState {
+    fn from(state: WireRamState) -> Self {
+        match state {
+            WireRamState::Active => Self::Active,
+            WireRamState::Standby => Self::Standby,
+            WireRamState::DeepSleep => Self::DeepSleep,
+        }
+    }
+}
+
+/// Wire form of an `owo_asr::HotwordEntry` (zeroized on drop, redacted in `Debug`).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireHotword {
+    /// Canonical term.
+    pub term: String,
+    /// Phonetic aliases.
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+impl Drop for WireHotword {
+    fn drop(&mut self) {
+        self.term.zeroize();
+        self.aliases.iter_mut().for_each(Zeroize::zeroize);
+    }
+}
+
+impl fmt::Debug for WireHotword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireHotword")
+            .field("term", &REDACTED)
+            .field("alias_count", &self.aliases.len())
+            .finish()
+    }
+}
+
+/// Wire form of an `owo_dictation::RetrievedCandidate` (zeroized on drop, redacted in `Debug`).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireCandidate {
+    /// Canonical spelling.
+    pub canonical: String,
+    /// Partition category.
+    pub category: PhoneticCategory,
+    /// Hybrid rerank score.
+    pub score: f32,
+    /// Matched normalized n-gram.
+    pub matched_ngram: String,
+    /// Whether exact casing is enforced.
+    pub case_sensitive: bool,
+}
+
+impl From<&RetrievedCandidate> for WireCandidate {
+    fn from(c: &RetrievedCandidate) -> Self {
+        Self {
+            canonical: c.canonical.clone(),
+            category: c.category,
+            score: c.score,
+            matched_ngram: c.matched_ngram.clone(),
+            case_sensitive: c.case_sensitive,
+        }
+    }
+}
+
+impl From<&WireCandidate> for RetrievedCandidate {
+    fn from(c: &WireCandidate) -> Self {
+        Self {
+            canonical: c.canonical.clone(),
+            category: c.category,
+            score: c.score,
+            matched_ngram: c.matched_ngram.clone(),
+            case_sensitive: c.case_sensitive,
+        }
+    }
+}
+
+impl Drop for WireCandidate {
+    fn drop(&mut self) {
+        self.canonical.zeroize();
+        self.matched_ngram.zeroize();
+    }
+}
+
+impl fmt::Debug for WireCandidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireCandidate")
+            .field("canonical", &REDACTED)
+            .field("category", &self.category)
+            .field("score", &self.score)
+            .finish()
+    }
+}
+
+/// Wire form of an `owo_asr::WordSpan` (zeroized on drop).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireWord {
+    /// Word text.
+    pub text: String,
+    /// Start offset in ms.
+    pub start_ms: u64,
+    /// End offset in ms.
+    pub end_ms: u64,
+    /// Confidence in `0.0..=1.0`.
+    pub confidence: f32,
+}
+
+impl Drop for WireWord {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+/// Wire form of an `owo_asr::AsrSegment` (zeroized on drop).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireSegment {
+    /// Segment text.
+    pub text: String,
+    /// Start offset in ms.
+    pub start_ms: u64,
+    /// End offset in ms.
+    pub end_ms: u64,
+    /// Mean confidence in `0.0..=1.0`.
+    pub avg_confidence: f32,
+    /// Word spans.
+    #[serde(default)]
+    pub words: Vec<WireWord>,
+}
+
+impl Drop for WireSegment {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+/// Wire form of an `owo_asr::AsrTranscript` (text zeroized on drop, redacted in `Debug`).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireTranscript {
+    /// Ordered segments.
+    pub segments: Vec<WireSegment>,
+    /// Audio duration in ms.
+    pub audio_duration_ms: u64,
+    /// Backend inference wall time in ms.
+    pub inference_ms: f64,
+}
+
+impl WireTranscript {
+    /// Copies an [`AsrTranscript`] into its wire form.
+    #[must_use]
+    pub fn from_transcript(t: &AsrTranscript) -> Self {
+        Self {
+            segments: t
+                .segments
+                .iter()
+                .map(|seg| WireSegment {
+                    text: seg.text().to_owned(),
+                    start_ms: seg.start_ms,
+                    end_ms: seg.end_ms,
+                    avg_confidence: seg.avg_confidence,
+                    words: seg
+                        .words
+                        .iter()
+                        .map(|w| WireWord {
+                            text: w.text().to_owned(),
+                            start_ms: w.start_ms,
+                            end_ms: w.end_ms,
+                            confidence: w.confidence,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            audio_duration_ms: t.metrics.audio_duration_ms,
+            inference_ms: t.metrics.inference_ms,
+        }
+    }
+
+    /// Rebuilds an [`AsrTranscript`] through the validating `owo-asr` constructors.
+    pub fn to_transcript(&self) -> AsrResult<AsrTranscript> {
+        let segments = self
+            .segments
+            .iter()
+            .map(|seg| {
+                let words = seg
+                    .words
+                    .iter()
+                    .map(|w| WordSpan::new(w.text.as_str(), w.start_ms, w.end_ms, w.confidence))
+                    .collect::<AsrResult<Vec<_>>>()?;
+                AsrSegment::new(
+                    seg.text.as_str(),
+                    seg.start_ms,
+                    seg.end_ms,
+                    words,
+                    seg.avg_confidence,
+                )
+            })
+            .collect::<AsrResult<Vec<_>>>()?;
+        Ok(AsrTranscript {
+            segments,
+            metrics: AsrMetrics {
+                audio_duration_ms: self.audio_duration_ms,
+                inference_ms: self.inference_ms,
+                rtfx: AsrMetrics::compute_rtfx(self.audio_duration_ms, self.inference_ms),
+                ..AsrMetrics::default()
+            },
+        })
+    }
+}
+
+impl fmt::Debug for WireTranscript {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireTranscript")
+            .field("segment_count", &self.segments.len())
+            .field("text", &REDACTED)
+            .field("audio_duration_ms", &self.audio_duration_ms)
+            .field("inference_ms", &self.inference_ms)
+            .finish()
+    }
+}
+
+/// Cleaned text returned by [`CoreResponse::CleanupText`] (zeroized on drop, redacted in `Debug`).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupTextReply {
+    /// Cleaned text.
+    pub text: String,
+}
+
+impl Drop for CleanupTextReply {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+impl fmt::Debug for CleanupTextReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CleanupTextReply")
+            .field("text", &REDACTED)
+            .finish()
+    }
 }
 
 impl fmt::Debug for CoreRequest {
@@ -124,6 +472,46 @@ impl fmt::Debug for CoreRequest {
                 .debug_struct("CoreRequest::GetTranscript")
                 .field("id", id)
                 .finish(),
+            Self::Configure(config) => f
+                .debug_tuple("CoreRequest::Configure")
+                .field(config)
+                .finish(),
+            Self::TranscribeSegment {
+                hotwords,
+                language_tag,
+                start_host_time,
+                progressive_chunk,
+            } => f
+                .debug_struct("CoreRequest::TranscribeSegment")
+                .field("hotword_count", &hotwords.len())
+                .field("language_tag", language_tag)
+                .field("start_host_time", start_host_time)
+                .field("progressive_chunk", progressive_chunk)
+                .finish(),
+            Self::CleanupWarm { system_prompt } => f
+                .debug_struct("CoreRequest::CleanupWarm")
+                .field("system_prompt_len", &system_prompt.len())
+                .finish(),
+            Self::CleanupRewrite {
+                phonetic_candidates,
+                max_tokens,
+                ..
+            } => f
+                .debug_struct("CoreRequest::CleanupRewrite")
+                .field("user_turn", &REDACTED)
+                .field("transcript", &REDACTED)
+                .field("phonetic_candidate_count", &phonetic_candidates.len())
+                .field("max_tokens", max_tokens)
+                .finish(),
+            Self::CleanupTruncate { keep_tokens } => f
+                .debug_struct("CoreRequest::CleanupTruncate")
+                .field("keep_tokens", keep_tokens)
+                .finish(),
+            Self::CleanupZeroKv => write!(f, "CoreRequest::CleanupZeroKv"),
+            Self::CleanupLifecycle { action } => f
+                .debug_struct("CoreRequest::CleanupLifecycle")
+                .field("action", action)
+                .finish(),
         }
     }
 }
@@ -148,6 +536,29 @@ pub enum CoreResponse {
         /// Active local cleanup backend identifier (`qwen3-metal` or `deterministic`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cleanup_backend: Option<String>,
+        /// Why the preferred ASR backend is not the active one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asr_fallback_reason: Option<String>,
+        /// Why the preferred cleanup backend is not the active one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cleanup_fallback_reason: Option<String>,
+        /// Whether the active ASR backend uses hotwords.
+        #[serde(default)]
+        asr_supports_hotwords: bool,
+    },
+    /// ASR result for [`CoreRequest::TranscribeSegment`].
+    Transcript(WireTranscript),
+    /// Static prefix warmed by [`CoreRequest::CleanupWarm`].
+    PrefixWarmed {
+        /// Prefix length in KV tokens.
+        token_len: usize,
+    },
+    /// Cleaned text for [`CoreRequest::CleanupRewrite`].
+    CleanupText(CleanupTextReply),
+    /// Cleanup KV/lifecycle op done; carries the resulting RAM state.
+    CleanupAck {
+        /// Cleanup backend RAM state after the op.
+        ram_state: WireRamState,
     },
     /// Cleaned dictation response (sensitive text redacted in `Debug`).
     Dictation(DictationReply),
@@ -260,6 +671,9 @@ impl fmt::Debug for CoreResponse {
                 kv_cache_clears,
                 asr_backend,
                 cleanup_backend,
+                asr_fallback_reason,
+                cleanup_fallback_reason,
+                asr_supports_hotwords,
             } => f
                 .debug_struct("CoreResponse::Pong")
                 .field("service_id", service_id)
@@ -268,6 +682,22 @@ impl fmt::Debug for CoreResponse {
                 .field("kv_cache_clears", kv_cache_clears)
                 .field("asr_backend", asr_backend)
                 .field("cleanup_backend", cleanup_backend)
+                .field("asr_fallback_reason", asr_fallback_reason)
+                .field("cleanup_fallback_reason", cleanup_fallback_reason)
+                .field("asr_supports_hotwords", asr_supports_hotwords)
+                .finish(),
+            Self::Transcript(t) => f.debug_tuple("CoreResponse::Transcript").field(t).finish(),
+            Self::PrefixWarmed { token_len } => f
+                .debug_struct("CoreResponse::PrefixWarmed")
+                .field("token_len", token_len)
+                .finish(),
+            Self::CleanupText(reply) => f
+                .debug_tuple("CoreResponse::CleanupText")
+                .field(reply)
+                .finish(),
+            Self::CleanupAck { ram_state } => f
+                .debug_struct("CoreResponse::CleanupAck")
+                .field("ram_state", ram_state)
                 .finish(),
             Self::Dictation(reply) => f
                 .debug_tuple("CoreResponse::Dictation")
@@ -325,12 +755,13 @@ pub fn decode_request(bytes: &[u8]) -> XpcCoreResult<CoreRequest> {
             message: err.to_string(),
         })?;
     if let Some(obj) = val.as_object()
-        && obj.get("op").and_then(serde_json::Value::as_str) == Some("ping")
+        && let Some(op @ ("ping" | "cleanup_zero_kv")) =
+            obj.get("op").and_then(serde_json::Value::as_str)
         && obj.len() > 1
     {
         return Err(XpcCoreError::Codec {
             context: "decode CoreRequest",
-            message: "unknown field in ping request".to_owned(),
+            message: format!("unknown field in {op} request"),
         });
     }
     serde_json::from_value(val).map_err(|err| XpcCoreError::Codec {
@@ -374,4 +805,28 @@ fn default_true() -> bool {
 
 fn default_limit() -> usize {
     50
+}
+
+/// Encodes 16 kHz `f32` samples as the little-endian `owo_pcm` sidecar.
+#[must_use]
+pub fn encode_pcm_sidecar(samples: &[f32]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(samples.iter().flat_map(|s| s.to_le_bytes()).collect())
+}
+
+/// Decodes the `owo_pcm` sidecar: non-empty, a whole number of `f32`s, at most
+/// [`MAX_XPC_PCM_BYTES`]. Finite-sample checks happen in `AsrRequest::new`.
+pub fn decode_pcm_sidecar(bytes: &[u8]) -> XpcCoreResult<Zeroizing<Vec<f32>>> {
+    if bytes.is_empty() || bytes.len() > MAX_XPC_PCM_BYTES || !bytes.len().is_multiple_of(4) {
+        return Err(XpcCoreError::InvalidArgument {
+            field: "pcm",
+            reason: format!(
+                "sidecar is {} bytes; must be a non-zero multiple of 4 up to {MAX_XPC_PCM_BYTES}",
+                bytes.len()
+            ),
+        });
+    }
+    let (chunks, _) = bytes.as_chunks::<4>();
+    Ok(Zeroizing::new(
+        chunks.iter().map(|c| f32::from_le_bytes(*c)).collect(),
+    ))
 }

@@ -293,7 +293,7 @@ where
         ),
         CliCommand::Feedback(fb_cmd) => crate::feedback_cli::dispatch_feedback_command(fb_cmd, env),
         CliCommand::Doctor { bundle_path, json } => {
-            let report = build_doctor_report(env, bundle_path.as_deref())?;
+            let report = build_doctor_report(env, bundle_path.as_deref(), None)?;
             if json {
                 let text =
                     serde_json::to_string_pretty(&report).map_err(|err| AppError::Config {
@@ -378,7 +378,7 @@ where
     K: KeyProvider + Clone,
     C: ClipboardCopier,
 {
-    let snapshot = crate::ui_webview::SpeakWebViewSnapshot::collect(env, theme, None)?;
+    let snapshot = crate::ui_webview::SpeakWebViewSnapshot::collect(env, theme, None, None)?;
     let html = crate::ui_webview::render_speak_webview_html(&snapshot);
     match out_path {
         None => Ok(html),
@@ -1739,9 +1739,13 @@ fn apple_fn_doctor_check(trigger: TriggerKey, conflict: FnConflictStatus) -> Doc
 /// A backend running on a fallback is a `warn` row naming the reason. `healthy` is false when
 /// any row is `fail`. An unreadable `speak.toml` is read as the defaults. Setting
 /// `RLIMIT_CORE = 0` is a side effect of the check. Never returns `Err`.
+///
+/// `live` is the backend status `owo-core.xpc` already reported (from `owo-ui`); when given, the
+/// backend rows echo it instead of probing bundles and loading the cleanup model in-process.
 pub fn build_doctor_report<K, C>(
     env: &AppEnv<K, C>,
     bundle_override: Option<&Path>,
+    live: Option<&DoctorBackendStatus>,
 ) -> AppResult<DoctorReport>
 where
     K: KeyProvider,
@@ -1898,81 +1902,91 @@ where
         });
     }
 
-    let asr_probe = crate::live_app::probe_live_asr_backend(
-        Some(&env.paths.models_dir),
-        Some(&cfg.models.asr_model_id),
-    );
-    let asr_label = asr_probe.flavor.label().to_owned();
-    let asr_check = match (&asr_probe.bundle_path, &asr_probe.fallback_reason) {
-        (Some(bundle), None) => DoctorCheck {
-            name: "asr_backend".to_owned(),
-            status: "ok".to_owned(),
-            detail: format!("active={asr_label} (bundle={})", bundle.display()),
-        },
-        (_, Some(reason)) => DoctorCheck {
-            name: "asr_backend".to_owned(),
-            status: "warn".to_owned(),
-            detail: format!("FALLBACK active={asr_label} ({reason})"),
-        },
-        (None, None) => DoctorCheck {
-            name: "asr_backend".to_owned(),
-            status: "info".to_owned(),
-            detail: format!("active={asr_label}"),
-        },
-    };
-    checks.push(asr_check);
+    let backends = match live {
+        Some(live) => {
+            checks.extend(live_backend_checks(live));
+            live.clone()
+        }
+        None => {
+            let asr_probe = crate::live_app::probe_live_asr_backend(
+                Some(&env.paths.models_dir),
+                Some(&cfg.models.asr_model_id),
+            );
+            let asr_label = asr_probe.flavor.label().to_owned();
+            let asr_check = match (&asr_probe.bundle_path, &asr_probe.fallback_reason) {
+                (Some(bundle), None) => DoctorCheck {
+                    name: "asr_backend".to_owned(),
+                    status: "ok".to_owned(),
+                    detail: format!("active={asr_label} (bundle={})", bundle.display()),
+                },
+                (_, Some(reason)) => DoctorCheck {
+                    name: "asr_backend".to_owned(),
+                    status: "warn".to_owned(),
+                    detail: format!("FALLBACK active={asr_label} ({reason})"),
+                },
+                (None, None) => DoctorCheck {
+                    name: "asr_backend".to_owned(),
+                    status: "info".to_owned(),
+                    detail: format!("active={asr_label}"),
+                },
+            };
+            checks.push(asr_check);
 
-    let cleanup_res = resolve_live_cleanup_backend(
-        Some(&env.paths.models_dir),
-        cfg.dictation.cleanup_provider,
-        &cfg.models.cleanup_model_id,
-        cfg.models.lora_adapter_path.as_deref(),
-    );
-    let cleanup_label = cleanup_res.label.to_owned();
-    let lora_display = cleanup_res
-        .lora_adapter
-        .as_ref()
-        .map(|p| p.display().to_string());
-    let cleanup_check = if cleanup_label == "qwen3-metal" {
-        DoctorCheck {
-            name: "cleanup_backend".to_owned(),
-            status: "ok".to_owned(),
-            detail: match (&cleanup_res.model_dir, &lora_display) {
-                (Some(dir), Some(lora)) => {
-                    format!(
-                        "active={cleanup_label} (model={}, lora={lora})",
-                        dir.display()
-                    )
+            let cleanup_res = resolve_live_cleanup_backend(
+                Some(&env.paths.models_dir),
+                cfg.dictation.cleanup_provider,
+                &cfg.models.cleanup_model_id,
+                cfg.models.lora_adapter_path.as_deref(),
+            );
+            let cleanup_label = cleanup_res.label.to_owned();
+            let lora_display = cleanup_res
+                .lora_adapter
+                .as_ref()
+                .map(|p| p.display().to_string());
+            let cleanup_check = if cleanup_label == "qwen3-metal" {
+                DoctorCheck {
+                    name: "cleanup_backend".to_owned(),
+                    status: "ok".to_owned(),
+                    detail: match (&cleanup_res.model_dir, &lora_display) {
+                        (Some(dir), Some(lora)) => {
+                            format!(
+                                "active={cleanup_label} (model={}, lora={lora})",
+                                dir.display()
+                            )
+                        }
+                        (Some(dir), None) => {
+                            format!("active={cleanup_label} (model={})", dir.display())
+                        }
+                        _ => format!("active={cleanup_label}"),
+                    },
                 }
-                (Some(dir), None) => format!("active={cleanup_label} (model={})", dir.display()),
-                _ => format!("active={cleanup_label}"),
-            },
-        }
-    } else if cfg.dictation.cleanup_provider == CleanupProvider::Deterministic {
-        DoctorCheck {
-            name: "cleanup_backend".to_owned(),
-            status: "ok".to_owned(),
-            detail: format!("active={cleanup_label} (configured via speak.toml)"),
-        }
-    } else {
-        let reason = cleanup_res
-            .fallback_reason
-            .as_deref()
-            .unwrap_or("qwen3-metal unavailable");
-        DoctorCheck {
-            name: "cleanup_backend".to_owned(),
-            status: "warn".to_owned(),
-            detail: format!("FALLBACK active={cleanup_label} ({reason})"),
-        }
-    };
-    checks.push(cleanup_check);
+            } else if cfg.dictation.cleanup_provider == CleanupProvider::Deterministic {
+                DoctorCheck {
+                    name: "cleanup_backend".to_owned(),
+                    status: "ok".to_owned(),
+                    detail: format!("active={cleanup_label} (configured via speak.toml)"),
+                }
+            } else {
+                let reason = cleanup_res
+                    .fallback_reason
+                    .as_deref()
+                    .unwrap_or("qwen3-metal unavailable");
+                DoctorCheck {
+                    name: "cleanup_backend".to_owned(),
+                    status: "warn".to_owned(),
+                    detail: format!("FALLBACK active={cleanup_label} ({reason})"),
+                }
+            };
+            checks.push(cleanup_check);
 
-    let backends = DoctorBackendStatus {
-        asr: asr_label,
-        asr_fallback_reason: asr_probe.fallback_reason,
-        cleanup: cleanup_label,
-        cleanup_fallback_reason: cleanup_res.fallback_reason,
-        lora_adapter: lora_display,
+            DoctorBackendStatus {
+                asr: asr_label,
+                asr_fallback_reason: asr_probe.fallback_reason,
+                cleanup: cleanup_label,
+                cleanup_fallback_reason: cleanup_res.fallback_reason,
+                lora_adapter: lora_display,
+            }
+        }
     };
 
     let healthy = !checks.iter().any(|c| c.status == "fail");
@@ -1981,6 +1995,41 @@ where
         backends,
         checks,
     })
+}
+
+/// `asr_backend` / `cleanup_backend` checks for an already-known backend status.
+fn live_backend_checks(live: &DoctorBackendStatus) -> [DoctorCheck; 2] {
+    let check = |name: &str, active: &str, reason: &Option<String>, extra: String| match reason {
+        Some(reason) => DoctorCheck {
+            name: name.to_owned(),
+            status: "warn".to_owned(),
+            detail: format!("FALLBACK active={active} ({reason})"),
+        },
+        None => DoctorCheck {
+            name: name.to_owned(),
+            status: "ok".to_owned(),
+            detail: format!("active={active}{extra}"),
+        },
+    };
+    let lora = live
+        .lora_adapter
+        .as_ref()
+        .map(|l| format!(" (lora={l})"))
+        .unwrap_or_default();
+    [
+        check(
+            "asr_backend",
+            &live.asr,
+            &live.asr_fallback_reason,
+            String::new(),
+        ),
+        check(
+            "cleanup_backend",
+            &live.cleanup,
+            &live.cleanup_fallback_reason,
+            lora,
+        ),
+    ]
 }
 
 /// Doctor row `name` for a private dir: `ok` when `dir` is `0700` and every regular file
