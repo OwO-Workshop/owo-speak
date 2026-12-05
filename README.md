@@ -38,7 +38,7 @@ Maintainers cut a release with `CODESIGN_IDENTITY=<identity> ./scripts/release.s
 ./scripts/audit-zero-net.sh "target/bundle/OwO Speak.app"
 
 # Run CLI commands
-cargo run --locked -p owo-app -- doctor
+cargo run --locked -p owo-app -- doctor --bundle "target/bundle/OwO Speak.app"
 cargo run --locked -p owo-app -- eval
 cargo run --locked -p owo-app -- transcripts list
 cargo run --locked -p owo-app -- snippets list
