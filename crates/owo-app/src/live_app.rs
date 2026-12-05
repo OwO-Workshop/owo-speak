@@ -3180,16 +3180,24 @@ fn begin_live_dictation(
     ))
 }
 
-/// Empty text after clauses passed the pre-ASR speech gate is a backend failure, surfaced
-/// as an error; empty text with nothing dispatched is plain silence.
-fn empty_transcript_event(session_id: u64, clauses_dispatched: usize) -> WorkerEvent {
-    if clauses_dispatched == 0 {
+/// Empty text after clauses passed the pre-ASR speech gate, with nothing removed by the post-ASR
+/// filter, is a backend failure surfaced as an error; otherwise it is plain silence or noise.
+fn empty_transcript_event(session_id: u64, metrics: &owo_asr::AsrMetrics) -> WorkerEvent {
+    let post_asr_filtered = metrics.diagnostic_flags.iter().any(|flag| {
+        !matches!(
+            flag,
+            owo_asr::FilterDiagnosticFlag::SilenceGated
+                | owo_asr::FilterDiagnosticFlag::NonSpeechGated
+        )
+    });
+    if metrics.clauses_dispatched == 0 || post_asr_filtered {
         return WorkerEvent::DictationEmpty { session_id };
     }
     WorkerEvent::DictationFailed {
         session_id,
         reason: format!(
-            "speech detected but ASR returned no text ({clauses_dispatched} clause(s))"
+            "speech detected but ASR returned no text ({} clause(s))",
+            metrics.clauses_dispatched
         ),
     }
 }
@@ -3238,7 +3246,7 @@ fn finish_live_dictation(
 
     let raw_text = transcript.full_text().expose().trim().to_owned();
     if raw_text.is_empty() {
-        return empty_transcript_event(session_id, transcript.metrics.clauses_dispatched);
+        return empty_transcript_event(session_id, &transcript.metrics);
     }
 
     let focus = run
@@ -4766,7 +4774,9 @@ fn monotonic_uptime_ns() -> u64 {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use owo_asr::{AsrMetrics, AsrResult, AsrSegment, AsrTranscript, WordSpan};
+    use owo_asr::{
+        AsrMetrics, AsrResult, AsrSegment, AsrTranscript, FilterDiagnosticFlag, WordSpan,
+    };
     use owo_audio::{
         AudioTransferRing, DEFAULT_TRANSFER_RING_CAPACITY, MeterRing, VAD_FRAME_SAMPLES,
         VadDecision,
@@ -4849,12 +4859,28 @@ mod tests {
 
     #[test]
     fn empty_transcript_after_dispatched_speech_is_a_failure_not_silence() {
+        let metrics = |clauses_dispatched, diagnostic_flags| AsrMetrics {
+            audio_duration_ms: 1_000,
+            inference_ms: 1.0,
+            rtfx: 1.0,
+            clauses_dispatched,
+            clauses_suppressed: 0,
+            finalize_ms: 0.0,
+            diagnostic_flags,
+        };
         assert!(matches!(
-            empty_transcript_event(7, 0),
+            empty_transcript_event(7, &metrics(0, vec![FilterDiagnosticFlag::SilenceGated])),
             WorkerEvent::DictationEmpty { session_id: 7 }
         ));
         assert!(matches!(
-            empty_transcript_event(7, 2),
+            empty_transcript_event(
+                7,
+                &metrics(1, vec![FilterDiagnosticFlag::BagOfHallucinationsSuppressed])
+            ),
+            WorkerEvent::DictationEmpty { session_id: 7 }
+        ));
+        assert!(matches!(
+            empty_transcript_event(7, &metrics(2, vec![FilterDiagnosticFlag::NonSpeechGated])),
             WorkerEvent::DictationFailed { session_id: 7, ref reason } if reason.contains("no text")
         ));
     }

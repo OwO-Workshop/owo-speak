@@ -503,7 +503,9 @@ mod apple_speech_tests {
                 "The quick brown fox jumps over the lazy dog",
             ])
             .status()?;
-        assert!(status.success(), "say failed: {status}");
+        if !status.success() {
+            return Err(format!("say failed: {status}").into());
+        }
         let bytes = std::fs::read(&wav);
         std::fs::remove_file(&wav)?;
         let bytes = bytes?;
