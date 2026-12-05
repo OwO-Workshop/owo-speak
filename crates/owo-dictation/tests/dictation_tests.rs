@@ -2356,10 +2356,11 @@ fn guard_strips_near_miss_closing_tags_and_rejects_novel_markup_issue_126() {
     assert_eq!(html.as_str(), "Wrap it in a <div> tag.");
 }
 
-/// Issue #183: a word the raw transcript lacks, glued on after punctuation with no space
-/// (`passed.HELLO`), is a `NovelOverrideToken` and falls back to the deterministic text, even when
-/// the word is a stopword the grounding layer ignores. Single letters (`e.g.`, `a.m.`), digits
-/// (`4.5`) and dictated dotted names (`main.rs`) stay accepted.
+/// Issue #183: a word the raw transcript lacks, glued on after punctuation, symbols or invisible
+/// chars with no space (`passed.HELLO`, `passed..HELLO`), is a `NovelOverrideToken` and falls back
+/// to the deterministic text, even when the word is a stopword the grounding layer ignores.
+/// Contractions, single letters (`e.g.`), digits (`4.5`), dotted names (`main.rs`), file extensions
+/// (`main.py`) and camelCase members (`user.firstName`) stay accepted.
 #[test]
 fn guard_rejects_ungrounded_token_glued_after_punctuation_issue_183() {
     let input = GuardInput {
@@ -2381,6 +2382,12 @@ fn guard_rejects_ungrounded_token_glued_after_punctuation_issue_183() {
         "The build passed!HELLO",
         "The build passed.Hello world",
         "The build passed;hi.",
+        "The build passed..HELLO",
+        "The build passed.\"HELLO\"",
+        "The build passed-HELLO",
+        "The build passed\u{2026}HELLO",
+        "The build passed\u{2024}HELLO",
+        "The build passed.\u{00AD}HELLO",
     ] {
         let out = verify_and_clean(&input, leaked, GuardConfig::default());
         assert!(
@@ -2400,6 +2407,15 @@ fn guard_rejects_ungrounded_token_glued_after_punctuation_issue_183() {
         ("meet at ten a m", "Meet at 10 a.m."),
         ("use a short name e g foo", "Use a short name, e.g. foo."),
         ("open main dot rs", "Open main.rs."),
+        ("we are ready", "We're ready."),
+        (
+            "please open main dot pie and fix the failing import before lunch",
+            "Please open main.py and fix the failing import before lunch.",
+        ),
+        (
+            "please set user dot first name before saving the profile record today",
+            "Please set user.firstName before saving the profile record today.",
+        ),
         ("the ratio is four point five", "The ratio is 4.5."),
     ] {
         let keep_input = GuardInput {

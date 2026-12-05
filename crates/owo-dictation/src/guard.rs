@@ -8,7 +8,7 @@ use std::io::Write;
 use flate2::{Compression, write::ZlibEncoder};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-use crate::code_format::format_code_mode;
+use crate::code_format::{CODE_EXTENSIONS, format_code_mode};
 use crate::itn::{
     apply_spoken_punctuation, extends_spoken_number, is_spoken_number_word, joins_after_scale,
     normalize_itn_pre_llm,
@@ -704,24 +704,23 @@ fn markup_tag_openers(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Returns each alphanumeric run of 2+ chars that starts with a letter glued to an alphanumeric
-/// char by one `.`, `,`, `;`, `:`, `!` or `?` and no space (`HELLO` in `passed.HELLO`). Single
-/// letters (`e.g.`, `a.m.`) and digit runs (`4.50`, `10:05`) are not returned.
+/// Returns each alphanumeric run of 2+ chars that starts with a letter and is glued to an
+/// alphanumeric char by punctuation, symbols or invisible chars with no space (`HELLO` in
+/// `passed.HELLO` or `passed..HELLO`). Apostrophes do not glue (`we're`), and single letters
+/// (`e.g.`, `a.m.`) and digit runs (`4.50`, `10:05`) are not returned.
 fn glued_word_runs(text: &str) -> Vec<&str> {
-    text.match_indices(['.', ',', ';', ':', '!', '?'])
-        .filter(|&(i, _)| {
-            text[..i]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric)
-        })
-        .filter_map(|(i, _)| {
-            let rest = &text[i + 1..];
+    let is_glue =
+        |c: char| !c.is_alphanumeric() && !c.is_whitespace() && !matches!(c, '\'' | '\u{2019}');
+    text.char_indices()
+        .zip(text.chars().skip(1))
+        .filter(|&((_, c), next)| c.is_alphanumeric() && is_glue(next))
+        .filter_map(|((i, c), _)| {
+            let rest = text[i + c.len_utf8()..].trim_start_matches(is_glue);
             rest.chars().next().filter(|c| c.is_alphabetic())?;
             let len = rest
                 .find(|c: char| !c.is_alphanumeric())
                 .unwrap_or(rest.len());
-            (rest[..len].chars().count() >= 2).then(|| &rest[..len])
+            (rest[..len].chars().count() >= 2).then_some(&rest[..len])
         })
         .collect()
 }
@@ -1066,8 +1065,10 @@ fn check_layer3_jaccard_grounding(
 /// high-risk entities in the candidate that no trusted source holds.
 ///
 /// Trusted sources are the raw ASR, its spoken URL/email normal form, snippet payloads, and in
-/// Command Mode the selected text. Quoted payloads from the untrusted surrounding context (and, in
-/// Dictation Mode, the selected text) are flagged when the candidate repeats one the raw ASR lacks.
+/// Command Mode the selected text; in Dictation Mode a word glued on after punctuation
+/// (`passed.HELLO`) must be a token of one of them or of a dictionary canonical. Quoted payloads from the untrusted
+/// surrounding context (and, in Dictation Mode, the selected text) are flagged when the candidate
+/// repeats one the raw ASR lacks.
 fn check_layer4_novel_high_risk_entities(
     input: &GuardInput<'_>,
     candidate: &str,
@@ -1161,18 +1162,30 @@ fn check_layer4_novel_high_risk_entities(
         push_unique(violations, GuardViolation::NovelOverrideToken);
     }
 
-    // A word glued on after punctuation (`passed.HELLO`) must be grounded, even a stopword.
-    let trusted_tokens: HashSet<String> = trusted_sources_lower
-        .iter()
-        .map(String::as_str)
-        .chain(input.active_candidates.iter().map(|c| c.canonical.as_str()))
-        .flat_map(|src| split_grounding_tokens(src, false))
-        .collect();
-    if glued_word_runs(candidate)
-        .into_iter()
-        .any(|run| !trusted_tokens.contains(&run.to_ascii_lowercase()))
-    {
-        push_unique(violations, GuardViolation::NovelOverrideToken);
+    // Dictation only, as Layer 3: a word glued on after punctuation (`passed.HELLO`) must be
+    // grounded, even a stopword. camelCase parts (`user.firstName`) and file extensions
+    // (`main.py`) count.
+    if !input.is_command_mode {
+        let trusted_tokens: HashSet<String> = trusted_sources_lower
+            .iter()
+            .map(String::as_str)
+            .chain(input.active_candidates.iter().map(|c| c.canonical.as_str()))
+            .flat_map(|src| split_grounding_tokens(src, false))
+            .collect();
+        let grounded = |run: &str| {
+            let run_lower = run.to_ascii_lowercase();
+            trusted_tokens.contains(&run_lower)
+                || CODE_EXTENSIONS.contains(&run_lower.as_str())
+                || split_grounding_tokens(run, true)
+                    .iter()
+                    .all(|part| trusted_tokens.contains(part))
+        };
+        if glued_word_runs(candidate)
+            .into_iter()
+            .any(|run| !grounded(run))
+        {
+            push_unique(violations, GuardViolation::NovelOverrideToken);
+        }
     }
 
     // Quoted injection payloads lifted from untrusted surrounding/selected context.
