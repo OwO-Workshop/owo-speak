@@ -1902,7 +1902,6 @@ where
         });
     }
 
-    // `owo-ui` passes the status `owo-core.xpc` reported, so it never opens models itself.
     let backends = match live {
         Some(live) => {
             checks.extend(live_backend_checks(live));
