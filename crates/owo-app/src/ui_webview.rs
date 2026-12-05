@@ -156,6 +156,10 @@ impl SpeakWebViewSnapshot {
 /// Renders a zero-network, offline single-file HTML bundle styled with `.owo-spec/ui-kit/` and
 /// `.owo-spec/themes/themes.css` for `OwO Mux` `WKWebView` (`owo-ui://speak`) and `owo ui speak`.
 #[must_use]
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write for String is infallible"
+)]
 pub fn render_speak_webview_html(snapshot: &SpeakWebViewSnapshot) -> String {
     let style_block = build_inline_css();
     let script_block = build_inline_js();
@@ -216,6 +220,10 @@ pub fn render_speak_webview_html(snapshot: &SpeakWebViewSnapshot) -> String {
 }
 
 /// Writes the header: product title, the zero-network badge and the doctor's health badge.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write for String is infallible"
+)]
 fn render_topbar(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let health_badge = if snapshot.doctor.healthy {
         "<span class=\"owo-badge owo-badge-ok\">Healthy</span>"
@@ -259,6 +267,10 @@ fn render_topbar(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
 }
 
 /// Writes the five-panel navigation with a count badge on the vocabulary entry.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write for String is infallible"
+)]
 fn render_sidebar(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let _ = writeln!(
         html,
@@ -312,6 +324,10 @@ fn render_sidebar(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
 }
 
 /// Writes the status panel: backends, LoRA adapter and control-socket state.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write for String is infallible"
+)]
 fn render_status_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let asr = escape_html(&snapshot.doctor.backends.asr);
     let cleanup = escape_html(&snapshot.doctor.backends.cleanup);
@@ -406,6 +422,10 @@ fn render_status_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
 }
 
 /// Writes the settings panel: active theme (with its selector) and the `speak.toml` values.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write for String is infallible"
+)]
 fn render_settings_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let cfg = &snapshot.config;
     let _ = writeln!(
@@ -466,6 +486,10 @@ fn render_settings_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
 }
 
 /// Dictation trigger buttons; each is an `owo-speak://` link the running app applies live.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write for String is infallible"
+)]
 fn render_trigger_choices(html: &mut String, token: &str, current: &str) {
     let current = parse_trigger_key(current);
     let _ = writeln!(
@@ -497,6 +521,10 @@ fn render_trigger_choices(html: &mut String, token: &str, current: &str) {
 }
 
 /// Writes the dictionary and snippets cards; snippet payloads are never rendered.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write for String is infallible"
+)]
 fn render_vocab_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let _ = writeln!(
         html,
@@ -572,6 +600,10 @@ fn render_vocab_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
 }
 
 /// Writes the feedback panel: vault state and telemetry counts, never raw text.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write for String is infallible"
+)]
 fn render_feedback_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let tel = &snapshot.feedback_telemetry;
     let apsr = tel
@@ -638,6 +670,10 @@ fn render_feedback_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
 }
 
 /// Writes the transcripts panel: the indexed count only, never a transcript body.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write for String is infallible"
+)]
 fn render_transcripts_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let _ = writeln!(
         html,
@@ -681,6 +717,10 @@ fn render_transcripts_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) 
 }
 
 /// Writes one metric card; `label`, `value` and `sub` are HTML-escaped.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write for String is infallible"
+)]
 fn render_metric_card(html: &mut String, label: &str, value: &str, sub: &str) {
     let _ = writeln!(html, "        <article class=\"owo-card\">");
     let _ = writeln!(html, "          <div class=\"owo-card-body\">");
@@ -704,6 +744,10 @@ fn render_metric_card(html: &mut String, label: &str, value: &str, sub: &str) {
 }
 
 /// Writes one two-cell table row; `key` and `value` are HTML-escaped.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write for String is infallible"
+)]
 fn render_kv_row(html: &mut String, key: &str, value: &str) {
     let _ = writeln!(
         html,
