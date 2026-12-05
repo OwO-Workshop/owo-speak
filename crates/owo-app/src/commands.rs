@@ -2007,9 +2007,9 @@ fn render_models_guidance(subcommand: Option<&str>) -> String {
         "OwO Speak core (`owo-speak` and `OwO Speak.app`) has ZERO network capability by design.\n\
          Use the isolated, ephemeral, zero-TCC `owo-fetch` binary for model downloads or air-gapped imports:\n\
            owo-fetch {sub}\n\
-           owo-fetch list\n\
-           owo-fetch download parakeet-tdt-0.6b-v2\n\
-           owo-fetch import <local-archive-path>\n"
+           owo-fetch --list\n\
+           owo-fetch --download qwen3-0.6b\n\
+           owo-fetch --import <local-archive-path> --id <model-id>\n"
     )
 }
 
