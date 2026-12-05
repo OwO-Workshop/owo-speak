@@ -9,6 +9,8 @@ compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exc
 pub mod engine;
 /// Typed errors for `owo-core-xpc`.
 pub mod error;
+/// Live local ASR discovery (CoreML ANE Parakeet TDT, else Apple on-device Speech).
+pub mod live_asr;
 /// Live local cleanup backend selector (`owo-qwen3-metal` + deterministic fallback).
 pub mod live_backend;
 /// Bounded, redacted XPC wire request/response protocol.
@@ -20,6 +22,11 @@ pub mod xpc_ffi;
 
 pub use engine::{CoreEngine, CoreTransport, InProcessCoreTransport, XpcCoreClient};
 pub use error::{XpcCoreError, XpcCoreResult};
+pub use live_asr::{
+    LiveAsrBox, LiveAsrFlavor, LiveAsrProbe, approved_model_root_for,
+    discover_coreml_parakeet_config, open_live_asr_backend, open_live_asr_backend_for_model,
+    probe_live_asr_backend,
+};
 pub use live_backend::{
     LiveCleanupBackend, LiveCleanupResolution, default_models_dir, discover_qwen3_model_dir,
     is_valid_qwen3_bundle_dir, open_live_cleanup_backend, resolve_live_cleanup_backend,
