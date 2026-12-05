@@ -501,7 +501,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
 fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, BufReader};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use owo_core::{DictionaryEntry, FeedbackSettings};
     use owo_store::{
@@ -744,13 +744,27 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
 
     // Drop one watcher -> slot is reclaimed so a new client can subscribe cleanly.
     drop(readers.pop());
-    std::thread::sleep(Duration::from_millis(120));
-    let replacement = ControlSocketClient::subscribe_events(&bound_path)?;
-    let mut rep_reader = BufReader::new(replacement);
-    let mut rep_line = String::new();
-    rep_reader.read_line(&mut rep_line)?;
-    let rep_resp: ControlResponse<ControlEvent> = serde_json::from_str(&rep_line)?;
-    assert!(matches!(rep_resp, ControlResponse::Ok { ok: true, .. }));
+    // The watcher thread frees the slot on its next 50 ms poll, so retry until it does; the
+    // 10 s deadline is a hang guard only.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (rep_resp, rep_reader) = loop {
+        let mut rep_reader = BufReader::new(ControlSocketClient::subscribe_events(&bound_path)?);
+        let mut rep_line = String::new();
+        rep_reader.read_line(&mut rep_line)?;
+        let rep_resp: ControlResponse<serde_json::Value> = serde_json::from_str(&rep_line)?;
+        let slot_still_held = matches!(
+            rep_resp,
+            ControlResponse::Err { ref error, .. } if error.code == "too_many_clients"
+        );
+        if !slot_still_held || Instant::now() >= deadline {
+            break (rep_resp, rep_reader);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(
+        matches!(rep_resp, ControlResponse::Ok { ok: true, .. }),
+        "dropped watcher's slot was never reclaimed: {rep_resp:?}"
+    );
 
     drop(readers);
     drop(rep_reader);

@@ -15,10 +15,13 @@ if [ "$(wc -l < LICENSE | tr -d ' ')" -ne 201 ]; then
 fi
 
 echo "==> Checking shell script syntax"
-bash -n scripts/bundle-app.sh scripts/audit-zero-net.sh scripts/ci.sh scripts/comment-ratchet.sh scripts/make-icon.sh scripts/release.sh
+bash -n scripts/bundle-app.sh scripts/audit-zero-net.sh scripts/ci.sh scripts/comment-ratchet.sh scripts/make-icon.sh scripts/release.sh scripts/wall-clock-guard.sh
 
 echo "==> Running comment ratchet"
 ./scripts/comment-ratchet.sh
+
+echo "==> Checking tests for sub-second wall-clock asserts (#113)"
+./scripts/wall-clock-guard.sh
 
 echo "==> Running ADR-0002 privacy leak gate"
 if git grep -nE '(/Users/[a-zA-Z0-9._-]+/|/Volumes/[a-zA-Z0-9._-]+/|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|BEGIN .* PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9]{10,}|sk-proj-[A-Za-z0-9]{10,})' -- ':!scripts/ci.sh' ':!.owo-spec/**' ':!docs/research/**'; then
