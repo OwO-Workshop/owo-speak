@@ -43,7 +43,7 @@ fn main() -> ExitCode {
                 ..
             } = &err
             {
-                let _ = write_stdout(json, ExitCode::FAILURE);
+                write_stdout(json, ExitCode::FAILURE);
             }
             eprintln!("error: {err}");
             ExitCode::FAILURE

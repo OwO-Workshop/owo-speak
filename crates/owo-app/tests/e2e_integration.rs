@@ -2581,9 +2581,30 @@ fn tap_death_falls_back_to_cmd_o_or_shows_no_hotkey_notice()
         "a dead tap with no Cmd+O must say so: {notice:?}"
     );
 
+    // A failed re-arm registers the Carbon Cmd+O fallback.
+    coord.apply_armed_trigger(
+        TriggerKey::Fn,
+        false,
+        AccessibilityStatus::TapUnavailable,
+        true,
+    )?;
+    assert_eq!(coord.trigger_key(), TriggerKey::CommandO);
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("Cmd+O") && !notice.contains("No hotkey armed"),
+        "{notice:?}"
+    );
+
+    assert!(coord.set_active_trigger(TriggerKey::Fn)?);
     let _ = coord.set_tap_status(true, AccessibilityStatus::Trusted);
     assert_eq!(coord.menu_state().notice, None);
 
+    coord.apply_armed_trigger(
+        TriggerKey::CommandO,
+        true,
+        AccessibilityStatus::Trusted,
+        true,
+    )?;
     let cmds = coord.on_tap_health_check(
         false,
         AccessibilityStatus::Trusted,
@@ -2591,17 +2612,11 @@ fn tap_death_falls_back_to_cmd_o_or_shows_no_hotkey_notice()
         true,
     );
     assert!(cmds.contains(&DesktopCommand::RetryEventTap));
-    assert_eq!(coord.trigger_key(), TriggerKey::CommandO);
-    let notice = coord.menu_state().notice.clone().unwrap_or_default();
-    assert!(
-        notice.contains("Cmd+O") && !notice.contains("No hotkey armed"),
-        "a dead tap with Cmd+O armed falls back to it: {notice:?}"
+    assert_eq!(
+        coord.menu_state().notice,
+        None,
+        "Carbon still holds Cmd+O after the tap dies"
     );
-
-    assert!(coord.set_active_trigger(TriggerKey::Fn)?);
-    let _ = coord.set_tap_status(true, AccessibilityStatus::Trusted);
-    assert_eq!(coord.trigger_key(), TriggerKey::Fn);
-    assert_eq!(coord.menu_state().notice, None);
     Ok(())
 }
 
@@ -2625,7 +2640,6 @@ fn cli_exits_quietly_when_stdout_reader_is_closed() -> TestResult {
     let out = child.wait_with_output()?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("panicked"), "{stderr}");
-    assert_ne!(out.status.code(), Some(101), "{stderr}");
     assert!(out.status.success(), "{:?} {stderr}", out.status);
     fs::remove_dir_all(&root)?;
     Ok(())
