@@ -22,7 +22,7 @@ pub const ENV_MODELS_DIR: &str = "OWO_SPEAK_MODELS_DIR";
 pub const ENV_APP_GROUP_DIR: &str = "OWO_SPEAK_APP_GROUP_DIR";
 
 /// Relative path under `$HOME` for the XPC container's `com.apple.aned.read-only` models dir.
-pub const DEFAULT_XPC_MODELS_REL: &str = "Library/Containers/dev.constdecimalserrno.owo-speak.core/Data/Library/Application Support/owo-speak/models";
+pub use owo_core::DEFAULT_XPC_MODELS_REL;
 
 /// Subdirectory name appended to `OWO_SPEAK_APP_GROUP_DIR`.
 pub const APP_GROUP_MODELS_SUBDIR: &str = "models";
