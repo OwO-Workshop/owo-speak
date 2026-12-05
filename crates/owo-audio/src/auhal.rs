@@ -453,8 +453,11 @@ impl AuhalStream {
             config.max_frames_per_slice,
             device_max_buffer_frames(device.id),
         );
+        // A buffer larger than the transfer ring could never land whole, so refuse it at open.
+        let grant_bound =
+            slice_frames.min(u32::try_from(config.transfer_ring_capacity).unwrap_or(u32::MAX));
         let granted_buffer_frames =
-            negotiate_buffer_frame_size(device.id, config.buffer_frames, slice_frames)?;
+            negotiate_buffer_frame_size(device.id, config.buffer_frames, grant_bound)?;
 
         let mut desc = auhal_component_description();
         // SAFETY: `desc` is a valid initialized `AudioComponentDescription`; null `in_component`
