@@ -27,19 +27,21 @@ use objc2_core_audio::{
     AudioGetCurrentHostTime, AudioObjectAddPropertyListener, AudioObjectGetPropertyData,
     AudioObjectID, AudioObjectPropertyAddress, AudioObjectRemovePropertyListener,
     AudioObjectSetPropertyData, kAudioDevicePropertyBufferFrameSize,
-    kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyNominalSampleRate,
-    kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
+    kAudioDevicePropertyBufferFrameSizeRange, kAudioDevicePropertyDeviceIsAlive,
+    kAudioDevicePropertyNominalSampleRate, kAudioHardwarePropertyDefaultInputDevice,
+    kAudioHardwarePropertyDevices, kAudioObjectPropertyElementMain,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
 };
 use objc2_core_audio_types::{
     AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp, AudioTimeStampFlags,
-    kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked,
-    kAudioFormatLinearPCM,
+    AudioValueRange, kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved,
+    kAudioFormatFlagIsPacked, kAudioFormatLinearPCM,
 };
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{
-    AudioConfig, MAX_INPUT_SAMPLE_RATE_HZ, MIN_INPUT_SAMPLE_RATE_HZ, RequestedBufferFrames,
+    AudioConfig, MAX_INPUT_SAMPLE_RATE_HZ, MAX_TRANSFER_RING_CAPACITY, MIN_INPUT_SAMPLE_RATE_HZ,
+    RequestedBufferFrames,
 };
 use crate::device::{AUDIO_NO_ERROR, AudioDeviceInfo, RouteEvent, RouteEventBus};
 use crate::error::{AudioError, AudioResult};
@@ -60,7 +62,8 @@ pub struct GrantedHardwareFormat {
     pub requested_buffer_frames: RequestedBufferFrames,
     /// Actual hardware buffer frame size granted by CoreAudio after verification.
     pub granted_buffer_frames: u32,
-    /// Configured `kAudioUnitProperty_MaximumFramesPerSlice` bound.
+    /// `kAudioUnitProperty_MaximumFramesPerSlice` set on the unit: the configured bound, raised to
+    /// the device's largest buffer.
     pub max_frames_per_slice: u32,
     /// Native device sample rate in Hz (e.g., `48_000`, `44_100`, `96_000`).
     pub sample_rate_hz: u32,
@@ -143,8 +146,9 @@ impl CaptureFactory for AuhalCaptureFactory {
 struct IoProcRtState {
     /// Ring the callback pushes each rendered buffer into.
     producer: AudioTransferProducer,
-    /// Render target, `max_frames_per_slice` long so the callback never allocates; a callback
-    /// asking for more frames is counted as a render error and skipped.
+    /// Render target, as long as the device's largest buffer (see [`slice_frames_for_device`]) so
+    /// the callback never allocates; a callback asking for more is skipped and its frames counted
+    /// in `dropped_samples`.
     scratch: Zeroizing<Box<[f32]>>,
 }
 
@@ -160,7 +164,7 @@ struct IoProcContext {
     rt: UnsafeCell<IoProcRtState>,
     /// Callbacks whose `mHostTime` was invalid and got the current host time instead.
     synthesized_host_times: AtomicU64,
-    /// Callbacks skipped for a bad frame count or a failed render.
+    /// Callbacks skipped for a zero frame count or a failed render.
     render_errors: AtomicU64,
     /// Set before teardown stops the unit; the callback returns at once when set.
     stopped: AtomicBool,
@@ -317,8 +321,8 @@ unsafe extern "C-unwind" fn coreaudio_property_listener(
 ///
 /// Renders `in_number_frames` mono `f32` frames into the scratch buffer and pushes them with
 /// their host time. Returns the render status when `AudioUnitRender` fails, otherwise
-/// `kAudioHardwareNoError`. Skips (counting a render error) a frame count of zero or over the
-/// scratch length. Does nothing once `stopped` is set.
+/// `kAudioHardwareNoError`. Skips a frame count of zero (counting a render error) or over the
+/// scratch length (counting every frame in `dropped_samples`). Does nothing once `stopped` is set.
 unsafe extern "C-unwind" fn auhal_input_callback(
     in_ref_con: NonNull<c_void>,
     io_action_flags: NonNull<AudioUnitRenderActionFlags>,
@@ -340,8 +344,12 @@ unsafe extern "C-unwind" fn auhal_input_callback(
     let rt = unsafe { &mut *ctx.rt.get() };
 
     let frames = in_number_frames as usize;
-    if frames == 0 || frames > rt.scratch.len() {
+    if frames == 0 {
         ctx.render_errors.fetch_add(1, Ordering::Relaxed);
+        return AUDIO_NO_ERROR;
+    }
+    if frames > rt.scratch.len() {
+        rt.producer.count_dropped(frames);
         return AUDIO_NO_ERROR;
     }
 
@@ -468,8 +476,11 @@ impl AuhalStream {
 
         // Wrap `unit` in an incomplete `AuhalStream` immediately so any error path cleans up
         // via ordered Drop teardown without leaking the AudioUnit or `io_ctx`.
-        let scratch =
-            Zeroizing::new(vec![0.0_f32; config.max_frames_per_slice as usize].into_boxed_slice());
+        let slice_frames = slice_frames_for_device(
+            config.max_frames_per_slice,
+            device_max_buffer_frames(device.id),
+        );
+        let scratch = Zeroizing::new(vec![0.0_f32; slice_frames as usize].into_boxed_slice());
         let io_ctx = Box::into_raw(Box::new(IoProcContext {
             unit,
             rt: UnsafeCell::new(IoProcRtState { producer, scratch }),
@@ -486,7 +497,7 @@ impl AuhalStream {
                 device_id: device.id,
                 requested_buffer_frames: config.buffer_frames,
                 granted_buffer_frames,
-                max_frames_per_slice: config.max_frames_per_slice,
+                max_frames_per_slice: slice_frames,
                 sample_rate_hz: device.nominal_sample_rate_hz,
                 hardware_channels: device.input_channels,
             },
@@ -567,7 +578,7 @@ impl AuhalStream {
             kAudioUnitProperty_MaximumFramesPerSlice,
             kAudioUnitScope_Global,
             AUHAL_OUTPUT_BUS,
-            &config.max_frames_per_slice,
+            &slice_frames,
             "MaximumFramesPerSlice",
         )?;
 
@@ -774,6 +785,47 @@ fn negotiate_buffer_frame_size(
     Ok(granted)
 }
 
+/// Frames per slice for the unit and its scratch: the larger of `config_max` and the device's
+/// largest buffer, so any buffer the device can deliver renders whole.
+///
+/// The device value is untrusted: a non-finite one, or a failed read (`None`), falls back to
+/// `config_max`, and anything over [`MAX_TRANSFER_RING_CAPACITY`] is clamped to it.
+fn slice_frames_for_device(config_max: u32, device_max: Option<f64>) -> u32 {
+    let device = device_max
+        .filter(|frames| frames.is_finite())
+        .map_or(0, |frames| {
+            frames.clamp(0.0, MAX_TRANSFER_RING_CAPACITY as f64) as u32
+        });
+    config_max.max(device)
+}
+
+/// Reads the device's `kAudioDevicePropertyBufferFrameSizeRange` maximum, or `None` if the read
+/// fails.
+fn device_max_buffer_frames(device_id: AudioObjectID) -> Option<f64> {
+    let address = AudioObjectPropertyAddress {
+        mSelector: kAudioDevicePropertyBufferFrameSizeRange,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain,
+    };
+    let mut range = AudioValueRange {
+        mMinimum: 0.0,
+        mMaximum: 0.0,
+    };
+    let mut size = size_of::<AudioValueRange>() as u32;
+    // SAFETY: valid aligned stack locals; `range` matches the property's `AudioValueRange` type.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device_id,
+            NonNull::from(&address),
+            0,
+            std::ptr::null(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut range).cast::<c_void>(),
+        )
+    };
+    (status == AUDIO_NO_ERROR).then_some(range.mMaximum)
+}
+
 /// Sets AudioUnit property `property_id` to `value`'s bytes. `T` must be the property's C type.
 ///
 /// Fails with [`AudioError::CoreAudio`] tagged `operation` on a non-zero status.
@@ -876,5 +928,53 @@ mod tests {
         let (ts_zero, hw_zero) = extract_host_time(AudioTimeStampFlags::HostTimeValid, 0, || 333);
         assert_eq!(ts_zero, 333);
         assert!(!hw_zero);
+    }
+
+    #[test]
+    fn oversized_input_buffer_is_counted_as_dropped_samples_not_render_errors() {
+        let (producer, consumer) = crate::preroll::AudioTransferRing::channel(16_384);
+        let ctx = IoProcContext {
+            unit: std::ptr::null_mut(),
+            rt: UnsafeCell::new(IoProcRtState {
+                producer,
+                scratch: Zeroizing::new(vec![0.0_f32; 4_096].into_boxed_slice()),
+            }),
+            synthesized_host_times: AtomicU64::new(0),
+            render_errors: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
+        };
+        let mut flags = AudioUnitRenderActionFlags(0);
+        // SAFETY: an all-zero `AudioTimeStamp` is a valid plain-data value.
+        let mut ts: AudioTimeStamp = unsafe { std::mem::zeroed() };
+
+        // SAFETY: all pointers outlive the call; an oversized count returns before the null `unit`.
+        let status = unsafe {
+            auhal_input_callback(
+                NonNull::from(&ctx).cast::<c_void>(),
+                NonNull::from(&mut flags),
+                NonNull::from(&mut ts),
+                AUHAL_INPUT_BUS,
+                5_000,
+                std::ptr::null_mut(),
+            )
+        };
+
+        assert_eq!(status, AUDIO_NO_ERROR);
+        assert_eq!(consumer.stats().dropped_samples(), 5_000);
+        assert_eq!(ctx.render_errors.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn slice_frames_cover_the_device_max_within_the_ring_cap() {
+        assert_eq!(slice_frames_for_device(4_096, Some(8_192.0)), 8_192);
+        assert_eq!(slice_frames_for_device(4_096, Some(512.0)), 4_096);
+        assert_eq!(slice_frames_for_device(4_096, None), 4_096);
+        assert_eq!(slice_frames_for_device(4_096, Some(f64::NAN)), 4_096);
+        assert_eq!(slice_frames_for_device(4_096, Some(-1.0)), 4_096);
+        assert_eq!(slice_frames_for_device(4_096, Some(f64::INFINITY)), 4_096);
+        assert_eq!(
+            slice_frames_for_device(4_096, Some(1.0e12)),
+            MAX_TRANSFER_RING_CAPACITY as u32
+        );
     }
 }
