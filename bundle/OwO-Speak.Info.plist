@@ -8,6 +8,8 @@
 	<string>OwO Speak</string>
 	<key>CFBundleExecutable</key>
 	<string>owo-ui</string>
+	<key>CFBundleIconFile</key>
+	<string>OwO-Speak</string>
 	<key>CFBundleIdentifier</key>
 	<string>dev.constdecimalserrno.owo-speak</string>
 	<key>CFBundleInfoDictionaryVersion</key>
