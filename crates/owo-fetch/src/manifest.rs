@@ -296,15 +296,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_manifest_is_valid_and_contains_the_published_qwen3_bundles() -> FetchResult<()> {
+    fn embedded_manifest_is_valid_and_contains_the_published_bundles() -> FetchResult<()> {
         let manifest = ModelManifest::embedded()?;
         assert_eq!(manifest.schema_version, 1);
-        assert_eq!(manifest.models.len(), 2);
+        assert_eq!(manifest.models.len(), 4);
 
-        for id in ["qwen3-0.6b", "qwen3-1.7b"] {
+        for id in [
+            "parakeet-tdt-0.6b-v2",
+            "parakeet-tdt-0.6b-v3",
+            "qwen3-0.6b",
+            "qwen3-1.7b",
+        ] {
             let entry = manifest.find(id)?;
             assert!(!entry.attribution.is_empty());
             assert!(policy::is_allowed_license_spdx(&entry.license_spdx));
+        }
+
+        for (id, optional) in [
+            ("parakeet-tdt-0.6b-v2", false),
+            ("parakeet-tdt-0.6b-v3", true),
+        ] {
+            let parakeet = manifest.find(id)?;
+            assert_eq!(parakeet.format, ModelFormat::Mlmodelc);
+            assert_eq!(parakeet.installed_name(), format!("{id}.mlmodelc"));
+            assert_eq!(parakeet.license_spdx, "CC-BY-4.0");
+            assert_eq!(parakeet.optional, optional);
         }
 
         let qwen06 = manifest.find("qwen3-0.6b")?;
