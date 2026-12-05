@@ -2351,6 +2351,94 @@ impl PersistentWorkerState {
     }
 }
 
+/// Runs `runs` timed S2 (ASR) + S3 (cleanup) passes over a 16 kHz mono WAV through the live
+/// backends (after one untimed warm-up) and returns a JSON report. Never opens the microphone.
+pub fn bench_dictation_wav(wav_path: &Path, runs: usize) -> AppResult<String> {
+    let wav = crate::wav::read_wav_mono_f32(wav_path)?;
+    if wav.sample_rate_hz != TARGET_SAMPLE_RATE_HZ {
+        return Err(AppError::Config {
+            context: "bench-dictation",
+            message: format!(
+                "WAV must be {TARGET_SAMPLE_RATE_HZ} Hz mono, got {} Hz",
+                wav.sample_rate_hz
+            ),
+        });
+    }
+    let paths = AppPaths::from_default_env()?;
+    let key_provider = KeychainKeyProvider::default_speak();
+    let speak_config = load_speak_config(&paths.config_path).unwrap_or_default();
+    let models_dir = discover_models_dir();
+    let (mut asr, _, asr_fallback) = open_live_asr_backend_for_model(
+        models_dir.as_deref(),
+        Some(&speak_config.models.asr_model_id),
+    )?;
+    let (engine, cleanup_label, _, cleanup_fallback) =
+        build_persistent_engine(&paths, &key_provider, &speak_config);
+    let mut engine = engine.ok_or_else(|| AppError::Config {
+        context: "bench-dictation",
+        message: "dictation engine unavailable".to_owned(),
+    })?;
+    let app_context = AppContext {
+        bundle_id: "com.apple.TextEdit".to_owned(),
+        app_name: "TextEdit".to_owned(),
+        tone: ToneProfile::Structured,
+        selected_text: None,
+        surrounding_context: None,
+        is_secure_field: false,
+    };
+    let mut asr_ms = Vec::with_capacity(runs);
+    let mut cleanup_ms = Vec::with_capacity(runs);
+    let mut last = (String::new(), String::new(), String::new());
+    for run in 0..=runs {
+        let started = Instant::now();
+        let request = AsrRequest::new(wav.samples.to_vec(), None, Some("en-US".to_owned()), 0)?;
+        let transcript = asr.transcribe_segment(&request)?;
+        let s2 = started.elapsed().as_secs_f64() * 1_000.0;
+        let raw = transcript.full_text().expose().to_owned();
+        let started = Instant::now();
+        let reply = engine.run_dictation_text_with_context(
+            &format!("bench-{run}"),
+            &raw,
+            &app_context,
+            &ProfileSignalsOwned::default(),
+            None,
+            None,
+            &[],
+            false,
+            false,
+        )?;
+        let s3 = started.elapsed().as_secs_f64() * 1_000.0;
+        if run > 0 {
+            asr_ms.push(s2);
+            cleanup_ms.push(s3);
+        }
+        last = (raw, reply.clean_text.clone(), reply.execution_path.clone());
+    }
+    let pct = |v: &[f64], p: f64| -> f64 {
+        let mut s = v.to_vec();
+        s.sort_by(f64::total_cmp);
+        s.get(((s.len().saturating_sub(1)) as f64 * p).round() as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
+    let total: Vec<f64> = asr_ms.iter().zip(&cleanup_ms).map(|(a, c)| a + c).collect();
+    Ok(serde_json::json!({
+        "asr_backend": asr.backend_name(),
+        "asr_fallback": asr_fallback,
+        "cleanup_backend": cleanup_label,
+        "cleanup_fallback": cleanup_fallback,
+        "audio_ms": samples_to_duration_ms(wav.samples.len()),
+        "runs": runs,
+        "asr_ms": {"p50": pct(&asr_ms, 0.5), "p90": pct(&asr_ms, 0.9), "all": asr_ms},
+        "cleanup_ms": {"p50": pct(&cleanup_ms, 0.5), "p90": pct(&cleanup_ms, 0.9), "all": cleanup_ms},
+        "total_ms": {"p50": pct(&total, 0.5), "p90": pct(&total, 0.9)},
+        "raw_asr": last.0,
+        "clean_text": last.1,
+        "execution_path": last.2,
+    })
+    .to_string())
+}
+
 fn load_dictionary_entries(
     paths: &AppPaths,
     key_provider: &KeychainKeyProvider,

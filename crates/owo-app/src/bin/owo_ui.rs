@@ -10,7 +10,7 @@ compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exc
 use std::process::ExitCode;
 
 use owo_app::commands::{AppPaths, load_speak_config};
-use owo_app::live_app::run_live_desktop_app;
+use owo_app::live_app::{bench_dictation_wav, run_live_desktop_app};
 use owo_app::ui_host::{UiHostConfig, UiHostController};
 use owo_core::disable_core_dumps;
 
@@ -46,6 +46,28 @@ fn main() -> ExitCode {
         );
         controller.stop_audio_session();
         return ExitCode::SUCCESS;
+    }
+
+    if let Some(idx) = args.iter().position(|arg| arg == "--bench-dictation") {
+        let Some(wav) = args.get(idx + 1) else {
+            eprintln!("usage: owo-ui --bench-dictation <16k-mono.wav> [runs]");
+            return ExitCode::FAILURE;
+        };
+        let runs = args
+            .get(idx + 2)
+            .and_then(|r| r.parse::<usize>().ok())
+            .unwrap_or(10)
+            .clamp(1, 100);
+        return match bench_dictation_wav(std::path::Path::new(wav), runs) {
+            Ok(report) => {
+                println!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("owo-ui --bench-dictation failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     if let Err(err) = run_live_desktop_app(host_config) {
