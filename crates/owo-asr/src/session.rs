@@ -41,7 +41,7 @@ pub const MIN_MAX_SPEECH_WINDOW_MS: u64 = 8_000;
 /// Maximum allowed max speech window cap (`12_000 ms`).
 pub const MAX_MAX_SPEECH_WINDOW_MS: u64 = 12_000;
 
-/// Default tail window (`1_500 ms`) searched for the lowest-energy split frame when capping at 10 s.
+/// Default tail window (`1_500 ms`) searched for the lowest-energy split frame on a max-window split.
 pub const DEFAULT_SPLIT_SEARCH_WINDOW_MS: u64 = 1_500;
 
 /// Rolling pre-speech onset lookback window (`200 ms` = `3_200` samples @ 16 kHz) prepended when
@@ -71,6 +71,8 @@ pub const TRAILING_SILENCE_PAD_MS: u64 = 160;
 pub const MAX_WINDOW_SPLIT_OVERLAP_MS: u64 = 320;
 
 /// Maximum bounded queue depth of in-flight clauses awaiting serialized backend execution.
+/// Once full, dispatching blocks `push_frame`, so a stalled backend caps queued audio instead
+/// of growing it.
 const MAX_IN_FLIGHT_CLAUSES: usize = 32;
 
 /// Validated configuration for [`ProgressiveAsrSession`].
@@ -108,6 +110,10 @@ impl Default for ProgressiveConfig {
 
 impl ProgressiveConfig {
     /// Validates progressive session timing and filter parameters (`PROG-075`).
+    ///
+    /// Fails with [`AsrError::InvalidConfig`] when `pause_threshold_ms` or `max_window_ms` is
+    /// out of range, or `split_search_window_ms` is not in `1..max_window_ms`; otherwise
+    /// returns the filter config's own validation result.
     pub fn validate(&self) -> AsrResult<()> {
         if !(MIN_CLAUSE_PAUSE_MS..=MAX_CLAUSE_PAUSE_MS).contains(&self.pause_threshold_ms) {
             return Err(AsrError::InvalidConfig {
@@ -154,71 +160,124 @@ pub struct SessionProgress {
     pub active_buffer_samples: usize,
 }
 
+/// Bookkeeping for one frame held in the open clause's `active_buffer`.
 #[derive(Debug, Clone, Copy)]
 struct FrameRecord {
+    /// Exclusive end index of this frame in `active_buffer`; rebased whenever the buffer advances.
     end_sample: usize,
+    /// Frame RMS, used to pick the lowest-energy split frame.
     rms: f32,
+    /// Hysteresis-smoothed voiced decision; always `false` for frames drained from the lookback.
     is_speech: bool,
+    /// Frame length in milliseconds.
     duration_ms: u64,
+    /// Caller's host clock at the frame's first sample.
     host_time: u64,
 }
 
+/// An idle frame held in the pre-speech lookback ring until speech starts or it ages out.
 struct LookbackFrame {
+    /// The frame's PCM, zeroized on drop.
     samples: Zeroizing<Vec<f32>>,
+    /// Frame RMS, carried into the [`FrameRecord`] when the frame moves into the clause.
     rms: f32,
+    /// Frame length in milliseconds.
     duration_ms: u64,
+    /// Caller's host clock at the frame's first sample; the clause start time if it leads.
     host_time: u64,
 }
 
+/// One dispatched clause queued for the background worker.
 struct WorkerJob {
+    /// Dispatch order; keys the committed map so stitching stays chronological.
     seq: u64,
+    /// Clause start on the session's audio timeline, added to every returned timestamp.
     offset_ms: u64,
+    /// The clause PCM and hints; the worker drops it right after inference.
     request: AsrRequest,
+    /// Acoustic summary the worker's post-ASR filter checks the transcript against.
     acoustic: AcousticSummary,
 }
 
+/// The worker's result for one [`WorkerJob`].
 struct WorkerOutcome {
+    /// The job's `seq`.
     seq: u64,
+    /// The job's `offset_ms`.
     offset_ms: u64,
+    /// The filtered transcript, or the backend's error.
     result: AsrResult<AsrTranscript>,
 }
 
+/// A successfully transcribed clause awaiting stitching in `finalize()`.
 struct CompletedClause {
+    /// Clause start on the session's audio timeline.
     offset_ms: u64,
+    /// The filtered clause transcript, with clause-relative timestamps.
     transcript: AsrTranscript,
 }
 
 /// Streaming dictation session that overlaps background ASR on completed VAD clauses
 /// while the user continues speaking, leaving only a short trailing tail for `finalize()`.
+///
+/// Every audio buffer it holds is zeroized on `finalize()`, `cancel()` or drop.
 pub struct ProgressiveAsrSession {
+    /// The validated configuration.
     config: ProgressiveConfig,
+    /// Pre-ASR silence gate; a clone runs the post-ASR filter in the worker.
     filter: HallucinationFilter,
+    /// Shared cancel flag; the worker checks it before and after every job.
     cancelled: Arc<AtomicBool>,
+    /// Bounded job sender; `None` once closed, which ends the worker's receive loop.
     job_tx: Option<SyncSender<WorkerJob>>,
+    /// Outcomes from the worker, in completion order.
     outcome_rx: Receiver<WorkerOutcome>,
+    /// The worker thread; `None` once joined.
     worker_handle: Option<JoinHandle<()>>,
 
+    /// PCM of the open clause, zeroized whenever it is cleared.
     active_buffer: Zeroizing<Vec<f32>>,
+    /// One record per frame in `active_buffer`, in order.
     active_frames: Vec<FrameRecord>,
+    /// The latest idle frames, trimmed to about `PRE_SPEECH_LOOKBACK_SAMPLES`, prepended on onset.
     pre_speech_lookback: VecDeque<LookbackFrame>,
+    /// Sample total of `pre_speech_lookback`, cached so trimming needn't re-sum the ring; every
+    /// push and pop must keep it in step.
     pre_speech_lookback_samples: usize,
+    /// Whether a clause is open.
     in_speech: bool,
+    /// Milliseconds left in which the lower continuation threshold still applies.
     hangover_remaining_ms: u64,
+    /// Unvoiced milliseconds since the last voiced frame; drives the pause trigger.
     trailing_silence_ms: u64,
+    /// Milliseconds of audio pushed so far, idle frames included: the session timeline.
     total_audio_ms: u64,
+    /// Timeline offset of the open clause's first sample.
     clause_start_offset_ms: u64,
+    /// Host clock at the open clause's first sample, passed to its [`AsrRequest`].
     clause_start_host_time: u64,
 
+    /// Sequence number the next dispatched clause gets.
     next_seq: u64,
+    /// Clauses sent to the worker.
     clauses_dispatched: usize,
+    /// Clauses the pre-ASR gate suppressed as silence or non-speech.
     clauses_suppressed: usize,
+    /// Deduplicated flags from suppressed clauses, merged into the final metrics.
     diagnostic_flags: Vec<FilterDiagnosticFlag>,
+    /// Transcribed clauses keyed by sequence number.
     committed: BTreeMap<u64, CompletedClause>,
+    /// The first worker error; later ones are dropped. Returned by the next `push_frame` or
+    /// `finalize()`.
     first_worker_error: Option<AsrError>,
 }
 
 impl ProgressiveAsrSession {
     /// Starts a new progressive dictation session backed by a serialized worker thread.
+    ///
+    /// Spawns the `owo-asr-worker` thread, which owns `backend` from then on. Fails with the
+    /// config's or filter's validation error, or [`AsrError::InferenceFailed`] if the thread
+    /// cannot be spawned.
     pub fn start(backend: Box<dyn AsrBackend>, config: ProgressiveConfig) -> AsrResult<Self> {
         config.validate()?;
         let filter = HallucinationFilter::new(config.filter_config.clone())?;
@@ -280,6 +339,18 @@ impl ProgressiveAsrSession {
     }
 
     /// Streams a 16 kHz mono PCM frame and its [`VadDecision`] from `owo-audio`.
+    ///
+    /// Before speech starts, frames go into the pre-speech lookback ring. Asymmetric hysteresis
+    /// then decides each frame's voicing, and a clause is dispatched to the worker when trailing
+    /// silence reaches `pause_threshold_ms` (keeping [`TRAILING_SILENCE_PAD_MS`]), when the open
+    /// clause reaches `max_window_ms` (split at the lowest-energy frame in the search tail,
+    /// keeping [`MAX_WINDOW_SPLIT_OVERLAP_MS`] for the next clause), or before the buffer would
+    /// pass `MAX_SEGMENT_SAMPLES`. Dispatch blocks while `MAX_IN_FLIGHT_CLAUSES` are queued.
+    ///
+    /// Fails with [`AsrError::InvalidAudio`] on an empty, oversized or non-finite frame, with
+    /// the first error a worker clause returned, or with the dispatch error
+    /// ([`AsrError::WorkerDisconnected`], [`AsrError::ArithmeticOverflow`], or the request's
+    /// validation error).
     pub fn push_frame(
         &mut self,
         samples_16k: &[f32],
@@ -341,7 +412,7 @@ impl ProgressiveAsrSession {
             vad.is_speech || vad.probability >= VAD_START_THRESHOLD
         };
 
-        // Never allow `active_buffer` to exceed `MAX_SEGMENT_SAMPLES` before splitting.
+        // `AsrRequest::new` rejects clauses over `MAX_SEGMENT_SAMPLES`, so split before passing it.
         if self.active_buffer.len().saturating_add(samples_16k.len()) > MAX_SEGMENT_SAMPLES
             && !self.active_frames.is_empty()
         {
@@ -372,16 +443,12 @@ impl ProgressiveAsrSession {
             self.hangover_remaining_ms = self.hangover_remaining_ms.saturating_sub(frame_ms);
         }
 
-        // Trigger 1: Inter-clause VAD silence pause >= pause_threshold_ms (250-320 ms).
         if self.trailing_silence_ms >= self.config.pause_threshold_ms {
             let cut_idx = self.frame_index_with_silence_pad();
             self.dispatch_clause_prefix(cut_idx, true, 0)?;
             return Ok(());
         }
 
-        // Trigger 2: Continuous active speech reached max_window_ms (8-12 s);
-        // split cleanly at the lowest-energy frame boundary in the search tail, retaining
-        // `MAX_WINDOW_SPLIT_OVERLAP_MS` (320 ms) overlap into the next window.
         let active_ms = samples_to_duration_ms(self.active_buffer.len());
         if active_ms >= self.config.max_window_ms {
             let split_idx = self.find_lowest_energy_split_frame();
@@ -468,6 +535,9 @@ impl ProgressiveAsrSession {
         self.abort_and_zeroize();
     }
 
+    /// Appends an idle frame to the lookback ring, then drops the oldest frames while the rest
+    /// still cover `PRE_SPEECH_LOOKBACK_SAMPLES`. A frame longer than that replaces the whole
+    /// ring with its last `PRE_SPEECH_LOOKBACK_SAMPLES` samples.
     fn push_lookback_frame(
         &mut self,
         samples_16k: &[f32],
@@ -513,6 +583,8 @@ impl ProgressiveAsrSession {
         }
     }
 
+    /// Moves every lookback frame, oldest first, into the open clause as an unvoiced frame,
+    /// leaving the ring empty.
     fn drain_lookback_into_active(&mut self) {
         while let Some(frame) = self.pre_speech_lookback.pop_front() {
             self.pre_speech_lookback_samples = self
@@ -529,11 +601,13 @@ impl ProgressiveAsrSession {
         self.pre_speech_lookback_samples = 0;
     }
 
+    /// Empties the lookback ring (its frames zeroize on drop) and resets its sample total.
     fn clear_lookback(&mut self) {
         self.pre_speech_lookback.clear();
         self.pre_speech_lookback_samples = 0;
     }
 
+    /// Appends a frame's samples to `active_buffer` and records it, ending at the new length.
     fn append_active_frame(
         &mut self,
         samples_16k: &[f32],
@@ -552,6 +626,10 @@ impl ProgressiveAsrSession {
         });
     }
 
+    /// Returns the index of the last frame a pause-dispatched clause keeps: the last voiced
+    /// frame plus following silence frames up to and including the one that reaches
+    /// [`TRAILING_SILENCE_PAD_MS`]. With no voiced frame it starts from the last frame; with
+    /// no frames it returns `0`.
     fn frame_index_with_silence_pad(&self) -> usize {
         if self.active_frames.is_empty() {
             return 0;
@@ -563,7 +641,6 @@ impl ProgressiveAsrSession {
                 break;
             }
         }
-        // Keep up to TRAILING_SILENCE_PAD_MS of trailing silence frames after last speech frame.
         let mut pad_ms = 0_u64;
         let mut cut_idx = last_speech_idx;
         for (idx, frame) in self
@@ -581,14 +658,18 @@ impl ProgressiveAsrSession {
         cut_idx
     }
 
+    /// Returns the index of the last frame a max-window split keeps in the dispatched clause.
+    ///
+    /// Searches the trailing `split_search_window_ms` of frames, so both sides keep audio:
+    /// never frame `0`, and the last frame only when it alone fills the window or there are
+    /// just two. Picks the lowest-RMS unvoiced frame there, else the lowest-RMS frame.
+    /// Returns `0` for one frame or none.
     fn find_lowest_energy_split_frame(&self) -> usize {
         let len = self.active_frames.len();
         if len <= 1 {
             return 0;
         }
 
-        // Walk backwards across the configured search window (default 1.5 s), ensuring we keep
-        // at least one frame on the left and leave remainder frames on the right when possible.
         let mut window_ms = 0_u64;
         let mut start_idx = len - 1;
         for (idx, frame) in self.active_frames.iter().enumerate().skip(1).rev() {
@@ -627,6 +708,20 @@ impl ProgressiveAsrSession {
         best_non_speech.map_or(best_overall.0, |(idx, _)| idx)
     }
 
+    /// Cuts frames `..=cut_frame_idx` (clamped to the last frame) into a clause, gates it, and
+    /// queues it for the worker.
+    ///
+    /// With `reset_all`, or a cut at the last frame, the open clause closes and any frames
+    /// after the cut seed the lookback ring. Otherwise the buffer advances to keep the frames
+    /// after the cut plus `overlap_ms` of frames before it (never frame `0`), and the clause
+    /// start and hysteresis state are recomputed from what remains. A clause the pre-ASR gate
+    /// suppresses is counted, its flag recorded and its PCM zeroized, and the call returns `Ok`.
+    /// Blocks while `MAX_IN_FLIGHT_CLAUSES` are queued.
+    ///
+    /// The buffer advances before the request is built, so on error the clause audio is
+    /// dropped (zeroized). Fails with the request's validation error,
+    /// [`AsrError::ArithmeticOverflow`] when sequence numbers run out, or
+    /// [`AsrError::WorkerDisconnected`] when the job channel is closed.
     fn dispatch_clause_prefix(
         &mut self,
         cut_frame_idx: usize,
@@ -777,12 +872,15 @@ impl ProgressiveAsrSession {
         Ok(())
     }
 
+    /// Records every worker outcome already waiting, without blocking.
     fn drain_ready_outcomes(&mut self) {
         while let Ok(outcome) = self.outcome_rx.try_recv() {
             self.record_outcome(outcome);
         }
     }
 
+    /// Commits a transcribed clause under its sequence number, or keeps its error if it is
+    /// the first one.
     fn record_outcome(&mut self, outcome: WorkerOutcome) {
         match outcome.result {
             Ok(transcript) => {
@@ -802,6 +900,11 @@ impl ProgressiveAsrSession {
         }
     }
 
+    /// Stitches the committed clauses, in sequence order, into one transcript.
+    ///
+    /// Shifts each clause's timestamps by its offset and clamps them so segments and words
+    /// never step back in time, drops blank segments, sums the metrics and merges
+    /// deduplicated diagnostic flags. Leaves `committed` and `diagnostic_flags` empty.
     fn stitch_committed_clauses(&mut self, finalize_ms: f64) -> AsrTranscript {
         let mut segments: Vec<AsrSegment> = Vec::new();
         let mut total_audio_ms = 0_u64;
@@ -858,6 +961,8 @@ impl ProgressiveAsrSession {
         AsrTranscript { segments, metrics }
     }
 
+    /// Closes the open clause: zeroizes `active_buffer`, drops its frame records and resets
+    /// the speech and hysteresis state. The lookback ring is left alone.
     fn clear_active_buffer(&mut self) {
         zeroize_f32_vec(&mut self.active_buffer);
         self.active_frames.clear();
@@ -890,6 +995,11 @@ impl Drop for ProgressiveAsrSession {
     }
 }
 
+/// The worker thread's body: transcribes jobs one at a time in queue order, runs the post-ASR
+/// filter, and sends each outcome back, backend errors included.
+///
+/// Stops when the job channel closes, when `cancelled` is set before or after a job (that
+/// job's outcome is dropped), or when the outcome receiver is gone.
 fn run_worker_loop(
     mut backend: Box<dyn AsrBackend>,
     filter: HallucinationFilter,
@@ -925,6 +1035,8 @@ fn run_worker_loop(
     }
 }
 
+/// Returns the RMS of the samples in `slice` that fall in voiced `frames`, skipping
+/// non-finite samples; `0.0` when there are none.
 fn compute_voiced_rms(slice: &[f32], frames: &[FrameRecord]) -> f32 {
     let mut sum_sq = 0.0_f64;
     let mut voiced_samples = 0_usize;
@@ -949,6 +1061,7 @@ fn compute_voiced_rms(slice: &[f32], frames: &[FrameRecord]) -> f32 {
     }
 }
 
+/// Returns the total duration of the unvoiced frames after the last voiced one.
 fn compute_trailing_silence_ms(frames: &[FrameRecord]) -> u64 {
     let mut ms = 0_u64;
     for frame in frames.iter().rev() {
@@ -960,6 +1073,8 @@ fn compute_trailing_silence_ms(frames: &[FrameRecord]) -> u64 {
     ms
 }
 
+/// Converts milliseconds to 16 kHz sample counts, saturating at `MAX_SEGMENT_SAMPLES` if the
+/// count does not fit in `usize`.
 fn duration_ms_to_samples(ms: u64) -> usize {
     let samples = (u128::from(ms) * u128::from(ASR_SAMPLE_RATE_HZ)) / 1_000;
     usize::try_from(samples).unwrap_or(MAX_SEGMENT_SAMPLES)
@@ -977,7 +1092,9 @@ mod tests {
 
     /// Backend that reports each call on `entered`, then blocks until the test drops the gate.
     struct GatedBackend {
+        /// Signalled once per call, before the call blocks.
         entered: Sender<()>,
+        /// Never carries a value; every call returns once the test drops the sender.
         gate: Receiver<Infallible>,
     }
 
@@ -997,6 +1114,7 @@ mod tests {
         }
     }
 
+    /// Wraps a test failure message in [`AsrError::InferenceFailed`] so the test can return it.
     fn test_failure(detail: &str) -> AsrError {
         AsrError::InferenceFailed {
             backend: "gated",
@@ -1004,6 +1122,9 @@ mod tests {
         }
     }
 
+    /// Pushes `frames` VAD frames of constant voiced (`0.2`, probability `0.92`) or silent
+    /// (`0.0`, probability `0.02`) audio, advancing `host_time` by 16 ms in nanoseconds per
+    /// frame. Returns the first `push_frame` error.
     fn push_frames(
         session: &mut ProgressiveAsrSession,
         frames: usize,
