@@ -2083,7 +2083,6 @@ fn inspect_private_dir_perms(name: &str, dir: &Path) -> DoctorCheck {
                             };
                             match fs::symlink_metadata(&path) {
                                 Ok(fmeta) => Some(Ok((path, fmeta))),
-                                // Renamed or removed mid-scan (atomic temp-file writes).
                                 Err(err) if err.kind() == ErrorKind::NotFound => None,
                                 Err(err) => Some(Err(err)),
                             }
@@ -2483,7 +2482,6 @@ mod tests {
         fs::create_dir_all(&dir)?;
         let _cleanup = AclDirCleanup(dir.clone());
         fs::set_permissions(&dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
-        // An ACL deny keeps the mode at 0700 while `read_dir` fails with EACCES.
         let status = std::process::Command::new("/bin/chmod")
             .arg("+a")
             .arg("everyone deny list")
