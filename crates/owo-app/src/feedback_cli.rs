@@ -2277,7 +2277,7 @@ mod tests {
         let redacted = redact_pii_and_adr0002(&combined);
         assert!(!redacted.contains("alice"));
         assert!(!redacted.contains("ExternalDrive"));
-        assert!(!redacted.contains("100.77"));
+        assert!(!redacted.contains(ts_ip));
         assert!(!redacted.contains("AbCdEfGhIjKlMnOpQrStUvWx"));
         assert!(!redacted.contains("4111-1111"));
         assert!(!redacted.contains("secretbody"));

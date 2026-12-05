@@ -1982,7 +1982,7 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     let redacted_show = dispatch_command(parse_args(["feedback", "show", "fb-leaky"])?, &mut env)?;
     assert!(!redacted_show.contains("alice"));
     assert!(!redacted_show.contains("AbCdEfGhIjKlMnOpQrStUvWx"));
-    assert!(!redacted_show.contains("100.77"));
+    assert!(!redacted_show.contains(leak_ip));
     assert!(redacted_show.contains("[REDACTED_PATH]"));
     assert!(redacted_show.contains("[REDACTED_SECRET]"));
     assert!(redacted_show.contains("[REDACTED_IP]"));
