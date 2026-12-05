@@ -28,6 +28,8 @@ FILES=(
   crates/owo-eval/src/safety.rs
   crates/owo-eval/tests/eval_suite.rs
   crates/owo-app/src/feedback_cli.rs
+  crates/owo-app/src/bin/owo_speak.rs
+  crates/owo-app/src/error.rs
   scripts/ci.sh
   scripts/privacy-gate.sh
   crates/owo-llm/src/deterministic.rs

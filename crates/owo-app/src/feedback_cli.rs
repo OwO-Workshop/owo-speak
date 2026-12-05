@@ -607,6 +607,9 @@ struct RedactedTraceView {
     has_audio: bool,
 }
 
+/// Builds the CLI view of `trace`, redacting every free-text field unless `raw` is set.
+///
+/// Ids, timings, tags and counts are copied as-is; `redacted` records which mode was used.
 fn trace_to_view(trace: &FeedbackTrace, raw: bool) -> RedactedTraceView {
     let map_text = |s: &str| {
         if raw {

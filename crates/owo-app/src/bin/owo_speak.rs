@@ -9,6 +9,10 @@ use std::process::ExitCode;
 use owo_app::{AppEnv, AppError, dispatch_command, parse_args};
 use owo_core::disable_core_dumps;
 
+/// Parses argv, runs the command and prints its output to stdout.
+///
+/// Exits `2` on bad arguments and `1` on any other error, which goes to stderr. A failed eval
+/// gate under `--json` still prints its report to stdout first.
 fn main() -> ExitCode {
     if let Err(err) = disable_core_dumps() {
         eprintln!("warning: failed to disable core dumps: {err}");
