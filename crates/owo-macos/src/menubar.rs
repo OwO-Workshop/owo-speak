@@ -464,18 +464,13 @@ pub fn build_menu_model(state: &MenuBarState) -> Vec<MenuBarItem> {
         });
     }
 
-    if state.should_show_fn_conflict_warning() {
-        let conflict_detail = match state.fn_conflict {
-            FnConflictStatus::ChangeInputSource => "Change Input Source",
-            FnConflictStatus::ShowEmojiAndSymbols => "Show Emoji & Symbols",
-            FnConflictStatus::StartDictation => "Start Apple Dictation",
-            FnConflictStatus::Unknown(_) => "Non-zero AppleFnUsageType",
-            FnConflictStatus::None => "",
-        };
+    if let Some(title) = state
+        .fn_conflict
+        .warning()
+        .filter(|_| state.should_show_fn_conflict_warning())
+    {
         items.push(MenuBarItem::Action {
-            title: format!(
-                "Warning: Globe/Fn key set to {conflict_detail} — Open Keyboard Settings"
-            ),
+            title,
             action: MenuBarAction::OpenSystemSettings(SystemSettingsPane::Keyboard),
             enabled: true,
             checked: None,

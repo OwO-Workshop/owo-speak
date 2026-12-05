@@ -9,7 +9,10 @@
 use std::fmt::Write as _;
 
 use owo_core::{DictionaryEntry, KeyProvider, SnippetEntry, SpeakConfig};
-use owo_macos::{SHARED_THEME_PRESETS, ThemePaths, TriggerKey, UnifiedTheme, load_unified_theme};
+use owo_macos::{
+    FnConflictStatus, SHARED_THEME_PRESETS, SystemSettingsPane, ThemePaths, TriggerKey,
+    UnifiedTheme, check_fn_conflict, load_unified_theme,
+};
 use owo_store::{
     FeedbackStore, FeedbackTelemetry, TranscriptStore, TranscriptSummary, VocabLoadMode,
     load_dictionary, load_snippets,
@@ -22,7 +25,7 @@ use crate::commands::{
 use crate::error::AppResult;
 use crate::settings_ui::settings_url;
 use crate::transcript_feed::trigger_display_label;
-use crate::ui_host::parse_trigger_key;
+use crate::ui_host::{parse_trigger_key, resolve_trigger_with_override};
 
 /// Embedded `.owo-spec/tokens/tokens.css` design tokens.
 pub const EMBEDDED_TOKENS_CSS: &str = include_str!("../../../.owo-spec/tokens/tokens.css");
@@ -62,6 +65,8 @@ pub struct SpeakWebViewSnapshot {
     pub settings_token: Option<String>,
     /// Live onboarding notice from `OwO Speak.app` (e.g. `Fn` waiting on Accessibility).
     pub notice: Option<String>,
+    /// Read-only `AppleFnUsageType` status for the configured trigger (`None` unless it is `Fn`).
+    pub fn_conflict: FnConflictStatus,
 }
 
 impl SpeakWebViewSnapshot {
@@ -121,6 +126,11 @@ impl SpeakWebViewSnapshot {
             "dark"
         };
 
+        let fn_conflict = check_fn_conflict(resolve_trigger_with_override(
+            std::env::var("OWO_SPEAK_TRIGGER").ok().as_deref(),
+            &config,
+        ));
+
         Ok(Self {
             theme_preset,
             color_scheme,
@@ -135,6 +145,7 @@ impl SpeakWebViewSnapshot {
             control_socket_present: env.paths.control_socket_path.exists(),
             settings_token: None,
             notice: None,
+            fn_conflict,
         })
     }
 }
@@ -324,6 +335,14 @@ fn render_status_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
             html,
             "      <article class=\"owo-card\" data-owo-notice><div class=\"owo-card-body\"><strong>Notice:</strong> {}</div></article>",
             escape_html(notice)
+        );
+    }
+    if let Some(warning) = snapshot.fn_conflict.warning() {
+        let _ = writeln!(
+            html,
+            "      <article class=\"owo-card\" data-owo-fn-conflict><div class=\"owo-card-body\"><strong>{}</strong>. Set \u{201c}Press \u{1f310} key to\u{201d} to Do Nothing. <a href=\"{}\">Open Keyboard Settings</a></div></article>",
+            escape_html(&warning),
+            SystemSettingsPane::Keyboard.url_str()
         );
     }
     let _ = writeln!(html, "      <div class=\"owo-grid\">");
@@ -922,7 +941,24 @@ mod tests {
             control_socket_present: false,
             settings_token: None,
             notice: None,
+            fn_conflict: FnConflictStatus::None,
         }
+    }
+
+    #[test]
+    fn fn_conflict_card_renders_only_on_conflict_with_keyboard_settings_link() {
+        let clean = render_speak_webview_html(&sample_snapshot());
+        assert!(!clean.contains("data-owo-fn-conflict"));
+
+        let mut snapshot = sample_snapshot();
+        snapshot.fn_conflict = FnConflictStatus::ShowEmojiAndSymbols;
+        let html = render_speak_webview_html(&snapshot);
+        assert!(html.contains("data-owo-fn-conflict"));
+        assert!(html.contains("Globe/Fn key set to Show Emoji &amp; Symbols"));
+        assert!(html.contains(&format!(
+            "href=\"{}\"",
+            SystemSettingsPane::Keyboard.url_str()
+        )));
     }
 
     #[test]
