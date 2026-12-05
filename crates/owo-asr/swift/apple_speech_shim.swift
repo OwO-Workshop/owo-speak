@@ -108,9 +108,12 @@ private func resolveInstalledLocale(identifier: String) async -> Locale? {
 /// Transcribes `samples` (16 kHz mono) with `DictationTranscriber` (`.shortDictation`), biased by
 /// up to 100 `contextualTerms`.
 ///
+/// Reserves the locale with `AssetInventory.reserve(locale:)` first, as Speech requires of every
+/// module's locale. It does so only once the locale is installed, so no asset download starts.
+///
 /// Returns `(status, text, error)`: `kSpeechOk` with the joined results (possibly empty),
-/// `kSpeechAssetMissing` when the locale isn't installed (the caller then tries the legacy
-/// recognizer), or `kSpeechInvalidArg` / `kSpeechInferenceFailed` with a message.
+/// `kSpeechAssetMissing` when the locale isn't installed or can't be reserved (the caller then
+/// tries the legacy recognizer), or `kSpeechInvalidArg` / `kSpeechInferenceFailed` with a message.
 @available(macOS 26.0, *)
 private func runDictationTranscriber(
     localeId: String,
@@ -122,6 +125,15 @@ private func runDictationTranscriber(
             kSpeechAssetMissing,
             "",
             "macOS 26 DictationTranscriber local assets are not installed for locale \(localeId)"
+        )
+    }
+    do {
+        try await AssetInventory.reserve(locale: locale)
+    } catch {
+        return (
+            kSpeechAssetMissing,
+            "",
+            "AssetInventory could not reserve locale \(localeId): \(error.localizedDescription)"
         )
     }
 

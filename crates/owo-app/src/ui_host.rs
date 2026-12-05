@@ -6,7 +6,7 @@
 //! service. Never links networking libraries or `ControlSocketServer`.
 
 use owo_core::{SpeakConfig, disable_core_dumps};
-use owo_core_xpc::{DualChannelShmemRing, OWO_CORE_XPC_SERVICE_ID};
+use owo_core_xpc::DualChannelShmemRing;
 use owo_macos::{
     AudioCaptureTccStatus, DictationDisplayState, HotkeyConfig, HotkeyStateMachine, HotkeySummary,
     HudConfig, HudStateMachine, MenuBarState, MicrophoneTccStatus, TccPermissionsState, TriggerKey,
@@ -58,9 +58,6 @@ pub fn resolve_trigger_with_override(
 /// Immutable runtime configuration for the thin `owo-ui` host.
 #[derive(Debug, Clone)]
 pub struct UiHostConfig {
-    /// Always `OWO_CORE_XPC_SERVICE_ID`. Nothing reads it since `connect_and_ping_xpc` went;
-    /// `live_app::connect_core` uses the constant directly.
-    pub xpc_service_id: String,
     /// Hotkey state-machine configuration (`Fn`, `RightOption`, or `Cmd+O` hold / double-tap).
     pub hotkey: HotkeyConfig,
     /// Floating `OwO Pill` HUD configuration.
@@ -82,7 +79,6 @@ impl UiHostConfig {
     #[must_use]
     pub fn from_speak_config_with_env(speak_cfg: &SpeakConfig, env_override: Option<&str>) -> Self {
         Self {
-            xpc_service_id: OWO_CORE_XPC_SERVICE_ID.to_owned(),
             hotkey: HotkeyConfig {
                 trigger: resolve_trigger_with_override(env_override, speak_cfg),
                 enable_command_mode: speak_cfg.command.enabled,
@@ -99,7 +95,6 @@ impl UiHostConfig {
 impl Default for UiHostConfig {
     fn default() -> Self {
         Self {
-            xpc_service_id: OWO_CORE_XPC_SERVICE_ID.to_owned(),
             hotkey: HotkeyConfig {
                 trigger: resolve_trigger_from_env(),
                 ..HotkeyConfig::default()
