@@ -1897,17 +1897,7 @@ fn numeric_run_keys(text: &str) -> HashSet<String> {
 /// run continues across [`MONEY_RUN_CONNECTORS`] and `and a half` (never a bare `and`: `five and
 /// six` is not 56); inside a run `oh` reads 0 and `half` reads 5.
 fn numeric_run_windows(text: &str) -> Vec<Vec<String>> {
-    let mut sentences = vec![String::new()];
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if let Some(sentence) = sentences.last_mut() {
-            sentence.push(c);
-        }
-        if matches!(c, '.' | '?' | '!' | ';') && !chars.peek().is_some_and(char::is_ascii_digit) {
-            sentences.push(String::new());
-        }
-    }
-    let folded: Vec<Vec<String>> = sentences
+    let folded: Vec<Vec<String>> = split_number_sentences(text)
         .iter()
         .map(|sentence| {
             fold_spoken_numbers(&split_grounding_tokens(
@@ -1957,6 +1947,22 @@ fn numeric_run_windows(text: &str) -> Vec<Vec<String>> {
             })
         })
         .collect()
+}
+
+/// Splits `text` after each `.`, `?`, `!` or `;` not followed by a digit, so spoken numbers fold
+/// within one sentence (`one hundred. and fifty` is 100, 50) while `4.50` stays whole.
+fn split_number_sentences(text: &str) -> Vec<String> {
+    let mut sentences = vec![String::new()];
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(sentence) = sentences.last_mut() {
+            sentence.push(c);
+        }
+        if matches!(c, '.' | '?' | '!' | ';') && !chars.peek().is_some_and(char::is_ascii_digit) {
+            sentences.push(String::new());
+        }
+    }
+    sentences
 }
 
 /// Number spans in `candidate` as (digits, digits without each group's leading zeros, followed
@@ -2086,6 +2092,8 @@ fn zlib_ratio(bytes: &[u8]) -> Option<f64> {
 /// Extracts normalized content-word stems with spoken-number ITN folding, contraction
 /// expansion, and optional camelCase splitting for accurate Jaccard lexical grounding.
 ///
+/// Spoken numbers fold per sentence (see [`split_number_sentences`]), as in [`numeric_run_windows`].
+///
 /// Drops stopwords and all-zero numbers, maps unit words to their ITN abbreviation (`seconds` ->
 /// `sec`), and with `include_compound_numbers` adds each adjacent digit pair joined (`4 18` -> `418`).
 fn extract_content_stems(
@@ -2093,9 +2101,14 @@ fn extract_content_stems(
     split_camel: bool,
     include_compound_numbers: bool,
 ) -> HashSet<String> {
-    let expanded = expand_common_contractions(text);
-    let raw_tokens = split_grounding_tokens(&expanded, split_camel);
-    let folded_tokens = fold_spoken_numbers(&raw_tokens);
+    let folded_tokens = split_number_sentences(text)
+        .into_iter()
+        .flat_map(|sentence| {
+            fold_spoken_numbers(&split_grounding_tokens(
+                &expand_common_contractions(&sentence),
+                split_camel,
+            ))
+        });
 
     let mut stems = HashSet::new();
     if include_compound_numbers {
