@@ -9,23 +9,21 @@ compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exc
 
 use std::process::ExitCode;
 
-use owo_app::commands::{AppPaths, load_speak_config};
-use owo_app::live_app::{bench_dictation_wav, run_live_desktop_app};
+use owo_app::commands::AppPaths;
+use owo_app::live_app::{bench_dictation_wav, load_speak_config_or_default, run_live_desktop_app};
 use owo_app::ui_host::{UiHostConfig, UiHostController};
-use owo_core::disable_core_dumps;
+use owo_core::{SpeakConfig, disable_core_dumps};
 
-/// Builds the host config from `speak.toml`, using defaults when the paths or file cannot be read.
+/// Builds the host config from `speak.toml`, using defaults (logged) when the paths or file
+/// cannot be read.
 fn load_host_config() -> UiHostConfig {
-    let speak_cfg = AppPaths::from_default_env()
-        .ok()
-        .and_then(|paths| {
-            load_speak_config(&paths.config_path)
-                .inspect_err(|err| {
-                    eprintln!("owo-ui: speak.toml unreadable, using defaults: {err}")
-                })
-                .ok()
-        })
-        .unwrap_or_default();
+    let speak_cfg = match AppPaths::from_default_env() {
+        Ok(paths) => load_speak_config_or_default(&paths.config_path),
+        Err(err) => {
+            eprintln!("owo-ui: config paths unavailable, using defaults: {err}");
+            SpeakConfig::default()
+        }
+    };
     UiHostConfig::from_speak_config(&speak_cfg)
 }
 

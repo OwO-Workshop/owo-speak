@@ -1059,7 +1059,6 @@ impl LiveDesktopCoordinator {
         out
     }
 
-    /// Pushes the status line and whether dictation is active into the transcript feed.
     /// Shows `reason` in the feed's delivery line and as the menu bar notice until the next
     /// dictation or meeting starts.
     fn show_last_error(&mut self, reason: &str) {
@@ -1068,6 +1067,7 @@ impl LiveDesktopCoordinator {
         self.refresh_feed_status();
     }
 
+    /// Pushes the status line and whether dictation is active into the transcript feed.
     fn refresh_feed_status(&mut self) {
         self.feed.set_status(
             format_status_line(&self.menu_state, &self.backends),
@@ -1271,15 +1271,18 @@ pub fn clamp_preroll_ms(configured_ms: u32) -> u16 {
 ///
 /// Any trailing `< 256`-sample remainder is evaluated on a zero-padded scratch frame and pushed
 /// with its exact unpadded sample count so zero onset audio is dropped.
+///
+/// Returns the injected sample count. Fails on the first VAD or ASR push error, since the onset
+/// audio behind it is lost.
 pub fn inject_preroll_snapshot_into_asr(
     preroll: &PreRollSnapshot,
     vad: &mut dyn VadEngine,
     asr_session: &mut ProgressiveAsrSession,
     timebase: HostTimeBase,
-) -> usize {
+) -> Result<usize, String> {
     let samples = preroll.samples.expose();
     if samples.is_empty() {
-        return 0;
+        return Ok(0);
     }
 
     let frame_len = vad.frame_samples().max(1);
@@ -1288,19 +1291,17 @@ pub fn inject_preroll_snapshot_into_asr(
 
     while offset + frame_len <= samples.len() {
         let slice = &samples[offset..offset + frame_len];
-        let Ok(decision) = vad.process_frame(slice) else {
-            break;
-        };
+        let decision = vad
+            .process_frame(slice)
+            .map_err(|err| format!("pre-roll VAD failed: {err}"))?;
         let delta_ticks = timebase
             .samples_to_ticks(offset as u64, TARGET_SAMPLE_RATE_HZ)
             .unwrap_or(0);
         let frame_host_time = preroll.start_host_time.saturating_add(delta_ticks);
-        if asr_session
+        asr_session
             .push_frame(slice, decision, frame_host_time)
-            .is_ok()
-        {
-            injected += slice.len();
-        }
+            .map_err(|err| format!("ASR dropped pre-roll audio: {err}"))?;
+        injected += slice.len();
         offset += frame_len;
     }
 
@@ -1308,21 +1309,20 @@ pub fn inject_preroll_snapshot_into_asr(
         let tail = &samples[offset..];
         let mut padded = vec![0.0_f32; frame_len];
         padded[..tail.len()].copy_from_slice(tail);
-        if let Ok(decision) = vad.process_frame(&padded) {
-            let delta_ticks = timebase
-                .samples_to_ticks(offset as u64, TARGET_SAMPLE_RATE_HZ)
-                .unwrap_or(0);
-            let frame_host_time = preroll.start_host_time.saturating_add(delta_ticks);
-            if asr_session
-                .push_frame(tail, decision, frame_host_time)
-                .is_ok()
-            {
-                injected += tail.len();
-            }
-        }
+        let decision = vad
+            .process_frame(&padded)
+            .map_err(|err| format!("pre-roll VAD failed: {err}"))?;
+        let delta_ticks = timebase
+            .samples_to_ticks(offset as u64, TARGET_SAMPLE_RATE_HZ)
+            .unwrap_or(0);
+        let frame_host_time = preroll.start_host_time.saturating_add(delta_ticks);
+        asr_session
+            .push_frame(tail, decision, frame_host_time)
+            .map_err(|err| format!("ASR dropped pre-roll audio: {err}"))?;
+        injected += tail.len();
     }
 
-    injected
+    Ok(injected)
 }
 
 /// Loop-drains `dsp.poll_once()` until the Tier-1 transfer ring is empty, forwarding every aligned
@@ -1691,7 +1691,7 @@ impl Drop for FeedbackRecorderWorker {
 
 /// Runs feedback jobs until `Shutdown` or the channel closes.
 ///
-/// A disabled setting, an unopenable store or a failed save skips the job; a saved trace may start
+/// A disabled setting, an unopenable store or a failed save (the last two logged) skips the job; a saved trace may start
 /// an edit watcher thread and its outcome is applied by [`apply_post_paste_outcome`].
 fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
     while let Ok(job) = rx.recv() {
@@ -1711,10 +1711,15 @@ fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
                 if !settings.enabled {
                     continue;
                 }
-                let Ok(store) =
-                    FeedbackStore::open(&feedback_dir, KeychainKeyProvider::default_feedback())
-                else {
-                    continue;
+                let store = match FeedbackStore::open(
+                    &feedback_dir,
+                    KeychainKeyProvider::default_feedback(),
+                ) {
+                    Ok(store) => store,
+                    Err(err) => {
+                        eprintln!("owo-ui: feedback vault did not open, trace not saved: {err}");
+                        continue;
+                    }
                 };
                 let trace_id = trace.trace_id.clone();
                 let pasted_text = trace.final_text.clone();
@@ -1723,7 +1728,11 @@ fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
 
                 match store.save_trace(&trace, &security, &settings, paste_completed_unix_ms) {
                     Ok(SaveTraceOutcome::Saved) => {}
-                    _ => continue,
+                    Ok(_) => continue,
+                    Err(err) => {
+                        eprintln!("owo-ui: saving the feedback trace failed: {err}");
+                        continue;
+                    }
                 }
 
                 if let Some(pcm16) = audio_pcm16
@@ -1779,16 +1788,27 @@ fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
                 trace_id,
                 reply_tx,
             } => {
+                let log_err = |err: &owo_store::StoreError| {
+                    eprintln!("owo-ui: flagging feedback failed: {err}")
+                };
                 let flagged =
                     FeedbackStore::open(&feedback_dir, KeychainKeyProvider::default_feedback())
+                        .inspect_err(log_err)
                         .ok()
                         .and_then(|store| {
                             if let Some(id) = trace_id
-                                && store.flag_trace(&id, None).unwrap_or(false)
+                                && store
+                                    .flag_trace(&id, None)
+                                    .inspect_err(log_err)
+                                    .unwrap_or(false)
                             {
                                 return Some(id);
                             }
-                            store.flag_latest_trace(None).ok().flatten()
+                            store
+                                .flag_latest_trace(None)
+                                .inspect_err(log_err)
+                                .ok()
+                                .flatten()
                         });
                 send_while_running(
                     &reply_tx,
@@ -1802,7 +1822,7 @@ fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
 
 /// Records what the user did to the pasted text after the watch window (skipped, accepted,
 /// reverted, edited) on the trace; an edit also teaches the vocabulary where eligible.
-/// Returns without effect when the feedback store cannot open.
+/// Returns without effect (logged) when the feedback store cannot open.
 fn apply_post_paste_outcome(
     feedback_dir: &Path,
     vocab_dir: &Path,
@@ -1811,9 +1831,12 @@ fn apply_post_paste_outcome(
     pasted_text: &str,
     outcome: EditOutcome,
 ) {
-    let Ok(store) = FeedbackStore::open(feedback_dir, KeychainKeyProvider::default_feedback())
-    else {
-        return;
+    let store = match FeedbackStore::open(feedback_dir, KeychainKeyProvider::default_feedback()) {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("owo-ui: feedback vault did not open, edit outcome not saved: {err}");
+            return;
+        }
     };
     let (record, maybe_edited) = match outcome {
         EditOutcome::Skipped(_) => (
@@ -2077,6 +2100,8 @@ struct PersistentWorkerState {
     last_activity: Instant,
     /// Idle timeouts for standby and deep sleep.
     lifecycle: LifecycleConfig,
+    /// Whether the last idle RAM transition failed; only the first failure of a streak is logged.
+    ram_transition_failing: bool,
 }
 
 impl PersistentWorkerState {
@@ -2106,7 +2131,12 @@ impl PersistentWorkerState {
                 .map(|p| format!(" lora={}", p.display()))
                 .unwrap_or_default()
         );
-        let warm_audio = WarmAudioPipeline::open_always_warm().ok();
+        // Retried at the next dictation start, which reports the error if it persists.
+        let warm_audio = WarmAudioPipeline::open_always_warm()
+            .inspect_err(|reason| {
+                eprintln!("owo-ui: warm microphone unavailable at startup: {reason}")
+            })
+            .ok();
         Self {
             key_provider,
             speak_config,
@@ -2119,6 +2149,7 @@ impl PersistentWorkerState {
             last_injection: None,
             last_activity: Instant::now(),
             lifecycle: LifecycleConfig::default(),
+            ram_transition_failing: false,
         }
     }
 
@@ -2187,6 +2218,19 @@ impl PersistentWorkerState {
         false
     }
 
+    /// Ends `audio`'s capture and keeps it warm after a dictation failed to start, returning the
+    /// failure to report.
+    fn fail_dictation_start(
+        &mut self,
+        mut audio: WarmAudioPipeline,
+        reason: String,
+    ) -> DictationStartError {
+        audio.end_capture();
+        audio.dsp.reset();
+        self.warm_audio = Some(audio);
+        DictationStartError::Failed(reason)
+    }
+
     /// Ends `run`'s capture, cancels its ASR session and keeps its audio pipeline warm for the
     /// next dictation.
     fn recycle_dictation_run(&mut self, mut run: ActiveDictationRun) {
@@ -2217,23 +2261,37 @@ impl PersistentWorkerState {
             return;
         };
         let idle_ms = u64::try_from(self.last_activity.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if idle_ms >= self.lifecycle.deep_sleep_after_ms {
-            if engine.ram_state() != RamState::DeepSleep
-                && let Err(err) = engine.enter_deep_sleep()
-            {
-                eprintln!("owo-ui: engine deep sleep failed: {err}");
+        let outcome = if idle_ms >= self.lifecycle.deep_sleep_after_ms {
+            if engine.ram_state() == RamState::DeepSleep {
+                return;
             }
+            engine
+                .enter_deep_sleep()
+                .map_err(|err| format!("deep sleep failed: {err}"))
         } else if idle_ms >= self.lifecycle.standby_after_ms
             && engine.ram_state() == RamState::Active
-            && let Err(err) = engine.enter_standby()
         {
-            eprintln!("owo-ui: engine standby failed: {err}");
+            engine
+                .enter_standby()
+                .map_err(|err| format!("standby failed: {err}"))
+        } else {
+            return;
+        };
+        match outcome {
+            Ok(_) => self.ram_transition_failing = false,
+            Err(reason) => {
+                // Retried every poll, so a down XPC would otherwise log every 5 s.
+                if !self.ram_transition_failing {
+                    eprintln!("owo-ui: engine {reason}");
+                }
+                self.ram_transition_failing = true;
+            }
         }
     }
 }
 
 /// Loads `speak.toml`, falling back to the defaults (and logging why) when it cannot be read.
-fn load_speak_config_or_default(config_path: &Path) -> SpeakConfig {
+pub fn load_speak_config_or_default(config_path: &Path) -> SpeakConfig {
     load_speak_config(config_path).unwrap_or_else(|err| {
         eprintln!("owo-ui: speak.toml unreadable, using defaults: {err}");
         SpeakConfig::default()
@@ -2760,8 +2818,13 @@ fn run_pipeline_worker_loop(
 ) {
     let context_worker =
         ContextExtractor::new(RealContextBackend, ContextExtractorConfig::default())
+            .inspect_err(|err| eprintln!("owo-ui: context extractor unavailable: {err}"))
             .ok()
-            .and_then(|ex| ContextWorker::spawn(ex).ok());
+            .and_then(|ex| {
+                ContextWorker::spawn(ex)
+                    .inspect_err(|err| eprintln!("owo-ui: context worker did not start: {err}"))
+                    .ok()
+            });
 
     let mut worker_state = PersistentWorkerState::init(&paths);
     send_while_running(
@@ -3175,16 +3238,28 @@ fn begin_live_dictation(
     // Capture must be live before the slow Accessibility extraction so early speech is not clipped.
     let (mut audio, preroll_snapshot) = if let Some(mut warm) = worker_state.warm_audio.take() {
         warm.handle_route_events();
-        if let Ok(Some(session)) = warm.supervisor.begin_dictation()
-            && let Ok(dsp) = DspWorker::new(
+        match warm.supervisor.begin_dictation() {
+            // Always-warm capture is already live.
+            Ok(None) => {}
+            Ok(Some(session)) => match DspWorker::new(
                 session.transfer_consumer,
                 session.granted_format.sample_rate_hz,
                 Box::new(EarshotVad::new()),
                 session.meter_producer,
-            )
-        {
-            warm.dsp = dsp;
-            warm.meter_consumer = session.meter_consumer;
+            ) {
+                Ok(dsp) => {
+                    warm.dsp = dsp;
+                    warm.meter_consumer = session.meter_consumer;
+                }
+                Err(err) => {
+                    let reason = format!("DSP worker init failed: {err}");
+                    return Err(worker_state.fail_dictation_start(warm, reason));
+                }
+            },
+            Err(err) => {
+                let reason = format!("microphone capture failed: {err}");
+                return Err(worker_state.fail_dictation_start(warm, reason));
+            }
         }
         warm.drain_to_preroll();
         let snap = warm.dsp.snapshot_preroll(preroll_ms).ok();
@@ -3194,7 +3269,8 @@ fn begin_live_dictation(
         let mut fresh =
             WarmAudioPipeline::open_always_warm().map_err(DictationStartError::Failed)?;
         if let Err(err) = fresh.supervisor.begin_dictation() {
-            eprintln!("owo-ui: starting dictation capture failed: {err}");
+            let reason = format!("microphone capture failed: {err}");
+            return Err(worker_state.fail_dictation_start(fresh, reason));
         }
         (fresh, None)
     };
@@ -3284,11 +3360,7 @@ fn begin_live_dictation(
     let (shared_asr, asr_flavor, asr_fallback_reason) = match worker_state.get_or_open_asr_backend()
     {
         Ok(res) => res,
-        Err(reason) => {
-            audio.end_capture();
-            worker_state.warm_audio = Some(audio);
-            return Err(DictationStartError::Failed(reason));
-        }
+        Err(reason) => return Err(worker_state.fail_dictation_start(audio, reason)),
     };
 
     let progressive_cfg = build_progressive_config(
@@ -3299,11 +3371,8 @@ fn begin_live_dictation(
     {
         Ok(session) => session,
         Err(err) => {
-            audio.end_capture();
-            worker_state.warm_audio = Some(audio);
-            return Err(DictationStartError::Failed(format!(
-                "ASR session init failed: {err}"
-            )));
+            let reason = format!("ASR session init failed: {err}");
+            return Err(worker_state.fail_dictation_start(audio, reason));
         }
     };
 
@@ -3316,12 +3385,16 @@ fn begin_live_dictation(
             append_pcm_f32_clamped_i16(audio_buf, preroll.samples.expose());
         }
         let mut preroll_vad = EarshotVad::new();
-        let _ = inject_preroll_snapshot_into_asr(
+        let injected = inject_preroll_snapshot_into_asr(
             preroll,
             &mut preroll_vad,
             &mut asr_session,
             HostTimeBase::system(),
         );
+        if let Err(reason) = injected {
+            asr_session.cancel();
+            return Err(worker_state.fail_dictation_start(audio, reason));
+        }
     }
     let drained = drain_dsp_frames_into_asr(&mut audio.dsp, &mut asr_session, |frame| {
         if let Some(audio_buf) = captured_audio_16k.as_mut() {
@@ -3329,11 +3402,8 @@ fn begin_live_dictation(
         }
     });
     if let Err(reason) = drained {
-        audio.end_capture();
-        audio.dsp.reset();
-        worker_state.warm_audio = Some(audio);
         asr_session.cancel();
-        return Err(DictationStartError::Failed(reason));
+        return Err(worker_state.fail_dictation_start(audio, reason));
     }
 
     Ok((
@@ -3419,9 +3489,7 @@ fn finish_live_dictation(
     );
     shared_meter.clear();
     if let Err(reason) = tail {
-        run.audio.dsp.reset();
-        worker_state.warm_audio = Some(run.audio);
-        run.asr_session.cancel();
+        worker_state.recycle_dictation_run(run);
         return WorkerEvent::DictationFailed { session_id, reason };
     }
 
@@ -3669,14 +3737,19 @@ fn finish_live_dictation(
     let mut injected_target: Option<(String, i32)> = None;
 
     let s4_started = Instant::now();
-    if let Ok(mut injector) = TextInjector::new(
+    let injector = TextInjector::new(
         RealPasteboardBackend,
         RealKeyEventBackend,
         RealDirectAxBackend,
         RealFocusProbeBackend,
         ThreadSleeper,
         injection_cfg,
-    ) {
+    );
+    if let Err(err) = &injector {
+        eprintln!("owo-ui: text injector unavailable: {err}");
+        delivery = format!("Saved locally (paste unavailable: {err})");
+    }
+    if let Ok(mut injector) = injector {
         if let Some(focus) = focus {
             resolved_focus = Some(focus.clone());
             if let Some(ref prev) = undo_before_reinject
@@ -4015,18 +4088,23 @@ fn handle_voice_teach_word(
 }
 
 /// Loads up to `limit` of the newest transcripts (empty ones skipped) for the feed; empty when
-/// the store cannot open or list.
+/// the store cannot open or list. Load errors are logged.
 fn load_recent_transcript_entries(paths: &AppPaths, limit: usize) -> Vec<TranscriptEntry> {
-    let Ok(store) = TranscriptStore::open(&paths.store_dir, KeychainKeyProvider::default_speak())
-    else {
-        return Vec::new();
-    };
-    let Ok(page) = store.list(0, limit) else {
-        return Vec::new();
+    let listed = TranscriptStore::open(&paths.store_dir, KeychainKeyProvider::default_speak())
+        .and_then(|store| store.list(0, limit).map(|page| (store, page)));
+    let (store, page) = match listed {
+        Ok(listed) => listed,
+        Err(err) => {
+            eprintln!("owo-ui: loading recent transcripts failed: {err}");
+            return Vec::new();
+        }
     };
     let mut entries = Vec::with_capacity(page.transcripts.len());
     for summary in page.transcripts {
-        if let Ok(Some(stored)) = store.load(&summary.id) {
+        let loaded = store.load(&summary.id).inspect_err(|err| {
+            eprintln!("owo-ui: loading transcript {} failed: {err}", summary.id)
+        });
+        if let Ok(Some(stored)) = loaded {
             let text = stored.clean_text.trim().to_owned();
             if text.is_empty() {
                 continue;
@@ -4445,6 +4523,15 @@ define_class!(
                                 timestamp_unix_ms: now_unix_ms(),
                                 active: false,
                                 record_id: Some(record_id.clone()),
+                            },
+                        );
+                    }
+                    WorkerEvent::MeetingFailed { .. } => {
+                        state.control_socket_helper.send_event(
+                            ControlEvent::MeetingStateChanged {
+                                timestamp_unix_ms: now_unix_ms(),
+                                active: false,
+                                record_id: None,
                             },
                         );
                     }
@@ -5259,7 +5346,7 @@ mod tests {
         }));
         let mut asr = ProgressiveAsrSession::start(Box::new(shared), ProgressiveConfig::default())?;
         let mut preroll_vad = RmsTestVad(0.05);
-        let injected = inject_preroll_snapshot_into_asr(&snap, &mut preroll_vad, &mut asr, tb);
+        let injected = inject_preroll_snapshot_into_asr(&snap, &mut preroll_vad, &mut asr, tb)?;
         assert_eq!(injected, 5_600);
 
         let transcript = asr.finalize()?;
@@ -5292,6 +5379,33 @@ mod tests {
         assert!(
             drained.is_err(),
             "a failed DSP step must fail the drain: {drained:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preroll_injection_returns_the_asr_error_instead_of_dropping_frames()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let shared = SharedAsrBackend::new(Box::new(RecordingAsrBackend {
+            calls: Arc::new(AtomicUsize::new(0)),
+            received_samples: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let mut asr = ProgressiveAsrSession::start(Box::new(shared), ProgressiveConfig::default())?;
+        // Non-finite audio is rejected by the ASR push, like any failed push.
+        let snap = PreRollSnapshot {
+            samples: owo_core::SensitivePcm::from_samples(&[f32::NAN; 600]),
+            start_host_time: 0,
+            sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
+        };
+        let injected = inject_preroll_snapshot_into_asr(
+            &snap,
+            &mut RmsTestVad(0.05),
+            &mut asr,
+            HostTimeBase::NANOS_1TO1,
+        );
+        assert!(
+            injected.is_err(),
+            "a rejected push must fail the injection: {injected:?}"
         );
         Ok(())
     }
