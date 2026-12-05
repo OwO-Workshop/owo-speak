@@ -157,13 +157,13 @@ private func runDictationTranscriber(
         // Drain results concurrently with finalization so neither side can deadlock.
         async let collectedChunks: [String] = {
             var chunks: [String] = []
+            // `.shortDictation` emits no volatile results, yet each one reports
+            // `resultsFinalizationTime == 0`, so `isFinal` is false; filtering on it drops all text.
             for try await result in transcriber.results {
-                if result.isFinal {
-                    let piece = String(result.text.characters)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if piece.isEmpty == false {
-                        chunks.append(piece)
-                    }
+                let piece = String(result.text.characters)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if piece.isEmpty == false {
+                    chunks.append(piece)
                 }
             }
             return chunks
