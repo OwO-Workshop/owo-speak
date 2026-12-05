@@ -606,6 +606,9 @@ fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayL
     if state.fences.is_busy(slot) {
         return;
     }
+    let Some(handler) = state.slot_handlers.get(slot) else {
+        return;
+    };
 
     let target_ts = update.targetPresentationTimestamp();
     let base_ts = *state.first_timestamp.get_or_insert(target_ts);
@@ -678,9 +681,6 @@ fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayL
 
     let mtl_drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
     cmd_buf.presentDrawable(mtl_drawable);
-    let Some(handler) = state.slot_handlers.get(slot) else {
-        return;
-    };
     commit_fenced(&cmd_buf, &state.fences, handler, slot);
     state.slot_index = state.slot_index.wrapping_add(1);
 }
@@ -1004,7 +1004,8 @@ mod tests {
         assert_eq!(err_u.mode, 5);
     }
 
-    /// A slot outside the ring counts as busy, so it is never written.
+    /// A marked slot stays busy until released, other slots stay free, and a slot outside the
+    /// ring counts as busy, so it is never written.
     #[test]
     fn uniform_slot_fences_hold_a_slot_until_its_gpu_frame_completes() {
         let fences = UniformSlotFences::default();

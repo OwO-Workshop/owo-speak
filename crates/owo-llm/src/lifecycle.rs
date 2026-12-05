@@ -667,8 +667,7 @@ where
 
     /// `* -> DeepSleep`: clears the registered regions, then backend `enter_deep_sleep`.
     ///
-    /// A no-op when already `DeepSleep`. Fails when a lock is poisoned or the backend or advice
-    /// hook fails; a later step is then skipped.
+    /// A no-op when already `DeepSleep`. Fails when a lock is poisoned or the backend fails.
     fn transition_to_deep_sleep(&self) -> LlmResult<RamState> {
         let mut backend = self.backend.lock().map_err(|_| LlmError::LockPoisoned {
             context: "lifecycle transition_to_deep_sleep",
