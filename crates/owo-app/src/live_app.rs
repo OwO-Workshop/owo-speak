@@ -628,11 +628,13 @@ impl LiveDesktopCoordinator {
     /// Applies periodic `EventTapHandle::is_healthy()` and live `check_fn_conflict()` probe
     /// results, scheduling immediate tap recreation when a post-sleep dead tap or TCC revocation
     /// is detected and refreshing the `Fn` conflict banner without requiring a restart.
+    /// A dead tap with no Carbon `Cmd+O` (`cmd_o_armed == false`) shows "No hotkey armed".
     pub fn on_tap_health_check(
         &mut self,
         tap_healthy: bool,
         ax_status: AccessibilityStatus,
         fn_conflict: FnConflictStatus,
+        cmd_o_armed: bool,
     ) -> Vec<DesktopCommand> {
         let mut out = Vec::new();
         let mut changed = false;
@@ -644,6 +646,8 @@ impl LiveDesktopCoordinator {
 
         if self.tap_armed && !tap_healthy {
             self.tap_armed = false;
+            self.hotkey_unarmed = !cmd_o_armed;
+            self.refresh_trigger_notice();
             let reported = if ax_status == AccessibilityStatus::Trusted {
                 AccessibilityStatus::TapUnavailable
             } else {
@@ -4613,11 +4617,12 @@ define_class!(
                 }
                 let ax = accessibility_status();
                 let fn_conflict = check_fn_conflict(state.coordinator.trigger_key());
-                commands.extend(
-                    state
-                        .coordinator
-                        .on_tap_health_check(tap_healthy, ax, fn_conflict),
-                );
+                commands.extend(state.coordinator.on_tap_health_check(
+                    tap_healthy,
+                    ax,
+                    fn_conflict,
+                    state.carbon_hotkey.is_some(),
+                ));
             }
 
             let mut need_sync = false;
@@ -4709,6 +4714,9 @@ define_class!(
                                 }
                             }
                         } else if state.coordinator.set_tap_status(false, ax) {
+                            need_sync = true;
+                        }
+                        if !state.coordinator.is_tap_armed() && arm_cmd_o_fallback(state, mtm) {
                             need_sync = true;
                         }
                     }
@@ -5116,6 +5124,27 @@ fn arm_trigger(trigger: TriggerKey, mtm: MainThreadMarker) -> ArmedTrigger {
             }
         }
     }
+}
+
+/// Registers the temporary Carbon `Cmd+O` fallback when a desired `Fn` tap could not be re-armed
+/// and none is registered yet. Returns `true` when the hotkey switched to `Cmd+O`. A failed
+/// registration is not logged since it repeats every retry; the "No hotkey armed" notice shows it.
+fn arm_cmd_o_fallback(state: &mut LiveLoopState, mtm: MainThreadMarker) -> bool {
+    if state.carbon_hotkey.is_some() || state.coordinator.desired_trigger() != TriggerKey::Fn {
+        return false;
+    }
+    let Ok(handle) = CarbonHotKeyHandle::register_cmd_o(mtm) else {
+        return false;
+    };
+    state.carbon_hotkey = Some(handle);
+    let status = state.coordinator.menu_state().permissions.accessibility;
+    if let Err(err) = state
+        .coordinator
+        .apply_armed_trigger(TriggerKey::Fn, false, status, true)
+    {
+        eprintln!("owo-ui: switching to the Cmd+O fallback failed: {err}");
+    }
+    true
 }
 
 /// Modification time of `path`, or `None` when unreadable.

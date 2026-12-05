@@ -1427,6 +1427,7 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
         true,
         AccessibilityStatus::Trusted,
         FnConflictStatus::StartDictation,
+        false,
     );
     assert_eq!(
         coord.menu_state().fn_conflict,
@@ -1435,13 +1436,21 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert!(conflict_cmds.contains(&DesktopCommand::SyncUi));
     assert!(!conflict_cmds.contains(&DesktopCommand::RetryEventTap));
 
-    let clear_conflict_cmds =
-        coord.on_tap_health_check(true, AccessibilityStatus::Trusted, FnConflictStatus::None);
+    let clear_conflict_cmds = coord.on_tap_health_check(
+        true,
+        AccessibilityStatus::Trusted,
+        FnConflictStatus::None,
+        false,
+    );
     assert_eq!(coord.menu_state().fn_conflict, FnConflictStatus::None);
     assert!(clear_conflict_cmds.contains(&DesktopCommand::SyncUi));
 
-    let dead_tap_cmds =
-        coord.on_tap_health_check(false, AccessibilityStatus::Trusted, FnConflictStatus::None);
+    let dead_tap_cmds = coord.on_tap_health_check(
+        false,
+        AccessibilityStatus::Trusted,
+        FnConflictStatus::None,
+        false,
+    );
     assert!(!coord.is_tap_armed());
     assert_eq!(
         coord.menu_state().permissions.accessibility,
@@ -2534,6 +2543,107 @@ fn e2e_cli_ui_export_and_mcp_arg_parsing() -> TestResult {
 /// `speak.toml` trigger (Right Option), arms the tap and clears the notice. When nothing can be
 /// armed, the notice says "No hotkey armed", plus that the Cmd+O fallback failed when Fn was the
 /// wanted trigger, until the tap comes up.
+#[test]
+fn tap_death_falls_back_to_cmd_o_or_shows_no_hotkey_notice()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_app::{DesktopCommand, LiveDesktopCoordinator};
+    use owo_macos::{
+        AccessibilityStatus, FnConflictStatus, HotkeyConfig, MenuBarPaths, TriggerKey,
+    };
+
+    let paths = MenuBarPaths {
+        transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
+        snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
+        dictionary_path: PathBuf::from("/nonexistent/dictionary.toml"),
+        control_socket_path: PathBuf::from("/nonexistent/control.sock"),
+    };
+    let cfg = UiHostConfig {
+        hotkey: HotkeyConfig {
+            trigger: TriggerKey::Fn,
+            ..HotkeyConfig::default()
+        },
+        ..UiHostConfig::default()
+    };
+    let mut coord = LiveDesktopCoordinator::new(&cfg, paths, true, AccessibilityStatus::Trusted)?;
+    coord.apply_armed_trigger(TriggerKey::Fn, true, AccessibilityStatus::Trusted, false)?;
+    assert_eq!(coord.menu_state().notice, None);
+
+    let cmds = coord.on_tap_health_check(
+        false,
+        AccessibilityStatus::Trusted,
+        FnConflictStatus::None,
+        false,
+    );
+    assert!(cmds.contains(&DesktopCommand::RetryEventTap));
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("No hotkey armed"),
+        "a dead tap with no Cmd+O must say so: {notice:?}"
+    );
+
+    coord.apply_armed_trigger(
+        TriggerKey::Fn,
+        false,
+        AccessibilityStatus::TapUnavailable,
+        true,
+    )?;
+    assert_eq!(coord.trigger_key(), TriggerKey::CommandO);
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("Cmd+O") && !notice.contains("No hotkey armed"),
+        "{notice:?}"
+    );
+
+    assert!(coord.set_active_trigger(TriggerKey::Fn)?);
+    let _ = coord.set_tap_status(true, AccessibilityStatus::Trusted);
+    assert_eq!(coord.menu_state().notice, None);
+
+    coord.apply_armed_trigger(
+        TriggerKey::CommandO,
+        true,
+        AccessibilityStatus::Trusted,
+        true,
+    )?;
+    let cmds = coord.on_tap_health_check(
+        false,
+        AccessibilityStatus::Trusted,
+        FnConflictStatus::None,
+        true,
+    );
+    assert!(cmds.contains(&DesktopCommand::RetryEventTap));
+    assert_eq!(
+        coord.menu_state().notice,
+        None,
+        "Carbon still holds Cmd+O after the tap dies"
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_exits_quietly_when_stdout_reader_is_closed() -> TestResult {
+    let root = fresh_test_root("closed-stdout")?;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_owo-speak"))
+        .args([
+            "eval",
+            "--suite",
+            "wispr",
+            "--backend",
+            "deterministic",
+            "--json",
+        ])
+        .env("HOME", &root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    drop(child.stdout.take());
+    let out = child.wait_with_output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(out.status.success(), "{:?} {stderr}", out.status);
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
 #[test]
 fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
 -> Result<(), Box<dyn std::error::Error>> {
