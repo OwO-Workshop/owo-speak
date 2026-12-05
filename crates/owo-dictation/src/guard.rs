@@ -9,7 +9,7 @@ use flate2::{Compression, write::ZlibEncoder};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::code_format::format_code_mode;
-use crate::itn::{apply_spoken_punctuation, normalize_itn_pre_llm};
+use crate::itn::{apply_spoken_punctuation, extends_spoken_number, normalize_itn_pre_llm};
 use crate::phonetic_rag::{RetrievedCandidate, apply_high_confidence_phonetic_substitutions};
 use crate::profiles::{AppProfile, apply_post_rules};
 use crate::prompt::strip_ansi_and_control_output;
@@ -1955,8 +1955,8 @@ fn parse_spoken_number(slice: &[String]) -> Option<(u64, usize)> {
 
     for token in slice {
         if let Some(val) = small_number_word(token) {
-            if consumed > 0 && current > 0 && current < 20 && val < 20 {
-                // Separate spoken digits like `"four eighteen"` or `"five five"` stay distinct.
+            if consumed > 0 && !extends_spoken_number(current, val) {
+                // Separate spoken digits like `"four eighteen"` or `"four fifty"` stay distinct.
                 break;
             }
             current = current.checked_add(val)?;

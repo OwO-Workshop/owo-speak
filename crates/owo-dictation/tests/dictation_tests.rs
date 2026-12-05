@@ -1210,6 +1210,34 @@ fn guard_and_prompt_hardening_speak_19_regression_suite() -> TestResult {
             .contains(&GuardViolation::NumericDrift)
     );
 
+    // Issue #115: `four fifty` grounds `4.50`, `4:50` and `450`, never `54`.
+    let four_fifty = GuardInput {
+        raw_asr_sanitized: "the coffee was four fifty dollars",
+        post_sentinel_asr: "the coffee was four fifty dollars",
+        ..hello_input
+    };
+    for good in ["$4.50", "$450", "4:50"] {
+        let out = verify_and_clean(
+            &four_fifty,
+            &format!("<cleaned>The coffee was {good} dollars.</cleaned>"),
+            GuardConfig::default(),
+        );
+        assert!(
+            !out.violations().contains(&GuardViolation::NumericDrift),
+            "{good} should ground in `four fifty`"
+        );
+    }
+    let concatenated = verify_and_clean(
+        &four_fifty,
+        "<cleaned>The coffee was $54.</cleaned>",
+        GuardConfig::default(),
+    );
+    assert!(
+        concatenated
+            .violations()
+            .contains(&GuardViolation::NumericDrift)
+    );
+
     let weak_repair = GuardInput {
         raw_asr_sanitized: "actually I think we should ship the whole feature tomorrow morning",
         post_sentinel_asr: "actually I think we should ship the whole feature tomorrow morning",

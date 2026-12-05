@@ -90,9 +90,14 @@ fn normalize_line_itn(line: &str) -> String {
 
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut i = 0usize;
-
     while i < tokens.len() {
         let tok = tokens[i];
+        // A number word no parser took (`four` in `four fifty dollars`) keeps the rest of that
+        // spoken number as words instead of `four $50`.
+        let loose_number = out.last().is_some_and(|prev| {
+            trailing_sentence_punct(prev).is_empty()
+                && small_cardinal(&clean_alpha_key(prev)).is_some()
+        });
         if is_sentinel(tok) {
             out.push(tok.to_owned());
             i += 1;
@@ -121,28 +126,28 @@ fn normalize_line_itn(line: &str) -> String {
         }
 
         // 4. Currency: `three dollars and fifty cents`, `two point five million dollars`, `five dollars`, `fifty cents`
-        if let Some((money, consumed)) = try_parse_currency(&tokens[i..]) {
+        if !loose_number && let Some((money, consumed)) = try_parse_currency(&tokens[i..]) {
             out.push(money);
             i += consumed;
             continue;
         }
 
         // 5. Percentage: `twenty five percent`, `ninety nine point nine percent`, `5 percent`
-        if let Some((pct, consumed)) = try_parse_percentage(&tokens[i..]) {
+        if !loose_number && let Some((pct, consumed)) = try_parse_percentage(&tokens[i..]) {
             out.push(pct);
             i += consumed;
             continue;
         }
 
         // 6. Clock Time: `three thirty pm`, `nine am`, `nine o'clock`, `ten oh five pm`
-        if let Some((time, consumed)) = try_parse_clock_time(&tokens[i..]) {
+        if !loose_number && let Some((time, consumed)) = try_parse_clock_time(&tokens[i..]) {
             out.push(time);
             i += consumed;
             continue;
         }
 
         // 7. Decimal / Semver: `two point one point zero` -> `2.1.0`, `three point one four` -> `3.14`
-        if let Some((dec, consumed)) = try_parse_decimal_or_semver(&tokens[i..]) {
+        if !loose_number && let Some((dec, consumed)) = try_parse_decimal_or_semver(&tokens[i..]) {
             out.push(dec);
             i += consumed;
             continue;
@@ -788,13 +793,7 @@ fn parse_cardinal_number(tokens: &[&str]) -> Option<(u64, usize)> {
     for tok in tokens {
         let key = clean_alpha_key(tok);
         if let Some(val) = small_cardinal(&key) {
-            if consumed > 0 && current > 0 && current < 20 && val < 20 {
-                break;
-            }
-            if consumed > 0 && current >= 20 && !current.is_multiple_of(10) && val < 10 {
-                break;
-            }
-            if consumed > 0 && current >= 20 && val >= 20 {
+            if consumed > 0 && !extends_spoken_number(current, val) {
                 break;
             }
             current = current.checked_add(val)?;
@@ -818,6 +817,15 @@ fn parse_cardinal_number(tokens: &[&str]) -> Option<(u64, usize)> {
     } else {
         Some((total.checked_add(current)?, consumed))
     }
+}
+
+/// Whether number word `val` continues a spoken number whose running value is `current`.
+///
+/// Only a clean slot (`0`, or right after `hundred` / `thousand`) or a bare tens word followed by
+/// a unit may grow, so `four fifty` and `nineteen ninety` split instead of adding to 54 / 109.
+pub(crate) fn extends_spoken_number(current: u64, val: u64) -> bool {
+    let rem = current % 100;
+    rem == 0 || (rem >= 20 && rem.is_multiple_of(10) && val < 10)
 }
 
 fn parse_hour_token(tok: &str) -> Option<(u64, usize)> {
@@ -1058,6 +1066,55 @@ mod tests {
             normalize_itn_pre_llm("send «SNIP_0» at three pm"),
             "send «SNIP_0» at 3:00 PM"
         );
+    }
+
+    #[test]
+    fn spoken_number_compounds_never_concatenate() {
+        // Issue #115: `four fifty` is $4.50 or $450, never $54; ambiguous money stays spoken.
+        assert_eq!(
+            normalize_itn_pre_llm("it was four fifty dollars"),
+            "it was four fifty dollars"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("four dollars and fifty cents"),
+            "$4.50"
+        );
+        assert_eq!(normalize_itn_pre_llm("one hundred fifty dollars"), "$150");
+        assert_eq!(normalize_itn_pre_llm("four hundred fifty dollars"), "$450");
+        assert_eq!(
+            normalize_itn_pre_llm("two thousand twenty six dollars"),
+            "$2026"
+        );
+        assert_eq!(normalize_itn_pre_llm("fifty five dollars"), "$55");
+        assert_eq!(
+            normalize_itn_pre_llm("four fifty percent"),
+            "four fifty percent"
+        );
+        // Times: `four fifty` reads as a clock time only with a meridiem cue.
+        assert_eq!(
+            normalize_itn_pre_llm("meet at four fifty pm"),
+            "meet at 4:50 PM"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("meet at four fifty"),
+            "meet at four fifty"
+        );
+        // Years: `nineteen ninety` is never 109.
+        assert_eq!(
+            normalize_itn_pre_llm("born march fifth nineteen ninety nine"),
+            "born March 5, 1999"
+        );
+        assert_eq!(
+            normalize_itn_pre_llm("nineteen ninety dollars"),
+            "nineteen ninety dollars"
+        );
+        // Phone-like digit runs and `one oh one` stay as spoken digits.
+        assert_eq!(
+            normalize_itn_pre_llm("call five five five one two one two"),
+            "call five five five one two one two"
+        );
+        assert_eq!(normalize_itn_pre_llm("room one oh one"), "room one oh one");
+        assert_eq!(normalize_itn_pre_llm("at one oh one pm"), "at 1:01 PM");
     }
 
     #[test]
