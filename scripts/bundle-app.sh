@@ -57,7 +57,8 @@ STAGED_XPC="$STAGED_APP/Contents/XPCServices/$XPC_NAME"
 
 mkdir -p \
   "$STAGED_APP/Contents/MacOS" \
-  "$STAGED_XPC/Contents/MacOS"
+  "$STAGED_XPC/Contents/MacOS" \
+  "$STAGED_APP/Contents/Resources"
 
 cp "$ROOT_DIR/bundle/OwO-Speak.Info.plist" "$STAGED_APP/Contents/Info.plist"
 cp "$ROOT_DIR/bundle/owo-core-xpc.Info.plist" "$STAGED_XPC/Contents/Info.plist"
@@ -68,7 +69,18 @@ chmod 0755 \
   "$STAGED_APP/Contents/MacOS/owo-ui" \
   "$STAGED_APP/Contents/MacOS/owo-speak" \
   "$STAGED_XPC/Contents/MacOS/owo-core-xpc"
-chmod 0644 "$STAGED_APP/Contents/Info.plist" "$STAGED_XPC/Contents/Info.plist"
+
+ICON_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$ROOT_DIR/bundle/OwO-Speak.Info.plist")"
+ICON_SRC="$ROOT_DIR/bundle/$ICON_NAME.icns"
+if [ ! -f "$ICON_SRC" ]; then
+  echo "ERROR: CFBundleIconFile '$ICON_NAME' has no $ICON_SRC (run ./scripts/make-icon.sh)" >&2
+  exit 1
+fi
+cp "$ICON_SRC" "$STAGED_APP/Contents/Resources/$ICON_NAME.icns"
+chmod 0644 \
+  "$STAGED_APP/Contents/Info.plist" \
+  "$STAGED_XPC/Contents/Info.plist" \
+  "$STAGED_APP/Contents/Resources/$ICON_NAME.icns"
 
 echo "==> Signing embedded App-Sandboxed zero-network XPC service ($SIGN_IDENTITY)"
 codesign \
