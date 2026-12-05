@@ -6,7 +6,7 @@ compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exc
 
 use std::process::ExitCode;
 
-use owo_app::{AppEnv, dispatch_command, parse_args};
+use owo_app::{AppEnv, AppError, dispatch_command, parse_args};
 use owo_core::disable_core_dumps;
 
 fn main() -> ExitCode {
@@ -36,6 +36,13 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
+            if let AppError::EvalGateFailed {
+                report_json: Some(json),
+                ..
+            } = &err
+            {
+                print!("{json}");
+            }
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }

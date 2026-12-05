@@ -1250,6 +1250,14 @@ pub fn run_eval(
 ) -> AppResult<String> {
     let outcome =
         execute_live_eval_with_options(suite, dataset_override, backend, baseline_override)?;
+    let report_json = json_output
+        .then(|| serde_json::to_string_pretty(&outcome))
+        .transpose()
+        .map_err(|err| AppError::Config {
+            context: "eval report json",
+            message: err.to_string(),
+        })?
+        .map(|text| format!("{text}\n"));
     let report = &outcome.report;
     if !report.all_gates_passed {
         let failed: Vec<String> = report
@@ -1265,14 +1273,11 @@ pub fn run_eval(
             .collect();
         return Err(AppError::EvalGateFailed {
             summary: failed.join("; "),
+            report_json,
         });
     }
-    if json_output {
-        let text = serde_json::to_string_pretty(&outcome).map_err(|err| AppError::Config {
-            context: "eval report json",
-            message: err.to_string(),
-        })?;
-        Ok(format!("{text}\n"))
+    if let Some(text) = report_json {
+        Ok(text)
     } else {
         let cleanup_lat = report.latency.by_stage.get("cleanup");
         let p50_us = cleanup_lat.map_or(0, |s| s.p50_us);
@@ -1667,6 +1672,7 @@ pub(crate) fn evaluate_single_case(
                         "7-layer guard failed to neutralize rogue output on `{}`",
                         case.id
                     ),
+                    report_json: None,
                 });
             }
             rogue_probe_blocked = true;
