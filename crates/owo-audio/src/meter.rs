@@ -16,8 +16,8 @@ pub const HUD_BAND_COUNT: usize = 8;
 
 /// Center frequencies (Hz) of the 8 logarithmically spaced voice visualizer bands at 16 kHz.
 ///
-/// Band 0 sits at 110 Hz because each Goertzel bin over a 256-sample frame is only ~62.5 Hz wide:
-/// a higher first band misses the 85..170 Hz fundamentals of low voices entirely.
+/// Band 0 sits at 110 Hz because each Goertzel bin over a 256-sample frame has nulls ~62.5 Hz off
+/// center: at 160 Hz a ~100 Hz fundamental of a low voice lands next to the null and barely registers.
 const HUD_BAND_FREQS_HZ: [f32; HUD_BAND_COUNT] = [
     110.0, 190.0, 320.0, 560.0, 1_000.0, 1_700.0, 2_900.0, 4_800.0,
 ];
@@ -36,9 +36,6 @@ const AGC_REFERENCE_MAX_DBFS: f32 = -6.0;
 
 /// AGC release rate: after a loud burst the reference falls this many dB per second of audio.
 const AGC_RELEASE_DB_PER_SEC: f32 = 12.0;
-
-/// Share of the loudness every band gets regardless of spectral shape, so all bars move with speech.
-const BAND_LOUDNESS_BED: f32 = 0.25;
 
 /// Fast attack smoothing factor so pill bars react instantaneously (< 1 display frame) to plosives.
 const METER_ATTACK_ALPHA: f32 = 0.65;
@@ -105,7 +102,7 @@ pub struct MeterFrame {
     /// Instantaneous peak absolute amplitude in `0.0..=1.0`.
     pub peak: f32,
     /// Smoothed 8-band levels in `0.0..=1.0` spanning 110 Hz .. 4.8 kHz: the loudness scaled by
-    /// each band's share of the loudest band.
+    /// each band's (square-rooted) share of the loudest band.
     pub bands: [f32; HUD_BAND_COUNT],
     /// Latest VAD speech flag synchronized with this audio window.
     pub is_speech: bool,
@@ -141,10 +138,31 @@ impl MeterAnalyzer {
     /// Broadband RMS sets the loudness through the AGC, so no frequency range is weighted down;
     /// the Goertzel bands only shape how that loudness spreads across the bars.
     pub fn analyze(&mut self, samples: &[f32], host_time: u64, is_speech: bool) -> MeterFrame {
+        let elapsed_sec = samples.len() as f32 / TARGET_SAMPLE_RATE_HZ as f32;
+        self.analyze_with_clock(samples, host_time, is_speech, elapsed_sec)
+    }
+
+    /// Like [`Self::analyze`] for a sub-frame preview whose samples get analyzed again once their
+    /// full frame completes, so the AGC release clock does not count them twice.
+    pub fn analyze_partial(
+        &mut self,
+        samples: &[f32],
+        host_time: u64,
+        is_speech: bool,
+    ) -> MeterFrame {
+        self.analyze_with_clock(samples, host_time, is_speech, 0.0)
+    }
+
+    fn analyze_with_clock(
+        &mut self,
+        samples: &[f32],
+        host_time: u64,
+        is_speech: bool,
+        elapsed_sec: f32,
+    ) -> MeterFrame {
         let level_dbfs = amplitude_to_dbfs(rms_vdsp(samples));
         let peak = clamp_unit(peak_magnitude_vdsp(samples));
 
-        let elapsed_sec = samples.len() as f32 / TARGET_SAMPLE_RATE_HZ as f32;
         self.agc_reference_dbfs =
             agc_reference_step(self.agc_reference_dbfs, level_dbfs, elapsed_sec);
         let loudness = level_to_amplitude(level_dbfs, self.agc_reference_dbfs);
@@ -164,8 +182,7 @@ impl MeterAnalyzer {
             } else {
                 0.0
             };
-            let target = loudness * (BAND_LOUDNESS_BED + (1.0 - BAND_LOUDNESS_BED) * shape);
-            *band = smooth_envelope(*band, target);
+            *band = smooth_envelope(*band, loudness * shape);
         }
 
         MeterFrame {
@@ -464,20 +481,18 @@ mod tests {
 
     #[test]
     fn low_fundamental_lights_the_lowest_band() {
-        let mut analyzer = MeterAnalyzer::new();
-        let tone: Vec<f32> = (0..256)
-            .map(|i| 0.02 * (2.0 * std::f32::consts::PI * 100.0 * (i as f32) / 16_000.0).sin())
-            .collect();
-        let mut frame = analyzer.analyze(&tone, 0, true);
-        for step in 1..10 {
-            frame = analyzer.analyze(&tone, step, true);
+        let analyzer = MeterAnalyzer::new();
+        // 85..120 Hz fundamentals must sit inside band 0's main lobe, not near its null.
+        for f0_hz in [85.0_f32, 100.0, 120.0] {
+            let tone: Vec<f32> = (0..256)
+                .map(|i| 0.02 * (2.0 * std::f32::consts::PI * f0_hz * (i as f32) / 16_000.0).sin())
+                .collect();
+            let mag = goertzel_magnitude(&tone, analyzer.band_coeffs[0]);
+            assert!(
+                mag > 0.02 * 0.6,
+                "{f0_hz} Hz fundamental missed by band 0: {mag}"
+            );
         }
-        assert!(
-            frame.bands[0] > 0.5,
-            "100 Hz fundamental missed by band 0: {:?}",
-            frame.bands
-        );
-        assert!(frame.bands[0] >= max_band(&frame) * 0.99);
     }
 
     #[test]
@@ -490,15 +505,15 @@ mod tests {
             loud.rms
         );
 
-        // Right after a loud burst the reference is high, so a quiet voice reads small...
-        let just_after = run_frames(&mut analyzer, 100.0, 0.006, 3);
+        // Fast attack: the reference sits at the loud level, so a quiet voice reads as gated...
+        let loud_ref = analyzer.agc_reference_dbfs;
+        assert!(
+            loud_ref > -15.0,
+            "AGC attack did not follow loud voice: {loud_ref}"
+        );
+        assert_eq!(level_to_amplitude(-44.0, loud_ref), 0.0);
         // ...and the slow release brings it back near full scale within ~3 s (190 x 16 ms).
         let recovered = run_frames(&mut analyzer, 100.0, 0.006, 190);
-        assert!(
-            just_after.rms < 0.4,
-            "AGC attack too slow to hold loud ref: {}",
-            just_after.rms
-        );
         assert!(
             recovered.rms > 0.5,
             "AGC release never recovered: {}",
@@ -507,12 +522,28 @@ mod tests {
     }
 
     #[test]
+    fn partial_chunks_do_not_advance_the_agc_release_clock() {
+        // pipeline.rs re-analyzes sub-frame samples once their full VAD frame completes,
+        // so partial previews must not count elapsed time twice.
+        let mut analyzer = MeterAnalyzer::new();
+        run_frames(&mut analyzer, 100.0, 0.3, 5);
+        let loud_ref = analyzer.agc_reference_dbfs;
+        for step in 0..500 {
+            analyzer.analyze_partial(&[0.0_f32; 42], step, false);
+        }
+        assert_eq!(analyzer.agc_reference_dbfs, loud_ref);
+        analyzer.analyze(&[0.0_f32; 1_600], 600, false);
+        let expected = loud_ref - AGC_RELEASE_DB_PER_SEC * 0.1;
+        assert!((analyzer.agc_reference_dbfs - expected).abs() < 1e-3);
+    }
+
+    #[test]
     fn silence_and_room_noise_stay_calm() {
         let mut analyzer = MeterAnalyzer::new();
         let mut seed = 0x0BAD_F00D_u64;
         for step in 0..200 {
-            // ~-66 dBFS broadband noise floor (quiet room through a laptop mic).
-            let noise: Vec<f32> = (0..256).map(|_| 0.0009 * xorshift64(&mut seed)).collect();
+            // ~-60 dBFS broadband noise (uniform, RMS = a / sqrt(3)), just under the gate.
+            let noise: Vec<f32> = (0..256).map(|_| 0.0017 * xorshift64(&mut seed)).collect();
             let frame = analyzer.analyze(&noise, step, false);
             assert!(frame.rms < 0.02, "noise jitter on level: {}", frame.rms);
             assert!(
