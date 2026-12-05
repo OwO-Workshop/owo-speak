@@ -2274,8 +2274,7 @@ fn backend_config(speak_config: &SpeakConfig) -> BackendConfig {
     }
 }
 
-/// Opens an authenticated client connection to `owo-core.xpc` (same peer policy as
-/// `ui_host::connect_and_ping_xpc`).
+/// Opens an authenticated client connection to `owo-core.xpc`, pinned to its bundle id.
 fn connect_core() -> XpcCoreResult<XpcCoreClient> {
     XpcClientConnection::connect(
         OWO_CORE_XPC_SERVICE_ID,

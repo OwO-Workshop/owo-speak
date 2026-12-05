@@ -527,6 +527,19 @@ fn e2e_doctor_fails_when_the_xpc_has_no_usable_asr() -> TestResult {
         "FALLBACK active=unavailable (Apple on-device Speech failed)"
     );
     assert!(!report.healthy);
+
+    let no_reason = owo_app::DoctorBackendStatus {
+        asr_fallback_reason: None,
+        ..live
+    };
+    let report = build_doctor_report(&env, None, Some(&no_reason))?;
+    let asr = report
+        .checks
+        .iter()
+        .find(|c| c.name == "asr_backend")
+        .ok_or("missing asr_backend check")?;
+    assert_eq!(asr.status, "fail");
+    assert_eq!(asr.detail, "active=unavailable");
     fs::remove_dir_all(&root)?;
     Ok(())
 }
