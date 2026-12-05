@@ -1,8 +1,8 @@
 //! Lock-free 120 Hz `OwO Pill` HUD metering ring and Apple Accelerate `vDSP` RMS/peak kernels.
 //!
-//! Computes timestamped RMS (`vDSP_rmsqv`), peak magnitude (`vDSP_maxmgv`), and smoothed
-//! 8-band voice energy envelopes, publishing them through a wait-free SPSC ring that drops
-//! unconsumed HUD frames cleanly without ever stalling audio ingestion.
+//! Computes timestamped AGC-normalized loudness (`vDSP_rmsqv` in dBFS), peak magnitude
+//! (`vDSP_maxmgv`), and smoothed 8-band Goertzel levels, publishing them through a wait-free
+//! SPSC ring that drops HUD frames when full without ever stalling audio ingestion.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +11,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::config::TARGET_SAMPLE_RATE_HZ;
 
-/// Number of frequency bands rendered by the 120 Hz Metal `OwO Pill` waveform visualizer.
+/// Number of frequency bands rendered by the 120 Hz Metal `OwO Pill` waveform visualizer:
+/// one per pill bar, matching the shader's two `float4` band uniforms.
 pub const HUD_BAND_COUNT: usize = 8;
 
 /// Center frequencies (Hz) of the 8 logarithmically spaced voice visualizer bands at 16 kHz.
@@ -22,13 +23,16 @@ const HUD_BAND_FREQS_HZ: [f32; HUD_BAND_COUNT] = [
     110.0, 190.0, 320.0, 560.0, 1_000.0, 1_700.0, 2_900.0, 4_800.0,
 ];
 
-/// Absolute noise gate (dBFS): broadband levels below this read as silence so the pill stays calm.
+/// Absolute noise gate (dBFS): broadband levels at or below this read as silence so the pill
+/// stays calm; sits just above the ~-60 dBFS room noise the meter tests feed in.
 const METER_NOISE_GATE_DBFS: f32 = -58.0;
 
-/// Dynamic range (dB) under the adaptive reference that maps onto `0.0..=1.0` loudness.
+/// Dynamic range (dB) under the adaptive reference that maps onto `0.0..=1.0` loudness; the
+/// floor it sets never drops under [`METER_NOISE_GATE_DBFS`].
 const METER_DISPLAY_RANGE_DB: f32 = 30.0;
 
-/// Most AGC gain: a voice at or above this level always reaches full scale.
+/// Most AGC gain: the reference's lowest value and its start/reset value, so with the AGC
+/// released a voice at or above -36 dBFS reaches full scale.
 const AGC_REFERENCE_MIN_DBFS: f32 = -36.0;
 
 /// Least AGC gain: the reference never climbs past this, however loud the input.
@@ -37,19 +41,25 @@ const AGC_REFERENCE_MAX_DBFS: f32 = -6.0;
 /// AGC release rate: after a loud burst the reference falls this many dB per second of audio.
 const AGC_RELEASE_DB_PER_SEC: f32 = 12.0;
 
-/// Fast attack smoothing factor so pill bars react instantaneously (< 1 display frame) to plosives.
+/// Envelope weight on a rising value: 65% of a rise shows in one meter frame, so bars jump
+/// with plosives.
 const METER_ATTACK_ALPHA: f32 = 0.65;
 
-/// Smooth release decay factor so pill bars settle gracefully at 120 Hz without jitter.
+/// Envelope weight on a falling value: bars close 22% of the gap per meter frame, so they
+/// settle without jitter.
 const METER_RELEASE_ALPHA: f32 = 0.22;
 
 #[link(name = "Accelerate", kind = "framework")]
 unsafe extern "C" {
+    /// Accelerate: writes the RMS of `count` samples read at `stride` into `*output`.
     fn vDSP_rmsqv(input: *const f32, stride: isize, output: *mut f32, count: usize);
+    /// Accelerate: writes the largest absolute value of `count` samples read at `stride` into
+    /// `*output`.
     fn vDSP_maxmgv(input: *const f32, stride: isize, output: *mut f32, count: usize);
 }
 
-/// Safe Rust reference RMS magnitude calculation (oracle for [`rms_vdsp`]).
+/// Safe Rust reference RMS magnitude calculation (oracle for [`rms_vdsp`]); empty input
+/// returns `0.0`.
 pub fn rms_safe(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -58,7 +68,8 @@ pub fn rms_safe(samples: &[f32]) -> f32 {
     (sum_sq / (samples.len() as f32)).sqrt()
 }
 
-/// Apple Accelerate `vDSP_rmsqv` fast path for RMS magnitude calculation.
+/// Apple Accelerate `vDSP_rmsqv` fast path for RMS magnitude calculation; empty input returns
+/// `0.0` without calling into Accelerate.
 pub fn rms_vdsp(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -72,12 +83,14 @@ pub fn rms_vdsp(samples: &[f32]) -> f32 {
     out
 }
 
-/// Safe Rust reference peak absolute magnitude calculation (oracle for [`peak_magnitude_vdsp`]).
+/// Safe Rust reference peak absolute magnitude calculation (oracle for [`peak_magnitude_vdsp`]);
+/// empty input returns `0.0`.
 pub fn peak_magnitude_safe(samples: &[f32]) -> f32 {
     samples.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()))
 }
 
-/// Apple Accelerate `vDSP_maxmgv` fast path for peak absolute magnitude calculation.
+/// Apple Accelerate `vDSP_maxmgv` fast path for peak absolute magnitude calculation; empty
+/// input returns `0.0` without calling into Accelerate.
 pub fn peak_magnitude_vdsp(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -94,31 +107,40 @@ pub fn peak_magnitude_vdsp(samples: &[f32]) -> f32 {
 /// Single timestamped HUD meter snapshot consumed by the 120 Hz Metal `OwO Pill`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeterFrame {
-    /// Monotonic Mach `mHostTime` associated with this meter frame.
+    /// Mach `mHostTime` the caller stamped on this frame (the pipeline passes the end of the
+    /// analyzed samples).
     pub host_time: u64,
     /// Smoothed AGC-normalized loudness in `0.0..=1.0` (`0.0` = gated silence, `1.0` = at the
     /// adaptive reference), so quiet and loud voices both drive the pill near full scale.
     pub rms: f32,
-    /// Instantaneous peak absolute amplitude in `0.0..=1.0`.
+    /// Unsmoothed peak absolute amplitude of the analyzed samples, clamped to `0.0..=1.0`
+    /// (non-finite reads `0.0`).
     pub peak: f32,
     /// Smoothed 8-band levels in `0.0..=1.0` spanning 110 Hz .. 4.8 kHz: the loudness scaled by
     /// each band's (square-rooted) share of the loudest band.
     pub bands: [f32; HUD_BAND_COUNT],
-    /// Latest VAD speech flag synchronized with this audio window.
+    /// VAD speech flag the caller passed for this audio window, copied through unchanged.
     pub is_speech: bool,
 }
 
 /// Zero-allocation stateful HUD meter analyzer computing smoothed AGC loudness, peak, and 8-band levels.
 #[derive(Debug, Clone)]
 pub struct MeterAnalyzer {
+    /// Goertzel `2 cos(w)` coefficient per [`HUD_BAND_FREQS_HZ`] entry at 16 kHz, computed once
+    /// in [`Self::new`] so analysis runs no trig.
     band_coeffs: [f32; HUD_BAND_COUNT],
+    /// AGC reference level (dBFS) that maps to full scale, kept within
+    /// [`AGC_REFERENCE_MIN_DBFS`]`..=`[`AGC_REFERENCE_MAX_DBFS`].
     agc_reference_dbfs: f32,
+    /// Smoothed loudness last published as [`MeterFrame::rms`].
     smoothed_rms: f32,
+    /// Smoothed band levels last published as [`MeterFrame::bands`].
     smoothed_bands: [f32; HUD_BAND_COUNT],
 }
 
 impl MeterAnalyzer {
-    /// Creates a new HUD meter analyzer tuned for 16 kHz mono PCM frames.
+    /// Creates a new HUD meter analyzer tuned for 16 kHz mono PCM frames, with zeroed envelopes
+    /// and the AGC at full sensitivity.
     pub fn new() -> Self {
         let sr = TARGET_SAMPLE_RATE_HZ as f32;
         let mut band_coeffs = [0.0_f32; HUD_BAND_COUNT];
@@ -136,7 +158,9 @@ impl MeterAnalyzer {
     /// Analyzes a 16 kHz mono frame using `vDSP_rmsqv` + `vDSP_maxmgv` + 8-band Goertzel envelopes.
     ///
     /// Broadband RMS sets the loudness through the AGC, so no frequency range is weighted down;
-    /// the Goertzel bands only shape how that loudness spreads across the bars.
+    /// the Goertzel bands only shape how that loudness spreads across the bars. Advances the AGC
+    /// release clock by `samples.len()` at 16 kHz and updates the smoothed envelopes. Empty
+    /// `samples` read as silence: every target is `0.0`, so the envelopes decay.
     pub fn analyze(&mut self, samples: &[f32], host_time: u64, is_speech: bool) -> MeterFrame {
         let elapsed_sec = samples.len() as f32 / TARGET_SAMPLE_RATE_HZ as f32;
         self.analyze_with_clock(samples, host_time, is_speech, elapsed_sec)
@@ -153,6 +177,8 @@ impl MeterAnalyzer {
         self.analyze_with_clock(samples, host_time, is_speech, 0.0)
     }
 
+    /// Shared body of [`Self::analyze`] and [`Self::analyze_partial`]: steps the AGC by
+    /// `elapsed_sec` of audio, then smooths loudness and band levels toward this frame's targets.
     fn analyze_with_clock(
         &mut self,
         samples: &[f32],
@@ -208,7 +234,8 @@ impl Default for MeterAnalyzer {
     }
 }
 
-/// Linear RMS amplitude to dBFS; zero and non-finite input map to `-inf` (below any gate).
+/// Linear RMS amplitude to dBFS; zero, negative and non-finite input map to `-inf` (below any
+/// gate).
 #[inline]
 fn amplitude_to_dbfs(amplitude: f32) -> f32 {
     if amplitude.is_finite() && amplitude > 0.0 {
@@ -229,14 +256,16 @@ fn agc_reference_step(reference_dbfs: f32, level_dbfs: f32, elapsed_sec: f32) ->
 }
 
 /// Maps a broadband level linearly in dB onto `0.0..=1.0` between the noise floor and the AGC
-/// reference. The floor never drops under [`METER_NOISE_GATE_DBFS`], so silence reads exactly `0.0`.
+/// reference, clamped to `0.0..=1.0`. The floor sits [`METER_DISPLAY_RANGE_DB`] under the
+/// reference but never under [`METER_NOISE_GATE_DBFS`], so silence reads exactly `0.0`.
 #[inline]
 fn level_to_amplitude(level_dbfs: f32, reference_dbfs: f32) -> f32 {
     let floor_dbfs = (reference_dbfs - METER_DISPLAY_RANGE_DB).max(METER_NOISE_GATE_DBFS);
     clamp_unit((level_dbfs - floor_dbfs) / (reference_dbfs - floor_dbfs))
 }
 
-/// Goertzel magnitude of `samples` at the bin whose `2 cos(w)` coefficient is `coeff`.
+/// Goertzel amplitude estimate (bin magnitude scaled by `2 / len`) of `samples` at the bin whose
+/// `2 cos(w)` coefficient is `coeff`. `samples` must be non-empty: empty input yields NaN.
 #[inline]
 fn goertzel_magnitude(samples: &[f32], coeff: f32) -> f32 {
     let (s1, s2) = samples
@@ -248,6 +277,7 @@ fn goertzel_magnitude(samples: &[f32], coeff: f32) -> f32 {
     power.sqrt() * 2.0 / samples.len() as f32
 }
 
+/// Clamps `value` to `0.0..=1.0`; NaN and infinities read `0.0`.
 #[inline]
 fn clamp_unit(value: f32) -> f32 {
     if value.is_finite() {
@@ -257,6 +287,8 @@ fn clamp_unit(value: f32) -> f32 {
     }
 }
 
+/// One-pole envelope step from `prev` toward `next`: [`METER_ATTACK_ALPHA`] when rising,
+/// [`METER_RELEASE_ALPHA`] when falling; the result is clamped to `0.0..=1.0`.
 #[inline]
 fn smooth_envelope(prev: f32, next: f32) -> f32 {
     let alpha = if next >= prev {
@@ -270,7 +302,9 @@ fn smooth_envelope(prev: f32, next: f32) -> f32 {
 /// Lock-free telemetry counters for the 120 Hz HUD meter ring.
 #[derive(Debug, Default)]
 pub struct MeterStats {
+    /// Frames [`MeterProducer::publish`] enqueued.
     published_frames: AtomicU64,
+    /// Frames [`MeterProducer::publish`] dropped because the ring was full.
     dropped_frames: AtomicU64,
 }
 
@@ -280,7 +314,8 @@ impl MeterStats {
         self.published_frames.load(Ordering::Relaxed)
     }
 
-    /// Total HUD frames dropped because the UI consumer was detached or idle.
+    /// Total HUD frames dropped because the ring was full (the UI consumer was detached or
+    /// fell behind).
     pub fn dropped_frames(&self) -> u64 {
         self.dropped_frames.load(Ordering::Relaxed)
     }
@@ -288,7 +323,9 @@ impl MeterStats {
 
 /// Wait-free SPSC producer owned by the DSP worker thread.
 pub struct MeterProducer {
+    /// Write half of the SPSC frame ring.
     tx: Producer<MeterFrame>,
+    /// Counters shared with the paired [`MeterConsumer`].
     stats: Arc<MeterStats>,
 }
 
@@ -315,18 +352,21 @@ impl MeterProducer {
 
 /// Wait-free SPSC consumer owned by the 120 Hz `CAMetalDisplayLink` UI thread.
 pub struct MeterConsumer {
+    /// Read half of the SPSC frame ring.
     rx: Consumer<MeterFrame>,
+    /// Counters shared with the paired [`MeterProducer`].
     stats: Arc<MeterStats>,
 }
 
 impl MeterConsumer {
-    /// Pops the next chronological [`MeterFrame`], if available.
+    /// Pops the oldest queued [`MeterFrame`], or `None` when the ring is empty.
     pub fn pop(&mut self) -> Option<MeterFrame> {
         self.rx.pop().ok()
     }
 
     /// Drains all queued frames and returns only the most recent [`MeterFrame`]
-    /// so the 120 Hz Metal renderer always draws current audio state with zero backlog.
+    /// so the 120 Hz Metal renderer always draws current audio state with zero backlog; `None`
+    /// when the ring is empty.
     pub fn drain_latest(&mut self) -> Option<MeterFrame> {
         let mut latest = None;
         while let Ok(frame) = self.rx.pop() {
@@ -345,7 +385,8 @@ impl MeterConsumer {
 pub struct MeterRing;
 
 impl MeterRing {
-    /// Allocates a pre-sized SPSC meter ring holding `capacity_frames` HUD snapshots.
+    /// Allocates a pre-sized SPSC meter ring holding `capacity_frames` HUD snapshots; both
+    /// halves share one [`MeterStats`].
     pub fn channel(capacity_frames: usize) -> (MeterProducer, MeterConsumer) {
         let (tx, rx) = RingBuffer::<MeterFrame>::new(capacity_frames);
         let stats = Arc::new(MeterStats::default());
@@ -363,6 +404,7 @@ impl MeterRing {
 mod tests {
     use super::*;
 
+    /// Advances the xorshift64 `state` and maps its top 24 bits to a uniform `f32` in `-1.0..1.0`.
     fn xorshift64(state: &mut u64) -> f32 {
         let mut x = *state;
         x ^= x << 13;
@@ -377,7 +419,6 @@ mod tests {
         const TOL: f32 = 2e-5;
         let mut seed = 0xCAFE_BABE_1122_3344_u64;
 
-        // Empty + tail lengths 0..=64 + larger buffers + unaligned offsets.
         for len in 0..=64 {
             let buf: Vec<f32> = (0..len).map(|_| xorshift64(&mut seed)).collect();
             assert!((rms_safe(&buf) - rms_vdsp(&buf)).abs() <= TOL);
@@ -391,7 +432,6 @@ mod tests {
             assert!((peak_magnitude_safe(slice) - peak_magnitude_vdsp(slice)).abs() <= TOL);
         }
 
-        // Boundary values: all zeros, negative peak dominance, uniform +1.0.
         let neg_peak = [0.1_f32, -0.95, 0.3, -0.2];
         assert!((peak_magnitude_vdsp(&neg_peak) - 0.95).abs() <= 1e-6);
         assert!((rms_vdsp(&[1.0_f32; 256]) - 1.0).abs() <= 1e-6);
@@ -412,7 +452,6 @@ mod tests {
             is_speech: true,
         };
 
-        // Push 1000 frames without consuming: first 8 enqueue, remaining 992 drop wait-free.
         let mut accepted = 0_usize;
         for i in 0..1_000_u64 {
             let mut f = dummy;
@@ -425,7 +464,6 @@ mod tests {
         assert_eq!(stats.published_frames(), 8);
         assert_eq!(stats.dropped_frames(), 992);
 
-        // Once UI wakes up and calls `drain_latest`, it recovers immediately with newest buffered frame.
         let latest = rx.drain_latest();
         assert_eq!(latest.map(|f| f.host_time), Some(7));
 
@@ -450,6 +488,8 @@ mod tests {
         raw.iter().map(|s| s * gain).collect()
     }
 
+    /// Feeds `frames` consecutive [`voiced_frame`]s (after one empty frame that seeds the
+    /// result) through `analyzer` and returns the last [`MeterFrame`].
     fn run_frames(analyzer: &mut MeterAnalyzer, f0_hz: f32, rms: f32, frames: usize) -> MeterFrame {
         let mut last = analyzer.analyze(&[], 0, false);
         for idx in 0..frames {
@@ -458,6 +498,7 @@ mod tests {
         last
     }
 
+    /// Highest band level in `frame`.
     fn max_band(frame: &MeterFrame) -> f32 {
         frame.bands.iter().fold(0.0_f32, |acc, &b| acc.max(b))
     }
@@ -521,10 +562,10 @@ mod tests {
         );
     }
 
+    /// `pipeline.rs` re-analyzes sub-frame samples once their full VAD frame completes, so
+    /// partial previews must not count elapsed time twice.
     #[test]
     fn partial_chunks_do_not_advance_the_agc_release_clock() {
-        // pipeline.rs re-analyzes sub-frame samples once their full VAD frame completes,
-        // so partial previews must not count elapsed time twice.
         let mut analyzer = MeterAnalyzer::new();
         run_frames(&mut analyzer, 100.0, 0.3, 5);
         let loud_ref = analyzer.agc_reference_dbfs;
@@ -566,7 +607,6 @@ mod tests {
         let f_low = analyzer.analyze(&low_tone, 1, true);
         assert!(f_low.rms > 0.15);
         assert!(f_low.peak > 0.45);
-        // Band 1 (190 Hz) must dominate band 7 (4800 Hz).
         assert!(f_low.bands[1] > f_low.bands[7] * 3.0);
 
         analyzer.reset();
@@ -574,7 +614,6 @@ mod tests {
             .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 2_900.0 * (i as f32) / 16_000.0).sin())
             .collect();
         let f_high = analyzer.analyze(&high_tone, 2, true);
-        // Band 6 (2900 Hz) must dominate band 0 (110 Hz).
         assert!(f_high.bands[6] > f_high.bands[0] * 3.0);
 
         let silent = [0.0_f32; 256];
