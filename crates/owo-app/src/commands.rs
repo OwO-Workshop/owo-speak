@@ -91,7 +91,7 @@ pub struct AppPaths {
     pub control_socket_path: PathBuf,
     /// Application support root directory (`~/Library/Application Support/owo-speak`).
     pub app_support_dir: PathBuf,
-    /// Optional local models cache directory for `doctor` SHA-256 verification.
+    /// Sandbox-readable models dir inside the `owo-core.xpc` container (`owo-fetch` default).
     pub models_dir: PathBuf,
 }
 
@@ -103,7 +103,10 @@ impl AppPaths {
         let vocab_dir = default_vocab_config_dir()?;
         let config_path = vocab_dir.parent().unwrap_or(&vocab_dir).join("speak.toml");
         let control_socket_path = default_control_socket_path()?;
-        let models_dir = app_support_dir.join("models");
+        let models_dir = owo_core_xpc::default_models_dir().ok_or_else(|| AppError::Config {
+            context: "models dir",
+            message: "HOME and OWO_SPEAK_MODELS_DIR are both unset".to_owned(),
+        })?;
         Ok(Self {
             store_dir,
             vocab_dir,
@@ -1770,6 +1773,18 @@ where
 
     // 10. Installed model SHA-256 verification.
     checks.push(inspect_installed_models(&env.paths.models_dir));
+    let legacy_models_dir = env.paths.app_support_dir.join("models");
+    if legacy_models_dir != env.paths.models_dir && legacy_models_dir.is_dir() {
+        checks.push(DoctorCheck {
+            name: "legacy_models_dir".to_owned(),
+            status: "warn".to_owned(),
+            detail: format!(
+                "models in {} are ignored (sandboxed owo-core.xpc cannot read them); move them into {}",
+                legacy_models_dir.display(),
+                env.paths.models_dir.display()
+            ),
+        });
+    }
 
     // 11. Active ASR & Cleanup backend visibility (fail loud on validation/load errors).
     let asr_probe = crate::live_app::probe_live_asr_backend(
@@ -1929,7 +1944,10 @@ fn inspect_installed_models(models_dir: &Path) -> DoctorCheck {
         return DoctorCheck {
             name: "model_digests".to_owned(),
             status: "info".to_owned(),
-            detail: "no local models cached yet (install via isolated `owo-fetch`)".to_owned(),
+            detail: format!(
+                "no local models in {} (install via isolated `owo-fetch`)",
+                models_dir.display()
+            ),
         };
     }
     let mut verified = 0_usize;

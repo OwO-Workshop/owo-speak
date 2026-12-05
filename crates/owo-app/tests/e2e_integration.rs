@@ -462,6 +462,30 @@ fn e2e_eval_zero_tolerance_s1_s2_s3_ci_gate_passes_100_percent() -> TestResult {
 }
 
 #[test]
+fn e2e_doctor_warns_when_models_sit_in_the_legacy_unsandboxed_dir() -> TestResult {
+    let root = fresh_test_root("doctor-legacy-models")?;
+    let (env, _clipboard) = test_env(&root);
+    fs::create_dir_all(env.paths.app_support_dir.join("models").join("qwen3-0.6b"))?;
+
+    let report = build_doctor_report(&env, None)?;
+    let legacy = report
+        .checks
+        .iter()
+        .find(|c| c.name == "legacy_models_dir")
+        .ok_or("doctor should flag models left in the legacy dir")?;
+    assert_eq!(legacy.status, "warn");
+    assert!(
+        legacy
+            .detail
+            .contains(&env.paths.models_dir.display().to_string()),
+        "warning should name the sandbox-readable target dir: {}",
+        legacy.detail
+    );
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
 fn e2e_doctor_models_meeting_lifecycle_and_ui_host_smoke() -> TestResult {
     let root = fresh_test_root("misc")?;
     let (mut env, _clipboard) = test_env(&root);

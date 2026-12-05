@@ -21,8 +21,9 @@ pub mod xpc_ffi;
 pub use engine::{CoreEngine, CoreTransport, InProcessCoreTransport, XpcCoreClient};
 pub use error::{XpcCoreError, XpcCoreResult};
 pub use live_backend::{
-    LiveCleanupBackend, LiveCleanupResolution, discover_qwen3_model_dir, is_valid_qwen3_bundle_dir,
-    open_live_cleanup_backend, resolve_live_cleanup_backend,
+    LiveCleanupBackend, LiveCleanupResolution, default_models_dir, discover_qwen3_model_dir,
+    is_valid_qwen3_bundle_dir, open_live_cleanup_backend, resolve_live_cleanup_backend,
+    xpc_models_dir,
 };
 pub use protocol::{
     CoreRequest, CoreResponse, DictationReply, MAX_INLINE_PCM_SAMPLES, MAX_XPC_FRAME_BYTES,
