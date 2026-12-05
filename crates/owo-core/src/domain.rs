@@ -319,7 +319,7 @@ impl Default for ModelSelection {
         Self {
             asr_model_id: "parakeet-tdt-0.6b-v2".to_owned(),
             spotter_model_id: "parakeet-ctc-110m".to_owned(),
-            cleanup_model_id: "qwen3-0.6b-q4-k-m".to_owned(),
+            cleanup_model_id: "qwen3-1.7b".to_owned(),
             lora_adapter_path: None,
         }
     }

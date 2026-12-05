@@ -1501,6 +1501,19 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     let json_empty = dispatch_command(parse_args(["doctor", "--json"])?, &mut env)?;
     let parsed_empty: serde_json::Value = serde_json::from_str(&json_empty)?;
     assert_eq!(parsed_empty["backends"]["asr"], "apple-on-device-speech");
+    for name in ["asr_backend", "cleanup_backend"] {
+        let check = parsed_empty["checks"]
+            .as_array()
+            .and_then(|checks| checks.iter().find(|c| c["name"] == name))
+            .ok_or("doctor should report every backend")?;
+        assert_eq!(check["status"], "warn", "fallback must be loud: {check}");
+        assert!(
+            check["detail"]
+                .as_str()
+                .is_some_and(|d| d.starts_with("FALLBACK")),
+            "{check}"
+        );
+    }
     assert!(
         parsed_empty["backends"]["asr_fallback_reason"]
             .as_str()
@@ -1545,6 +1558,27 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     assert!(
         status_line.contains("Cleanup: qwen3-metal + LoRA"),
         "{status_line}"
+    );
+    assert!(!status_line.contains("FALLBACK"), "{status_line}");
+
+    // Running on fallbacks is loud in the menu bar status line.
+    let _ = coord.on_worker_event(
+        WorkerEvent::BackendsUpdated {
+            status: RuntimeBackendStatus {
+                asr_flavor: LiveAsrFlavor::AppleOnDeviceSpeech,
+                cleanup_backend: "deterministic".to_owned(),
+                lora_adapter: None,
+                asr_fallback_reason: Some("no CoreML Parakeet".to_owned()),
+                cleanup_fallback_reason: Some("no valid Qwen3 MLX bundle".to_owned()),
+            },
+        },
+        2_000_000,
+    );
+    let fallback_line = coord.feed_model().status_line();
+    assert!(
+        fallback_line.contains("ASR: apple-on-device-speech (FALLBACK)")
+            && fallback_line.contains("Cleanup: deterministic (FALLBACK)"),
+        "{fallback_line}"
     );
 
     // 6. CLI `dictate --fixture` honors SpeakConfig.dictation.cleanup_level & [style] presets.

@@ -264,10 +264,18 @@ impl Qwen3Config {
                 context: "read config.json",
                 source,
             })?;
-        serde_json::from_slice(&bytes).map_err(|err| MetalEngineError::InvalidConfig {
+        let parse_err = |err: serde_json::Error| MetalEngineError::InvalidConfig {
             field: "config.json",
             reason: format!("JSON parse failed: {err}"),
-        })
+        };
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(parse_err)?;
+        // mlx-lm writes both `quantization` and its alias `quantization_config`; keep the former.
+        if let Some(obj) = value.as_object_mut()
+            && obj.contains_key("quantization")
+        {
+            obj.remove("quantization_config");
+        }
+        serde_json::from_value(value).map_err(parse_err)
     }
 
     /// Output dimension of `q_proj` (`num_attention_heads * head_dim`; `2048 = 2*H` on Qwen3-0.6B).
@@ -646,15 +654,66 @@ impl MmapOwner {
         })
     }
 
-    /// Maps `file` Copy-on-Write (`MAP_PRIVATE`), converts only the validated `BF16` tensor byte
-    /// spans in place to IEEE-754 `F16` (preserving exact tensor offsets and keeping untouched
-    /// weight pages clean file-backed zero-copy), then restores `PROT_READ` immutability.
-    fn map_private_cow_bf16_to_f16(
-        file: &File,
-        file_len: usize,
-        spans: &[Bf16Span],
-    ) -> MetalResult<Self> {
-        Self::map_private_cow_transform(file, file_len, spans, &[])
+    /// Maps a `safetensors` file like [`Self::map_readonly`]; when its header leaves the tensor
+    /// payload off 4-byte alignment (upstream `mlx-community/Qwen3-1.7B-4bit`), copies it into
+    /// anonymous memory with the JSON header space-padded so the payload starts 16-byte aligned.
+    // shortcut: the realigned copy is anonymous memory, so standby `MADV_DONTNEED` cannot drop it
+    // like clean file pages; ship pre-aligned weights if standby RAM for 1.7B matters.
+    fn map_safetensors_payload_aligned(file: &File, file_len: usize) -> MetalResult<Self> {
+        let readonly = Self::map_readonly(file, file_len)?;
+        let data_base = parse_safetensors_data_offset(readonly.as_file_bytes())?;
+        if data_base.is_multiple_of(4) {
+            return Ok(readonly);
+        }
+        let pad = 16 - data_base % 16;
+        let new_len = file_len
+            .checked_add(pad)
+            .ok_or(MetalEngineError::ArithmeticOverflow {
+                context: "realigned safetensors length",
+            })?;
+        let padded_header_len = u64::try_from(data_base - 8 + pad).map_err(|_| {
+            MetalEngineError::ArithmeticOverflow {
+                context: "realigned safetensors header length",
+            }
+        })?;
+        let aligned_len = align_up_to_apple_page(new_len)?;
+        // SAFETY: anonymous private mapping (`fd = -1`) of a non-zero 16 KB page multiple; the
+        // kernel picks a page-aligned address.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                aligned_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(MetalEngineError::Io {
+                context: "mmap(MAP_ANON) for realigned safetensors",
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        let ptr =
+            NonNull::new(raw.cast::<u8>()).ok_or(MetalEngineError::BufferAllocationFailed {
+                context: "mmap MAP_ANON returned null",
+                bytes: aligned_len,
+            })?;
+        let owner = Self {
+            ptr,
+            aligned_len,
+            file_len: new_len,
+        };
+        let src = readonly.as_file_bytes();
+        // SAFETY: `owner` exclusively owns this writable anonymous region `[0..new_len]` and no
+        // `MTLBuffer` or other reference to it exists yet.
+        let dst = unsafe { std::slice::from_raw_parts_mut(owner.ptr.as_ptr(), new_len) };
+        dst[..8].copy_from_slice(&padded_header_len.to_le_bytes());
+        dst[8..data_base].copy_from_slice(&src[8..data_base]);
+        dst[data_base..data_base + pad].fill(b' ');
+        dst[data_base + pad..].copy_from_slice(&src[data_base..]);
+        owner.into_cow_transformed(&[], &[])
     }
 
     /// Maps `file` Copy-on-Write (`MAP_PRIVATE`), converts validated `BF16` spans to `F16`,
@@ -666,44 +725,32 @@ impl MmapOwner {
         bf16_spans: &[Bf16Span],
         transpose_spans: &[TransposeF16Span],
     ) -> MetalResult<Self> {
-        let aligned_len = align_up_to_apple_page(file_len)?;
-        // SAFETY: `fd` is an open, valid regular file descriptor; `MAP_PRIVATE` guarantees disk
-        // files are never mutated; `aligned_len` is a non-zero 16 KB page multiple.
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                aligned_len,
+        Self::map_readonly(file, file_len)?.into_cow_transformed(bf16_spans, transpose_spans)
+    }
+
+    /// Makes this private mapping writable (Copy-on-Write for file-backed pages), converts
+    /// validated `BF16` spans to `F16`, transposes validated FP16 spans, then restores `PROT_READ`.
+    fn into_cow_transformed(
+        self,
+        bf16_spans: &[Bf16Span],
+        transpose_spans: &[TransposeF16Span],
+    ) -> MetalResult<Self> {
+        let owner = self;
+        // SAFETY: `owner.ptr` is 16 KB page-aligned and `owner.aligned_len` spans exactly this
+        // `MAP_PRIVATE` mapping, so writes stay private and never reach the file on disk.
+        let rc = unsafe {
+            libc::mprotect(
+                owner.ptr.as_ptr().cast::<c_void>(),
+                owner.aligned_len,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
             )
         };
-        if raw == libc::MAP_FAILED {
+        if rc != 0 {
             return Err(MetalEngineError::Io {
-                context: "mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE) for COW weight transform",
+                context: "mprotect(PROT_READ|PROT_WRITE) for COW weight transform",
                 source: std::io::Error::last_os_error(),
             });
         }
-        let ptr =
-            NonNull::new(raw.cast::<u8>()).ok_or(MetalEngineError::BufferAllocationFailed {
-                context: "mmap COW returned null",
-                bytes: aligned_len,
-            })?;
-        if !(ptr.as_ptr() as usize).is_multiple_of(APPLE_SILICON_PAGE_SIZE) {
-            // SAFETY: `raw` came directly from `mmap(..., aligned_len, ...)` above.
-            let _ = unsafe { libc::munmap(raw, aligned_len) };
-            return Err(MetalEngineError::BufferAllocationFailed {
-                context: "mmap COW not 16 KB page-aligned",
-                bytes: aligned_len,
-            });
-        }
-
-        let owner = Self {
-            ptr,
-            aligned_len,
-            file_len,
-        };
 
         // SAFETY: `owner` exclusively owns this writable `MAP_PRIVATE` region `[0..file_len]`
         // and no `MTLBuffer` or external reference exists yet.
@@ -813,7 +860,7 @@ impl MmapOwner {
     }
 
     /// Advises XNU via `madvise(MADV_DONTNEED)` that all 16 KB pages may be reclaimed cleanly
-    /// without swap (used during `RamState::Standby`).
+    /// without swap (used during `RamState::Standby`); a realigned anonymous copy is only hinted.
     pub fn advise_dontneed(&self) -> MetalResult<()> {
         // SAFETY: `self.ptr` is 16 KB page-aligned and `self.aligned_len` is an exact multiple of
         // 16 KB spanning exclusively this private read-only mapping, so `MADV_DONTNEED` cannot
@@ -838,7 +885,7 @@ impl MmapOwner {
 impl Drop for MmapOwner {
     fn drop(&mut self) {
         // SAFETY: `self.ptr` and `self.aligned_len` came directly from `libc::mmap` in
-        // `MmapOwner::map_readonly`. Callers (specifically `MappedWeightBuffer::drop`) guarantee
+        // `MmapOwner::map_readonly` or `map_safetensors_payload_aligned`. Callers (specifically `MappedWeightBuffer::drop`) guarantee
         // every referencing `MTLBuffer` and in-flight GPU command buffer has finished before
         // `MmapOwner` is dropped.
         let _ = unsafe { libc::munmap(self.ptr.as_ptr().cast::<c_void>(), self.aligned_len) };
@@ -1342,7 +1389,7 @@ impl LoadedQwen3Weights {
             usize::try_from(meta.len()).map_err(|_| MetalEngineError::ArithmeticOverflow {
                 context: "weight file length to usize",
             })?;
-        let mut mmap_owner = MmapOwner::map_readonly(&file, file_len)?;
+        let mut mmap_owner = MmapOwner::map_safetensors_payload_aligned(&file, file_len)?;
         let mut bf16_spans = Vec::new();
         let (embed_tokens, final_norm, layers) = {
             let bytes = mmap_owner.as_file_bytes();
@@ -1493,7 +1540,7 @@ impl LoadedQwen3Weights {
         };
 
         if !bf16_spans.is_empty() {
-            mmap_owner = MmapOwner::map_private_cow_bf16_to_f16(&file, file_len, &bf16_spans)?;
+            mmap_owner = mmap_owner.into_cow_transformed(&bf16_spans, &[])?;
         }
         let buffer = MappedWeightBuffer::from_mmap(device, in_flight, canonical, mmap_owner)?;
 
