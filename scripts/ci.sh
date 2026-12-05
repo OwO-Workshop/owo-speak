@@ -32,7 +32,7 @@ if [ -f "Cargo.toml" ]; then
   cargo fmt --all -- --check
 
   echo "==> Running cargo clippy"
-  cargo clippy --workspace --all-targets -- -D warnings
+  cargo clippy --workspace --all-targets -- -D warnings -D clippy::let_underscore_must_use
 
   echo "==> Running cargo test"
   cargo test --workspace --locked
@@ -61,7 +61,7 @@ if [ -f "crates/owo-fetch/Cargo.toml" ]; then
   cargo fmt --manifest-path crates/owo-fetch/Cargo.toml -- --check
 
   echo "==> Running cargo clippy (owo-fetch)"
-  cargo clippy --manifest-path crates/owo-fetch/Cargo.toml --all-targets -- -D warnings
+  cargo clippy --manifest-path crates/owo-fetch/Cargo.toml --all-targets -- -D warnings -D clippy::let_underscore_must_use
 
   echo "==> Running cargo test (owo-fetch)"
   cargo test --manifest-path crates/owo-fetch/Cargo.toml --locked
