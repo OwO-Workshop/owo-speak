@@ -17,10 +17,10 @@ objc2-core-audio = { workspace = true, features = ["objc2", "objc2-foundation"] 
 objc2-core-audio-types.workspace = true
 objc2-core-foundation.workspace = true
 objc2-foundation = { workspace = true, features = ["NSUUID", "NSValue"] }
-owo-asr = { path = "../owo-asr", version = "=0.1.0" }
-owo-audio = { path = "../owo-audio", version = "=0.1.0" }
+owo-asr = { path = "../owo-asr", version = "=0.2.0" }
+owo-audio = { path = "../owo-audio", version = "=0.2.0" }
 owo-core.workspace = true
-owo-store = { path = "../owo-store", version = "=0.1.0" }
+owo-store = { path = "../owo-store", version = "=0.2.0" }
 thiserror.workspace = true
 zeroize.workspace = true
 

@@ -16,14 +16,14 @@ path = "src/main.rs"
 
 [dependencies]
 libc.workspace = true
-owo-asr = { version = "=0.1.0", path = "../owo-asr" }
-owo-audio = { version = "=0.1.0", path = "../owo-audio" }
+owo-asr = { version = "=0.2.0", path = "../owo-asr" }
+owo-audio = { version = "=0.2.0", path = "../owo-audio" }
 owo-core.workspace = true
 owo-dictation.workspace = true
-owo-llm = { version = "=0.1.0", path = "../owo-llm" }
-owo-meeting = { version = "=0.1.0", path = "../owo-meeting" }
-owo-qwen3-metal = { version = "=0.1.0", path = "../owo-qwen3-metal" }
-owo-store = { version = "=0.1.0", path = "../owo-store" }
+owo-llm = { version = "=0.2.0", path = "../owo-llm" }
+owo-meeting = { version = "=0.2.0", path = "../owo-meeting" }
+owo-qwen3-metal = { version = "=0.2.0", path = "../owo-qwen3-metal" }
+owo-store = { version = "=0.2.0", path = "../owo-store" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
