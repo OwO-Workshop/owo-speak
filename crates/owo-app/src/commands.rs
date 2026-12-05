@@ -1796,11 +1796,7 @@ where
         (Some(bundle), None) => DoctorCheck {
             name: "asr_backend".to_owned(),
             status: "ok".to_owned(),
-            detail: format!(
-                "active={asr_label} (bundle={}, ctc_spotter={})",
-                bundle.display(),
-                asr_probe.has_ctc_spotter
-            ),
+            detail: format!("active={asr_label} (bundle={})", bundle.display()),
         },
         (_, Some(reason)) => {
             let is_not_installed =
@@ -2039,6 +2035,7 @@ fn render_models_guidance(subcommand: Option<&str>) -> String {
          Use the isolated, ephemeral, zero-TCC `owo-fetch` binary for model downloads or air-gapped imports:\n\
            owo-fetch --{sub}\n\
            owo-fetch --list\n\
+           owo-fetch --download parakeet-tdt-0.6b-v2\n\
            owo-fetch --download qwen3-0.6b\n\
            owo-fetch --import <local-archive-path> --id <model-id>\n"
     )

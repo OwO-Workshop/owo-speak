@@ -1,9 +1,40 @@
 # Declarative pinned model manifest for OwO Speak (`owo-fetch`).
 # Every model uses an OSI-permissive or CC-BY-4.0 license (zero non-OSI defaults).
-# Every pin is computed from the bytes published on release `models-v0.1.0`; never hand-type one.
-# Each bundle ships byte-identical upstream files plus the upstream LICENSE and a NOTICE.
+# Every pin is computed from the bytes published on its release (`models-v0.1.0` Qwen3,
+# `models-v0.2.0` Parakeet); never hand-type one.
+# Each bundle ships byte-identical upstream files plus its license texts and a NOTICE.
 
 schema_version = 1
+
+[[models]]
+id = "parakeet-tdt-0.6b-v2"
+display_name = "NVIDIA Parakeet TDT 0.6B v2 (CoreML ANE)"
+role = "asr"
+format = "mlmodelc"
+url = "https://github.com/OwO-Workshop/owo-speak/releases/download/models-v0.2.0/parakeet-tdt-0.6b-v2.mlmodelc.tar.gz"
+byte_size = 451019833
+sha256 = "1e2c4ab2118ca8d911ae8216c4e42ea930a127d2faf899e6702e473383dd5e19"
+extracted_byte_size = 464444074
+extracted_sha256 = "f4d00a272c06bfbbffbdf206f3956b21e691bd341b4dcbb0809389b711057db3"
+license_spdx = "CC-BY-4.0"
+license_url = "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2"
+attribution = "Parakeet TDT 0.6B v2 by NVIDIA Corporation (CC-BY-4.0); CoreML export by FluidInference (FluidAudio, Apache-2.0)."
+optional = false
+
+[[models]]
+id = "parakeet-tdt-0.6b-v3"
+display_name = "NVIDIA Parakeet TDT 0.6B v3 Multilingual (CoreML ANE)"
+role = "asr"
+format = "mlmodelc"
+url = "https://github.com/OwO-Workshop/owo-speak/releases/download/models-v0.2.0/parakeet-tdt-0.6b-v3.mlmodelc.tar.gz"
+byte_size = 466582995
+sha256 = "33cfaa962470dd2386a3b61781ecdf0476e53bf47695e23a25bbeca1ac4cebe7"
+extracted_byte_size = 483133930
+extracted_sha256 = "2d83dd1f2c35a49afc7784ede32a4e21a289a808df3977080bce1b4b64ec677a"
+license_spdx = "CC-BY-4.0"
+license_url = "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3"
+attribution = "Parakeet TDT 0.6B v3 by NVIDIA Corporation (CC-BY-4.0); CoreML export by FluidInference (FluidAudio, Apache-2.0)."
+optional = true
 
 [[models]]
 id = "qwen3-0.6b"
