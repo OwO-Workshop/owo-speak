@@ -23,22 +23,25 @@ use owo_store::{
 /// Per-process counter that keeps every [`ShortTestDir`] path unique across parallel tests.
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Short test directory under `CARGO_TARGET_TMPDIR` to stay comfortably within macOS's
-/// 104-byte Unix domain socket `sun_path` limit while never touching `/tmp`.
+/// Short test directory under the per-user temp dir, so socket paths stay inside macOS's
+/// 104-byte `sun_path` limit whatever the length of `CARGO_TARGET_DIR`.
 struct ShortTestDir {
     /// The `0700` directory; removed on drop.
     path: PathBuf,
 }
 
 impl ShortTestDir {
-    /// Creates a fresh `0700` directory `s-<tag>-<pid>-<n>` under `CARGO_TARGET_TMPDIR`,
-    /// replacing any leftover from an earlier run. Fails with the underlying I/O error.
+    /// Creates a fresh `0700` directory `owo-s-<tag>-<pid>-<n>` under `std::env::temp_dir()`,
+    /// replacing any leftover from an earlier run. Fails closed when that root is group- or
+    /// world-writable (such as `/tmp`), or with the underlying I/O error.
     fn new(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        fs::create_dir_all(&base)?;
+        let base = std::env::temp_dir();
+        if fs::metadata(&base)?.permissions().mode() & 0o022 != 0 {
+            return Err(format!("temp dir {} is group/world-writable", base.display()).into());
+        }
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let path = base.join(format!("s-{tag}-{pid}-{id}"));
+        let path = base.join(format!("owo-s-{tag}-{pid}-{id}"));
         if path.exists() {
             fs::remove_dir_all(&path)?;
         }

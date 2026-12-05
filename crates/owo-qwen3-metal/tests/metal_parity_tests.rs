@@ -1414,22 +1414,99 @@ fn test_pld_bit_exact_equivalence_gpu_kv_zeroing_and_ram_lifecycle() {
     fixture.cleanup();
 }
 
-/// `serialize_aligned_safetensors` pads the header so the payload starts 16-byte aligned. Runs
-/// only on a Metal machine, though it touches no GPU; despite the name, it rejects nothing.
+/// `serialize_aligned_safetensors` starts the payload 16-byte aligned, and a weights file whose
+/// payload starts with a 2-byte `pad` tensor, leaving every `U32` weight 2 bytes off 4-byte
+/// alignment, fails to load with `MisalignedTensor` instead of handing Metal a
+/// misaligned buffer offset.
 #[test]
 fn test_misaligned_safetensors_rejected_cleanly() {
     let Some(rt) = get_runtime_or_skip() else {
         return;
     };
-    let raw_bytes = vec![0_u8; 64];
-    let st_res = serialize_aligned_safetensors(&[("t", "U32", vec![16], raw_bytes)]);
-    assert!(st_res.is_ok());
-    let Ok(st_bytes) = st_res else { return };
+
+    let dir = create_private_test_dir("misaligned_reject");
+    let cfg_res = Qwen3Config::synthetic_for_tests(1, 128, 256, 4, 2, 64, 128, 64, QuantBits::Q4);
+    assert!(cfg_res.is_ok());
+    let Ok(cfg) = cfg_res else { return };
+    let max_ctx = 64_usize;
+    let fixture_res = SyntheticModelFixture::generate(
+        &dir,
+        cfg.clone(),
+        QuantBits::Q4,
+        QuantBits::Q4,
+        max_ctx,
+        None,
+        4242,
+    );
+    assert!(fixture_res.is_ok());
+    let Ok(fixture) = fixture_res else { return };
+
+    let orig_res = std::fs::read(fixture.model_root.join(&fixture.weights_rel));
+    assert!(orig_res.is_ok());
+    let Ok(orig_bytes) = orig_res else { return };
+    assert!(
+        matches!(safetensors::SafeTensors::read_metadata(&orig_bytes), Ok((n, _)) if (8 + n).is_multiple_of(16)),
+        "fixture payload not 16-aligned"
+    );
+    let padded_res = prepend_pad_tensor(&orig_bytes);
+    assert!(padded_res.is_ok(), "prepend pad tensor: {padded_res:?}");
+    let Ok(padded_bytes) = padded_res else { return };
+    let misaligned_rel = PathBuf::from("model_misaligned.safetensors");
+    assert!(std::fs::write(fixture.model_root.join(&misaligned_rel), &padded_bytes).is_ok());
+
+    let engine_cfg = Qwen3MetalConfig::synthetic(
+        fixture.model_root.clone(),
+        misaligned_rel,
+        cfg.clone(),
+        max_ctx,
+    );
+    let Ok(tok) = ByteFallbackTokenizer::new(cfg.vocab_size, vec![127]) else {
+        return;
+    };
+    let eng_res = Qwen3MetalEngine::load(Arc::clone(&rt), engine_cfg, Box::new(tok));
+    assert!(
+        matches!(
+            eng_res,
+            Err(MetalEngineError::MisalignedTensor {
+                required_align: 4,
+                ..
+            })
+        ),
+        "expected MisalignedTensor, got {eng_res:?}"
+    );
+
+    fixture.cleanup();
+}
+
+/// Rewrites `st_bytes` with a 2-byte `U8` tensor `pad` at payload offset 0, shifting every other
+/// tensor by 2 while keeping the payload start 16-byte aligned. Fails on a malformed header.
+fn prepend_pad_tensor(st_bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut len_arr = [0_u8; 8];
-    len_arr.copy_from_slice(&st_bytes[..8]);
-    let header_len = u64::from_le_bytes(len_arr) as usize;
-    assert_eq!((8 + header_len) % 16, 0);
-    let _ = rt;
+    len_arr.copy_from_slice(st_bytes.get(..8).ok_or("short file")?);
+    let data_base = 8 + usize::try_from(u64::from_le_bytes(len_arr))?;
+    let header_bytes = st_bytes.get(8..data_base).ok_or("short header")?;
+    let mut header: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(header_bytes)?;
+    for info in header.values_mut() {
+        if let Some(offsets) = info.get_mut("data_offsets").and_then(|o| o.as_array_mut()) {
+            for off in offsets.iter_mut() {
+                *off = (off.as_u64().ok_or("bad offset")? + 2).into();
+            }
+        }
+    }
+    header.insert(
+        "pad".to_owned(),
+        serde_json::json!({"dtype": "U8", "shape": [2], "data_offsets": [0, 2]}),
+    );
+    let mut new_header = serde_json::to_vec(&header)?;
+    while !(8 + new_header.len()).is_multiple_of(16) {
+        new_header.push(b' ');
+    }
+    let mut out = (new_header.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&new_header);
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&st_bytes[data_base..]);
+    Ok(out)
 }
 
 /// BF16 weights with a `quantization_config` alias load (converted in memory), give logits

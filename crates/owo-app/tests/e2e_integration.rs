@@ -9,7 +9,7 @@
 //! 5. `owo-speak doctor`, `snippets`, `models`, `meeting start/stop`, and `owo-ui` smoke test.
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -78,21 +78,24 @@ impl ClipboardCopier for MockClipboard {
     }
 }
 
-/// Creates a new empty directory named after `label`, the pid and `E2E_SEQ`.
+/// Creates a new empty `0700` directory named after `label`, the pid and `E2E_SEQ` under the
+/// per-user temp dir, so `c.sock` stays inside macOS's 104-byte `sun_path` limit whatever the
+/// length of `CARGO_TARGET_DIR`.
 ///
-/// Fails if the directory can't be created.
+/// Fails closed when the temp dir is group- or world-writable (such as `/tmp`), or if the
+/// directory can't be created.
 fn fresh_test_root(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    // Anchor under cargo's target root (2 levels above CARGO_TARGET_TMPDIR) so Unix domain
-    // socket paths stay well within macOS `sockaddr_un.sun_path` (104 bytes) and never use `/tmp`.
-    let tmpdir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let base = tmpdir
-        .parent()
-        .and_then(Path::parent)
-        .map(|p| p.join("t"))
-        .unwrap_or(tmpdir);
+    let base = std::env::temp_dir();
+    if fs::metadata(&base)?.mode() & 0o022 != 0 {
+        return Err(format!("temp dir {} is group/world-writable", base.display()).into());
+    }
     let seq = E2E_SEQ.fetch_add(1, Ordering::Relaxed);
-    let root = base.join(format!("{label}-{}-{seq}", std::process::id()));
+    let root = base.join(format!("owo-e2e-{label}-{}-{seq}", std::process::id()));
+    if root.exists() {
+        fs::remove_dir_all(&root)?;
+    }
     fs::create_dir_all(&root)?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
     Ok(root)
 }
 
