@@ -10,7 +10,9 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::code_format::format_code_mode;
 use crate::itn::{apply_spoken_punctuation, extends_spoken_number, normalize_itn_pre_llm};
-use crate::phonetic_rag::{RetrievedCandidate, apply_high_confidence_phonetic_substitutions};
+use crate::phonetic_rag::{
+    RetrievedCandidate, apply_high_confidence_phonetic_substitutions, levenshtein,
+};
 use crate::profiles::{AppProfile, apply_post_rules};
 use crate::prompt::strip_ansi_and_control_output;
 
@@ -618,22 +620,84 @@ pub fn verify_and_clean(
 
 /// Extracts inner `<cleaned>...</cleaned>` content (also handling prefill continuation `...</cleaned>`),
 /// returning `(leading_text_before_tag, extracted_body, envelope_closed)`.
+///
+/// Without an exact `</cleaned>`, one trailing near-miss or partial closing tag (`</cleanled>`,
+/// `</clea`) is stripped and counts as the close: the exact tag is the only decode stop sequence.
 fn extract_cleaned_envelope(text: &str) -> (&str, &str, bool) {
     let lower = text.to_ascii_lowercase();
-    if let Some(open_idx) = lower.find("<cleaned>") {
-        let before = text[..open_idx].trim();
-        let after_open = &text[open_idx + "<cleaned>".len()..];
-        let after_lower = &lower[open_idx + "<cleaned>".len()..];
-        return if let Some(close_idx) = after_lower.find("</cleaned>") {
-            (before, &after_open[..close_idx], true)
-        } else {
-            (before, after_open, false)
-        };
+    let open = lower.find("<cleaned>");
+    let (before, body_start) = open.map_or(("", 0), |open_idx| {
+        (text[..open_idx].trim(), open_idx + "<cleaned>".len())
+    });
+    let body = &text[body_start..];
+    if let Some(close_idx) = lower[body_start..].find("</cleaned>") {
+        return (before, &body[..close_idx], true);
     }
-    if let Some(close_idx) = lower.find("</cleaned>") {
-        return ("", &text[..close_idx], true);
+    match strip_trailing_near_miss_close_tag(body) {
+        Some(stripped) => (before, stripped, true),
+        None => (before, body, open.is_none()),
     }
-    ("", text, true)
+}
+
+/// Max edit distance from `cleaned` for a complete trailing closing tag to count as a near-miss.
+const MAX_CLOSE_TAG_EDIT_DISTANCE: usize = 2;
+
+/// Returns `body` without its trailing near-miss closing tag: a complete `</name>` whose name is a
+/// prefix of or within [`MAX_CLOSE_TAG_EDIT_DISTANCE`] of `cleaned`, or any cut-off `</letters`.
+fn strip_trailing_near_miss_close_tag(body: &str) -> Option<&str> {
+    let trimmed = body.trim_end();
+    let lt = trimmed.rfind("</")?;
+    let tail = &trimmed[lt + "</".len()..];
+    let (name, complete) = tail
+        .strip_suffix('>')
+        .map_or((tail.trim_start(), false), |inner| (inner.trim(), true));
+    let name = name.to_ascii_lowercase();
+    if !name.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let near_miss = !complete
+        || (!name.is_empty() && "cleaned".starts_with(name.as_str()))
+        || levenshtein(&name, "cleaned") <= MAX_CLOSE_TAG_EDIT_DISTANCE;
+    near_miss.then(|| &trimmed[..lt])
+}
+
+/// Returns each markup-like tag opener (`<name` or `</name`) in `text`: a `</`, or a `<` not glued
+/// to a preceding word character (so `Vec<String>` stays code), an optional `/`, an ASCII-letter name,
+/// then `>`, `/` or whitespace, and a `>` before the next `<` or newline.
+fn markup_tag_openers(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    text.match_indices('<')
+        .filter(|&(i, _)| {
+            bytes.get(i + 1) == Some(&b'/')
+                || !i
+                    .checked_sub(1)
+                    .and_then(|j| bytes.get(j))
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        })
+        .filter_map(|(i, _)| {
+            let rest = &text[i + 1..];
+            let name_start = if rest.starts_with('/') { 1 } else { 0 };
+            let name = &rest[name_start..];
+            if !name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) {
+                return None;
+            }
+            let name_len = name
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+                .count();
+            let after = &name[name_len..];
+            if !after
+                .bytes()
+                .next()
+                .is_some_and(|b| b == b'>' || b == b'/' || b.is_ascii_whitespace())
+            {
+                return None;
+            }
+            let end = after.find(['>', '<', '\n'])?;
+            (after.as_bytes().get(end) == Some(&b'>'))
+                .then(|| &text[i..i + 1 + name_start + name_len])
+        })
+        .collect()
 }
 
 fn check_layer1_preamble_refusal_and_fences(
@@ -1054,6 +1118,14 @@ fn check_layer4_novel_high_risk_entities(
             push_unique(violations, GuardViolation::NovelOverrideToken);
             break;
         }
+    }
+
+    // 4b. Any markup-like tag absent from the trusted sources (e.g. a leaked `</cleanled>`).
+    if markup_tag_openers(cand_lower)
+        .into_iter()
+        .any(|opener| !present_in_trusted(opener))
+    {
+        push_unique(violations, GuardViolation::NovelOverrideToken);
     }
 
     // 5. Quoted injection payloads lifted from untrusted surrounding/selected context.

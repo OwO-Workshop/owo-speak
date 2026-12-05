@@ -2088,3 +2088,112 @@ fn dynamic_recent_style_rag_injects_in_user_turn_and_keeps_static_system_prompt_
 
     Ok(())
 }
+
+#[test]
+fn guard_strips_near_miss_closing_tags_and_rejects_novel_markup_issue_126() {
+    let input = GuardInput {
+        raw_asr_sanitized: "lets ship the release tomorrow",
+        post_sentinel_asr: "lets ship the release tomorrow",
+        profile: AppProfile::Chat,
+        active_candidates: &[],
+        expected_sentinels: &[],
+        snippet_payloads: &[],
+        selected_text: None,
+        surrounding_context: None,
+        is_command_mode: false,
+    };
+    let expected = "Let's ship the release tomorrow.";
+
+    // Exact, misspelled and partial closing tags at the end are stripped, not pasted.
+    for tail in [
+        "</cleaned>",
+        "</cleanled>",
+        "</cleand>",
+        "</Cleaned>",
+        "</clean>",
+        "</clea",
+        "</cleanl",
+        "</ clea",
+        "</",
+        " </cleaned >",
+    ] {
+        let out = verify_and_clean(&input, &format!("{expected}{tail}"), GuardConfig::default());
+        assert_eq!(out.violations(), &[], "tail {tail:?}");
+        assert_eq!(out.as_str(), expected, "tail {tail:?}");
+    }
+    let enveloped = verify_and_clean(
+        &input,
+        &format!("<cleaned>{expected}</cleanled>"),
+        GuardConfig::default(),
+    );
+    assert_eq!(enveloped.violations(), &[]);
+    assert_eq!(enveloped.as_str(), expected);
+
+    // Any other markup-like tag absent from the source falls back to deterministic output.
+    for leaked in [
+        "Let's ship the </cleanled> release tomorrow.",
+        "Let's ship the release tomorrow.</cleanled>\nLet's ship.",
+        "<b>Let's</b> ship the release tomorrow.",
+        "Let's ship the release tomorrow.</output>",
+        "Let's ship the release tomorrow.<br/>",
+        "Let's ship the release tomorrow</cleanled> and more.",
+        "Let's ship the release tomorrow</output>!",
+    ] {
+        let out = verify_and_clean(&input, leaked, GuardConfig::default());
+        assert!(
+            out.violations()
+                .contains(&GuardViolation::NovelOverrideToken),
+            "{leaked:?} -> {:?}",
+            out.violations()
+        );
+        assert!(!out.as_str().contains('<'), "{leaked:?}");
+    }
+
+    let command_input = GuardInput {
+        raw_asr_sanitized: "the tests were passing today",
+        post_sentinel_asr: "the tests were passing today",
+        is_command_mode: true,
+        ..input
+    };
+    let glued = verify_and_clean(
+        &command_input,
+        "The tests were passing today</cleanled>.",
+        GuardConfig::default(),
+    );
+    assert!(
+        glued
+            .violations()
+            .contains(&GuardViolation::NovelOverrideToken)
+    );
+
+    // Comparisons and generics are not markup.
+    let code_input = GuardInput {
+        raw_asr_sanitized: "if a < b return vec string",
+        post_sentinel_asr: "if a < b return vec string",
+        ..input
+    };
+    let code = verify_and_clean(
+        &code_input,
+        "If a < b, return Vec<String>.",
+        GuardConfig::default(),
+    );
+    assert!(
+        !code
+            .violations()
+            .contains(&GuardViolation::NovelOverrideToken)
+    );
+
+    // A tag the user actually dictated is grounded and kept.
+    let html_input = GuardInput {
+        raw_asr_sanitized: "wrap it in a <div> tag",
+        post_sentinel_asr: "wrap it in a <div> tag",
+        ..input
+    };
+    let html = verify_and_clean(
+        &html_input,
+        "Wrap it in a <div> tag.",
+        GuardConfig::default(),
+    );
+    assert_eq!(html.violations(), &[]);
+    assert_eq!(html.as_str(), "Wrap it in a <div> tag.");
+}
