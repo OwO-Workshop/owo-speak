@@ -122,6 +122,12 @@ pub fn format_code_mode_with_commands(
         .join("\n")
 }
 
+/// Formats one line token by token, trying at each token, in this order: a casing directive
+/// (`camel case foo bar` -> `fooBar`), a CLI flag (`dash dash workspace` -> `--workspace`), a
+/// spoken path (`dot slash src slash main dot rs` -> `./src/main.rs`), a slash command (`slash
+/// plan` -> `/plan`), an `@filename` mention grounded in `repo_filenames` (`IdeCode` and
+/// `AgentPrompt` only), and last acronym casing (`api` -> `API`). `«SNIP_N»` sentinels pass
+/// through. Returns the tokens joined by single spaces; a blank line becomes empty.
 fn format_code_line(
     line: &str,
     profile: AppProfile,
@@ -144,40 +150,30 @@ fn format_code_line(
             continue;
         }
 
-        // 1. Explicit spoken casing directives: `camel case`, `snake case`, `pascal case`,
-        //    `kebab case`, `screaming snake case`.
         if let Some((ident, consumed)) = try_parse_casing_directive(&tokens[i..]) {
             out.push(ident);
             i += consumed;
             continue;
         }
 
-        // 2. Spoken CLI flags: `dash dash workspace` -> `--workspace`, `flag verbose` -> `--verbose`,
-        //    `dash p` -> `-p`.
         if let Some((flag, consumed)) = try_parse_cli_flag(&tokens[i..]) {
             out.push(flag);
             i += consumed;
             continue;
         }
 
-        // 3. Spoken paths: `dot slash src slash main dot rs` -> `./src/main.rs`,
-        //    `tilde slash dot config` -> `~/.config`.
         if let Some((path, consumed)) = try_parse_spoken_path(&tokens[i..]) {
             out.push(path);
             i += consumed;
             continue;
         }
 
-        // 4. Spoken slash commands: `slash plan` -> `/plan`, `slash compact` -> `/compact`,
-        //    `slash goal` -> `/goal`, plus repo-discovered `.claude/commands/*.md` skills.
         if let Some((cmd, consumed)) = try_parse_slash_command(&tokens[i..], repo_slash_commands) {
             out.push(cmd);
             i += consumed;
             continue;
         }
 
-        // 5. `@filename` grounded mention in `IdeCode` and `AgentPrompt`
-        //    (e.g. `at live app dot rs` -> `@live_app.rs`).
         if matches!(profile, AppProfile::IdeCode | AppProfile::AgentPrompt)
             && !repo_filenames.is_empty()
             && let Some((mention, consumed)) = try_parse_at_filename(&tokens[i..], repo_filenames)
@@ -187,8 +183,7 @@ fn format_code_line(
             continue;
         }
 
-        // 6. Canonical tech acronym casing (`api` -> `API`, `macos` -> `macOS`, `grpc` -> `gRPC`).
-        //    In `Terminal`, skip altering CLI binaries by only fixing acronyms after token 0.
+        // In `Terminal`, token 0 is the CLI binary, so acronym casing would rename the command.
         if matches!(profile, AppProfile::IdeCode | AppProfile::AgentPrompt) || i > 0 {
             out.push(apply_tech_acronym(tok));
         } else {
@@ -200,15 +195,25 @@ fn format_code_line(
     out.join(" ")
 }
 
+/// Identifier casing named by a spoken directive (`camel case`, `snake case`, ...).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CasingStyle {
+    /// `camel case foo bar` -> `fooBar`.
     Camel,
+    /// `snake case foo bar` -> `foo_bar`.
     Snake,
+    /// `pascal case foo bar` -> `FooBar`.
     Pascal,
+    /// `kebab case foo bar` -> `foo-bar`.
     Kebab,
+    /// `screaming snake case foo bar` -> `FOO_BAR`.
     ScreamingSnake,
 }
 
+/// Parses a casing directive at the start of `tokens` and returns the identifier with any
+/// trailing punctuation of its last word, plus the tokens consumed. Takes up to 5 alphanumeric
+/// words, stopping at a [`CASING_STOP_WORDS`] word after the first or at a word with trailing
+/// punctuation. `None` when no directive leads or no word follows it.
 fn try_parse_casing_directive(tokens: &[&str]) -> Option<(String, usize)> {
     if tokens.len() < 3 {
         return None;
@@ -286,6 +291,9 @@ fn try_parse_casing_directive(tokens: &[&str]) -> Option<(String, usize)> {
     Some((format!("{formatted}{trailing_punct}"), idx))
 }
 
+/// Parses a spoken flag at the start of `tokens`: `dash dash <word>` -> `--word` (with `all
+/// targets`/`all features` joined as `--all-targets`), `flag <word>` (2+ chars) -> `--word`, or
+/// `dash <letter>` -> `-x`. Returns the flag (trailing punctuation kept) and the tokens consumed.
 fn try_parse_cli_flag(tokens: &[&str]) -> Option<(String, usize)> {
     let w0 = clean_alpha_lower(tokens[0]);
     if w0 == "dash"
@@ -301,8 +309,6 @@ fn try_parse_cli_flag(tokens: &[&str]) -> Option<(String, usize)> {
         {
             return None;
         }
-        // Check well-known hyphenated second segment (`dash dash all targets` -> `--all-targets`,
-        // `dash dash no default features` -> `--no-default-features`).
         if punct.is_empty()
             && first_part == "all"
             && let Some(next) = tokens.get(3)
@@ -339,6 +345,9 @@ fn try_parse_cli_flag(tokens: &[&str]) -> Option<(String, usize)> {
     None
 }
 
+/// Parses a path starting `dot slash` (`./`) or `tilde slash` (`~/`), folding later `slash` and
+/// `dot` words into `/` and `.`. A segment must attach to a `/` or `.` and hold only alphanumerics,
+/// `_`, `-` or `.`; trailing punctuation ends the path and is kept. `None` without a segment.
 fn try_parse_spoken_path(tokens: &[&str]) -> Option<(String, usize)> {
     if tokens.len() < 3 {
         return None;
@@ -399,6 +408,9 @@ fn try_parse_spoken_path(tokens: &[&str]) -> Option<(String, usize)> {
     Some((path, idx))
 }
 
+/// Parses `slash <cmd>` at the start of `tokens`, trying two words first as `w1-w2` or `w1:w2`
+/// (`slash grill me` -> `/grill-me`), then one word (`slash plan` -> `/plan`). A command must be
+/// builtin or in `repo_slash_commands`. Returns it with trailing punctuation and tokens consumed.
 fn try_parse_slash_command(
     tokens: &[&str],
     repo_slash_commands: &[String],
@@ -406,8 +418,6 @@ fn try_parse_slash_command(
     if tokens.len() < 2 || clean_alpha_lower(tokens[0]) != "slash" {
         return None;
     }
-    // Try two-word hyphenated slash command first (e.g. `slash grill me` -> `/grill-me`,
-    // `slash ship release` -> `/ship-release`).
     if tokens.len() >= 3 {
         let p1 = trailing_punct_slice(tokens[1]);
         if p1.is_empty() {
@@ -431,7 +441,6 @@ fn try_parse_slash_command(
         }
     }
 
-    // Single-word slash command (e.g. `slash plan` -> `/plan`, `slash compact` -> `/compact`).
     let raw = tokens[1];
     let punct = trailing_punct_slice(raw);
     let core = raw[..raw.len() - punct.len()].to_ascii_lowercase();
@@ -441,6 +450,8 @@ fn try_parse_slash_command(
     None
 }
 
+/// Returns the builtin or repo command equal to `candidate` ignoring ASCII case, in its own
+/// spelling; builtins win. `None` for an empty candidate.
 fn find_matching_slash_command(candidate: &str, repo_slash_commands: &[String]) -> Option<String> {
     if candidate.is_empty() {
         return None;
@@ -457,11 +468,13 @@ fn find_matching_slash_command(candidate: &str, repo_slash_commands: &[String]) 
     })
 }
 
+/// Parses `at <name words>` into `@<filename>` when the 1 to 4 words after `at` (longest first,
+/// spoken `dot <ext>` folded) match a `repo_filenames` entry by alphanumeric key. Never invents a
+/// name. Returns the mention with the last word's trailing punctuation and the tokens consumed.
 fn try_parse_at_filename(tokens: &[&str], repo_filenames: &[String]) -> Option<(String, usize)> {
     if clean_alpha_lower(tokens[0]) != "at" || tokens.len() < 2 {
         return None;
     }
-    // Try windows of 1..=4 tokens after `"at"`, folding spoken `"dot <ext>"` into `.<ext>`.
     let max_span = (tokens.len() - 1).min(4);
     for span in (1..=max_span).rev() {
         let slice = &tokens[1..=span];
@@ -480,6 +493,8 @@ fn try_parse_at_filename(tokens: &[&str], repo_filenames: &[String]) -> Option<(
     None
 }
 
+/// Joins the alphanumerics of each word in `slice` lowercased, folding `dot <ext>` to `<ext>` when
+/// the extension is in [`CODE_EXTENSIONS`], so `live app dot rs` keys as `liveapprs`.
 fn fold_spoken_filename_key(slice: &[&str]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut i = 0usize;
@@ -507,6 +522,7 @@ fn fold_spoken_filename_key(slice: &[&str]) -> String {
     parts.join("")
 }
 
+/// Lowercased alphanumerics of `fname` (`live_app.rs` -> `liveapprs`), the key spoken names match.
 fn normalize_filename_key(fname: &str) -> String {
     fname
         .chars()
@@ -515,6 +531,8 @@ fn normalize_filename_key(fname: &str) -> String {
         .collect()
 }
 
+/// Replaces `tok`'s alphanumeric core with its [`TECH_ACRONYMS`] spelling when it has one, keeping
+/// leading and trailing punctuation; other tokens come back unchanged.
 fn apply_tech_acronym(tok: &str) -> String {
     let lead_len = tok
         .bytes()
@@ -541,20 +559,24 @@ fn apply_tech_acronym(tok: &str) -> String {
     }
 }
 
+/// Whether `tok` is a `«...»` sentinel, which must pass through verbatim.
 fn is_sentinel(tok: &str) -> bool {
     tok.starts_with('«') && tok.ends_with('»')
 }
 
+/// `tok` lowercased, with non-letters trimmed from both ends.
 fn clean_alpha_lower(tok: &str) -> String {
     tok.trim_matches(|c: char| !c.is_ascii_alphabetic())
         .to_ascii_lowercase()
 }
 
+/// The run of `.`, `,`, `?`, `!`, `;`, `:` at the end of `tok` (empty when none).
 fn trailing_punct_slice(tok: &str) -> &str {
     let trimmed = tok.trim_end_matches(['.', ',', '?', '!', ';', ':']);
     &tok[trimmed.len()..]
 }
 
+/// `word` with its first char uppercased; empty for an empty word.
 fn capitalize_ascii(word: &str) -> String {
     let mut chars = word.chars();
     let Some(first) = chars.next() else {
@@ -572,6 +594,8 @@ fn capitalize_ascii(word: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Flags, paths, casing directives, acronyms and grounded `@filename` mentions format in the
+    /// code profiles, and a prose profile (`Chat`) leaves the text untouched.
     #[test]
     fn formats_flags_paths_casing_acronyms_and_at_filenames() {
         let files = vec!["live_app.rs".to_owned(), "Cargo.toml".to_owned()];
@@ -621,7 +645,6 @@ mod tests {
             ),
             "check @live_app.rs for JSON API and macOS CoreML"
         );
-        // Prose profiles are untouched.
         assert_eq!(
             format_code_mode("dash dash workspace", AppProfile::Chat, &files, &[]),
             "dash dash workspace"
