@@ -20,9 +20,9 @@ pub const SUPPORTED_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub enum ModelRole {
     /// Automatic speech recognition model (Parakeet TDT on ANE).
     Asr,
-    /// Post-ASR transcript cleanup micro-LLM (Qwen3 / optional S1-mini).
+    /// Post-ASR transcript cleanup micro-LLM (Qwen3).
     Cleanup,
-    /// On-demand Meeting Mode speaker diarization model (Sortformer).
+    /// On-demand Meeting Mode speaker diarization model.
     Diarizer,
 }
 
@@ -66,7 +66,7 @@ impl fmt::Display for ModelFormat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEntry {
-    /// Canonical stable model identifier (e.g. `parakeet-tdt-0.6b-v2`).
+    /// Canonical stable model identifier (e.g. `qwen3-0.6b`).
     pub id: String,
     /// Human-readable display title.
     pub display_name: String,
@@ -296,20 +296,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_manifest_is_valid_and_contains_all_six_required_entries() -> FetchResult<()> {
+    fn embedded_manifest_is_valid_and_contains_the_published_qwen3_bundles() -> FetchResult<()> {
         let manifest = ModelManifest::embedded()?;
         assert_eq!(manifest.schema_version, 1);
-        assert_eq!(manifest.models.len(), 6);
+        assert_eq!(manifest.models.len(), 2);
 
-        let expected_ids = [
-            "parakeet-tdt-0.6b-v2",
-            "parakeet-tdt-0.6b-v3",
-            "qwen3-0.6b",
-            "qwen3-1.7b",
-            "superwhisper-s1-mini",
-            "sortformer-diarizer",
-        ];
-        for id in expected_ids {
+        for id in ["qwen3-0.6b", "qwen3-1.7b"] {
             let entry = manifest.find(id)?;
             assert!(!entry.attribution.is_empty());
             assert!(policy::is_allowed_license_spdx(&entry.license_spdx));
@@ -319,22 +311,74 @@ mod tests {
         assert_eq!(qwen06.format, ModelFormat::MlxBundle);
         assert_eq!(qwen06.installed_name(), "qwen3-0.6b");
         assert!(qwen06.is_archive_download());
+        assert!(!qwen06.optional);
 
         let qwen17 = manifest.find("qwen3-1.7b")?;
         assert_eq!(qwen17.format, ModelFormat::MlxBundle);
         assert_eq!(qwen17.installed_name(), "qwen3-1.7b");
         assert!(qwen17.is_archive_download());
-
-        let s1 = manifest.find("superwhisper-s1-mini")?;
-        assert!(s1.optional);
-        assert!(s1.attribution.contains("\"S1-mini\""));
-        assert!(s1.attribution.contains("\"Superwhisper\""));
-
-        let sortformer = manifest.find("sortformer-diarizer")?;
-        assert!(sortformer.optional);
-        assert_eq!(sortformer.role, ModelRole::Diarizer);
-        assert_eq!(sortformer.license_spdx, "CC-BY-4.0");
+        assert!(qwen17.optional);
         Ok(())
+    }
+
+    /// Flags obviously hand-typed digests (sequential hex runs or one repeated character).
+    /// The real guarantee is that every pin matches the published release asset.
+    fn looks_synthetic_sha256(hex: &str) -> bool {
+        const RUN: usize = 8;
+        let digits: Vec<i16> = hex
+            .chars()
+            .filter_map(|c| c.to_digit(16))
+            .map(|d| d as i16)
+            .collect();
+        digits.windows(RUN).any(|w| {
+            let step = w[1] - w[0];
+            (-1..=1).contains(&step) && w.windows(2).all(|p| p[1] - p[0] == step)
+        })
+    }
+
+    #[test]
+    fn embedded_manifest_has_no_synthetic_pins() -> FetchResult<()> {
+        const MIB: u64 = 1024 * 1024;
+        let manifest = ModelManifest::embedded()?;
+        let mut seen = BTreeSet::new();
+        for entry in &manifest.models {
+            let digests =
+                std::iter::once(entry.sha256.as_str()).chain(entry.extracted_sha256.as_deref());
+            for digest in digests {
+                assert!(
+                    !looks_synthetic_sha256(digest),
+                    "{}: synthetic-looking sha256 {digest}",
+                    entry.id
+                );
+                assert!(
+                    seen.insert(digest.to_owned()),
+                    "{}: sha256 {digest} reused",
+                    entry.id
+                );
+            }
+            let sizes = std::iter::once(entry.byte_size).chain(entry.extracted_byte_size);
+            for size in sizes {
+                // Real archives almost never land on a whole MiB; placeholders usually do.
+                assert_ne!(
+                    size % MIB,
+                    0,
+                    "{}: byte size {size} is a whole MiB",
+                    entry.id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_sha256_heuristic_flags_placeholders_only() {
+        assert!(looks_synthetic_sha256(
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0"
+        ));
+        assert!(looks_synthetic_sha256(&"a".repeat(64)));
+        assert!(!looks_synthetic_sha256(
+            "392e8d466d56100ada00eb82031fb854297fc9e389b7d303eba3af114e87bce2"
+        ));
     }
 
     #[test]

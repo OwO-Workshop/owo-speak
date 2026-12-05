@@ -178,6 +178,28 @@ fn make_single_file_manifest(payload: &[u8]) -> ModelManifest {
     }
 }
 
+/// `.mlmodelc` fixture manifest; the embedded manifest ships no CoreML bundle yet.
+fn mlmodelc_fixture_manifest() -> FetchResult<ModelManifest> {
+    ModelManifest::parse_and_validate(
+        r#"
+schema_version = 1
+
+[[models]]
+id = "parakeet-tdt-0.6b-v2"
+display_name = "Parakeet Fixture"
+role = "asr"
+format = "mlmodelc"
+url = "https://github.com/OwO-Workshop/owo-speak/releases/download/v1/parakeet.mlmodelc.tar.gz"
+byte_size = 10
+sha256 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+license_spdx = "CC-BY-4.0"
+license_url = "https://creativecommons.org/licenses/by/4.0/"
+attribution = "NVIDIA Corporation (CC-BY-4.0)"
+optional = true
+"#,
+    )
+}
+
 fn assert_no_staging_leftovers(dest: &Path) -> TestResult {
     let staging = dest.join(STAGING_DIR_NAME);
     assert!(
@@ -203,15 +225,10 @@ fn cli_list_plain_and_json_include_spdx_licenses_and_attributions() -> TestResul
     let transport = MockTransport::new();
 
     let plain = execute_command(parse_args(["--list"])?, &manifest, &env, &transport)?;
-    assert!(plain.stdout.contains("parakeet-tdt-0.6b-v2"));
-    assert!(plain.stdout.contains("parakeet-tdt-0.6b-v3"));
     assert!(plain.stdout.contains("qwen3-0.6b"));
     assert!(plain.stdout.contains("qwen3-1.7b"));
-    assert!(plain.stdout.contains("superwhisper-s1-mini"));
-    assert!(plain.stdout.contains("sortformer-diarizer"));
-    assert!(plain.stdout.contains("CC-BY-4.0"));
     assert!(plain.stdout.contains("Apache-2.0"));
-    assert!(plain.stdout.contains("\"S1-mini\" by \"Superwhisper\""));
+    assert!(plain.stdout.contains("Alibaba Cloud Qwen Team"));
 
     let json_out = execute_command(
         parse_args(["--list", "--json"])?,
@@ -224,7 +241,7 @@ fn cli_list_plain_and_json_include_spdx_licenses_and_attributions() -> TestResul
     let models = parsed["models"]
         .as_array()
         .ok_or("models JSON field must be an array")?;
-    assert_eq!(models.len(), 6);
+    assert_eq!(models.len(), 2);
     Ok(())
 }
 
@@ -446,7 +463,7 @@ fn offline_import_supports_pinned_unpinned_and_unconditionally_bans_pickles() ->
     }
 
     // 5. Nested pickle inside .mlmodelc directory rejected even with --allow-unpinned.
-    let bundle_manifest = ModelManifest::embedded()?;
+    let bundle_manifest = mlmodelc_fixture_manifest()?;
     let poisoned_bundle = ws.path().join("poisoned.mlmodelc");
     fs::create_dir_all(poisoned_bundle.join("weights"))?;
     fs::write(poisoned_bundle.join("model.mil"), b"program(1.3) {}")?;
@@ -690,7 +707,7 @@ fn trailing_slash_symlink_is_rejected_on_verify_and_import() -> TestResult {
         Err(FetchError::Core(owo_core::OwoError::SymlinkRejected { .. }))
     ));
 
-    let bundle_manifest = ModelManifest::embedded()?;
+    let bundle_manifest = mlmodelc_fixture_manifest()?;
     let dest = ws.path().join("dest-models");
     assert!(matches!(
         import_local_model(
