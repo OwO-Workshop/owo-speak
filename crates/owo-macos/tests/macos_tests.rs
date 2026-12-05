@@ -836,7 +836,14 @@ fn tap_disabled_by_timeout_and_user_input_emit_recovery_without_breaking_state()
 
 #[test]
 fn apple_fn_usage_type_maps_all_known_values_and_unknown() {
-    assert_eq!(parse_apple_fn_usage_type(None), FnConflictStatus::None);
+    // Unset means the macOS default (Show Emoji & Symbols), so only an explicit 0 is safe.
+    assert_eq!(
+        parse_apple_fn_usage_type(None),
+        FnConflictStatus::ShowEmojiAndSymbols
+    );
+    assert!(parse_apple_fn_usage_type(None).has_conflict());
+    assert!(!parse_apple_fn_usage_type(Some(0)).has_conflict());
+    assert!((1..=3).all(|raw| parse_apple_fn_usage_type(Some(raw)).has_conflict()));
     assert_eq!(parse_apple_fn_usage_type(Some(0)), FnConflictStatus::None);
     assert_eq!(
         parse_apple_fn_usage_type(Some(1)),

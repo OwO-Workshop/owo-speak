@@ -1661,10 +1661,7 @@ where
     // 5. `AppleFnUsageType` conflict check.
     let fn_conflict = check_fn_conflict(TriggerKey::Fn);
     let (fn_status, fn_detail) = match fn_conflict {
-        FnConflictStatus::None => (
-            "ok",
-            "AppleFnUsageType = 0 or unset (no Fn key conflict)".to_owned(),
-        ),
+        FnConflictStatus::None => ("ok", "AppleFnUsageType = 0 (no Fn key conflict)".to_owned()),
         other => (
             "warn",
             format!(

@@ -509,10 +509,11 @@ pub fn chunk_utf16_surrogate_safe(
 }
 
 /// Parses the `com.apple.HIToolbox` → `AppleFnUsageType` preference integer into a typed
-/// [`FnConflictStatus`].
+/// [`FnConflictStatus`]. Unset is the macOS default, Show Emoji & Symbols, so only `0` is safe.
 pub fn parse_apple_fn_usage_type(raw: Option<i64>) -> FnConflictStatus {
     match raw {
-        None | Some(0) => FnConflictStatus::None,
+        Some(0) => FnConflictStatus::None,
+        None => FnConflictStatus::ShowEmojiAndSymbols,
         Some(1) => FnConflictStatus::ChangeInputSource,
         Some(2) => FnConflictStatus::ShowEmojiAndSymbols,
         Some(3) => FnConflictStatus::StartDictation,

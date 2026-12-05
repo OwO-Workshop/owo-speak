@@ -36,11 +36,11 @@ pub enum ContextAbort {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FnConflictStatus {
-    /// `AppleFnUsageType` is `0` (Do Nothing) or unset — safe for `Fn` hold/double-tap.
+    /// `AppleFnUsageType` is explicitly `0` (Do Nothing) — safe for `Fn` hold/double-tap.
     None,
     /// `AppleFnUsageType == 1` (Change Input Source).
     ChangeInputSource,
-    /// `AppleFnUsageType == 2` (Show Emoji & Symbols).
+    /// `AppleFnUsageType == 2` or unset (Show Emoji & Symbols, the macOS default).
     ShowEmojiAndSymbols,
     /// `AppleFnUsageType == 3` (Start Apple Dictation).
     StartDictation,
