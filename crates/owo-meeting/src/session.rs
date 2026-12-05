@@ -753,6 +753,9 @@ where
     }
 
     /// Returns current non-PII session statistics.
+    ///
+    /// `ch1_dropped_samples` is read from the tap on each call, so it stays current after
+    /// [`Self::stop`]; the other counters update as `step` and `stop` run.
     #[must_use]
     pub fn stats(&self) -> MeetingStats {
         MeetingStats {
