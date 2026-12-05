@@ -1211,6 +1211,7 @@ pub fn approved_model_root_for(dir: &Path) -> ApprovedModelRoot {
 /// Upstream FluidAudio token table shipped next to the four Parakeet `.mlmodelc` bundles.
 const PARAKEET_VOCAB_FILE: &str = "parakeet_vocab.json";
 
+/// Last path component of a bundle path for error messages (empty if not UTF-8).
 fn rel_file_name(rel: &Path) -> &str {
     rel.file_name()
         .and_then(std::ffi::OsStr::to_str)

@@ -6,15 +6,17 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-CEILING=24
+CEILING=58
 FILES=(
   crates/owo-audio/src/meter.rs
   crates/owo-audio/src/pipeline.rs
   crates/owo-macos/shaders/owo_pill.metal
+  crates/owo-asr/src/coreml_ane.rs
+  crates/owo-asr/swift/coreml_ane_shim.swift
 )
 
 # `//` not preceded by `/` or `:` (skips `///` and `https://`) and not followed by a docstring
-# marker: `/` or `!` in Rust, `/` in Metal.
+# marker: `/` or `!` in Rust, `/` in Metal and Swift.
 RS_RE='(^|[^/:])//([^/!]|$)'
 METAL_RE='(^|[^/:])//([^/]|$)'
 
@@ -22,7 +24,7 @@ METAL_RE='(^|[^/:])//([^/]|$)'
 count_comments() {
   case "$1" in
     *.rs) grep -cE "$RS_RE" "$2" || true ;;
-    *.metal) grep -cE "$METAL_RE" "$2" || true ;;
+    *.metal | *.swift) grep -cE "$METAL_RE" "$2" || true ;;
     *) echo "ERROR: comment ratchet has no rule for $1" >&2; return 1 ;;
   esac
 }
