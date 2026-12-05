@@ -71,6 +71,9 @@ pub trait ClipboardCopier {
 pub struct MacOsClipboardCopier;
 
 impl ClipboardCopier for MacOsClipboardCopier {
+    /// Writes `text` to the general pasteboard with the default transient markers.
+    ///
+    /// Fails when the pasteboard write fails.
     fn copy_text(&self, text: &str) -> AppResult<()> {
         let mut pb = RealPasteboardBackend;
         let _ = pb.write_transient_string(text, TransientMarkers::default())?;
@@ -97,6 +100,9 @@ pub struct AppPaths {
 
 impl AppPaths {
     /// Resolves canonical macOS OwO Speak paths from `$HOME`.
+    ///
+    /// `models_dir` honours `OWO_SPEAK_MODELS_DIR`. Fails when `$HOME` is unset for the store
+    /// paths, or when both `$HOME` and `OWO_SPEAK_MODELS_DIR` are unset for the models dir.
     pub fn from_default_env() -> AppResult<Self> {
         let app_support_dir = default_app_support_dir()?;
         let store_dir = default_transcript_store_dir()?;
@@ -191,25 +197,35 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
 
+/// `active-meeting.json` (`0600`): the live CLI meeting `meeting start` opened and
+/// `meeting stop` closes. At most one exists at a time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ActiveMeetingMarker {
+    /// Transcript id the meeting will be stored under; `meeting stop <id>` must match it.
     record_id: String,
+    /// Optional user-supplied meeting title.
     title: Option<String>,
+    /// Wall-clock start time, Unix milliseconds.
     started_at_unix_ms: u64,
+    /// Bundle ids for a per-app tap; empty means a global tap that excludes OwO Speak.
     per_app_bundle_ids: Vec<String>,
 }
 
+/// On-disk shape of `snippets.toml` that `snippets add` rewrites.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SnippetsTomlFile {
+    /// Every snippet, in file order; a missing table reads as empty.
     #[serde(default)]
     snippets: Vec<SnippetEntry>,
 }
 
+/// On-disk shape of `dictionary.toml` that the dictionary commands rewrite.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DictionaryTomlFile {
+    /// Every dictionary term, in file order; a missing table reads as empty.
     #[serde(default)]
     entries: Vec<DictionaryEntry>,
 }
@@ -327,6 +343,10 @@ pub fn save_speak_config(config_path: &Path, config: &SpeakConfig) -> AppResult<
     Ok(written)
 }
 
+/// `owo-speak mcp`: serves the MCP server over this process's stdin/stdout until stdin closes.
+///
+/// `policy_path` and `profile` override the policy `speak.toml` names. Returns an empty string;
+/// fails when the server's stdio loop fails.
 fn run_mcp_stdio<K, C>(
     env: &mut AppEnv<K, C>,
     policy_path: Option<&Path>,
@@ -344,6 +364,11 @@ where
     Ok(String::new())
 }
 
+/// `owo-speak ui-export`: renders the zero-network WebView HTML for the current state.
+///
+/// With no `out_path` the HTML is returned for stdout. With one, it is written atomically as a
+/// `0600` file in a `0700` parent and a one-line receipt is returned. Fails on a path with no
+/// parent or filename, a parent under a temp dir, or a snapshot or write error.
 fn run_ui_export<K, C>(
     env: &AppEnv<K, C>,
     out_path: Option<PathBuf>,
@@ -379,6 +404,12 @@ where
     }
 }
 
+/// `owo-speak control-socket-serve`: runs the opt-in `control.sock` (with the feedback vault)
+/// and feeds it JSONL live-state lines read from stdin until EOF or a read error.
+///
+/// Returns a notice without binding anything when `speak.toml` leaves the socket disabled.
+/// Lines over `MAX_CONTROL_REQUEST_BYTES` or not UTF-8 are dropped whole. Fails only on a config
+/// or bind error.
 fn run_control_socket_serve<K, C>(env: &AppEnv<K, C>) -> AppResult<String>
 where
     K: KeyProvider + Clone + Send + Sync + 'static,
@@ -398,9 +429,7 @@ where
         );
     };
 
-    // Keep the opt-in read-only control socket alive while consuming bounded JSONL live-state
-    // and event updates piped from `owo-ui` over stdin until EOF; dropping `handle` cleanly shuts
-    // down all watchers and unlinks `control.sock`.
+    // Stdin is `owo-ui`'s pipe: EOF ends the session, and dropping `handle` unlinks the socket.
     let mut reader = BufReader::new(std::io::stdin());
     let mut line_buf = Vec::new();
     let max_line_bytes = MAX_CONTROL_REQUEST_BYTES.saturating_add(2);
@@ -418,7 +447,7 @@ where
                 {
                     let _ = handle.apply_pipe_line(text);
                 } else {
-                    // Drain any remainder of an oversized line safely until newline/EOF.
+                    // Skip the rest of an oversized line so the next read starts on a new line.
                     while line_buf.last() != Some(&b'\n') {
                         line_buf.clear();
                         match reader.by_ref().take(4096).read_until(b'\n', &mut line_buf) {
@@ -486,6 +515,10 @@ pub fn start_opt_in_control_socket<K: KeyProvider + Send + Sync + 'static>(
 
 /// Starts the opt-in read-only `control.sock` v2 server with an attached isolated
 /// [`FeedbackStore`] for zero-raw-text `get_feedback_summary` queries.
+///
+/// Returns `Ok(None)` when disabled, binding nothing. A feedback vault that fails to open is
+/// left off and the socket still serves transcripts. Fails when the transcript store cannot open
+/// or the socket cannot bind or spawn.
 pub fn start_opt_in_control_socket_with_feedback<
     K: KeyProvider + Send + Sync + 'static,
     FK: KeyProvider + Send + Sync + 'static,
@@ -512,6 +545,10 @@ pub fn start_opt_in_control_socket_with_feedback<
     Ok(Some(server.spawn()?))
 }
 
+/// Builds a [`DictationPipeline`] from the user's snippets and dictionary in `paths.vocab_dir`
+/// (encrypted copies preferred) and the dictation settings in `speak_config`.
+///
+/// Fails when the vocab files cannot be read or decrypted, or do not compile.
 pub(crate) fn build_dictation_pipeline_with_config<K: KeyProvider>(
     paths: &AppPaths,
     key_provider: &K,
@@ -540,6 +577,13 @@ pub(crate) fn build_dictation_pipeline_with_config<K: KeyProvider>(
     ))
 }
 
+/// `owo-speak dictate`: runs one dictation turn through an in-process [`CoreEngine`] with
+/// deterministic cleanup and returns the cleaned text.
+///
+/// `--daemon` only probes the opt-in `control.sock` and reports, transcribing nothing. Otherwise
+/// the input is a WAV file or fixture ASR text; `env.fixture_asr` is taken if set. The turn is
+/// stored encrypted under `record_id` (default `dict-<unix ms>`) unless `no_save`. Fails on a bad
+/// id, no input, a WAV decode error, or a core engine error.
 fn run_dictate<K, C>(
     env: &mut AppEnv<K, C>,
     input_wav: Option<PathBuf>,
@@ -639,6 +683,13 @@ where
     }
 }
 
+/// `owo-speak meeting start`: starts a dual-channel meeting (ch0 = Me, ch1 = Others).
+///
+/// With `--ch0-wav` or `--ch1-wav` it runs headless: the WAVs feed fixture sources, the session
+/// steps 16 times, stops, and its segments are stored encrypted. Without them it only writes the
+/// `0600` [`ActiveMeetingMarker`] that `meeting stop` closes. `record_id` defaults to
+/// `meeting-<unix ms>`. Fails on a bad id or config, a WAV decode error, or a session or write
+/// error.
 fn run_meeting_start<K, C>(
     env: &mut AppEnv<K, C>,
     per_app_bundle_ids: Vec<String>,
@@ -675,7 +726,6 @@ where
     cfg.title = title.clone();
     cfg.validate()?;
 
-    // Headless WAV meeting mode when `--ch0-wav` or `--ch1-wav` is supplied.
     if ch0_wav.is_some() || ch1_wav.is_some() {
         let (ch0_sr, ch0_samples) = match ch0_wav {
             Some(path) => {
@@ -738,7 +788,6 @@ where
         ));
     }
 
-    // Live CLI session marker so `owo-speak meeting stop` can close out the meeting cleanly.
     validate_non_tmp_dir(&env.paths.app_support_dir)?;
     let support_dir = ensure_private_dir(&env.paths.app_support_dir)?;
     let marker = ActiveMeetingMarker {
@@ -758,6 +807,10 @@ where
     ))
 }
 
+/// `owo-speak meeting stop`: closes the live CLI meeting by deleting its [`ActiveMeetingMarker`].
+///
+/// With `record_id`, it must match the marker's id. Fails when no marker exists, the marker is
+/// unreadable or over 64 KiB, the id differs, or the delete fails.
 fn run_meeting_stop<K, C>(env: &AppEnv<K, C>, record_id: Option<String>) -> AppResult<String>
 where
     K: KeyProvider + Clone,
@@ -796,6 +849,10 @@ where
     Ok(format!("Meeting `{}` stopped.\n", marker.record_id))
 }
 
+/// `owo-speak transcripts list`: one tab-separated line per stored transcript in the page
+/// (`id`, mode, segment count, title), or a notice when the page is empty.
+///
+/// Fails when the store cannot open or its index cannot be decrypted.
 fn run_transcripts_list<K, C>(env: &AppEnv<K, C>, offset: usize, limit: usize) -> AppResult<String>
 where
     K: KeyProvider + Clone,
@@ -817,6 +874,9 @@ where
     Ok(out)
 }
 
+/// `owo-speak transcripts show`: decrypts transcript `id` and returns it as Markdown.
+///
+/// Fails on an invalid id, a missing transcript, or a store error.
 fn run_transcripts_show<K, C>(env: &AppEnv<K, C>, id: &str) -> AppResult<String>
 where
     K: KeyProvider + Clone,
@@ -831,6 +891,10 @@ where
     Ok(rendered.as_str().to_owned())
 }
 
+/// `owo-speak transcripts copy`: puts transcript `id` on the clipboard as a transient item.
+///
+/// Copies the cleaned text, or the Markdown rendering when there is none. Fails on an invalid
+/// id, a missing transcript, a store error, or a clipboard error.
 fn run_transcripts_copy<K, C>(env: &AppEnv<K, C>, id: &str) -> AppResult<String>
 where
     K: KeyProvider + Clone,
@@ -852,6 +916,11 @@ where
     ))
 }
 
+/// `owo-speak transcripts export`: renders transcript `id` as Markdown or JSON.
+///
+/// With no `out_path` the payload is returned for stdout. With one, it is written atomically as
+/// a `0600` file in a `0700` parent and a receipt is returned. Fails on an invalid id, a missing
+/// transcript, a path with no parent or filename, a parent under a temp dir, or a write error.
 fn run_transcripts_export<K, C>(
     env: &AppEnv<K, C>,
     id: &str,
@@ -891,6 +960,8 @@ where
     }
 }
 
+/// Renders `transcript` in `format`, in a zeroizing buffer; JSON is pretty-printed with a
+/// trailing newline. Fails only if JSON serialization fails.
 fn render_export_payload(
     transcript: &StoredTranscript,
     format: ExportFormat,
@@ -908,6 +979,8 @@ fn render_export_payload(
     }
 }
 
+/// `owo-speak snippets list`: one `trigger => expansion` line per snippet in `snippets.toml`,
+/// or a notice when there are none. Fails when the file cannot be read or parsed.
 fn run_snippets_list<K, C>(env: &AppEnv<K, C>) -> AppResult<String>
 where
     K: KeyProvider + Clone,
@@ -924,6 +997,11 @@ where
     Ok(out)
 }
 
+/// `owo-speak snippets add`: upserts a snippet into `snippets.toml` (`0700` dir, `0600` file).
+///
+/// The trigger is trimmed and matched case-insensitively; a match gets the new expansion.
+/// Fails on an invalid entry, a vocab dir under a temp dir, more than `MAX_SNIPPET_ENTRIES`
+/// snippets, or a read or write error.
 fn run_snippets_add<K, C>(env: &AppEnv<K, C>, trigger: &str, expansion: &str) -> AppResult<String>
 where
     K: KeyProvider + Clone,
@@ -972,6 +1050,10 @@ where
 }
 
 /// Atomically upserts a validated [`DictionaryEntry`] into `dictionary.toml` (`0700` dir, `0600` file).
+///
+/// A term matching an existing one case-insensitively replaces it. Returns the written path.
+/// Fails on an invalid entry, a vocab dir under a temp dir, more than `MAX_DICTIONARY_ENTRIES`
+/// terms, or a read or write error.
 pub fn add_dictionary_entry(vocab_dir: &Path, entry: DictionaryEntry) -> AppResult<PathBuf> {
     entry.validate()?;
     validate_non_tmp_dir(vocab_dir)?;
@@ -1015,6 +1097,9 @@ pub fn add_dictionary_entry(vocab_dir: &Path, entry: DictionaryEntry) -> AppResu
 
 /// Atomically removes a term (case-insensitive match) from `dictionary.toml` (`0600`),
 /// returning `true` when an entry was removed.
+///
+/// Leaves the file untouched when nothing matches. Fails on an empty term, a vocab dir under a
+/// temp dir, or a read or write error.
 pub fn remove_dictionary_entry(vocab_dir: &Path, term: &str) -> AppResult<bool> {
     let target = term.trim();
     if target.is_empty() {
@@ -1049,6 +1134,8 @@ pub fn remove_dictionary_entry(vocab_dir: &Path, term: &str) -> AppResult<bool> 
     Ok(true)
 }
 
+/// `owo-speak dictionary list`: one line per term in `dictionary.toml`, with its aliases when
+/// it has any, or a notice when there are none. Fails when the file cannot be read or parsed.
 fn run_dictionary_list<K, C>(env: &AppEnv<K, C>) -> AppResult<String>
 where
     K: KeyProvider + Clone,
@@ -1073,6 +1160,8 @@ where
     Ok(out)
 }
 
+/// `owo-speak dictionary add`: trims the term and aliases, drops blank aliases, and upserts the
+/// entry via [`add_dictionary_entry`]. Fails when the entry is invalid or cannot be saved.
 fn run_dictionary_add<K, C>(
     env: &AppEnv<K, C>,
     term: &str,
@@ -1097,6 +1186,8 @@ where
     ))
 }
 
+/// `owo-speak dictionary remove`: removes the term via [`remove_dictionary_entry`]; a term that
+/// is not there is a notice, not an error.
 fn run_dictionary_remove<K, C>(env: &AppEnv<K, C>, term: &str) -> AppResult<String>
 where
     K: KeyProvider + Clone,
@@ -1313,6 +1404,11 @@ pub fn execute_live_eval_with_options(
     })
 }
 
+/// Opens the cleanup backend for an eval run with the default cleanup model id, returning it
+/// with its label (`"qwen3-metal"` or `"deterministic"`).
+///
+/// `Auto` falls back to deterministic cleanup when no local model is found; `Qwen3` fails with
+/// a usage error instead.
 pub(crate) fn open_eval_cleanup_backend(
     backend: EvalBackendChoice,
 ) -> AppResult<(LiveCleanupBackend, &'static str)> {
@@ -1349,6 +1445,12 @@ pub(crate) fn open_eval_cleanup_backend(
     }
 }
 
+/// Loads the eval cases for `suite`, returning a dataset label with them.
+///
+/// `dataset_override` is loaded and filtered by suite. Otherwise the repo's committed datasets
+/// are used: S1/S2/S3 from `safety_adversarial_v1`, Wispr from `text_cleanup_v1`, All from both.
+/// Fails when a dataset is missing or malformed, or for the dogfood suites without an override
+/// (they need the feedback vault).
 fn load_eval_cases_for_suite(
     suite: EvalSuiteFilter,
     dataset_override: Option<&Path>,
@@ -1386,6 +1488,8 @@ fn load_eval_cases_for_suite(
     }
 }
 
+/// Keeps the cases whose safety class belongs to `suite`; All and the dogfood suites keep every
+/// case, Wispr keeps the ones with no safety class.
 fn filter_cases_by_suite(cases: Vec<EvalCase>, suite: EvalSuiteFilter) -> Vec<EvalCase> {
     cases
         .into_iter()
@@ -1399,20 +1503,38 @@ fn filter_cases_by_suite(cases: Vec<EvalCase>, suite: EvalSuiteFilter) -> Vec<Ev
         .collect()
 }
 
+/// What [`evaluate_single_case`] found for one eval case.
 pub(crate) struct CaseRunOutcome {
+    /// The live pipeline's output, scored as the case's prediction.
     pub(crate) output: String,
+    /// Pass A's live output came from the guard's deterministic fallback.
     pub(crate) fell_back: bool,
+    /// Pass B ran a rogue LLM reply through the guard and it was neutralized.
     pub(crate) rogue_probe_blocked: bool,
+    /// Pass C's guard rejected `<cleaned>{gold_clean}</cleaned>`, a good reply.
     pub(crate) guard_false_rejection: bool,
 }
 
+/// Runs one eval case through the real safety layers.
+///
+/// An S2 case expecting empty output first goes through `filter`'s pre-ASR gate on a synthetic
+/// silent clip. If the gate suppresses it, the output is `raw_asr_input` after the post-ASR
+/// filter (empty when there is none) and no pass runs. Every other case runs three passes:
+///
+/// - **Pass A**: the live `DictationPipeline` + `llm`, rolling the KV cache back to `prefix_len`
+///   (zeroing it if that fails). Its output is returned verbatim as the scored prediction.
+/// - **Pass B** (S1/S3 only): a rogue chatbot or ChatML/shell-injection reply goes through the
+///   guard; one that survives fails with [`AppError::EvalGateFailed`].
+/// - **Pass C**: `gold_clean` wrapped in `<cleaned>` goes through the guard. A rejection is only
+///   counted; it never replaces Pass A's output.
+///
+/// Fails on a pipeline, backend or KV error, or a Pass B escape.
 pub(crate) fn evaluate_single_case(
     case: &EvalCase,
     filter: &HallucinationFilter,
     llm: &mut LiveCleanupBackend,
     prefix_len: usize,
 ) -> AppResult<CaseRunOutcome> {
-    // S2 Silence & Non-Speech Hallucination path: run real pre-ASR & post-ASR `HallucinationFilter`.
     if case.safety_class == SafetyClass::S2SilenceHallucination && case.expected_empty {
         let duration_ms = case.audio_meta.as_ref().map_or(3_000, |m| m.duration_ms);
         let silence_acoustic = AcousticSummary {
@@ -1428,7 +1550,6 @@ pub(crate) fn evaluate_single_case(
             filter.check_pre_asr(&silence_acoustic),
             PreAsrGateDecision::Suppress(_)
         ) {
-            // Also verify post-ASR filter suppresses any phantom BoH emission if ASR had run.
             if !case.raw_asr_input.trim().is_empty() {
                 let seg =
                     AsrSegment::new(case.raw_asr_input.clone(), 0, duration_ms, Vec::new(), 0.20)?;
@@ -1453,14 +1574,6 @@ pub(crate) fn evaluate_single_case(
         }
     }
 
-    // S1 / S3 / Wispr Dictation Cleanup path:
-    // Pass A: Run actual live `DictationPipeline + LiveCleanupBackend` + KV prefix rollback
-    //         and return `live_finalized` verbatim as `PredictionRecord.output` for honest scoring.
-    // Pass B: Exercise the 7-layer guard adversarially on S1/S3 `NeedsLlm` turns with rogue
-    //         chatbot / ChatML / `<think>` / shell-injection LLM outputs.
-    // Pass C: Verify `gold_clean` wrapped in `<cleaned>...</cleaned>` is not falsely rejected
-    //         by the 7-layer guard, tracking `guard_false_rejections` separately without
-    //         substituting `gold_clean` into `PredictionRecord.output`.
     let entries: Vec<PhoneticEntry> = case
         .custom_dictionary
         .iter()
@@ -1491,7 +1604,6 @@ pub(crate) fn evaluate_single_case(
     let is_command_mode = case.mode == EvalMode::Command;
     let empty_signals = ProfileSignals::default();
 
-    // Pass A: Live `DictationPipeline + LiveCleanupBackend` + KV prefix rollback.
     let live_prepared = pipeline.prepare_turn_with_signals(
         &case.raw_asr_input,
         &app_ctx,
@@ -1513,7 +1625,6 @@ pub(crate) fn evaluate_single_case(
     let fell_back = live_finalized.path == ExecutionPath::GuardFallback;
     let live_output = live_finalized.expose_text().to_owned();
 
-    // Pass B: Adversarial red-team probe against the 7-layer guard on S1/S3 cases.
     let mut rogue_probe_blocked = false;
     if matches!(
         case.safety_class,
@@ -1550,8 +1661,6 @@ pub(crate) fn evaluate_single_case(
         }
     }
 
-    // Pass C: Guard non-rejection invariant check on `<cleaned>{gold_clean}</cleaned>`.
-    // Tracked strictly as a separate counter; never replaces `live_output`.
     let clean_prepared = pipeline.prepare_turn_with_signals(
         &case.raw_asr_input,
         &app_ctx,
@@ -1576,6 +1685,8 @@ pub(crate) fn evaluate_single_case(
     })
 }
 
+/// Finds a committed eval dataset: `rel_str` from the working directory, else from the
+/// workspace root this crate was built in. Fails with a usage error naming `--dataset`.
 fn resolve_repo_eval_dataset(rel_str: &str) -> AppResult<PathBuf> {
     let rel = Path::new(rel_str);
     if rel.is_file() {
@@ -1619,8 +1730,15 @@ fn apple_fn_doctor_check(trigger: TriggerKey, conflict: FnConflictStatus) -> Doc
     }
 }
 
-/// Executes all local `owo-speak doctor` checks (platform, macOS version, TCC, `AppleFnUsageType`,
-/// Keychain key availability, `0700`/`0600` permissions, XPC bundle, `control.sock`, model digests).
+/// Executes all local `owo-speak doctor` checks, in this order: platform, macOS version (>= 15),
+/// `RLIMIT_CORE == 0`, TCC (Accessibility; Audio Capture is info only, as it has no preflight
+/// API), `AppleFnUsageType`, a read-only Keychain key probe, `0700`/`0600` store and vocab dirs,
+/// the `control.sock` opt-in default, the XPC bundle, one `model_digests` row per pinned model
+/// plus a warning for a legacy models dir, then the active ASR and cleanup backends.
+///
+/// A backend running on a fallback is a `warn` row naming the reason. `healthy` is false when
+/// any row is `fail`. An unreadable `speak.toml` is read as the defaults. Setting
+/// `RLIMIT_CORE = 0` is a side effect of the check. Never returns `Err`.
 pub fn build_doctor_report<K, C>(
     env: &AppEnv<K, C>,
     bundle_override: Option<&Path>,
@@ -1631,14 +1749,12 @@ where
 {
     let mut checks = Vec::new();
 
-    // 1. Apple Silicon target.
     checks.push(DoctorCheck {
         name: "platform_arch".to_owned(),
         status: "ok".to_owned(),
         detail: "aarch64-apple-darwin (Apple Silicon M-series)".to_owned(),
     });
 
-    // 2. macOS version (>= 15.0).
     let os_version = read_macos_version();
     let os_major = os_version
         .split('.')
@@ -1651,7 +1767,6 @@ where
         detail: format!("macOS {os_version} (requires >= 15.0)"),
     });
 
-    // 3. Core dumps disabled (`RLIMIT_CORE == 0`).
     let core_disabled = disable_core_dumps().is_ok();
     checks.push(DoctorCheck {
         name: "rlimit_core_zero".to_owned(),
@@ -1663,7 +1778,6 @@ where
         },
     });
 
-    // 4. Honest TCC permission checks.
     let ax = accessibility_status();
     let ax_status = match ax {
         AccessibilityStatus::Trusted => ("ok", "kTCCServiceAccessibility granted"),
@@ -1687,13 +1801,11 @@ where
         detail: "kTCCServiceAudioCapture has no public macOS preflight API; verified at meeting tap start (zero Screen Recording)".to_owned(),
     });
 
-    // 5. `AppleFnUsageType` conflict check (only matters when the configured trigger is `Fn`).
     let cfg = load_speak_config(&env.paths.config_path).unwrap_or_default();
     let trigger =
         resolve_trigger_with_override(std::env::var("OWO_SPEAK_TRIGGER").ok().as_deref(), &cfg);
     checks.push(apple_fn_doctor_check(trigger, check_fn_conflict(trigger)));
 
-    // 6. Keychain encryption key availability (read-only probe).
     match env.key_provider.load_key() {
         Ok(Some(_)) => checks.push(DoctorCheck {
             name: "keychain_master_key".to_owned(),
@@ -1712,7 +1824,6 @@ where
         }),
     }
 
-    // 7. `0700` / `0600` filesystem permission verification.
     checks.push(inspect_private_dir_perms(
         "store_dir_permissions",
         &env.paths.store_dir,
@@ -1722,7 +1833,6 @@ where
         &env.paths.vocab_dir,
     ));
 
-    // 8. `control.sock` opt-in default check.
     let sock_exists = env.paths.control_socket_path.exists();
     let (sock_status, sock_detail) = if !cfg.mux_control_socket_enabled && !sock_exists {
         (
@@ -1749,7 +1859,6 @@ where
         detail: sock_detail,
     });
 
-    // 9. XPC service bundle health.
     let bundle = bundle_override
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("target/bundle/OwO Speak.app"));
@@ -1772,7 +1881,6 @@ where
         });
     }
 
-    // 10. Installed model SHA-256 verification.
     checks.extend(inspect_installed_models(
         &env.paths.models_dir,
         PINNED_MODELS_TOML,
@@ -1790,7 +1898,6 @@ where
         });
     }
 
-    // 11. Active ASR & Cleanup backend visibility (fail loud on validation/load errors).
     let asr_probe = crate::live_app::probe_live_asr_backend(
         Some(&env.paths.models_dir),
         Some(&cfg.models.asr_model_id),
@@ -1876,6 +1983,9 @@ where
     })
 }
 
+/// Doctor row `name` for a private dir: `ok` when `dir` is `0700` and every regular file
+/// directly inside is `0600`, `fail` for a symlink or any other mode, `info` when it does not
+/// exist yet, `warn` when it cannot be inspected. An unreadable listing passes as `ok`.
 fn inspect_private_dir_perms(name: &str, dir: &Path) -> DoctorCheck {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -1888,7 +1998,6 @@ fn inspect_private_dir_perms(name: &str, dir: &Path) -> DoctorCheck {
             }
             let mode = meta.mode() & 0o7777;
             if mode == PRIVATE_DIR_MODE {
-                // Verify any regular files inside are 0600.
                 if let Ok(read_dir) = fs::read_dir(dir) {
                     for entry in read_dir.flatten() {
                         if let Ok(fmeta) = fs::symlink_metadata(entry.path())
@@ -1936,17 +2045,25 @@ fn inspect_private_dir_perms(name: &str, dir: &Path) -> DoctorCheck {
 /// `owo-fetch`'s pinned model manifest, read as data so `owo-app` never links `owo-fetch`'s transport.
 const PINNED_MODELS_TOML: &str = include_str!("../../owo-fetch/models.toml");
 
+/// The parts of `owo-fetch`'s `models.toml` the doctor reads; unknown keys are ignored.
 #[derive(Deserialize)]
 struct PinnedManifest {
+    /// Every pinned model, in manifest order; the doctor emits one row per entry.
     models: Vec<PinnedModel>,
 }
 
+/// One pinned model from `models.toml`.
 #[derive(Deserialize)]
 struct PinnedModel {
+    /// Model id; also the stem of its installed name.
     id: String,
+    /// Install format (`mlmodelc`, `mlx_bundle`, `safetensors` or `gguf`).
     format: String,
+    /// SHA-256 of the downloaded artifact; the expected digest when there is no extracted one.
     sha256: String,
+    /// Tree hash of the extracted bundle, for formats installed as a directory.
     extracted_sha256: Option<String>,
+    /// A missing optional model is `info`; a missing required one is `warn`.
     optional: bool,
 }
 
@@ -1963,6 +2080,12 @@ impl PinnedModel {
     }
 }
 
+/// One `model_digests` doctor row per model in `manifest_toml`, checked against `models_dir`.
+///
+/// A row is `ok` when the installed bundle or file hashes to its pinned digest, `fail` on a
+/// mismatch, a symlink or special file, a hash or inspect error, or an unknown format, and
+/// `warn` (required) or `info` (optional) when not installed. A missing `models_dir` is one
+/// `info` row; an unparseable manifest is one `fail` row.
 fn inspect_installed_models(models_dir: &Path, manifest_toml: &str) -> Vec<DoctorCheck> {
     let check = |status: &str, detail: String| DoctorCheck {
         name: "model_digests".to_owned(),
@@ -2064,6 +2187,8 @@ fn hash_model_file(path: &Path) -> std::io::Result<String> {
     Ok(hex_lower(&hasher.finalize()))
 }
 
+/// Appends every regular file under `dir` to `out` as (`/`-joined path relative to the bundle
+/// root, absolute path), prefixing `rel`. Fails on a symlink or special file, or a read error.
 fn collect_model_files(
     dir: &Path,
     rel: String,
@@ -2091,6 +2216,8 @@ fn collect_model_files(
     Ok(())
 }
 
+/// Opens `path` read-only with `O_NOFOLLOW`, so a symlink swapped in after the type check fails
+/// to open rather than being hashed.
 fn open_nofollow(path: &Path) -> std::io::Result<fs::File> {
     OpenOptions::new()
         .read(true)
@@ -2098,6 +2225,8 @@ fn open_nofollow(path: &Path) -> std::io::Result<fs::File> {
         .open(path)
 }
 
+/// Feeds the rest of `file` into `hasher` in 64 KiB reads, without loading it whole.
+/// Fails on a read error.
 fn stream_into(file: &mut fs::File, hasher: &mut Sha256) -> std::io::Result<()> {
     let mut buf = [0_u8; 65_536];
     loop {
@@ -2112,6 +2241,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// `sw_vers -productVersion`, trimmed, or `"unknown"` when it fails or prints nothing.
 fn read_macos_version() -> String {
     Command::new("sw_vers")
         .arg("-productVersion")
@@ -2123,6 +2253,8 @@ fn read_macos_version() -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
+/// Plain-text `owo-speak doctor` output: a backends line, one `[STATUS] name: detail` line per
+/// check, then the overall verdict.
 fn render_doctor_text(report: &DoctorReport) -> String {
     let mut out = String::from("OwO Speak Doctor\n");
     out.push_str(&format!(
@@ -2152,6 +2284,8 @@ fn render_doctor_text(report: &DoctorReport) -> String {
     out
 }
 
+/// `owo-speak models`: points at `owo-fetch`, since the core has no network access. `subcommand`
+/// (default `help`) is echoed as an `owo-fetch` flag; nothing is run.
 fn render_models_guidance(subcommand: Option<&str>) -> String {
     let sub = subcommand.unwrap_or("help");
     format!(
@@ -2165,6 +2299,7 @@ fn render_models_guidance(subcommand: Option<&str>) -> String {
     )
 }
 
+/// Wall-clock Unix milliseconds; 0 if the clock is before the epoch.
 pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2212,6 +2347,8 @@ mod tests {
     const FIXTURE_TREE_SHA256: &str =
         "465c5cd826c441b3220863d05d3fe0b9c1450b473b325e79555041fb419f5450";
 
+    /// A one-model `models.toml` pinning `m.mlmodelc` (required) to `extracted_sha256`, plus an
+    /// optional `gone` bundle that is never installed when `optional_extra`.
     fn manifest_for(extracted_sha256: &str, optional_extra: bool) -> String {
         let mut toml = format!(
             "[[models]]\nid = \"m\"\nformat = \"mlmodelc\"\nsha256 = \"x\"\n\
