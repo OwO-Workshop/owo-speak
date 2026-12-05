@@ -460,7 +460,7 @@ fn finalize_returns_error_when_worker_thread_panics() -> AsrResult<()> {
     impl AsrBackend for PanickingBackend {
         fn transcribe_segment(&mut self, _request: &AsrRequest) -> AsrResult<AsrTranscript> {
             // Simulates a backend bug: finalize must surface it, not return a partial transcript.
-            panic!("simulated ASR backend panic");
+            std::panic::resume_unwind(Box::new("simulated ASR backend panic"))
         }
         fn supports_hotwords(&self) -> bool {
             false
