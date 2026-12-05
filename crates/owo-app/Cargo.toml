@@ -40,16 +40,16 @@ objc2-app-kit = { workspace = true, features = [
     "objc2-core-foundation",
 ] }
 objc2-foundation = { workspace = true, features = ["NSGeometry", "NSRunLoop", "NSTimer", "objc2-core-foundation"] }
-owo-asr = { version = "=0.1.0", path = "../owo-asr", features = ["coreml-ane", "apple-speech-macos26"] }
-owo-audio = { version = "=0.1.0", path = "../owo-audio" }
+owo-asr = { version = "=0.2.0", path = "../owo-asr", features = ["coreml-ane", "apple-speech-macos26"] }
+owo-audio = { version = "=0.2.0", path = "../owo-audio" }
 owo-core.workspace = true
-owo-core-xpc = { version = "=0.1.0", path = "../owo-core-xpc" }
+owo-core-xpc = { version = "=0.2.0", path = "../owo-core-xpc" }
 owo-dictation.workspace = true
-owo-eval = { version = "=0.1.0", path = "../owo-eval" }
-owo-llm = { version = "=0.1.0", path = "../owo-llm" }
-owo-macos = { version = "=0.1.0", path = "../owo-macos" }
-owo-meeting = { version = "=0.1.0", path = "../owo-meeting" }
-owo-store = { version = "=0.1.0", path = "../owo-store" }
+owo-eval = { version = "=0.2.0", path = "../owo-eval" }
+owo-llm = { version = "=0.2.0", path = "../owo-llm" }
+owo-macos = { version = "=0.2.0", path = "../owo-macos" }
+owo-meeting = { version = "=0.2.0", path = "../owo-meeting" }
+owo-store = { version = "=0.2.0", path = "../owo-store" }
 getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
