@@ -672,8 +672,26 @@ fn is_forbidden_invisible_or_control(ch: char) -> bool {
     (0xE0000..=0xE007F).contains(&code)
         // Zero-width characters (ZWSP, ZWNJ, ZWJ, WORD JOINER, BOM).
         || matches!(code, 0x200B..=0x200D | 0x2060 | 0xFEFF)
-        // Invisible format chars (soft hyphen, CGJ, Mongolian vowel separator, invisible math).
-        || matches!(code, 0x00AD | 0x034F | 0x180E | 0x2061..=0x2064)
+        // The rest of Unicode Default_Ignorable_Code_Point: renders as nothing, so it can hide or
+        // split a word (soft hyphen, CGJ, LRM/RLM, fillers, variation selectors, invisible math).
+        || matches!(
+            code,
+            0x00AD
+                | 0x034F
+                | 0x061C
+                | 0x115F..=0x1160
+                | 0x17B4..=0x17B5
+                | 0x180B..=0x180F
+                | 0x200E..=0x200F
+                | 0x2060..=0x206F
+                | 0x3164
+                | 0xFE00..=0xFE0F
+                | 0xFFA0
+                | 0xFFF0..=0xFFF8
+                | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A
+                | 0xE0080..=0xE0FFF
+        )
         // Bidirectional override/isolate control characters.
         || matches!(code, 0x202A..=0x202E | 0x2066..=0x2069)
         // C0 controls (except `\n` and `\t`), DEL, and C1 controls.
