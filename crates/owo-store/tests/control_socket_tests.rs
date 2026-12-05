@@ -20,15 +20,19 @@ use owo_store::{
     save_dictionary_encrypted, save_snippets_encrypted, verify_peer_credentials,
 };
 
+/// Per-process counter that keeps every [`ShortTestDir`] path unique across parallel tests.
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Short test directory under `CARGO_TARGET_TMPDIR` to stay comfortably within macOS's
 /// 104-byte Unix domain socket `sun_path` limit while never touching `/tmp`.
 struct ShortTestDir {
+    /// The `0700` directory; removed on drop.
     path: PathBuf,
 }
 
 impl ShortTestDir {
+    /// Creates a fresh `0700` directory `s-<tag>-<pid>-<n>` under `CARGO_TARGET_TMPDIR`,
+    /// replacing any leftover from an earlier run. Fails with the underlying I/O error.
     fn new(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         fs::create_dir_all(&base)?;
@@ -55,6 +59,8 @@ impl Drop for ShortTestDir {
     }
 }
 
+/// Builds a two-segment meeting transcript `id` created at `ts` ms, titled `title`, in a
+/// Terminal app context. Fails if `StoredTranscript::new` rejects the record.
 fn sample_transcript(id: &str, ts: u64, title: &str) -> Result<StoredTranscript, StoreError> {
     let record = TranscriptRecord {
         record_id: id.to_owned(),
@@ -115,9 +121,10 @@ fn control_socket_disabled_by_default_binds_nothing() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+/// Peer euid checks, then socket path hardening: `/tmp`, a group-writable parent, a symlink
+/// and a regular file at the socket path must all fail closed.
 #[test]
 fn peer_euid_verification_and_socket_hardening() -> Result<(), Box<dyn std::error::Error>> {
-    // Pure UID comparison checks.
     check_peer_euid(501, 501)?;
     assert!(matches!(
         check_peer_euid(502, 501),
@@ -127,14 +134,12 @@ fn peer_euid_verification_and_socket_hardening() -> Result<(), Box<dyn std::erro
         })
     ));
 
-    // Real macOS getpeereid() on an active UnixStream pair succeeds and matches geteuid().
     let (a, _b) = UnixStream::pair()?;
     let peer_uid = verify_peer_credentials(&a)?;
     // SAFETY: `geteuid` takes no arguments and never fails.
     let expected_uid = unsafe { libc::geteuid() };
     assert_eq!(peer_uid, expected_uid);
 
-    // Socket path hardening: symlink, regular file, /tmp, and 0720 parent dir must all fail closed.
     let fixture = ShortTestDir::new("hard")?;
     let store = Arc::new(TranscriptStore::open(
         fixture.path().join("t"),
@@ -145,7 +150,6 @@ fn peer_euid_verification_and_socket_hardening() -> Result<(), Box<dyn std::erro
         ..SpeakConfig::default()
     };
 
-    // /tmp rejected.
     assert!(matches!(
         ControlSocketServer::bind_if_enabled(
             &enabled,
@@ -157,7 +161,7 @@ fn peer_euid_verification_and_socket_hardening() -> Result<(), Box<dyn std::erro
         Err(StoreError::Core(OwoError::UnsafePath { .. }))
     ));
 
-    // Group-writable parent dir rejected.
+    // 0o720 is group-writable: another user in the group could swap the socket.
     let bad_parent = fixture.path().join("w");
     fs::create_dir(&bad_parent)?;
     fs::set_permissions(&bad_parent, Permissions::from_mode(0o720))?;
@@ -175,7 +179,6 @@ fn peer_euid_verification_and_socket_hardening() -> Result<(), Box<dyn std::erro
         }))
     ));
 
-    // Symlink at socket path rejected.
     let decoy = fixture.path().join("decoy");
     fs::write(&decoy, b"x")?;
     let sym_sock = fixture.path().join("sym.sock");
@@ -191,7 +194,7 @@ fn peer_euid_verification_and_socket_hardening() -> Result<(), Box<dyn std::erro
         Err(StoreError::Core(OwoError::SymlinkRejected { .. }))
     ));
 
-    // Regular file at socket path rejected (never blindly unlinked).
+    // A regular file at the socket path must be rejected, never unlinked.
     let reg_sock = fixture.path().join("reg.sock");
     fs::write(&reg_sock, b"keep-me")?;
     assert!(matches!(
@@ -261,7 +264,6 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
     )?
     .ok_or("expected enabled control socket server")?;
 
-    // Verify 0600 permissions on actual Unix socket file.
     let sock_meta = fs::symlink_metadata(server.socket_path())?;
     assert!(sock_meta.file_type().is_socket());
     assert_eq!(sock_meta.permissions().mode() & 0o777, PRIVATE_FILE_MODE);
@@ -269,7 +271,6 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
     let handle = server.spawn()?;
     let bound_path = handle.socket_path().to_path_buf();
 
-    // 1. status
     let raw_status = ControlSocketClient::request(&bound_path, &ControlRequest::Status)?;
     let status_resp: ControlResponse<StatusResponse> = serde_json::from_slice(&raw_status)?;
     assert_eq!(
@@ -292,7 +293,6 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         }
     );
 
-    // 2. list_transcripts
     let raw_list = ControlSocketClient::request(
         &bound_path,
         &ControlRequest::ListTranscripts {
@@ -310,7 +310,6 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         other => return Err(format!("unexpected list_transcripts response: {other:?}").into()),
     }
 
-    // 3. get_transcript
     let raw_get = ControlSocketClient::request(
         &bound_path,
         &ControlRequest::GetTranscript {
@@ -328,7 +327,6 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         other => return Err(format!("unexpected get_transcript response: {other:?}").into()),
     }
 
-    // 4. list_snippets
     let raw_snip = ControlSocketClient::request(&bound_path, &ControlRequest::ListSnippets)?;
     let snip_resp: ControlResponse<SnippetsResponse> = serde_json::from_slice(&raw_snip)?;
     match snip_resp {
@@ -340,7 +338,6 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         other => return Err(format!("unexpected list_snippets response: {other:?}").into()),
     }
 
-    // 4b. list_dictionary
     let raw_dict = ControlSocketClient::request(&bound_path, &ControlRequest::ListDictionary)?;
     let dict_resp: ControlResponse<DictionaryResponse> = serde_json::from_slice(&raw_dict)?;
     match dict_resp {
@@ -353,7 +350,6 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         other => return Err(format!("unexpected list_dictionary response: {other:?}").into()),
     }
 
-    // 4c. get_settings
     let raw_settings = ControlSocketClient::request(&bound_path, &ControlRequest::GetSettings)?;
     let settings_resp: ControlResponse<SettingsResponse> = serde_json::from_slice(&raw_settings)?;
     match settings_resp {
@@ -364,7 +360,6 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         other => return Err(format!("unexpected get_settings response: {other:?}").into()),
     }
 
-    // 5. Invalid transcript IDs (.., /, index, control chars) return structured error.
     for bad_id in ["../etc", "a/b", "index", "bad\u{0007}id"] {
         let raw_err = ControlSocketClient::request(
             &bound_path,
@@ -385,7 +380,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         );
     }
 
-    // 6. Unknown / mutation verbs and malformed JSON fail closed cleanly.
+    // The socket is read-only: mutation verbs must fail closed like malformed JSON.
     for bad_payload in [
         br#"{"op":"delete_transcript","id":"rec-1"}"#.as_slice(),
         br#"{"op":"exec","cmd":"id"}"#.as_slice(),
@@ -406,7 +401,6 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         );
     }
 
-    // 7. Exact boundary (== 16 KiB) passes framing, while 16 KiB + 1 is rejected with request_too_large.
     let prefix = b"{\"op\":\"status\"";
     let suffix = b"}";
     let pad_len = MAX_CONTROL_REQUEST_BYTES - prefix.len() - suffix.len();
@@ -430,7 +424,6 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         } if error.code == "request_too_large"
     ));
 
-    // Missing transcript returns not_found; invalid pagination returns invalid_pagination.
     let raw_missing = ControlSocketClient::request(
         &bound_path,
         &ControlRequest::GetTranscript {
@@ -462,7 +455,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         } if error.code == "invalid_pagination"
     ));
 
-    // 8. Server stays healthy after all error probes and cleans up socket on shutdown.
+    // The error probes above must not have wedged the server.
     let raw_after = ControlSocketClient::request(&bound_path, &ControlRequest::Status)?;
     let after_resp: ControlResponse<StatusResponse> = serde_json::from_slice(&raw_after)?;
     assert!(matches!(after_resp, ControlResponse::Ok { ok: true, .. }));
@@ -470,7 +463,6 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
     handle.shutdown()?;
     assert!(!bound_path.exists());
 
-    // 9. Synchronous accept_once serves a single authenticated request and cleans up on drop.
     let sync_sock = fixture.path().join("sync.sock");
     let sync_server = ControlSocketServer::bind_if_enabled(
         &cfg,
@@ -521,7 +513,7 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         &store_dir,
         InMemoryKeyProvider::new(),
     )?);
-    // Persist a newer meeting and an older dictation -> get_latest_dictation must pick dictation!
+    // An older dictation and a newer meeting: get_latest_dictation must skip the meeting.
     let dict_record = TranscriptRecord {
         record_id: "dict-100".to_owned(),
         mode: SessionMode::Dictation,
@@ -544,7 +536,6 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
     )?)?;
     store.save(&sample_transcript("meet-200", 2_500, "Newer meeting")?)?;
 
-    // Persist encrypted personal dictionary.
     save_dictionary_encrypted(
         &cfg_dir,
         store.key_provider(),
@@ -555,7 +546,7 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         )?],
     )?;
 
-    // Persist one encrypted feedback trace with secret-ish raw text that MUST NOT leak in summary.
+    // The trace's text carries markers that must never appear in the feedback summary.
     let fb_store = Arc::new(FeedbackStore::open(&fb_dir, InMemoryKeyProvider::new())?);
     let fb_settings = FeedbackSettings {
         enabled: true,
@@ -611,7 +602,6 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
     let handle = server.spawn()?;
     let bound_path = handle.socket_path().to_path_buf();
 
-    // 1. Apply JSONL stdin-pipe state update and verify extended backwards-compatible `status`.
     let pipe_line = serde_json::to_string(&ControlPipeMessage::StateUpdate {
         timestamp_unix_ms: 4_000,
         state: ControlLiveState {
@@ -638,7 +628,6 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         other => return Err(format!("unexpected status response: {other:?}").into()),
     }
 
-    // 2. get_latest_dictation returns newest Dictation record (skipping newer Meeting).
     let raw_latest =
         ControlSocketClient::request(&bound_path, &ControlRequest::GetLatestDictation)?;
     let latest_resp: ControlResponse<LatestDictationResponse> =
@@ -652,7 +641,6 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         other => return Err(format!("unexpected get_latest_dictation: {other:?}").into()),
     }
 
-    // 3. list_dictionary returns encrypted dictionary entries.
     let raw_dict = ControlSocketClient::request(&bound_path, &ControlRequest::ListDictionary)?;
     let dict_resp: ControlResponse<DictionaryResponse> = serde_json::from_slice(&raw_dict)?;
     match dict_resp {
@@ -663,7 +651,6 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         other => return Err(format!("unexpected list_dictionary: {other:?}").into()),
     }
 
-    // 4. get_feedback_summary returns counts/metrics ONLY (zero raw text).
     let raw_fb = ControlSocketClient::request(&bound_path, &ControlRequest::GetFeedbackSummary)?;
     let raw_fb_str = std::str::from_utf8(&raw_fb)?;
     assert!(!raw_fb_str.contains("RAW_SECRET_PHRASE"));
@@ -680,8 +667,6 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         other => return Err(format!("unexpected get_feedback_summary: {other:?}").into()),
     }
 
-    // 5. watch_events: up to MAX_WATCH_EVENT_CLIENTS (4) concurrent subscribers succeed,
-    //    receive initial snapshot + live events, and the 5th is rejected with `too_many_clients`.
     let mut readers = Vec::new();
     for _ in 0..MAX_WATCH_EVENT_CLIENTS {
         let stream = ControlSocketClient::subscribe_events(&bound_path)?;
@@ -699,7 +684,6 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         readers.push(reader);
     }
 
-    // 5th concurrent watcher must be rejected immediately with `too_many_clients`.
     let fifth = ControlSocketClient::subscribe_events(&bound_path)?;
     let mut fifth_reader = BufReader::new(fifth);
     let mut fifth_line = String::new();
@@ -716,7 +700,6 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         "expected too_many_clients for 5th watcher, got {fifth_resp:?}"
     );
 
-    // Publish an event over the stdin pipe -> all 4 watchers receive it!
     let ev_line = serde_json::to_string(&ControlPipeMessage::Event {
         event: ControlEvent::DictationCommitted {
             timestamp_unix_ms: 5_000,
@@ -742,7 +725,6 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         ));
     }
 
-    // Drop one watcher -> slot is reclaimed so a new client can subscribe cleanly.
     drop(readers.pop());
     // The watcher thread frees the slot on its next 50 ms poll, so retry until it does; the
     // 10 s deadline is a hang guard only.

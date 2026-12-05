@@ -1,4 +1,4 @@
-//! TDD tests for `ProgressiveAsrSession`: VAD pause dispatch (`>= 250 ms`),
+//! TDD tests for `ProgressiveAsrSession`: VAD pause dispatch (default `500 ms`),
 //! `10 s` lowest-energy window split, `< 100 ms` tail-only `finalize()` timing on
 //! 20+ second utterances, strict chronological ordering, silence gating, and `cancel()`.
 
@@ -15,8 +15,10 @@ use owo_asr::{
 };
 use owo_audio::{VAD_FRAME_SAMPLES, VadDecision};
 
+/// Duration of one `VAD_FRAME_SAMPLES` frame at 16 kHz (`256` samples = `16 ms`).
 const FRAME_DURATION_MS: u64 = 16;
 
+/// Returns one VAD frame of a 320 Hz sine at `amplitude`.
 fn speech_frame(amplitude: f32) -> Vec<f32> {
     (0..VAD_FRAME_SAMPLES)
         .map(|i| {
@@ -26,10 +28,14 @@ fn speech_frame(amplitude: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Returns one VAD frame of digital silence.
 fn silence_frame() -> Vec<f32> {
     vec![0.0_f32; VAD_FRAME_SAMPLES]
 }
 
+/// Pushes `ms` (rounded up to whole frames) of [`speech_frame`] audio flagged as speech
+/// (probability `0.92`), advancing `host_time` by one frame in nanoseconds per frame.
+/// Returns the first `push_frame` error.
 fn push_speech_ms(
     session: &mut ProgressiveAsrSession,
     ms: u64,
@@ -52,6 +58,9 @@ fn push_speech_ms(
     Ok(())
 }
 
+/// Pushes `ms` (rounded up to whole frames) of silence flagged as non-speech (probability
+/// `0.02`), advancing `host_time` by one frame in nanoseconds per frame. Returns the first
+/// `push_frame` error.
 fn push_silence_ms(
     session: &mut ProgressiveAsrSession,
     ms: u64,
@@ -74,8 +83,11 @@ fn push_silence_ms(
 }
 
 /// Custom backend recording the exact duration (ms) of every received clause.
+/// Each call answers with one `clause<N>` word spanning the clause, at `5 ms` inference.
 struct ClauseRecorderBackend {
+    /// Duration of every clause received, in call order; shared with the test.
     clause_durations_ms: Arc<std::sync::Mutex<Vec<u64>>>,
+    /// `N` for the next `clause<N>` label.
     next_index: usize,
 }
 
@@ -171,14 +183,13 @@ fn dispatches_clauses_on_vad_pause_and_stitches_monotonic_timestamps() -> AsrRes
     let mut host_time = 1_000_000_u64;
 
     push_speech_ms(&mut session, 1_200, 0.2, &mut host_time)?;
-    // A brief 320 ms hesitation does NOT prematurely split at default 500 ms clause pause.
+    // 320 ms of silence stays under the default 500 ms clause pause, so nothing splits.
     push_silence_ms(&mut session, 320, &mut host_time)?;
     assert_eq!(session.progress().clauses_dispatched, 0);
-    // Extending silence past 500 ms dispatches clause 0 while user is still dictating.
+    // 224 ms more takes the pause to 544 ms, past 500 ms, so clause 0 dispatches.
     push_silence_ms(&mut session, 224, &mut host_time)?;
     assert_eq!(session.progress().clauses_dispatched, 1);
 
-    // Trailing tail clause (1.2 s) is flushed on finalize().
     push_speech_ms(&mut session, 1_200, 0.2, &mut host_time)?;
     let transcript = session.finalize()?;
 
@@ -189,7 +200,6 @@ fn dispatches_clauses_on_vad_pause_and_stitches_monotonic_timestamps() -> AsrRes
     assert_eq!(transcript.segments.len(), 2);
     assert_eq!(transcript.metrics.clauses_dispatched, 2);
 
-    // Verify strictly monotonic segment and word timestamps across clause boundary.
     let mut prev_word_end = 0_u64;
     for seg in &transcript.segments {
         assert!(seg.end_ms >= seg.start_ms);
@@ -214,8 +224,8 @@ fn splits_continuous_speech_at_max_window_using_lowest_energy_frame() -> AsrResu
         ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
     let mut host_time = 10_000_u64;
 
-    // 9.0 s loud speech, then a 160 ms low-energy dip around 9.0–9.16 s, then 1.0 s loud speech.
-    // At 10.0 s cap, the splitter should pick the low-energy dip (~9.0-9.2 s) rather than 10.0 s!
+    // 9.0 s loud speech, a 160 ms low-energy dip at 9.0-9.16 s, then 1.0 s loud speech: at the
+    // 10 s cap the split must land in the dip, not at 10 s.
     push_speech_ms(&mut session, 9_000, 0.25, &mut host_time)?;
     push_speech_ms(&mut session, 160, 0.015, &mut host_time)?;
     push_speech_ms(&mut session, 1_000, 0.25, &mut host_time)?;
@@ -247,11 +257,12 @@ fn splits_continuous_speech_at_max_window_using_lowest_energy_frame() -> AsrResu
 /// Simulated ANE throughput (`15 ms` per audio second, `~66x` real time), as in the wall-clock gate.
 const MODELED_ANE_MS_PER_AUDIO_SEC: f64 = 15.0;
 
+/// Deterministic twin of the ignored wall-clock gate below: the budget holds because
+/// `finalize()` transcribes only the tail, so this asserts the work it does, not the runner's
+/// clock.
 #[test]
 fn twenty_second_multi_clause_finalize_sends_only_tail_within_100ms_modeled_budget() -> AsrResult<()>
 {
-    // Deterministic twin of the ignored wall-clock gate below: the budget holds because
-    // finalize() transcribes only the tail, so assert the work it does, not the runner's clock.
     let durations = Arc::new(std::sync::Mutex::new(Vec::new()));
     let backend = ClauseRecorderBackend {
         clause_durations_ms: Arc::clone(&durations),
@@ -308,9 +319,6 @@ fn twenty_second_multi_clause_finalize_sends_only_tail_within_100ms_modeled_budg
 #[test]
 #[ignore = "wall-clock perf gate; run locally on Apple Silicon with -- --ignored"]
 fn twenty_second_multi_clause_finalize_completes_under_100ms_tail_budget() -> AsrResult<()> {
-    // Simulated ANE throughput: ~20 ms per audio second (50x real-time, conservative vs 110-300x).
-    // A 22 s utterance processed synchronously would take ~440 ms; progressive overlap leaves
-    // only a ~1.5 s tail (~30 ms inference), well under the 100 ms release budget!
     let backend = FixtureAsrBackend::new(vec![
         FixtureResponse::Text {
             text: "clause one alpha".to_owned(),
@@ -344,15 +352,14 @@ fn twenty_second_multi_clause_finalize_completes_under_100ms_tail_budget() -> As
         ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
     let mut host_time = 0_u64;
 
-    // 4 prior clauses * 5 s = 20 s of speech, each separated by 512 ms VAD pause (>= 500 ms default).
+    // 4 clauses * 5 s = 20 s of speech, each closed by a 512 ms pause (>= 500 ms default).
     for clause_idx in 0..4 {
         push_speech_ms(&mut session, 5_000, 0.2, &mut host_time)?;
         push_silence_ms(&mut session, 512, &mut host_time)?;
         assert_eq!(session.progress().clauses_dispatched, clause_idx + 1);
     }
 
-    // Give the background worker realistic speaking time while the user speaks the final 1.5 s tail
-    // (simulating real wall-clock speaking time for the 1.5 s tail; worker finishes prior clauses).
+    // Up to 2 s stands in for the user speaking the tail while the worker commits the clauses.
     let wait_deadline = Instant::now() + Duration::from_secs(2);
     while session.progress().clauses_committed < 4 && Instant::now() < wait_deadline {
         std::thread::sleep(Duration::from_millis(5));
@@ -367,7 +374,6 @@ fn twenty_second_multi_clause_finalize_completes_under_100ms_tail_budget() -> As
     assert_eq!(snapshot[0], (0, "clause one alpha".to_owned()));
     assert_eq!(snapshot[3], (3, "clause four delta".to_owned()));
 
-    // User finishes speaking the final 1.5 s tail and releases hotkey -> finalize().
     push_speech_ms(&mut session, 1_500, 0.2, &mut host_time)?;
     let start_finalize = Instant::now();
     let transcript = session.finalize()?;
@@ -390,6 +396,7 @@ fn twenty_second_multi_clause_finalize_completes_under_100ms_tail_budget() -> As
 fn silence_only_session_emits_zero_output_without_invoking_backend() -> AsrResult<()> {
     let calls = Arc::new(AtomicUsize::new(0));
 
+    /// Counts its calls on the shared counter and returns an empty transcript.
     struct CountingBackend(Arc<AtomicUsize>);
     impl AsrBackend for CountingBackend {
         fn transcribe_segment(&mut self, _request: &AsrRequest) -> AsrResult<AsrTranscript> {
@@ -426,6 +433,7 @@ fn silence_only_session_emits_zero_output_without_invoking_backend() -> AsrResul
 fn cancel_aborts_queued_clauses_cleanly_without_hanging() -> AsrResult<()> {
     let calls = Arc::new(AtomicUsize::new(0));
 
+    /// Counts its calls on the shared counter, then sleeps 25 ms per call.
     struct SlowCountingBackend(Arc<AtomicUsize>);
     impl AsrBackend for SlowCountingBackend {
         fn transcribe_segment(&mut self, _request: &AsrRequest) -> AsrResult<AsrTranscript> {
@@ -527,7 +535,6 @@ fn variable_clause_latencies_preserve_strict_chronological_order_and_propagate_e
     );
     assert_eq!(transcript.segments.len(), 3);
 
-    // Verify backend error propagates cleanly without panicking.
     let failing_backend = FixtureAsrBackend::new(vec![FixtureResponse::Error(
         owo_asr::FixtureErrorKind::InferenceFailed,
     )]);
@@ -542,7 +549,9 @@ fn variable_clause_latencies_preserve_strict_chronological_order_and_propagate_e
 }
 
 /// Backend capturing raw 16 kHz PCM slices delivered per clause for onset/overlap/padding assertions.
+/// Each call answers with one `seg<N>` word, `N` being the clause's 1-based capture index.
 struct PcmCaptureBackend {
+    /// PCM of every clause received, in call order; shared with the test.
     clauses: Arc<std::sync::Mutex<Vec<Vec<f32>>>>,
 }
 
@@ -592,7 +601,7 @@ fn pre_speech_lookback_ring_prepends_200ms_and_retains_160ms_trailing_pad() -> A
         ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
     let mut host_time = 10_000_000_u64;
 
-    // Push 320 ms (20 frames) of identifiable low-amplitude pre-speech onset audio (below start threshold).
+    // 320 ms (20 frames) of marked onset audio at probability 0.15, under the 0.42 start threshold.
     for frame_idx in 0..20_u32 {
         let marker = 0.0005 * ((frame_idx + 1) as f32);
         let frame = vec![marker; VAD_FRAME_SAMPLES];
@@ -607,7 +616,7 @@ fn pre_speech_lookback_ring_prepends_200ms_and_retains_160ms_trailing_pad() -> A
         host_time += FRAME_DURATION_MS * 1_000_000;
     }
 
-    // Speech starts for 160 ms (10 frames), followed by 512 ms (32 frames >= 500 ms default) silence pause.
+    // 160 ms (10 frames) of speech, then a 512 ms pause (32 frames, >= 500 ms default).
     push_speech_ms(&mut session, 160, 0.20, &mut host_time)?;
     push_silence_ms(&mut session, 512, &mut host_time)?;
     assert_eq!(session.progress().clauses_dispatched, 1);
@@ -618,14 +627,14 @@ fn pre_speech_lookback_ring_prepends_200ms_and_retains_160ms_trailing_pad() -> A
     let clauses = captured.lock().map_err(|_| AsrError::WorkerDisconnected)?;
     assert_eq!(clauses.len(), 1);
     let pcm = &clauses[0];
-    // Expected: >= 200 ms lookback (13 frames = 208 ms) + 160 ms speech (10 frames) + 160 ms trailing pad (10 frames) = 528 ms (8448 samples).
+    // >= 200 ms lookback (13 frames = 208 ms) + 160 ms speech + 160 ms pad = 528 ms (8448 samples).
     assert!(
         pcm.len() >= (200 + 160 + 160) * 16,
         "expected >= 520 ms (lookback + speech + 160 ms pad), got {} samples ({} ms)",
         pcm.len(),
         pcm.len() / 16
     );
-    // First sample must come from the 200 ms lookback window (frame index 7 -> marker = 0.0040), NOT zero and NOT speech!
+    // The 13-frame lookback starts at onset frame 7 of 20, whose marker is 0.0005 * 8 = 0.0040.
     let expected_first_marker = 0.0005 * 8.0;
     assert!(
         (pcm[0] - expected_first_marker).abs() < 1e-6,
@@ -647,7 +656,7 @@ fn asymmetric_vad_hysteresis_applies_start_continue_and_180ms_hangover() -> AsrR
     let tone = speech_frame(0.12);
     let silent = silence_frame();
 
-    // 1. Idle: prob 0.35 (< 0.42 start threshold) must NOT trigger speech.
+    // 1. Idle: 0.35 is under the 0.42 start threshold, so speech must not start.
     for _ in 0..5 {
         session.push_frame(
             &tone,
@@ -661,7 +670,7 @@ fn asymmetric_vad_hysteresis_applies_start_continue_and_180ms_hangover() -> AsrR
     }
     assert_eq!(session.progress().active_buffer_samples, 0);
 
-    // 2. Idle: prob 0.44 (>= 0.42 start threshold, even with is_speech == false) STARTS speech!
+    // 2. Idle: 0.44 reaches the 0.42 start threshold, so speech starts even with is_speech false.
     for _ in 0..4 {
         session.push_frame(
             &tone,
@@ -675,8 +684,8 @@ fn asymmetric_vad_hysteresis_applies_start_continue_and_180ms_hangover() -> AsrR
     }
     assert!(session.progress().active_buffer_samples > 0);
 
-    // 3. Brief 144 ms (9 frames < 180 ms hangover) voiceless closure followed by prob 0.33 (>= 0.30 continue)
-    //    must CONTINUE the same clause without splitting!
+    // 3. A 144 ms closure (9 frames) stays inside the 180 ms hangover, so 0.33 (>= 0.30
+    //    continue threshold) keeps the same clause.
     for _ in 0..9 {
         session.push_frame(
             &silent,
@@ -705,8 +714,8 @@ fn asymmetric_vad_hysteresis_applies_start_continue_and_180ms_hangover() -> AsrR
         "144 ms gap + 0.33 continuation must stay in the same clause"
     );
 
-    // 4. After > 180 ms hangover (12 silent frames = 192 ms), prob 0.33 (< 0.42) must NOT reset
-    //    silence; 20 more silent frames reach 512 ms >= 500 ms default and dispatch the clause!
+    // 4. 12 silent frames (192 ms) outlast the hangover, so 0.33 (< 0.42) no longer resets the
+    //    pause; 20 more frames reach 512 ms >= 500 ms default and dispatch the clause.
     for _ in 0..12 {
         session.push_frame(
             &silent,
@@ -750,8 +759,8 @@ fn max_window_split_preserves_320ms_audio_overlap_across_boundary() -> AsrResult
         ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
     let mut host_time = 0_u64;
 
-    // Push 650 unique 16 ms frames (10.4 s) where each frame has a distinct DC-offset-free
-    // identifiable amplitude ramp so we can verify exact sample-for-sample 320 ms overlap.
+    // 650 frames (10.4 s) with distinct amplitudes, so the 320 ms overlap can be compared sample
+    // for sample; frames 560..570 are the low-energy dip the split should land in.
     for frame_idx in 0..650_u32 {
         let base_amp = if (560..570).contains(&frame_idx) {
             0.02
@@ -775,7 +784,7 @@ fn max_window_split_preserves_320ms_audio_overlap_across_boundary() -> AsrResult
     let clauses = captured.lock().map_err(|_| AsrError::WorkerDisconnected)?;
     assert_eq!(clauses.len(), 2);
 
-    let overlap_samples = (owo_asr::MAX_WINDOW_SPLIT_OVERLAP_MS as usize) * 16; // 320 ms = 5120 samples
+    let overlap_samples = (owo_asr::MAX_WINDOW_SPLIT_OVERLAP_MS as usize) * 16;
     assert!(clauses[0].len() >= overlap_samples);
     assert!(clauses[1].len() >= overlap_samples);
     let c0_tail = &clauses[0][clauses[0].len() - overlap_samples..];
@@ -791,6 +800,7 @@ fn max_window_split_preserves_320ms_audio_overlap_across_boundary() -> AsrResult
 fn progressive_session_marks_dispatched_requests_as_progressive_chunks() -> AsrResult<()> {
     let seen_flags = Arc::new(std::sync::Mutex::new(Vec::new()));
 
+    /// Records each request's progressive-chunk flag on the shared list.
     struct FlagRecorderBackend(Arc<std::sync::Mutex<Vec<bool>>>);
     impl AsrBackend for FlagRecorderBackend {
         fn transcribe_segment(&mut self, request: &AsrRequest) -> AsrResult<AsrTranscript> {
