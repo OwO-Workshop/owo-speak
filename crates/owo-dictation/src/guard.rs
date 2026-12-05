@@ -1638,6 +1638,7 @@ fn capitalize_first_alpha(text: &str) -> String {
     out
 }
 
+/// Counts whitespace-separated words, punctuation attached; `"a, b."` is 2.
 fn count_words(text: &str) -> usize {
     text.split_whitespace().count()
 }
@@ -1892,9 +1893,8 @@ fn numeric_run_keys(text: &str) -> HashSet<String> {
 
 /// Every window of up to [`MAX_RUN_WINDOW`] contiguous numbers in `text`, as its digit parts.
 ///
-/// Spoken numbers are folded per sentence (`eight fifty` -> 8, 50); `.`, `?`, `!` and `;` end a
-/// sentence unless a digit follows, so `4.50` stays whole and `one hundred. and fifty` splits. A
-/// run continues across [`MONEY_RUN_CONNECTORS`] and `and a half` (never a bare `and`: `five and
+/// Spoken numbers are folded per sentence (`eight fifty` -> 8, 50) and a run never crosses a
+/// sentence end (see [`split_number_sentences`]). A run continues across [`MONEY_RUN_CONNECTORS`] and `and a half` (never a bare `and`: `five and
 /// six` is not 56); inside a run `oh` reads 0 and `half` reads 5.
 fn numeric_run_windows(text: &str) -> Vec<Vec<String>> {
     let folded: Vec<Vec<String>> = split_number_sentences(text)
@@ -2093,9 +2093,9 @@ fn zlib_ratio(bytes: &[u8]) -> Option<f64> {
 /// expansion, and optional camelCase splitting for accurate Jaccard lexical grounding.
 ///
 /// Spoken numbers fold per sentence (see [`split_number_sentences`]), as in [`numeric_run_windows`].
-///
-/// Drops stopwords and all-zero numbers, maps unit words to their ITN abbreviation (`seconds` ->
-/// `sec`), and with `include_compound_numbers` adds each adjacent digit pair joined (`4 18` -> `418`).
+/// Drops stopwords and all-zero numbers, and maps unit words to their ITN abbreviation (`seconds`
+/// -> `sec`). With `include_compound_numbers` it also adds every non-zero [`numeric_run_keys`]
+/// join (`four eighteen` -> `418`).
 fn extract_content_stems(
     text: &str,
     split_camel: bool,
