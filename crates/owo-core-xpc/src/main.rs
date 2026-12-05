@@ -11,19 +11,86 @@ use std::ffi::c_void;
 use std::process::ExitCode;
 use std::sync::{Mutex, OnceLock};
 
-use owo_asr::FixtureAsrBackend;
+use owo_asr::{AsrBackend, AsrError, AsrRequest, AsrResult, AsrTranscript};
 use owo_core::{CleanupProvider, KeychainKeyProvider, ModelSelection, disable_core_dumps};
 use owo_dictation::{DictationPipeline, PhoneticIndex, PipelineConfig, SnippetEngine};
 use owo_store::{TranscriptStore, default_transcript_store_dir};
 
 use owo_core_xpc::{
-    CoreEngine, CoreResponse, DualChannelShmemRing, LiveCleanupBackend, MAX_XPC_FRAME_BYTES,
-    OWO_CORE_XPC_SERVICE_ID, OWO_UI_BUNDLE_ID, RawXpcObject, XpcPeerAuthPolicy,
-    accept_authenticated_peer, default_models_dir, encode_response, extract_event_payload,
-    resolve_live_cleanup_backend, run_xpc_main, send_reply_payload,
+    BackendConfig, CoreEngine, CoreResponse, DualChannelShmemRing, LiveAsrBox, LiveCleanupBackend,
+    MAX_XPC_FRAME_BYTES, OWO_CORE_XPC_SERVICE_ID, OWO_UI_BUNDLE_ID, RawXpcObject, Reconfigured,
+    XpcPeerAuthPolicy, accept_authenticated_peer, default_models_dir, encode_response,
+    extract_event_payload, open_live_asr_backend_for_model, resolve_live_cleanup_backend,
+    run_xpc_main, send_reply_payload,
 };
 
-type LiveEngine = CoreEngine<FixtureAsrBackend, LiveCleanupBackend, KeychainKeyProvider>;
+type LiveEngine = CoreEngine<LiveAsrBox, LiveCleanupBackend, KeychainKeyProvider>;
+
+/// Stand-in ASR when neither Parakeet nor Apple Speech opens: every call fails with the reason,
+/// so the XPC still starts and serves cleanup.
+struct UnavailableAsr(String);
+
+impl AsrBackend for UnavailableAsr {
+    fn transcribe_segment(&mut self, _request: &AsrRequest) -> AsrResult<AsrTranscript> {
+        Err(AsrError::BackendUnavailable {
+            backend: "live-asr",
+            reason: self.0.clone(),
+        })
+    }
+
+    fn supports_hotwords(&self) -> bool {
+        false
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "unavailable"
+    }
+}
+
+/// Opens the live ASR + cleanup backends for `config` from the container models dir and logs
+/// what is active (and why anything fell back) to stderr.
+fn open_backends(config: &BackendConfig) -> Reconfigured<LiveAsrBox, LiveCleanupBackend> {
+    let models_dir = default_models_dir().filter(|dir| dir.is_dir());
+    let (asr, asr_fallback_reason) =
+        match open_live_asr_backend_for_model(models_dir.as_deref(), Some(&config.asr_model_id)) {
+            Ok((backend, _, reason)) => (LiveAsrBox(backend), reason),
+            Err(err) => {
+                let reason = err.to_string();
+                (
+                    LiveAsrBox(Box::new(UnavailableAsr(reason.clone()))),
+                    Some(reason),
+                )
+            }
+        };
+    let cleanup = resolve_live_cleanup_backend(
+        models_dir.as_deref(),
+        config.cleanup_provider,
+        &config.cleanup_model_id,
+        config.lora_adapter_path.as_deref(),
+    );
+    let fallback = |reason: &Option<String>| {
+        reason
+            .as_deref()
+            .map(|r| format!(" (fallback: {r})"))
+            .unwrap_or_default()
+    };
+    eprintln!(
+        "owo-core-xpc: active asr backend = {}{}",
+        asr.backend_name(),
+        fallback(&asr_fallback_reason)
+    );
+    eprintln!(
+        "owo-core-xpc: active cleanup backend = {}{}",
+        cleanup.label,
+        fallback(&cleanup.fallback_reason)
+    );
+    Reconfigured {
+        asr,
+        llm: cleanup.backend,
+        asr_fallback_reason,
+        cleanup_fallback_reason: cleanup.fallback_reason,
+    }
+}
 
 static ENGINE: OnceLock<Mutex<LiveEngine>> = OnceLock::new();
 static ACTIVE_SHMEM: OnceLock<Mutex<Option<DualChannelShmemRing>>> = OnceLock::new();
@@ -59,29 +126,23 @@ fn init_engine(core_dumps_disabled: bool) -> Result<(), String> {
     let snippets = SnippetEngine::compile(Vec::new()).map_err(|e| e.to_string())?;
     let phonetic = PhoneticIndex::build(Vec::new()).map_err(|e| e.to_string())?;
     let dictation = DictationPipeline::new(snippets, phonetic, PipelineConfig::default());
-    let models_dir = default_models_dir().filter(|dir| dir.is_dir());
-    let cleanup = resolve_live_cleanup_backend(
-        models_dir.as_deref(),
-        CleanupProvider::Auto,
-        &ModelSelection::default().cleanup_model_id,
-        None,
-    );
-    eprintln!(
-        "owo-core-xpc: active cleanup backend = {}{}",
-        cleanup.label,
-        cleanup
-            .fallback_reason
-            .as_deref()
-            .map(|r| format!(" (fallback: {r})"))
-            .unwrap_or_default()
-    );
+    let defaults = ModelSelection::default();
+    let config = BackendConfig {
+        asr_model_id: defaults.asr_model_id,
+        cleanup_provider: CleanupProvider::Auto,
+        cleanup_model_id: defaults.cleanup_model_id,
+        lora_adapter_path: None,
+    };
+    let opened = open_backends(&config);
     let engine = CoreEngine::new(
-        FixtureAsrBackend::new(Vec::new()),
-        cleanup.backend,
+        opened.asr,
+        opened.llm,
         dictation,
         store,
         core_dumps_disabled,
-    );
+    )
+    .with_fallback_reasons(opened.asr_fallback_reason, opened.cleanup_fallback_reason)
+    .with_reconfigure(config, Box::new(open_backends));
     let _ = ENGINE.set(Mutex::new(engine));
     let _ = ACTIVE_SHMEM.set(Mutex::new(None));
     Ok(())
@@ -114,7 +175,7 @@ unsafe extern "C" fn handle_peer_event(peer: RawXpcObject, event: RawXpcObject, 
     };
 
     let reply_bytes = match extracted {
-        Ok((req_bytes, maybe_shmem)) => {
+        Ok((req_bytes, maybe_shmem, pcm)) => {
             if let Some((ptr, len)) = maybe_shmem {
                 // SAFETY: `extract_event_payload` returned a fresh `xpc_shmem_map` mapping.
                 if let Ok(ring) =
@@ -128,7 +189,7 @@ unsafe extern "C" fn handle_peer_event(peer: RawXpcObject, event: RawXpcObject, 
             if let Some(engine_lock) = ENGINE.get()
                 && let Ok(mut engine) = engine_lock.lock()
             {
-                engine.handle_raw_frame(&req_bytes)
+                engine.handle_raw_frame_with_pcm(&req_bytes, pcm.as_ref().map(|p| p.as_slice()))
             } else {
                 br#"{"kind":"error","code":"unavailable","message":"core engine unavailable"}"#
                     .to_vec()

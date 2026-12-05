@@ -5,7 +5,10 @@
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr::NonNull;
 
+use zeroize::Zeroizing;
+
 use crate::error::{XpcCoreError, XpcCoreResult};
+use crate::protocol::MAX_XPC_PCM_BYTES;
 
 /// Canonical XPC service bundle identifier embedded inside `OwO Speak.app/Contents/XPCServices/`.
 pub const OWO_CORE_XPC_SERVICE_ID: &str = "dev.constdecimalserrno.owo-speak.core";
@@ -18,6 +21,9 @@ pub const XPC_KEY_PAYLOAD: &str = "owo_payload";
 
 /// XPC dictionary key carrying the `xpc_shmem_t` handle for the 256 KiB dual-channel PCM ring.
 pub const XPC_KEY_SHMEM: &str = "owo_shmem";
+
+/// XPC dictionary key carrying the `TranscribeSegment` PCM sidecar (`f32` little-endian bytes).
+pub const XPC_KEY_PCM: &str = "owo_pcm";
 
 /// Opaque handle representing a macOS `xpc_object_t` / `xpc_connection_t`.
 pub type RawXpcObject = *mut c_void;
@@ -314,14 +320,27 @@ impl XpcClientConnection {
         Ok(Self { conn })
     }
 
-    /// Sends a bounded byte payload (and optional `xpc_shmem_t` handle) synchronously and returns
-    /// the raw reply payload bytes.
+    /// Sends a bounded byte payload (plus an optional `xpc_shmem_t` handle and `owo_pcm` sidecar)
+    /// synchronously and returns the raw reply payload bytes.
     pub fn send_request_sync(
         &self,
         payload_bytes: &[u8],
         shmem: Option<&XpcShmemHandle>,
+        pcm: Option<&[u8]>,
         max_reply_bytes: usize,
     ) -> XpcCoreResult<Vec<u8>> {
+        if let Some(pcm) = pcm
+            && pcm.len() > MAX_XPC_PCM_BYTES
+        {
+            return Err(XpcCoreError::FrameTooLarge {
+                actual: pcm.len(),
+                max: MAX_XPC_PCM_BYTES,
+            });
+        }
+        let key_pcm = CString::new(XPC_KEY_PCM).map_err(|_| XpcCoreError::Codec {
+            context: "xpc pcm key",
+            message: "invalid C key".to_owned(),
+        })?;
         let key_payload = CString::new(XPC_KEY_PAYLOAD).map_err(|_| XpcCoreError::Codec {
             context: "xpc payload key",
             message: "invalid C key".to_owned(),
@@ -343,6 +362,13 @@ impl XpcClientConnection {
                 payload_bytes.as_ptr(),
                 payload_bytes.len(),
             );
+        }
+
+        if let Some(pcm) = pcm {
+            // SAFETY: `msg` and `key_pcm` are valid; `pcm` is readable for its length.
+            unsafe {
+                owo_xpc_dict_set_bytes(msg, key_pcm.as_ptr(), pcm.as_ptr(), pcm.len());
+            }
         }
 
         if let Some(shmem_handle) = shmem {
@@ -450,11 +476,17 @@ pub unsafe fn accept_authenticated_peer(
 /// Mapped `(base_ptr, byte_len)` shared-memory view obtained via `xpc_shmem_map`.
 pub type MappedShmemRegion = (NonNull<u8>, usize);
 
-/// Extracted XPC request bytes paired with an optional mapped `xpc_shmem` region.
-pub type ExtractedEventPayload = (Vec<u8>, Option<MappedShmemRegion>);
+/// Extracted XPC request bytes paired with an optional mapped `xpc_shmem` region and an optional
+/// `owo_pcm` sidecar copy (zeroized on drop).
+pub type ExtractedEventPayload = (
+    Vec<u8>,
+    Option<MappedShmemRegion>,
+    Option<Zeroizing<Vec<u8>>>,
+);
 
-/// Extracts bounded request bytes (and optional mapped `xpc_shmem_t` pointer/len) from a live
-/// incoming XPC dictionary event.
+/// Extracts bounded request bytes (plus an optional mapped `xpc_shmem_t` pointer/len and an
+/// optional `owo_pcm` sidecar of at most `MAX_XPC_PCM_BYTES`) from a live incoming XPC
+/// dictionary event.
 ///
 /// # Safety
 /// `event` must be a valid `xpc_object_t` delivered to an XPC connection event handler.
@@ -488,6 +520,23 @@ pub unsafe fn extract_event_payload(
     // SAFETY: `data_ptr` is valid for `len` bytes for the duration of this event handler call.
     let bytes = unsafe { std::slice::from_raw_parts(data_ptr, len).to_vec() };
 
+    let Ok(key_pcm) = CString::new(XPC_KEY_PCM) else {
+        return None;
+    };
+    let mut pcm_len: usize = 0;
+    // SAFETY: `event` is a verified `xpc_dictionary_t` and `key_pcm` is NUL-terminated.
+    let pcm_ptr = unsafe { owo_xpc_dict_get_bytes(event, key_pcm.as_ptr(), &raw mut pcm_len) };
+    if pcm_len > MAX_XPC_PCM_BYTES {
+        return Some(Err(XpcCoreError::FrameTooLarge {
+            actual: pcm_len,
+            max: MAX_XPC_PCM_BYTES,
+        }));
+    }
+    let pcm = (!pcm_ptr.is_null()).then(|| {
+        // SAFETY: `pcm_ptr` is valid for `pcm_len` bytes for the duration of this handler call.
+        Zeroizing::new(unsafe { std::slice::from_raw_parts(pcm_ptr, pcm_len) }.to_vec())
+    });
+
     let mapped_shmem = CString::new(XPC_KEY_SHMEM).ok().and_then(|key_shmem| {
         // SAFETY: `event` is a valid `xpc_dictionary_t`.
         let shmem_obj = unsafe { owo_xpc_dict_get_value(event, key_shmem.as_ptr()) };
@@ -503,7 +552,7 @@ pub unsafe fn extract_event_payload(
         NonNull::new(out_ptr.cast::<u8>()).map(|nn| (nn, mapped_len))
     });
 
-    Some(Ok((bytes, mapped_shmem)))
+    Some(Ok((bytes, mapped_shmem, pcm)))
 }
 
 /// Sends a reply dictionary carrying `reply_bytes` back to `peer` for `original_event`.

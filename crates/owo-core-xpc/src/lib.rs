@@ -15,12 +15,16 @@ pub mod live_asr;
 pub mod live_backend;
 /// Bounded, redacted XPC wire request/response protocol.
 pub mod protocol;
+/// `AsrBackend` / `CleanupBackend` proxies that run inside `owo-core.xpc`.
+pub mod remote;
 /// Zero-copy 256 KiB dual-channel `mmap` SPSC PCM ring (`Ch0: Me` + `Ch1: Others`).
 pub mod shmem;
 /// Audited `libxpc` FFI wrapper enforcing peer code-signing auth before activation.
 pub mod xpc_ffi;
 
-pub use engine::{CoreEngine, CoreTransport, InProcessCoreTransport, XpcCoreClient};
+pub use engine::{
+    CoreEngine, CoreTransport, InProcessCoreTransport, ReconfigureHook, Reconfigured, XpcCoreClient,
+};
 pub use error::{XpcCoreError, XpcCoreResult};
 pub use live_asr::{
     LiveAsrBox, LiveAsrFlavor, LiveAsrProbe, approved_model_root_for,
@@ -33,16 +37,19 @@ pub use live_backend::{
     xpc_models_dir,
 };
 pub use protocol::{
-    CoreRequest, CoreResponse, DictationReply, MAX_INLINE_PCM_SAMPLES, MAX_XPC_FRAME_BYTES,
-    decode_request, decode_response, encode_request, encode_response,
+    BackendConfig, CleanupLifecycleAction, CleanupTextReply, CoreRequest, CoreResponse,
+    DictationReply, MAX_INLINE_PCM_SAMPLES, MAX_XPC_FRAME_BYTES, MAX_XPC_PCM_BYTES, WireCandidate,
+    WireHotword, WireRamState, WireSegment, WireTranscript, WireWord, decode_pcm_sidecar,
+    decode_request, decode_response, encode_pcm_sidecar, encode_request, encode_response,
 };
+pub use remote::{CoreBackends, RemoteAsrBackend, RemoteCleanupBackend};
 pub use shmem::{
     DUAL_SHMEM_CHANNEL_SAMPLES, DUAL_SHMEM_MIN_BYTES, DualChannelShmemRing, ShmemChannel,
     ShmemMicConsumer, ShmemTapConsumer,
 };
 pub use xpc_ffi::{
     OWO_CORE_XPC_SERVICE_ID, OWO_UI_BUNDLE_ID, RawXpcEventCallback, RawXpcObject,
-    RawXpcPeerCallback, XPC_KEY_PAYLOAD, XPC_KEY_SHMEM, XpcClientConnection, XpcPeerAuthPolicy,
-    XpcShmemHandle, accept_authenticated_peer, extract_event_payload, run_xpc_main,
-    send_reply_payload,
+    RawXpcPeerCallback, XPC_KEY_PAYLOAD, XPC_KEY_PCM, XPC_KEY_SHMEM, XpcClientConnection,
+    XpcPeerAuthPolicy, XpcShmemHandle, accept_authenticated_peer, extract_event_payload,
+    run_xpc_main, send_reply_payload,
 };
