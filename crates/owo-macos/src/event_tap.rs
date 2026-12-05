@@ -415,8 +415,8 @@ unsafe extern "C-unwind" fn tap_callback(
 
     let mut swallow_event = false;
     let maybe_event = match event_type {
-        // Fn is observed, never swallowed: macOS fires the Globe action below `CGEventTap` even on
-        // `NULL`, and dropping it would break Fn+key for other apps (docs/research/06-os-integration.md).
+        // Fn is observed, never swallowed: dropping it breaks Fn+key for other apps, and the Globe
+        // action is reported to fire below `CGEventTap` anyway (docs/research/06-os-integration.md).
         CGEventType::FlagsChanged => {
             ctx.fn_held = flags.contains(ModifierFlags::SECONDARY_FN);
             Some(RawTapEvent::FlagsChanged {
