@@ -1355,15 +1355,19 @@ impl CleanupBackend for Qwen3MetalEngine {
         if self.ram_state == RamState::DeepSleep {
             return Ok(());
         }
-        if self.ram_state == RamState::Active && self.high_water_kv_pos > 0 {
-            let _ = self.zero_kv_range(0, self.high_water_kv_pos);
-        }
+        // A failed wipe is reported, but the weights are still released: memory pressure wins.
+        let zeroed = if self.ram_state == RamState::Active && self.high_water_kv_pos > 0 {
+            self.zero_kv_range(0, self.high_water_kv_pos)
+        } else {
+            Ok(())
+        };
         let _ = self.runtime.in_flight_tracker().drain_all();
         self.active = None;
         self.static_prefix_len = 0;
         self.kv_pos = 0;
         self.high_water_kv_pos = 0;
         self.ram_state = RamState::DeepSleep;
+        zeroed?;
         Ok(())
     }
 

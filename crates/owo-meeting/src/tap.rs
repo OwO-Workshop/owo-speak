@@ -389,7 +389,9 @@ impl<O: TapTeardownOps> TapLifecycleGuard<O> {
 
 impl<O: TapTeardownOps> Drop for TapLifecycleGuard<O> {
     fn drop(&mut self) {
-        let _ = self.teardown();
+        if let Err(err) = self.teardown() {
+            eprintln!("owo-meeting: system audio tap teardown failed on drop: {err}");
+        }
     }
 }
 

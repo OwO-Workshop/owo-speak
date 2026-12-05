@@ -19,6 +19,10 @@ fn run() -> FetchResult<()> {
 
     let output = execute_command(command, &manifest, &env, &transport)?;
     for warning in &output.warnings {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the install already succeeded; a lost warning must not turn it into a failure"
+        )]
         let _ = writeln!(io::stderr(), "{warning}");
     }
     io::stdout()
@@ -34,6 +38,10 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "stderr is the last channel left; the exit code still reports failure"
+            )]
             let _ = writeln!(io::stderr(), "error: {err}");
             ExitCode::FAILURE
         }

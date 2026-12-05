@@ -886,7 +886,7 @@ mod tests {
         ) {
             assert!(scratch.join("owo_pill.metallib").is_file());
         }
-        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::remove_dir_all(&scratch)?;
         Ok(())
     }
 }

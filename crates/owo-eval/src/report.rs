@@ -24,6 +24,10 @@ pub fn render_json_report(report: &EvalReport) -> EvalResult<String> {
 }
 
 /// Renders an [`EvalReport`] into a concise GitHub-flavored Markdown summary table.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write for String is infallible"
+)]
 pub fn render_markdown_report(report: &EvalReport) -> String {
     let mut out = String::new();
     let verdict = if report.all_gates_passed {

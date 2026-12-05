@@ -102,7 +102,9 @@ fn bench_q4_workload(
                 );
             }
             end_encoding(&enc);
-            let _ = rt.commit_and_wait(cb, "bench_qmv");
+            if let Err(err) = rt.commit_and_wait(cb, "bench_qmv") {
+                eprintln!("owo-qwen3-metal bench: bench_qmv failed: {err}");
+            }
         });
     });
 
@@ -138,7 +140,9 @@ fn bench_q4_workload(
                 );
             }
             end_encoding(&enc);
-            let _ = rt.commit_and_wait(cb, "bench_qmm_m8");
+            if let Err(err) = rt.commit_and_wait(cb, "bench_qmm_m8") {
+                eprintln!("owo-qwen3-metal bench: bench_qmm_m8 failed: {err}");
+            }
         });
     });
 
@@ -174,7 +178,9 @@ fn bench_q4_workload(
                 );
             }
             end_encoding(&enc);
-            let _ = rt.commit_and_wait(cb, "bench_qmm");
+            if let Err(err) = rt.commit_and_wait(cb, "bench_qmm") {
+                eprintln!("owo-qwen3-metal bench: bench_qmm failed: {err}");
+            }
         });
     });
 

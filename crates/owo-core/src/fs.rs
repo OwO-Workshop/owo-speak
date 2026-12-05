@@ -48,8 +48,14 @@ impl TempPathGuard {
 
 impl Drop for TempPathGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = fs::remove_file(path);
+        if let Some(path) = self.0.take()
+            && let Err(err) = fs::remove_file(&path)
+            && err.kind() != ErrorKind::NotFound
+        {
+            eprintln!(
+                "owo-core: failed to remove temp file {}: {err}",
+                path.display()
+            );
         }
     }
 }

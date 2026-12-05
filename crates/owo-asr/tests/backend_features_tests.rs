@@ -54,8 +54,10 @@ mod coreml_ane_tests {
                 .parent()
                 .and_then(Path::parent)
                 .and_then(Path::parent)
+                && let Err(err) = fs::remove_dir_all(parent)
+                && err.kind() != std::io::ErrorKind::NotFound
             {
-                let _ = fs::remove_dir_all(parent);
+                eprintln!("owo-asr test: failed to remove {}: {err}", parent.display());
             }
         }
     }

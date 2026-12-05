@@ -94,9 +94,10 @@ struct ClauseRecorderBackend {
 impl AsrBackend for ClauseRecorderBackend {
     fn transcribe_segment(&mut self, request: &AsrRequest) -> AsrResult<AsrTranscript> {
         let dur = request.duration_ms();
-        if let Ok(mut guard) = self.clause_durations_ms.lock() {
-            guard.push(dur);
-        }
+        self.clause_durations_ms
+            .lock()
+            .map_err(|_| AsrError::WorkerDisconnected)?
+            .push(dur);
         let label = format!("clause{}", self.next_index);
         self.next_index += 1;
         let word = WordSpan::new(label.clone(), 0, dur.max(1), 0.95)?;
@@ -559,11 +560,13 @@ impl AsrBackend for PcmCaptureBackend {
     fn transcribe_segment(&mut self, request: &AsrRequest) -> AsrResult<AsrTranscript> {
         let samples = request.samples_16k().to_vec();
         let dur = request.duration_ms().max(1);
-        let idx = if let Ok(mut guard) = self.clauses.lock() {
+        let idx = {
+            let mut guard = self
+                .clauses
+                .lock()
+                .map_err(|_| AsrError::WorkerDisconnected)?;
             guard.push(samples);
             guard.len()
-        } else {
-            0
         };
         let label = format!("seg{idx}");
         let word = WordSpan::new(label.clone(), 0, dur, 0.95)?;
@@ -804,9 +807,10 @@ fn progressive_session_marks_dispatched_requests_as_progressive_chunks() -> AsrR
     struct FlagRecorderBackend(Arc<std::sync::Mutex<Vec<bool>>>);
     impl AsrBackend for FlagRecorderBackend {
         fn transcribe_segment(&mut self, request: &AsrRequest) -> AsrResult<AsrTranscript> {
-            if let Ok(mut guard) = self.0.lock() {
-                guard.push(request.is_progressive_chunk());
-            }
+            self.0
+                .lock()
+                .map_err(|_| AsrError::WorkerDisconnected)?
+                .push(request.is_progressive_chunk());
             Ok(AsrTranscript::empty(AsrMetrics::default()))
         }
         fn supports_hotwords(&self) -> bool {

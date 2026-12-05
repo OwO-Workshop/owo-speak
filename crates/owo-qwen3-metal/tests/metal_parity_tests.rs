@@ -46,7 +46,13 @@ fn create_private_test_dir(tag: &str) -> PathBuf {
         "owo-qwen3-metal-{tag}-{}-{seq}",
         std::process::id()
     ));
-    let _ = fs::remove_dir_all(&dir);
+    if let Err(err) = fs::remove_dir_all(&dir) {
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::NotFound,
+            "clear stale test dir: {err}"
+        );
+    }
     assert!(ensure_private_dir(&dir).is_ok());
     dir
 }
@@ -134,7 +140,8 @@ fn test_real_mlx_config_with_both_quantization_keys_prefers_quantization() {
         Some((64, 4)),
         "load result: {loaded:?}"
     );
-    let _ = fs::remove_dir_all(&dir);
+    let removed = fs::remove_dir_all(&dir);
+    assert!(removed.is_ok(), "remove test dir: {removed:?}");
 }
 
 #[test]
@@ -155,9 +162,11 @@ fn test_security_pickle_ban_symlink_escape_sha256_and_corrupt_safetensors() {
     let root = create_private_test_dir("sec");
     let outside_dir = create_private_test_dir("sec-outside");
     let outside_file = outside_dir.join("secret.safetensors");
-    let _ = fs::write(&outside_file, b"not-allowed");
+    let wrote = fs::write(&outside_file, b"not-allowed");
+    assert!(wrote.is_ok(), "write outside fixture: {wrote:?}");
     let escaped_link = root.join("escape.safetensors");
-    let _ = symlink(&outside_file, &escaped_link);
+    let linked = symlink(&outside_file, &escaped_link);
+    assert!(linked.is_ok(), "create escape symlink: {linked:?}");
 
     let synth_cfg = Qwen3Config::synthetic_for_tests(1, 64, 128, 4, 2, 32, 32, 32, QuantBits::Q4);
     assert!(synth_cfg.is_ok());
@@ -179,7 +188,8 @@ fn test_security_pickle_ban_symlink_escape_sha256_and_corrupt_safetensors() {
     let mut bomb_bytes = Vec::new();
     bomb_bytes.extend_from_slice(&(u64::MAX / 2).to_le_bytes());
     bomb_bytes.extend_from_slice(&[0_u8; 32]);
-    let _ = fs::write(&bomb_path, &bomb_bytes);
+    let wrote = fs::write(&bomb_path, &bomb_bytes);
+    assert!(wrote.is_ok(), "write header bomb fixture: {wrote:?}");
     let bomb_res = LoadedQwen3Weights::load(
         rt.device(),
         rt.in_flight_tracker(),
@@ -244,8 +254,10 @@ fn test_security_pickle_ban_symlink_escape_sha256_and_corrupt_safetensors() {
     );
     assert!(good_pin_res.is_ok());
 
-    let _ = fs::remove_dir_all(&root);
-    let _ = fs::remove_dir_all(&outside_dir);
+    let removed = fs::remove_dir_all(&root);
+    assert!(removed.is_ok(), "remove test dir: {removed:?}");
+    let removed = fs::remove_dir_all(&outside_dir);
+    assert!(removed.is_ok(), "remove test dir: {removed:?}");
 }
 
 #[test]
@@ -331,7 +343,8 @@ fn test_16kb_mmap_odd_file_sizes_and_drop_drain_guard() {
         assert_eq!(rt.in_flight_tracker().tracked_count(), 0);
     }
 
-    let _ = fs::remove_dir_all(&dir);
+    let removed = fs::remove_dir_all(&dir);
+    assert!(removed.is_ok(), "remove test dir: {removed:?}");
 }
 
 #[test]

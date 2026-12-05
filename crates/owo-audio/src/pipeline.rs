@@ -685,7 +685,9 @@ mod tests {
 
     impl Drop for MockStream {
         fn drop(&mut self) {
-            let _ = self.stop();
+            if let Err(err) = self.stop() {
+                eprintln!("owo-audio: mock stream stop failed on drop: {err}");
+            }
         }
     }
 

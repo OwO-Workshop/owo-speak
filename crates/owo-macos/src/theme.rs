@@ -927,7 +927,7 @@ mod tests {
         assert_eq!(cmd_hud.accent, OwOTokens::SATIN_BRASS);
         assert_eq!(cmd_hud.border.to_hex(), OwOTokens::SATIN_BRASS.to_hex());
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
@@ -1072,7 +1072,7 @@ mod tests {
             }
         }
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
@@ -1137,7 +1137,7 @@ border = "#CBA6F7"
         assert_eq!(listening.secondary_ink, OwOColor::rgb(0xCD, 0xD6, 0xF4));
         assert_eq!(listening.border, OwOColor::rgb(0xCB, 0xA6, 0xF7));
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
@@ -1194,7 +1194,7 @@ preset = "nord_custom"
         assert_eq!(midnight.surface, OwOColor::rgb(0x0B, 0x0E, 0x14));
         assert_eq!(midnight.accent, OwOColor::rgb(0x3B, 0x82, 0xF6));
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
@@ -1222,7 +1222,7 @@ preset = "nord_custom"
         fs::write(&bad_toml, oversized)?;
         assert_eq!(load_unified_theme(&paths), UnifiedTheme::owo_brass());
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
@@ -1274,7 +1274,7 @@ preset = "nord_custom"
             .ok_or("expected reload after owo.toml removal")?;
         assert_eq!(reverted, &UnifiedTheme::owo_brass());
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

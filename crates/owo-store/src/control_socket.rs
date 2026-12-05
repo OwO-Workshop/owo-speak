@@ -675,7 +675,9 @@ impl ControlRuntimeState {
         }
         if let Ok(mut handles) = self.watcher_threads.lock() {
             for handle in handles.drain(..) {
-                let _ = handle.join();
+                if handle.join().is_err() {
+                    eprintln!("owo-store: control socket watcher thread panicked");
+                }
             }
         }
     }
@@ -814,14 +816,16 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
                     }
                     match incoming {
                         Ok(stream) => {
-                            let _ = serve_connection(
+                            if let Err(err) = serve_connection(
                                 stream,
                                 &store,
                                 &config_dir,
                                 vocab_mode,
                                 &worker_runtime,
                                 &worker_stop,
-                            );
+                            ) {
+                                eprintln!("owo-store: control socket connection failed: {err}");
+                            }
                         }
                         Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                         Err(_) => {
@@ -927,6 +931,10 @@ impl ControlSocketHandle {
     fn stop_worker(&mut self) -> StoreResult<()> {
         self.stop_flag.store(true, Ordering::Release);
         // Best-effort self-connect unblocks the blocking `accept()` syscall immediately.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "wake-up only; if the listener is already gone there is nothing to unblock"
+        )]
         let _ = UnixStream::connect(&self.socket_path);
         if let Some(worker) = self.worker.take() {
             worker.join().map_err(|_| StoreError::LockPoisoned {
@@ -940,7 +948,9 @@ impl ControlSocketHandle {
 
 impl Drop for ControlSocketHandle {
     fn drop(&mut self) {
-        let _ = self.stop_worker();
+        if let Err(err) = self.stop_worker() {
+            eprintln!("owo-store: control socket worker stop failed on drop: {err}");
+        }
         remove_socket_file_best_effort(&self.socket_path);
     }
 }
@@ -1000,6 +1010,10 @@ impl ControlSocketClient {
             context: "flush control socket request",
             source,
         })?;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "half-close is a hint; a dead socket fails the response read below"
+        )]
         let _ = stream.shutdown(Shutdown::Write);
 
         let mut response = Zeroizing::new(Vec::new());
@@ -1220,8 +1234,13 @@ fn remove_socket_file_best_effort(socket_path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(socket_path)
         && !meta.file_type().is_symlink()
         && meta.file_type().is_socket()
+        && let Err(err) = fs::remove_file(socket_path)
+        && err.kind() != ErrorKind::NotFound
     {
-        let _ = fs::remove_file(socket_path);
+        eprintln!(
+            "owo-store: failed to remove control socket {}: {err}",
+            socket_path.display()
+        );
     }
 }
 
@@ -1298,6 +1317,10 @@ fn write_and_close(mut stream: UnixStream, response: &[u8]) -> StoreResult<()> {
         context: "flush control socket response",
         source,
     })?;
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "response already flushed; a failed shutdown leaves nothing to clean up"
+    )]
     let _ = stream.shutdown(Shutdown::Both);
     Ok(())
 }
@@ -1322,6 +1345,10 @@ fn attach_watch_events_client(
     let initial_frame = encode_ok_line(&initial_snapshot);
     if stream.write_all(&initial_frame).is_err() || stream.flush().is_err() {
         runtime.unregister_watcher(watcher_id);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "closing the socket anyway; a failed shutdown leaves nothing to clean up"
+        )]
         let _ = stream.shutdown(Shutdown::Both);
         return Ok(());
     }
@@ -1351,6 +1378,10 @@ fn attach_watch_events_client(
                 }
             }
             rt.unregister_watcher(watcher_id);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watcher is exiting; a failed shutdown leaves nothing to clean up"
+            )]
             let _ = stream.shutdown(Shutdown::Both);
         });
 

@@ -153,11 +153,15 @@ impl EventTapHandle {
                 join: Some(join),
             }),
             Ok(Err(err)) => {
-                let _ = join.join();
+                if join.join().is_err() {
+                    eprintln!("owo-macos: event tap thread panicked after reporting startup error");
+                }
                 Err(err)
             }
             Err(err) => {
-                let _ = join.join();
+                if join.join().is_err() {
+                    eprintln!("owo-macos: event tap thread panicked during startup");
+                }
                 Err(MacOsError::Worker {
                     worker: "owo-macos-event-tap",
                     reason: format!("event tap startup channel closed: {err}"),
@@ -200,8 +204,10 @@ impl EventTapHandle {
         if let Some(run_loop) = self.run_loop.take() {
             run_loop.0.stop();
         }
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+        if let Some(join) = self.join.take()
+            && join.join().is_err()
+        {
+            eprintln!("owo-macos: event tap thread panicked before stop");
         }
         self.tap_port = None;
     }
@@ -308,6 +314,10 @@ fn run_event_tap_thread(
             AccessibilityStatus::Trusted => AccessibilityStatus::TapUnavailable,
             other => other,
         };
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "spawner waits on recv; a failed send means it is gone and nobody needs the error"
+        )]
         let _ = ready_tx.send(Err(MacOsError::Accessibility { status }));
         return;
     };
@@ -317,6 +327,10 @@ fn run_event_tap_thread(
 
     let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
         tap.invalidate();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "spawner waits on recv; a failed send means it is gone and nobody needs the error"
+        )]
         let _ = ready_tx.send(Err(MacOsError::PlatformApi {
             api: "CFMachPortCreateRunLoopSource",
             reason: "returned null run loop source".to_owned(),
@@ -326,6 +340,10 @@ fn run_event_tap_thread(
 
     let Some(run_loop) = CFRunLoop::current() else {
         tap.invalidate();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "spawner waits on recv; a failed send means it is gone and nobody needs the error"
+        )]
         let _ = ready_tx.send(Err(MacOsError::PlatformApi {
             api: "CFRunLoopGetCurrent",
             reason: "dedicated thread has no current CFRunLoop".to_owned(),
@@ -625,8 +643,10 @@ unsafe extern "C-unwind" fn carbon_hotkey_handler(
         }),
         _ => None,
     };
-    if let Some(ev) = raw_event {
-        let _ = ctx.producer.push(ev);
+    if let Some(ev) = raw_event
+        && ctx.producer.push(ev).is_err()
+    {
+        eprintln!("owo-macos: hotkey event ring full; dropped Carbon hotkey event");
     }
     0
 }

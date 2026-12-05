@@ -289,9 +289,15 @@ extern "C" fn memory_pressure_event_handler(ctx_raw: *mut c_void) {
     let raw_flags = unsafe { ctx.source_ptr.as_ref().data() };
     if let Some(level) = decode_pressure_flags(raw_flags) {
         // Prevent any Rust panic from unwinding across the `extern "C"` GCD boundary.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (ctx.callback)(level);
-        }));
+        }))
+        .is_err()
+        {
+            eprintln!(
+                "owo-llm: memory pressure callback panicked; panic contained at GCD boundary"
+            );
+        }
     }
 }
 
@@ -536,9 +542,18 @@ where
 
         self.dispatcher.dispatch_reload(Box::new(move || {
             let _guard = flag_guard;
-            let _ = advice.set_metal_purgeable(MetalPurgeableState::NonVolatile);
-            if let Ok(mut guard) = backend.lock() {
-                let _ = guard.ensure_active();
+            if let Err(err) = advice.set_metal_purgeable(MetalPurgeableState::NonVolatile) {
+                eprintln!(
+                    "owo-llm: background reload failed to mark Metal buffers non-volatile: {err}"
+                );
+            }
+            match backend.lock() {
+                Ok(mut guard) => {
+                    if let Err(err) = guard.ensure_active() {
+                        eprintln!("owo-llm: background reload failed to reactivate backend: {err}");
+                    }
+                }
+                Err(_) => eprintln!("owo-llm: background reload skipped: backend lock poisoned"),
             }
         }));
 
@@ -554,8 +569,10 @@ where
     {
         let weak = Arc::downgrade(self);
         MemoryPressureMonitor::start(move |level| {
-            if let Some(coordinator) = weak.upgrade() {
-                let _ = coordinator.handle_memory_pressure(level);
+            if let Some(coordinator) = weak.upgrade()
+                && let Err(err) = coordinator.handle_memory_pressure(level)
+            {
+                eprintln!("owo-llm: memory pressure handling failed: {err}");
             }
         })
     }

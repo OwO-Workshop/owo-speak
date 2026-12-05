@@ -37,7 +37,11 @@ impl TempWorkspace {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let root =
             std::env::temp_dir().join(format!("owo-fetch-it-{label}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        if let Err(err) = fs::remove_dir_all(&root)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            return Err(err);
+        }
         fs::create_dir_all(&root)?;
         fs::set_permissions(&root, Permissions::from_mode(PRIVATE_DIR_MODE))?;
         Ok(Self { root })
@@ -50,7 +54,14 @@ impl TempWorkspace {
 
 impl Drop for TempWorkspace {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        if let Err(err) = fs::remove_dir_all(&self.root)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "owo-fetch test: failed to remove {}: {err}",
+                self.root.display()
+            );
+        }
     }
 }
 

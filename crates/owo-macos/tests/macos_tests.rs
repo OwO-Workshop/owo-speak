@@ -2316,7 +2316,11 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
 
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("issue-57-macos-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    if let Err(err) = fs::remove_dir_all(&root)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err.into());
+    }
     let repo_dir = root.join("demo-repo");
     fs::create_dir_all(repo_dir.join(".git"))?;
     fs::write(
@@ -2551,6 +2555,6 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
     assert_eq!(bs_seq.len(), 240 * 2);
     assert!(bs_seq.iter().all(|e| e.keycode == KVK_DELETE));
 
-    let _ = fs::remove_dir_all(&root);
+    fs::remove_dir_all(&root)?;
     Ok(())
 }

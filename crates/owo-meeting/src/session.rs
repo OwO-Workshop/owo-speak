@@ -758,13 +758,21 @@ where
     K: KeyProvider,
 {
     fn drop(&mut self) {
-        let _ = self.mic.stop();
-        let _ = self.tap.stop();
+        if let Err(err) = self.mic.stop() {
+            eprintln!("owo-meeting: mic stop failed on drop: {err}");
+        }
+        if let Err(err) = self.tap.stop() {
+            eprintln!("owo-meeting: system audio tap stop failed on drop: {err}");
+        }
         self.wipe_all_audio_ram();
     }
 }
 
 /// Renders raw timestamped `Me` / `Others` lines inside a zeroizing buffer (no summaries, zero LLM).
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "fmt::Write for String is infallible"
+)]
 fn render_clean_meeting_text(record: &TranscriptRecord) -> Zeroizing<String> {
     use std::fmt::Write as _;
 

@@ -566,6 +566,10 @@ impl ContextWorker {
                 while let Ok(request) = rx.recv() {
                     match request {
                         WorkerRequest::Extract { now_ms, reply } => {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "caller gone means nobody awaits this reply; it already saw the recv error"
+                            )]
                             let _ = reply.send(extractor.extract_at(now_ms));
                         }
                         WorkerRequest::Shutdown => break,
@@ -599,9 +603,15 @@ impl ContextWorker {
 
 impl Drop for ContextWorker {
     fn drop(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "send fails only if the worker already exited, which is the goal"
+        )]
         let _ = self.tx.send(WorkerRequest::Shutdown);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+        if let Some(join) = self.join.take()
+            && join.join().is_err()
+        {
+            eprintln!("owo-macos: AX context worker thread panicked");
         }
     }
 }
