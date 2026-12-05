@@ -667,7 +667,9 @@ impl CaptureStream for AuhalStream {
 
 impl Drop for AuhalStream {
     fn drop(&mut self) {
-        let _ = self.teardown();
+        if let Err(err) = self.teardown() {
+            eprintln!("owo-audio: failed to tear down AUHAL stream on drop: {err}");
+        }
     }
 }
 

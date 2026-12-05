@@ -455,6 +455,35 @@ fn cancel_aborts_queued_clauses_cleanly_without_hanging() -> AsrResult<()> {
 }
 
 #[test]
+fn finalize_returns_error_when_worker_thread_panics() -> AsrResult<()> {
+    struct PanickingBackend;
+    impl AsrBackend for PanickingBackend {
+        fn transcribe_segment(&mut self, _request: &AsrRequest) -> AsrResult<AsrTranscript> {
+            // Simulates a backend bug: finalize must surface it, not return a partial transcript.
+            panic!("simulated ASR backend panic");
+        }
+        fn supports_hotwords(&self) -> bool {
+            false
+        }
+        fn backend_name(&self) -> &'static str {
+            "panicking"
+        }
+    }
+
+    let mut session =
+        ProgressiveAsrSession::start(Box::new(PanickingBackend), ProgressiveConfig::default())?;
+    let mut host_time = 0_u64;
+    push_speech_ms(&mut session, 600, 0.2, &mut host_time)?;
+    push_silence_ms(&mut session, 512, &mut host_time)?;
+    let result = session.finalize();
+    assert!(
+        matches!(&result, Err(AsrError::InferenceFailed { detail, .. }) if detail.contains("panicked")),
+        "expected worker panic to surface as InferenceFailed, got {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn variable_clause_latencies_preserve_strict_chronological_order_and_propagate_errors()
 -> AsrResult<()> {
     let backend = FixtureAsrBackend::new(vec![

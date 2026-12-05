@@ -440,8 +440,14 @@ impl ProgressiveAsrSession {
             self.record_outcome(outcome);
         }
 
-        if let Some(handle) = self.worker_handle.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.worker_handle.take()
+            && handle.join().is_err()
+            && self.first_worker_error.is_none()
+        {
+            self.first_worker_error = Some(AsrError::InferenceFailed {
+                backend: "progressive-session",
+                detail: "ASR worker thread panicked before finishing in-flight clauses".to_owned(),
+            });
         }
 
         if let Some(err) = self.first_worker_error.take() {
@@ -860,8 +866,10 @@ impl ProgressiveAsrSession {
     fn abort_and_zeroize(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         self.job_tx.take();
-        if let Some(handle) = self.worker_handle.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.worker_handle.take()
+            && handle.join().is_err()
+        {
+            eprintln!("owo-asr: ASR worker thread panicked while aborting session");
         }
         self.clear_active_buffer();
         self.clear_lookback();
