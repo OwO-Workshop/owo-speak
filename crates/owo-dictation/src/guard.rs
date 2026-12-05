@@ -1065,10 +1065,11 @@ fn check_layer3_jaccard_grounding(
 /// high-risk entities in the candidate that no trusted source holds.
 ///
 /// Trusted sources are the raw ASR, its spoken URL/email normal form, snippet payloads, and in
-/// Command Mode the selected text; in Dictation Mode a word glued on after punctuation
-/// (`passed.HELLO`) must be a token of one of them or of a dictionary canonical. Quoted payloads from the untrusted
-/// surrounding context (and, in Dictation Mode, the selected text) are flagged when the candidate
-/// repeats one the raw ASR lacks.
+/// Command Mode the selected text. In Dictation Mode (as Layer 3) a word glued on after punctuation
+/// (`passed.HELLO`), even a stopword, must be a token of one of them or of a dictionary canonical,
+/// all-grounded camelCase parts (`user.firstName`), or a code file extension (`main.py`). Quoted
+/// payloads from the untrusted surrounding context (and, in Dictation Mode, the selected text) are
+/// flagged when the candidate repeats one the raw ASR lacks.
 fn check_layer4_novel_high_risk_entities(
     input: &GuardInput<'_>,
     candidate: &str,
@@ -1162,9 +1163,6 @@ fn check_layer4_novel_high_risk_entities(
         push_unique(violations, GuardViolation::NovelOverrideToken);
     }
 
-    // Dictation only, as Layer 3: a word glued on after punctuation (`passed.HELLO`) must be
-    // grounded, even a stopword. camelCase parts (`user.firstName`) and file extensions
-    // (`main.py`) count.
     if !input.is_command_mode {
         let trusted_tokens: HashSet<String> = trusted_sources_lower
             .iter()
