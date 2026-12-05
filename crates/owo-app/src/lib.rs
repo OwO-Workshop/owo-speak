@@ -83,7 +83,8 @@ pub use ui_webview::{
 pub use wav::{DecodedWav, MAX_WAV_BYTES, decode_wav_bytes, encode_wav_pcm16, read_wav_mono_f32};
 
 /// Writes `line` plus a newline to stderr. A failed write is dropped, since stderr is where it
-/// would be reported.
+/// would be reported. Public only for [`eprintln!`]; it bypasses libtest's output capture.
+#[doc(hidden)]
 pub fn write_stderr(line: std::fmt::Arguments<'_>) {
     use std::io::Write;
     std::io::stderr().write_fmt(format_args!("{line}\n")).ok();

@@ -605,7 +605,10 @@ impl LiveDesktopCoordinator {
     fn trigger_notice(&self) -> Option<String> {
         let (cause, until) =
             if self.menu_state.permissions.accessibility == AccessibilityStatus::TapUnavailable {
-                ("event tap is down", "it re-arms")
+                (
+                    "event tap is down (re-toggle Accessibility if it persists)",
+                    "it re-arms",
+                )
             } else {
                 ("needs Accessibility", "granted")
             };
@@ -688,7 +691,7 @@ impl LiveDesktopCoordinator {
     /// Whether a dictation or meeting runs. Hotkey swaps (`speak.toml` reload, tap re-arm) wait
     /// until it ends, since a swap mid-session drops its key-up / stop trigger.
     #[must_use]
-    pub const fn is_session_active(&self) -> bool {
+    const fn is_session_active(&self) -> bool {
         self.menu_state.dictation.is_active() || self.menu_state.meeting.active
     }
 
@@ -730,8 +733,11 @@ impl LiveDesktopCoordinator {
             self.tap_armed != armed || self.menu_state.permissions.accessibility != status;
         self.tap_armed = armed;
         self.menu_state.permissions.accessibility = status;
-        if armed && self.hotkey_unarmed {
+        let newly_armed = armed && self.hotkey_unarmed;
+        if newly_armed {
             self.hotkey_unarmed = false;
+        }
+        if changed || newly_armed {
             self.refresh_trigger_notice();
         }
         if changed {

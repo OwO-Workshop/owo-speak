@@ -2849,6 +2849,13 @@ fn dead_tap_notice_names_the_tap_not_accessibility() -> TestResult {
     coord.apply_armed_trigger(TriggerKey::Fn, false, AccessibilityStatus::NotTrusted, true)?;
     let notice = coord.menu_state().notice.clone().unwrap_or_default();
     assert!(notice.contains("needs Accessibility"), "{notice:?}");
+
+    let _ = coord.set_tap_status(false, AccessibilityStatus::TapUnavailable);
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("event tap is down"),
+        "a status-only change must refresh the notice: {notice:?}"
+    );
     Ok(())
 }
 
