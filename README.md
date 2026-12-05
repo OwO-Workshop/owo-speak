@@ -18,7 +18,7 @@ Part of [**The OwO Line**](https://github.com/OwO-Workshop/owo-spec) by [`constd
 Download the latest release, verify its SHA-256, and copy it into `/Applications`:
 
 ```bash
-cd ~/Downloads && gh release download v0.1.0 -R OwO-Workshop/owo-speak --clobber && shasum -a 256 -c OwO-Speak-0.1.0-arm64.zip.sha256 && rm -rf "/Applications/OwO Speak.app" && ditto -x -k OwO-Speak-0.1.0-arm64.zip /Applications
+cd "$(mktemp -d)" && gh release download -R OwO-Workshop/owo-speak -p 'OwO-Speak-*' && shasum -a 256 -c OwO-Speak-*.zip.sha256 && rm -rf "/Applications/OwO Speak.app" && ditto -x -k OwO-Speak-*.zip /Applications
 ```
 
 Then launch `OwO Speak` from `/Applications`, grant **Microphone** when prompted, enable it under **System Settings → Privacy & Security → Accessibility** (needed for the `Fn` hotkey and paste), and relaunch. Builds are not notarized: a browser download is quarantined by Gatekeeper, so prefer the command above (or approve it once under **Privacy & Security → Open Anyway**).

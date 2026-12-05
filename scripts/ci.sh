@@ -43,6 +43,10 @@ if [ -f "Cargo.toml" ]; then
 
   echo "==> Regenerating app icon from bundle/icon/make-icon.swift (iconset sizes + iconutil pack)"
   ./scripts/make-icon.sh "target/icon-check.icns"
+  # Warning only: CoreGraphics anti-aliasing may differ by a few bytes across macOS releases.
+  if ! cmp -s target/icon-check.icns bundle/OwO-Speak.icns; then
+    echo "WARNING: bundle/OwO-Speak.icns differs from the generator output; run ./scripts/make-icon.sh if the generator changed" >&2
+  fi
 
   echo "==> Building OwO Speak.app bundle and running zero-network binary audit"
   ./scripts/bundle-app.sh

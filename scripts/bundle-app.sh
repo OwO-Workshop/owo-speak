@@ -24,6 +24,13 @@ plutil -lint \
   "$ROOT_DIR/entitlements/owo-ui.entitlements" \
   "$ROOT_DIR/entitlements/owo-core-xpc.entitlements"
 
+ICON_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$ROOT_DIR/bundle/OwO-Speak.Info.plist")"
+ICON_SRC="$ROOT_DIR/bundle/$ICON_NAME.icns"
+if [ ! -f "$ICON_SRC" ]; then
+  echo "ERROR: CFBundleIconFile '$ICON_NAME' has no $ICON_SRC (run ./scripts/make-icon.sh)" >&2
+  exit 1
+fi
+
 echo "==> Building Apple Silicon release binaries ($TARGET_TRIPLE)"
 cargo build \
   --release \
@@ -70,12 +77,6 @@ chmod 0755 \
   "$STAGED_APP/Contents/MacOS/owo-speak" \
   "$STAGED_XPC/Contents/MacOS/owo-core-xpc"
 
-ICON_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$ROOT_DIR/bundle/OwO-Speak.Info.plist")"
-ICON_SRC="$ROOT_DIR/bundle/$ICON_NAME.icns"
-if [ ! -f "$ICON_SRC" ]; then
-  echo "ERROR: CFBundleIconFile '$ICON_NAME' has no $ICON_SRC (run ./scripts/make-icon.sh)" >&2
-  exit 1
-fi
 cp "$ICON_SRC" "$STAGED_APP/Contents/Resources/$ICON_NAME.icns"
 chmod 0644 \
   "$STAGED_APP/Contents/Info.plist" \
