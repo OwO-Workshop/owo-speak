@@ -340,9 +340,9 @@ fn render_status_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     if let Some(warning) = snapshot.fn_conflict.warning() {
         let _ = writeln!(
             html,
-            "      <article class=\"owo-card\" data-owo-fn-conflict><div class=\"owo-card-body\"><strong>{}</strong>. Set \u{201c}Press \u{1f310} key to\u{201d} to Do Nothing. <a href=\"{}\">Open Keyboard Settings</a></div></article>",
-            escape_html(&warning),
-            SystemSettingsPane::Keyboard.url_str()
+            "      <article class=\"owo-card\" data-owo-fn-conflict><div class=\"owo-card-body\"><strong><a href=\"{}\">{}</a></strong>. Set \u{201c}Press \u{1f310} key to\u{201d} to Do Nothing.</div></article>",
+            SystemSettingsPane::Keyboard.url_str(),
+            escape_html(&warning)
         );
     }
     let _ = writeln!(html, "      <div class=\"owo-grid\">");
@@ -955,6 +955,7 @@ mod tests {
         let html = render_speak_webview_html(&snapshot);
         assert!(html.contains("data-owo-fn-conflict"));
         assert!(html.contains("Globe/Fn key set to Show Emoji &amp; Symbols"));
+        assert_eq!(html.matches("Open Keyboard Settings").count(), 1);
         assert!(html.contains(&format!(
             "href=\"{}\"",
             SystemSettingsPane::Keyboard.url_str()

@@ -464,10 +464,8 @@ pub fn build_menu_model(state: &MenuBarState) -> Vec<MenuBarItem> {
         });
     }
 
-    if let Some(title) = state
-        .fn_conflict
-        .warning()
-        .filter(|_| state.should_show_fn_conflict_warning())
+    if state.should_show_fn_conflict_warning()
+        && let Some(title) = state.fn_conflict.warning()
     {
         items.push(MenuBarItem::Action {
             title,
