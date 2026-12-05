@@ -5,8 +5,7 @@
 //! choices come back as `owo-speak://` URLs carrying a per-process token, so Speak never opens
 //! a TCP socket.
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -108,12 +107,10 @@ pub fn parse_settings_url(url: &str, expected_token: &str) -> AppResult<TriggerK
 /// Generates a fresh 32-hex settings token from the OS CSPRNG.
 pub fn new_settings_token() -> AppResult<String> {
     let mut bytes = [0_u8; SETTINGS_TOKEN_HEX_LEN / 2];
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|source| AppError::Io {
-            context: "reading /dev/urandom for settings token",
-            source,
-        })?;
+    getrandom::fill(&mut bytes).map_err(|err| AppError::Config {
+        context: "settings token",
+        message: format!("OS CSPRNG unavailable: {err}"),
+    })?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -221,6 +218,10 @@ pub fn open_settings(token: Option<String>, notice: Option<String>) -> AppResult
     let mut snapshot = SpeakWebViewSnapshot::collect(&env, None, None)?;
     snapshot.settings_token = token;
     snapshot.notice = notice;
+    // Never persist decrypted vault contents: this page is written without an explicit export.
+    snapshot.dictionary.clear();
+    snapshot.snippet_triggers.clear();
+    snapshot.transcripts.clear();
     let path = write_settings_bundle(
         &env.paths.app_support_dir,
         &render_speak_webview_html(&snapshot),
@@ -233,6 +234,14 @@ mod tests {
     use super::*;
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// Scratch root under the cargo target dir (never `/tmp`).
+    fn scratch(label: &str) -> PathBuf {
+        std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+            .join(format!("owo-82-{label}-{}", std::process::id()))
+    }
 
     #[test]
     fn settings_url_round_trips_every_trigger() -> AppResult<()> {
@@ -288,7 +297,7 @@ mod tests {
 
     #[test]
     fn settings_target_needs_live_mux_socket_and_trusted_bin() -> AppResult<()> {
-        let home = std::env::temp_dir().join(format!("owo-82-target-{}", std::process::id()));
+        let home = scratch("target");
         let io = |source| AppError::Io {
             context: "settings target test",
             source,
@@ -312,7 +321,7 @@ mod tests {
     #[test]
     fn settings_bundle_is_written_0600_in_0700_dir() -> AppResult<()> {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("owo-82-bundle-{}", std::process::id()));
+        let root = scratch("bundle");
         let io = |source| AppError::Io {
             context: "settings bundle test",
             source,

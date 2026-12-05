@@ -59,10 +59,6 @@ pub use mcp::{
     MIN_TRANSCRIPT_WINDOW_BYTES, McpServer, McpServerConfig, PolicyTier, SpeakMcpPolicy,
     load_speak_mcp_policy, mcp_tool_catalog,
 };
-pub use settings_ui::{
-    SETTINGS_URL_PREFIX, SettingsTarget, parse_settings_url, resolve_settings_target, settings_url,
-    trigger_slug,
-};
 pub use transcript_feed::{
     MAX_FEED_ENTRIES, TranscriptEntry, TranscriptFeedModel, ready_delivery_line,
     trigger_display_label,

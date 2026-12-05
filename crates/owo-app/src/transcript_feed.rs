@@ -49,12 +49,6 @@ pub struct TranscriptFeedModel {
 }
 
 impl TranscriptFeedModel {
-    /// Creates a new model with an initial status header using the default [`TriggerKey::Fn`] copy.
-    #[must_use]
-    pub fn new(status_line: String) -> Self {
-        Self::with_trigger(status_line, TriggerKey::Fn)
-    }
-
     /// Creates a new model with an initial status header and trigger-aware instructions.
     #[must_use]
     pub fn with_trigger(status_line: String, trigger: TriggerKey) -> Self {
@@ -70,12 +64,6 @@ impl TranscriptFeedModel {
     /// Updates the active trigger reflected in empty-feed instructions.
     pub fn set_trigger(&mut self, trigger: TriggerKey) {
         self.trigger = trigger;
-    }
-
-    /// Returns the active trigger reflected by this feed model.
-    #[must_use]
-    pub const fn trigger(&self) -> TriggerKey {
-        self.trigger
     }
 
     /// Updates the top status line and whether dictation is currently active.
@@ -127,12 +115,6 @@ impl TranscriptFeedModel {
     #[must_use]
     pub fn delivery_line(&self) -> &str {
         &self.delivery_line
-    }
-
-    /// Returns whether dictation is currently active.
-    #[must_use]
-    pub const fn is_dictation_active(&self) -> bool {
-        self.dictation_active
     }
 
     /// Returns the number of entries in the feed.

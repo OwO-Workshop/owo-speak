@@ -487,7 +487,7 @@ fn render_vocab_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     if snapshot.dictionary.is_empty() {
         let _ = writeln!(
             html,
-            "          <p class=\"owo-muted\">No personal dictionary entries configured yet.</p>"
+            "          <p class=\"owo-muted\">No personal dictionary entries shown (none configured, or hidden from the settings page; run <code>owo-speak dictionary list</code>).</p>"
         );
     } else {
         let _ = writeln!(
@@ -524,7 +524,7 @@ fn render_vocab_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     if snapshot.snippet_triggers.is_empty() {
         let _ = writeln!(
             html,
-            "          <p class=\"owo-muted\">No Sentinel Snippets configured yet.</p>"
+            "          <p class=\"owo-muted\">No Sentinel Snippets shown (none configured, or hidden from the settings page; run <code>owo-speak snippets list</code>).</p>"
         );
     } else {
         let _ = writeln!(
@@ -629,7 +629,7 @@ fn render_transcripts_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) 
     if snapshot.transcripts.is_empty() {
         let _ = writeln!(
             html,
-            "          <p class=\"owo-muted\">No encrypted transcripts stored yet.</p>"
+            "          <p class=\"owo-muted\">No encrypted transcripts listed (none stored, or hidden from the settings page; run <code>owo-speak transcripts list</code>).</p>"
         );
     } else {
         let _ = writeln!(

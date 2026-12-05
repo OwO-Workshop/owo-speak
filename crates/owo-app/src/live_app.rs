@@ -4042,6 +4042,7 @@ struct LiveLoopState {
     last_theme_poll_ns: u64,
     speak_config_mtime: Option<SystemTime>,
     settings_token: Option<String>,
+    url_handler_registered: bool,
     app_support_dir: PathBuf,
     last_health_check_ns: u64,
     menubar: NativeMenuBarController,
@@ -4099,6 +4100,23 @@ define_class!(
             };
             if state.shutting_down.load(Ordering::Relaxed) {
                 return;
+            }
+            if !state.url_handler_registered {
+                state.url_handler_registered = true;
+                // SAFETY: `self` implements `handleGetURLEvent:withReplyEvent:` and is retained by
+                // the runloop timer for the app's lifetime. Registered on the first tick, after
+                // `finishLaunching`, so AppKit's own `kAEGetURL` setup cannot replace it.
+                unsafe {
+                    let manager: Retained<AnyObject> =
+                        msg_send![objc2::class!(NSAppleEventManager), sharedAppleEventManager];
+                    let () = msg_send![
+                        &*manager,
+                        setEventHandler: self,
+                        andSelector: sel!(handleGetURLEvent:withReplyEvent:),
+                        forEventClass: K_INTERNET_EVENT_CLASS,
+                        andEventID: K_AE_GET_URL,
+                    ];
+                }
             }
 
             let now_ns = monotonic_uptime_ns();
@@ -4319,11 +4337,20 @@ define_class!(
                             .send(WorkerCommand::FlagLastDictation { record_id });
                     }
                     DesktopCommand::SetControlSocketEnabled(enabled) => {
-                        let mut cfg =
-                            load_speak_config(&state.config_path).unwrap_or_default();
-                        cfg.mux_control_socket_enabled = enabled;
-                        if let Err(err) = save_speak_config(&state.config_path, &cfg) {
-                            eprintln!("owo-ui: failed to save speak.toml control.sock toggle: {err}");
+                        // Never overwrite an unreadable speak.toml with defaults (the reload poll
+                        // would then switch the live trigger back to Fn).
+                        match load_speak_config(&state.config_path) {
+                            Ok(mut cfg) => {
+                                cfg.mux_control_socket_enabled = enabled;
+                                if let Err(err) = save_speak_config(&state.config_path, &cfg) {
+                                    eprintln!(
+                                        "owo-ui: failed to save speak.toml control.sock toggle: {err}"
+                                    );
+                                }
+                            }
+                            Err(err) => eprintln!(
+                                "owo-ui: not saving control.sock toggle over unreadable speak.toml: {err}"
+                            ),
                         }
                         if enabled {
                             state.control_socket_helper.start();
@@ -4510,6 +4537,13 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
 
     let config_path = paths.config_path.clone();
     let app_support_dir = paths.app_support_dir.clone();
+    // A crash skips the on-Quit cleanup; never leave a stale settings page behind.
+    match std::fs::remove_file(settings_bundle_path(&app_support_dir)) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!("owo-ui: failed to remove stale settings bundle: {err}");
+        }
+        _ => {}
+    }
     let speak_config_mtime = file_mtime(&config_path);
     let settings_token = match new_settings_token() {
         Ok(token) => Some(token),
@@ -4538,6 +4572,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
             last_theme_poll_ns,
             speak_config_mtime,
             settings_token,
+            url_handler_registered: false,
             app_support_dir,
             last_health_check_ns: last_theme_poll_ns,
             menubar,
@@ -4558,20 +4593,6 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
             true,
         )
     };
-    // SAFETY: `tick_target` implements `handleGetURLEvent:withReplyEvent:` and outlives
-    // `NSApplication::run()`; the handler is registered on the main thread before the runloop starts.
-    unsafe {
-        let manager: Retained<AnyObject> =
-            msg_send![objc2::class!(NSAppleEventManager), sharedAppleEventManager];
-        let () = msg_send![
-            &*manager,
-            setEventHandler: &*tick_target,
-            andSelector: sel!(handleGetURLEvent:withReplyEvent:),
-            forEventClass: K_INTERNET_EVENT_CLASS,
-            andEventID: K_AE_GET_URL,
-        ];
-    }
-
     let main_run_loop = NSRunLoop::mainRunLoop();
     // SAFETY: Adding the timer to `NSRunLoopCommonModes` on the main thread keeps hotkey/meter
     // polling alive even while the `NSStatusItem` menu is pulled down.
@@ -4673,7 +4694,10 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 /// `owo_speak_config_set`, `owo` CLI). Returns `true` when the menu bar needs a sync.
 fn reload_trigger_if_config_changed(state: &mut LiveLoopState, mtm: MainThreadMarker) -> bool {
     let mtime = file_mtime(&state.config_path);
-    if mtime == state.speak_config_mtime {
+    let menu = state.coordinator.menu_state();
+    // Keep the old mtime while a session runs so the change applies once it ends; swapping the
+    // hotkey mid-session would drop its key-up / stop trigger.
+    if mtime == state.speak_config_mtime || menu.dictation.is_active() || menu.meeting.active {
         return false;
     }
     state.speak_config_mtime = mtime;
