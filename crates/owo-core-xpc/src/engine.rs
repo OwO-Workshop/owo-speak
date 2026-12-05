@@ -76,16 +76,27 @@ where
     L: CleanupBackend,
     K: KeyProvider,
 {
+    /// Live ASR backend `transcribe_segment` requests run on.
     asr: A,
+    /// Cleanup LLM whose KV cache is wiped after every inference turn.
     llm: L,
+    /// Deterministic dictation pipeline: snippets, phonetics, guards and the cleanup prompt builder.
     dictation: DictationPipeline,
+    /// Encrypted transcript store that dictation turns persist into.
     store: TranscriptStore<K>,
+    /// Whether disabling core dumps at launch succeeded; reported in `Pong`.
     core_dumps_disabled: bool,
+    /// Count of KV-cache wipes since launch; reported in `Pong`.
     kv_cache_clears: u64,
+    /// Token length of the warmed static system prompt, or `None` while the prefix is cold.
     static_prefix_len: Option<usize>,
+    /// Why the preferred ASR backend is not the active one; `None` when it is.
     asr_fallback_reason: Option<String>,
+    /// Why the preferred cleanup backend is not the active one; `None` when it is.
     cleanup_fallback_reason: Option<String>,
+    /// Launch defaults plus the hook that reopens backends on `Configure`; `None` for a fixed engine.
     reconfigure: Option<(BackendConfig, ReconfigureHook<A, L>)>,
+    /// `false` until the first `Configure` on a reconfigurable engine; gates every op but `Ping` and `Configure`.
     configured: bool,
 }
 
@@ -145,6 +156,8 @@ where
         engine
     }
 
+    /// Fails with [`XpcCoreError::NotConfigured`] unless the engine is configured or `request` is
+    /// `Ping` or `Configure`.
     fn check_configured(&self, request: &CoreRequest) -> XpcCoreResult<()> {
         if self.configured || matches!(request, CoreRequest::Ping | CoreRequest::Configure(_)) {
             Ok(())
@@ -329,6 +342,10 @@ where
         })
     }
 
+    /// Runs one ASR segment: converts `hotwords` into hints, wraps the samples (taken, leaving the
+    /// zeroizing buffer empty) in an [`AsrRequest`], and returns the wire transcript.
+    ///
+    /// Fails on an invalid hotword or request, or an ASR error.
     fn transcribe_segment(
         &mut self,
         hotwords: &[WireHotword],
@@ -359,6 +376,8 @@ where
         )))
     }
 
+    /// Builds the `Pong` reply: service id, version, hardening state, KV-wipe count, active backend
+    /// names, fallback reasons and hotword support.
     fn pong(&self) -> CoreResponse {
         CoreResponse::Pong {
             service_id: OWO_CORE_XPC_SERVICE_ID.to_owned(),
@@ -373,6 +392,7 @@ where
         }
     }
 
+    /// Builds the `CleanupAck` reply carrying the cleanup LLM's current RAM state.
     fn cleanup_ack(&self) -> CoreResponse {
         CoreResponse::CleanupAck {
             ram_state: self.llm.ram_state().into(),
@@ -566,7 +586,6 @@ where
             resampled
         };
 
-        // Run local VAD over 256-sample frames so pure-silence clips short-circuit cleanly.
         let mut vad = EnergySpectralVad::new();
         let mut voiced_frames = 0_usize;
         let (vad_chunks, _) = samples_16k.as_chunks::<VAD_FRAME_SAMPLES>();
@@ -784,6 +803,7 @@ where
 
 /// Real `libxpc` client transport sending bounded requests to `dev.constdecimalserrno.owo-speak.core.xpc`.
 pub struct XpcCoreClient {
+    /// The live, authenticated connection every request is sent over.
     connection: XpcClientConnection,
 }
 
@@ -830,6 +850,7 @@ where
     L: CleanupBackend,
     K: KeyProvider,
 {
+    /// The shared engine; the mutex serialises requests like the real XPC's single handler does.
     engine: Arc<Mutex<CoreEngine<A, L, K>>>,
 }
 
@@ -880,6 +901,7 @@ where
 /// Error code for ops sent to a reconfigurable engine before its first `Configure`.
 pub const NOT_CONFIGURED: &str = "not_configured";
 
+/// Error for a `transcribe_segment` request that arrived without its PCM sidecar.
 fn missing_pcm() -> XpcCoreError {
     XpcCoreError::InvalidArgument {
         field: "pcm",
@@ -887,6 +909,7 @@ fn missing_pcm() -> XpcCoreError {
     }
 }
 
+/// Wire label for an [`ExecutionPath`], stored in dictation replies.
 fn execution_path_label(path: ExecutionPath) -> &'static str {
     match path {
         ExecutionPath::StandaloneSnippet => "standalone_snippet",
@@ -897,6 +920,7 @@ fn execution_path_label(path: ExecutionPath) -> &'static str {
     }
 }
 
+/// Stable wire error code for an [`XpcCoreError`]; callers match on these strings.
 fn error_code(err: &XpcCoreError) -> &'static str {
     match err {
         XpcCoreError::InvalidArgument { .. } => "invalid_argument",
@@ -957,6 +981,7 @@ pub fn derive_dictation_title(clean_text: &str) -> Option<String> {
     Some(format!("{word_trimmed}…"))
 }
 
+/// Current Unix time in milliseconds; `0` if the clock is before the epoch, `u64::MAX` on overflow.
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

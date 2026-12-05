@@ -799,10 +799,12 @@ pub fn decode_response(bytes: &[u8]) -> XpcCoreResult<CoreResponse> {
     })
 }
 
+/// Serde default for fields that are on unless a caller turns them off.
 fn default_true() -> bool {
     true
 }
 
+/// Serde default page size for `list_transcripts`.
 fn default_limit() -> usize {
     50
 }

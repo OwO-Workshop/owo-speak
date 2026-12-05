@@ -35,10 +35,12 @@ const INITIAL_READ_CAPACITY_CAP: usize = 64 * 1024;
 struct TempPathGuard(Option<PathBuf>);
 
 impl TempPathGuard {
+    /// Path of the pending temp file, or `None` once disarmed.
     fn path(&self) -> Option<&Path> {
         self.0.as_deref()
     }
 
+    /// Stops the guard from deleting the file; called once `rename(2)` has published it.
     fn disarm(&mut self) {
         self.0 = None;
     }
@@ -57,9 +59,12 @@ impl Drop for TempPathGuard {
 /// so interrupted or failed writes never leave stale artifacts behind.
 #[derive(Debug)]
 pub struct StagedPrivateFile {
+    /// The owned `0700` directory the temp file lives in; `commit` publishes into it.
     dir: PathBuf,
-    // Declared before `guard` so Rust drops `file` (closing the fd) before `guard` unlinks it.
+    /// The open staging fd. Declared before `guard` so Rust drops it (closing the fd) before
+    /// `guard` unlinks the file.
     file: File,
+    /// Removes the temp file on drop unless disarmed.
     guard: TempPathGuard,
 }
 

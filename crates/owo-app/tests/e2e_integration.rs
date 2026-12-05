@@ -178,7 +178,6 @@ fn e2e_dictation_wav_pipeline_snippets_encryption_and_security_gate() -> TestRes
     let root = fresh_test_root("dictation")?;
     let (mut env, clipboard) = test_env(&root);
 
-    // 1. Add a Sentinel Snippet via `owo-speak snippets add`.
     let add_cmd = parse_args([
         "snippets",
         "add",
@@ -192,7 +191,6 @@ fn e2e_dictation_wav_pipeline_snippets_encryption_and_security_gate() -> TestRes
     assert!(list_snip_out.contains("standup link"));
     assert!(list_snip_out.contains("https://meet.example.invalid/alpha-standup"));
 
-    // 2. Write a simulated 16 kHz dictation WAV (fillers + self-repair + Sentinel Snippet trigger).
     let wav_path = root.join("dictation.wav");
     let pcm = synth_speech_16k(600, 100, 260.0);
     let wav_bytes = encode_wav_pcm16(16_000, &pcm)?;
@@ -222,7 +220,6 @@ fn e2e_dictation_wav_pipeline_snippets_encryption_and_security_gate() -> TestRes
         "filler should be removed: {cleaned}"
     );
 
-    // 3. Verify zero plaintext leakage on disk inside `0700` transcripts directory.
     assert_zero_plaintext_in_store(
         &env.paths.store_dir,
         &[
@@ -233,7 +230,6 @@ fn e2e_dictation_wav_pipeline_snippets_encryption_and_security_gate() -> TestRes
         ],
     )?;
 
-    // 4. Verify `transcripts show`, `copy`, and explicit `export` round-trip cleanly.
     let show_out = dispatch_command(
         parse_args(["transcripts", "show", "e2e-dict-01"])?,
         &mut env,
@@ -269,7 +265,6 @@ fn e2e_dictation_wav_pipeline_snippets_encryption_and_security_gate() -> TestRes
     );
     assert!(fs::read_to_string(&export_md)?.contains("https://meet.example.invalid/alpha-standup"));
 
-    // 5. Verify `owo-macos` fail-closed security gate aborts on Secure Input & password managers.
     let secure_input_abort = evaluate_security_gate(
         &SecuritySignals {
             secure_event_input_enabled: true,
@@ -299,7 +294,6 @@ fn e2e_dual_channel_meeting_mode_encryption_and_opt_in_control_socket() -> TestR
     let root = fresh_test_root("meeting")?;
     let (mut env, _clipboard) = test_env(&root);
 
-    // 1. Generate independent Ch0 (Me) and Ch1 (Others) 16 kHz WAV streams.
     let ch0_wav = root.join("me.wav");
     let ch1_wav = root.join("others.wav");
     fs::write(
@@ -340,7 +334,6 @@ fn e2e_dual_channel_meeting_mode_encryption_and_opt_in_control_socket() -> TestR
     let meeting_out = dispatch_command(start_cmd, &mut env)?;
     assert!(meeting_out.contains("zero LLM summaries"));
 
-    // 2. Verify encrypted transcripts on disk leak ZERO plaintext words or meeting title.
     assert_zero_plaintext_in_store(
         &env.paths.store_dir,
         &[
@@ -351,7 +344,6 @@ fn e2e_dual_channel_meeting_mode_encryption_and_opt_in_control_socket() -> TestR
         ],
     )?;
 
-    // 3. Verify `transcripts list`, `show`, and `export` (both `.md` and `.json`).
     let list_out = dispatch_command(parse_args(["transcripts", "list"])?, &mut env)?;
     assert!(list_out.contains("meeting-q4-sync"));
     assert!(list_out.contains("Q4 Launch Readiness Sync"));
@@ -386,7 +378,6 @@ fn e2e_dual_channel_meeting_mode_encryption_and_opt_in_control_socket() -> TestR
     let parsed_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&json_export)?)?;
     assert_eq!(parsed_json["record"]["record_id"], "meeting-q4-sync");
 
-    // 4. Verify `control.sock` is ABSENT under default config (`mux_control_socket_enabled = false`).
     let default_cfg = SpeakConfig::default();
     assert!(!default_cfg.mux_control_socket_enabled);
     let disabled_handle =
@@ -394,7 +385,6 @@ fn e2e_dual_channel_meeting_mode_encryption_and_opt_in_control_socket() -> TestR
     assert!(disabled_handle.is_none());
     assert!(!env.paths.control_socket_path.exists());
 
-    // 5. Verify opt-in `control.sock` binds at exact `0600` with `getpeereid()` auth and serves read-only data.
     let opted_in_cfg = SpeakConfig {
         mux_control_socket_enabled: true,
         ..SpeakConfig::default()
@@ -537,12 +527,10 @@ fn e2e_doctor_models_meeting_lifecycle_and_ui_host_smoke() -> TestResult {
             .any(|c| c.name == "control_socket" && c.status == "ok")
     );
 
-    // `owo-speak models` must direct user to isolated `owo-fetch`, never touching network.
     let models_out = dispatch_command(parse_args(["models", "list"])?, &mut env)?;
     assert!(models_out.contains("owo-fetch"));
     assert!(models_out.contains("ZERO network"));
 
-    // `meeting start` + `meeting stop` marker round-trip.
     let started = dispatch_command(
         parse_args([
             "meeting",
@@ -561,7 +549,6 @@ fn e2e_doctor_models_meeting_lifecycle_and_ui_host_smoke() -> TestResult {
     )?;
     assert!(stopped.contains("live-mtg-1"));
 
-    // Thin zero-network `owo-ui` host initializes 256 KiB `mmap` ring, Menu Bar, and HUD.
     let ui = UiHostController::initialize(UiHostConfig::default())?;
     let smoke = ui.smoke_report();
     assert!(smoke.core_dumps_disabled);
@@ -594,7 +581,6 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     assert_eq!(parse_trigger_key("cmd-o"), Some(TriggerKey::CommandO));
     assert_eq!(parse_trigger_key("unknown"), None);
 
-    // Same-app dynamic AX hash shift retries injection; cross-app switch copies cleanly to clipboard.
     assert_eq!(
         classify_focus_mismatch(&FocusMismatch {
             expected_bundle_id: "com.microsoft.VSCode".to_owned(),
@@ -647,7 +633,6 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     assert!(coord.set_tap_status(true, AccessibilityStatus::Trusted));
     assert!(coord.is_tap_armed());
 
-    // Hold Cmd+O (>250ms) -> Listening -> release -> Processing -> WorkerEvent::DictationCommitted -> Committed.
     let press_cmds = coord.on_tap_event(RawTapEvent::KeyDown {
         keycode: KVK_ANSI_O,
         flags: ModifierFlags::COMMAND,
@@ -698,7 +683,6 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
         "Hello from OwO Speak.".to_owned()
     )));
 
-    // Verify Fn trigger config still operates identically when OWO_SPEAK_TRIGGER=fn is selected.
     let fn_cfg = UiHostConfig {
         hotkey: HotkeyConfig {
             trigger: TriggerKey::Fn,
@@ -720,7 +704,6 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     }));
     assert_eq!(fn_coord.hud_state(), HudState::Listening);
 
-    // Mid-press Fn+Cmd upgrades HUD to CommandListening (Satin Brass).
     let fn_cmd_upgrade = fn_coord.on_tap_event(RawTapEvent::FlagsChanged {
         keycode: KVK_FUNCTION,
         flags: ModifierFlags::SECONDARY_FN.union(ModifierFlags::COMMAND),
@@ -729,7 +712,6 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     assert!(fn_cmd_upgrade.contains(&DesktopCommand::UpgradeToCommandMode { session_id: 1 }));
     assert_eq!(fn_coord.hud_state(), HudState::CommandListening);
 
-    // Double-tap Cmd+O: stale abort from tap 1 must NOT clobber active tap 2 hands-free session.
     let tap1_down = coord.on_tap_event(RawTapEvent::KeyDown {
         keycode: KVK_ANSI_O,
         flags: ModifierFlags::COMMAND,
@@ -772,12 +754,10 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     assert!(stale_abort.is_empty());
     assert_eq!(coord.hud_state(), HudState::Listening);
 
-    // Pill cancel button (`×`) cancels active hands-free session 3 cleanly back to Resting.
     let cancel_cmds = coord.on_hud_action(HudAction::Cancel, 5_200_000_000);
     assert!(cancel_cmds.contains(&DesktopCommand::CancelDictation { session_id: 3 }));
     assert_eq!(coord.hud_state(), HudState::Resting);
 
-    // Solitary accidental short tap collapses cleanly back to Resting once double-tap window elapses.
     let _ = coord.on_tap_event(RawTapEvent::KeyDown {
         keycode: KVK_ANSI_O,
         flags: ModifierFlags::COMMAND,
@@ -793,7 +773,6 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     let _ = coord.on_tick(6_450_000_000);
     assert_eq!(coord.hud_state(), HudState::Resting);
 
-    // Menu Bar Meeting Mode start -> timer advances -> silent-zero alert -> stop.
     let mtg_start = coord.on_menu_action(MenuBarAction::StartMeeting, 10_000_000_000);
     assert!(mtg_start.contains(&DesktopCommand::StartMeeting));
     assert_eq!(coord.hud_state(), HudState::MeetingRecording);
@@ -810,7 +789,6 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     assert!(mtg_stop.contains(&DesktopCommand::StopMeeting));
     assert!(!coord.menu_state().meeting.active);
 
-    // Quit emits DesktopCommand::Quit.
     assert_eq!(
         coord.on_menu_action(MenuBarAction::Quit, 18_000_000_000),
         vec![DesktopCommand::Quit]
@@ -832,7 +810,6 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
         RawTapEvent, RepoSymbol, TriggerKey,
     };
 
-    // Hotword hints preserve phonetic_aliases + spoken_aliases, deduplicate case-insensitively, and cap at 100.
     let mut dict: Vec<DictionaryEntry> = Vec::new();
     dict.push(DictionaryEntry::new(
         "OwO Speak",
@@ -875,7 +852,6 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
     let sym_aliases: Vec<&str> = sym_entry.aliases().collect();
     assert_eq!(sym_aliases, vec!["hotkey state machine"]);
 
-    // vad_pause_ms propagation into ProgressiveConfig clamps into MIN..=MAX and honors 450-600 ms.
     let prog_550 = build_progressive_config(550, None);
     assert_eq!(prog_550.pause_threshold_ms, 550);
     assert!(prog_550.progressive_splitting);
@@ -904,16 +880,13 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
         true, true, 3, &long_151
     ));
 
-    // VocabMtimeStamp detects .owoc updates (not legacy .enc).
     let vocab_root = fresh_test_root("vocab-owoc-watch")?;
     let (vocab_env, _) = test_env(&vocab_root);
     let vocab_paths = vocab_env.paths;
     fs::create_dir_all(&vocab_paths.vocab_dir)?;
     let before_stamp = VocabMtimeStamp::capture(&vocab_paths);
-    // Writing legacy `.enc` must not be confused with `.owoc`.
     fs::write(vocab_paths.vocab_dir.join("dictionary.enc"), b"legacy")?;
     assert_eq!(VocabMtimeStamp::capture(&vocab_paths), before_stamp);
-    // Writing `.owoc` must trigger a stamp change!
     fs::write(
         vocab_paths.vocab_dir.join("dictionary.owoc"),
         b"encrypted-v1",
@@ -953,7 +926,6 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
         command_mode: false,
     }));
 
-    // Live pause clause formatting updates feed immediately while speaking.
     let partial_cmds = coord.on_worker_event(
         WorkerEvent::DictationPartial {
             session_id: 1,
@@ -973,7 +945,6 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
             .contains("Live (formatting…)")
     );
 
-    // Final commit replaces the live-1 temporary row with the saved encrypted record.
     let _ = coord.on_worker_event(
         WorkerEvent::DictationCommitted {
             session_id: 1,
@@ -990,7 +961,6 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
     );
     assert!(!coord.feed_model().render_feed_text().contains("live-1"));
 
-    // Menu bar ToggleControlSocket persists and emits SetControlSocketEnabled(true/false).
     let enable_cmds = coord.on_menu_action(MenuBarAction::ToggleControlSocket, 3_000_000_000);
     assert!(enable_cmds.contains(&DesktopCommand::SetControlSocketEnabled(true)));
     assert!(coord.menu_state().control_socket_enabled);
@@ -998,7 +968,6 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
     assert!(disable_cmds.contains(&DesktopCommand::SetControlSocketEnabled(false)));
     assert!(!coord.menu_state().control_socket_enabled);
 
-    // save_speak_config + load_speak_config round-trips mux_control_socket_enabled at 0600.
     let root = fresh_test_root("sock-cfg")?;
     let cfg_path = root.join("config").join("speak.toml");
     let cfg = owo_core::SpeakConfig {
@@ -1023,7 +992,6 @@ fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_ba
         AppError, CLI_HELP, CliCommand, EvalBackendChoice, execute_live_eval_with_options, run_eval,
     };
 
-    // 1. CLI argument parsing & help documentation for `--suite wispr`, `--backend`, `--baseline`.
     assert!(CLI_HELP.contains("wispr"));
     assert!(CLI_HELP.contains("--backend auto|qwen3|deterministic"));
     assert!(CLI_HELP.contains("--baseline <path>"));
@@ -1071,8 +1039,6 @@ fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_ba
         Err(AppError::CliUsage { .. })
     ));
 
-    // 2. `--suite all --backend deterministic --baseline ci_deterministic_v1.json` passes 175 cases
-    //    (47 S1 + 12 S2 + 37 S3 + 79 Wispr), scoring ACTUAL live output (NOT Pass C gold_clean).
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
@@ -1108,8 +1074,6 @@ fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_ba
     assert!(outcome.guard_rogue_probes_blocked >= 80);
     assert!(outcome.report.metrics.formatting.formatting_match_score > 0.70);
 
-    // 3. `--suite wispr` runs all 79 Wispr cases and JSON output exposes `guard_false_rejections`
-    //    and `formatting.formatting_match_score`.
     let wispr_json = run_eval(
         EvalSuiteFilter::Wispr,
         None,
@@ -1123,7 +1087,6 @@ fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_ba
     assert!(parsed_json["guard_false_rejections"].is_u64());
     assert!(parsed_json["metrics"]["formatting"]["formatting_match_score"].is_f64());
 
-    // 4. Regression baseline gate fails closed when thresholds exceed live performance.
     let root = fresh_test_root("strict-baseline")?;
     let strict_baseline_path = root.join("strict_baseline.json");
     fs::write(
@@ -1165,7 +1128,6 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
         RawTapEvent, TriggerKey,
     };
 
-    // 1. Trigger parser covers all documented aliases including plus and macOS symbol variants.
     assert_eq!(parse_trigger_key("fn"), Some(TriggerKey::Fn));
     assert_eq!(parse_trigger_key("Globe"), Some(TriggerKey::Fn));
     assert_eq!(
@@ -1207,18 +1169,15 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert!(!cfg_toml.hotkey.enable_command_mode);
     assert!(!cfg_toml.hud.resting_pill_enabled);
 
-    // OWO_SPEAK_TRIGGER overrides speak.toml.
     let cfg_env = UiHostConfig::from_speak_config_with_env(&toml_speak, Some("cmd+o"));
     assert_eq!(cfg_env.hotkey.trigger, TriggerKey::CommandO);
     assert!(!cfg_env.hotkey.enable_command_mode);
 
-    // Unrecognized speak.toml shortcut falls back cleanly to TriggerKey::Fn.
     let mut legacy_speak = SpeakConfig::default();
     legacy_speak.hotkeys.dictation_shortcut = "Cmd+Shift+Space".to_owned();
     let cfg_fallback = UiHostConfig::from_speak_config_with_env(&legacy_speak, None);
     assert_eq!(cfg_fallback.hotkey.trigger, TriggerKey::Fn);
 
-    // 3. TranscriptFeedModel reflects active trigger dynamically (zero hardcoded Cmd+O on Fn).
     let fn_feed = TranscriptFeedModel::with_trigger("Ready".to_owned(), TriggerKey::Fn);
     assert!(fn_feed.delivery_line().contains("hold Fn"));
     assert!(fn_feed.render_feed_text().contains("Hold Fn"));
@@ -1228,8 +1187,6 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert!(opt_feed.delivery_line().contains("Right Option"));
     assert!(opt_feed.render_feed_text().contains("Hold Right Option"));
 
-    // 4. Mid-hold Fn -> Fn+Cmd upgrade past 250 ms transitions to CommandMode, clears partial
-    //    preview rows, and ignores stale late partials.
     let paths = MenuBarPaths {
         transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
         snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
@@ -1254,7 +1211,6 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
         session_id: 1,
         command_mode: false,
     }));
-    // Advance past 250 ms hold threshold -> HoldingPushToTalk.
     let _ = coord.on_tick(1_000_000_000 + DEFAULT_HOLD_THRESHOLD_NS);
     let _ = coord.on_worker_event(
         WorkerEvent::DictationPartial {
@@ -1266,7 +1222,6 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert_eq!(coord.feed_model().len(), 1);
     assert!(coord.feed_model().render_feed_text().contains("live-1"));
 
-    // Press Cmd mid-hold (> 250 ms) -> upgrades cleanly to CommandMode and clears partial preview row.
     let upgrade_cmds = coord.on_tap_event(RawTapEvent::FlagsChanged {
         keycode: 55,
         flags: ModifierFlags::SECONDARY_FN.union(ModifierFlags::COMMAND),
@@ -1283,7 +1238,6 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
         "partial preview row must be cleared on Command Mode upgrade"
     );
 
-    // Late in-flight partial after Command Mode upgrade must be ignored.
     let late_partial = coord.on_worker_event(
         WorkerEvent::DictationPartial {
             session_id: 1,
@@ -1294,7 +1248,6 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert!(late_partial.is_empty());
     assert!(coord.feed_model().is_empty());
 
-    // Release Fn commits Command Mode.
     let commit_cmds = coord.on_tap_event(RawTapEvent::FlagsChanged {
         keycode: KVK_FUNCTION,
         flags: ModifierFlags::empty(),
@@ -1304,7 +1257,6 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     let _ = coord.on_worker_event(WorkerEvent::DictationEmpty { session_id: 1 }, 1_650_000_000);
     assert_eq!(coord.hud_state(), HudState::Resting);
 
-    // 5. Fn+<other key> (OtherKeyPressed) suppresses dictation and returns HUD to Resting immediately.
     let _ = coord.on_tap_event(RawTapEvent::FlagsChanged {
         keycode: KVK_FUNCTION,
         flags: ModifierFlags::SECONDARY_FN,
@@ -1317,7 +1269,6 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert!(suppress_cmds.contains(&DesktopCommand::CancelDictation { session_id: 2 }));
     assert_eq!(coord.hud_state(), HudState::Resting);
 
-    // 6. Periodic health check detects dead taps & refreshes FnConflictStatus live.
     let conflict_cmds = coord.on_tap_health_check(
         true,
         AccessibilityStatus::Trusted,
@@ -1335,7 +1286,6 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert_eq!(coord.menu_state().fn_conflict, FnConflictStatus::None);
     assert!(clear_conflict_cmds.contains(&DesktopCommand::SyncUi));
 
-    // Unhealthy tap after sleep triggers immediate RetryEventTap recreation.
     let dead_tap_cmds =
         coord.on_tap_health_check(false, AccessibilityStatus::Trusted, FnConflictStatus::None);
     assert!(!coord.is_tap_armed());
@@ -1346,7 +1296,6 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert!(dead_tap_cmds.contains(&DesktopCommand::RetryEventTap));
     assert!(dead_tap_cmds.contains(&DesktopCommand::SyncUi));
 
-    // 7. Startup without Accessibility arms temporary Cmd+O fallback, then promotes cleanly to Fn.
     let mut fallback_coord =
         LiveDesktopCoordinator::new(&cfg_default, paths, false, AccessibilityStatus::NotTrusted)?;
     assert_eq!(fallback_coord.desired_trigger(), TriggerKey::Fn);
@@ -1361,7 +1310,6 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
             .contains("Hold Cmd+O")
     );
 
-    // Cmd+O works while in fallback mode.
     let fb_start = fallback_coord.on_tap_event(RawTapEvent::KeyDown {
         keycode: KVK_ANSI_O,
         flags: ModifierFlags::COMMAND,
@@ -1379,7 +1327,6 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     let _ = fallback_coord
         .on_worker_event(WorkerEvent::DictationEmpty { session_id: 1 }, 1_450_000_000);
 
-    // Accessibility granted -> promote back to desired Fn trigger.
     assert!(fallback_coord.set_active_trigger(fallback_coord.desired_trigger())?);
     assert!(fallback_coord.set_tap_status(true, AccessibilityStatus::Trusted));
     assert_eq!(fallback_coord.trigger_key(), TriggerKey::Fn);
@@ -1428,7 +1375,6 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     use owo_core::{CleanupLevel, SpeakConfig, StylePreset};
     use owo_macos::{AccessibilityStatus, MenuBarPaths};
 
-    // 1. ApprovedModelRoot classification maps Library -> XpcContainerLibrary, custom -> SecurityScopedDirectory.
     assert!(matches!(
         approved_model_root_for(Path::new("/Library/Application Support/owo-speak/models")),
         ApprovedModelRoot::XpcContainerLibrary(_)
@@ -1444,7 +1390,6 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
         ApprovedModelRoot::SecurityScopedDirectory(_)
     ));
 
-    // 2. Flat & nested Parakeet layouts under a `Library/.../models` root validate cleanly.
     let root = fresh_test_root("parakeet-layouts")?;
     let flat_models = root.join("Library/Application Support/owo-speak/models-flat");
     fs::create_dir_all(&flat_models)?;
@@ -1479,7 +1424,6 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     );
     assert_eq!(nested_cfg.vocab.len(), 1_024);
 
-    // 3. Partial/corrupt bundle fails loud (never silently returns Ok(None)).
     let broken_models = root.join("models-broken");
     fs::create_dir_all(broken_models.join("parakeet-tdt-0.6b-v2.mlmodelc/Preprocessor.mlmodelc"))?;
     let bad_vocab_models = root.join("Library/Application Support/owo-speak/models-bad-vocab");
@@ -1510,7 +1454,6 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
         broken_probe.fallback_reason
     );
 
-    // 4. `owo-speak doctor --json` surfaces active ASR flavor, cleanup backend, and fallback reasons.
     let (mut env, _clipboard) = test_env(&root);
     env.paths.models_dir = nested_models.clone();
     let json_out = dispatch_command(parse_args(["doctor", "--json"])?, &mut env)?;
@@ -1524,7 +1467,6 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
         "doctor --json should expose why qwen3-metal fell back to deterministic"
     );
 
-    // Switch to empty models dir -> doctor reports apple-on-device-speech + explicit fallback reason.
     env.paths.models_dir = root.join("empty-models");
     let json_empty = dispatch_command(parse_args(["doctor", "--json"])?, &mut env)?;
     let parsed_empty: serde_json::Value = serde_json::from_str(&json_empty)?;
@@ -1548,7 +1490,6 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
             .is_some()
     );
 
-    // 5. Runtime status in LiveDesktopCoordinator surfaces active ASR & Cleanup backends + LoRA.
     let menu_paths = MenuBarPaths {
         transcripts_dir: root.join("transcripts"),
         snippets_path: root.join("vocab/snippets.toml"),
@@ -1589,7 +1530,6 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     );
     assert!(!status_line.contains("FALLBACK"), "{status_line}");
 
-    // Running on fallbacks is loud in the menu bar status line.
     let _ = coord.on_worker_event(
         WorkerEvent::BackendsUpdated {
             status: RuntimeBackendStatus {
@@ -1609,7 +1549,6 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
         "{fallback_line}"
     );
 
-    // 6. CLI `dictate --fixture` honors SpeakConfig.dictation.cleanup_level & [style] presets.
     let mut verbatim_cfg = SpeakConfig::default();
     verbatim_cfg.dictation.cleanup_level = CleanupLevel::Verbatim;
     save_speak_config(&env.paths.config_path, &verbatim_cfg)?;
@@ -1652,7 +1591,6 @@ fn e2e_feedback_flag_hotkey_and_menu_action_gate_strictly_on_feedback_enabled() 
         AccessibilityStatus::Trusted,
     )?;
 
-    // Fail-closed OFF by default: flag hotkey & menu action emit nothing.
     assert!(!coord.menu_state().feedback_enabled);
     assert!(coord.on_flag_hotkey().is_empty());
     assert!(
@@ -1661,7 +1599,6 @@ fn e2e_feedback_flag_hotkey_and_menu_action_gate_strictly_on_feedback_enabled() 
             .is_empty()
     );
 
-    // Opt-in enabled: both Cmd+Shift+B hotkey and Menu Bar item emit FlagLastDictation.
     coord.set_feedback_enabled(true);
     assert!(coord.menu_state().feedback_enabled);
     let hk_cmds = coord.on_flag_hotkey();
@@ -1709,7 +1646,6 @@ fn issue_57_cli_dictionary_crud_last_injection_and_no_selection_command_mode() -
         fixture_asr: None,
     };
 
-    // 1. CLI help & parser coverage for `owo-speak dictionary list|add|remove`.
     assert!(CLI_HELP.contains("dictionary list"));
     assert!(CLI_HELP.contains("dictionary add <term>"));
     assert!(CLI_HELP.contains("dictionary remove <term>"));
@@ -1740,7 +1676,6 @@ fn issue_57_cli_dictionary_crud_last_injection_and_no_selection_command_mode() -
         }
     );
 
-    // 2. End-to-end atomic 0700/0600 dictionary CRUD.
     let empty_list = dispatch_command(CliCommand::DictionaryList, &mut env)?;
     assert!(empty_list.contains("No personal dictionary entries"));
 
@@ -1773,7 +1708,6 @@ fn issue_57_cli_dictionary_crud_last_injection_and_no_selection_command_mode() -
     let after_remove = dispatch_command(CliCommand::DictionaryList, &mut env)?;
     assert!(after_remove.contains("No personal dictionary entries"));
 
-    // 3. `LastInjection` undo sizing & no-selection Command Mode resolution (`Fn+Cmd` + `"rephrase that: ..."`).
     let term_last = LastInjection::new(
         "fix the auth check".to_owned(),
         "dev.constdecimalserrno.owo-mux".to_owned(),
@@ -1795,7 +1729,6 @@ fn issue_57_cli_dictionary_crud_last_injection_and_no_selection_command_mode() -
     );
     assert_eq!(gui_last.undo_strategy(), UndoStrategy::CmdZ);
 
-    // `Fn+Cmd` with no selection targets `LastInjection`.
     let resolved_hotkey =
         resolve_no_selection_command_target("turn into bullets", true, false, Some(&term_last));
     assert_eq!(
@@ -1804,12 +1737,10 @@ fn issue_57_cli_dictionary_crud_last_injection_and_no_selection_command_mode() -
             .map(|(i, l)| (i.as_str(), l.text.as_str())),
         Some(("turn into bullets", "fix the auth check"))
     );
-    // When user already has a selection, `Fn+Cmd` does NOT override selection with `LastInjection`.
     assert!(
         resolve_no_selection_command_target("turn into bullets", true, true, Some(&term_last))
             .is_none()
     );
-    // `"rephrase that: ..."` works even without holding Command Mode hotkey.
     let resolved_voice = resolve_no_selection_command_target(
         "rephrase that: make it snake_case",
         false,
@@ -1823,7 +1754,6 @@ fn issue_57_cli_dictionary_crud_last_injection_and_no_selection_command_mode() -
         Some(("make it snake_case", "fix the auth check"))
     );
 
-    // 4. Priority-ranked `build_hotword_hints_with_repo` respects 100-term budget and aliases.
     let dict_entries = vec![
         DictionaryEntry::new("Parakeet".to_owned(), vec!["para keet".to_owned()], true)?,
         DictionaryEntry::new("Qwen3".to_owned(), Vec::new(), true)?,
@@ -1848,7 +1778,6 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     let root = fresh_test_root("fb-cli")?;
     let (mut env, _cb) = test_env(&root);
 
-    // 1. Save a normal transcript so we can prove `feedback purge --yes` NEVER touches it.
     let dict_cmd = parse_args([
         "dictate",
         "--fixture",
@@ -1858,7 +1787,6 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     ])?;
     let _ = dispatch_command(dict_cmd, &mut env)?;
 
-    // 2. Enable feedback vault via CLI (`enable` / `status`).
     let enable_out = dispatch_command(
         parse_args([
             "feedback",
@@ -1948,7 +1876,6 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     leaky_trace.post_paste = None;
     fb_store.save_trace(&leaky_trace, &fb_sec, &fb_settings, now_ms)?;
 
-    // Record learned dictionary candidates (`serde` and `Parakeet`).
     let corrs = extract_dictionary_candidates(
         "deploy surd and parakeets now",
         "deploy serde and Parakeet now",
@@ -1961,7 +1888,6 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
         now_ms,
     )?;
 
-    // 4. `status --json`, `list --json`, `flag`, `label`.
     let status_json = dispatch_command(parse_args(["feedback", "status", "--json"])?, &mut env)?;
     let status_val: serde_json::Value = serde_json::from_str(&status_json)?;
     assert_eq!(status_val["enabled"], true);
@@ -1992,7 +1918,6 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     )?;
     assert!(label_out.contains("fb-clean"));
 
-    // 5. `show`: redacted by default, unredacted ONLY with `--raw`.
     let redacted_show = dispatch_command(parse_args(["feedback", "show", "fb-leaky"])?, &mut env)?;
     assert!(!redacted_show.contains("alice"));
     assert!(!redacted_show.contains("AbCdEfGhIjKlMnOpQrStUvWx"));
@@ -2009,7 +1934,6 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     assert!(raw_show.contains("alice@example.com"));
     assert!(raw_show.contains("AbCdEfGhIjKlMnOpQrStUvWx"));
 
-    // 6. `review --since 24h --json` & `clusters --json` (redacted by default).
     let review_json = dispatch_command(
         parse_args(["feedback", "review", "--since", "24h", "--json"])?,
         &mut env,
@@ -2030,7 +1954,6 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
             .is_some_and(|a| !a.is_empty())
     );
 
-    // 7. `export --format eval-jsonl` & `traces-jsonl` (redacted by default).
     let eval_jsonl = dispatch_command(
         parse_args(["feedback", "export", "--format", "eval-jsonl"])?,
         &mut env,
@@ -2045,7 +1968,6 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     assert!(!traces_jsonl.contains("AbCdEfGhIjKlMnOpQrStUvWx"));
     assert_eq!(traces_jsonl.lines().count(), 2);
 
-    // 8. `dict-suggestions list|approve|reject`.
     let sugg_list = dispatch_command(
         parse_args(["feedback", "dict-suggestions", "list", "--json"])?,
         &mut env,
@@ -2076,7 +1998,6 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     )?;
     assert_eq!(sugg_after.trim(), "[]");
 
-    // 9. `promote <id> --sanitize`: requires `--sanitize`, rejects leaks fail-closed, promotes clean case.
     assert!(dispatch_command(parse_args(["feedback", "promote", "fb-clean"])?, &mut env).is_err());
     let leak_err = dispatch_command(
         parse_args(["feedback", "promote", "fb-leaky", "--sanitize"])?,
@@ -2096,7 +2017,6 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     assert_eq!(promoted_case.id, "fb-clean");
     assert_eq!(promoted_case.gold_clean, "Run cargo test --workspace.");
 
-    // 10. `prune`, `disable`, and `purge --yes` (fails without `--yes`; preserves normal transcripts!).
     let prune_out = dispatch_command(parse_args(["feedback", "prune", "--json"])?, &mut env)?;
     let prune_val: serde_json::Value = serde_json::from_str(&prune_out)?;
     assert!(prune_val.get("remaining_bytes").is_some());
@@ -2109,7 +2029,6 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     assert!(purge_out.contains("Purged feedback vault"));
     assert!(fb_store.list_traces()?.is_empty());
 
-    // Normal transcript store remains 100% readable after Tier-2 feedback crypto-shred!
     let tx_show = dispatch_command(parse_args(["transcripts", "show", "keep-tx-1"])?, &mut env)?;
     assert!(tx_show.contains("Ship the release notes today."));
 
@@ -2169,7 +2088,6 @@ fn e2e_eval_dogfood_and_dogfood_audio_with_history_regression_gate() -> TestResu
     };
     fb_store.save_trace(&trace, &fb_sec, &fb_settings, 10_000)?;
 
-    // Persist encrypted compressed `.owoa` audio (16 kHz PCM16).
     let pcm_f32 = synth_speech_16k(300, 100, 220.0);
     let pcm_i16: Vec<i16> = pcm_f32
         .iter()
@@ -2183,7 +2101,6 @@ fn e2e_eval_dogfood_and_dogfood_audio_with_history_regression_gate() -> TestResu
         10_000
     )?);
 
-    // 1. `--suite dogfood --record-history --json` runs against encrypted vault & saves history.
     let dogfood_json = dispatch_command(
         parse_args([
             "eval",
@@ -2207,7 +2124,6 @@ fn e2e_eval_dogfood_and_dogfood_audio_with_history_regression_gate() -> TestResu
     );
     assert_eq!(fb_store.load_eval_history()?.entries.len(), 1);
 
-    // 2. `--suite dogfood-audio` decrypts `.owoa` strictly in-memory -> `decode_wav_bytes` -> ASR + cleanup.
     env.fixture_asr = Some(FixtureAsrBackend::new(vec![FixtureResponse::Text {
         text: "um ship the release today".to_owned(),
         confidence: 0.95,
@@ -2235,13 +2151,11 @@ fn e2e_eval_dogfood_and_dogfood_audio_with_history_regression_gate() -> TestResu
             .as_f64()
             .is_some()
     );
-    // Verify ZERO plaintext `.wav` files were created anywhere in the feedback vault.
     for entry in fs::read_dir(env.paths.feedback_dir().join("audio"))? {
         let p = entry?.path();
         assert_eq!(p.extension().and_then(|e| e.to_str()), Some("owoa"));
     }
 
-    // 3. `--compare-last` passes when ASR/cleanup matches previous run, and FAILS on regression!
     env.fixture_asr = Some(FixtureAsrBackend::new(vec![FixtureResponse::Text {
         text: "um ship the release today".to_owned(),
         confidence: 0.95,
@@ -2303,7 +2217,6 @@ fn e2e_cli_ui_export_and_mcp_arg_parsing() -> TestResult {
         &mut env,
     )?;
 
-    // Parse `mcp` command options cleanly.
     let mcp_cmd = parse_args(["mcp", "--policy", "/var/empty/p.toml", "--profile", "ci"])?;
     assert_eq!(
         mcp_cmd,
@@ -2313,7 +2226,6 @@ fn e2e_cli_ui_export_and_mcp_arg_parsing() -> TestResult {
         }
     );
 
-    // Export offline zero-network HTML bundle to an atomic 0600 file.
     let html_out = root.join("exports").join("speak-ui.html");
     let msg = dispatch_command(
         parse_args([
@@ -2368,14 +2280,12 @@ fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
         LiveDesktopCoordinator::new(&cfg, paths, false, AccessibilityStatus::NotTrusted)?;
     assert_eq!(coord.menu_state().notice, None);
 
-    // Fn without Accessibility falls back to Carbon Cmd+O; the menu bar says so.
     coord.apply_armed_trigger(TriggerKey::Fn, false, AccessibilityStatus::NotTrusted, true)?;
     assert_eq!(coord.desired_trigger(), TriggerKey::Fn);
     assert_eq!(coord.trigger_key(), TriggerKey::CommandO);
     let notice = coord.menu_state().notice.clone().unwrap_or_default();
     assert!(notice.contains("Fn") && notice.contains("Accessibility") && notice.contains("Cmd+O"));
 
-    // A speak.toml edit (web app, MCP, CLI) switching to Right Option re-arms and clears the notice.
     coord.apply_armed_trigger(
         TriggerKey::RightOption,
         true,

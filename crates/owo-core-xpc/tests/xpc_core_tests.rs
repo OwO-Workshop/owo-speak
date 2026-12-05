@@ -39,7 +39,6 @@ fn dual_channel_shmem_ring_is_256k_and_roundtrips_via_real_xpc_shmem() -> TestRe
         DUAL_SHMEM_CHANNEL_SAMPLES
     );
 
-    // Box into a real macOS `libxpc` `xpc_shmem_t` and map into a separate consumer view.
     let xpc_shmem = producer_ring.create_xpc_shmem()?;
     let mut consumer_ring = DualChannelShmemRing::map_from_xpc_shmem(&xpc_shmem)?;
 
@@ -70,7 +69,6 @@ fn dual_channel_shmem_ring_is_256k_and_roundtrips_via_real_xpc_shmem() -> TestRe
     assert_eq!(&ch1_out[..n1], &ch1_samples);
     assert_eq!(ht1, 20_000);
 
-    // Verify explicit session-stop volatile zeroization wipes both channels.
     assert!(!producer_ring.payload_all_zero());
     producer_ring.zeroize_payloads();
     assert!(producer_ring.payload_all_zero());
@@ -162,7 +160,6 @@ fn core_engine_wipes_kv_cache_and_persists_encrypted_dictation() -> TestResult {
         other => return Err(format!("unexpected ping response: {other:?}").into()),
     }
 
-    // Filler + self-repair + inline snippet forces LLM cleanup path and KV wipe.
     let app_context = AppContext {
         bundle_id: "com.tinyspeck.slackmacgap".to_owned(),
         app_name: "Slack".to_owned(),
@@ -200,7 +197,6 @@ fn core_engine_wipes_kv_cache_and_persists_encrypted_dictation() -> TestResult {
     assert!(reply.cleanup_input.is_none());
     assert!(reply.cleanup_output.is_none());
 
-    // Verify encrypted files exist on disk with zero plaintext leakage.
     let raw_owot = std::fs::read(store_dir.join("dict-001.owot"))?;
     assert!(
         !raw_owot
@@ -218,8 +214,6 @@ fn core_engine_wipes_kv_cache_and_persists_encrypted_dictation() -> TestResult {
         other => return Err(format!("unexpected get transcript response: {other:?}").into()),
     }
 
-    // Turn 2: verify static KV prefix stays warm across turns (no Turn-2 wipe!) AND caret
-    // boundary stitching + ProfileSignalsOwned flow end-to-end.
     let req2 = CoreRequest::DictateText {
         record_id: "dict-002".to_owned(),
         raw_asr: "um deploy tomorrow morning".to_owned(),
@@ -294,7 +288,6 @@ fn core_engine_honors_cleanup_levels_and_style_presets_end_to_end() -> TestResul
         is_secure_field: false,
     };
 
-    // 1. Verbatim preserves spoken words/fillers verbatim while still hydrating snippets.
     engine.set_cleanup_level(CleanupLevel::Verbatim);
     let verbatim = engine.run_dictation_text(
         "rec-verbatim",
@@ -310,8 +303,6 @@ fn core_engine_honors_cleanup_levels_and_style_presets_end_to_end() -> TestResul
     );
     assert!(!verbatim.kv_cache_cleared);
 
-    // 2. Light strips filled pauses + stutters, applies casing/punctuation + style preset without
-    //    heavy self-repair excision or LLM invocation.
     let mut light_cfg = SpeakConfig::default();
     light_cfg.dictation.cleanup_level = CleanupLevel::Light;
     light_cfg.style.personal_chat = StylePreset::VeryCasual;
@@ -330,7 +321,6 @@ fn core_engine_honors_cleanup_levels_and_style_presets_end_to_end() -> TestResul
     );
     assert!(!light.kv_cache_cleared);
 
-    // 3. Medium with Formal per-app override capitalizes and terminates cleanly via LLM path.
     let mut formal_cfg = SpeakConfig::default();
     formal_cfg.dictation.cleanup_level = CleanupLevel::Medium;
     formal_cfg

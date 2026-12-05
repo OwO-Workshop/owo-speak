@@ -409,21 +409,37 @@ pub enum WorkerEvent {
 
 /// Pure, clock-injected desktop coordinator testable headlessly without an AppKit window server.
 pub struct LiveDesktopCoordinator {
+    /// Maps hotkey events to dictation start, commit and cancel (and double-tap upgrades to Command Mode).
     hotkey_sm: HotkeyStateMachine,
+    /// Trigger the user chose in `speak.toml`; the active trigger falls back to `Fn` while Accessibility is not granted.
     desired_trigger: TriggerKey,
+    /// Drives the HUD pill's visual state.
     hud_sm: HudStateMachine,
+    /// Menu-bar state: dictation label, permissions, hotkey, notice.
     menu_state: MenuBarState,
+    /// Backends the XPC last reported, shown in the status line.
     backends: RuntimeBackendStatus,
+    /// Classified profile label of the frontmost app at the last dictation start.
     active_profile: Option<String>,
+    /// Git repository basename observed at the last dictation start (never a full path).
     active_repo: Option<String>,
+    /// Transcript feed shown in the UI.
     feed: TranscriptFeedModel,
+    /// Menu-bar file locations (transcripts, config).
     paths: MenuBarPaths,
+    /// Whether the `CGEventTap` is armed.
     tap_armed: bool,
+    /// Monotonic ns of the last tap re-arm attempt, to rate-limit retries.
     last_tap_retry_ns: u64,
+    /// Monotonic ns when the running meeting started; `None` when no meeting runs.
     meeting_started_ns: Option<u64>,
+    /// Record id of the most recent committed transcript, for copy and export.
     last_transcript_id: Option<String>,
+    /// Id of the dictation session in flight; `None` when idle.
     active_dictation_id: Option<u64>,
+    /// Id handed to the next dictation session; increments on every start.
     next_dictation_id: u64,
+    /// Monotonic ns at which the HUD returns to idle after a short tap, or `None` when no hide is pending.
     pending_short_tap_hide_deadline_ns: Option<u64>,
 }
 
@@ -558,6 +574,8 @@ impl LiveDesktopCoordinator {
         Ok(())
     }
 
+    /// Sets the menu notice when the active trigger differs from the desired one (Accessibility
+    /// not granted), and clears it otherwise.
     fn refresh_trigger_notice(&mut self) {
         let active = self.hotkey_sm.config().trigger;
         self.menu_state.notice = (active != self.desired_trigger).then(|| {
@@ -1022,6 +1040,7 @@ impl LiveDesktopCoordinator {
         out
     }
 
+    /// Pushes the status line and whether dictation is active into the transcript feed.
     fn refresh_feed_status(&mut self) {
         self.feed.set_status(
             format_status_line(&self.menu_state, &self.backends),
@@ -1029,6 +1048,11 @@ impl LiveDesktopCoordinator {
         );
     }
 
+    /// Opens a dictation session.
+    ///
+    /// If one is already active, `command_mode` upgrades it to Command Mode and nothing else changes.
+    /// Otherwise allocates a session id, moves menu, feed and HUD to listening and emits
+    /// `StartDictation` plus `SyncUi`.
     fn start_dictation_transition(
         &mut self,
         command_mode: bool,
@@ -1078,6 +1102,7 @@ impl LiveDesktopCoordinator {
         out.push(DesktopCommand::SyncUi);
     }
 
+    /// Moves the active session to transcribing and emits `CommitDictation`; no-op when idle.
     fn commit_dictation_transition(&mut self, now_ns: u64, out: &mut Vec<DesktopCommand>) {
         let Some(session_id) = self.active_dictation_id else {
             return;
@@ -1093,6 +1118,10 @@ impl LiveDesktopCoordinator {
         out.push(DesktopCommand::SyncUi);
     }
 
+    /// Ends the active session and emits `CancelDictation`, dropping its live feed entry.
+    ///
+    /// With no active session it only returns the HUD to idle, unless `defer_hud_hide_for_double_tap`
+    /// holds it up for the double-tap window.
     fn cancel_dictation_transition(
         &mut self,
         now_ns: u64,
@@ -1123,6 +1152,8 @@ impl LiveDesktopCoordinator {
     }
 }
 
+/// One-line status text: dictation state, hotkey, ASR and cleanup backends (marking fallbacks,
+/// and LoRA when attached) and Accessibility.
 fn format_status_line(menu: &MenuBarState, backends: &RuntimeBackendStatus) -> String {
     let ax_label = match menu.permissions.accessibility {
         AccessibilityStatus::Trusted => "Granted",
@@ -1152,16 +1183,50 @@ pub fn discover_models_dir() -> Option<PathBuf> {
     owo_core_xpc::default_models_dir().filter(|dir| dir.is_dir())
 }
 
+/// Commands the UI thread sends the live-pipeline worker.
 enum WorkerCommand {
-    StartDictation { session_id: u64, command_mode: bool },
-    UpgradeToCommandMode { session_id: u64 },
-    CommitDictation { session_id: u64 },
-    CancelDictation { session_id: u64 },
+    /// Opens a dictation session.
+    StartDictation {
+        /// Session id from the coordinator.
+        session_id: u64,
+        /// Whether to start in Command Mode.
+        command_mode: bool,
+    },
+    /// Turns the running session into Command Mode.
+    UpgradeToCommandMode {
+        /// Session to upgrade.
+        session_id: u64,
+    },
+    /// Ends capture and runs transcription, cleanup and paste.
+    CommitDictation {
+        /// Session to commit.
+        session_id: u64,
+    },
+    /// Drops the session without pasting.
+    CancelDictation {
+        /// Session to cancel.
+        session_id: u64,
+    },
+    /// Starts a meeting recording.
     StartMeeting,
+    /// Stops the meeting and saves it.
     StopMeeting,
-    CopyLastTranscript { record_id: Option<String> },
-    ExportLastTranscript { record_id: Option<String> },
-    FlagLastDictation { record_id: Option<String> },
+    /// Copies a transcript to the pasteboard.
+    CopyLastTranscript {
+        /// Transcript to copy; `None` copies the worker's last one.
+        record_id: Option<String>,
+    },
+    /// Exports a transcript as Markdown.
+    ExportLastTranscript {
+        /// Transcript to export; `None` exports the worker's last one.
+        record_id: Option<String>,
+    },
+    /// Flags a dictation's feedback trace as bad.
+    FlagLastDictation {
+        /// Record to flag; `None` flags the latest trace.
+        record_id: Option<String>,
+    },
+    /// Stops the worker loop.
     Shutdown,
 }
 
@@ -1357,13 +1422,21 @@ impl AsrBackend for SharedAsrBackend {
     }
 }
 
+/// The always-warm microphone pipeline: capture supervisor, DSP worker and meter, kept running
+/// between dictations so the next hotkey press loses no audio.
 struct WarmAudioPipeline {
+    /// Capture supervisor that owns the AUHAL session.
     supervisor: AudioSupervisor<CoreAudioHardware, AuhalCaptureFactory>,
+    /// DSP worker that drains captured audio, runs VAD and fills the pre-roll ring.
     dsp: DspWorker,
+    /// Consumer end of the level meter that drives the waveform.
     meter_consumer: owo_audio::MeterConsumer,
 }
 
 impl WarmAudioPipeline {
+    /// Starts capture in `AlwaysWarm` mode and builds its DSP worker.
+    ///
+    /// Fails with a message when the microphone cannot init, capture cannot start or returns no session.
     fn open_always_warm() -> Result<Self, String> {
         let audio_cfg = AudioConfig {
             capture_mode: CaptureMode::AlwaysWarm,
@@ -1390,6 +1463,8 @@ impl WarmAudioPipeline {
         })
     }
 
+    /// Rebuilds the DSP worker and meter after an audio route change; keeps the old ones if the
+    /// rebuild fails.
     fn handle_route_events(&mut self) {
         if let Ok(RouteHandlingOutcome::Rebuilt { session, .. }) =
             self.supervisor.handle_route_events()
@@ -1405,6 +1480,7 @@ impl WarmAudioPipeline {
         }
     }
 
+    /// Polls the DSP worker until it has no input left, so the pre-roll ring holds the latest audio.
     fn drain_to_preroll(&mut self) {
         while let Ok(report) = self.dsp.poll_once() {
             if report.input_samples_drained == 0 {
@@ -1413,60 +1489,99 @@ impl WarmAudioPipeline {
         }
     }
 
+    /// Stops capture; a stop error is ignored.
     fn stop(&mut self) {
         let _ = self.supervisor.stop();
     }
 }
 
+/// State of the one dictation in flight, from hotkey press to commit.
 struct ActiveDictationRun {
+    /// Session id from the coordinator; commit and cancel commands must match it.
     session_id: u64,
+    /// Warm audio pipeline borrowed for the session and handed back when it ends.
     audio: WarmAudioPipeline,
+    /// Streaming ASR session that receives audio frames and commits clauses on VAD pauses.
     asr_session: ProgressiveAsrSession,
+    /// Context read from the focused window at start; `None` when extraction failed.
     extracted_context: Option<ExtractedContext>,
+    /// Focus snapshot taken when context extraction gave none, so paste can still target a window.
     fallback_focus: Option<FocusSnapshot>,
+    /// App profile, bundle id and tone the cleanup prompt uses.
     app_context: AppContext,
+    /// Code symbols from the focused repo that bias cleanup.
     code_symbols: Vec<String>,
+    /// Profile signals (browser host, AX subrole, placeholder, coding agent) behind profile selection.
     profile_signals: ProfileSignalsOwned,
+    /// Text before the caret in the focused field.
     cursor_before: Option<String>,
+    /// Text after the caret in the focused field.
     cursor_after: Option<String>,
+    /// Formats each clause as its VAD pause commits it.
     clause_formatter: ProgressiveClauseFormatter,
+    /// Whether per-pause clause cleanup runs for this session.
     progressive_enabled: bool,
+    /// Whether this session is Command Mode (a rewrite instruction), which skips clause cleanup.
     command_mode: bool,
+    /// Wall-clock start time, Unix milliseconds; also seeds the record id.
     started_unix_ms: u64,
+    /// Monotonic start, for the audio duration.
     started_instant: Instant,
+    /// Milliseconds the context extraction took (stage S0).
     s0_context_ms: u64,
+    /// Trace of each progressive clause, for the feedback record.
     progressive_clauses: Vec<ProgressiveClauseTrace>,
+    /// Guard violations and snippet use gathered across clause formatting.
     clause_trace_accum: ClauseTraceAccum,
+    /// 16 kHz audio kept for the feedback record; `Some` only when feedback audio capture is on.
     captured_audio_16k: Option<Zeroizing<Vec<i16>>>,
 }
 
+/// Guard violations and snippet use collected while clauses are formatted.
 #[derive(Default)]
 struct ClauseTraceAccum {
+    /// Guard violations from every formatted clause.
     guard_violations: Vec<String>,
+    /// Whether any clause expanded a snippet.
     used_snippet_hydration: bool,
 }
 
 /// Payload for off-critical-path encrypted feedback trace recording + AX edit watching.
 struct RecordFeedbackJob {
+    /// Directory of the encrypted feedback store.
     feedback_dir: PathBuf,
+    /// Directory of the vocabulary files the edit watcher may learn from.
     vocab_dir: PathBuf,
+    /// Feedback settings in force at paste time.
     settings: FeedbackSettings,
+    /// The trace to store.
     trace: FeedbackTrace,
+    /// Security context the trace was taken under.
     security: FeedbackSecurityContext,
+    /// Dictation audio to store alongside the trace; `None` unless audio capture is on.
     audio_pcm16: Option<Zeroizing<Vec<i16>>>,
+    /// Focused window to watch for post-paste edits.
     focus: Option<FocusSnapshot>,
+    /// AX subrole of the focused field.
     focused_subrole: Option<String>,
+    /// Unix ms when the paste finished.
     paste_completed_unix_ms: u64,
 }
 
 /// Jobs executed strictly off the paste critical path on the dedicated `"owo-ui-feedback"` thread.
 enum FeedbackJob {
+    /// Saves the trace (and audio), then watches the pasted text for edits.
     RecordAndWatch(Box<RecordFeedbackJob>),
+    /// Flags a trace as a bad dictation and replies with the id flagged.
     FlagLastDictation {
+        /// Feedback store directory.
         feedback_dir: PathBuf,
+        /// Trace to flag; `None` flags the latest.
         trace_id: Option<String>,
+        /// Channel the `FeedbackFlagged` reply goes to.
         reply_tx: mpsc::Sender<WorkerEvent>,
     },
+    /// Stops the worker loop.
     Shutdown,
 }
 
@@ -1475,11 +1590,14 @@ enum FeedbackJob {
 /// Sending a [`FeedbackJob`] is a non-blocking channel push strictly after paste completes,
 /// adding `0 ms` to the dictation paste critical path.
 struct FeedbackRecorderWorker {
+    /// Channel to the worker thread.
     tx: mpsc::Sender<FeedbackJob>,
+    /// Worker thread handle; `None` after shutdown or a failed spawn.
     join: Option<JoinHandle<()>>,
 }
 
 impl FeedbackRecorderWorker {
+    /// Starts the `owo-ui-feedback` thread; if the spawn fails, jobs are dropped.
     fn spawn() -> Self {
         let (tx, rx) = mpsc::channel::<FeedbackJob>();
         let join = thread::Builder::new()
@@ -1491,10 +1609,12 @@ impl FeedbackRecorderWorker {
         Self { tx, join }
     }
 
+    /// Queues `job`; a closed channel drops it.
     fn send(&self, job: FeedbackJob) {
         let _ = self.tx.send(job);
     }
 
+    /// Sends `Shutdown` and joins the thread; safe to call twice.
     fn shutdown(&mut self) {
         let _ = self.tx.send(FeedbackJob::Shutdown);
         if let Some(join) = self.join.take() {
@@ -1509,6 +1629,10 @@ impl Drop for FeedbackRecorderWorker {
     }
 }
 
+/// Runs feedback jobs until `Shutdown` or the channel closes.
+///
+/// A disabled setting, an unopenable store or a failed save skips the job; a saved trace may start
+/// an edit watcher thread and its outcome is applied by [`apply_post_paste_outcome`].
 fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
     while let Ok(job) = rx.recv() {
         match job {
@@ -1567,8 +1691,7 @@ fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
                         watch_cfg,
                     );
                     if !watcher.is_finished() {
-                        // Spawn a short-lived background watcher thread so subsequent dictations'
-                        // trace saves are never delayed by the 5s/15s AX edit observation window.
+                        // Own thread: the 5s/15s edit watch must not delay later traces' saves.
                         let _ = thread::Builder::new()
                             .name("owo-ui-edit-watch".to_owned())
                             .spawn(move || {
@@ -1610,6 +1733,9 @@ fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
     }
 }
 
+/// Records what the user did to the pasted text after the watch window (skipped, accepted,
+/// reverted, edited) on the trace; an edit also teaches the vocabulary where eligible.
+/// Returns without effect when the feedback store cannot open.
 fn apply_post_paste_outcome(
     feedback_dir: &Path,
     vocab_dir: &Path,
@@ -1701,12 +1827,18 @@ fn apply_post_paste_outcome(
 
 /// Adapter wrapping live CoreAudio AUHAL capture as `owo_meeting::MicAudioSource` (`Ch0: Me`).
 struct LiveAuhalMicSource {
+    /// Capture supervisor that owns the on-demand microphone session.
     supervisor: AudioSupervisor<CoreAudioHardware, AuhalCaptureFactory>,
+    /// Consumer end of the microphone's transfer ring.
     consumer: AudioTransferConsumer,
+    /// Sample rate the capture granted.
     sample_rate_hz: u32,
 }
 
 impl LiveAuhalMicSource {
+    /// Starts an on-demand microphone capture session.
+    ///
+    /// Fails when the supervisor cannot init, capture cannot start or no session comes back.
     fn open() -> MeetingResult<Self> {
         let cfg = AudioConfig {
             capture_mode: CaptureMode::OnDemand,
@@ -1748,16 +1880,22 @@ impl MicAudioSource for LiveAuhalMicSource {
     }
 }
 
+/// The meeting session type driven by the live worker.
 type LiveMeetingSession =
     MeetingSession<LiveAuhalMicSource, CoreAudioProcessTap, LiveAsrBox, KeychainKeyProvider>;
 
+/// Handle to the live-pipeline worker thread: commands go in, events come out.
 struct LivePipelineWorker {
+    /// Command channel into the worker.
     cmd_tx: mpsc::Sender<WorkerCommand>,
+    /// Event channel out of the worker, polled from the UI tick.
     event_rx: mpsc::Receiver<WorkerEvent>,
+    /// Worker thread handle; `None` after shutdown.
     join: Option<JoinHandle<()>>,
 }
 
 impl LivePipelineWorker {
+    /// Starts the `owo-ui-live-pipeline` thread. Fails with `AppError::Io` when the spawn fails.
     fn spawn(paths: AppPaths, shared_meter: Arc<SharedMeterBuffer>) -> AppResult<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
@@ -1779,14 +1917,17 @@ impl LivePipelineWorker {
         })
     }
 
+    /// Queues `cmd`; a stopped worker drops it.
     fn send(&self, cmd: WorkerCommand) {
         let _ = self.cmd_tx.send(cmd);
     }
 
+    /// Takes one pending worker event without blocking.
     fn try_recv_event(&self) -> Option<WorkerEvent> {
         self.event_rx.try_recv().ok()
     }
 
+    /// Sends `Shutdown` and joins the thread; safe to call twice.
     fn shutdown(&mut self) {
         let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
         if let Some(join) = self.join.take() {
@@ -1801,16 +1942,22 @@ impl Drop for LivePipelineWorker {
     }
 }
 
+/// Dictation engine whose cleanup runs over XPC; ASR stays on the separate shared XPC connection.
 type PersistentCoreEngine =
     CoreEngine<FixtureAsrBackend, RemoteCleanupBackend<XpcCoreClient>, KeychainKeyProvider>;
 
 /// Snapshot of config and vocabulary file mtimes used to detect live reloads.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VocabMtimeStamp {
+    /// `speak.toml` modification time.
     config_mtime: Option<SystemTime>,
+    /// Plaintext `dictionary.toml` modification time.
     dict_toml_mtime: Option<SystemTime>,
+    /// Encrypted dictionary modification time.
     dict_owoc_mtime: Option<SystemTime>,
+    /// Plaintext `snippets.toml` modification time.
     snip_toml_mtime: Option<SystemTime>,
+    /// Encrypted snippets modification time.
     snip_owoc_mtime: Option<SystemTime>,
 }
 
@@ -1829,21 +1976,35 @@ impl VocabMtimeStamp {
     }
 }
 
+/// Everything the worker thread keeps between dictations.
 struct PersistentWorkerState {
+    /// Keychain key for the transcript store and encrypted vocabulary.
     key_provider: KeychainKeyProvider,
+    /// Config as last loaded from `speak.toml`.
     speak_config: SpeakConfig,
+    /// Personal dictionary used for hotword hints.
     dictionary_entries: Vec<DictionaryEntry>,
+    /// File times at the last load, to detect edits.
     vocab_stamp: VocabMtimeStamp,
+    /// Dictation engine; `None` when the XPC or store was unavailable (dictation then fails).
     engine: Option<PersistentCoreEngine>,
+    /// Shared ASR connection, reused across dictations; `None` until it opens.
     cached_asr: Option<SharedAsrBackend>,
+    /// Warm microphone pipeline; `None` when it failed to open (reopened on the next dictation).
     warm_audio: Option<WarmAudioPipeline>,
+    /// Backends the XPC last reported.
     backend_status: RuntimeBackendStatus,
+    /// The last paste, for undo.
     last_injection: Option<LastInjection>,
+    /// Last dictation or wake time, for the idle RAM timers.
     last_activity: Instant,
+    /// Idle timeouts for standby and deep sleep.
     lifecycle: LifecycleConfig,
 }
 
 impl PersistentWorkerState {
+    /// Loads config, vocabulary and the engine, opens the shared ASR and warm audio; each part
+    /// that fails to open is left `None` and logged.
     fn init(paths: &AppPaths) -> Self {
         let key_provider = KeychainKeyProvider::default_speak();
         let speak_config = load_speak_config(&paths.config_path).unwrap_or_default();
@@ -1891,6 +2052,8 @@ impl PersistentWorkerState {
         self.cached_asr = None;
     }
 
+    /// Returns the cached ASR backend with its flavor and fallback reason, opening one over XPC
+    /// when none is cached. Fails with the XPC's reason when no usable ASR exists.
     fn get_or_open_asr_backend(
         &mut self,
     ) -> Result<(SharedAsrBackend, LiveAsrFlavor, Option<String>), String> {
@@ -1911,6 +2074,10 @@ impl PersistentWorkerState {
         ))
     }
 
+    /// Reloads config and vocabulary when a file changed on disk (or the engine is missing).
+    ///
+    /// A changed backend setting rebuilds the engine, which sends `Configure` to the XPC; any other
+    /// change only swaps in a fresh dictation pipeline. Returns `true` when the engine was rebuilt.
     fn refresh_if_changed(&mut self, paths: &AppPaths) -> bool {
         let current_stamp = VocabMtimeStamp::capture(paths);
         if current_stamp == self.vocab_stamp && self.engine.is_some() {
@@ -1943,6 +2110,7 @@ impl PersistentWorkerState {
         false
     }
 
+    /// Marks activity and wakes the engine from standby or deep sleep.
     fn wake_for_dictation(&mut self) {
         self.last_activity = Instant::now();
         if let Some(engine) = self.engine.as_mut() {
@@ -1950,10 +2118,12 @@ impl PersistentWorkerState {
         }
     }
 
+    /// Marks activity so the idle RAM timers restart.
     fn record_activity(&mut self) {
         self.last_activity = Instant::now();
     }
 
+    /// Moves the engine to deep sleep or standby once idle past the lifecycle thresholds.
     fn poll_idle_ram_lifecycle(&mut self) {
         let Some(engine) = self.engine.as_mut() else {
             return;
@@ -2062,6 +2232,7 @@ pub fn bench_dictation_wav(wav_path: &Path, runs: usize) -> AppResult<String> {
     .to_string())
 }
 
+/// Loads the personal dictionary, preferring the encrypted copy; empty when it cannot load.
 fn load_dictionary_entries(
     paths: &AppPaths,
     key_provider: &KeychainKeyProvider,
@@ -2093,6 +2264,7 @@ fn xpc_unavailable(err: &XpcCoreError) -> String {
     format!("owo-core.xpc unavailable: {err}")
 }
 
+/// Maps `speak_config` onto the XPC `Configure` payload (models, cleanup provider, LoRA path).
 fn backend_config(speak_config: &SpeakConfig) -> BackendConfig {
     BackendConfig {
         asr_model_id: speak_config.models.asr_model_id.clone(),
@@ -2160,6 +2332,11 @@ fn runtime_status(backends: &CoreBackends, speak_config: &SpeakConfig) -> Runtim
     }
 }
 
+/// Connects to the XPC and builds the dictation engine over its cleanup backend, the encrypted
+/// transcript store and the dictation pipeline, plus the backend status to show.
+///
+/// Fails closed: when the XPC is unreachable the engine is `None` and the status reads
+/// unavailable. A store or pipeline failure also gives `None`, with the XPC's status.
 fn build_persistent_engine(
     paths: &AppPaths,
     key_provider: &KeychainKeyProvider,
@@ -2372,7 +2549,6 @@ pub fn build_hotword_hints_with_repo(
         }
     };
 
-    // Tier 1: Personal dictionary entries with phonetic aliases.
     for entry in dictionary_entries {
         push_entry(
             &entry.canonical,
@@ -2382,7 +2558,6 @@ pub fn build_hotword_hints_with_repo(
         );
     }
 
-    // Tier 2: Live repo branch, workspace packages/crates, and repo slash commands.
     if let Some(branch) = repo_ctx.git_branch.as_deref() {
         push_entry(branch, &[], &mut seen, &mut entries);
         for part in branch.split(['/', '-', '_']) {
@@ -2399,12 +2574,10 @@ pub fn build_hotword_hints_with_repo(
         push_entry(cmd, &[], &mut seen, &mut entries);
     }
 
-    // Tier 3: Active/recent declaration symbols with de-compounded spoken aliases.
     for sym in &repo_ctx.symbols {
         push_entry(&sym.canonical, &sym.spoken_aliases, &mut seen, &mut entries);
     }
 
-    // Tier 4: Repository filenames fill remaining slots up to `MAX_LIVE_HOTWORDS`.
     for filename in &repo_ctx.filenames {
         push_entry(filename, &[], &mut seen, &mut entries);
     }
@@ -2416,6 +2589,9 @@ pub fn build_hotword_hints_with_repo(
     }
 }
 
+/// Cleans one committed clause through the engine, recording snippet use and guard violations
+/// in `accum`. An empty clause gives an empty string; with no engine, or on an engine error, the
+/// trimmed clause is returned as is.
 #[allow(clippy::too_many_arguments)]
 fn format_clause_with_engine(
     engine: Option<&mut PersistentCoreEngine>,
@@ -2459,6 +2635,8 @@ fn format_clause_with_engine(
     }
 }
 
+/// Appends `src` to `dst` as 16-bit PCM clamped to `[-1, 1]`, stopping at
+/// `MAX_FEEDBACK_AUDIO_SAMPLES` in total.
 fn append_pcm_f32_clamped_i16(dst: &mut Vec<i16>, src: &[f32]) {
     let remaining = MAX_FEEDBACK_AUDIO_SAMPLES.saturating_sub(dst.len());
     if remaining == 0 {
@@ -2470,6 +2648,9 @@ fn append_pcm_f32_clamped_i16(dst: &mut Vec<i16>, src: &[f32]) {
     }
 }
 
+/// The live-pipeline worker thread: owns the audio, ASR, engine and meeting state and runs
+/// `WorkerCommand`s until `Shutdown`, sending `WorkerEvent`s back. Publishes the level meter while
+/// audio runs and polls for config reloads and idle RAM transitions.
 fn run_pipeline_worker_loop(
     paths: AppPaths,
     shared_meter: Arc<SharedMeterBuffer>,
@@ -2714,8 +2895,6 @@ fn run_pipeline_worker_loop(
             });
             let _ = shared_meter.publish_latest_from_consumer(&mut run.audio.meter_consumer);
 
-            // Real-time on-the-fly pause clause formatting: as soon as a VAD pause (>=250ms)
-            // completes a clause, format it immediately so filler words disappear live!
             if !run.command_mode && run.progressive_enabled {
                 let committed_clauses = run.asr_session.committed_clauses_snapshot();
                 for (seq, raw_clause) in committed_clauses {
@@ -2774,11 +2953,20 @@ fn run_pipeline_worker_loop(
     }
 }
 
+/// Why a dictation did not start.
 enum DictationStartError {
+    /// Context extraction aborted the dictation on a security gate; the message is shown to the user.
     Aborted(String),
+    /// The microphone or ASR could not start; the message is shown to the user.
     Failed(String),
 }
 
+/// Starts a dictation: makes sure capture is live first so early speech is kept, extracts focus
+/// context, opens the ASR session, and feeds it the pre-roll snapshot plus audio buffered during
+/// extraction.
+///
+/// Returns the run with the ASR flavor and fallback reason, or a [`DictationStartError`]. The
+/// warm audio pipeline is handed back on failure.
 fn begin_live_dictation(
     session_id: u64,
     context_worker: Option<&ContextWorker>,
@@ -2794,8 +2982,7 @@ fn begin_live_dictation(
     let capture_feedback_audio = worker_state.speak_config.feedback.enabled
         && worker_state.speak_config.feedback.capture_audio;
 
-    // 1. Ensure AUHAL capture is live BEFORE `ContextWorker::extract_at()` so speech spoken
-    //    immediately on hotkey press is never clipped during Accessibility IPC.
+    // Capture must be live before the slow Accessibility extraction so early speech is not clipped.
     let (mut audio, preroll_snapshot) = if let Some(mut warm) = worker_state.warm_audio.take() {
         warm.handle_route_events();
         if let Ok(Some(session)) = warm.supervisor.begin_dictation()
@@ -2820,8 +3007,7 @@ fn begin_live_dictation(
         (fresh, None)
     };
 
-    // 2. Extract focused window context concurrently while AUHAL buffers live audio into the
-    //    32_768-sample Tier-1 transfer ring.
+    // Audio keeps buffering in the transfer ring while the context extracts.
     let s0_started = Instant::now();
     let extracted_context = if let Some(worker) = context_worker {
         match worker.extract_at(now_ms) {
@@ -2903,7 +3089,6 @@ fn begin_live_dictation(
         .and_then(|ctx| ctx.cursor_after.as_ref())
         .map(|s| s.expose().to_owned());
 
-    // 3. Reuse the warm cached ASR backend across dictation sessions.
     let (shared_asr, asr_flavor, asr_fallback_reason) = match worker_state.get_or_open_asr_backend()
     {
         Ok(res) => res,
@@ -2932,8 +3117,6 @@ fn begin_live_dictation(
 
     let mut captured_audio_16k = capture_feedback_audio.then(|| Zeroizing::new(Vec::new()));
 
-    // 4. Inject the `PreRollRing` snapshot at `StartDictation` in aligned 16 ms VAD frames,
-    //    then immediately drain any live audio captured while context extraction ran.
     if let Some(ref preroll) = preroll_snapshot
         && !preroll.samples.is_empty()
     {
@@ -3003,6 +3186,10 @@ fn empty_transcript_event(session_id: u64, metrics: &owo_asr::AsrMetrics) -> Wor
     }
 }
 
+/// Ends a dictation: captures the post-release audio tail, finishes the ASR session, then
+/// runs voice commands, cleanup, paste and the feedback hand-off.
+///
+/// Returns the `WorkerEvent` that reports the outcome (committed, empty, aborted or failed).
 fn finish_live_dictation(
     mut run: ActiveDictationRun,
     worker_state: &mut PersistentWorkerState,
@@ -3030,7 +3217,6 @@ fn finish_live_dictation(
     );
     shared_meter.clear();
 
-    // Keep the `AlwaysWarm` audio pipeline hot for 0 ms wake on the next dictation session.
     worker_state.warm_audio = Some(run.audio);
 
     let s2_started = Instant::now();
@@ -3071,8 +3257,6 @@ fn finish_live_dictation(
                 .map(|live| live.focus)
         });
 
-    // Deterministic standalone voice commands (`"scratch that"`, `"undo last dictation"`,
-    // `"teach this word"`, `"teach word X"`) run locally without invoking an LLM or pasting.
     match parse_voice_command(&raw_text) {
         Some(VoiceCommand::UndoLastDictation) => {
             return handle_voice_undo(session_id, worker_state, focus.as_ref());
@@ -3122,8 +3306,7 @@ fn finish_live_dictation(
 
     let record_id = format!("dict-{}", run.started_unix_ms);
 
-    // No-selection Command Mode (`Fn+Cmd` without selection or `"rephrase that: ..."`) targets
-    // `LastInjection` automatically (Undo + re-paste).
+    // Command Mode with no selection rewrites the last injection (undo, then re-paste).
     let has_selection = run
         .app_context
         .selected_text
@@ -3253,8 +3436,8 @@ fn finish_live_dictation(
         run.profile_signals.coding_agent_process.as_deref(),
     );
 
-    // shortcut: keep dictated text on clipboard by default during live testing so Cmd+V always works
-    // alongside cursor paste; restore prior clipboard when OWO_SPEAK_RESTORE_CLIPBOARD=1 or preferences toggle is set.
+    // shortcut: dictated text stays on the clipboard so Cmd+V works after the paste; only
+    // OWO_SPEAK_RESTORE_CLIPBOARD=1 restores the prior clipboard, upgrade to a preferences toggle.
     let keep_on_clipboard =
         std::env::var("OWO_SPEAK_RESTORE_CLIPBOARD").ok().as_deref() != Some("1");
     let injection_cfg = InjectionConfig {
@@ -3451,8 +3634,7 @@ fn finish_live_dictation(
     }
     let s4_inject_ms = u64::try_from(s4_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    // Strictly off the paste critical path (0 ms added to paste latency): dispatch encrypted
-    // feedback trace persistence + optional post-paste AX edit watcher to background thread.
+    // Feedback persistence and the edit watcher run on a background thread to keep them off the paste path.
     if worker_state.speak_config.feedback.enabled {
         let paste_completed_unix_ms = now_unix_ms();
         let security = FeedbackSecurityContext {
@@ -3522,6 +3704,10 @@ fn finish_live_dictation(
     }
 }
 
+/// Undoes the last injection (backspaces in a terminal, Cmd+Z elsewhere) and reports it.
+///
+/// Empty when nothing was injected; aborted when there is no focused window or focus changed.
+/// Fails when the injector or the undo fails.
 fn handle_voice_undo(
     session_id: u64,
     worker_state: &mut PersistentWorkerState,
@@ -3585,6 +3771,8 @@ fn handle_voice_undo(
     }
 }
 
+/// Adds the spoken word to the personal dictionary, reloads the vocabulary, and reports it.
+/// Fails when the word is invalid or cannot be saved.
 fn handle_voice_teach_word(
     session_id: u64,
     raw_term: &str,
@@ -3619,6 +3807,8 @@ fn handle_voice_teach_word(
     }
 }
 
+/// Loads up to `limit` of the newest transcripts (empty ones skipped) for the feed; empty when
+/// the store cannot open or list.
 fn load_recent_transcript_entries(paths: &AppPaths, limit: usize) -> Vec<TranscriptEntry> {
     let Ok(store) = TranscriptStore::open(&paths.store_dir, KeychainKeyProvider::default_speak())
     else {
@@ -3649,6 +3839,10 @@ fn load_recent_transcript_entries(paths: &AppPaths, limit: usize) -> Vec<Transcr
     entries
 }
 
+/// Starts a meeting: opens ASR, the microphone and a global process tap (excluding this app),
+/// then the meeting session under a `meeting-<unix ms>` record id.
+///
+/// Returns the session and record id; fails with a message from whichever step failed.
 fn begin_live_meeting(
     paths: &AppPaths,
     speak_config: &SpeakConfig,
@@ -3682,6 +3876,8 @@ fn begin_live_meeting(
     Ok((session, record_id))
 }
 
+/// Copies the transcript's clean text to the pasteboard with the user-copy markers.
+/// A missing record is a no-op; fails on store or pasteboard errors.
 fn copy_transcript_to_pasteboard(paths: &AppPaths, record_id: &str) -> AppResult<()> {
     let store = TranscriptStore::open(&paths.store_dir, KeychainKeyProvider::default_speak())?;
     let Some(stored) = store.load(record_id)? else {
@@ -3692,6 +3888,8 @@ fn copy_transcript_to_pasteboard(paths: &AppPaths, record_id: &str) -> AppResult
     Ok(())
 }
 
+/// Exports the transcript as `<record_id>.md` into `~/Downloads` (the store dir when that is
+/// missing) and returns the written path. Fails on store or write errors.
 fn export_transcript_markdown(paths: &AppPaths, record_id: &str) -> AppResult<PathBuf> {
     let store = TranscriptStore::open(&paths.store_dir, KeychainKeyProvider::default_speak())?;
     let filename = format!("{record_id}.md");
@@ -3703,6 +3901,7 @@ fn export_transcript_markdown(paths: &AppPaths, record_id: &str) -> AppResult<Pa
     Ok(written)
 }
 
+/// Short snake_case label for `profile`, as shown in the UI and traces.
 fn app_profile_label(profile: AppProfile) -> &'static str {
     match profile {
         AppProfile::Chat => "chat",
@@ -3722,11 +3921,14 @@ fn app_profile_label(profile: AppProfile) -> &'static str {
 /// itself retains zero `_socket`/`_connect` symbols (`audit-zero-net.sh`) while serving the
 /// opt-in `0600` `control.sock` v2 whenever enabled in `~/.config/owo/speak.toml`.
 struct ControlSocketHelper {
+    /// The running helper process; `None` when not started.
     child: Option<Child>,
+    /// Last state sent, to skip duplicate updates.
     last_sent_state: Option<ControlLiveState>,
 }
 
 impl ControlSocketHelper {
+    /// Creates a helper with nothing running.
     fn new() -> Self {
         Self {
             child: None,
@@ -3734,6 +3936,7 @@ impl ControlSocketHelper {
         }
     }
 
+    /// Starts the helper unless it is already running. A failed launch is logged and leaves it stopped.
     fn start(&mut self) {
         if let Some(child) = self.child.as_mut()
             && matches!(child.try_wait(), Ok(None))
@@ -3763,6 +3966,7 @@ impl ControlSocketHelper {
         }
     }
 
+    /// Sends `state` to the helper unless it equals the last one sent.
     fn sync_state(&mut self, state: ControlLiveState) {
         if self.last_sent_state.as_ref() == Some(&state) {
             return;
@@ -3776,10 +3980,13 @@ impl ControlSocketHelper {
         }
     }
 
+    /// Sends `event` to the helper; a missing or broken pipe drops it.
     fn send_event(&mut self, event: ControlEvent) {
         let _ = self.send_pipe_message(&ControlPipeMessage::Event { event });
     }
 
+    /// Writes `msg` as one JSON line to the helper's stdin. Returns `false` when there is no
+    /// helper or the write fails.
     fn send_pipe_message(&mut self, msg: &ControlPipeMessage) -> bool {
         let Some(child) = self.child.as_mut() else {
             return false;
@@ -3794,6 +4001,7 @@ impl ControlSocketHelper {
         stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok()
     }
 
+    /// Stops the helper: closes its stdin so it exits, waits up to 500 ms, then kills it.
     fn stop(&mut self) {
         self.last_sent_state = None;
         let Some(mut child) = self.child.take() else {
@@ -3820,6 +4028,7 @@ impl Drop for ControlSocketHelper {
     }
 }
 
+/// The `owo-speak` binary next to this executable, or `owo-speak` on `PATH` when none is there.
 fn resolve_sibling_owo_speak_bin() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -3832,30 +4041,53 @@ fn resolve_sibling_owo_speak_bin() -> PathBuf {
     PathBuf::from("owo-speak")
 }
 
+/// Everything the main-thread tick handler owns.
 struct LiveLoopState {
+    /// Pure desktop state machine.
     coordinator: LiveDesktopCoordinator,
+    /// Path of `speak.toml`.
     config_path: PathBuf,
+    /// Helper process serving `control.sock`.
     control_socket_helper: ControlSocketHelper,
+    /// Carbon `Cmd+O` hotkey, when armed.
     carbon_hotkey: Option<CarbonHotKeyHandle>,
+    /// Carbon hotkey that flags the last dictation, when armed.
     flag_hotkey: Option<CarbonHotKeyHandle>,
+    /// `CGEventTap` for `Fn` and Escape, when armed.
     event_tap: Option<EventTapHandle>,
+    /// HUD actions from the pill.
     hud_rx: mpsc::Receiver<HudAction>,
+    /// Actions from the menu bar.
     menu_rx: mpsc::Receiver<MenuBarAction>,
+    /// The HUD pill window.
     pill: OwOPillWindow,
+    /// Metal waveform renderer; `None` when Metal is unavailable.
     waveform: Option<MetalWaveformRenderer>,
+    /// Follows system appearance changes.
     theme_watcher: Option<ThemeWatcher>,
+    /// Monotonic ns of the last theme poll.
     last_theme_poll_ns: u64,
+    /// `speak.toml` modification time at the last trigger check.
     speak_config_mtime: Option<SystemTime>,
+    /// Token authorising `owo-speak://` settings URLs for this launch; `None` when it could not be made.
     settings_token: Option<String>,
+    /// Whether the `kAEGetURL` Apple Event handler is installed (done once, on the first tick).
     url_handler_registered: bool,
+    /// Application Support directory holding the settings page.
     app_support_dir: PathBuf,
+    /// Monotonic ns of the last tap health check.
     last_health_check_ns: u64,
+    /// The native menu bar.
     menubar: NativeMenuBarController,
+    /// The live-pipeline worker.
     worker: LivePipelineWorker,
+    /// Set once Quit begins, so later ticks do nothing.
     shutting_down: Arc<AtomicBool>,
 }
 
+/// Ivars of the tick target.
 struct LiveTimerIvars {
+    /// The loop state; `None` after teardown.
     state: RefCell<Option<LiveLoopState>>,
 }
 
@@ -4230,6 +4462,7 @@ define_class!(
 );
 
 impl LiveTickTarget {
+    /// Wraps `state` in a tick target on the main thread.
     fn new(state: LiveLoopState, mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(LiveTimerIvars {
             state: RefCell::new(Some(state)),
@@ -4326,7 +4559,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         }
     }
 
-    // Apply initial HUD state immediately so the 0 Hz resting capsule appears above the Dock on launch.
+    // Show the resting capsule above the Dock from launch.
     let initial_hud_state = coordinator.hud_state();
     pill.apply_state(initial_hud_state);
     if let Some(wf) = waveform.as_mut() {
@@ -4413,15 +4646,20 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
 
 /// Apple Event class/ID for `owo-speak://` URL opens (`kInternetEventClass` / `kAEGetURL`).
 const K_INTERNET_EVENT_CLASS: u32 = u32::from_be_bytes(*b"GURL");
+/// Event ID of `kAEGetURL`, same four-char code as the class.
 const K_AE_GET_URL: u32 = u32::from_be_bytes(*b"GURL");
 /// `keyDirectObject` holding the URL string inside a `kAEGetURL` event.
 const KEY_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
 
 /// Hotkey handles produced by arming a trigger (Carbon `Cmd+O` and/or `CGEventTap`).
 struct ArmedTrigger {
+    /// Carbon `Cmd+O` hotkey, when armed.
     carbon_hotkey: Option<CarbonHotKeyHandle>,
+    /// `CGEventTap`, when armed.
     event_tap: Option<EventTapHandle>,
+    /// Whether the tap is armed.
     tap_armed: bool,
+    /// Accessibility state observed while arming.
     ax_status: AccessibilityStatus,
 }
 
@@ -4492,6 +4730,7 @@ fn arm_trigger(trigger: TriggerKey, mtm: MainThreadMarker) -> ArmedTrigger {
     }
 }
 
+/// Modification time of `path`, or `None` when unreadable.
 fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
@@ -4567,6 +4806,7 @@ fn apply_settings_url(state: &mut LiveLoopState, url: &str) {
     }
 }
 
+/// Shows the system Accessibility prompt once per process.
 fn prompt_accessibility_once() {
     static ACCESSIBILITY_PROMPTED: AtomicBool = AtomicBool::new(false);
     if !ACCESSIBILITY_PROMPTED.swap(true, Ordering::Relaxed) {
@@ -4574,12 +4814,14 @@ fn prompt_accessibility_once() {
     }
 }
 
+/// Current Unix time in milliseconds; `0` before the epoch, `u64::MAX` on overflow.
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Monotonic uptime in ns, the clock `CGEvent` and `AudioTimeStamp::mHostTime` use.
 fn monotonic_uptime_ns() -> u64 {
     unsafe extern "C" {
         fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
@@ -4742,7 +4984,6 @@ mod tests {
         let mut dsp =
             DspWorker::with_timebase(rx, 48_000, Box::new(RmsTestVad(0.05)), meter_tx, tb)?;
 
-        // Simulate 400 ms of speech already buffered in `PreRollRing` BEFORE hotkey press.
         let preroll_48k = synth_48k_tone(19_200, 0.25); // 400 ms @ 48 kHz -> 6400 samples @ 16 kHz
         for (idx, chunk) in preroll_48k.chunks(1_920).enumerate() {
             let ts = (idx as u64) * 40_000_000;
@@ -4880,7 +5121,6 @@ mod tests {
         let t1 = asr1.finalize()?;
         assert_eq!(t1.full_text().expose(), "utterance1");
 
-        // Session 2 reuses the exact same cached `SharedAsrBackend` cleanly without reopening!
         let mut asr2 =
             ProgressiveAsrSession::start(Box::new(shared), ProgressiveConfig::default())?;
         tx.push_chunk(&synth_48k_tone(7_680, 0.25), 500_000_000);
