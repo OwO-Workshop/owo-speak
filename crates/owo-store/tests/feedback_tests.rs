@@ -22,13 +22,18 @@ use owo_store::{
     StoredTranscript, TranscriptStore, VocabLoadMode, load_dictionary,
 };
 
+/// Per-process counter that keeps every [`TestDir`] path unique across parallel tests.
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Fresh isolated test directory under Cargo's target tmpdir (never `/tmp`).
 struct TestDir {
+    /// The `0700` directory; removed on drop.
     path: PathBuf,
 }
 
 impl TestDir {
+    /// Creates a fresh `0700` directory `owo-fb-<label>-<pid>-<n>` under `CARGO_TARGET_TMPDIR`,
+    /// replacing any leftover from an earlier run. Fails with the underlying I/O error.
     fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         fs::create_dir_all(&base)?;
@@ -61,6 +66,8 @@ impl Drop for TestDir {
     }
 }
 
+/// Builds a saved-shape [`FeedbackTrace`] `id` for a Notes dictation: `raw` is the ASR and
+/// cleanup input, `clean` the cleanup output and final text, delivered by direct AX insert.
 fn sample_trace(id: &str, created_at_unix_ms: u64, raw: &str, clean: &str) -> FeedbackTrace {
     FeedbackTrace {
         payload_version: FEEDBACK_SCHEMA_VERSION,
@@ -97,6 +104,7 @@ fn sample_trace(id: &str, created_at_unix_ms: u64, raw: &str, clean: &str) -> Fe
     }
 }
 
+/// A non-secure Notes text area with no hydrated snippet: passes every hard exclusion.
 fn safe_security_ctx() -> FeedbackSecurityContext {
     FeedbackSecurityContext {
         is_secure_field: false,
@@ -112,7 +120,6 @@ fn feedback_store_enforces_fail_closed_defaults_permissions_and_zero_plaintext()
     let dir = TestDir::new("perms")?;
     let store = FeedbackStore::open(dir.path().join("feedback"), InMemoryKeyProvider::new())?;
 
-    // Verify 0700 on root, traces/, and audio/.
     for sub in [
         store.root_dir().to_path_buf(),
         store.root_dir().join(FEEDBACK_TRACES_DIR),
@@ -125,7 +132,6 @@ fn feedback_store_enforces_fail_closed_defaults_permissions_and_zero_plaintext()
     let secret_phrase = "canary-unique-feedback-phrase-948271";
     let trace = sample_trace("fb-001", 10_000, secret_phrase, secret_phrase);
 
-    // Default FeedbackSettings is OFF -> writes nothing.
     let disabled = store.save_trace(
         &trace,
         &safe_security_ctx(),
@@ -135,7 +141,6 @@ fn feedback_store_enforces_fail_closed_defaults_permissions_and_zero_plaintext()
     assert_eq!(disabled, SaveTraceOutcome::Disabled);
     assert!(store.list_traces()?.is_empty());
 
-    // Opt-in enabled -> encrypts with 0600 permissions and zero plaintext on disk.
     let settings = FeedbackSettings {
         enabled: true,
         ..FeedbackSettings::default()
@@ -185,7 +190,6 @@ fn feedback_store_enforces_hard_security_exclusions() -> Result<(), Box<dyn std:
     };
     let trace = sample_trace("fb-sec", 10_000, "hello", "Hello.");
 
-    // 1. is_secure_field
     let mut ctx = safe_security_ctx();
     ctx.is_secure_field = true;
     assert_eq!(
@@ -193,7 +197,6 @@ fn feedback_store_enforces_hard_security_exclusions() -> Result<(), Box<dyn std:
         SaveTraceOutcome::Excluded(FeedbackExclusionReason::SecureField)
     );
 
-    // 2. AXSecureTextField subrole
     let mut ctx = safe_security_ctx();
     ctx.focused_subrole = Some("AXSecureTextField".to_owned());
     assert_eq!(
@@ -201,7 +204,6 @@ fn feedback_store_enforces_hard_security_exclusions() -> Result<(), Box<dyn std:
         SaveTraceOutcome::Excluded(FeedbackExclusionReason::SecureField)
     );
 
-    // 3. Password manager bundle
     let mut ctx = safe_security_ctx();
     ctx.bundle_id = "com.1password.1password".to_owned();
     assert_eq!(
@@ -209,7 +211,6 @@ fn feedback_store_enforces_hard_security_exclusions() -> Result<(), Box<dyn std:
         SaveTraceOutcome::Excluded(FeedbackExclusionReason::PasswordManager)
     );
 
-    // 4. User-configured excluded_bundles (case-insensitive)
     let mut ctx = safe_security_ctx();
     ctx.bundle_id = "COM.EXAMPLE.PRIVATEAPP".to_owned();
     assert_eq!(
@@ -217,7 +218,6 @@ fn feedback_store_enforces_hard_security_exclusions() -> Result<(), Box<dyn std:
         SaveTraceOutcome::Excluded(FeedbackExclusionReason::ExcludedBundle)
     );
 
-    // 5. Hydrated Sentinel Snippet payload
     let mut ctx = safe_security_ctx();
     ctx.contains_hydrated_snippet = true;
     assert_eq!(
@@ -236,7 +236,6 @@ fn feedback_store_caps_compressed_audio_at_60s_and_roundtrips()
     let store = FeedbackStore::open(dir.path().join("feedback"), InMemoryKeyProvider::new())?;
     let trace = sample_trace("fb-aud", 50_000, "testing audio", "Testing audio.");
 
-    // capture_audio = false -> refused.
     let no_audio_cfg = FeedbackSettings {
         enabled: true,
         capture_audio: false,
@@ -245,7 +244,6 @@ fn feedback_store_caps_compressed_audio_at_60s_and_roundtrips()
     store.save_trace(&trace, &safe_security_ctx(), &no_audio_cfg, 50_000)?;
     assert!(!store.save_audio_pcm16("fb-aud", &[100, -100, 200], 16_000, &no_audio_cfg, 50_000)?);
 
-    // capture_audio = true with 65 s of 8 kHz PCM16 -> truncated strictly to 60 s.
     let audio_cfg = FeedbackSettings {
         enabled: true,
         capture_audio: true,
@@ -299,7 +297,6 @@ fn feedback_store_prunes_deterministically_by_age_count_and_disk_quota()
         ..FeedbackSettings::default()
     };
 
-    // Save 5 traces: t1 is 20 days old (expired), t2..t5 are recent.
     let specs = [
         ("t1-old", now_ms - 20 * day_ms),
         ("t2-day5", now_ms - 5 * day_ms),
@@ -312,14 +309,13 @@ fn feedback_store_prunes_deterministically_by_age_count_and_disk_quota()
         store.save_trace(&trace, &safe_security_ctx(), &settings, now_ms)?;
     }
 
-    // Retention removes t1-old; max_traces=3 removes t2-day5, leaving t5, t4, t3.
+    // 14-day retention drops t1-old, then `max_traces = 3` drops the oldest left, t2-day5.
     let listed = store.list_traces()?;
     let ids: Vec<&str> = listed.iter().map(|s| s.trace_id.as_str()).collect();
     assert_eq!(ids, vec!["t5-day1", "t4-day2", "t3-day4"]);
     assert!(store.load_trace("t1-old")?.is_none());
     assert!(store.load_trace("t2-day5")?.is_none());
 
-    // Attach audio to t3-day4 and t4-day2, then prune with tight byte quota -> drops oldest audio first.
     let pcm: Vec<i16> = (0..16_000).map(|i| ((i * 73) % 30_000) as i16).collect();
     store.save_audio_pcm16("t3-day4", &pcm, 16_000, &settings, now_ms)?;
     store.save_audio_pcm16("t4-day2", &pcm, 16_000, &settings, now_ms)?;
@@ -336,7 +332,7 @@ fn feedback_purge_crypto_shreds_isolated_key_without_affecting_transcripts()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TestDir::new("purge")?;
 
-    // Separate key providers mirror KeychainKeyProvider::default_speak() vs ::default_feedback().
+    // Two key providers, as in the Keychain: shredding the feedback key must not touch transcripts.
     let transcript_kp = InMemoryKeyProvider::new();
     let feedback_kp = InMemoryKeyProvider::new();
 
@@ -383,7 +379,6 @@ fn feedback_purge_crypto_shreds_isolated_key_without_affecting_transcripts()
     })?;
     assert_eq!(feedback_store.load_eval_history()?.entries.len(), 1);
 
-    // Purge feedback vault -> deletes feedback key & all files.
     feedback_store.purge()?;
     assert!(feedback_store.key_provider().load_key()?.is_none());
     assert!(feedback_store.list_traces()?.is_empty());
@@ -400,7 +395,6 @@ fn feedback_purge_crypto_shreds_isolated_key_without_affecting_transcripts()
             .exists()
     );
 
-    // Transcript store remains 100% decryptable and unaffected!
     let loaded_tx = transcript_store
         .load("tx-keep")?
         .ok_or("transcript missing after feedback purge")?;
@@ -427,11 +421,9 @@ fn feedback_flagging_post_paste_and_dict_promotion_persist_encrypted()
     let trace = sample_trace("fb-learn-1", 5_000, "deploy surd now", "Deploy surd now.");
     feedback_store.save_trace(&trace, &safe_security_ctx(), &settings, 5_000)?;
 
-    // Flag latest dictation.
     let flagged_id = feedback_store.flag_latest_trace(Some("wrong crate name".to_owned()))?;
     assert_eq!(flagged_id.as_deref(), Some("fb-learn-1"));
 
-    // Attach post-paste edit.
     assert!(feedback_store.attach_post_paste_edit(
         "fb-learn-1",
         PostPasteEditRecord {
@@ -452,7 +444,6 @@ fn feedback_flagging_post_paste_and_dict_promotion_persist_encrypted()
         Some(PostPasteOutcomeKind::Edited)
     );
 
-    // Feed correction twice -> promotes into dictionary.owoc on 2nd occurrence.
     let corrs = extract_dictionary_candidates("Deploy surd now.", "Deploy serde now.");
     let first = feedback_store
         .record_learned_corrections(&corrs, &settings, &vocab_dir, &vocab_kp, 6_000)?;

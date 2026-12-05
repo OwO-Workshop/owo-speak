@@ -17,15 +17,23 @@ use crate::backend::{CleanupBackend, RamState};
 use crate::error::{LlmError, LlmResult};
 
 /// Apple Silicon virtual memory page size (`16,384` bytes = 16 KiB).
+///
+/// `madvise` works in whole pages; 4 KiB rounding would split Apple Silicon pages.
 pub const APPLE_SILICON_PAGE_SIZE: usize = 16_384;
 
 /// Default idle threshold before transitioning `Active -> Standby` (`90` seconds).
+///
+/// Long enough to span pauses between dictations, so back-to-back turns never reload.
 pub const DEFAULT_STANDBY_IDLE_MS: u64 = 90_000;
 
 /// Default idle threshold before transitioning `Standby -> DeepSleep` (`5` minutes).
+///
+/// After this long idle the weights are dropped entirely and the next turn pays a full reload.
 pub const DEFAULT_DEEP_SLEEP_IDLE_MS: u64 = 300_000;
 
 /// Label for the dedicated serial GCD queue handling kernel memory-pressure notifications.
+///
+/// Reverse-DNS under the app bundle id so the queue is identifiable in Instruments and crash logs.
 const MEMORY_PRESSURE_QUEUE_LABEL: &str = "dev.constdecimalserrno.owo-speak.memory-pressure";
 
 /// macOS kernel memory-pressure level delivered by `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`.
@@ -63,6 +71,8 @@ pub struct LifecycleConfig {
 }
 
 impl Default for LifecycleConfig {
+    /// [`DEFAULT_STANDBY_IDLE_MS`] and [`DEFAULT_DEEP_SLEEP_IDLE_MS`]; always passes
+    /// [`LifecycleConfig::validate`].
     fn default() -> Self {
         Self {
             standby_after_ms: DEFAULT_STANDBY_IDLE_MS,
@@ -73,6 +83,8 @@ impl Default for LifecycleConfig {
 
 impl LifecycleConfig {
     /// Validates threshold ordering (`0 < standby_after_ms < deep_sleep_after_ms`).
+    ///
+    /// Fails with [`LlmError::InvalidConfig`] (`lifecycle_thresholds`) when the order breaks.
     pub fn validate(&self) -> LlmResult<()> {
         if self.standby_after_ms == 0 || self.standby_after_ms >= self.deep_sleep_after_ms {
             return Err(LlmError::InvalidConfig {
@@ -96,10 +108,12 @@ pub trait LifecycleClock: Send + Sync {
 /// Production monotonic clock backed by `std::time::Instant`.
 #[derive(Debug)]
 pub struct SystemLifecycleClock {
+    /// Instant `now_ms` counts from; set once at construction.
     origin: std::time::Instant,
 }
 
 impl Default for SystemLifecycleClock {
+    /// Same as [`SystemLifecycleClock::new`].
     fn default() -> Self {
         Self::new()
     }
@@ -116,6 +130,7 @@ impl SystemLifecycleClock {
 }
 
 impl LifecycleClock for SystemLifecycleClock {
+    /// Milliseconds since construction, saturating at `u64::MAX`.
     fn now_ms(&self) -> u64 {
         u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -124,12 +139,16 @@ impl LifecycleClock for SystemLifecycleClock {
 /// Validated `mmap`-backed weight region descriptor eligible for 16 KB-aligned `MADV_DONTNEED`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MappedWeightRegion {
+    /// Base address of the mapping, stored as an integer so the descriptor is `Send + Sync`.
     addr: usize,
+    /// Mapping length in bytes; may be unaligned, `align_madvise_range` rounds inward.
     len: usize,
 }
 
 impl MappedWeightRegion {
     /// Constructs a weight region descriptor from a valid `mmap` base pointer and byte length.
+    ///
+    /// Stores the pair as given; nothing is validated or touched here.
     ///
     /// # Safety
     /// Caller guarantees `[ptr, ptr + len)` is a valid, mapped read-only weight allocation
@@ -182,9 +201,14 @@ pub fn align_madvise_range(addr: usize, len: usize) -> Option<(usize, usize)> {
 /// Seam for applying OS page advice (`MADV_DONTNEED`) and Metal purgeable state transitions.
 pub trait MemoryAdviceHook: Send + Sync {
     /// Advises the kernel that pages in `region` may be reclaimed without swap.
+    ///
+    /// Returns `Ok(false)` when `region` holds no whole page to advise; fails when the OS call
+    /// fails.
     fn advise_dontneed_region(&self, region: MappedWeightRegion) -> LlmResult<bool>;
 
     /// Updates the Metal resource purgeability state for GPU weight/scratch buffers.
+    ///
+    /// Fails when the hook cannot apply `state`.
     fn set_metal_purgeable(&self, state: MetalPurgeableState) -> LlmResult<()>;
 }
 
@@ -193,6 +217,10 @@ pub trait MemoryAdviceHook: Send + Sync {
 pub struct OsMemoryAdvice;
 
 impl MemoryAdviceHook for OsMemoryAdvice {
+    /// `madvise(MADV_DONTNEED)` on the whole 16 KB pages inside `region`.
+    ///
+    /// Returns `Ok(false)` without a syscall when no whole page fits; fails with
+    /// [`LlmError::MemoryAdviceFailed`] carrying `errno` when `madvise` fails.
     fn advise_dontneed_region(&self, region: MappedWeightRegion) -> LlmResult<bool> {
         let Some((aligned_addr, aligned_len)) = align_madvise_range(region.addr(), region.len())
         else {
@@ -219,8 +247,9 @@ impl MemoryAdviceHook for OsMemoryAdvice {
         Ok(true)
     }
 
+    /// No-op that always succeeds: this hook owns no Metal buffers. The Metal backend sets
+    /// purgeability on its own weight buffer in its `enter_standby` / `ensure_active`.
     fn set_metal_purgeable(&self, _state: MetalPurgeableState) -> LlmResult<()> {
-        // Real `MTLResource::setPurgeableState` hooks attach via `owo-qwen3-metal` (SPEAK-13).
         Ok(())
     }
 }
@@ -228,10 +257,13 @@ impl MemoryAdviceHook for OsMemoryAdvice {
 /// Seam for dispatching speech-overlapped background wake reloads on `on_hotkey_down()`.
 pub trait ReloadDispatcher: Send + Sync {
     /// Schedules `task` to run asynchronously (production: `QOS_CLASS_USER_INITIATED` GCD queue).
+    ///
+    /// Must not run `task` inline while the caller holds the backend lock; the task locks it.
     fn dispatch_reload(&self, task: Box<dyn FnOnce() + Send + 'static>);
 }
 
 impl<T: ReloadDispatcher> ReloadDispatcher for Arc<T> {
+    /// Forwards to the shared dispatcher, so tests can keep a handle to inspect it.
     fn dispatch_reload(&self, task: Box<dyn FnOnce() + Send + 'static>) {
         (**self).dispatch_reload(task);
     }
@@ -242,6 +274,7 @@ impl<T: ReloadDispatcher> ReloadDispatcher for Arc<T> {
 pub struct GcdUserInitiatedDispatcher;
 
 impl ReloadDispatcher for GcdUserInitiatedDispatcher {
+    /// Queues `task` on the global `UserInitiated` concurrent queue and returns at once.
     fn dispatch_reload(&self, task: Box<dyn FnOnce() + Send + 'static>) {
         let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
             DispatchQoS::UserInitiated,
@@ -252,6 +285,8 @@ impl ReloadDispatcher for GcdUserInitiatedDispatcher {
 
 /// Decodes raw `dispatch_source_memorypressure_flags_t` bits into a [`MemoryPressureLevel`],
 /// prioritizing the highest severity when macOS coalesces multiple flags (`Critical > Warning > Normal`).
+///
+/// Returns `None` when none of the three flags is set.
 #[must_use]
 pub fn decode_pressure_flags(raw_flags: usize) -> Option<MemoryPressureLevel> {
     let critical =
@@ -270,13 +305,20 @@ pub fn decode_pressure_flags(raw_flags: usize) -> Option<MemoryPressureLevel> {
     }
 }
 
+/// Heap context handed to the dispatch source; owned by the source from `start` until
+/// `memory_pressure_cancel_handler` frees it.
 struct PressureCallbackContext {
+    /// The source that owns this context, read for its pressure flags; valid while handlers run.
     source_ptr: NonNull<DispatchSource>,
+    /// User callback run once per decoded pressure event.
     callback: Box<dyn Fn(MemoryPressureLevel) + Send + Sync>,
 }
 
 /// GCD event handler invoked on the dedicated serial queue when macOS delivers a
 /// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` notification.
+///
+/// Decodes the flags and runs the callback; ignores a null context or unknown flags. A callback
+/// panic is caught and logged to stderr.
 extern "C" fn memory_pressure_event_handler(ctx_raw: *mut c_void) {
     if ctx_raw.is_null() {
         return;
@@ -303,6 +345,8 @@ extern "C" fn memory_pressure_event_handler(ctx_raw: *mut c_void) {
 
 /// GCD cancel handler invoked exactly once after `DispatchSource::cancel` completes and no
 /// further event handler invocations can occur.
+///
+/// Frees the [`PressureCallbackContext`]; ignores a null context.
 extern "C" fn memory_pressure_cancel_handler(ctx_raw: *mut c_void) {
     if ctx_raw.is_null() {
         return;
@@ -317,7 +361,9 @@ extern "C" fn memory_pressure_cancel_handler(ctx_raw: *mut c_void) {
 ///
 /// Cancels the underlying dispatch source on drop; zero polling threads or sleep loops.
 pub struct MemoryPressureMonitor {
+    /// The live memory-pressure source; cancelled on drop.
     source: DispatchRetained<DispatchSource>,
+    /// Serial queue the handlers run on, retained for the monitor's lifetime.
     _queue: DispatchRetained<DispatchQueue>,
 }
 
@@ -330,6 +376,9 @@ unsafe impl Sync for MemoryPressureMonitor {}
 impl MemoryPressureMonitor {
     /// Starts an event-driven macOS memory-pressure dispatch source invoking `callback`
     /// whenever the kernel emits `NORMAL`, `WARN`, or `CRITICAL`.
+    ///
+    /// `callback` runs on a private serial queue, never concurrently with itself. Always returns
+    /// `Ok` today; the `Result` leaves room for a failing source.
     pub fn start<F>(callback: F) -> LlmResult<Self>
     where
         F: Fn(MemoryPressureLevel) + Send + Sync + 'static,
@@ -375,16 +424,20 @@ impl MemoryPressureMonitor {
 }
 
 impl Drop for MemoryPressureMonitor {
+    /// Cancels the source; the cancel handler then frees the callback context.
     fn drop(&mut self) {
         self.source.cancel();
     }
 }
 
+/// Clears the coordinator's reload-in-flight flag when the reload task ends, even on panic.
 struct ReloadFlagGuard {
+    /// The coordinator's `reload_in_flight` flag.
     flag: Arc<AtomicBool>,
 }
 
 impl Drop for ReloadFlagGuard {
+    /// Stores `false` so the next `on_hotkey_down` can schedule a reload.
     fn drop(&mut self) {
         self.flag.store(false, Ordering::SeqCst);
     }
@@ -392,20 +445,32 @@ impl Drop for ReloadFlagGuard {
 
 /// Coordinates 3-state (`Active` / `Standby` / `DeepSleep`) unified-memory lifecycle transitions
 /// for any [`CleanupBackend`].
+///
+/// Idle time and pressure only ever step the backend down; only `on_hotkey_down` steps it back
+/// up to `Active`.
 pub struct MemoryLifecycleCoordinator<B, C, D = GcdUserInitiatedDispatcher>
 where
     B: CleanupBackend + 'static,
     C: LifecycleClock,
     D: ReloadDispatcher,
 {
+    /// The backend whose RAM state is driven; shared with the reload task.
     backend: Arc<Mutex<B>>,
+    /// Monotonic clock idle time is measured on.
     clock: Arc<C>,
+    /// Page advice and Metal purgeability hook; shared with the reload task.
     advice: Arc<dyn MemoryAdviceHook>,
+    /// Runs wake reloads off the caller's thread.
     dispatcher: D,
+    /// Validated idle thresholds.
     config: LifecycleConfig,
+    /// Weight mappings advised on `Standby`; cleared on `DeepSleep` before weights drop.
     weight_regions: Mutex<Vec<MappedWeightRegion>>,
+    /// Clock time of the last dictation activity.
     last_activity_ms: AtomicU64,
+    /// Last pressure level seen, as its `MemoryPressureLevel` discriminant.
     last_pressure: AtomicU8,
+    /// Set while a wake reload is queued or running, so hotkey bursts schedule only one.
     reload_in_flight: Arc<AtomicBool>,
 }
 
@@ -416,6 +481,9 @@ where
     D: ReloadDispatcher,
 {
     /// Creates a new lifecycle coordinator with explicit clock, advice hook, and reload dispatcher.
+    ///
+    /// Counts idle time from now, with pressure `Normal`. Fails with
+    /// [`LlmError::InvalidConfig`] when `config` does not validate.
     pub fn new(
         backend: Arc<Mutex<B>>,
         clock: Arc<C>,
@@ -439,6 +507,8 @@ where
     }
 
     /// Registers a `mmap`'d weight region to receive 16 KB-aligned `MADV_DONTNEED` on `Standby`.
+    ///
+    /// Fails with [`LlmError::LockPoisoned`] when the region list lock is poisoned.
     pub fn register_weight_region(&self, region: MappedWeightRegion) -> LlmResult<()> {
         let mut regions = self
             .weight_regions
@@ -452,6 +522,8 @@ where
 
     /// Clears all registered weight regions (called automatically when entering `DeepSleep`
     /// so `madvise` can never target unmapped weight addresses).
+    ///
+    /// Fails with [`LlmError::LockPoisoned`] when the region list lock is poisoned.
     pub fn clear_weight_regions(&self) -> LlmResult<()> {
         let mut regions = self
             .weight_regions
@@ -464,6 +536,8 @@ where
     }
 
     /// Returns the backend's current [`RamState`].
+    ///
+    /// Fails with [`LlmError::LockPoisoned`] when the backend lock is poisoned.
     pub fn ram_state(&self) -> LlmResult<RamState> {
         let guard = self.backend.lock().map_err(|_| LlmError::LockPoisoned {
             context: "lifecycle backend ram_state",
@@ -488,6 +562,9 @@ where
     }
 
     /// Evaluates idle timeouts against the clock and transitions `Active -> Standby -> DeepSleep`.
+    ///
+    /// Never wakes the backend. Returns the resulting state; fails when a lock is poisoned or a
+    /// backend or advice transition fails.
     pub fn poll_idle_transitions(&self) -> LlmResult<RamState> {
         let now = self.clock.now_ms();
         let last = self.last_activity_ms.load(Ordering::SeqCst);
@@ -504,6 +581,9 @@ where
     }
 
     /// Applies an event-driven macOS memory-pressure notification immediately.
+    ///
+    /// Records `level`, then `Warning` steps down to `Standby` and `Critical` to `DeepSleep`;
+    /// `Normal` changes nothing. Returns the resulting state; fails as the transitions do.
     pub fn handle_memory_pressure(&self, level: MemoryPressureLevel) -> LlmResult<RamState> {
         self.last_pressure.store(level as u8, Ordering::SeqCst);
         match level {
@@ -517,7 +597,8 @@ where
     /// from `Standby` or `DeepSleep` back to `Active` on a `QOS_CLASS_USER_INITIATED` worker.
     ///
     /// Returns `true` when an async reload was scheduled, or `false` if already `Active` or a
-    /// reload is already in flight.
+    /// reload is already in flight. Records activity either way. Reload errors are logged to
+    /// stderr, not returned; fails only when the backend lock is poisoned.
     pub fn on_hotkey_down(&self) -> LlmResult<bool> {
         self.record_activity();
 
@@ -562,6 +643,9 @@ where
 
     /// Attaches a live macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` monitor wired directly into
     /// [`Self::handle_memory_pressure`].
+    ///
+    /// Holds only a weak reference, so the monitor never keeps the coordinator alive; handling
+    /// errors are logged to stderr. Drop the returned monitor to stop it.
     pub fn attach_macos_pressure_monitor(self: &Arc<Self>) -> LlmResult<MemoryPressureMonitor>
     where
         C: 'static,
@@ -577,6 +661,11 @@ where
         })
     }
 
+    /// `Active -> Standby`: backend `enter_standby`, `MADV_DONTNEED` on every registered region,
+    /// then Metal `Volatile`.
+    ///
+    /// A no-op returning the current state when already `Standby` or `DeepSleep`. Fails when a
+    /// lock is poisoned or the backend or advice hook fails; a later step is then skipped.
     fn transition_to_standby(&self) -> LlmResult<RamState> {
         let mut backend = self.backend.lock().map_err(|_| LlmError::LockPoisoned {
             context: "lifecycle transition_to_standby",
@@ -607,6 +696,11 @@ where
         Ok(RamState::Standby)
     }
 
+    /// `* -> DeepSleep`: clears the registered regions, backend `enter_deep_sleep`, then Metal
+    /// `Empty`.
+    ///
+    /// A no-op when already `DeepSleep`. Fails when a lock is poisoned or the backend or advice
+    /// hook fails; a later step is then skipped.
     fn transition_to_deep_sleep(&self) -> LlmResult<RamState> {
         let mut backend = self.backend.lock().map_err(|_| LlmError::LockPoisoned {
             context: "lifecycle transition_to_deep_sleep",

@@ -17,13 +17,18 @@ use owo_store::{
     save_snippets_encrypted,
 };
 
+/// Per-process counter that keeps every [`TestDir`] path unique across parallel tests.
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Fresh isolated test directory under Cargo's target tmpdir (never `/tmp`).
 struct TestDir {
+    /// The `0700` directory; removed on drop.
     path: PathBuf,
 }
 
 impl TestDir {
+    /// Creates a fresh `0700` directory `owo-vc-<label>-<pid>-<n>` under `CARGO_TARGET_TMPDIR`,
+    /// replacing any leftover from an earlier run. Fails with the underlying I/O error.
     fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         fs::create_dir_all(&base)?;
@@ -64,6 +69,7 @@ impl Drop for TestDir {
     }
 }
 
+/// Writes `bytes` to `path` and sets it `0600`. Fails with the underlying I/O error.
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     fs::write(path, bytes)?;
     fs::set_permissions(path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
@@ -76,7 +82,6 @@ fn plaintext_dictionary_and_snippets_toml_load_and_validate()
     let fixture = TestDir::new("toml")?;
     let cfg = fixture.path().join("speak");
 
-    // Missing config directory returns empty vecs cleanly (not an error).
     assert!(load_dictionary_toml(&cfg)?.is_empty());
     assert!(load_snippets_toml(&cfg)?.is_empty());
 
@@ -133,20 +138,17 @@ fn vocab_rejects_oversized_malformed_insecure_symlink_and_tmp_inputs()
     fs::create_dir(&cfg)?;
     fs::set_permissions(&cfg, Permissions::from_mode(PRIVATE_DIR_MODE))?;
 
-    // /tmp rejected.
     assert!(matches!(
         load_dictionary_toml(Path::new("/tmp/owo-vocab-bad")),
         Err(StoreError::Core(OwoError::UnsafePath { .. }))
     ));
 
-    // Malformed / unknown TOML field rejected.
     write_private_file(&cfg.join(DICTIONARY_TOML_FILENAME), b"unknown_key = true\n")?;
     assert!(matches!(
         load_dictionary_toml(&cfg),
         Err(StoreError::Deserialization { .. })
     ));
 
-    // Oversized file (> MAX_DICTIONARY_FILE_BYTES) rejected before parsing.
     let oversized = vec![b' '; usize::try_from(MAX_DICTIONARY_FILE_BYTES)? + 1];
     write_private_file(&cfg.join(DICTIONARY_TOML_FILENAME), &oversized)?;
     assert!(matches!(
@@ -154,7 +156,6 @@ fn vocab_rejects_oversized_malformed_insecure_symlink_and_tmp_inputs()
         Err(StoreError::Core(OwoError::PayloadTooLarge { .. }))
     ));
 
-    // World-readable 0644 file rejected.
     write_private_file(&cfg.join(DICTIONARY_TOML_FILENAME), b"entries = []\n")?;
     fs::set_permissions(
         cfg.join(DICTIONARY_TOML_FILENAME),
@@ -169,7 +170,6 @@ fn vocab_rejects_oversized_malformed_insecure_symlink_and_tmp_inputs()
     ));
     fs::remove_file(cfg.join(DICTIONARY_TOML_FILENAME))?;
 
-    // Symlink file rejected.
     let target = fixture.path().join("target.toml");
     write_private_file(&target, b"entries = []\n")?;
     symlink(&target, cfg.join(DICTIONARY_TOML_FILENAME))?;
@@ -179,7 +179,7 @@ fn vocab_rejects_oversized_malformed_insecure_symlink_and_tmp_inputs()
     ));
     fs::remove_file(cfg.join(DICTIONARY_TOML_FILENAME))?;
 
-    // Group-writable config dir (0720) rejected even when files are absent.
+    // The dir's mode is checked even with no vocab files in it.
     let bad_dir = fixture.path().join("bad-dir");
     fs::create_dir(&bad_dir)?;
     fs::set_permissions(&bad_dir, Permissions::from_mode(0o720))?;
@@ -214,7 +214,6 @@ fn encrypted_owoc_round_trip_zero_plaintext_tamper_aad_swap_and_modes()
     let dict_path = save_dictionary_encrypted(&cfg, &kp, &dict_entries)?;
     let snip_path = save_snippets_encrypted(&cfg, &kp, &snippet_entries)?;
 
-    // Verify 0600 permissions and zero plaintext leaks on disk.
     assert_eq!(
         fs::symlink_metadata(&dict_path)?.permissions().mode() & 0o777,
         PRIVATE_FILE_MODE
@@ -236,7 +235,6 @@ fn encrypted_owoc_round_trip_zero_plaintext_tamper_aad_swap_and_modes()
             .any(|w| w == b"SENTINEL_SNIPPET_PAYLOAD_7382")
     );
 
-    // Encrypted round-trip succeeds.
     assert_eq!(
         load_dictionary_encrypted(&cfg, &kp)?,
         Some(dict_entries.clone())
@@ -246,7 +244,6 @@ fn encrypted_owoc_round_trip_zero_plaintext_tamper_aad_swap_and_modes()
         Some(snippet_entries.clone())
     );
 
-    // Write different plaintext TOML alongside .owoc to verify VocabLoadMode precedence.
     write_private_file(
         &cfg.join(DICTIONARY_TOML_FILENAME),
         b"[[entries]]\ncanonical = \"PlaintextFallback\"\n",
@@ -261,7 +258,7 @@ fn encrypted_owoc_round_trip_zero_plaintext_tamper_aad_swap_and_modes()
     let enc_only = load_dictionary(&cfg, Some(&kp), VocabLoadMode::EncryptedOnly)?;
     assert_eq!(enc_only, dict_entries);
 
-    // Missing key provider when .owoc exists fails closed (no silent plaintext downgrade).
+    // An `.owoc` with no key must fail, never silently fall back to the plaintext TOML.
     assert!(matches!(
         load_dictionary::<InMemoryKeyProvider>(&cfg, None, VocabLoadMode::EncryptedPreferred),
         Err(StoreError::MissingMasterKey)
@@ -271,7 +268,6 @@ fn encrypted_owoc_round_trip_zero_plaintext_tamper_aad_swap_and_modes()
         Err(StoreError::MissingMasterKey)
     ));
 
-    // AAD swap: copying dictionary.owoc onto snippets.owoc must fail decryption.
     let swapped_dir = fixture.path().join("swap");
     fs::create_dir(&swapped_dir)?;
     fs::set_permissions(&swapped_dir, Permissions::from_mode(PRIVATE_DIR_MODE))?;
@@ -281,7 +277,6 @@ fn encrypted_owoc_round_trip_zero_plaintext_tamper_aad_swap_and_modes()
         Err(StoreError::Core(OwoError::DecryptionFailed))
     ));
 
-    // Bit-flip tamper on dictionary.owoc fails closed.
     let mut tampered = dict_raw;
     if let Some(last) = tampered.last_mut() {
         *last ^= 0x01;
@@ -292,7 +287,6 @@ fn encrypted_owoc_round_trip_zero_plaintext_tamper_aad_swap_and_modes()
         Err(StoreError::Core(OwoError::DecryptionFailed))
     ));
 
-    // EncryptedPreferred falls back to plaintext TOML when no .owoc file exists.
     let fallback_dir = fixture.path().join("fallback");
     fs::create_dir(&fallback_dir)?;
     fs::set_permissions(&fallback_dir, Permissions::from_mode(PRIVATE_DIR_MODE))?;
@@ -304,7 +298,6 @@ fn encrypted_owoc_round_trip_zero_plaintext_tamper_aad_swap_and_modes()
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].payload, "plain-ok");
 
-    // EncryptedOnly ignores plaintext TOML when no .owoc file exists.
     let enc_only_empty = load_snippets(&fallback_dir, Some(&kp), VocabLoadMode::EncryptedOnly)?;
     assert!(enc_only_empty.is_empty());
 

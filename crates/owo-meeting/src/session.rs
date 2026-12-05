@@ -31,9 +31,14 @@ use crate::permission::{PermissionCheckOutcome, TapPermissionMonitor};
 use crate::tap::{AudioTapSource, MicAudioSource};
 
 /// Scratch buffer capacity per `drain_chunk` step (100 ms @ 48 kHz = 4,800 samples).
+///
+/// Also the resamplers' max input per call, so one drained chunk never needs splitting.
 const DRAIN_CHUNK_SAMPLES: usize = 4_800;
 
 /// Maximum queued 16 kHz `Ch1` reference backlog for lockstep bleed alignment (`200 ms`).
+///
+/// Past this, the oldest `Ch1` samples are pushed into the gate without waiting for `Ch0`
+/// frames, so a paused `Ch0` cannot grow the queue without bound.
 const MAX_CH1_BLEED_QUEUE_SAMPLES: usize = 3_200;
 
 /// Typed event emitted during a live [`MeetingSession`] for UI/HUD and status updates.
@@ -88,10 +93,18 @@ pub struct MeetingStats {
 
 /// Per-channel streaming 16 kHz VAD segmenter backed strictly by RAM-only [`Zeroizing`] buffers
 /// with zero per-frame heap allocations.
+///
+/// An utterance opens on the first speech frame (prefixed by the pre-roll) and closes after
+/// `clause_pause_ms` of trailing silence or at `max_utterance_ms`; one with under
+/// `min_utterance_ms` of voiced audio is wiped and dropped. Every buffer is wiped on drop.
 struct ChannelSegmenter {
+    /// Channel label stamped on every utterance this segmenter emits.
     speaker: MeetingSpeaker,
+    /// Utterance timing windows (pause, min/max length, pre-roll).
     config: ChannelVadConfig,
+    /// This channel's own VAD; never shared, so channels cannot leak state into each other.
     vad: Box<dyn VadEngine>,
+    /// Converts sample counts to `mHostTime` ticks for frame timestamps.
     timebase: HostTimeBase,
     /// Pending 16 kHz mono samples awaiting full 256-sample (16 ms) VAD frames.
     frame_queue: Zeroizing<Vec<f32>>,
@@ -99,17 +112,26 @@ struct ChannelSegmenter {
     next_frame_host_time: Option<u64>,
     /// Leading pre-roll ring (`pre_roll_ms` @ 16 kHz) stored in fixed-size zeroizing arrays.
     pre_roll: VecDeque<(Zeroizing<[f32; VAD_FRAME_SAMPLES]>, u64)>,
+    /// Pre-roll ring length in frames (`pre_roll_ms / 16`); `0` disables pre-roll.
     pre_roll_max_frames: usize,
     /// Active utterance accumulation buffer (RAM-only `Zeroizing`).
     active_samples: Zeroizing<Vec<f32>>,
+    /// `mHostTime` of the utterance's first sample (pre-roll included); `None` outside speech.
     active_start_host_time: Option<u64>,
+    /// Speech-frame milliseconds in the active utterance, checked against `min_utterance_ms`.
     active_voiced_ms: u64,
+    /// Consecutive non-speech milliseconds since the last speech frame.
     trailing_silence_ms: u64,
+    /// Whether an utterance is open.
     in_speech: bool,
+    /// `mHostTime` ticks per 256-sample frame, cached from `timebase` at construction.
     ticks_per_vad_frame: u64,
 }
 
 impl ChannelSegmenter {
+    /// Builds an idle segmenter for `speaker`.
+    ///
+    /// Fails when `timebase` cannot convert a frame to ticks.
     fn new(
         speaker: MeetingSpeaker,
         config: ChannelVadConfig,
@@ -143,6 +165,11 @@ impl ChannelSegmenter {
     ///
     /// Returns `(completed_utterances, safe_watermark_host_time)` where `safe_watermark_host_time`
     /// never advances past an in-progress utterance's `active_start_host_time` or pending `pre_roll`.
+    ///
+    /// A `start_host_time` more than 4 frames past the queue's projected next timestamp re-anchors
+    /// the queue (a capture gap). Samples short of a full frame stay queued for the next call.
+    /// Fails, leaving the frames already consumed processed, when `on_frame`, the VAD, or a tick
+    /// conversion fails.
     fn push_16k<F>(
         &mut self,
         samples_16k: &[f32],
@@ -237,9 +264,11 @@ impl ChannelSegmenter {
 
         if offset > 0 {
             self.frame_queue.drain(..offset);
-            // Volatile-zero shifted-out tail in spare capacity so old PCM never lingers on heap.
+            // `drain` shifts the tail down but leaves the old PCM in spare capacity: zero it.
             for slot in self.frame_queue.spare_capacity_mut() {
-                // SAFETY: Writing `0.0_f32` via `write_volatile` to `MaybeUninit<f32>` is valid.
+                // SAFETY: `slot` is an exclusive `&mut MaybeUninit<f32>` inside the Vec's
+                // allocation, so its pointer is valid and aligned for one `f32` write, and `f32`
+                // has no drop glue to skip.
                 unsafe {
                     std::ptr::write_volatile(slot.as_mut_ptr(), 0.0_f32);
                 }
@@ -251,6 +280,8 @@ impl ChannelSegmenter {
     }
 
     /// Computes the latest `mHostTime` guaranteed to precede any future segment from this channel.
+    ///
+    /// That is the open utterance's start, else the oldest pre-roll frame, else `latest_ht`.
     fn safe_watermark_host_time(&self, latest_ht: Option<u64>) -> Option<u64> {
         if self.in_speech {
             return self.active_start_host_time.or(latest_ht);
@@ -268,6 +299,9 @@ impl ChannelSegmenter {
         utt
     }
 
+    /// Closes the open utterance and hands its PCM out, resetting speech state.
+    ///
+    /// Returns `None`, wiping the samples, when it has under `min_utterance_ms` of voiced audio.
     fn finalize_active(&mut self) -> Option<PendingUtterance> {
         let start_ht = self.active_start_host_time.take();
         let voiced_ms = self.active_voiced_ms;
@@ -288,6 +322,7 @@ impl ChannelSegmenter {
         })
     }
 
+    /// Zeroizes every audio buffer (whole capacity), resets the VAD, and drops any open utterance.
     fn wipe_ram(&mut self) {
         wipe_f32_vec_all_capacity(&mut self.frame_queue);
         wipe_f32_vec_all_capacity(&mut self.active_samples);
@@ -303,6 +338,7 @@ impl ChannelSegmenter {
 impl ZeroizeOnDrop for ChannelSegmenter {}
 
 impl Drop for ChannelSegmenter {
+    /// Wipes all buffered PCM; see [`ChannelSegmenter::wipe_ram`].
     fn drop(&mut self) {
         self.wipe_ram();
     }
@@ -310,6 +346,9 @@ impl Drop for ChannelSegmenter {
 
 /// Live dual-channel Meeting Mode session streaming raw `Me` + `Others` segments into
 /// encrypted `owo-store` (`*.owot` + `index.enc`) with 0 MB LLM RAM and zero raw audio on disk.
+///
+/// The record is rewritten whole on every committed segment. Dropping the session stops both
+/// sources and wipes audio RAM, but does not flush pending utterances; call [`Self::stop`] for that.
 pub struct MeetingSession<M, T, B, K>
 where
     M: MicAudioSource,
@@ -317,27 +356,47 @@ where
     B: AsrBackend,
     K: KeyProvider,
 {
+    /// Validated session config: record id, title, VAD, bleed, and permission settings.
     config: MeetingConfig,
+    /// `Ch0 (Me)` source.
     mic: M,
+    /// `Ch1 (Others)` source.
     tap: T,
+    /// 80 Hz high-pass on `Ch0` only, to cut rumble before VAD.
     ch0_hpf: HighPassBiquad,
+    /// `Ch0` native rate -> 16 kHz.
     ch0_resampler: AudioResampler,
+    /// `Ch1` native rate -> 16 kHz.
     ch1_resampler: AudioResampler,
+    /// `Ch0` VAD utterance segmenter.
     ch0_segmenter: ChannelSegmenter,
+    /// `Ch1` VAD utterance segmenter.
     ch1_segmenter: ChannelSegmenter,
+    /// Gates `Ch0` frames that match `Ch1` playback; active only on built-in speakers.
     bleed_gate: SpeakerBleedGate,
     /// RAM-only `Ch1` 16 kHz queue fed into `bleed_gate` in 256-sample lockstep with `Ch0`.
     ch1_bleed_queue: Zeroizing<Vec<f32>>,
+    /// Silent-zero detector for a denied `kTCCServiceAudioCapture` on `Ch1`.
     permission_monitor: TapPermissionMonitor,
+    /// The one ASR backend both channels share, one call at a time.
     asr_queue: SerialAsrQueue<B>,
+    /// Session origin and `mHostTime` -> session-ms conversion.
     clock: MeetingClock,
+    /// Orders both channels' segments by time and drops transcript-level bleed duplicates.
     merger: ChronologicalMerger,
+    /// Encrypted store the record is saved to after each committed segment.
     store: TranscriptStore<K>,
+    /// Every segment committed so far; saved whole each time.
     record: TranscriptRecord,
+    /// Wall-clock start; floors `updated_at` so a clock step back never predates creation.
     created_at_unix_ms: u64,
+    /// Per-step raw PCM from either source; zeroized after every step.
     drain_scratch: Zeroizing<Vec<f32>>,
+    /// Per-step 16 kHz PCM; zeroized after every step.
     resampled_scratch: Zeroizing<Vec<f32>>,
+    /// Running counters returned by [`Self::stats`].
     stats: MeetingStats,
+    /// Set by `stop`; later `step`/`stop` calls are no-ops.
     stopped: bool,
 }
 
@@ -350,6 +409,10 @@ where
 {
     /// Starts a new dual-channel [`MeetingSession`] with strictly independent `Ch0 (Me)` and
     /// `Ch1 (Others)` streams, one shared [`AsrBackend`], and encrypted [`TranscriptStore`].
+    ///
+    /// Writes nothing until the first segment commits. An unreadable output transport is treated
+    /// as built-in speakers, so the bleed guard errs on. Fails when `config` is invalid or a
+    /// filter, resampler, segmenter, or monitor rejects the source rates or settings.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         config: MeetingConfig,
@@ -437,6 +500,10 @@ where
     /// Polls one incremental step across `Ch1 (Others)` and `Ch0 (Me)`, runs lockstep bleed gating,
     /// silent-zero permission monitoring, VAD segmentation, single-queue ASR decoding,
     /// chronological merging, and incremental encrypted persistence to `owo-store`.
+    ///
+    /// Returns this step's events; a no-op after [`Self::stop`]. Scratch PCM is wiped whether or
+    /// not it fails. Fails on a source, DSP, VAD, ASR, or store error; a failed save rolls back
+    /// that segment so later saves still work.
     pub fn step(&mut self) -> MeetingResult<Vec<MeetingEvent>> {
         if self.stopped {
             return Ok(Vec::new());
@@ -447,6 +514,9 @@ where
         result
     }
 
+    /// One [`Self::step`] without the scratch wipe: re-checks the output transport (toggling the
+    /// bleed guard and transcript dedup), drains `Ch1` then `Ch0`, advances watermarks,
+    /// transcribes, and commits ready segments.
     fn step_inner(&mut self) -> MeetingResult<Vec<MeetingEvent>> {
         let mut events = Vec::new();
         let mut step_acoustic_gated = 0_usize;
@@ -470,8 +540,7 @@ where
 
         let mut completed_utterances = Vec::new();
 
-        // 1. Drain `Ch1 (Others)` FIRST and buffer 16 kHz samples in `ch1_bleed_queue` so
-        //    `SpeakerBleedGate` advances in 256-sample lockstep with `Ch0 (Me)`.
+        // `Ch1` drains first so its reference is queued before the `Ch0` frames it must gate.
         let mut ch1_safe_wm_ht = None;
         if let Some((n_ch1, ch1_ht)) = self.tap.drain_chunk(&mut self.drain_scratch)? {
             self.clock.observe_origin(ch1_ht)?;
@@ -525,8 +594,6 @@ where
             ch1_safe_wm_ht = safe_ht;
         }
 
-        // 2. Drain `Ch0 (Me)` independently, advancing `SpeakerBleedGate`'s `Ch1` reference
-        //    one 256-sample frame at a time right before each `Ch0` frame is evaluated.
         let mut ch0_safe_wm_ht = None;
         if let Some((n_ch0, ch0_ht)) = self.mic.drain_chunk(&mut self.drain_scratch)? {
             self.clock.observe_origin(ch0_ht)?;
@@ -570,7 +637,9 @@ where
             if ch1_consumed > 0 {
                 self.ch1_bleed_queue.drain(..ch1_consumed);
                 for slot in self.ch1_bleed_queue.spare_capacity_mut() {
-                    // SAFETY: Volatile zeroing spare capacity of `Vec<f32>` is sound.
+                    // SAFETY: `slot` is an exclusive `&mut MaybeUninit<f32>` inside the Vec's
+                    // allocation, so its pointer is valid and aligned for one `f32` write, and
+                    // `f32` has no drop glue to skip.
                     unsafe {
                         std::ptr::write_volatile(slot.as_mut_ptr(), 0.0_f32);
                     }
@@ -581,7 +650,8 @@ where
             ch0_safe_wm_ht = safe_ht;
         }
 
-        // Advance watermarks after both channels have observed their initial origins.
+        // After both drains: the first session-ms conversion locks the clock origin, and both
+        // channels must get to pull it earlier first.
         if let Some(ht) = ch1_safe_wm_ht {
             let (wm_ms, _) = self.clock.host_time_to_session_ms(ht)?;
             self.merger.advance_watermark(MeetingSpeaker::Others, wm_ms);
@@ -591,7 +661,6 @@ where
             self.merger.advance_watermark(MeetingSpeaker::Me, wm_ms);
         }
 
-        // 3. Submit all completed utterances from BOTH channels into ONE serialized `AsrBackend`.
         for utt in completed_utterances {
             let segments = self.asr_queue.transcribe(utt, &mut self.clock)?;
             for seg in segments {
@@ -599,7 +668,6 @@ where
             }
         }
 
-        // 4. Release chronologically ready segments and stream incrementally to encrypted `owo-store`.
         let merge_out = self.merger.drain_ready();
         self.stats.acoustic_bleed_frames_gated += step_acoustic_gated;
         self.stats.transcript_bleed_segments_suppressed += merge_out.bleed_suppressed;
@@ -625,6 +693,9 @@ where
     /// Stops both independent audio streams, flushes any active utterances through the single
     /// shared `AsrBackend`, commits remaining chronological segments to encrypted `owo-store`,
     /// and unconditionally zeroizes all RAM-only audio buffers (even on error).
+    ///
+    /// Returns the final events, ending with `SessionStopped`; a second call returns none. Fails
+    /// on an ASR or store error, or, after everything is committed, a source stop error.
     pub fn stop(&mut self) -> MeetingResult<Vec<MeetingEvent>> {
         if self.stopped {
             return Ok(Vec::new());
@@ -635,6 +706,8 @@ where
         result
     }
 
+    /// One [`Self::stop`] without the RAM wipe. Both sources are stopped before anything can
+    /// fail, and their stop errors are returned only after the transcript is flushed.
     fn stop_inner(&mut self) -> MeetingResult<Vec<MeetingEvent>> {
         let mut events = Vec::new();
         let mic_stop = self.mic.stop();
@@ -701,6 +774,10 @@ where
         self.bleed_gate.is_active()
     }
 
+    /// Appends `segment` to the record and saves the whole record (with rendered clean text) to
+    /// the store, returning the store's summary.
+    ///
+    /// On a save error the segment is popped back off, so the record matches what is on disk.
     fn persist_incremental_segment(
         &mut self,
         segment: &MeetingSegment,
@@ -732,11 +809,13 @@ where
         }
     }
 
+    /// Zeroizes the two per-step PCM scratch buffers.
     fn wipe_step_scratch(&mut self) {
         self.drain_scratch.as_mut_slice().zeroize();
         self.resampled_scratch.as_mut_slice().zeroize();
     }
 
+    /// Zeroizes every audio buffer and resets all DSP, VAD, and merger state.
     fn wipe_all_audio_ram(&mut self) {
         self.wipe_step_scratch();
         wipe_f32_vec_all_capacity(&mut self.ch1_bleed_queue);
@@ -757,6 +836,8 @@ where
     B: AsrBackend,
     K: KeyProvider,
 {
+    /// Stops both sources (errors go to stderr) and wipes all audio RAM. Pending utterances are
+    /// discarded, not flushed.
     fn drop(&mut self) {
         if let Err(err) = self.mic.stop() {
             eprintln!("owo-meeting: mic stop failed on drop: {err}");
@@ -792,6 +873,7 @@ fn render_clean_meeting_text(record: &TranscriptRecord) -> Zeroizing<String> {
     out
 }
 
+/// Wall-clock Unix milliseconds; `0` if the clock is before the epoch.
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

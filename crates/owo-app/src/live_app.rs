@@ -1690,8 +1690,9 @@ impl Drop for FeedbackRecorderWorker {
 
 /// Runs feedback jobs until `Shutdown` or the channel closes.
 ///
-/// A disabled setting, an unopenable store or a failed save (the last two logged) skips the job; a saved trace may start
-/// an edit watcher thread and its outcome is applied by [`apply_post_paste_outcome`].
+/// A disabled setting, an unopenable store or a failed save (the last two logged), or a trace
+/// the store excludes, skips the job; a saved trace may start an edit watcher thread and its
+/// outcome is applied by [`apply_post_paste_outcome`].
 fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
     while let Ok(job) = rx.recv() {
         match job {
@@ -4081,8 +4082,8 @@ fn handle_voice_teach_word(
     }
 }
 
-/// Loads up to `limit` of the newest transcripts (empty ones skipped) for the feed; empty when
-/// the store cannot open or list. Load errors are logged.
+/// Loads up to `limit` of the newest transcripts for the feed, skipping empty ones and any that
+/// fail to load; empty when the store cannot open or list. Every error is logged.
 fn load_recent_transcript_entries(paths: &AppPaths, limit: usize) -> Vec<TranscriptEntry> {
     let listed = TranscriptStore::open(&paths.store_dir, KeychainKeyProvider::default_speak())
         .and_then(|store| store.list(0, limit).map(|page| (store, page)));

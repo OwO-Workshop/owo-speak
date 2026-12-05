@@ -23,16 +23,21 @@ use owo_fetch::paths::PathEnv;
 use owo_fetch::transport::{ByteStreamSource, StreamResponse};
 use tar::{Builder, EntryType, Header};
 
+/// Return type of every test: any error fails it.
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// Per-process counter that keeps every [`TempWorkspace`] path unique across parallel tests.
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// RAII test workspace inside OS private user temp dir (`0700`) that cleans up on drop.
 struct TempWorkspace {
+    /// The `0700` workspace directory; removed on drop.
     root: PathBuf,
 }
 
 impl TempWorkspace {
+    /// Creates a fresh `0700` `owo-fetch-it-<label>-<pid>-<n>` under the user temp dir
+    /// (`$TMPDIR`, never `/tmp`), clearing any leftover. Fails with the underlying I/O error.
     fn new(label: &str) -> Result<Self, io::Error> {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let root =
@@ -65,7 +70,9 @@ impl Drop for TempWorkspace {
     }
 }
 
+/// Offline [`ByteStreamSource`] serving canned responses by exact URL; unknown URLs get 404.
 struct MockTransport {
+    /// URL to `(status, Location header, body)`.
     routes: HashMap<String, (u16, Option<String>, Vec<u8>)>,
 }
 
@@ -76,11 +83,13 @@ impl MockTransport {
         }
     }
 
+    /// Serves `bytes` with status 200 at `url`.
     fn with_ok(mut self, url: &str, bytes: Vec<u8>) -> Self {
         self.routes.insert(url.to_owned(), (200, None, bytes));
         self
     }
 
+    /// Answers `url` with a 302 to `location` and an empty body.
     fn with_redirect(mut self, url: &str, location: &str) -> Self {
         self.routes
             .insert(url.to_owned(), (302, Some(location.to_owned()), Vec::new()));
@@ -108,7 +117,9 @@ impl ByteStreamSource for MockTransport {
 /// Stream that emits `total_bytes` of `'X'` and records how many bytes the consumer actually read,
 /// proving oversized streams abort immediately without draining the connection.
 struct TrackingOversizeReader {
+    /// Bytes still to emit before EOF.
     remaining: u64,
+    /// Running total of bytes handed out, shared with the test.
     bytes_read: Arc<AtomicU64>,
 }
 
@@ -125,9 +136,14 @@ impl Read for TrackingOversizeReader {
     }
 }
 
+/// Transport serving one [`TrackingOversizeReader`] of `stream_len` bytes at `expected_url`;
+/// any other URL gets 404.
 struct OversizeTransport {
+    /// The only URL served.
     expected_url: String,
+    /// Bytes the stream emits and its advertised `Content-Length`.
     stream_len: u64,
+    /// Bytes the consumer actually read, shared with the test.
     bytes_read: Arc<AtomicU64>,
 }
 
@@ -151,6 +167,9 @@ impl ByteStreamSource for OversizeTransport {
     }
 }
 
+/// Builds an in-memory `.tar.gz` of regular `0644` files at the given relative paths.
+///
+/// Goes through `tar::Builder`, so it cannot express unsafe paths. Fails on an encoder error.
 fn build_tar_gz_bytes(files: &[(&str, &[u8])]) -> Result<Vec<u8>, io::Error> {
     let gz_buf = Vec::new();
     let encoder = GzEncoder::new(gz_buf, Compression::default());
@@ -167,6 +186,7 @@ fn build_tar_gz_bytes(files: &[(&str, &[u8])]) -> Result<Vec<u8>, io::Error> {
     encoder.finish()
 }
 
+/// One-model manifest: required `qwen3-0.6b` safetensors pinned to `payload`'s size and SHA-256.
 fn make_single_file_manifest(payload: &[u8]) -> ModelManifest {
     let entry = ModelEntry {
         id: "qwen3-0.6b".to_owned(),
@@ -211,6 +231,7 @@ optional = true
     )
 }
 
+/// Asserts `dest` holds no `.owo-staging` dir and no `.part` file. Fails if `dest` is unreadable.
 fn assert_no_staging_leftovers(dest: &Path) -> TestResult {
     let staging = dest.join(STAGING_DIR_NAME);
     assert!(
@@ -282,7 +303,6 @@ fn download_single_file_happy_path_sets_0700_0600_and_leaves_no_part() -> TestRe
     assert_eq!(fs::read(&report.installed_path)?, payload);
     assert_no_staging_leftovers(&dest)?;
 
-    // --verify succeeds immediately against the downloaded directory.
     let verify = verify_models_dir(&manifest, &dest)?;
     assert_eq!(verify.models.len(), 1);
     Ok(())
@@ -294,7 +314,7 @@ fn download_mlmodelc_tar_gz_via_cdn_redirect_extracts_verifies_and_replaces_atom
     let ws = TempWorkspace::new("dl-bundle")?;
     let dest = ws.path().join("models");
 
-    // Build a reference extracted bundle on disk to compute its deterministic tree pin.
+    // The extracted-tree pin comes from hashing the same files laid out on disk.
     let ref_bundle = ws.path().join("ref.mlmodelc");
     fs::create_dir_all(ref_bundle.join("weights"))?;
     fs::write(
@@ -343,7 +363,6 @@ fn download_mlmodelc_tar_gz_via_cdn_redirect_extracts_verifies_and_replaces_atom
     assert!(report.installed_path.is_dir());
     assert_no_staging_leftovers(&dest)?;
 
-    // Permissions inside extracted bundle are strictly 0700 dirs and 0600 files.
     let bundle_mode = fs::symlink_metadata(&report.installed_path)?
         .permissions()
         .mode()
@@ -355,7 +374,6 @@ fn download_mlmodelc_tar_gz_via_cdn_redirect_extracts_verifies_and_replaces_atom
         & 0o7777;
     assert_eq!(blob_mode, PRIVATE_FILE_MODE);
 
-    // Re-downloading atomically replaces the existing bundle cleanly.
     let report2 = download_model(&manifest, "parakeet-tdt-0.6b-v2", &dest, &transport)?;
     assert_eq!(report2.sha256, extracted_sha256);
     assert_no_staging_leftovers(&dest)?;
@@ -372,7 +390,6 @@ fn download_aborts_on_hash_mismatch_truncation_and_oversize_with_raii_cleanup() 
     let manifest = make_single_file_manifest(&expected_payload);
     let url = manifest.models[0].url.clone();
 
-    // 1. SHA-256 mismatch (same byte count, corrupted byte).
     let mut corrupted = expected_payload.clone();
     corrupted[100] = b'B';
     let t_corrupt = MockTransport::new().with_ok(&url, corrupted);
@@ -383,7 +400,6 @@ fn download_aborts_on_hash_mismatch_truncation_and_oversize_with_raii_cleanup() 
     assert!(!dest.join("qwen3-0.6b.safetensors").exists());
     assert_no_staging_leftovers(&dest)?;
 
-    // 2. Truncated stream (short disconnect).
     let truncated = vec![b'A'; 1024];
     let t_short = MockTransport::new().with_ok(&url, truncated);
     assert!(matches!(
@@ -397,7 +413,6 @@ fn download_aborts_on_hash_mismatch_truncation_and_oversize_with_raii_cleanup() 
     assert!(!dest.join("qwen3-0.6b.safetensors").exists());
     assert_no_staging_leftovers(&dest)?;
 
-    // 3. Oversized stream (10 MiB fake stream vs 4096 pinned bytes) aborts immediately on first chunk.
     let bytes_read = Arc::new(AtomicU64::new(0));
     let t_over = OversizeTransport {
         expected_url: url.clone(),
@@ -427,7 +442,6 @@ fn offline_import_supports_pinned_unpinned_and_unconditionally_bans_pickles() ->
     let pinned_bytes = b"exact-pinned-safetensors-bytes";
     let manifest = make_single_file_manifest(pinned_bytes);
 
-    // 1. Pinned offline import happy path.
     let local_ok = ws.path().join("local.safetensors");
     fs::write(&local_ok, pinned_bytes)?;
     let report = import_local_model(&manifest, "qwen3-0.6b", &local_ok, &dest, false)?;
@@ -436,7 +450,6 @@ fn offline_import_supports_pinned_unpinned_and_unconditionally_bans_pickles() ->
     assert_eq!(fs::read(&report.installed_path)?, pinned_bytes);
     assert_no_staging_leftovers(&dest)?;
 
-    // 2. Hash mismatch fails closed without --allow-unpinned.
     let local_custom = ws.path().join("custom-weights.safetensors");
     fs::write(&local_custom, b"custom-user-finetuned-weights-v2")?;
     assert!(matches!(
@@ -444,7 +457,6 @@ fn offline_import_supports_pinned_unpinned_and_unconditionally_bans_pickles() ->
         Err(FetchError::StreamOversized { .. }) | Err(FetchError::ChecksumMismatch { .. })
     ));
 
-    // 3. Explicit --allow-unpinned succeeds with clear trust warning and 0600 permissions.
     let unpinned_report = import_local_model(&manifest, "qwen3-0.6b", &local_custom, &dest, true)?;
     assert!(unpinned_report.unpinned);
     assert!(unpinned_report.trust_warning.is_some());
@@ -455,7 +467,6 @@ fn offline_import_supports_pinned_unpinned_and_unconditionally_bans_pickles() ->
     assert_eq!(mode, PRIVATE_FILE_MODE);
     assert_no_staging_leftovers(&dest)?;
 
-    // 4. Unconditional pickle hard-ban even when --allow-unpinned is set!
     for bad_name in [
         "weights.pt",
         "MODEL.PTH",
@@ -475,7 +486,6 @@ fn offline_import_supports_pinned_unpinned_and_unconditionally_bans_pickles() ->
         );
     }
 
-    // 5. Nested pickle inside .mlmodelc directory rejected even with --allow-unpinned.
     let bundle_manifest = mlmodelc_fixture_manifest()?;
     let poisoned_bundle = ws.path().join("poisoned.mlmodelc");
     fs::create_dir_all(poisoned_bundle.join("weights"))?;
@@ -501,7 +511,7 @@ fn verify_detects_tampering_missing_required_symlinks_pickles_and_bad_permission
     let dest = ws.path().join("models");
     let payload = b"clean-model-bytes-for-verify";
     let mut manifest = make_single_file_manifest(payload);
-    // Add an optional model that stays absent to verify optional models don't fail --verify.
+    // An optional model that stays absent: it must never fail verify.
     manifest.models.push(ModelEntry {
         id: "sortformer-diarizer".to_owned(),
         display_name: "Optional Diarizer".to_owned(),
@@ -519,7 +529,6 @@ fn verify_detects_tampering_missing_required_symlinks_pickles_and_bad_permission
         optional: true,
     });
 
-    // Empty private dir fails because required model is missing.
     fs::create_dir_all(&dest)?;
     fs::set_permissions(&dest, Permissions::from_mode(PRIVATE_DIR_MODE))?;
     assert!(matches!(
@@ -527,13 +536,11 @@ fn verify_detects_tampering_missing_required_symlinks_pickles_and_bad_permission
         Err(FetchError::VerificationFailed { .. })
     ));
 
-    // Import required model -> verify passes (optional model absent is OK).
     let src = ws.path().join("src.safetensors");
     fs::write(&src, payload)?;
     let installed = import_local_model(&manifest, "qwen3-0.6b", &src, &dest, false)?;
     verify_models_dir(&manifest, &dest)?;
 
-    // Insecure file permission (0o644) fails verify.
     fs::set_permissions(&installed.installed_path, Permissions::from_mode(0o644))?;
     assert!(matches!(
         verify_models_dir(&manifest, &dest),
@@ -545,7 +552,6 @@ fn verify_detects_tampering_missing_required_symlinks_pickles_and_bad_permission
     )?;
     verify_models_dir(&manifest, &dest)?;
 
-    // Planted pickle file inside dest fails verify.
     let stray_pickle = dest.join("rogue.pt");
     fs::write(&stray_pickle, b"bad")?;
     assert!(matches!(
@@ -554,7 +560,6 @@ fn verify_detects_tampering_missing_required_symlinks_pickles_and_bad_permission
     ));
     fs::remove_file(&stray_pickle)?;
 
-    // Planted symlink inside dest fails verify.
     let stray_link = dest.join("escape-link");
     symlink(&src, &stray_link)?;
     assert!(matches!(
@@ -563,7 +568,6 @@ fn verify_detects_tampering_missing_required_symlinks_pickles_and_bad_permission
     ));
     fs::remove_file(&stray_link)?;
 
-    // Tampered single byte fails verify.
     let mut tampered = payload.to_vec();
     tampered[0] ^= 0xFF;
     fs::write(&installed.installed_path, tampered)?;
@@ -582,8 +586,7 @@ fn verify_detects_tampering_missing_required_symlinks_pickles_and_bad_permission
 fn archive_extraction_rejects_traversal_absolute_links_pickle_and_gzip_bomb() -> TestResult {
     let ws = TempWorkspace::new("archive-sec")?;
 
-    // Helper to write a raw tar containing a crafted header (bypassing tar::Builder safety checks
-    // by writing path bytes directly into the raw 512-byte header).
+    // `tar::Builder` refuses `..` and absolute paths, so write the path into the raw header.
     let write_raw_tar = |filename: &str,
                          entry_path: &[u8],
                          entry_type: EntryType,
@@ -617,7 +620,6 @@ fn archive_extraction_rejects_traversal_absolute_links_pickle_and_gzip_bomb() ->
         Ok(dir)
     };
 
-    // 1. `..` traversal entry rejected.
     let tar_traversal = write_raw_tar(
         "traversal.tar",
         b"../escape.txt",
@@ -629,28 +631,24 @@ fn archive_extraction_rejects_traversal_absolute_links_pickle_and_gzip_bomb() ->
         Err(FetchError::UnsafeArchiveEntry { .. })
     ));
 
-    // 2. Absolute path entry rejected.
     let tar_abs = write_raw_tar("abs.tar", b"/etc/evil", EntryType::Regular, b"nope")?;
     assert!(matches!(
         extract_verified_archive(&tar_abs, false, &make_target("out2")?, 1024),
         Err(FetchError::UnsafeArchiveEntry { .. })
     ));
 
-    // 3. Symlink entry rejected.
     let tar_sym = write_raw_tar("sym.tar", b"link", EntryType::Symlink, b"")?;
     assert!(matches!(
         extract_verified_archive(&tar_sym, false, &make_target("out3")?, 1024),
         Err(FetchError::UnsafeArchiveEntry { .. })
     ));
 
-    // 4. Hardlink entry rejected.
     let tar_hard = write_raw_tar("hard.tar", b"hardlink", EntryType::Link, b"")?;
     assert!(matches!(
         extract_verified_archive(&tar_hard, false, &make_target("out4")?, 1024),
         Err(FetchError::UnsafeArchiveEntry { .. })
     ));
 
-    // 5. Pickle file nested inside archive rejected.
     let tar_pickle = write_raw_tar(
         "pickle.tar",
         b"weights/model.PT",
@@ -662,7 +660,6 @@ fn archive_extraction_rejects_traversal_absolute_links_pickle_and_gzip_bomb() ->
         Err(FetchError::BannedPickleArtifact { .. })
     ));
 
-    // 6. Gzip bomb exceeding extraction byte limit rejected immediately.
     let big_zero_payload = vec![0_u8; 256 * 1024];
     let bomb_gz = build_tar_gz_bytes(&[("weights/weight.blob", &big_zero_payload)])?;
     let bomb_path = ws.path().join("bomb.tar.gz");
@@ -778,14 +775,12 @@ fn mlx_bundle_import_and_verify_enforces_required_files() -> TestResult {
     let verify = verify_models_dir(&manifest, &dest)?;
     assert_eq!(verify.models.len(), 1);
 
-    // Removing tokenizer.json fails verification closed.
     fs::remove_file(dest.join("qwen3-0.6b-mlx").join("tokenizer.json"))?;
     assert!(matches!(
         verify_models_dir(&manifest, &dest),
         Err(FetchError::VerificationFailed { .. })
     ));
 
-    // Importing an incomplete MLX directory (missing tokenizer.json) fails closed.
     let bad_src = ws.path().join("bad-mlx");
     fs::create_dir_all(&bad_src)?;
     fs::write(bad_src.join("config.json"), b"{}")?;
@@ -796,7 +791,7 @@ fn mlx_bundle_import_and_verify_enforces_required_files() -> TestResult {
         Err(FetchError::InvalidDestination { .. })
     ));
 
-    // CoreML binary blobs (`coremldata.bin`) must NOT be permitted inside an MLX bundle.
+    // `coremldata.bin` is allowed only in `.mlmodelc` bundles; in an MLX bundle it is banned.
     let poisoned_mlx = ws.path().join("poisoned-mlx");
     fs::create_dir_all(&poisoned_mlx)?;
     fs::write(poisoned_mlx.join("config.json"), b"{}")?;
@@ -815,7 +810,6 @@ fn mlmodelc_archive_allows_coreml_binary_blobs_and_still_bans_pickle() -> TestRe
     let ws = TempWorkspace::new("mlmodelc-blobs")?;
     let dest = ws.path().join("models");
 
-    // Build a realistic nested Parakeet `.mlmodelc` bundle containing `coremldata.bin` + `weight.bin`.
     let src_bundle = ws.path().join("parakeet-src.mlmodelc");
     fs::create_dir_all(src_bundle.join("encoder.mlmodelc/weights"))?;
     fs::write(
@@ -872,7 +866,6 @@ fn mlmodelc_archive_allows_coreml_binary_blobs_and_still_bans_pickle() -> TestRe
     let verify = verify_models_dir(&manifest, &dest)?;
     assert_eq!(verify.models.len(), 1);
 
-    // Non-allowlisted `.bin` or `.pkl` inside a `.mlmodelc` archive must still fail closed.
     for bad_name in ["pytorch_model.bin", "weights/evil.pkl", "model.pt"] {
         let bad_archive = build_tar_gz_bytes(&[
             ("coremldata.bin", b"compiled-coreml-program" as &[u8]),

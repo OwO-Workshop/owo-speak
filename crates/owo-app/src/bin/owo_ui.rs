@@ -27,6 +27,10 @@ fn load_host_config() -> UiHostConfig {
     UiHostConfig::from_speak_config(&speak_cfg)
 }
 
+/// Disables core dumps (a failure is logged, not fatal), loads the host config, then runs one
+/// mode: `--smoke-check` prints a one-line JSON init report; `--bench-dictation <wav> [runs]`
+/// (runs default 10, clamped to `1..=100`) prints a latency report; otherwise the live desktop
+/// app runs until it exits. Exits `1` on any failure, after logging it.
 fn main() -> ExitCode {
     if let Err(err) = disable_core_dumps() {
         eprintln!("owo-ui: disabling core dumps failed: {err}");

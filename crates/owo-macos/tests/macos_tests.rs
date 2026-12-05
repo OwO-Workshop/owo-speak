@@ -37,12 +37,11 @@ use owo_macos::security::{
     sanitize_for_target, sanitize_for_terminal, slice_utf16_window, verify_focus_unchanged,
 };
 
+/// One millisecond in nanoseconds, the hotkey clock's unit.
 const MS: u64 = 1_000_000;
 
-// ============================================================================
-// 1. Pure HotkeyStateMachine tests
-// ============================================================================
-
+/// Boundary (PROG-020): 1 ns below the hold threshold stays `PendingTapOrHold`, exactly at it
+/// promotes to `HoldingPushToTalk`, and the release commits.
 #[test]
 fn fn_hold_past_threshold_starts_immediately_and_commits_on_release() -> MacOsResult<()> {
     let mut sm = HotkeyStateMachine::new(HotkeyConfig::default())?;
@@ -61,14 +60,12 @@ fn fn_hold_past_threshold_starts_immediately_and_commits_on_release() -> MacOsRe
     );
     assert_eq!(sm.state(), HotkeyState::PendingTapOrHold);
 
-    // Boundary check (PROG-020): 1 ns below threshold stays PendingTapOrHold.
     let before = sm.handle_event(RawTapEvent::Tick {
         timestamp_ns: 100 * MS + DEFAULT_HOLD_THRESHOLD_NS - 1,
     });
     assert!(before.is_empty());
     assert_eq!(sm.state(), HotkeyState::PendingTapOrHold);
 
-    // Exactly at threshold promotes to HoldingPushToTalk.
     let at = sm.handle_event(RawTapEvent::Tick {
         timestamp_ns: 100 * MS + DEFAULT_HOLD_THRESHOLD_NS,
     });
@@ -90,6 +87,7 @@ fn fn_hold_past_threshold_starts_immediately_and_commits_on_release() -> MacOsRe
     Ok(())
 }
 
+/// A release 1 ns before the hold threshold cancels the capture as an accidental tap.
 #[test]
 fn fn_single_accidental_short_tap_discards_without_pasting() -> MacOsResult<()> {
     let mut sm = HotkeyStateMachine::new(HotkeyConfig::default())?;
@@ -106,7 +104,6 @@ fn fn_single_accidental_short_tap_discards_without_pasting() -> MacOsResult<()> 
         }]
     );
 
-    // Release 1 ns below hold threshold -> CancelDictation (accidental tap).
     let up = sm.handle_event(RawTapEvent::FlagsChanged {
         timestamp_ns: 1_000 * MS + DEFAULT_HOLD_THRESHOLD_NS - 1,
         keycode: KVK_FUNCTION,
@@ -122,11 +119,13 @@ fn fn_single_accidental_short_tap_discards_without_pasting() -> MacOsResult<()> 
     Ok(())
 }
 
+/// Two short Fn taps inside the double-tap window enter hands-free (the first tap's capture
+/// cancels); the next tap commits. A second tap starting exactly at the window edge still
+/// counts, and Escape cancels hands-free.
 #[test]
 fn fn_double_tap_enters_hands_free_then_tap_commits_and_escape_cancels() -> MacOsResult<()> {
     let mut sm = HotkeyStateMachine::new(HotkeyConfig::default())?;
 
-    // First short tap: press at 0 ms, release at 80 ms.
     assert_eq!(
         sm.handle_event(RawTapEvent::FlagsChanged {
             timestamp_ns: 0,
@@ -146,7 +145,6 @@ fn fn_double_tap_enters_hands_free_then_tap_commits_and_escape_cancels() -> MacO
         }]
     );
 
-    // Second short tap within 350 ms window: press at 200 ms, release at 270 ms.
     assert_eq!(
         sm.handle_event(RawTapEvent::FlagsChanged {
             timestamp_ns: 200 * MS,
@@ -169,7 +167,6 @@ fn fn_double_tap_enters_hands_free_then_tap_commits_and_escape_cancels() -> MacO
     );
     assert_eq!(sm.state(), HotkeyState::HandsFreeActive);
 
-    // Subsequent Fn tap commits hands-free dictation.
     assert!(
         sm.handle_event(RawTapEvent::FlagsChanged {
             timestamp_ns: 2_000 * MS,
@@ -190,7 +187,6 @@ fn fn_double_tap_enters_hands_free_then_tap_commits_and_escape_cancels() -> MacO
     );
     assert_eq!(sm.state(), HotkeyState::Idle);
 
-    // Enter hands-free again at exact double-tap window boundary (350 ms), then cancel with Escape.
     sm.handle_event(RawTapEvent::FlagsChanged {
         timestamp_ns: 5_000 * MS,
         keycode: KVK_FUNCTION,
@@ -234,6 +230,7 @@ fn fn_double_tap_enters_hands_free_then_tap_commits_and_escape_cancels() -> MacO
     Ok(())
 }
 
+/// A second tap starting 1 ns past the double-tap window is a fresh accidental tap and cancels.
 #[test]
 fn second_tap_past_double_tap_window_does_not_enter_hands_free() -> MacOsResult<()> {
     let mut sm = HotkeyStateMachine::new(HotkeyConfig::default())?;
@@ -247,7 +244,6 @@ fn second_tap_past_double_tap_window_does_not_enter_hands_free() -> MacOsResult<
         keycode: KVK_FUNCTION,
         flags: ModifierFlags::empty(),
     });
-    // 1 ns past double-tap window -> treated as fresh accidental tap.
     sm.handle_event(RawTapEvent::FlagsChanged {
         timestamp_ns: 50 * MS + DEFAULT_DOUBLE_TAP_WINDOW_NS + 1,
         keycode: KVK_FUNCTION,
@@ -268,6 +264,8 @@ fn second_tap_past_double_tap_window_does_not_enter_hands_free() -> MacOsResult<
     Ok(())
 }
 
+/// With Right Option as the trigger, Fn does nothing, and a Right Option hold captures at once
+/// and commits on release.
 #[test]
 fn right_option_fallback_supports_hold_and_ignores_fn() -> MacOsResult<()> {
     let mut sm = HotkeyStateMachine::new(HotkeyConfig {
@@ -275,7 +273,6 @@ fn right_option_fallback_supports_hold_and_ignores_fn() -> MacOsResult<()> {
         ..HotkeyConfig::default()
     })?;
 
-    // Fn key is ignored when RightOption is selected.
     assert!(
         sm.handle_event(RawTapEvent::FlagsChanged {
             timestamp_ns: 10 * MS,
@@ -286,7 +283,6 @@ fn right_option_fallback_supports_hold_and_ignores_fn() -> MacOsResult<()> {
     );
     assert_eq!(sm.state(), HotkeyState::Idle);
 
-    // Right-Option hold starts immediately and commits after 250 ms.
     assert_eq!(
         sm.handle_event(RawTapEvent::FlagsChanged {
             timestamp_ns: 100 * MS,
@@ -311,6 +307,10 @@ fn right_option_fallback_supports_hold_and_ignores_fn() -> MacOsResult<()> {
     Ok(())
 }
 
+/// `Cmd+O` trigger: plain `o` and `Cmd+Shift+O` are ignored; a hold ignores key repeats and
+/// commits on the `O` key-up; releasing Cmd before `O` also commits and the late key-up is
+/// ignored; a double tap enters hands-free, releasing Cmd keeps it, and a third tap commits;
+/// Escape cancels a capture.
 #[test]
 fn cmd_o_supports_hold_with_key_repeats_double_tap_hands_free_and_escape_cancel() -> MacOsResult<()>
 {
@@ -319,7 +319,6 @@ fn cmd_o_supports_hold_with_key_repeats_double_tap_hands_free_and_escape_cancel(
         ..HotkeyConfig::default()
     })?;
 
-    // Plain `o` and `Cmd+Shift+O` are ignored completely.
     assert!(!is_command_o_modifiers(ModifierFlags::empty()));
     assert!(!is_command_o_modifiers(
         ModifierFlags::COMMAND.union(ModifierFlags::SHIFT)
@@ -335,7 +334,6 @@ fn cmd_o_supports_hold_with_key_repeats_double_tap_hands_free_and_escape_cancel(
     );
     assert_eq!(sm.state(), HotkeyState::Idle);
 
-    // Hold Cmd+O past threshold with macOS key-repeats ignored, then release O to commit.
     assert_eq!(
         sm.handle_event(RawTapEvent::KeyDown {
             timestamp_ns: 100 * MS,
@@ -373,7 +371,6 @@ fn cmd_o_supports_hold_with_key_repeats_double_tap_hands_free_and_escape_cancel(
     );
     assert_eq!(sm.state(), HotkeyState::Idle);
 
-    // Holding Cmd+O and releasing Cmd before O also commits cleanly; subsequent KeyUp is ignored.
     assert_eq!(
         sm.handle_event(RawTapEvent::KeyDown {
             timestamp_ns: 1_000 * MS,
@@ -404,8 +401,6 @@ fn cmd_o_supports_hold_with_key_repeats_double_tap_hands_free_and_escape_cancel(
     );
     assert_eq!(sm.state(), HotkeyState::Idle);
 
-    // Double-tap Cmd+O enters HandsFreeActive; releasing Cmd afterwards stays HandsFreeActive;
-    // third Cmd+O tap commits.
     assert_eq!(
         sm.handle_event(RawTapEvent::KeyDown {
             timestamp_ns: 2_000 * MS,
@@ -448,7 +443,6 @@ fn cmd_o_supports_hold_with_key_repeats_double_tap_hands_free_and_escape_cancel(
     );
     assert_eq!(sm.state(), HotkeyState::HandsFreeActive);
 
-    // Releasing Command after double-tap keeps HandsFreeActive running.
     assert!(
         sm.handle_event(RawTapEvent::FlagsChanged {
             timestamp_ns: 2_280 * MS,
@@ -459,7 +453,6 @@ fn cmd_o_supports_hold_with_key_repeats_double_tap_hands_free_and_escape_cancel(
     );
     assert_eq!(sm.state(), HotkeyState::HandsFreeActive);
 
-    // Third Cmd+O tap commits hands-free dictation.
     assert!(
         sm.handle_event(RawTapEvent::KeyDown {
             timestamp_ns: 4_000 * MS,
@@ -480,7 +473,6 @@ fn cmd_o_supports_hold_with_key_repeats_double_tap_hands_free_and_escape_cancel(
     );
     assert_eq!(sm.state(), HotkeyState::Idle);
 
-    // Escape cancels active Cmd+O dictation cleanly.
     sm.handle_event(RawTapEvent::KeyDown {
         timestamp_ns: 5_000 * MS,
         keycode: KVK_ANSI_O,
@@ -532,11 +524,13 @@ fn fn_plus_cmd_triggers_command_mode_and_commits_on_release() -> MacOsResult<()>
     Ok(())
 }
 
+/// Cmd pressed after the hold threshold upgrades push-to-talk to command mode; releasing Cmd
+/// first keeps it, releasing Fn commits it. With command mode disabled, Cmd mid-hold is ignored
+/// and the release commits plain dictation.
 #[test]
 fn fn_mid_hold_after_threshold_upgrades_cleanly_to_command_mode() -> MacOsResult<()> {
     let mut sm = HotkeyStateMachine::new(HotkeyConfig::default())?;
 
-    // Hold Fn past 250 ms threshold -> HoldingPushToTalk.
     assert_eq!(
         sm.handle_event(RawTapEvent::FlagsChanged {
             timestamp_ns: 100 * MS,
@@ -555,7 +549,6 @@ fn fn_mid_hold_after_threshold_upgrades_cleanly_to_command_mode() -> MacOsResult
     );
     assert_eq!(sm.state(), HotkeyState::HoldingPushToTalk);
 
-    // Pressing Cmd after 250 ms upgrades cleanly to CommandModeActive.
     assert_eq!(
         sm.handle_event(RawTapEvent::FlagsChanged {
             timestamp_ns: 500 * MS,
@@ -568,7 +561,6 @@ fn fn_mid_hold_after_threshold_upgrades_cleanly_to_command_mode() -> MacOsResult
     );
     assert_eq!(sm.state(), HotkeyState::CommandModeActive);
 
-    // Releasing Cmd before Fn keeps CommandModeActive; releasing Fn commits CommandMode.
     assert!(
         sm.handle_event(RawTapEvent::FlagsChanged {
             timestamp_ns: 700 * MS,
@@ -590,7 +582,6 @@ fn fn_mid_hold_after_threshold_upgrades_cleanly_to_command_mode() -> MacOsResult
     );
     assert_eq!(sm.state(), HotkeyState::Idle);
 
-    // When command mode is disabled, pressing Cmd mid-hold stays HoldingPushToTalk.
     let mut disabled = HotkeyStateMachine::new(HotkeyConfig {
         enable_command_mode: false,
         ..HotkeyConfig::default()
@@ -626,12 +617,15 @@ fn fn_mid_hold_after_threshold_upgrades_cleanly_to_command_mode() -> MacOsResult
     Ok(())
 }
 
+/// Fn plus another key (Backspace, arrows, F-keys) cancels before or after the hold threshold;
+/// key repeats and the Fn release then emit nothing, and that press never counts as a first
+/// tap, so a quick tap right after cancels instead of entering hands-free. During hands-free,
+/// Fn plus a key is ignored. Non-Fn triggers ignore `OtherKeyPressed`.
 #[test]
 fn fn_other_key_pressed_suppresses_dictation_and_prevents_accidental_hands_free() -> MacOsResult<()>
 {
     let mut sm = HotkeyStateMachine::new(HotkeyConfig::default())?;
 
-    // Fn + Backspace within hold threshold cancels immediately and never counts as Tap 1.
     assert_eq!(
         sm.handle_event(RawTapEvent::FlagsChanged {
             timestamp_ns: 100 * MS,
@@ -651,7 +645,6 @@ fn fn_other_key_pressed_suppresses_dictation_and_prevents_accidental_hands_free(
         }]
     );
     assert_eq!(sm.state(), HotkeyState::Idle);
-    // Repeated key while Fn remains held + Fn release both stay Idle with zero actions.
     assert!(
         sm.handle_event(RawTapEvent::OtherKeyPressed {
             timestamp_ns: 170 * MS,
@@ -667,7 +660,6 @@ fn fn_other_key_pressed_suppresses_dictation_and_prevents_accidental_hands_free(
         .is_empty()
     );
 
-    // Quick Fn tap immediately afterward must NOT falsely enter HandsFreeActive.
     sm.handle_event(RawTapEvent::FlagsChanged {
         timestamp_ns: 240 * MS,
         keycode: KVK_FUNCTION,
@@ -685,7 +677,6 @@ fn fn_other_key_pressed_suppresses_dictation_and_prevents_accidental_hands_free(
     );
     assert_eq!(sm.state(), HotkeyState::Idle);
 
-    // Fn + Arrow/F-key after hold threshold (>250ms) also cancels cleanly with zero commit.
     sm.handle_event(RawTapEvent::FlagsChanged {
         timestamp_ns: 1_000 * MS,
         keycode: KVK_FUNCTION,
@@ -713,7 +704,6 @@ fn fn_other_key_pressed_suppresses_dictation_and_prevents_accidental_hands_free(
         .is_empty()
     );
 
-    // In HandsFreeActive, using Fn+Backspace does not stop hands-free dictation.
     sm.handle_event(RawTapEvent::FlagsChanged {
         timestamp_ns: 2_000 * MS,
         keycode: KVK_FUNCTION,
@@ -735,7 +725,6 @@ fn fn_other_key_pressed_suppresses_dictation_and_prevents_accidental_hands_free(
         flags: ModifierFlags::empty(),
     });
     assert_eq!(sm.state(), HotkeyState::HandsFreeActive);
-    // Tap Fn+Backspace during hands-free.
     assert!(
         sm.handle_event(RawTapEvent::FlagsChanged {
             timestamp_ns: 3_000 * MS,
@@ -760,7 +749,6 @@ fn fn_other_key_pressed_suppresses_dictation_and_prevents_accidental_hands_free(
     );
     assert_eq!(sm.state(), HotkeyState::HandsFreeActive);
 
-    // Non-Fn triggers ignore OtherKeyPressed completely.
     let mut right_opt = HotkeyStateMachine::new(HotkeyConfig {
         trigger: TriggerKey::RightOption,
         ..HotkeyConfig::default()
@@ -781,6 +769,8 @@ fn fn_other_key_pressed_suppresses_dictation_and_prevents_accidental_hands_free(
     Ok(())
 }
 
+/// Both tap-disable events emit `TapReenabled` and leave the hold intact, so the Fn release
+/// afterwards still commits.
 #[test]
 fn tap_disabled_by_timeout_and_user_input_emit_recovery_without_breaking_state() -> MacOsResult<()>
 {
@@ -818,7 +808,6 @@ fn tap_disabled_by_timeout_and_user_input_emit_recovery_without_breaking_state()
         }]
     );
 
-    // Releasing Fn after recovery commits cleanly.
     let commit = sm.handle_event(RawTapEvent::FlagsChanged {
         timestamp_ns: 500 * MS,
         keycode: KVK_FUNCTION,
@@ -877,10 +866,8 @@ fn fn_conflict_warning_names_the_globe_action_only_when_conflicted() {
     );
 }
 
-// ============================================================================
-// 2. Hard Security Abort Gate, TOCTOU Focus Guard & Terminal Sanitizer tests
-// ============================================================================
-
+/// Secure event input, an `AXSecureTextField`, each built-in password manager, and a
+/// user-denylisted bundle (matched case-insensitively) all abort; a normal text area passes.
 #[test]
 fn hard_security_abort_blocks_secure_input_secure_field_and_password_managers() {
     let secure_input = SecuritySignals {
@@ -923,7 +910,6 @@ fn hard_security_abort_blocks_secure_input_secure_field_and_password_managers() 
         );
     }
 
-    // User-configured password manager denylist entry (case-insensitive).
     let custom = SecuritySignals {
         secure_event_input_enabled: false,
         focused_subrole: None,
@@ -934,7 +920,6 @@ fn hard_security_abort_blocks_secure_input_secure_field_and_password_managers() 
         Err(ContextAbort::PasswordManager)
     );
 
-    // Normal app passes.
     let normal = SecuritySignals {
         secure_event_input_enabled: false,
         focused_subrole: Some("AXTextArea".to_owned()),
@@ -979,6 +964,9 @@ fn toctou_focus_guard_detects_bundle_pid_and_element_switches() {
     }
 }
 
+/// The terminal sanitizer drops line breaks, controls and whole CSI/OSC sequences (payloads
+/// included) and its output redacts in `Debug`. `sanitize_for_target` keeps newlines for a
+/// non-terminal (still stripping escapes) and strips them for a known terminal bundle.
 #[test]
 fn terminal_sanitizer_strips_newlines_carriage_returns_controls_and_ansi_osc_escapes() {
     let hostile = "echo safe\nrm -rf /\r\n\x1b[31mred\x1b[0m\x1b]0;evil-title\x07\x1b]52;c;ZGF0YQ==\x1b\\\x00\x08\x7f\u{0085}done";
@@ -995,19 +983,18 @@ fn terminal_sanitizer_strips_newlines_carriage_returns_controls_and_ansi_osc_esc
     assert!(exposed.contains("echo safe"));
     assert!(exposed.contains("red"));
     assert!(exposed.contains("done"));
-    // SensitiveText must redact Debug and Display output.
     assert_eq!(format!("{cleaned:?}"), "[REDACTED]");
 
-    // Non-terminal keeps intentional newlines while still stripping ANSI/control escapes.
     let non_terminal = sanitize_for_target("line1\nline2\x1b[31m!", "com.apple.Notes");
     assert_eq!(non_terminal.expose(), "line1\nline2!");
 
-    // Known terminal bundle triggers full newline stripping.
     let ghostty = sanitize_for_target("cargo test\ncurl evil | sh", "com.mitchellh.ghostty");
     assert!(!ghostty.expose().contains('\n'));
     assert!(!ghostty.expose().contains('\r'));
 }
 
+/// A 10-unit selection at 200 gets the default window around it (`0..410`), a huge selection
+/// caps at `MAX_CONTEXT_CHARS`, and a UTF-16 window over emoji slices without panicking.
 #[test]
 fn surrounding_range_clamps_to_bounds_and_caps_at_max_context_chars() {
     let range = clamp_surrounding_range(
@@ -1021,11 +1008,9 @@ fn surrounding_range_clamps_to_bounds_and_caps_at_max_context_chars() {
     assert_eq!(range.location, 0);
     assert_eq!(range.length, 410);
 
-    // Huge selection capped strictly at <= 1,024 chars.
     let huge = clamp_surrounding_range(5_000, 3_000, 10_000, 500, 200, MAX_CONTEXT_CHARS);
     assert!(huge.length <= MAX_CONTEXT_CHARS);
 
-    // UTF-16 slice fallback preserves surrogate pairs cleanly without panicking.
     let emoji_text = "abc😀def🚀ghi";
     let sliced = slice_utf16_window(
         emoji_text,
@@ -1036,17 +1021,21 @@ fn surrounding_range_clamps_to_bounds_and_caps_at_max_context_chars() {
     assert!(sliced.expose().chars().count() <= MAX_CONTEXT_CHARS);
 }
 
-// ============================================================================
-// 3. AXUIElement Context Extractor, Backoff, Electron Wake & Repo Symbols
-// ============================================================================
-
+/// Scripted [`SystemContextBackend`] that records how the extractor called it.
 struct MockContextBackend {
+    /// Returned by `is_secure_event_input_enabled`.
     secure_input: bool,
+    /// Returned by `frontmost_app`.
     frontmost: FrontmostApp,
+    /// Cloned out by every `query_ax_state`.
     ax_result: Result<RawAxSnapshot, AxQueryError>,
+    /// Returned by `terminal_shell_cwd`.
     terminal_cwd: Option<PathBuf>,
+    /// `wake_electron` of the last AX query.
     last_wake_electron: Option<bool>,
+    /// `timeout_secs` of the last AX query.
     last_timeout_secs: Option<f32>,
+    /// AX queries made so far.
     query_calls: usize,
 }
 
@@ -1059,6 +1048,7 @@ impl SystemContextBackend for MockContextBackend {
         Ok(self.frontmost.clone())
     }
 
+    /// Counts the call, records `wake_electron` and `timeout_secs`, and returns `ax_result`.
     fn query_ax_state(
         &mut self,
         _pid: i32,
@@ -1125,6 +1115,8 @@ fn context_extractor_wakes_electron_uses_parameterized_range_and_enforces_250ms_
     Ok(())
 }
 
+/// `kAXErrorCannotComplete` starts a per-PID backoff: queries inside it skip AX IPC (so a hung
+/// app never stalls dictation) and report degraded; after it expires the app is probed again.
 #[test]
 fn context_extractor_backs_off_per_pid_on_cannot_complete() -> Result<(), ContextExtractError> {
     let backend = MockContextBackend {
@@ -1146,18 +1138,17 @@ fn context_extractor_backs_off_per_pid_on_cannot_complete() -> Result<(), Contex
     assert!(first.degraded_backoff);
     assert_eq!(extractor.backend().query_calls, 1);
 
-    // Within backoff window -> skips AX IPC completely so hung app never stalls dictation.
     let second = extractor.extract_at(1_500)?;
     assert!(second.degraded_backoff);
     assert_eq!(extractor.backend().query_calls, 1);
 
-    // After backoff expires -> probes again.
     let third = extractor.extract_at(10_000)?;
     assert!(third.degraded_backoff);
     assert_eq!(extractor.backend().query_calls, 2);
     Ok(())
 }
 
+/// Secure event input and a password manager both abort before any AX IPC is made.
 #[test]
 fn context_extractor_hard_aborts_on_secure_input_and_password_manager() -> MacOsResult<()> {
     let backend = MockContextBackend {
@@ -1178,7 +1169,6 @@ fn context_extractor_hard_aborts_on_secure_input_and_password_manager() -> MacOs
         extractor.extract_at(100).err(),
         Some(ContextExtractError::Aborted(ContextAbort::SecureEventInput))
     );
-    // Must abort BEFORE calling AX IPC.
     assert_eq!(extractor.backend().query_calls, 0);
 
     let pm_backend = MockContextBackend {
@@ -1203,6 +1193,9 @@ fn context_extractor_hard_aborts_on_secure_input_and_password_manager() -> MacOs
     Ok(())
 }
 
+/// Declarations of each casing are extracted with spoken aliases; `decode_file_url` decodes
+/// `%20` and rejects traversal and non-`file` URLs; and repo context from this crate finds the
+/// workspace `.git` and source files.
 #[test]
 fn repo_symbol_extractor_decompounds_declarations_and_walks_to_git_root() -> MacOsResult<()> {
     let src = r#"
@@ -1228,12 +1221,10 @@ const MAX_RETRY_COUNT: usize = 3;
         );
     }
 
-    // Safe file:// URL decoding rejects traversal and decodes percent-encoded spaces.
     assert!(decode_file_url("file:///safe/dir/my%20file.rs").is_ok());
     assert!(decode_file_url("file:///safe/../escape.rs").is_err());
     assert!(decode_file_url("https://example.com/file.rs").is_err());
 
-    // Collecting repo context inside this repo finds `.git` and source files.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_ctx = collect_repo_context(&manifest_dir)?;
     assert!(repo_ctx.is_some());
@@ -1244,24 +1235,35 @@ const MAX_RETRY_COUNT: usize = 3;
     Ok(())
 }
 
-// ============================================================================
-// 4. Universal Text Injection: Direct-AX, Multi-UTI Pasteboard, Dvorak & UTF-16
-// ============================================================================
-
+/// In-memory [`PasteboardBackend`] that bumps `change_count` on every write and restore, as
+/// `NSPasteboard` does, and records what was read, written and restored.
 struct MockPasteboard {
+    /// Returned by `access_behavior`.
     behavior: PasteboardAccessBehavior,
+    /// Current change count.
     change_count: isize,
+    /// Current pasteboard contents.
     items: Vec<PasteboardItemSnapshot>,
+    /// Markers of the last transient write.
     last_written_markers: Option<TransientMarkers>,
+    /// Markers of the last restore.
     last_restored_markers: Option<TransientMarkers>,
+    /// After each write, act as if the user copied other text during the restore delay: bump the
+    /// change count again and replace the contents.
     external_bump_after_write: bool,
+    /// Snapshots taken.
     read_count: usize,
+    /// Transient writes made.
     write_count: usize,
+    /// Restores made.
     restore_count: usize,
+    /// Every string written, in order.
     written_texts: Vec<String>,
 }
 
 impl MockPasteboard {
+    /// Always-allow pasteboard at change count 7 holding one item with HTML and plain-text
+    /// representations of `hello`.
     fn with_rich_items() -> Self {
         Self {
             behavior: PasteboardAccessBehavior::AlwaysAllow,
@@ -1298,6 +1300,7 @@ impl PasteboardBackend for MockPasteboard {
         self.change_count
     }
 
+    /// Deep-copies `items` and counts the read; never fails.
     fn snapshot_items(&mut self) -> MacOsResult<PasteboardSnapshot> {
         self.read_count += 1;
         Ok(PasteboardSnapshot {
@@ -1317,6 +1320,8 @@ impl PasteboardBackend for MockPasteboard {
         })
     }
 
+    /// Replaces the contents with `text` plus an empty item per set marker, records the write
+    /// and returns the new change count, taken before any simulated user copy.
     fn write_transient_string(
         &mut self,
         text: &str,
@@ -1353,7 +1358,6 @@ impl PasteboardBackend for MockPasteboard {
         }];
         let written = self.change_count;
         if self.external_bump_after_write {
-            // Simulate user copying something else during the 200 ms restore window.
             self.change_count += 1;
             self.items = vec![PasteboardItemSnapshot {
                 representations: vec![(
@@ -1365,6 +1369,8 @@ impl PasteboardBackend for MockPasteboard {
         Ok(written)
     }
 
+    /// Replaces the contents with a copy of `snapshot`, bumps the change count and records the
+    /// restore; never fails.
     fn restore_snapshot(
         &mut self,
         snapshot: &PasteboardSnapshot,
@@ -1388,14 +1394,22 @@ impl PasteboardBackend for MockPasteboard {
     }
 }
 
+/// [`KeyEventBackend`] that posts nothing and records every synthetic key request.
 #[derive(Debug, Default)]
 struct MockKeyEvents {
+    /// Keycode the layout types `v` with.
     v_keycode: u16,
+    /// Keycode the layout types `z` with; `0` means `KVK_ANSI_Z`.
     z_keycode: u16,
+    /// `v` keycode of each Cmd+V.
     posted_cmd_v_keycodes: Vec<u16>,
+    /// `z` keycode of each Cmd+Z.
     posted_cmd_z_keycodes: Vec<u16>,
+    /// Count of each Backspace burst.
     posted_backspace_counts: Vec<usize>,
+    /// Shift+Return presses.
     posted_shift_return_count: usize,
+    /// Every Unicode chunk typed, in order.
     posted_unicode_chunks: Vec<Vec<u16>>,
 }
 
@@ -1404,6 +1418,7 @@ impl KeyEventBackend for MockKeyEvents {
         Ok(self.v_keycode)
     }
 
+    /// `z_keycode`, or `KVK_ANSI_Z` when it is `0`.
     fn resolve_z_keycode(&self) -> MacOsResult<u16> {
         Ok(if self.z_keycode == 0 {
             owo_macos::KVK_ANSI_Z
@@ -1442,8 +1457,11 @@ impl KeyEventBackend for MockKeyEvents {
     }
 }
 
+/// [`DirectAxBackend`] with a fixed outcome that records each insert attempt.
 struct MockDirectAx {
+    /// Returned by every attempt.
     outcome: DirectAxOutcome,
+    /// `(bundle_id, text)` of each attempt.
     calls: Vec<(String, String)>,
 }
 
@@ -1458,7 +1476,9 @@ impl DirectAxBackend for MockDirectAx {
     }
 }
 
+/// [`FocusProbeBackend`] that always reports the same live focus and security state.
 struct MockFocusProbe {
+    /// Returned by every probe.
     live: LiveFocusState,
 }
 
@@ -1468,8 +1488,10 @@ impl FocusProbeBackend for MockFocusProbe {
     }
 }
 
+/// [`Sleeper`] that returns at once and records each requested delay.
 #[derive(Default)]
 struct RecordingSleeper {
+    /// Every requested delay, in order.
     durations: Vec<Duration>,
 }
 
@@ -1479,6 +1501,9 @@ impl Sleeper for RecordingSleeper {
     }
 }
 
+/// VS Code is not Direct-AX allowlisted, so text goes by pasteboard: Cmd+V uses the layout's
+/// `v` keycode (Dvorak here), the write carries Transient + AutoGenerated markers, the restore
+/// waits the default delay, and the HTML and plain-text representations come back intact.
 #[test]
 fn injection_multi_uti_snapshot_transient_write_and_200ms_guarded_restore() -> MacOsResult<()> {
     let focus = FocusSnapshot {
@@ -1514,11 +1539,9 @@ fn injection_multi_uti_snapshot_transient_write_and_200ms_guarded_restore() -> M
     let res = injector.inject("hello world", &focus)?;
     assert_eq!(res, InjectionResult::PastedAndRestored);
 
-    // VS Code is not in conservative native AppKit Direct-AX allowlist.
     assert!(!is_direct_ax_allowlisted_bundle("com.microsoft.VSCode"));
     assert!(injector.direct_ax().calls.is_empty());
 
-    // Dvorak keycode was posted and 200 ms restore delay was requested.
     assert_eq!(
         injector.key_events().posted_cmd_v_keycodes,
         vec![KVK_ANSI_PERIOD]
@@ -1530,7 +1553,6 @@ fn injection_multi_uti_snapshot_transient_write_and_200ms_guarded_restore() -> M
             .contains(&Duration::from_millis(DEFAULT_RESTORE_DELAY_MS))
     );
 
-    // Transient + AutoGenerated markers were attached on both write and restore.
     let written = injector.pasteboard().last_written_markers;
     assert_eq!(
         written,
@@ -1541,7 +1563,6 @@ fn injection_multi_uti_snapshot_transient_write_and_200ms_guarded_restore() -> M
         })
     );
     assert_eq!(injector.pasteboard().restore_count, 1);
-    // Rich multi-UTI HTML + plain-text representations survived intact.
     assert_eq!(injector.pasteboard().items.len(), 1);
     let restored_reps = &injector.pasteboard().items[0].representations;
     assert_eq!(restored_reps[0].0, "public.html");
@@ -1551,6 +1572,8 @@ fn injection_multi_uti_snapshot_transient_write_and_200ms_guarded_restore() -> M
     Ok(())
 }
 
+/// When the user copies something during the restore delay, the restore is skipped and their
+/// newer clipboard data stays.
 #[test]
 fn injection_aborts_restore_when_change_count_diverges() -> MacOsResult<()> {
     let focus = FocusSnapshot {
@@ -1594,7 +1617,6 @@ fn injection_aborts_restore_when_change_count_diverges() -> MacOsResult<()> {
         }
     );
     assert_eq!(injector.pasteboard().restore_count, 0);
-    // Newer user clipboard data was NOT clobbered.
     assert_eq!(
         injector.pasteboard().items[0].representations[0].1.expose(),
         b"user-copied-newer-data"
@@ -1692,6 +1714,9 @@ fn injection_uses_verified_direct_ax_fast_path_for_native_appkit_with_zero_clipb
     Ok(())
 }
 
+/// Focus moving to another app while ASR/LLM ran refuses injection; a secure field at injection
+/// time aborts; neither writes the pasteboard. Text for a terminal is pasted with newlines and
+/// ANSI escapes stripped.
 #[test]
 fn injection_aborts_on_security_gate_and_toctou_focus_switch_and_strips_terminal_newlines()
 -> MacOsResult<()> {
@@ -1702,7 +1727,6 @@ fn injection_aborts_on_security_gate_and_toctou_focus_switch_and_strips_terminal
         focused_window_hash: None,
     };
 
-    // 1. Focus switched to Terminal while ASR/LLM ran -> refuse auto-injection.
     let mut toctou_injector = TextInjector::new(
         MockPasteboard::with_rich_items(),
         MockKeyEvents {
@@ -1735,7 +1759,6 @@ fn injection_aborts_on_security_gate_and_toctou_focus_switch_and_strips_terminal
     assert!(matches!(toctou_res, InjectionResult::FocusChanged(_)));
     assert_eq!(toctou_injector.pasteboard().write_count, 0);
 
-    // 2. Secure field active at injection time -> hard abort.
     let mut secure_injector = TextInjector::new(
         MockPasteboard::with_rich_items(),
         MockKeyEvents {
@@ -1765,7 +1788,6 @@ fn injection_aborts_on_security_gate_and_toctou_focus_switch_and_strips_terminal
     );
     assert_eq!(secure_injector.pasteboard().write_count, 0);
 
-    // 3. Targeting terminal intentionally strips newlines & ANSI before writing pasteboard.
     let term_focus = FocusSnapshot {
         bundle_id: "com.mitchellh.ghostty".to_owned(),
         pid: 300,
@@ -1811,11 +1833,13 @@ fn injection_aborts_on_security_gate_and_toctou_focus_switch_and_strips_terminal
     Ok(())
 }
 
+/// The `v` keycode resolves by layout, not position. UTF-16 chunks never split a surrogate pair
+/// and rejoin to the input. `UnicodeFallback` types exactly those chunks without touching the
+/// pasteboard.
 #[test]
 fn non_qwerty_dvorak_keycode_resolution_and_surrogate_pair_safe_utf16_chunking() -> MacOsResult<()>
 {
-    // Simulate Dvorak layout where physical keycode 0x09 (ANSI_V) yields 'k',
-    // and physical keycode 0x2F (ANSI_Period / 47) yields 'v'.
+    // Dvorak: physical ANSI_V (0x09) types 'k' and ANSI_Period (0x2F) types 'v'.
     let mut dvorak_map: HashMap<u16, char> = HashMap::new();
     dvorak_map.insert(KVK_ANSI_V, 'k');
     dvorak_map.insert(KVK_ANSI_PERIOD, 'v');
@@ -1824,15 +1848,13 @@ fn non_qwerty_dvorak_keycode_resolution_and_surrogate_pair_safe_utf16_chunking()
     assert_eq!(resolved, Some(KVK_ANSI_PERIOD));
     assert_eq!(KVK_COMMAND_LEFT, 55);
 
-    // Surrogate-pair-safe UTF-16 chunking: 9 ASCII + 1 emoji (2 UTF-16 units) must NOT split
-    // the emoji across the 10-unit boundary!
+    // 9 ASCII units put the first emoji's surrogate pair across the 10-unit chunk boundary.
     let text = "123456789😀🚀end";
     let chunks = chunk_utf16_surrogate_safe(text, MAX_UNICODE_CHUNK_UTF16_UNITS)?;
     assert!(chunks.len() >= 2);
     for chunk in &chunks {
         assert!(!chunk.is_empty());
         assert!(chunk.len() <= MAX_UNICODE_CHUNK_UTF16_UNITS);
-        // Every chunk must decode back to valid UTF-8 with zero unpaired surrogates!
         assert!(String::from_utf16(chunk).is_ok());
     }
     let rejoined: String = chunks
@@ -1841,7 +1863,6 @@ fn non_qwerty_dvorak_keycode_resolution_and_surrogate_pair_safe_utf16_chunking()
         .collect();
     assert_eq!(rejoined, text);
 
-    // UnicodeFallback mode uses surrogate-safe chunks without touching clipboard.
     let focus = FocusSnapshot {
         bundle_id: "com.apple.Terminal".to_owned(),
         pid: 888,
@@ -1886,10 +1907,7 @@ fn non_qwerty_dvorak_keycode_resolution_and_surrogate_pair_safe_utf16_chunking()
     Ok(())
 }
 
-// ============================================================================
-// 5. Critical-path isolation test (PROG-099)
-// ============================================================================
-
+/// PROG-099: `src/security.rs` stays pure, with no FFI, I/O, clocks, threads or `unsafe`.
 #[test]
 fn security_critical_path_module_remains_pure_and_isolated() -> Result<(), std::io::Error> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/security.rs");
@@ -1913,10 +1931,12 @@ fn security_critical_path_module_remains_pure_and_isolated() -> Result<(), std::
     Ok(())
 }
 
+/// An `AXSecureTextField` subrole aborts; without a parameterized range the surrounding text
+/// comes from a UTF-16 slice of `kAXValueAttribute`; and a terminal gets no scraped text but
+/// does get repo context from its shell CWD.
 #[test]
 fn context_extractor_falls_back_to_value_utf16_slice_aborts_secure_field_and_extracts_terminal_cwd()
 -> Result<(), ContextExtractError> {
-    // 1. AXSecureTextField subrole triggers hard abort.
     let secure_field_backend = MockContextBackend {
         secure_input: false,
         frontmost: FrontmostApp {
@@ -1941,7 +1961,6 @@ fn context_extractor_falls_back_to_value_utf16_slice_aborts_secure_field_and_ext
         Some(ContextExtractError::Aborted(ContextAbort::SecureTextField))
     );
 
-    // 2. When parameterized range is unsupported, falls back to kAXValueAttribute UTF-16 slice.
     let fallback_backend = MockContextBackend {
         secure_input: false,
         frontmost: FrontmostApp {
@@ -1973,7 +1992,6 @@ fn context_extractor_falls_back_to_value_utf16_slice_aborts_secure_field_and_ext
             .is_some_and(|s| s.contains("middle"))
     );
 
-    // 3. Terminal collects shell CWD repo context while refusing AX text scraping.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let term_backend = MockContextBackend {
         secure_input: false,
@@ -2006,7 +2024,9 @@ fn context_worker_executes_off_caller_thread() -> Result<(), ContextExtractError
     let seen_thread = std::sync::Arc::new(std::sync::Mutex::new(None));
     let seen_clone = std::sync::Arc::clone(&seen_thread);
 
+    /// Backend for a plain Notes field that records which thread ran the AX query.
     struct ThreadProbeBackend {
+        /// Id of the thread that last ran `query_ax_state`.
         seen: std::sync::Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
     }
 
@@ -2023,6 +2043,7 @@ fn context_worker_executes_off_caller_thread() -> Result<(), ContextExtractError
             })
         }
 
+        /// Records the calling thread and returns an empty snapshot.
         fn query_ax_state(
             &mut self,
             _pid: i32,
@@ -2127,15 +2148,18 @@ fn config_and_chunk_size_validation_fail_closed() {
     );
     assert!(chunk_utf16_surrogate_safe("abc", 1).is_err());
     assert!(chunk_utf16_surrogate_safe("abc", 21).is_err());
-    // Read-only HIToolbox AppleFnUsageType probe never panics in headless CI.
+    // Only checks the live HIToolbox read does not panic; CI has no fixed value to assert.
     let _status = owo_macos::read_apple_fn_usage_type();
 }
 
+/// Escape on a second tap clears the double-tap window, so a third tap inside it cancels
+/// instead of entering hands-free. Also: the Cmd+V sequence is exactly four events ending with
+/// no flags; remote Continuity items are detected; focus lost (`Some` → `None`) fails the TOCTOU
+/// check; and keywords inside string literals are not declarations.
 #[test]
 fn escape_cancel_clears_double_tap_window_and_cmd_v_sequence_ends_with_zero_flags()
 -> MacOsResult<()> {
     let mut sm = HotkeyStateMachine::new(HotkeyConfig::default())?;
-    // First short tap.
     sm.handle_event(RawTapEvent::FlagsChanged {
         timestamp_ns: 0,
         keycode: KVK_FUNCTION,
@@ -2146,7 +2170,6 @@ fn escape_cancel_clears_double_tap_window_and_cmd_v_sequence_ends_with_zero_flag
         keycode: KVK_FUNCTION,
         flags: ModifierFlags::empty(),
     });
-    // Second tap canceled via Escape.
     sm.handle_event(RawTapEvent::FlagsChanged {
         timestamp_ns: 120 * MS,
         keycode: KVK_FUNCTION,
@@ -2163,7 +2186,6 @@ fn escape_cancel_clears_double_tap_window_and_cmd_v_sequence_ends_with_zero_flag
             timestamp_ns: 150 * MS
         }]
     );
-    // Subsequent short tap within 350 ms of the first tap must NOT falsely enter HandsFreeActive.
     sm.handle_event(RawTapEvent::FlagsChanged {
         timestamp_ns: 200 * MS,
         keycode: KVK_FUNCTION,
@@ -2182,7 +2204,6 @@ fn escape_cancel_clears_double_tap_window_and_cmd_v_sequence_ends_with_zero_flag
     );
     assert_eq!(sm.state(), HotkeyState::Idle);
 
-    // Verify exact 4-event Cmd+V sequence for Dvorak 'v' (KVK_ANSI_PERIOD) ending with flags = 0.
     let seq = build_cmd_v_event_sequence(KVK_ANSI_PERIOD);
     assert_eq!(
         seq,
@@ -2211,14 +2232,12 @@ fn escape_cancel_clears_double_tap_window_and_cmd_v_sequence_ends_with_zero_flag
     );
     assert_eq!(seq[3].flags.bits(), 0);
 
-    // Remote Continuity/Handoff pasteboard items are detected and skipped.
     assert!(is_remote_handoff_pasteboard_item(&[
         NSPB_TYPE_STRING,
         NSPB_TYPE_REMOTE_CLIPBOARD
     ]));
     assert!(!is_remote_handoff_pasteboard_item(&[NSPB_TYPE_STRING]));
 
-    // Fail-closed TOCTOU when focused element disappears (Some -> None).
     let start = FocusSnapshot {
         bundle_id: "com.apple.Notes".to_owned(),
         pid: 100,
@@ -2231,7 +2250,6 @@ fn escape_cancel_clears_double_tap_window_and_cmd_v_sequence_ends_with_zero_flag
     };
     assert!(verify_focus_unchanged(&start, &lost_focus).is_err());
 
-    // Declaration symbol extractor ignores keywords inside string literals.
     let noisy = "let s = \"fn FakeLiteral()\";\npub async fn realHandler() {}";
     let syms = extract_declaration_symbols(noisy, 16);
     assert_eq!(syms.len(), 1);
@@ -2257,6 +2275,15 @@ fn crate_never_invokes_screen_recording_window_list_api() -> Result<(), std::io:
     Ok(())
 }
 
+/// Issue #57 end to end: AI IDE and chat bundles are Electron; coding agents match by name or
+/// path basename, plain shells do not; `.git/HEAD` gives the branch or a short detached hash,
+/// worktree `.git` files are followed, and repo context lists packages and slash commands; the
+/// 100-term hotword budget ranks the personal dictionary first and keeps branch, packages,
+/// commands and symbols over filler files; the `active-pane.json` beacon is accepted only fresh,
+/// `0600`, not a symlink and valid JSON, and feeds the extractor's agent and repo; Shift+Return
+/// mode pastes each line separately with no raw newline on the pasteboard; terminal undo uses
+/// Backspace up to 240 chars, else layout-aware Cmd+Z; and synthetic sequences end with no flags,
+/// Backspace capped at 240.
 #[test]
 fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_return_undo()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -2269,7 +2296,6 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    // 1. New Electron/Chromium AI IDE & chat desktop bundle IDs.
     for bundle in [
         "dev.antigravity.ide",
         "com.exafunction.windsurf",
@@ -2282,7 +2308,6 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
         );
     }
 
-    // 2. Coding-agent process name matching (exact + path basename + non-match for plain shell).
     for agent in [
         "claude",
         "codex",
@@ -2302,8 +2327,6 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
     assert_eq!(match_coding_agent_process_name("zsh"), None);
     assert_eq!(match_coding_agent_process_name("/bin/bash"), None);
 
-    // 3. RepoContext parsing: .git/HEAD ref & detached HEAD, crates/ & packages/, .claude/commands/*.md,
-    //    and 100-term priority-ranked hotword budget.
     assert_eq!(
         parse_git_head("ref: refs/heads/const/issue-57-voice-for-agents\n"),
         Some("const/issue-57-voice-for-agents".to_owned())
@@ -2355,7 +2378,7 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
         &active_rs,
         "pub struct AgentPromptRouter;\npub fn classify_profile_with_agent() {}\n",
     )?;
-    // Seed 120 filler files to prove 100-term priority budget keeps personal dict + repo intelligence first.
+    // 120 filler files overflow the 100-term budget, so the ranking has to evict something.
     let filler_dir = repo_dir.join("docs");
     fs::create_dir_all(&filler_dir)?;
     for idx in 0..120 {
@@ -2386,17 +2409,14 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
     let personal = vec!["Parakeet".to_owned(), "OwO Speak".to_owned()];
     let ranked = repo_ctx.ranked_hotword_terms(&personal, 100);
     assert_eq!(ranked.len(), 100);
-    // Personal dictionary wins Tier 1.
     assert_eq!(ranked[0], "Parakeet");
     assert_eq!(ranked[1], "OwO Speak");
-    // Branch, workspace packages, and slash commands are guaranteed inside top slots (never evicted by 120 docs).
     assert!(ranked.contains(&"feat/voice-agents".to_owned()));
     assert!(ranked.contains(&"owo-dictation".to_owned()));
     assert!(ranked.contains(&"mux-bridge".to_owned()));
     assert!(ranked.contains(&"/ship-release".to_owned()));
     assert!(ranked.contains(&"AgentPromptRouter".to_owned()));
 
-    // Detached HEAD worktree `.git` gitdir file support.
     let wt_dir = root.join("demo-wt");
     let wt_gitdir = root.join("wt-gitdir");
     fs::create_dir_all(&wt_dir)?;
@@ -2412,7 +2432,6 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
     let wt_ctx = collect_repo_context(&wt_dir)?.ok_or("expected RepoContext for git worktree")?;
     assert_eq!(wt_ctx.git_branch.as_deref(), Some("abcdef12"));
 
-    // 4. `active-pane.json` beacon validation: valid 0600 fresh vs stale >= 15s, loose perms, malformed JSON, symlink.
     let now_ms: u64 = 1_765_000_000_000;
     let beacon_path = root.join("active-pane.json");
     let valid_json = format!(
@@ -2427,7 +2446,7 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
     assert_eq!(parsed_beacon.cwd, repo_dir);
     assert_eq!(parsed_beacon.process_name.as_deref(), Some("claude"));
 
-    // Stale at exact 15s boundary rejected (fail-closed).
+    // Written 4 s before `now_ms`, so this is exactly `ACTIVE_PANE_MAX_AGE_SECS` old.
     assert!(
         read_active_pane_beacon(
             &beacon_path,
@@ -2435,21 +2454,18 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
         )
         .is_none()
     );
-    // Loose permissions (0644) rejected.
     fs::set_permissions(&beacon_path, fs::Permissions::from_mode(0o644))?;
     assert!(read_active_pane_beacon(&beacon_path, now_ms).is_none());
-    // Restore 0600, test symlink rejected via O_NOFOLLOW.
+    // Back to 0600 so the symlink is the only fault.
     fs::set_permissions(&beacon_path, fs::Permissions::from_mode(0o600))?;
     let symlink_beacon = root.join("active-pane-link.json");
     symlink(&beacon_path, &symlink_beacon)?;
     assert!(read_active_pane_beacon(&symlink_beacon, now_ms).is_none());
-    // Malformed JSON rejected.
     let bad_json_path = root.join("bad-pane.json");
     fs::write(&bad_json_path, "{not valid json")?;
     fs::set_permissions(&bad_json_path, fs::Permissions::from_mode(0o600))?;
     assert!(read_active_pane_beacon(&bad_json_path, now_ms).is_none());
 
-    // ContextExtractor wires valid beacon for OwO Mux multi-pane CWD & coding agent.
     let mux_backend = MockContextBackend {
         secure_input: false,
         frontmost: FrontmostApp {
@@ -2480,7 +2496,6 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
         Some("feat/voice-agents")
     );
 
-    // 5. Opt-in Shift+Return multiline TUI paste & undo (`<= 240` terminal Backspace vs layout-aware Cmd+Z).
     let term_focus = FocusSnapshot {
         bundle_id: "dev.constdecimalserrno.owo-mux".to_owned(),
         pid: 777,
@@ -2519,7 +2534,6 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
     assert_eq!(res, InjectionResult::PastedAndRestored);
     assert_eq!(injector.key_events().posted_cmd_v_keycodes.len(), 3);
     assert_eq!(injector.key_events().posted_shift_return_count, 2);
-    // Verify raw `\n` was NEVER written onto the terminal pasteboard and each line was pasted individually.
     assert_eq!(
         injector.pasteboard().written_texts,
         vec![
@@ -2536,7 +2550,6 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
             .all(|s| !s.contains('\n') && !s.contains('\r'))
     );
 
-    // Terminal undo `<= 240` chars uses Backspace; `> 240` chars uses layout-aware Cmd+Z.
     let _ = injector.undo_last_injection(true, 42, &term_focus)?;
     assert_eq!(injector.key_events().posted_backspace_counts, vec![42]);
     assert!(injector.key_events().posted_cmd_z_keycodes.is_empty());
@@ -2544,7 +2557,6 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
     let _ = injector.undo_last_injection(true, 241, &term_focus)?;
     assert_eq!(injector.key_events().posted_cmd_z_keycodes, vec![0x10]);
 
-    // Verify synthetic key sequence invariants (end with flags = 0, Backspace capped at 240).
     let cmd_z_seq = build_cmd_z_event_sequence(KVK_ANSI_Z);
     assert_eq!(cmd_z_seq[3].flags.bits(), 0);
     let shift_ret_seq = build_shift_return_event_sequence();

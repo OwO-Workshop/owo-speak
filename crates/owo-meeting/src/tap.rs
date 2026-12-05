@@ -67,16 +67,22 @@ pub const DEFAULT_SHMEM_RING_SAMPLES: usize = 32_000;
 pub const MAX_SHMEM_RING_SAMPLES: usize = 480_000;
 
 /// Fixed SPSC host-time anchor ring slots embedded inside [`ShmemRingHeader`].
+///
+/// One anchor per pushed chunk; when the ring is full a chunk's anchor is skipped and the
+/// consumer interpolates from the last one it saw.
 const SHMEM_ANCHOR_SLOTS: usize = 32;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    /// Copies `the_string` into `buffer` as a NUL-terminated C string in `encoding`; returns
+    /// non-zero on success, zero if it does not fit or cannot be converted.
     fn CFStringGetCString(
         the_string: *const c_void,
         buffer: *mut libc::c_char,
         buffer_size: isize,
         encoding: u32,
     ) -> u8;
+    /// Releases one retain on a CoreFoundation object.
     fn CFRelease(cf: *const c_void);
 }
 
@@ -136,19 +142,31 @@ pub struct AudioProcessInfo {
 
 /// Verified immutable parameters of the tap-only private Aggregate Device created for `Ch1 (Others)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Fields are private and fixed by [`Self::for_tap_uid`], so no other shape can be built.
 pub struct TapAggregateDeviceSpec {
+    /// Human-readable device name (`kAudioAggregateDeviceNameKey`).
     name: String,
+    /// Unique device UID (`kAudioAggregateDeviceUIDKey`).
     uid: String,
+    /// UID of the process tap that is the device's only member.
     tap_uid: String,
+    /// `kAudioAggregateDeviceIsPrivateKey`: always `1`, so the device is hidden from other apps.
     is_private: i32,
+    /// `kAudioAggregateDeviceIsStackedKey`: always `0`.
     is_stacked: i32,
+    /// `kAudioAggregateDeviceTapAutoStartKey`: always `0`.
     tap_auto_start: i32,
+    /// `kAudioSubTapDriftCompensationKey`: always `1`.
     sub_tap_drift_compensation: i32,
+    /// `kAudioSubTapDriftCompensationQualityKey`: always high quality.
     sub_tap_drift_quality: i32,
 }
 
 impl TapAggregateDeviceSpec {
     /// Builds the canonical tap-only private Aggregate Device specification for `tap_uid`.
+    ///
+    /// Fails with [`MeetingError::InvalidConfig`] when any of the three strings is blank.
     pub fn for_tap_uid(
         name: impl Into<String>,
         uid: impl Into<String>,
@@ -260,8 +278,8 @@ impl TapAggregateDeviceSpec {
             ],
         );
 
-        // SAFETY: Erasing generic parameters `<CFString, CFType>` to untyped `CFDictionary`
-        // preserves the exact CoreFoundation runtime `CFDictionaryRef` object.
+        // SAFETY: The type parameters are compile-time only; `CFDictionary<CFString, CFType>` and
+        // `CFDictionary` are the same `CFDictionaryRef` at runtime, so the cast keeps the object.
         unsafe { CFRetained::cast_unchecked::<CFDictionary>(dict) }
     }
 }
@@ -296,11 +314,19 @@ pub trait TapTeardownOps: Send {
 /// RAII lifecycle guard guaranteeing strict reverse-order teardown:
 /// `AudioDeviceStop` -> `AudioDeviceDestroyIOProcID` ->
 /// `AudioHardwareDestroyAggregateDevice` -> `AudioHardwareDestroyProcessTap`.
+///
+/// Only the steps whose resource was recorded as created run, so a partial `open` unwinds
+/// exactly what it built. Drop tears down too, logging (not returning) any error.
 pub struct TapLifecycleGuard<O: TapTeardownOps> {
+    /// The teardown calls, real or recording.
     ops: O,
+    /// The created process tap, if any; taken on teardown.
     tap_id: Option<AudioObjectID>,
+    /// The created aggregate device, if any; taken on teardown.
     aggregate_device_id: Option<AudioObjectID>,
+    /// Whether an IOProc is registered on the aggregate device.
     io_proc_registered: bool,
+    /// Whether `AudioDeviceStart` succeeded.
     device_started: bool,
 }
 
@@ -343,6 +369,9 @@ impl<O: TapTeardownOps> TapLifecycleGuard<O> {
 
     /// Executes deterministic reverse-order teardown, collecting the first error (if any)
     /// while still completing every remaining cleanup step so no CoreAudio object leaks.
+    ///
+    /// Each step's state is cleared before it runs, so a second call is a no-op even after an
+    /// error. Returns the first step's error.
     pub fn teardown(&mut self) -> MeetingResult<()> {
         let mut first_err: Option<MeetingError> = None;
 
@@ -388,6 +417,7 @@ impl<O: TapTeardownOps> TapLifecycleGuard<O> {
 }
 
 impl<O: TapTeardownOps> Drop for TapLifecycleGuard<O> {
+    /// Runs [`TapLifecycleGuard::teardown`]; an error goes to stderr, since `drop` cannot return it.
     fn drop(&mut self) {
         if let Err(err) = self.teardown() {
             eprintln!("owo-meeting: system audio tap teardown failed on drop: {err}");
@@ -398,7 +428,9 @@ impl<O: TapTeardownOps> Drop for TapLifecycleGuard<O> {
 /// Real CoreAudio HAL teardown ops owning the raw `AudioDeviceIOProcID` and heap-pinned
 /// `TapIoProcContext` pointer reclaimed strictly AFTER `AudioDeviceDestroyIOProcID` succeeds.
 struct CoreAudioTapOps {
+    /// The registered IOProc handle; taken by `destroy_io_proc`.
     io_proc_id: Option<AudioDeviceIOProcID>,
+    /// `Box::into_raw` of the IOProc's context, or null once reclaimed (or before `open` sets it).
     io_context_ptr: *mut TapIoProcContext,
     /// `true` while CoreAudio may still hold a registered IOProc pointing to `io_context_ptr`.
     /// Cleared only when `AudioDeviceDestroyIOProcID` returns `AUDIO_NO_ERROR`, preventing RT UAF.
@@ -410,13 +442,15 @@ struct CoreAudioTapOps {
 unsafe impl Send for CoreAudioTapOps {}
 
 impl CoreAudioTapOps {
+    /// Frees the IOProc context and nulls the pointer, but only once no IOProc can still run
+    /// on it; otherwise does nothing (the context leaks rather than risk a use-after-free).
     fn reclaim_io_context_if_detached(&mut self) {
         if !self.io_proc_live && !self.io_context_ptr.is_null() {
             // SAFETY: `self.io_context_ptr` came from `Box::into_raw` in `CoreAudioProcessTap::open`
             // and `!self.io_proc_live` guarantees either `AudioDeviceCreateIOProcID` never succeeded
             // or `AudioDeviceDestroyIOProcID` returned `AUDIO_NO_ERROR` so CoreAudio's RT thread
-            // cannot invoke `tap_hal_io_proc` again. Dropping `Box<TapIoProcContext>` drops
-            // `Zeroizing<Box<[f32]>>`, volatile-zeroing the RT scratch slice automatically.
+            // cannot invoke `tap_hal_io_proc` again. The pointer is nulled right after, so it is
+            // freed once. Dropping the box also zeroizes the RT scratch slice.
             let _ = unsafe { Box::from_raw(self.io_context_ptr) };
             self.io_context_ptr = std::ptr::null_mut();
         }
@@ -424,9 +458,13 @@ impl CoreAudioTapOps {
 }
 
 impl TapTeardownOps for CoreAudioTapOps {
+    /// Sets the context's `stopped` flag (so a late IOProc call pushes nothing), then
+    /// `AudioDeviceStop`. Fails with [`MeetingError::CoreAudio`] on a non-zero status.
     fn stop_device(&mut self, aggregate_device_id: AudioObjectID) -> MeetingResult<()> {
         if !self.io_context_ptr.is_null() {
-            // SAFETY: `io_context_ptr` remains valid while `io_proc_live` is true (never freed until detached).
+            // SAFETY: a non-null `io_context_ptr` has not been reclaimed (reclaiming nulls it), so
+            // it points to the live `Box` from `open`; `stopped` is atomic, so the IOProc reading
+            // it concurrently is fine.
             unsafe {
                 (*self.io_context_ptr)
                     .stopped
@@ -447,6 +485,9 @@ impl TapTeardownOps for CoreAudioTapOps {
         Ok(())
     }
 
+    /// `AudioDeviceDestroyIOProcID`, then frees the context if that succeeded.
+    ///
+    /// Fails with [`MeetingError::CoreAudio`] on a non-zero status, leaking the context on purpose.
     fn destroy_io_proc(&mut self, aggregate_device_id: AudioObjectID) -> MeetingResult<()> {
         let mut res = Ok(());
         if let Some(proc_id) = self.io_proc_id.take() {
@@ -467,6 +508,9 @@ impl TapTeardownOps for CoreAudioTapOps {
         res
     }
 
+    /// Frees the context if detached, then `AudioHardwareDestroyAggregateDevice`.
+    ///
+    /// Fails with [`MeetingError::CoreAudio`] on a non-zero status.
     fn destroy_aggregate_device(
         &mut self,
         aggregate_device_id: AudioObjectID,
@@ -483,10 +527,13 @@ impl TapTeardownOps for CoreAudioTapOps {
         Ok(())
     }
 
+    /// Frees the context if detached, then `AudioHardwareDestroyProcessTap`.
+    ///
+    /// Fails with [`MeetingError::CoreAudio`] on a non-zero status.
     fn destroy_process_tap(&mut self, tap_id: AudioObjectID) -> MeetingResult<()> {
         self.reclaim_io_context_if_detached();
-        // SAFETY: `tap_id` was created by `AudioHardwareCreateProcessTap` and the aggregate
-        // device referencing it has already been destroyed.
+        // SAFETY: `tap_id` was created by `AudioHardwareCreateProcessTap`; the guard runs this step
+        // after the aggregate-device step, so nothing still routes audio through the tap.
         let status = unsafe { AudioHardwareDestroyProcessTap(tap_id) };
         if status != AUDIO_NO_ERROR {
             return Err(MeetingError::CoreAudio {
@@ -500,18 +547,27 @@ impl TapTeardownOps for CoreAudioTapOps {
 
 /// RT-thread-exclusive state accessed strictly inside [`tap_hal_io_proc`].
 struct TapIoProcRtState {
+    /// Producer half of the ring the consumer drains in `drain_chunk`.
     producer: AudioTransferProducer,
+    /// Preallocated mono downmix buffer (4,096 frames), so the IOProc never allocates; a
+    /// larger multichannel buffer is truncated to it.
     scratch: Zeroizing<Box<[f32]>>,
 }
 
 /// Heap-pinned context passed as `in_client_data` to `AudioDeviceCreateIOProcID`.
 struct TapIoProcContext {
+    /// State only the IOProc thread touches while the IOProc is registered.
     rt: UnsafeCell<TapIoProcRtState>,
+    /// Set by `stop_device` before `AudioDeviceStop`; the IOProc returns at once when set.
     stopped: AtomicBool,
 }
 
 /// Wait-free HAL IOProc callback receiving mono `f32` tap samples + `in_input_time.mHostTime`
 /// and pushing them into the `rtrb` SPSC ring with zero heap allocations, locks, or logging.
+///
+/// Always returns `kAudioHardwareNoError`. Multichannel buffers are averaged to mono. A null
+/// context, a stopped flag, or an empty, null, or misaligned buffer is skipped. Samples the full
+/// ring cannot take are dropped (the ring counts them).
 unsafe extern "C-unwind" fn tap_hal_io_proc(
     _in_device: AudioObjectID,
     _in_now: NonNull<AudioTimeStamp>,
@@ -587,12 +643,21 @@ unsafe extern "C-unwind" fn tap_hal_io_proc(
 
 /// Live Apple Silicon Core Audio Process Tap (`Ch1: Others`) backed by a private tap-only
 /// Aggregate Device, raw HAL IOProc, and wait-free `rtrb` SPSC ring.
+///
+/// Dropping it tears everything down in reverse order (see [`TapLifecycleGuard`]).
 pub struct CoreAudioProcessTap {
+    /// Owns the tap, aggregate device, and IOProc; tears them down on stop or drop.
     guard: TapLifecycleGuard<CoreAudioTapOps>,
+    /// Consumer half of the IOProc's ring.
     consumer: AudioTransferConsumer,
+    /// Tap's native sample rate, read once from `kAudioTapPropertyFormat` at open.
     sample_rate_hz: u32,
+    /// Converts sample offsets to `mHostTime` ticks for chunk timestamps.
     timebase: HostTimeBase,
+    /// Which processes are tapped; reused to filter the running-output check.
     tap_mode: TapMode,
+    /// This process's CoreAudio object, excluded from the tap and the running-output check;
+    /// `None` if the PID lookup failed.
     self_process_object: Option<AudioObjectID>,
 }
 
@@ -603,6 +668,10 @@ impl CoreAudioProcessTap {
     /// 32-bit float Linear PCM tap format, creates a tap-only private Aggregate Device
     /// (`private = 1`, `stacked = 0`, `tapautostart = 0`, high-quality drift compensation),
     /// and starts a raw HAL IOProc into an `rtrb` SPSC ring.
+    ///
+    /// Fails with [`MeetingError::InvalidConfig`] on a bad `tap_mode`, or
+    /// [`MeetingError::CoreAudio`] when any CoreAudio step fails or the tap format is not 32-bit
+    /// float Linear PCM; everything created before the failure is torn down.
     pub fn open(tap_mode: TapMode) -> MeetingResult<Self> {
         tap_mode.validate()?;
 
@@ -617,8 +686,8 @@ impl CoreAudioProcessTap {
         });
 
         let mut tap_id: AudioObjectID = kAudioObjectUnknown;
-        // SAFETY: `&description` is a valid initialized `CATapDescription`; `&mut tap_id` is a
-        // valid writable stack local.
+        // SAFETY: `description` is a valid initialized `CATapDescription`; `tap_id` is a valid
+        // writable stack local.
         let status = unsafe { AudioHardwareCreateProcessTap(Some(&description), &raw mut tap_id) };
         if status != AUDIO_NO_ERROR || tap_id == kAudioObjectUnknown {
             return Err(MeetingError::CoreAudio {
@@ -642,8 +711,8 @@ impl CoreAudioProcessTap {
         let agg_dict = agg_spec.to_cf_dictionary();
 
         let mut agg_dev_id: AudioObjectID = kAudioObjectUnknown;
-        // SAFETY: `agg_dict` is a valid CoreFoundation `CFDictionary` built with CoreAudio's
-        // aggregate device schema; `agg_dev_id` is a valid non-null stack pointer.
+        // SAFETY: `agg_dict` is a valid `CFDictionary` built with CoreAudio's aggregate device
+        // schema; `agg_dev_id` is a valid writable stack local.
         let status = unsafe {
             AudioHardwareCreateAggregateDevice(&agg_dict, NonNull::from(&mut agg_dev_id))
         };
@@ -667,8 +736,9 @@ impl CoreAudioProcessTap {
         guard.ops_mut().io_context_ptr = io_ctx_ptr;
 
         let mut io_proc_id: AudioDeviceIOProcID = None;
-        // SAFETY: `tap_hal_io_proc` adheres to the `AudioDeviceIOProc` ABI and only accesses
-        // `io_ctx_ptr`, which remains valid until `AudioDeviceDestroyIOProcID` succeeds.
+        // SAFETY: `tap_hal_io_proc` has the `AudioDeviceIOProc` ABI and only touches
+        // `io_ctx_ptr`, which the guard's ops free only after `AudioDeviceDestroyIOProcID`
+        // succeeds.
         let status = unsafe {
             AudioDeviceCreateIOProcID(
                 agg_dev_id,
@@ -713,6 +783,8 @@ impl AudioTapSource for CoreAudioProcessTap {
         self.sample_rate_hz
     }
 
+    /// Pops up to `dst.len()` samples; the start time is interpolated from the ring's latest
+    /// host-time anchor. Fails when the tick conversion overflows.
     fn drain_chunk(&mut self, dst: &mut [f32]) -> MeetingResult<Option<(usize, u64)>> {
         if dst.is_empty() {
             return Ok(None);
@@ -731,6 +803,9 @@ impl AudioTapSource for CoreAudioProcessTap {
         Ok(Some((read, host_time)))
     }
 
+    /// Re-lists CoreAudio processes and applies [`any_matching_process_running_output`].
+    ///
+    /// Fails when the process list cannot be read.
     fn any_tapped_process_running_output(&self) -> MeetingResult<bool> {
         let processes = list_audio_processes()?;
         Ok(any_matching_process_running_output(
@@ -740,16 +815,21 @@ impl AudioTapSource for CoreAudioProcessTap {
         ))
     }
 
+    /// Queries the live default output device; see [`query_default_output_transport`].
     fn active_output_transport(&self) -> MeetingResult<TransportType> {
         query_default_output_transport()
     }
 
+    /// Tears the tap down in reverse order; see [`TapLifecycleGuard::teardown`].
     fn stop(&mut self) -> MeetingResult<()> {
         self.guard.teardown()
     }
 }
 
 /// Interpolates the exact `mHostTime` of `chunk_start_index` from an observed [`HostTimeAnchor`].
+///
+/// Works on either side of the anchor (saturating). With no anchor yet, returns the current
+/// host time. Fails when the tick conversion overflows.
 fn interpolate_chunk_start_host_time(
     chunk_start_index: u64,
     anchor: Option<HostTimeAnchor>,
@@ -757,7 +837,7 @@ fn interpolate_chunk_start_host_time(
     timebase: HostTimeBase,
 ) -> MeetingResult<u64> {
     let Some(anchor) = anchor else {
-        // SAFETY: Pure lock-free Mach counter read.
+        // SAFETY: `AudioGetCurrentHostTime` takes no arguments and only reads the Mach clock.
         return Ok(unsafe { AudioGetCurrentHostTime() });
     };
     if chunk_start_index >= anchor.sample_index {
@@ -772,6 +852,9 @@ fn interpolate_chunk_start_host_time(
 }
 
 /// Validates that CoreAudio's tap stream format is 32-bit float Linear PCM at a valid sample rate.
+///
+/// The rate must be finite and in 8-192 kHz. Fails with [`MeetingError::CoreAudio`] status `-50`
+/// (`kAudio_ParamError`), since the IOProc reads the buffer as `f32` and would misread anything else.
 fn validate_tap_pcm_format(format: &AudioStreamBasicDescription) -> MeetingResult<()> {
     let is_lpcm = format.mFormatID == kAudioFormatLinearPCM;
     let is_float = (format.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
@@ -790,6 +873,10 @@ fn validate_tap_pcm_format(format: &AudioStreamBasicDescription) -> MeetingResul
 
 /// Pure predicate checking whether any process targeted by `tap_mode` currently reports
 /// `kAudioProcessPropertyIsRunningOutput == 1`.
+///
+/// `self_process_object` never counts. Global mode counts any process not in
+/// `exclude_bundle_ids` (one with no bundle id counts); per-app mode counts only processes whose
+/// bundle id is a target. Bundle ids compare ASCII case-insensitively.
 #[must_use]
 pub fn any_matching_process_running_output(
     processes: &[AudioProcessInfo],
@@ -833,6 +920,9 @@ pub fn any_matching_process_running_output(
 ///   and `processRestoreEnabled`.
 /// - Always configures `privateTap = true`, `muteBehavior = CATapMuteBehavior::Unmuted`,
 ///   and assigns a unique name + UUID.
+///
+/// Per-app mode taps only processes running now. Fails with [`MeetingError::InvalidConfig`] on a
+/// bad `tap_mode`, or [`MeetingError::CoreAudio`] when the process list is needed and unreadable.
 pub fn build_catap_description(
     tap_mode: &TapMode,
     self_process_object: Option<AudioObjectID>,
@@ -893,7 +983,6 @@ pub fn build_catap_description(
                 CATapDescription::initMonoMixdownOfProcesses(CATapDescription::alloc(), &ns_array)
             };
 
-            // macOS 26.0+ native bundle-ID targeting & auto-restore behind runtime selector checks.
             // SAFETY: Guarded by `respondsToSelector:` so macOS 14/15 never sends an unrecognized selector.
             unsafe {
                 if desc.respondsToSelector(sel!(setBundleIDs:)) {
@@ -928,6 +1017,9 @@ pub fn build_catap_description(
 
 /// Translates a POSIX `pid` into its CoreAudio process `AudioObjectID` via
 /// `kAudioHardwarePropertyTranslatePIDToProcessObject`.
+///
+/// Fails with [`MeetingError::CoreAudio`] on a non-zero status or when the PID has no audio
+/// process object.
 pub fn translate_pid_to_process_object(pid: i32) -> MeetingResult<AudioObjectID> {
     let address = AudioObjectPropertyAddress {
         mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
@@ -963,6 +1055,9 @@ pub fn translate_pid_to_process_object(pid: i32) -> MeetingResult<AudioObjectID>
 /// Enumerates CoreAudio audio-client processes (`kAudioHardwarePropertyProcessObjectList`),
 /// reading each process's bundle ID (`kAudioProcessPropertyBundleID`) and active output flag
 /// (`kAudioProcessPropertyIsRunningOutput`).
+///
+/// A process whose bundle id or output flag cannot be read gets `None` / `false`. Fails with
+/// [`MeetingError::CoreAudio`] when the list itself cannot be read.
 pub fn list_audio_processes() -> MeetingResult<Vec<AudioProcessInfo>> {
     let address = AudioObjectPropertyAddress {
         mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -1001,7 +1096,8 @@ pub fn list_audio_processes() -> MeetingResult<Vec<AudioProcessInfo>> {
             operation: "ProcessObjectList null buffer",
             status: -1,
         })?;
-    // SAFETY: `object_ids` has exact capacity `bytes_size` bytes (`count * size_of::<AudioObjectID>()`).
+    // SAFETY: `object_ids` holds exactly `bytes_size` bytes (`count * size_of::<AudioObjectID>()`),
+    // and CoreAudio writes at most `bytes_size`.
     let status = unsafe {
         AudioObjectGetPropertyData(
             kAudioObjectSystemObject as AudioObjectID,
@@ -1039,6 +1135,8 @@ pub fn list_audio_processes() -> MeetingResult<Vec<AudioProcessInfo>> {
 
 /// Queries the active macOS default output device's [`TransportType`] (`kAudioHardwarePropertyDefaultOutputDevice`
 /// + `kAudioDevicePropertyTransportType`).
+///
+/// Fails with [`MeetingError::CoreAudio`] status `-1` when either property cannot be read.
 pub fn query_default_output_transport() -> MeetingResult<TransportType> {
     let output_dev_id = query_u32_property(
         kAudioObjectSystemObject as AudioObjectID,
@@ -1056,6 +1154,9 @@ pub fn query_default_output_transport() -> MeetingResult<TransportType> {
     Ok(TransportType::from_raw(raw_transport))
 }
 
+/// Reads the tap's `kAudioTapPropertyUID`, needed to list it in the aggregate device.
+///
+/// Fails with [`MeetingError::CoreAudio`] status `-1` when it cannot be read or is empty.
 fn query_tap_uid(tap_id: AudioObjectID) -> MeetingResult<String> {
     query_cf_string_property(tap_id, kAudioTapPropertyUID).ok_or(MeetingError::CoreAudio {
         operation: "kAudioTapPropertyUID",
@@ -1063,6 +1164,9 @@ fn query_tap_uid(tap_id: AudioObjectID) -> MeetingResult<String> {
     })
 }
 
+/// Reads the tap's stream format (`kAudioTapPropertyFormat`), unvalidated.
+///
+/// Fails with [`MeetingError::CoreAudio`] on a non-zero status.
 fn query_tap_format(tap_id: AudioObjectID) -> MeetingResult<AudioStreamBasicDescription> {
     let address = AudioObjectPropertyAddress {
         mSelector: kAudioTapPropertyFormat,
@@ -1101,6 +1205,7 @@ fn query_tap_format(tap_id: AudioObjectID) -> MeetingResult<AudioStreamBasicDesc
     Ok(format)
 }
 
+/// Reads a global-scope `UInt32` property of `object_id`; `None` on any non-zero status.
 fn query_u32_property(object_id: AudioObjectID, selector: u32) -> Option<u32> {
     let address = AudioObjectPropertyAddress {
         mSelector: selector,
@@ -1127,6 +1232,9 @@ fn query_u32_property(object_id: AudioObjectID, selector: u32) -> Option<u32> {
     }
 }
 
+/// Reads a global-scope `CFString` property of `object_id` as UTF-8, releasing the CF string.
+///
+/// `None` on a non-zero status, a null or empty string, or a string over 511 UTF-8 bytes.
 fn query_cf_string_property(object_id: AudioObjectID, selector: u32) -> Option<String> {
     let address = AudioObjectPropertyAddress {
         mSelector: selector,
@@ -1174,22 +1282,22 @@ fn query_cf_string_property(object_id: AudioObjectID, selector: u32) -> Option<S
     if owned.is_empty() { None } else { Some(owned) }
 }
 
+/// Converts a CoreAudio C-string key constant to a `CFString` (lossy on invalid UTF-8).
 fn cf_str_from_cstr(cstr: &std::ffi::CStr) -> CFRetained<CFString> {
     CFString::from_str(&cstr.to_string_lossy())
 }
 
-// ============================================================================
-// Page-aligned `mmap` (`MAP_SHARED | MAP_ANON`) SPSC ring for `xpc_shmem` handoff
-// ============================================================================
-
 /// Atomic `(sample_index, host_time)` anchor slot inside [`ShmemRingHeader`].
 #[repr(C)]
 struct ShmemAnchorSlot {
+    /// Ring write position (absolute sample count) of the chunk's first sample.
     sample_index: AtomicU64,
+    /// `mHostTime` of that sample.
     host_time: AtomicU64,
 }
 
 impl ShmemAnchorSlot {
+    /// An all-zero slot, for initializing the header's array in a `const` block.
     const fn zeroed() -> Self {
         Self {
             sample_index: AtomicU64::new(0),
@@ -1201,21 +1309,37 @@ impl ShmemAnchorSlot {
 /// Shared-memory SPSC header residing at byte offset `0` of a page-aligned `mmap` region
 /// passed via `xpc_shmem_create` / `xpc_shmem_map` between `owo-ui` and `owo-core.xpc`.
 #[repr(C, align(64))]
+///
+/// `align(64)` keeps the payload after it 64-byte aligned. Positions are free-running counters
+/// (wrapping); slot index is `pos % capacity`.
 struct ShmemRingHeader {
+    /// [`SHMEM_RING_MAGIC`]; checked on every pop.
     magic: u32,
+    /// [`SHMEM_RING_VERSION`]; checked on every pop.
     version: u32,
+    /// PCM sample rate, for the peer.
     sample_rate_hz: u32,
+    /// Padding, always `0`.
     _reserved: u32,
+    /// Payload length in `f32` samples; the consumer clamps it to its own copy.
     capacity_samples: usize,
+    /// Producer cursor, published with `Release` after the samples are written.
     write_pos: AtomicUsize,
+    /// Consumer cursor, published with `Release` after the samples are read.
     read_pos: AtomicUsize,
+    /// Producer cursor into `anchors`.
     anchor_write_pos: AtomicUsize,
+    /// Consumer cursor into `anchors`.
     anchor_read_pos: AtomicUsize,
+    /// Samples the producer dropped because the ring was full.
     dropped_samples: AtomicU64,
+    /// Host-time anchors, one per pushed chunk.
     anchors: [ShmemAnchorSlot; SHMEM_ANCHOR_SLOTS],
 }
 
-const SHMEM_RING_MAGIC: u32 = 0x4F57_4F53; // "OWOS"
+/// Header magic, ASCII `"OWOS"`: a pop on memory that is not an initialized ring fails.
+const SHMEM_RING_MAGIC: u32 = 0x4F57_4F53;
+/// Header layout version; bump it when [`ShmemRingHeader`] changes.
 const SHMEM_RING_VERSION: u32 = 1;
 
 /// Page-aligned anonymous `mmap` (`MAP_SHARED | MAP_ANON`) SPSC ring buffer designed for
@@ -1225,23 +1349,36 @@ const SHMEM_RING_VERSION: u32 = 1;
 /// `mmap(MAP_SHARED | MAP_ANON)` memory (never `malloc`). Payload slots are volatile-zeroed
 /// via raw pointers on `stop()`, and the entire mapping is volatile-zeroed before `munmap` on `Drop`.
 pub struct ShmemAudioRing {
+    /// Start of the `mmap`ed region: header, then payload.
     base_ptr: NonNull<u8>,
+    /// Mapped length, a whole number of pages; passed to `munmap`.
     mapped_len: usize,
+    /// Payload length in samples. A local copy, so a peer rewriting the header cannot make
+    /// indexing run past the mapping.
     capacity_samples: usize,
+    /// PCM sample rate.
     sample_rate_hz: u32,
+    /// Converts sample offsets to `mHostTime` ticks.
     timebase: HostTimeBase,
+    /// Newest anchor consumed so far, kept so chunks without a fresh anchor still get a time.
     latest_anchor: Option<HostTimeAnchor>,
+    /// Running-output flag the producer side sets via [`Self::running_output_flag`].
     is_running_output: Arc<AtomicBool>,
+    /// Output transport fixed at construction; the ring cannot query the device.
     output_transport: TransportType,
 }
 
-// SAFETY: `ShmemAudioRing` accesses shared memory strictly via SPSC acquire/release atomics
-// and cleans up deterministically via `munmap` on `Drop`.
+// SAFETY: The mapping is owned by this value (not tied to the creating thread), and the shared
+// cursors are atomics with acquire/release ordering, so moving it to another thread is sound.
 unsafe impl Send for ShmemAudioRing {}
 
 impl ShmemAudioRing {
     /// Allocates a page-aligned `MAP_SHARED | MAP_ANON` shared-memory ring holding
     /// `capacity_samples` mono `f32` PCM samples at `sample_rate_hz`.
+    ///
+    /// Fails with [`MeetingError::InvalidConfig`] when `capacity_samples` is outside
+    /// `1..=MAX_SHMEM_RING_SAMPLES` or the rate is `0`, [`MeetingError::ArithmeticOverflow`] on a
+    /// size overflow, or [`MeetingError::SharedMemory`] when `mmap` fails.
     pub fn new(
         capacity_samples: usize,
         sample_rate_hz: u32,
@@ -1267,7 +1404,8 @@ impl ShmemAudioRing {
         let page_size = if raw_page > 0 {
             raw_page as usize
         } else {
-            16_384 // Apple Silicon default 16 KiB VM page
+            // `sysconf` failed: fall back to the Apple Silicon 16 KiB page.
+            16_384
         };
 
         let header_bytes = size_of::<ShmemRingHeader>();
@@ -1288,8 +1426,8 @@ impl ShmemAudioRing {
             },
         )?;
 
-        // SAFETY: Standard anonymous shared-memory `mmap` suitable for `xpc_shmem_create`;
-        // checked immediately against `MAP_FAILED` and null before dereferencing.
+        // SAFETY: An anonymous mapping with a null hint touches no existing memory; the result is
+        // checked against `MAP_FAILED` and null before any use.
         let raw_ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -1312,7 +1450,7 @@ impl ShmemAudioRing {
                 detail: "mmap returned null pointer".to_owned(),
             })?;
 
-        // SAFETY: `base_ptr` is page-aligned (alignment >= 4096 >= align_of::<ShmemRingHeader>())
+        // SAFETY: `base_ptr` is page-aligned (>= 4096 >= `align_of::<ShmemRingHeader>()`), writable,
         // and `mapped_len >= size_of::<ShmemRingHeader>() + payload_bytes`.
         unsafe {
             let header = base_ptr.as_ptr().cast::<ShmemRingHeader>();
@@ -1357,6 +1495,9 @@ impl ShmemAudioRing {
 
     /// Writes mono `f32` samples and their sample-indexed `mHostTime` anchor into the SPSC
     /// shared-memory ring wait-free, returning the number of samples written.
+    ///
+    /// Writes as many as fit and drops the rest, adding them to `dropped_samples`. Must only be
+    /// called from one producer at a time.
     pub fn push_chunk(&self, samples: &[f32], host_time: u64) -> usize {
         if samples.is_empty() {
             return 0;
@@ -1388,7 +1529,7 @@ impl ShmemAudioRing {
             }
         }
 
-        // Enqueue sample-indexed `mHostTime` anchor if anchor ring has free capacity.
+        // A full anchor ring skips this anchor; the consumer interpolates from its last one.
         let aw = header.anchor_write_pos.load(Ordering::Relaxed);
         let ar = header.anchor_read_pos.load(Ordering::Acquire);
         if aw.wrapping_sub(ar) < SHMEM_ANCHOR_SLOTS {
@@ -1407,6 +1548,10 @@ impl ShmemAudioRing {
     }
 
     /// Drains up to `dst.len()` samples from the shared-memory ring, returning `(count, start_host_time)`.
+    ///
+    /// Returns `Ok(None)` when empty. Consumes every anchor that starts inside the chunk and
+    /// interpolates the start time from the newest. Fails with [`MeetingError::SharedMemory`] on
+    /// a bad header magic or version, or when the tick conversion overflows.
     pub fn pop_chunk(&mut self, dst: &mut [f32]) -> MeetingResult<Option<(usize, u64)>> {
         if dst.is_empty() {
             return Ok(None);
@@ -1430,7 +1575,8 @@ impl ShmemAudioRing {
         let payload = self.payload_ptr();
         for (i, out_slot) in dst[..to_read].iter_mut().enumerate() {
             let slot = (read_pos.wrapping_add(i)) % cap;
-            // SAFETY: `slot < self.capacity_samples` and producer released these slots via `write_pos`.
+            // SAFETY: `slot < cap <= self.capacity_samples`, inside the mapping, and the producer
+            // released these slots via `write_pos` (acquired above).
             *out_slot = unsafe { payload.add(slot).read() };
         }
 
@@ -1490,12 +1636,15 @@ impl ShmemAudioRing {
         }
     }
 
+    /// The ring header at the start of the mapping.
     #[inline]
     fn header(&self) -> &ShmemRingHeader {
-        // SAFETY: `base_ptr` is page-aligned and initialized with a valid `ShmemRingHeader`.
+        // SAFETY: `base_ptr` is page-aligned, `new` wrote a valid `ShmemRingHeader` there, and the
+        // mapping lives as long as `self`; every mutable field is atomic, so `&` is enough.
         unsafe { &*self.base_ptr.as_ptr().cast::<ShmemRingHeader>() }
     }
 
+    /// Pointer to payload slot `0`, right after the header.
     #[inline]
     fn payload_ptr(&self) -> *mut f32 {
         // SAFETY: `ShmemRingHeader` is 64-byte aligned (`align(64)`), so `base_ptr + size_of::<ShmemRingHeader>()`
@@ -1514,18 +1663,22 @@ impl AudioTapSource for ShmemAudioRing {
         self.sample_rate_hz
     }
 
+    /// See [`ShmemAudioRing::pop_chunk`].
     fn drain_chunk(&mut self, dst: &mut [f32]) -> MeetingResult<Option<(usize, u64)>> {
         self.pop_chunk(dst)
     }
 
+    /// Returns the flag the producer side last set; never fails.
     fn any_tapped_process_running_output(&self) -> MeetingResult<bool> {
         Ok(self.is_running_output.load(Ordering::Acquire))
     }
 
+    /// Returns the transport given at construction; never fails.
     fn active_output_transport(&self) -> MeetingResult<TransportType> {
         Ok(self.output_transport)
     }
 
+    /// Zeroes the payload and resets the cursors; the mapping stays until drop. Never fails.
     fn stop(&mut self) -> MeetingResult<()> {
         self.wipe_payload();
         Ok(())
@@ -1533,9 +1686,10 @@ impl AudioTapSource for ShmemAudioRing {
 }
 
 impl Drop for ShmemAudioRing {
+    /// Zeroes payload and header, then `munmap`s; a `munmap` failure is ignored.
     fn drop(&mut self) {
         self.wipe_payload();
-        // Zero header bytes via raw pointer right before `munmap` once peer teardown is complete.
+        // The header too: a peer that still maps the region keeps the pages after our `munmap`.
         let base = self.base_ptr.as_ptr();
         for offset in 0..size_of::<ShmemRingHeader>() {
             // SAFETY: `offset < size_of::<ShmemRingHeader>() <= self.mapped_len`.
@@ -1550,10 +1704,6 @@ impl Drop for ShmemAudioRing {
         }
     }
 }
-
-// ============================================================================
-// Headless deterministic fixtures for CI testing without audio hardware
-// ============================================================================
 
 /// Scripted PCM chunk carrying mono `f32` samples, `mHostTime` anchor, and optional output state.
 #[derive(Clone)]
@@ -1587,6 +1737,10 @@ impl FixtureAudioChunk {
 
 /// Shared drain logic for [`FixtureTapSource`] and [`FixtureMicSource`], advancing `host_time`
 /// cleanly whenever a chunk is split across multiple `dst` reads.
+///
+/// Returns one chunk (or the part that fits) per call, `Ok(None)` once empty. A chunk's
+/// `is_running_output` override is applied to `running_output` when it is drained. Fails when
+/// the tick conversion overflows.
 fn drain_fixture_chunks(
     chunks: &mut VecDeque<FixtureAudioChunk>,
     dst: &mut [f32],
@@ -1618,11 +1772,17 @@ fn drain_fixture_chunks(
 
 /// Deterministic headless [`AudioTapSource`] for CI tests without CoreAudio hardware.
 pub struct FixtureTapSource {
+    /// Reported sample rate; also used to advance split-chunk host times.
     sample_rate_hz: u32,
+    /// Fixed 24 MHz Apple Silicon timebase, so tests are deterministic.
     timebase: HostTimeBase,
+    /// Scripted chunks still to drain.
     chunks: VecDeque<FixtureAudioChunk>,
+    /// Current running-output state; chunks may override it as they drain.
     running_output: bool,
+    /// Fixed output transport.
     output_transport: TransportType,
+    /// Set by `stop`.
     stopped: bool,
 }
 
@@ -1663,6 +1823,7 @@ impl AudioTapSource for FixtureTapSource {
         self.sample_rate_hz
     }
 
+    /// Drains the next scripted chunk (split to fit `dst`), applying its running-output override.
     fn drain_chunk(&mut self, dst: &mut [f32]) -> MeetingResult<Option<(usize, u64)>> {
         drain_fixture_chunks(
             &mut self.chunks,
@@ -1673,14 +1834,17 @@ impl AudioTapSource for FixtureTapSource {
         )
     }
 
+    /// Returns the current scripted running-output state; never fails.
     fn any_tapped_process_running_output(&self) -> MeetingResult<bool> {
         Ok(self.running_output)
     }
 
+    /// Returns the fixed transport; never fails.
     fn active_output_transport(&self) -> MeetingResult<TransportType> {
         Ok(self.output_transport)
     }
 
+    /// Marks stopped and discards undrained chunks; never fails.
     fn stop(&mut self) -> MeetingResult<()> {
         self.stopped = true;
         self.chunks.clear();
@@ -1690,9 +1854,13 @@ impl AudioTapSource for FixtureTapSource {
 
 /// Deterministic headless [`MicAudioSource`] for `Ch0 (Me)` CI tests without mic hardware.
 pub struct FixtureMicSource {
+    /// Reported sample rate; also used to advance split-chunk host times.
     sample_rate_hz: u32,
+    /// Fixed 24 MHz Apple Silicon timebase, so tests are deterministic.
     timebase: HostTimeBase,
+    /// Scripted chunks still to drain.
     chunks: VecDeque<FixtureAudioChunk>,
+    /// Set by `stop`.
     stopped: bool,
 }
 
@@ -1720,6 +1888,7 @@ impl MicAudioSource for FixtureMicSource {
         self.sample_rate_hz
     }
 
+    /// Drains the next scripted chunk (split to fit `dst`); running-output overrides are ignored.
     fn drain_chunk(&mut self, dst: &mut [f32]) -> MeetingResult<Option<(usize, u64)>> {
         drain_fixture_chunks(
             &mut self.chunks,
@@ -1730,6 +1899,7 @@ impl MicAudioSource for FixtureMicSource {
         )
     }
 
+    /// Marks stopped and discards undrained chunks; never fails.
     fn stop(&mut self) -> MeetingResult<()> {
         self.stopped = true;
         self.chunks.clear();
@@ -1743,13 +1913,17 @@ mod tests {
 
     use super::*;
 
+    /// [`TapTeardownOps`] fake that logs each step it is asked to run.
     #[derive(Clone, Default)]
     struct RecordingTapOps {
+        /// Steps run so far, in order; shared so the test can read it after the guard drops.
         steps: Arc<Mutex<Vec<TapTeardownStep>>>,
+        /// Step that returns an error after logging; only `StopDevice` is honoured.
         fail_on: Option<TapTeardownStep>,
     }
 
     impl TapTeardownOps for RecordingTapOps {
+        /// Logs `StopDevice`; fails if `fail_on` names it.
         fn stop_device(&mut self, _dev: AudioObjectID) -> MeetingResult<()> {
             if let Ok(mut log) = self.steps.lock() {
                 log.push(TapTeardownStep::StopDevice);
@@ -1763,6 +1937,7 @@ mod tests {
             Ok(())
         }
 
+        /// Logs `DestroyIoProc`; never fails.
         fn destroy_io_proc(&mut self, _dev: AudioObjectID) -> MeetingResult<()> {
             if let Ok(mut log) = self.steps.lock() {
                 log.push(TapTeardownStep::DestroyIoProc);
@@ -1770,6 +1945,7 @@ mod tests {
             Ok(())
         }
 
+        /// Logs `DestroyAggregateDevice`; never fails.
         fn destroy_aggregate_device(&mut self, _dev: AudioObjectID) -> MeetingResult<()> {
             if let Ok(mut log) = self.steps.lock() {
                 log.push(TapTeardownStep::DestroyAggregateDevice);
@@ -1777,6 +1953,7 @@ mod tests {
             Ok(())
         }
 
+        /// Logs `DestroyProcessTap`; never fails.
         fn destroy_process_tap(&mut self, _tap: AudioObjectID) -> MeetingResult<()> {
             if let Ok(mut log) = self.steps.lock() {
                 log.push(TapTeardownStep::DestroyProcessTap);
@@ -1886,7 +2063,7 @@ mod tests {
     fn catap_description_configures_mono_private_unmuted_global_exclude_self() -> MeetingResult<()>
     {
         let desc = build_catap_description(&TapMode::default(), Some(42))?;
-        // SAFETY: Reading standard macOS 14.2+ `CATapDescription` getters on our retained object.
+        // SAFETY: `desc` is a live retained `CATapDescription`; these getters exist on macOS 14.2+.
         unsafe {
             assert!(desc.isMono());
             assert!(desc.isPrivate());
@@ -1944,7 +2121,7 @@ mod tests {
         assert_eq!(out2, chunk2);
         assert_eq!(ring.dropped_samples(), 0);
 
-        // `stop()` wipes payload without corrupting header magic/version, so draining returns None cleanly.
+        // `None`, not an error: `stop` must leave the header magic and version intact.
         ring.stop()?;
         assert_eq!(ring.drain_chunk(&mut out1)?, None);
         Ok(())

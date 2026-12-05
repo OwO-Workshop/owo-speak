@@ -31,6 +31,8 @@ use crate::hotkey::{
 use crate::security::parse_apple_fn_usage_type;
 
 /// Capacity of the wait-free SPSC ring buffer between the `CGEventTap` callback and consumer.
+///
+/// Also used for each Carbon hotkey ring. Events past it are dropped and counted, never blocked on.
 pub const EVENT_TAP_RING_CAPACITY: usize = 1024;
 /// macOS preference domain holding `AppleFnUsageType`.
 const HITOOLBOX_DOMAIN: &str = "com.apple.HIToolbox";
@@ -48,13 +50,20 @@ pub struct EventTapStats {
     pub dropped_events: u64,
 }
 
+/// Atomic backing store for [`EventTapStats`], shared by the tap callback and the handle.
+///
+/// `Relaxed` throughout: each counter stands alone and no other memory is published through it.
 struct SharedCounters {
+    /// See [`EventTapStats::timeout_recoveries`].
     timeout_recoveries: AtomicU64,
+    /// See [`EventTapStats::user_input_recoveries`].
     user_input_recoveries: AtomicU64,
+    /// See [`EventTapStats::dropped_events`].
     dropped_events: AtomicU64,
 }
 
 impl SharedCounters {
+    /// All counters at zero.
     fn new() -> Self {
         Self {
             timeout_recoveries: AtomicU64::new(0),
@@ -63,6 +72,7 @@ impl SharedCounters {
         }
     }
 
+    /// Reads each counter once; the three values are not one atomic snapshot.
     fn snapshot(&self) -> EventTapStats {
         EventTapStats {
             timeout_recoveries: self.timeout_recoveries.load(Ordering::Relaxed),
@@ -75,11 +85,18 @@ impl SharedCounters {
 /// Callback state owned by the dedicated `CFRunLoop` thread and accessed exclusively from
 /// the single-threaded `CGEventTap` callback while the run loop executes.
 struct TapCallbackContext {
+    /// Producer half of the event ring; the handle owns the consumer.
     producer: Producer<RawTapEvent>,
+    /// Borrowed tap port the callback re-enables after a disable event; null before the tap
+    /// exists and after teardown.
     tap_port: AtomicPtr<CFMachPort>,
+    /// Recovery and drop counters shared with the handle.
     counters: Arc<SharedCounters>,
+    /// Whether `Cmd+O` is the trigger and so is observed and swallowed.
     capture_cmd_o: bool,
+    /// A `Cmd+O` key-down was swallowed, so its matching key-up must be swallowed too.
     swallowing_cmd_o: bool,
+    /// Last `FlagsChanged` had `Fn` down; turns other key-downs into `OtherKeyPressed`.
     fn_held: bool,
 }
 
@@ -99,17 +116,27 @@ struct SendMachPort(CFRetained<CFMachPort>);
 // are thread-safe read-only operations on an owned retained `CFMachPortRef`.
 unsafe impl Send for SendMachPort {}
 
+/// What the tap thread sends back once its tap is live.
 struct TapStartHandles {
+    /// The tap thread's run loop, for [`EventTapHandle::stop`].
     run_loop: SendRunLoop,
+    /// The tap's port, for [`EventTapHandle::is_healthy`].
     tap_port: SendMachPort,
 }
 
 /// Handle to a running dedicated-thread `CGEventTap` and its wait-free event consumer.
+///
+/// Dropping it stops the run loop and joins the thread.
 pub struct EventTapHandle {
+    /// Consumer half of the event ring the callback fills.
     consumer: Consumer<RawTapEvent>,
+    /// Counters the callback bumps; read by [`Self::stats`].
     counters: Arc<SharedCounters>,
+    /// Tap thread's run loop; `None` once stopped.
     run_loop: Option<SendRunLoop>,
+    /// Retained tap port for health probes; `None` once stopped.
     tap_port: Option<SendMachPort>,
+    /// Tap thread; `None` once joined.
     join: Option<JoinHandle<()>>,
 }
 
@@ -126,6 +153,11 @@ impl EventTapHandle {
     /// Starts a `CGEventTap` (`kCGEventTapOptionDefault` — Accessibility TCC only) configured for
     /// `trigger`. When `trigger` is [`TriggerKey::CommandO`], `Cmd+O` key events are intercepted
     /// and swallowed so focused apps do not open file dialogs.
+    ///
+    /// Blocks until the tap thread reports in. Fails with [`MacOsError::Accessibility`]
+    /// (`NotTrusted` or `TapUnavailable`) when the tap cannot be created,
+    /// [`MacOsError::PlatformApi`] when its run loop source or run loop is missing, and
+    /// [`MacOsError::Worker`] when the thread cannot spawn or dies before reporting.
     pub fn start_for_trigger(trigger: TriggerKey) -> MacOsResult<Self> {
         let (producer, consumer) = RingBuffer::<RawTapEvent>::new(EVENT_TAP_RING_CAPACITY);
         let counters = Arc::new(SharedCounters::new());
@@ -200,6 +232,9 @@ impl EventTapHandle {
     }
 
     /// Stops the dedicated `CFRunLoop` thread cleanly and joins it.
+    ///
+    /// Idempotent. A thread panic is logged to stderr, not raised. Afterwards
+    /// [`Self::is_healthy`] is `false`; events already in the ring can still be read.
     pub fn stop(&mut self) {
         if let Some(run_loop) = self.run_loop.take() {
             run_loop.0.stop();
@@ -214,6 +249,7 @@ impl EventTapHandle {
 }
 
 impl Drop for EventTapHandle {
+    /// Calls [`EventTapHandle::stop`].
     fn drop(&mut self) {
         self.stop();
     }
@@ -231,9 +267,11 @@ pub fn accessibility_status() -> AccessibilityStatus {
 
 /// Checks Accessibility TCC trust and asks macOS to present the native Accessibility permission
 /// prompt pointing directly to `OwO Speak` when trust is not yet granted.
+///
+/// Returns at once with the current status; it never waits for the user to answer the prompt.
 pub fn request_accessibility_trust_prompt() -> AccessibilityStatus {
-    // SAFETY: `kAXTrustedCheckOptionPrompt` is a static CoreFoundation string constant exported
-    // by `ApplicationServices.framework`, and `CFBoolean::new(true)` is a valid static boolean.
+    // SAFETY: `kAXTrustedCheckOptionPrompt` is an immutable CoreFoundation string constant
+    // exported by `ApplicationServices.framework`, initialised before `main`.
     let key = unsafe { kAXTrustedCheckOptionPrompt };
     let val = CFBoolean::new(true);
     let opts = CFDictionary::from_slices(&[key], &[val]);
@@ -249,6 +287,8 @@ pub fn request_accessibility_trust_prompt() -> AccessibilityStatus {
 /// Reads `com.apple.HIToolbox` → `AppleFnUsageType` via `CFPreferencesCopyAppValue` without
 /// ever mutating user preferences, synchronizing the read cache first so live System Settings
 /// changes take effect without restarting.
+///
+/// A missing or non-numeric value is passed to `parse_apple_fn_usage_type` as `None`.
 pub fn read_apple_fn_usage_type() -> FnConflictStatus {
     let key = CFString::from_static_str(APPLE_FN_USAGE_TYPE_KEY);
     let domain = CFString::from_static_str(HITOOLBOX_DOMAIN);
@@ -266,6 +306,8 @@ pub fn check_fn_conflict(trigger: TriggerKey) -> FnConflictStatus {
     }
 }
 
+/// The pure rule behind [`EventTapHandle::is_healthy`]: every probe must pass and trust must
+/// be [`AccessibilityStatus::Trusted`].
 fn is_tap_healthy_from_probes(
     thread_alive: bool,
     port_valid: bool,
@@ -275,6 +317,12 @@ fn is_tap_healthy_from_probes(
     thread_alive && port_valid && tap_enabled && ax_status == AccessibilityStatus::Trusted
 }
 
+/// Body of the `"owo-macos-event-tap"` thread: creates the tap, reports to `ready_tx`, and runs
+/// the run loop until [`EventTapHandle::stop`].
+///
+/// Sends exactly one message: the handles, or the startup error (and returns). If the spawner
+/// is gone when the handles are sent, the tap is torn down without running. After the run loop
+/// exits the tap is disabled and invalidated before `ctx_box` is freed.
 fn run_event_tap_thread(
     producer: Producer<RawTapEvent>,
     counters: Arc<SharedCounters>,
@@ -379,6 +427,11 @@ fn run_event_tap_thread(
 }
 
 /// Non-blocking `CGEventTap` callback: zero heap allocations, zero locks, zero UI/audio/AX calls.
+///
+/// On a disable event it re-enables the tap, resets the swallow and `Fn` state, and pushes
+/// `TapDisabledBy*`. Otherwise it pushes only `FlagsChanged`, Escape, the `Cmd+O` trigger and a
+/// keycode-less `OtherKeyPressed` while `Fn` is held. Returns null to swallow a `Cmd+O`
+/// key-down/up pair, else the event unchanged. A full ring drops the event and counts it.
 unsafe extern "C-unwind" fn tap_callback(
     _proxy: CGEventTapProxy,
     event_type: CGEventType,
@@ -401,7 +454,8 @@ unsafe extern "C-unwind" fn tap_callback(
         ctx.fn_held = false;
         let tap_ptr = ctx.tap_port.load(Ordering::Acquire);
         if !tap_ptr.is_null() {
-            // SAFETY: `tap_ptr` points to the live `CFRetained<CFMachPort>` on the run-loop thread.
+            // SAFETY: `tap_ptr` is the port `run_event_tap_thread` still retains as `tap`; it is
+            // nulled before that thread releases it, and both run on this one thread.
             let tap_ref = unsafe { &*tap_ptr };
             CGEvent::tap_enable(tap_ref, true);
         }
@@ -499,6 +553,8 @@ unsafe extern "C-unwind" fn tap_callback(
     }
 }
 
+/// Monotonic uptime in nanoseconds (`CLOCK_UPTIME_RAW`), for events that carry no `CGEvent`
+/// timestamp of their own (tap-disable notices and Carbon hotkeys).
 fn monotonic_uptime_ns() -> u64 {
     unsafe extern "C" {
         fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
@@ -522,29 +578,38 @@ const K_CARBON_SHIFT_KEY: u32 = 1 << 9;
 const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
 /// Carbon HIToolbox `typeEventHotKeyID` (`'hkid'`).
 const K_TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
-/// Carbon HIToolbox `eventNotHandledErr` (`-9874`) so multiple Carbon hotkey handlers chain cleanly.
+/// Carbon HIToolbox `eventNotHandledErr` (`-9874`), returned for events that are not ours so
+/// other Carbon hotkey handlers still see them.
 const ERR_EVENT_NOT_HANDLED: i32 = -9874;
-/// FourCC signature identifying OwO Speak Carbon hotkeys (`'owos'`).
+/// FourCC signature identifying OwO Speak Carbon hotkeys (`'owos'`); the handler ignores any
+/// other signature.
 const OWO_HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"owos");
 /// Hotkey ID for global `Cmd+O` dictation trigger.
 const OWO_HOTKEY_ID_DICTATION: u32 = 1;
 /// Hotkey ID for opt-in global `Cmd+Shift+B` "Flag Last Dictation" feedback trigger.
 const OWO_HOTKEY_ID_FLAG_FEEDBACK: u32 = 2;
 
+/// Carbon `EventTypeSpec`: one event class/kind pair a handler subscribes to.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct EventTypeSpec {
+    /// FourCC event class, e.g. [`K_EVENT_CLASS_KEYBOARD`].
     event_class: u32,
+    /// Event kind within the class, e.g. [`K_EVENT_HOT_KEY_PRESSED`].
     event_kind: u32,
 }
 
+/// Carbon `EventHotKeyID`: identifies a registered hotkey in its press/release events.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct EventHotKeyID {
+    /// Owner FourCC; ours is [`OWO_HOTKEY_SIGNATURE`].
     signature: u32,
+    /// Hotkey id under that signature, e.g. [`OWO_HOTKEY_ID_DICTATION`].
     id: u32,
 }
 
+/// Carbon `EventHandlerUPP`: returns `0` when handled or [`ERR_EVENT_NOT_HANDLED`] to pass on.
 type EventHandlerUPP = unsafe extern "C-unwind" fn(
     next_handler: *mut c_void,
     event: *mut c_void,
@@ -584,13 +649,22 @@ unsafe extern "C" {
     fn UnregisterEventHotKey(hot_key_ref: *mut c_void) -> i32;
 }
 
+/// Per-hotkey state the Carbon handler reads through `user_data`.
 struct CarbonHotKeyContext {
+    /// Producer half of the hotkey's event ring.
     producer: Producer<RawTapEvent>,
+    /// Keycode reported in pushed events, as if a `CGEventTap` had seen it.
     keycode: u16,
+    /// Modifier flags reported in pushed events.
     flags: ModifierFlags,
+    /// Hotkey id this handler answers to; events for other ids are passed on.
     expected_hotkey_id: u32,
 }
 
+/// Carbon handler for one registered hotkey: pushes `KeyDown` on press and `KeyUp` on release.
+///
+/// Returns [`ERR_EVENT_NOT_HANDLED`] for null pointers, an unreadable id, or another hotkey's
+/// event, so other handlers see it; else `0`. A full ring drops the event and logs to stderr.
 unsafe extern "C-unwind" fn carbon_hotkey_handler(
     _next_handler: *mut c_void,
     event: *mut c_void,
@@ -655,15 +729,25 @@ unsafe extern "C-unwind" fn carbon_hotkey_handler(
 ///
 /// Works across all apps without Accessibility or Input Monitoring TCC, survives ad-hoc
 /// rebuilds cleanly, and automatically swallows the hotkey so focused apps never open dialogs.
+///
+/// Holds raw Carbon refs, so it is neither `Send` nor `Sync` and stays on the main thread.
+/// Dropping it unregisters the hotkey.
 pub struct CarbonHotKeyHandle {
+    /// Consumer half of the hotkey's event ring.
     consumer: Consumer<RawTapEvent>,
+    /// `EventHotKeyRef` from `RegisterEventHotKey`; null once stopped.
     hotkey_ref: *mut c_void,
+    /// `EventHandlerRef` from `InstallEventHandler`; null once stopped.
     handler_ref: *mut c_void,
+    /// Leaked box the handler reads; reclaimed by [`Self::stop`] after both refs are gone.
     ctx_ptr: *mut CarbonHotKeyContext,
 }
 
 impl CarbonHotKeyHandle {
     /// Registers global `Cmd+O` (`kEventHotKeyPressed` + `kEventHotKeyReleased`) on the main thread.
+    ///
+    /// Fails with [`MacOsError::PlatformApi`] when the Carbon handler or hotkey cannot be
+    /// registered.
     pub fn register_cmd_o(mtm: MainThreadMarker) -> MacOsResult<Self> {
         Self::register_chord(
             mtm,
@@ -676,6 +760,9 @@ impl CarbonHotKeyHandle {
 
     /// Registers opt-in global `Cmd+Shift+B` ("Flag Last Dictation") on the main thread with zero
     /// additional TCC permissions. Callers must only invoke this when `feedback.enabled == true`.
+    ///
+    /// Fails with [`MacOsError::PlatformApi`] when the Carbon handler or hotkey cannot be
+    /// registered.
     pub fn register_flag_feedback(mtm: MainThreadMarker) -> MacOsResult<Self> {
         Self::register_chord(
             mtm,
@@ -686,6 +773,12 @@ impl CarbonHotKeyHandle {
         )
     }
 
+    /// Installs a press/release handler on the application target and registers `keycode` with
+    /// `carbon_modifiers` under hotkey `id`; pushed events carry `keycode` and `flags`.
+    ///
+    /// Fails with [`MacOsError::PlatformApi`] when the event target is null or
+    /// `InstallEventHandler`/`RegisterEventHotKey` return non-zero; anything installed so far is
+    /// removed and the context freed first.
     fn register_chord(
         _mtm: MainThreadMarker,
         keycode: u16,
@@ -715,9 +808,7 @@ impl CarbonHotKeyHandle {
         let mut handler_ref: *mut c_void = ptr::null_mut();
         let mut hotkey_ref: *mut c_void = ptr::null_mut();
 
-        // SAFETY: Called on the macOS main thread (`MainThreadMarker`); `specs` is valid for
-        // `specs.len()` elements; `ctx_ptr` remains valid until `stop()` / `Drop` calls
-        // `RemoveEventHandler` and `UnregisterEventHotKey` before reclaiming the box.
+        // SAFETY: Called on the macOS main thread (`MainThreadMarker`); takes no arguments.
         let target = unsafe { GetApplicationEventTarget() };
         if target.is_null() {
             // SAFETY: `ctx_ptr` was just created with `Box::into_raw` and never registered.
@@ -728,7 +819,8 @@ impl CarbonHotKeyHandle {
             });
         }
 
-        // SAFETY: `target`, `specs`, `ctx_ptr`, and `&mut handler_ref` are valid main-thread pointers.
+        // SAFETY: `target`, `specs`, `ctx_ptr`, and `&mut handler_ref` are valid main-thread
+        // pointers; `ctx_ptr` stays valid until `stop` removes this handler and then frees it.
         let install_status = unsafe {
             InstallEventHandler(
                 target,
@@ -764,7 +856,8 @@ impl CarbonHotKeyHandle {
             )
         };
         if reg_status != 0 {
-            // SAFETY: Unregister the installed handler before freeing `ctx_ptr`.
+            // SAFETY: `handler_ref` came from the successful `InstallEventHandler` above; removing
+            // it first means HIToolbox holds no reference to `ctx_ptr` when it is freed.
             unsafe {
                 if !handler_ref.is_null() {
                     let _ = RemoveEventHandler(handler_ref);
@@ -791,6 +884,9 @@ impl CarbonHotKeyHandle {
     }
 
     /// Unregisters the Carbon hotkey and removes its handler cleanly.
+    ///
+    /// Idempotent; Carbon's status codes are ignored. Events already in the ring can still be
+    /// read.
     pub fn stop(&mut self) {
         // SAFETY: Unregistering the hotkey and removing the event handler guarantees HIToolbox
         // will never invoke `carbon_hotkey_handler` again before `ctx_ptr` is reclaimed.
@@ -812,6 +908,7 @@ impl CarbonHotKeyHandle {
 }
 
 impl Drop for CarbonHotKeyHandle {
+    /// Calls [`CarbonHotKeyHandle::stop`].
     fn drop(&mut self) {
         self.stop();
     }

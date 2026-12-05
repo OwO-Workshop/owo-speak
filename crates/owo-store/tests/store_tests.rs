@@ -16,14 +16,18 @@ use owo_store::{
     default_transcript_store_dir, default_vocab_config_dir, validate_transcript_id,
 };
 
+/// Per-process counter that keeps every [`TestDir`] path unique across parallel tests.
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Fresh isolated test directory under Cargo's target tmpdir (never `/tmp`).
 struct TestDir {
+    /// The `0700` directory; removed on drop.
     path: PathBuf,
 }
 
 impl TestDir {
+    /// Creates a fresh `0700` directory `owo-st-<label>-<pid>-<n>` under `CARGO_TARGET_TMPDIR`,
+    /// replacing any leftover from an earlier run. Fails with the underlying I/O error.
     fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         fs::create_dir_all(&base)?;
@@ -64,6 +68,9 @@ impl Drop for TestDir {
     }
 }
 
+/// Builds meeting transcript `id` in a Zoom context, titled `title`, with three segments:
+/// `me_text` (Me at 1.2 s), `others_text` (Others at 5.0 s), and a fixed Speaker 2 line at
+/// 65.4 s. Fails if `StoredTranscript::new` rejects the record.
 fn sample_meeting_transcript(
     id: &str,
     created_ms: u64,
@@ -115,6 +122,7 @@ fn sample_meeting_transcript(
     )
 }
 
+/// Whether `needle` occurs in `haystack`; an empty `needle` never matches.
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
@@ -139,11 +147,9 @@ fn zero_plaintext_on_disk_and_permissions_enforced() -> Result<(), Box<dyn std::
     )?;
     store.save(&t1)?;
 
-    // Store directory must be 0700.
     let dir_mode = fs::symlink_metadata(store.root_dir())?.permissions().mode() & 0o777;
     assert_eq!(dir_mode, PRIVATE_DIR_MODE);
 
-    // Inspect EVERY entry inside the store directory.
     let mut filenames = Vec::new();
     for entry in fs::read_dir(store.root_dir())? {
         let entry = entry?;
@@ -175,7 +181,6 @@ fn zero_plaintext_on_disk_and_permissions_enforced() -> Result<(), Box<dyn std::
         "store must contain ONLY encrypted .owot and index.enc files (no .md or index.json)"
     );
 
-    // Round-trip load restores exact transcript and Debug output redacts sensitive text.
     let loaded = store.load("meeting-2026-01")?;
     assert_eq!(loaded, Some(t1.clone()));
     let debug_str = format!("{loaded:?}");
@@ -193,7 +198,6 @@ fn save_update_list_pagination_and_delete_round_trip() -> Result<(), Box<dyn std
     let store_dir = fixture.path().join("transcripts");
     let store = TranscriptStore::open(&store_dir, InMemoryKeyProvider::new())?;
 
-    // Fresh empty store returns 0 transcripts without creating index.enc or failing.
     assert_eq!(store.transcript_count()?, 0);
     let empty_page = store.list(0, 10)?;
     assert_eq!(empty_page.total, 0);
@@ -208,7 +212,7 @@ fn save_update_list_pagination_and_delete_round_trip() -> Result<(), Box<dyn std
     store.save(&t3)?;
 
     assert_eq!(store.transcript_count()?, 3);
-    // Ordered newest updated_at_unix_ms first: rec-b (3000), rec-c (2500), rec-a (1000).
+    // Sorted by `updated_at`, not `created_at`: rec-b (3000), rec-c (2500), rec-a (1000).
     let page1 = store.list(0, 2)?;
     assert_eq!(page1.total, 3);
     assert_eq!(page1.offset, 0);
@@ -221,7 +225,6 @@ fn save_update_list_pagination_and_delete_round_trip() -> Result<(), Box<dyn std
     assert_eq!(page2.transcripts.len(), 1);
     assert_eq!(page2.transcripts[0].id, "rec-a");
 
-    // Update rec-a to newest timestamp and verify re-ordering.
     let t1_updated = sample_meeting_transcript("rec-a", 1000, 9000, "Alpha v2", "u1", "u2")?;
     store.save(&t1_updated)?;
     let all = store.list(0, 10)?;
@@ -229,14 +232,12 @@ fn save_update_list_pagination_and_delete_round_trip() -> Result<(), Box<dyn std
     assert_eq!(all.transcripts[0].id, "rec-a");
     assert_eq!(all.transcripts[0].title.as_deref(), Some("Alpha v2"));
 
-    // Delete rec-c and verify removal from both disk and index.
     assert!(store.delete("rec-c")?);
     assert!(!store.delete("rec-c")?);
     assert_eq!(store.transcript_count()?, 2);
     assert_eq!(store.load("rec-c")?, None);
     assert!(!store.root_dir().join("rec-c.owot").exists());
 
-    // Invalid pagination bounds fail closed.
     assert!(matches!(
         store.list(0, 0),
         Err(StoreError::InvalidPagination { .. })
@@ -266,7 +267,6 @@ fn tamper_truncation_wrong_key_and_aad_swap_fail_closed() -> Result<(), Box<dyn 
     let orig_a = fs::read(&path_a)?;
     let orig_b = fs::read(&path_b)?;
 
-    // 1. AAD swap: copy alpha-id.owot bytes onto beta-id.owot -> must fail decryption.
     fs::write(&path_b, &orig_a)?;
     fs::set_permissions(&path_b, Permissions::from_mode(PRIVATE_FILE_MODE))?;
     assert!(matches!(
@@ -276,7 +276,6 @@ fn tamper_truncation_wrong_key_and_aad_swap_fail_closed() -> Result<(), Box<dyn 
     fs::write(&path_b, &orig_b)?;
     fs::set_permissions(&path_b, Permissions::from_mode(PRIVATE_FILE_MODE))?;
 
-    // 2. Flip a ciphertext byte in alpha-id.owot -> must fail decryption.
     let mut flipped_ct = orig_a.clone();
     flipped_ct[20] ^= 0x01;
     fs::write(&path_a, &flipped_ct)?;
@@ -286,7 +285,6 @@ fn tamper_truncation_wrong_key_and_aad_swap_fail_closed() -> Result<(), Box<dyn 
         Err(StoreError::Core(OwoError::DecryptionFailed))
     ));
 
-    // 3. Flip the final Poly1305 tag byte -> must fail decryption.
     let mut flipped_tag = orig_a.clone();
     if let Some(last) = flipped_tag.last_mut() {
         *last ^= 0x80;
@@ -298,7 +296,6 @@ fn tamper_truncation_wrong_key_and_aad_swap_fail_closed() -> Result<(), Box<dyn 
         Err(StoreError::Core(OwoError::DecryptionFailed))
     ));
 
-    // 4. Truncate below minimum envelope length -> InvalidEnvelope.
     fs::write(&path_a, &orig_a[..10])?;
     fs::set_permissions(&path_a, Permissions::from_mode(PRIVATE_FILE_MODE))?;
     assert!(matches!(
@@ -306,11 +303,9 @@ fn tamper_truncation_wrong_key_and_aad_swap_fail_closed() -> Result<(), Box<dyn 
         Err(StoreError::Core(OwoError::InvalidEnvelope { .. }))
     ));
 
-    // Restore alpha-id.owot before testing wrong key & missing key.
     fs::write(&path_a, &orig_a)?;
     fs::set_permissions(&path_a, Permissions::from_mode(PRIVATE_FILE_MODE))?;
 
-    // 5. Missing key provider when ciphertext exists on disk -> MissingMasterKey.
     let empty_kp = InMemoryKeyProvider::new();
     let store_missing_key = TranscriptStore::open(&store_dir, empty_kp)?;
     assert!(matches!(
@@ -322,7 +317,6 @@ fn tamper_truncation_wrong_key_and_aad_swap_fail_closed() -> Result<(), Box<dyn 
         Err(StoreError::MissingMasterKey)
     ));
 
-    // 6. Wrong key -> DecryptionFailed.
     let wrong_kp = InMemoryKeyProvider::new();
     let _ = wrong_kp.get_or_create_key()?;
     let store_wrong_key = TranscriptStore::open(&store_dir, wrong_kp)?;
@@ -335,7 +329,6 @@ fn tamper_truncation_wrong_key_and_aad_swap_fail_closed() -> Result<(), Box<dyn 
         Err(StoreError::Core(OwoError::DecryptionFailed))
     ));
 
-    // 7. Tampered index.enc -> DecryptionFailed.
     let index_path = store.root_dir().join(INDEX_FILENAME);
     let mut index_bytes = fs::read(&index_path)?;
     if let Some(last) = index_bytes.last_mut() {
@@ -369,7 +362,6 @@ fn explicit_export_markdown_writes_0600_and_formats_speakers()
     )?;
     store.save(&transcript)?;
 
-    // Before explicit export, export_dir does not even exist and store has zero .md files.
     assert!(!export_dir.exists());
     for entry in fs::read_dir(store.root_dir())? {
         let name = entry?.file_name().to_string_lossy().into_owned();
@@ -390,7 +382,6 @@ fn explicit_export_markdown_writes_0600_and_formats_speakers()
     assert!(md.contains("[00:05.0] Others: Sounds good, encryption looks solid."));
     assert!(md.contains("[01:05.4] Speaker 2: Confirmed next milestone."));
 
-    // Missing transcript fails with TranscriptNotFound without creating destination dir.
     let nonexistent_dest = fixture.path().join("should-not-be-created");
     assert!(matches!(
         store.export_markdown("missing-id", &nonexistent_dest, "out.md"),
@@ -398,7 +389,6 @@ fn explicit_export_markdown_writes_0600_and_formats_speakers()
     ));
     assert!(!nonexistent_dest.exists());
 
-    // Traversal filename and /tmp destination fail closed.
     assert!(matches!(
         store.export_markdown("standup-01", &export_dir, "../escape.md"),
         Err(StoreError::Core(OwoError::UnsafePath { .. }))
@@ -416,7 +406,6 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = TestDir::new("sec")?;
 
-    // Traversal, separators, control chars, leading dot, and reserved index IDs.
     for bad_id in [
         "",
         "..",
@@ -439,7 +428,6 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
         );
     }
 
-    // /tmp and /private/tmp store dirs rejected.
     assert!(matches!(
         TranscriptStore::open(Path::new("/tmp/owo-store-bad"), InMemoryKeyProvider::new()),
         Err(StoreError::Core(OwoError::UnsafePath { .. }))
@@ -452,7 +440,6 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
         Err(StoreError::Core(OwoError::UnsafePath { .. }))
     ));
 
-    // Group-writable (0o720) and world-writable (0o702) directories fail closed.
     for bad_mode in [0o720_u32, 0o702_u32] {
         let bad_dir = fixture.path().join(format!("dir-{bad_mode:o}"));
         fs::create_dir(&bad_dir)?;
@@ -463,7 +450,6 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
         ));
     }
 
-    // Symlink at store root dir fails closed.
     let real_dir = fixture.path().join("real-store");
     fs::create_dir(&real_dir)?;
     fs::set_permissions(&real_dir, Permissions::from_mode(PRIVATE_DIR_MODE))?;
@@ -474,7 +460,6 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
         Err(StoreError::Core(OwoError::SymlinkRejected { .. }))
     ));
 
-    // Symlink at <id>.owot fails closed on load, save, and delete.
     let store = TranscriptStore::open(&real_dir, InMemoryKeyProvider::new())?;
     let decoy = fixture.path().join("decoy.txt");
     fs::write(&decoy, b"decoy")?;
@@ -494,7 +479,6 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
         Err(StoreError::Core(OwoError::SymlinkRejected { .. }))
     ));
 
-    // World-readable 0644 file inside store fails closed on load.
     let ok_rec = sample_meeting_transcript("perm-check", 1000, 1000, "T", "x", "y")?;
     store.save(&ok_rec)?;
     let ok_path = store.root_dir().join("perm-check.owot");
@@ -507,7 +491,6 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
         }))
     ));
 
-    // Non-monotonic segment timestamps fail validation before any write.
     let bad_segments = TranscriptRecord {
         record_id: "non-monotonic".to_owned(),
         mode: SessionMode::Meeting,
@@ -538,7 +521,7 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
         }))
     ));
 
-    // RecordIdMismatch: payload encrypted under "expected-id" AAD containing mismatched inner record_id.
+    // Sealed under the `outer-id` AAD, so decryption passes; only the inner id check catches it.
     let mismatched_kp = InMemoryKeyProvider::new();
     let mismatched_store = TranscriptStore::open(fixture.path().join("mismatch"), mismatched_kp)?;
     let inner = sample_meeting_transcript("inner-id", 1000, 1000, "T", "a", "b")?;
@@ -554,7 +537,6 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
         }) if expected == "outer-id" && actual == "inner-id"
     ));
 
-    // Duplicate IDs in StoreIndex must fail validation.
     let dup_summary = inner.summary();
     let dup_index = StoreIndex {
         schema_version: INDEX_SCHEMA_VERSION,
@@ -568,7 +550,6 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
         }))
     ));
 
-    // Canonical default path helpers resolve expected macOS Application Support & config suffixes.
     assert!(default_app_support_dir()?.ends_with("Library/Application Support/owo-speak"));
     assert!(
         default_transcript_store_dir()?

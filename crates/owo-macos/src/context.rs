@@ -32,8 +32,11 @@ pub const DEFAULT_BACKOFF_INITIAL_MS: u64 = 2_000;
 /// Maximum per-PID backoff ceiling for unresponsive apps (`30 s`).
 pub const DEFAULT_BACKOFF_MAX_MS: u64 = 30_000;
 /// Bounded queue depth for the dedicated AX background worker thread.
+///
+/// Each caller blocks on its own reply, so a handful of slots is enough; a full queue makes
+/// `ContextWorker::extract_at` block instead of growing memory.
 const AX_WORKER_QUEUE_DEPTH: usize = 8;
-/// Redaction sentinel for sensitive fields in `Debug` output.
+/// Placeholder printed in place of scraped UI text in `Debug` output.
 const REDACTED: &str = "[REDACTED]";
 
 /// Frontmost application metadata retrieved via `NSWorkspace::frontmostApplication()`.
@@ -101,6 +104,7 @@ pub struct RawAxSnapshot {
 }
 
 impl Clone for RawAxSnapshot {
+    /// Deep-copies every field; each [`SensitiveText`] copy is its own zeroizing buffer.
     fn clone(&self) -> Self {
         Self {
             window_title: self.window_title.as_ref().map(clone_sensitive_text),
@@ -125,6 +129,8 @@ impl Clone for RawAxSnapshot {
 }
 
 impl fmt::Debug for RawAxSnapshot {
+    /// Prints scraped text fields and `document_url` as `[REDACTED]` (or `None`); host, role,
+    /// ranges and hashes print as-is.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RawAxSnapshot")
             .field(
@@ -170,6 +176,9 @@ pub trait SystemContextBackend {
     fn frontmost_app(&self) -> MacOsResult<FrontmostApp>;
 
     /// Queries Accessibility attributes for `pid` with `AXUIElementSetMessagingTimeout(timeout_secs)`.
+    ///
+    /// `wake_electron` sets `AXManualAccessibility` first so Electron/Chromium apps expose their
+    /// tree. Fails with the typed [`AxQueryError`] the AX call returned.
     fn query_ax_state(
         &mut self,
         pid: i32,
@@ -178,9 +187,14 @@ pub trait SystemContextBackend {
     ) -> Result<RawAxSnapshot, AxQueryError>;
 
     /// Walks child processes of `terminal_pid` via `libproc` to discover the active shell CWD.
+    ///
+    /// Returns `Ok(None)` when no shell child is found.
     fn terminal_shell_cwd(&self, terminal_pid: i32) -> MacOsResult<Option<PathBuf>>;
 
     /// Detects a known coding-agent child process inside `terminal_pid` via `libproc`.
+    ///
+    /// Returns the agent's process name, or `Ok(None)` when none runs. The default detects
+    /// nothing, so test backends need not implement it.
     fn terminal_coding_agent(&self, _terminal_pid: i32) -> MacOsResult<Option<String>> {
         Ok(None)
     }
@@ -189,13 +203,14 @@ pub trait SystemContextBackend {
 /// Configuration for [`ContextExtractor`].
 #[derive(Debug, Clone)]
 pub struct ContextExtractorConfig {
-    /// Accessibility IPC timeout in seconds (defaults to `0.25` s).
+    /// Accessibility IPC timeout in seconds (defaults to `0.25` s); must be finite and in
+    /// `(0.0, 2.0]`.
     pub timeout_secs: f32,
     /// Additional user-configured password-manager bundle identifiers to hard-abort on.
     pub extra_denied_bundles: Vec<String>,
-    /// Initial per-PID backoff in milliseconds after `kAXErrorCannotComplete`.
+    /// Initial per-PID backoff in milliseconds after `kAXErrorCannotComplete`; must be `> 0`.
     pub backoff_initial_ms: u64,
-    /// Maximum per-PID backoff ceiling in milliseconds.
+    /// Maximum per-PID backoff ceiling in milliseconds; must be `>= backoff_initial_ms`.
     pub backoff_max_ms: u64,
     /// Whether to collect bounded repo filenames and active-file symbols for Phonetic RAG.
     pub collect_repo_symbols: bool,
@@ -205,6 +220,8 @@ pub struct ContextExtractorConfig {
 }
 
 impl Default for ContextExtractorConfig {
+    /// 250 ms timeout, 2 s → 30 s backoff, repo symbols on, no extra denied bundles, and the
+    /// default beacon search path.
     fn default() -> Self {
         Self {
             timeout_secs: AX_MESSAGING_TIMEOUT_SECS,
@@ -219,6 +236,9 @@ impl Default for ContextExtractorConfig {
 
 impl ContextExtractorConfig {
     /// Validates configuration invariants up front (`PROG-075`).
+    ///
+    /// Fails with [`MacOsError::InvalidConfig`] when `timeout_secs` is not finite or outside
+    /// `(0.0, 2.0]`, or when `backoff_initial_ms` is zero or above `backoff_max_ms`.
     pub fn validate(&self) -> MacOsResult<()> {
         if !self.timeout_secs.is_finite() || self.timeout_secs <= 0.0 || self.timeout_secs > 2.0 {
             return Err(MacOsError::InvalidConfig {
@@ -248,6 +268,7 @@ pub enum ContextExtractError {
 }
 
 impl From<MacOsError> for ContextExtractError {
+    /// Wraps any platform error as [`ContextExtractError::Failed`] with its display text.
     fn from(err: MacOsError) -> Self {
         Self::Failed(err.to_string())
     }
@@ -269,9 +290,11 @@ pub struct ExtractedContext {
     pub placeholder: Option<SensitiveText>,
     /// Active browser hostname only (e.g. `mail.google.com`, never path/query).
     pub browser_host: Option<String>,
-    /// Up to 64 characters immediately preceding the active caret for boundary stitching.
+    /// Up to 64 UTF-16 units immediately preceding the active caret for boundary stitching;
+    /// always `None` in a terminal.
     pub cursor_before: Option<SensitiveText>,
-    /// Up to 64 characters immediately following the active caret for boundary stitching.
+    /// Up to 64 UTF-16 units immediately following the caret or selection for boundary
+    /// stitching; always `None` in a terminal.
     pub cursor_after: Option<SensitiveText>,
     /// Active repository filenames and de-compounded declaration symbols (if inside a git repo).
     pub repo_context: Option<RepoContext>,
@@ -283,6 +306,8 @@ pub struct ExtractedContext {
 }
 
 impl fmt::Debug for ExtractedContext {
+    /// Prints caret text as `[REDACTED]` and the repo context only as present/absent;
+    /// [`SensitiveText`] fields redact themselves.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExtractedContext")
             .field("app_context", &self.app_context)
@@ -307,21 +332,30 @@ impl fmt::Debug for ExtractedContext {
     }
 }
 
+/// Backoff state for one PID that returned `kAXErrorCannotComplete`.
 #[derive(Debug, Clone, Copy)]
 struct PidBackoff {
+    /// Monotonic ms before which AX IPC to this PID is skipped.
     until_ms: u64,
+    /// Delay that produced `until_ms`; the next failure doubles it up to `backoff_max_ms`.
     next_delay_ms: u64,
 }
 
 /// Screenshot-free Accessibility context extractor with per-PID backoff and security abort gates.
 pub struct ContextExtractor<B: SystemContextBackend> {
+    /// Platform seam every system query goes through.
     backend: B,
+    /// Validated settings; fixed for the extractor's life.
     config: ContextExtractorConfig,
+    /// Hung PIDs and when to try them again; a successful query clears the entry.
     backoff_by_pid: HashMap<i32, PidBackoff>,
 }
 
 impl<B: SystemContextBackend> ContextExtractor<B> {
     /// Constructs a validated [`ContextExtractor`] wrapping `backend`.
+    ///
+    /// Fails with [`MacOsError::InvalidConfig`] when `config` fails
+    /// [`ContextExtractorConfig::validate`].
     pub fn new(backend: B, config: ContextExtractorConfig) -> MacOsResult<Self> {
         config.validate()?;
         Ok(Self {
@@ -338,6 +372,14 @@ impl<B: SystemContextBackend> ContextExtractor<B> {
 
     /// Extracts local application context at monotonic timestamp `now_ms`, failing closed on
     /// secure inputs, password fields, and password managers.
+    ///
+    /// The security gate runs before any AX IPC and again with the focused subrole. A PID in
+    /// backoff is skipped, and `kAXErrorCannotComplete` starts or doubles its backoff; both set
+    /// `degraded_backoff`. Other AX errors yield empty AX fields. Terminals get no scraped text,
+    /// but get the coding agent and repo context (from the OwO Mux beacon first, then `libproc`).
+    /// Fails with [`ContextExtractError::Aborted`] on a gate hit, or
+    /// [`ContextExtractError::Failed`] when the frontmost app query or [`AppContext`]
+    /// validation fails.
     pub fn extract_at(&mut self, now_ms: u64) -> Result<ExtractedContext, ContextExtractError> {
         let secure_input = self.backend.is_secure_event_input_enabled();
         let app = self
@@ -476,6 +518,10 @@ impl<B: SystemContextBackend> ContextExtractor<B> {
         })
     }
 
+    /// Reads a fresh OwO Mux `active-pane.json` beacon, or `None`.
+    ///
+    /// An explicit `active_pane_beacon_path` is always read; otherwise the default paths are
+    /// tried only when `bundle_id` is OwO Mux. Missing, stale or invalid beacons read as `None`.
     fn load_optional_pane_beacon(
         &self,
         bundle_id: &str,
@@ -495,6 +541,8 @@ impl<B: SystemContextBackend> ContextExtractor<B> {
         None
     }
 
+    /// Starts `pid`'s backoff at `backoff_initial_ms`, or doubles its last delay up to
+    /// `backoff_max_ms`, and skips it until `now_ms` plus that delay.
     fn record_pid_backoff(&mut self, pid: i32, now_ms: u64) {
         let next_delay_ms =
             self.backoff_by_pid
@@ -516,6 +564,10 @@ impl<B: SystemContextBackend> ContextExtractor<B> {
         );
     }
 
+    /// Finds the repo context for the focused target, or `None`.
+    ///
+    /// Terminals use the beacon's CWD, then the shell CWD under `pid`; other apps use the
+    /// focused document's `file://` URL. Every lookup error reads as `None`.
     fn extract_repo_context(
         &self,
         is_terminal: bool,
@@ -538,23 +590,32 @@ impl<B: SystemContextBackend> ContextExtractor<B> {
     }
 }
 
+/// A message to the AX worker thread.
 enum WorkerRequest {
+    /// Run one extraction and send the result back.
     Extract {
+        /// Monotonic timestamp passed to [`ContextExtractor::extract_at`].
         now_ms: u64,
+        /// One-slot channel the caller blocks on.
         reply: mpsc::SyncSender<Result<ExtractedContext, ContextExtractError>>,
     },
+    /// Leave the worker loop so the thread can be joined.
     Shutdown,
 }
 
 /// Dedicated background worker thread (`"owo-macos-ax-worker"`) executing Accessibility IPC
 /// off the hotkey and UI threads.
 pub struct ContextWorker {
+    /// Bounded request queue into the worker.
     tx: mpsc::SyncSender<WorkerRequest>,
+    /// Worker handle; taken and joined on drop.
     join: Option<JoinHandle<()>>,
 }
 
 impl ContextWorker {
     /// Spawns a dedicated AX background worker owning `extractor`.
+    ///
+    /// Fails with [`MacOsError::Worker`] when the thread cannot be spawned.
     pub fn spawn<B>(mut extractor: ContextExtractor<B>) -> MacOsResult<Self>
     where
         B: SystemContextBackend + Send + 'static,
@@ -587,6 +648,9 @@ impl ContextWorker {
     }
 
     /// Requests a context extraction on the background AX thread and waits for the bounded reply.
+    ///
+    /// Blocks while the queue is full. Returns the extractor's result, or
+    /// [`ContextExtractError::Failed`] when the worker is gone.
     pub fn extract_at(&self, now_ms: u64) -> Result<ExtractedContext, ContextExtractError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
@@ -602,6 +666,7 @@ impl ContextWorker {
 }
 
 impl Drop for ContextWorker {
+    /// Asks the worker to stop and joins it; a worker panic is logged to stderr, not raised.
     fn drop(&mut self) {
         #[expect(
             clippy::let_underscore_must_use,
@@ -616,6 +681,10 @@ impl Drop for ContextWorker {
     }
 }
 
+/// Returns at most `MAX_CONTEXT_CHARS` of text around the selection, or `None` with no text.
+///
+/// Prefers the parameterized range; otherwise slices the full value around `selected_range`
+/// (start of field when unknown). Control characters other than `\n` and `\t` are dropped.
 fn extract_bounded_surrounding(snapshot: &RawAxSnapshot) -> Option<String> {
     if let Some(param) = &snapshot.parameterized_surrounding {
         return Some(cap_chars(param.expose(), MAX_CONTEXT_CHARS));
@@ -637,11 +706,15 @@ fn extract_bounded_surrounding(snapshot: &RawAxSnapshot) -> Option<String> {
     Some(cap_chars(sliced.expose(), MAX_CONTEXT_CHARS))
 }
 
-/// Maximum characters kept on each side of the active caret for spacing/case stitching.
+/// Maximum UTF-16 units kept on each side of the active caret for spacing/case stitching.
 const CARET_STITCH_WINDOW_CHARS: usize = 64;
 
 /// Splits the available AX text window around the active caret into bounded `(before, after)`
-/// slices (up to 64 characters on each side).
+/// slices (up to 64 UTF-16 units on each side; the selection itself is in neither).
+///
+/// Uses the full value when present, else the parameterized window re-anchored to its clamped
+/// start. Returns `(None, None)` with no selected range or no text; empty sides are `None`.
+/// Lossy: a surrogate pair cut at the edge decodes as `U+FFFD`.
 fn extract_caret_split(snapshot: &RawAxSnapshot) -> (Option<SensitiveText>, Option<SensitiveText>) {
     let Some((sel_loc, sel_len)) = snapshot.selected_range else {
         return (None, None);
@@ -692,6 +765,7 @@ fn extract_caret_split(snapshot: &RawAxSnapshot) -> (Option<SensitiveText>, Opti
     (None, None)
 }
 
+/// Drops control characters other than `\n` and `\t`, then keeps the first `max_chars` chars.
 fn cap_chars(text: &str, max_chars: usize) -> String {
     text.chars()
         .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
@@ -699,6 +773,7 @@ fn cap_chars(text: &str, max_chars: usize) -> String {
         .collect()
 }
 
+/// Copies `text` into a new zeroizing [`SensitiveText`], which has no `Clone` of its own.
 fn clone_sensitive_text(text: &SensitiveText) -> SensitiveText {
     SensitiveText::new(text.expose().to_owned())
 }

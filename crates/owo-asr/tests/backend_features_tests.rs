@@ -16,13 +16,19 @@ mod coreml_ane_tests {
         decode_tdt_tokens, parse_parakeet_vocab_json,
     };
 
+    /// Per-process counter that keeps every [`TempBundles`] path unique across parallel tests.
     static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
+    /// Four stub Parakeet `.mlmodelc` dirs (each just a `metadata.json`) under
+    /// `CARGO_TARGET_TMPDIR`, laid out like the XPC container's models dir. Removed on drop.
     struct TempBundles {
+        /// The `.../Library/Application Support/models` dir holding the bundles.
         root: PathBuf,
     }
 
     impl TempBundles {
+        /// Creates the bundles under `owo-asr-coreml-<label>-<pid>-<n>`. Fails with the
+        /// underlying I/O error.
         fn new(label: &str) -> Result<Self, std::io::Error> {
             let id = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
             let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -62,10 +68,15 @@ mod coreml_ane_tests {
         }
     }
 
+    /// Simulated CoreML runtime that returns canned TDT tokens and fails any overlapping call.
     struct SimCoreMlRuntime {
+        /// Raw `MLComputeUnits` value it reports.
         compute_units: i32,
+        /// Set while a prediction runs, to catch concurrent access.
         in_flight: Arc<AtomicBool>,
+        /// Completed predictions, shared with the test.
         calls: Arc<AtomicUsize>,
+        /// Tokens every prediction returns.
         tokens: Vec<TdtEmittedToken>,
     }
 
@@ -74,6 +85,8 @@ mod coreml_ane_tests {
             self.compute_units
         }
 
+        /// Returns `tokens` and counts the call; fails with `InferenceFailed` if another call is
+        /// already in flight.
         fn run_serialized_prediction(
             &mut self,
             _samples_16k: &[f32],
@@ -174,7 +187,6 @@ mod coreml_ane_tests {
             vec!["▁ok".to_owned()],
         );
 
-        // Compute units = 0 (All / includes GPU) must be rejected.
         let bad_runtime = SimCoreMlRuntime {
             compute_units: 0,
             in_flight: Arc::new(AtomicBool::new(false)),
@@ -184,7 +196,6 @@ mod coreml_ane_tests {
         let err = CoreMlParakeetBackend::with_runtime(cfg, Box::new(bad_runtime));
         assert!(matches!(err, Err(AsrError::InvalidConfig { .. })));
 
-        // Traversal path rejected before runtime load.
         let bad_path_cfg = CoreMlParakeetConfig::new(
             ApprovedModelRoot::XpcContainerLibrary(bundles.root.clone()),
             PathBuf::from("../escape.mlmodelc"),
@@ -262,6 +273,8 @@ mod coreml_ane_tests {
         Ok(())
     }
 
+    /// Builds a Parakeet vocab JSON object mapping ids `0..entries` to `p<id>`, then `stray`
+    /// pieces at the ids after that.
     fn vocab_json(entries: usize, stray: &[&str]) -> String {
         let pieces = (0..entries)
             .map(|i| format!("\"{i}\": \"p{i}\""))
@@ -378,10 +391,15 @@ mod apple_speech_tests {
     };
     use zeroize::Zeroizing;
 
+    /// Simulated Apple Speech runtime that records what it was asked and returns a fixed reply.
     struct SimAppleSpeech {
+        /// Availability it reports for every locale.
         availability: AppleSpeechAvailability,
+        /// Contextual strings passed on the latest call.
         captured_terms: Arc<Mutex<Vec<String>>>,
+        /// `adds_punctuation` from every call, in order.
         captured_adds_punctuation: Arc<Mutex<Vec<bool>>>,
+        /// Transcript every call returns.
         reply: String,
     }
 
@@ -390,6 +408,8 @@ mod apple_speech_tests {
             self.availability
         }
 
+        /// Records `contextual_strings` and `adds_punctuation` (skipped on a poisoned lock),
+        /// then returns `reply`.
         fn transcribe_dictation(
             &mut self,
             _locale_id: &str,

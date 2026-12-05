@@ -13,10 +13,19 @@ use owo_qwen3_metal::{
     f32_slice_to_f16_bits, ref_quant_matmul,
 };
 
+/// Affine quantization group size; 64 is the MLX default.
 const GROUP_SIZE: usize = 64;
+/// A narrow PLD verify batch width, to see how cost scales below the default draft.
 const PLD_BATCH_M8: usize = 8;
+/// PLD verify batch width at the default `draft_k` of 12.
 const PLD_BATCH_M12: usize = 12;
 
+/// Benches `qmv_q4` at `M = 1` and `qmm_q4` at `M = 8` and `M = 12` over `num_projections`
+/// distinct `n x k` Q4 matrices in one encoder per iteration, reporting throughput as the
+/// bytes of weights, scales and biases streamed.
+///
+/// Weights are a fixed bit pattern, not a real model. Returns early, benching nothing, when a
+/// buffer cannot be allocated; a failed iteration is logged to stderr.
 fn bench_q4_workload(
     c: &mut Criterion,
     rt: &MetalRuntime,
@@ -187,10 +196,14 @@ fn bench_q4_workload(
     gpu_group.finish();
 }
 
+/// Benches the safe Rust reference on a `384 x 2048` slice of a Qwen3-1.7B MLP projection, then
+/// the GPU kernels on a 0.6B MLP shape (`3072 x 1024` x 28, ~49.5 MB streamed per iteration)
+/// and a 1.7B one (`6144 x 2048` x 16, ~113.2 MB).
+///
+/// Benches only the reference when the Metal runtime cannot be built.
 fn bench_q4_metal_vs_reference(c: &mut Criterion) {
     let mut rng = DeterministicRng::new(0x5157_454E_3300_0013);
 
-    // Safe Rust FP32 reference baseline (`384 x 2048` slice of Qwen3-1.7B MLP projection).
     let ref_n = 384_usize;
     let ref_k = 2048_usize;
     let ref_w_f32 = rng.gen_f16_rounded_vec(ref_n * ref_k, 0.1);
@@ -214,7 +227,6 @@ fn bench_q4_metal_vs_reference(c: &mut Criterion) {
         return;
     };
 
-    // 1. Qwen3-0.6B MLP projection (`3072 x 1024`, 28 layers = ~49.5 MB streamed in 1 encoder).
     bench_q4_workload(
         c,
         &rt,
@@ -225,7 +237,6 @@ fn bench_q4_metal_vs_reference(c: &mut Criterion) {
         28,
     );
 
-    // 2. Qwen3-1.7B MLP projection (`6144 x 2048`, 16 projections = ~106.9 MB streamed in 1 encoder).
     bench_q4_workload(
         c,
         &rt,

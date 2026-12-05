@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-CEILING=277
+CEILING=632
 FILES=(
   crates/owo-audio/src/meter.rs
   crates/owo-audio/src/pipeline.rs
@@ -34,6 +34,37 @@ FILES=(
   crates/owo-llm/tests/llm_tests.rs
   crates/owo-fetch/src/manifest.rs
   crates/owo-fetch/models.toml
+  crates/owo-app/src/bin/owo_ui.rs
+  crates/owo-app/src/mcp.rs
+  crates/owo-app/src/ui_webview.rs
+  crates/owo-asr/tests/backend_features_tests.rs
+  crates/owo-asr/tests/model_path_tests.rs
+  crates/owo-audio/src/auhal.rs
+  crates/owo-core/src/fs.rs
+  crates/owo-core/tests/fs_tests.rs
+  crates/owo-eval/src/report.rs
+  crates/owo-fetch/src/fs_ops.rs
+  crates/owo-fetch/src/main.rs
+  crates/owo-fetch/src/paths.rs
+  crates/owo-fetch/tests/integration_offline.rs
+  crates/owo-llm/src/lifecycle.rs
+  crates/owo-macos/src/context.rs
+  crates/owo-macos/src/event_tap.rs
+  crates/owo-macos/src/metal_waveform.rs
+  crates/owo-macos/src/theme.rs
+  crates/owo-macos/tests/macos_tests.rs
+  crates/owo-meeting/src/session.rs
+  crates/owo-meeting/src/tap.rs
+  crates/owo-meeting/tests/meeting_integration.rs
+  crates/owo-qwen3-metal/benches/metal_kernels_bench.rs
+  crates/owo-qwen3-metal/src/engine.rs
+  crates/owo-qwen3-metal/src/reference.rs
+  crates/owo-qwen3-metal/tests/metal_parity_tests.rs
+  crates/owo-store/src/control_socket.rs
+  crates/owo-store/src/model.rs
+  crates/owo-store/tests/feedback_tests.rs
+  crates/owo-store/tests/store_tests.rs
+  crates/owo-store/tests/vocab_tests.rs
 )
 
 # `//` not preceded by `/` or `:` (skips `///` and `https://`) and not followed by a docstring

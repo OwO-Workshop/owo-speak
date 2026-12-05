@@ -10,9 +10,11 @@ use std::time::SystemTime;
 
 use crate::hud::{HudState, HudTheme, OwOColor, OwOTokens, blend_tint};
 
-/// Maximum accepted byte size for `owo.toml` / `mux.toml` theme reads (`64 KiB`).
+/// Maximum accepted byte size for `owo.toml` / `mux.toml` theme reads (`64 KiB`); a larger
+/// file is ignored, so a hostile or runaway config cannot balloon memory on every poll.
 pub const MAX_THEME_CONFIG_BYTES: usize = 64 * 1024;
-/// Maximum accepted byte size for `.owo-spec/themes/themes.json` catalog reads (`256 KiB`).
+/// Maximum accepted byte size for `.owo-spec/themes/themes.json` catalog reads (`256 KiB`); a
+/// larger file is ignored.
 pub const MAX_THEME_CATALOG_BYTES: usize = 256 * 1024;
 
 /// Default canonical preset identifier matching `.owo-spec/themes/themes.json` (`defaultPreset`).
@@ -24,6 +26,8 @@ pub const DEFAULT_THEME_PRESET: &str = "owo_brass";
 pub const EMBEDDED_THEMES_JSON: &str = include_str!("../../../.owo-spec/themes/themes.json");
 
 /// All 9 canonical OwO Line shared theme preset identifiers from `.owo-spec/themes/themes.json`.
+///
+/// A hand copy of the catalog's ids; a parity test fails when the two drift.
 pub const SHARED_THEME_PRESETS: &[&str] = &[
     "owo_brass",
     "midnight",
@@ -42,7 +46,8 @@ pub const SHARED_THEME_PRESETS: &[&str] = &[
 /// works 100% standalone with zero dependency on OwO Mux or synced theme files.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnifiedTheme {
-    /// Active theme preset identifier (e.g. `"owo-brass"`, `"midnight"`, `"high-contrast"`).
+    /// Active theme preset identifier as the catalog spells it (e.g. `"owo_brass"`,
+    /// `"midnight"`, `"high-contrast"`).
     pub preset_id: String,
     /// Capsule primary surface (default: [`OwOTokens::ANODIZED`] `#101113`).
     pub surface: OwOColor,
@@ -59,8 +64,11 @@ pub struct UnifiedTheme {
     /// Brand / resting accent (default: [`OwOTokens::SATIN_BRASS`] `#C8A86B`).
     pub accent: OwOColor,
     /// Explicit accent color override from `[theme]` (`accent` / `accent_hex`), when supplied.
+    ///
+    /// Also copied into `accent`; kept apart so the resting, listening and meeting states can
+    /// use it in place of their own accents.
     pub custom_accent_override: Option<OwOColor>,
-    /// Default 1 pt capsule hairline border (default: [`OwOTokens::HAIRLINE_STRONG`]).
+    /// Default 1 pt capsule hairline border (default: opaque `#262930`).
     pub border: OwOColor,
     /// Listening waveform accent (default: [`OwOTokens::TELEMETRY_CYAN`] `#39C5CF`).
     pub listening_accent: OwOColor,
@@ -77,6 +85,7 @@ pub struct UnifiedTheme {
 }
 
 impl Default for UnifiedTheme {
+    /// [`UnifiedTheme::owo_brass`].
     fn default() -> Self {
         Self::owo_brass()
     }
@@ -109,6 +118,9 @@ impl UnifiedTheme {
     /// Resolves any of the 9 canonical OwO Line presets (plus aliases) from the embedded
     /// `.owo-spec/themes/themes.json` catalog, or legacy fallback presets (`anodized-brass`,
     /// `high-contrast`), when no external `themes.json` override is supplied.
+    ///
+    /// Keys match case-insensitively with `_` and `-` equal. Returns `None` for an unknown
+    /// preset.
     pub fn builtin_preset(preset: &str) -> Option<Self> {
         if let Some(catalog) = embedded_themes_catalog()
             && let Some(found) = lookup_catalog_preset(catalog, preset)
@@ -136,6 +148,10 @@ impl UnifiedTheme {
 
     /// Projects this resolved [`UnifiedTheme`] onto the per-state [`HudTheme`] consumed by
     /// [`crate::hud::OwOPillWindow`] and [`crate::metal_waveform::MetalWaveformRenderer`].
+    ///
+    /// Each state picks its accent, border and glass tint; `custom_accent_override` replaces
+    /// the accent only for resting, listening and meeting recording. Surfaces and glyphs come
+    /// straight from the theme.
     pub fn hud_theme_for_state(&self, state: HudState) -> HudTheme {
         let (accent, border, glass_tint) = match state {
             HudState::Hidden => (
@@ -231,6 +247,8 @@ impl ThemePaths {
 
     /// Resolves canonical macOS paths from `$HOME`, discovering an optional synced `themes.json`
     /// from `OWO_SPEAK_THEMES_JSON`, the app bundle `Resources/themes.json`, or `.owo-spec/themes/themes.json`.
+    ///
+    /// Returns `None` when `$HOME` is unset.
     pub fn default_paths() -> Option<Self> {
         let home = PathBuf::from(std::env::var_os("HOME")?);
         let themes_json = discover_themes_json_path();
@@ -238,6 +256,8 @@ impl ThemePaths {
     }
 }
 
+/// First existing file of: `$OWO_SPEAK_THEMES_JSON`, `<bundle>/Contents/Resources/themes.json`
+/// next to the running executable, `./.owo-spec/themes/themes.json`; else `None`.
 fn discover_themes_json_path() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("OWO_SPEAK_THEMES_JSON") {
         let p = PathBuf::from(explicit);
@@ -264,6 +284,8 @@ fn discover_themes_json_path() -> Option<PathBuf> {
 /// Parses `#RGB`, `#RRGGBB`, `#RRGGBBAA`, or `rgba(r, g, b, a)` into an [`OwOColor`].
 ///
 /// Fails closed (`None`) on malformed, non-ASCII, or out-of-range inputs with zero panics.
+/// Also accepts `rgb(r, g, b)`; function names are case-insensitive, surrounding whitespace is
+/// trimmed, and input over 64 bytes is rejected.
 pub fn parse_color_spec(raw: &str) -> Option<OwOColor> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
@@ -304,6 +326,8 @@ pub fn parse_color_spec(raw: &str) -> Option<OwOColor> {
     None
 }
 
+/// Parses the digits after `#`: 3 (each nibble doubled), 6, or 8 (alpha last, `/ 255`) hex
+/// digits; any other length or a non-hex digit gives `None`.
 fn parse_hex_digits(hex: &str) -> Option<OwOColor> {
     let bytes = hex.as_bytes();
     match bytes.len() {
@@ -330,6 +354,7 @@ fn parse_hex_digits(hex: &str) -> Option<OwOColor> {
     }
 }
 
+/// One ASCII hex digit, either case, to `0..=15`.
 fn parse_hex_nibble(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -339,29 +364,43 @@ fn parse_hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+/// Two ASCII hex digits, high first, to one byte.
 fn parse_hex_byte(hi: u8, lo: u8) -> Option<u8> {
     Some((parse_hex_nibble(hi)? << 4) | parse_hex_nibble(lo)?)
 }
 
+/// Trimmed, ASCII-lowercased, with `_` as `-`, so `Tokyo_Night` and `tokyo-night` match.
 fn normalize_preset_key(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace('_', "-")
 }
 
 /// Extracted `[theme]` specification from `owo.toml` (or fallback `mux.toml`).
+///
+/// Every field is `None` when its key is absent or its color does not parse.
 #[derive(Debug, Default)]
 struct ParsedThemeSpec {
+    /// Requested preset id, raw.
     preset: Option<String>,
+    /// Overrides [`UnifiedTheme::surface`].
     surface: Option<OwOColor>,
+    /// Overrides [`UnifiedTheme::recessed`].
     recessed: Option<OwOColor>,
+    /// Overrides [`UnifiedTheme::milled`].
     milled: Option<OwOColor>,
+    /// Overrides [`UnifiedTheme::elevated`].
     elevated: Option<OwOColor>,
+    /// Overrides [`UnifiedTheme::ink`].
     ink: Option<OwOColor>,
+    /// Overrides [`UnifiedTheme::muted`].
     muted: Option<OwOColor>,
+    /// Overrides [`UnifiedTheme::accent`] and sets the custom accent override.
     accent: Option<OwOColor>,
+    /// Overrides [`UnifiedTheme::border`].
     border: Option<OwOColor>,
 }
 
 impl ParsedThemeSpec {
+    /// `true` when no field is set, so the file falls through to `mux.toml`.
     fn is_empty(&self) -> bool {
         self.preset.is_none()
             && self.surface.is_none()
@@ -374,6 +413,7 @@ impl ParsedThemeSpec {
             && self.border.is_none()
     }
 
+    /// Takes every field `other` sets; fields it leaves `None` keep their value.
     fn overlay(&mut self, other: Self) {
         if other.preset.is_some() {
             self.preset = other.preset;
@@ -407,6 +447,9 @@ impl ParsedThemeSpec {
 
 /// Loads and resolves [`UnifiedTheme`] from `paths`, failing closed gracefully to canonical
 /// [`OwOTokens`] (`UnifiedTheme::default()`) on missing, malformed, or oversized files.
+///
+/// `mux.toml` is read only when `owo.toml` yields no theme settings; the two never merge.
+/// An unreadable catalog falls back to the embedded one.
 pub fn load_unified_theme(paths: &ThemePaths) -> UnifiedTheme {
     let spec = read_theme_spec_from_toml(&paths.owo_toml)
         .filter(|s| !s.is_empty())
@@ -426,6 +469,11 @@ pub fn load_unified_theme(paths: &ThemePaths) -> UnifiedTheme {
     resolve_unified_theme(spec.as_ref(), catalog.as_ref())
 }
 
+/// Picks the base theme, then applies `spec`'s color overrides.
+///
+/// The base is `spec`'s preset from `catalog`, then the embedded catalog or built-ins, else
+/// OwO Brass; a preset over 64 bytes is ignored. With no preset, the base is the catalog's
+/// default preset, else OwO Brass.
 fn resolve_unified_theme(
     spec: Option<&ParsedThemeSpec>,
     catalog: Option<&serde_json::Value>,
@@ -477,6 +525,10 @@ fn resolve_unified_theme(
     theme
 }
 
+/// Reads `path` as UTF-8 when it is a regular file of at most `max_bytes`, else `None`.
+///
+/// The read is capped at `max_bytes + 1` too, so a file that grows after the size check is
+/// still rejected.
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
     let file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
@@ -492,6 +544,10 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+/// Reads `[theme]` from a TOML config, overlaid by `[profiles.<active_profile>.theme]`.
+///
+/// Returns `None` when the file is unreadable, oversized or not a TOML table; a file without
+/// theme keys gives an empty spec.
 fn read_theme_spec_from_toml(path: &Path) -> Option<ParsedThemeSpec> {
     let raw = read_bounded_utf8(path, MAX_THEME_CONFIG_BYTES)?;
     let root: toml::Value = toml::from_str(&raw).ok()?;
@@ -519,6 +575,8 @@ fn read_theme_spec_from_toml(path: &Path) -> Option<ParsedThemeSpec> {
     Some(combined)
 }
 
+/// Reads `preset` and each color (`<name>` or `<name>_hex`) from a theme table, then overlays
+/// the optional `colors` and `overrides` sub-tables in that order.
 fn parse_toml_theme_table(tbl: &toml::map::Map<String, toml::Value>) -> ParsedThemeSpec {
     let mut spec = ParsedThemeSpec {
         preset: tbl
@@ -535,7 +593,6 @@ fn parse_toml_theme_table(tbl: &toml::map::Map<String, toml::Value>) -> ParsedTh
         border: toml_color_from_keys(tbl, &["border", "border_hex"]),
     };
 
-    // Support optional nested `[theme.colors]` or `[theme.overrides]` sub-tables.
     for subkey in ["colors", "overrides"] {
         if let Some(sub) = tbl.get(subkey).and_then(toml::Value::as_table) {
             spec.overlay(ParsedThemeSpec {
@@ -555,6 +612,7 @@ fn parse_toml_theme_table(tbl: &toml::map::Map<String, toml::Value>) -> ParsedTh
     spec
 }
 
+/// First of `keys` whose string value parses as a color; unparsable values are skipped.
 fn toml_color_from_keys(
     tbl: &toml::map::Map<String, toml::Value>,
     keys: &[&str],
@@ -569,6 +627,7 @@ fn toml_color_from_keys(
     None
 }
 
+/// [`EMBEDDED_THEMES_JSON`] parsed once per process; `None` if it does not parse.
 fn embedded_themes_catalog() -> Option<&'static serde_json::Value> {
     static CATALOG: OnceLock<Option<serde_json::Value>> = OnceLock::new();
     CATALOG
@@ -576,15 +635,19 @@ fn embedded_themes_catalog() -> Option<&'static serde_json::Value> {
         .as_ref()
 }
 
+/// Reads and parses an external `themes.json`; `None` when unreadable, oversized or invalid.
 fn read_themes_catalog_json(path: &Path) -> Option<serde_json::Value> {
     let raw = read_bounded_utf8(path, MAX_THEME_CATALOG_BYTES)?;
     serde_json::from_str(&raw).ok()
 }
 
+/// Finds `preset_key` in a catalog and builds its theme, or `None`.
+///
+/// Accepts three shapes, tried in order: `{"themes": map|array}`, `{"presets": map|array}`,
+/// and a top-level map of preset id to entry.
 fn lookup_catalog_preset(catalog: &serde_json::Value, preset_key: &str) -> Option<UnifiedTheme> {
     let target = normalize_preset_key(preset_key);
 
-    // Shape 1 & 2: `{ "themes": { ... } | [ ... ] }` or `{ "presets": { ... } | [ ... ] }`
     for container_key in ["themes", "presets"] {
         if let Some(container) = catalog.get(container_key)
             && let Some((resolved_id, found)) = find_preset_in_container(container, &target)
@@ -593,7 +656,6 @@ fn lookup_catalog_preset(catalog: &serde_json::Value, preset_key: &str) -> Optio
         }
     }
 
-    // Shape 3: Top-level map `{ "<preset>": { ... } }`
     if let Some((resolved_id, found)) = find_preset_in_container(catalog, &target) {
         return Some(parse_json_theme_entry(&resolved_id, found));
     }
@@ -601,6 +663,11 @@ fn lookup_catalog_preset(catalog: &serde_json::Value, preset_key: &str) -> Optio
     None
 }
 
+/// Finds the entry for normalized key `target` in a map or array of presets.
+///
+/// A map matches on its key (object values only); an array matches an item's `id`, `slug` or
+/// `name`, or any of its `aliases`. Returns the entry with its canonical id: its `id` field if
+/// non-empty, else the map key or `target`.
 fn find_preset_in_container<'a>(
     container: &'a serde_json::Value,
     target: &str,
@@ -645,6 +712,9 @@ fn find_preset_in_container<'a>(
     None
 }
 
+/// Builds a theme from a catalog entry on an OwO Brass base.
+///
+/// Color layers apply in order `tokens`, `colors`, then the entry itself, so later layers win.
 fn parse_json_theme_entry(preset_id: &str, entry: &serde_json::Value) -> UnifiedTheme {
     let mut theme = UnifiedTheme::owo_brass();
     theme.preset_id = preset_id.to_owned();
@@ -659,6 +729,8 @@ fn parse_json_theme_entry(preset_id: &str, entry: &serde_json::Value) -> Unified
     theme
 }
 
+/// Sets each theme color that `node` names, under any of its OwO Speak, OwO Mux or
+/// token-file key spellings; colors it does not name are left alone.
 fn apply_json_color_layer(theme: &mut UnifiedTheme, node: &serde_json::Value) {
     if let Some(c) = json_color(node, &["surface", "bg_window", "background", "bg"])
         .or_else(|| json_nested_color(node, "surfaces", "anodized"))
@@ -731,6 +803,7 @@ fn apply_json_color_layer(theme: &mut UnifiedTheme, node: &serde_json::Value) {
     }
 }
 
+/// First of `keys` in `node` whose value is a color (see [`extract_json_color_value`]).
 fn json_color(node: &serde_json::Value, keys: &[&str]) -> Option<OwOColor> {
     for key in keys {
         if let Some(val) = node.get(*key)
@@ -742,11 +815,13 @@ fn json_color(node: &serde_json::Value, keys: &[&str]) -> Option<OwOColor> {
     None
 }
 
+/// The color at `node[group][key]`, or `None`.
 fn json_nested_color(node: &serde_json::Value, group: &str, key: &str) -> Option<OwOColor> {
     let val = node.get(group)?.get(key)?;
     extract_json_color_value(val)
 }
 
+/// A color from a string value or an object's `hex` string; `None` otherwise.
 fn extract_json_color_value(val: &serde_json::Value) -> Option<OwOColor> {
     if let Some(s) = val.as_str() {
         return parse_color_spec(s);
@@ -757,13 +832,17 @@ fn extract_json_color_value(val: &serde_json::Value) -> Option<OwOColor> {
     None
 }
 
+/// Change detector for one file: mtime plus length, both `None` when it is not a regular file.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct FileStamp {
+    /// Last modification time, when the filesystem reports one.
     modified: Option<SystemTime>,
+    /// Byte length; catches length-changing rewrites within one mtime tick.
     len: Option<u64>,
 }
 
 impl FileStamp {
+    /// Stats `path`; a missing path or non-file gives the empty stamp.
     fn capture(path: &Path) -> Self {
         match std::fs::metadata(path) {
             Ok(meta) if meta.is_file() => Self {
@@ -775,14 +854,19 @@ impl FileStamp {
     }
 }
 
+/// [`FileStamp`]s of every file the theme is loaded from; any difference triggers a reload.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct ThemeStamp {
+    /// Stamp of `owo.toml`.
     owo_toml: FileStamp,
+    /// Stamp of `mux.toml`; empty when not configured.
     mux_toml: FileStamp,
+    /// Stamp of the external `themes.json`; empty when not configured.
     themes_json: FileStamp,
 }
 
 impl ThemeStamp {
+    /// Stamps every configured path.
     fn capture(paths: &ThemePaths) -> Self {
         Self {
             owo_toml: FileStamp::capture(&paths.owo_toml),
@@ -802,8 +886,11 @@ impl ThemeStamp {
 /// `~/.config/owo/owo.toml` (or optional `mux.toml` / `themes.json`) changes on disk.
 #[derive(Debug, Clone)]
 pub struct ThemeWatcher {
+    /// Files watched and loaded.
     paths: ThemePaths,
+    /// Stamps at the last load.
     stamp: ThemeStamp,
+    /// Theme from the last load.
     current: UnifiedTheme,
 }
 
@@ -826,6 +913,8 @@ impl ThemeWatcher {
 
     /// Checks file metadata (`mtime` + byte size); reloads only on change and returns
     /// `Some(&UnifiedTheme)` if the resolved palette changed.
+    ///
+    /// Never fails: a broken file resolves to the fallback theme like any other load.
     pub fn poll_reload(&mut self) -> Option<&UnifiedTheme> {
         let next_stamp = ThemeStamp::capture(&self.paths);
         if next_stamp == self.stamp {
@@ -849,8 +938,11 @@ mod tests {
 
     use super::*;
 
+    /// Per-process counter that keeps parallel tests' scratch dirs apart.
     static THEME_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
+    /// Creates a unique scratch dir `owo-theme-test-<label>-<pid>-<seq>` under
+    /// `$CARGO_TARGET_DIR`, else the workspace `target/`. Fails if it cannot be created.
     fn fresh_dir(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
@@ -922,7 +1014,6 @@ mod tests {
         assert_eq!(resolved.accent, OwOTokens::SATIN_BRASS);
         assert_eq!(resolved.border, OwOColor::rgb(38, 41, 48));
 
-        // CommandListening always renders Satin Brass accent & border.
         let cmd_hud = resolved.hud_theme_for_state(HudState::CommandListening);
         assert_eq!(cmd_hud.accent, OwOTokens::SATIN_BRASS);
         assert_eq!(cmd_hud.border.to_hex(), OwOTokens::SATIN_BRASS.to_hex());
@@ -1058,7 +1149,6 @@ mod tests {
                 "sleeping_accent mismatch for {id}"
             );
 
-            // Verify every alias listed in themes.json resolves identically to the canonical preset.
             if let Some(aliases) = entry.get("aliases").and_then(serde_json::Value::as_array) {
                 for alias in aliases {
                     let alias_str = alias.as_str().ok_or("alias must be string")?;
@@ -1214,7 +1304,6 @@ preset = "nord_custom"
         };
         assert_eq!(load_unified_theme(&paths), UnifiedTheme::owo_brass());
 
-        // Oversized owo.toml (> 64 KiB) fails closed.
         let oversized = format!(
             "[theme]\npreset = \"midnight\"\n# {}\n",
             "x".repeat(MAX_THEME_CONFIG_BYTES + 128)
@@ -1239,10 +1328,8 @@ preset = "nord_custom"
         };
         let mut watcher = ThemeWatcher::new(paths);
         assert_eq!(watcher.current(), &UnifiedTheme::owo_brass());
-        // No change -> None.
         assert!(watcher.poll_reload().is_none());
 
-        // Create owo.toml -> reloads to midnight with custom ink.
         fs::write(
             &owo_toml,
             "[theme]\npreset = \"midnight\"\nink = \"#F0F4FF\"\n",
@@ -1253,7 +1340,6 @@ preset = "nord_custom"
         assert_eq!(reloaded.preset_id, "midnight");
         assert_eq!(reloaded.ink, OwOColor::rgb(0xF0, 0xF4, 0xFF));
 
-        // Second poll with no further edits -> None (zero churn).
         assert!(watcher.poll_reload().is_none());
 
         // Modify owo.toml (different content length ensures stamp change even within same second).
@@ -1267,7 +1353,6 @@ preset = "nord_custom"
         assert_eq!(updated.preset_id, "high-contrast");
         assert_eq!(updated.accent, OwOTokens::TELEMETRY_CYAN);
 
-        // Delete owo.toml -> gracefully falls back to canonical OwOTokens.
         fs::remove_file(&owo_toml)?;
         let reverted = watcher
             .poll_reload()

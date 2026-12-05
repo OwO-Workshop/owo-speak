@@ -31,6 +31,9 @@ const TEMP_TOKEN_BYTES: usize = 16;
 const INITIAL_READ_CAPACITY_CAP: usize = 64 * 1024;
 
 /// RAII drop guard that removes an uncommitted staging file from disk.
+///
+/// Holds the temp path while armed and `None` once disarmed; dropping an armed guard unlinks the
+/// file and logs (never panics on) any failure other than `NotFound`.
 #[derive(Debug)]
 struct TempPathGuard(Option<PathBuf>);
 
@@ -47,6 +50,8 @@ impl TempPathGuard {
 }
 
 impl Drop for TempPathGuard {
+    /// Unlinks the temp file if still armed; a removal error other than `NotFound` goes to
+    /// stderr, since `drop` cannot return it.
     fn drop(&mut self) {
         if let Some(path) = self.0.take()
             && let Err(err) = fs::remove_file(&path)
@@ -75,14 +80,18 @@ pub struct StagedPrivateFile {
 }
 
 impl StagedPrivateFile {
-    /// Creates a new uniquely named `0600` temp file inside `dir` (never `/tmp`).
+    /// Creates a new uniquely named `0600` temp file (`.owo-tmp-<32 hex>`) inside `dir` (never
+    /// `/tmp`), creating or tightening `dir` to `0700` first via [`ensure_private_dir`].
+    ///
+    /// Fails when `dir` is unsafe (see [`ensure_private_dir`]), the CSPRNG fails, or the file
+    /// cannot be created or chmodded; a file created before the failure is removed.
     pub fn create(dir: &Path) -> OwoResult<Self> {
         let canonical_dir = ensure_private_dir(dir)?;
         let token = generate_random_hex_token()?;
         let temp_path = canonical_dir.join(format!(".owo-tmp-{token}"));
 
-        // Create exclusively with `O_NOFOLLOW` and mode `0600` inside the owned `0700` dir
-        // so symlink races and predictable `/tmp` attacks are impossible.
+        // `create_new` + `O_NOFOLLOW` in an owned `0700` dir: blocks symlink races and the
+        // predictable-name `/tmp` attack.
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -94,15 +103,14 @@ impl StagedPrivateFile {
                 source,
             })?;
 
-        // Arm the RAII cleanup guard immediately after `open` so a `set_permissions` failure
-        // cannot leak the newly created temp file.
+        // Guard armed before `set_permissions` so its failure cannot leak the temp file.
         let staged = Self {
             dir: canonical_dir,
             file,
             guard: TempPathGuard(Some(temp_path)),
         };
 
-        // Explicitly enforce `0600` via `fchmod` on the open fd regardless of process umask.
+        // `fchmod` on the fd: `mode()` above is masked by the process umask.
         staged
             .file
             .set_permissions(Permissions::from_mode(PRIVATE_FILE_MODE))
@@ -114,12 +122,18 @@ impl StagedPrivateFile {
         Ok(staged)
     }
 
-    /// Returns the temporary file path while still staged.
+    /// Returns the temporary file path while still staged (always `Some` before `commit`).
     pub fn temp_path(&self) -> Option<&Path> {
         self.guard.path()
     }
 
-    /// Writes `bytes`, calls `sync_all()`, and atomically renames onto `filename` in `dir`.
+    /// Writes `bytes`, calls `sync_all()`, and atomically renames onto `filename` in `dir`,
+    /// then fsyncs `dir`. Returns the published path.
+    ///
+    /// `filename` must be one normal path component. Fails with [`OwoError::UnsafePath`] or
+    /// [`OwoError::SymlinkRejected`] on a bad name or a symlink already at the target, or
+    /// [`OwoError::Io`] on a write, sync, or rename error; on any failure before the rename the
+    /// temp file is removed and the target is untouched.
     pub fn commit(mut self, filename: &Path, bytes: &[u8]) -> OwoResult<PathBuf> {
         validate_single_filename(filename)?;
         // `validate_safe_subpath` also rejects an existing symlink at `target_path`.
@@ -149,10 +163,9 @@ impl StagedPrivateFile {
             source,
         })?;
 
-        // Disarm RAII cleanup only after `rename(2)` has atomically published the file.
         guard.disarm();
 
-        // Flush parent directory metadata for crash durability on APFS (`RULE-025`: propagate error).
+        // Fsync the dir so the rename survives a crash on APFS.
         let dir_handle = open_dir_nofollow(&dir)?;
         dir_handle.sync_all().map_err(|source| OwoError::Io {
             context: "sync parent private directory",
@@ -199,7 +212,12 @@ pub fn ensure_private_dir(path: &Path) -> OwoResult<PathBuf> {
 }
 
 /// Validates that relative path `rel` contains no NULs, control chars, `..`, or symlink escapes,
-/// and stays strictly contained inside `root`.
+/// and stays strictly contained inside `root`. Returns `canonical(root)/rel`.
+///
+/// Only the existing prefix of `rel` is checked on disk; components past the first missing one
+/// are lexical only. Fails with [`OwoError::UnsafePath`] on a bad `rel`,
+/// [`OwoError::SymlinkRejected`] on a symlink `root` or component, [`OwoError::PathEscapesRoot`]
+/// if a component resolves outside `root`, or [`OwoError::Io`] on a stat error.
 pub fn validate_safe_subpath(root: &Path, rel: &Path) -> OwoResult<PathBuf> {
     let normal_parts = extract_safe_relative_parts(rel)?;
     let normalized_root = strip_trailing_slashes(root);
@@ -250,7 +268,10 @@ pub fn validate_safe_subpath(root: &Path, rel: &Path) -> OwoResult<PathBuf> {
 }
 
 /// Atomically writes `bytes` to `filename` inside private `0700` `dir` via a `0600`
-/// same-filesystem temp file, `sync_all()`, and `rename(2)`.
+/// same-filesystem temp file, `sync_all()`, and `rename(2)`. Returns the published path.
+///
+/// Creates `dir` at `0700` if missing. Fails as [`StagedPrivateFile::create`] and
+/// [`StagedPrivateFile::commit`] do; a bad `filename` fails before anything touches disk.
 pub fn atomic_write_private(
     dir: &Path,
     filename: impl AsRef<Path>,
@@ -265,6 +286,12 @@ pub fn atomic_write_private(
 
 /// Reads a private file at `rel` inside `root`, refusing symlinks, FIFOs, and insecure
 /// permissions, and enforcing `max_bytes` before allocating the read buffer.
+///
+/// Fails with [`OwoError::UnsafePath`] on a bad `rel` or a non-regular file,
+/// [`OwoError::SymlinkRejected`] on a symlink anywhere on the path,
+/// [`OwoError::InsecurePermissions`] on a writable `root` or a file not owned by the euid or with
+/// any group/other/special bit, [`OwoError::PayloadTooLarge`] when the file is (or grows past)
+/// `max_bytes`, or [`OwoError::Io`] on an open or read error.
 pub fn read_bounded_private(root: &Path, rel: &Path, max_bytes: u64) -> OwoResult<Vec<u8>> {
     let normal_parts = extract_safe_relative_parts(rel)?;
     let normalized_root = strip_trailing_slashes(root);
@@ -328,6 +355,8 @@ pub fn read_bounded_private(root: &Path, rel: &Path, max_bytes: u64) -> OwoResul
 }
 
 /// Validates a directory path lexically (non-empty, no control bytes/chars, no `..`).
+///
+/// Fails with [`OwoError::UnsafePath`] naming the first rule broken.
 fn validate_dir_path_lexical(path: &Path) -> OwoResult<()> {
     let raw = path.as_os_str().as_encoded_bytes();
     if raw.is_empty() {
@@ -359,6 +388,8 @@ fn validate_dir_path_lexical(path: &Path) -> OwoResult<()> {
 }
 
 /// Validates that `filename` is a single normal relative component safe for atomic writes.
+///
+/// Fails with [`OwoError::UnsafePath`] otherwise.
 fn validate_single_filename(filename: &Path) -> OwoResult<()> {
     let parts = extract_safe_relative_parts(filename)?;
     if parts.len() != 1 {
@@ -371,6 +402,8 @@ fn validate_single_filename(filename: &Path) -> OwoResult<()> {
 
 /// Extracts strictly normal components from a relative subpath, rejecting control chars,
 /// `..`, `.`, and absolute paths.
+///
+/// Returns at least one component; fails with [`OwoError::UnsafePath`] on an empty or bad path.
 fn extract_safe_relative_parts(rel: &Path) -> OwoResult<Vec<&OsStr>> {
     let raw = rel.as_os_str().as_encoded_bytes();
     if raw.is_empty() {
@@ -435,6 +468,8 @@ fn strip_trailing_slashes(path: &Path) -> PathBuf {
 }
 
 /// Opens a directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` to refuse symlinks race-free.
+///
+/// Fails as [`map_open_dir_error`] classifies the OS error.
 fn open_dir_nofollow(path: &Path) -> OwoResult<File> {
     OpenOptions::new()
         .read(true)
@@ -447,6 +482,11 @@ fn open_dir_nofollow(path: &Path) -> OwoResult<File> {
 
 /// Verifies ownership and POSIX mode on an open directory fd (`fstat`), optionally tightening
 /// to `0700` via `fchmod` on the same fd (eliminating `lstat -> chmod` TOCTOU races).
+///
+/// Fails with [`OwoError::UnsafePath`] if the fd is not a directory,
+/// [`OwoError::InsecurePermissions`] if it is owned by another UID or group/world-writable, or
+/// [`OwoError::Io`] on an `fstat`/`fchmod` error. A `0750`-style dir passes and, with
+/// `tighten_to_0700`, is chmodded to `0700`.
 fn verify_dir_fd(path: &Path, dir_file: &File, tighten_to_0700: bool) -> OwoResult<()> {
     let meta = dir_file.metadata().map_err(|source| OwoError::Io {
         context: "fstat private directory",
@@ -477,13 +517,16 @@ fn verify_dir_fd(path: &Path, dir_file: &File, tighten_to_0700: bool) -> OwoResu
 
 /// Creates each missing leaf directory component with mode `0700`, walking via `symlink_metadata`
 /// so symlink ancestors are rejected rather than followed, and verifying any raced `AlreadyExists`.
+///
+/// Fails with [`OwoError::SymlinkRejected`] or [`OwoError::UnsafePath`] on a symlink or
+/// non-directory ancestor, [`OwoError::InsecurePermissions`] on an unsafe raced dir, or
+/// [`OwoError::Io`]. Directories created before a failure are left in place.
 fn create_missing_private_dirs(path: &Path) -> OwoResult<()> {
     let mut missing_stack = Vec::new();
     let mut probe = path;
     loop {
         match fs::symlink_metadata(probe) {
             Ok(meta) => {
-                // Reject symlinks on the immediate existing parent of any directory we would create.
                 if meta.file_type().is_symlink() {
                     return Err(OwoError::SymlinkRejected {
                         path: probe.to_path_buf(),
@@ -522,7 +565,7 @@ fn create_missing_private_dirs(path: &Path) -> OwoResult<()> {
                 verify_dir_fd(&dir, &fd, true)?;
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                // Fail closed if a concurrent race created a symlink, foreign dir, or 0o022 dir.
+                // Someone raced us: refuse their dir if it is a symlink, foreign, or writable.
                 let fd = open_dir_nofollow(&dir)?;
                 verify_dir_fd(&dir, &fd, false)?;
             }
@@ -539,6 +582,10 @@ fn create_missing_private_dirs(path: &Path) -> OwoResult<()> {
 
 /// Walks `normal_parts` under `root_fd` using `openat(2)` with `O_NOFOLLOW` on every component
 /// and `O_NONBLOCK` on the final leaf so neither intermediate symlink swaps nor FIFOs can slip past.
+///
+/// Returns the open leaf and its lexical path under `root_path` (for error messages). The leaf's
+/// type is not checked here; the caller `fstat`s it. Fails as [`map_open_dir_error`] classifies
+/// the OS error, or with [`OwoError::UnsafePath`] on empty `normal_parts` or an interior NUL.
 fn open_regular_file_via_openat(
     root_fd: &File,
     root_path: &Path,
@@ -606,13 +653,18 @@ fn open_regular_file_via_openat(
 }
 
 /// Converts a single validated `OsStr` path component into a `CString` for `openat(2)`.
+///
+/// Fails with [`OwoError::UnsafePath`] on an interior NUL.
 fn cstring_from_os_str(part: &OsStr) -> OwoResult<CString> {
     CString::new(part.as_bytes()).map_err(|_| OwoError::UnsafePath {
         reason: "path component contains interior NUL byte".to_owned(),
     })
 }
 
-/// Maps `open`/`openat` OS errors into typed `OwoError` variants.
+/// Maps `open`/`openat` OS errors into typed `OwoError` variants: `ELOOP` and a symlink
+/// `ENOTDIR` become [`OwoError::SymlinkRejected`], other `ENOTDIR` [`OwoError::UnsafePath`], the
+/// rest [`OwoError::Io`] with `context`.
+///
 /// On macOS XNU, `O_DIRECTORY | O_NOFOLLOW` on a symlink returns `ENOTDIR` instead of `ELOOP`,
 /// so we inspect `symlink_metadata` on `ENOTDIR` to classify symlinks as `SymlinkRejected`.
 fn map_open_dir_error(path: &Path, source: std::io::Error, context: &'static str) -> OwoError {
@@ -642,10 +694,13 @@ fn current_euid() -> u32 {
 }
 
 /// Generates a 32-character lowercase hexadecimal CSPRNG token for temporary filenames.
+///
+/// Fails when the system CSPRNG fails.
 fn generate_random_hex_token() -> OwoResult<String> {
     let mut raw = [0_u8; TEMP_TOKEN_BYTES];
     fill_random(&mut raw)?;
     let mut hex = String::with_capacity(TEMP_TOKEN_BYTES * 2);
+    /// Lowercase hex alphabet, indexed by nibble.
     const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
     for byte in raw {
         hex.push(HEX_DIGITS[usize::from(byte >> 4)] as char);

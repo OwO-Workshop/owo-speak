@@ -112,13 +112,17 @@ pub struct VerifyReport {
 }
 
 /// RAII drop guard that deletes an uncommitted `.part` file on drop.
+///
+/// Holds the `.part` path, or `None` once disarmed. A failed delete is logged, not raised.
 struct PartFileGuard(Option<PathBuf>);
 
 impl PartFileGuard {
+    /// The guarded `.part` path; `None` once disarmed.
     fn path(&self) -> Option<&Path> {
         self.0.as_deref()
     }
 
+    /// Forgets the path so drop deletes nothing; call once the file is renamed into place.
     fn disarm(&mut self) {
         self.0 = None;
     }
@@ -139,6 +143,9 @@ impl Drop for PartFileGuard {
 }
 
 /// RAII drop guard that removes the `.owo-staging` root if empty when all inner guards drop.
+///
+/// Declared before the inner guards so it drops after them. A non-empty or missing root is
+/// left alone; any other failure is logged.
 struct EmptyStagingRootGuard(PathBuf);
 
 impl Drop for EmptyStagingRootGuard {
@@ -158,13 +165,17 @@ impl Drop for EmptyStagingRootGuard {
 }
 
 /// RAII drop guard that recursively deletes a staged directory on drop.
+///
+/// Holds the staged path, or `None` once disarmed. A failed delete is logged, not raised.
 struct StagingDirGuard(Option<PathBuf>);
 
 impl StagingDirGuard {
+    /// The guarded staged directory; `None` once disarmed.
     fn path(&self) -> Option<&Path> {
         self.0.as_deref()
     }
 
+    /// Forgets the path so drop deletes nothing; call once the bundle is renamed into place.
     fn disarm(&mut self) {
         self.0 = None;
     }
@@ -187,6 +198,12 @@ impl Drop for StagingDirGuard {
 /// Downloads a pinned model from `source`, verifies exact `byte_size` and streaming `SHA-256`
 /// inside a `0600` `.part` file on the destination filesystem, safely extracts `.mlmodelc`
 /// bundles if applicable, and atomically installs the verified artifact into `dest_dir`.
+///
+/// An archive is also checked against `extracted_byte_size`/`extracted_sha256` when the
+/// manifest pins them, and an existing bundle is replaced atomically. Staged files are removed
+/// on any failure. Fails on an unknown model, a non-HTTPS or unsafe URL, a bad destination, a
+/// transport error, a size or SHA-256 mismatch, an unsafe archive entry, or a symlink at the
+/// install path.
 pub fn download_model(
     manifest: &ModelManifest,
     model_id: &str,
@@ -242,7 +259,6 @@ pub fn download_model(
             allow_coreml_blobs,
         )?;
 
-        // Drop and remove the `.part` archive now that extraction succeeded.
         drop(part_guard);
         if entry.format == ModelFormat::MlxBundle {
             validate_mlx_bundle_required_files(&staged_bundle, &entry.id)?;
@@ -317,6 +333,10 @@ pub fn download_model(
 ///
 /// Unconditionally enforces the pickle hard-ban, symlink rejection, and `0700`/`0600` private
 /// permissions even when `allow_unpinned` is `true`.
+///
+/// Pinned imports must match the manifest size and SHA-256 exactly; unpinned ones are capped at
+/// 16 GiB and the report carries a trust warning. Fails on an unknown model, a symlinked or
+/// wrongly typed source, a pin mismatch, an unsafe bundle entry, or a bad destination.
 pub fn import_local_model(
     manifest: &ModelManifest,
     model_id: &str,
@@ -327,7 +347,7 @@ pub fn import_local_model(
     let entry = manifest.find(model_id)?;
     let normalized_source = paths::strip_trailing_slashes(source_path);
 
-    // Unconditionally reject banned pickle filenames before opening or creating anything (`PROG-064`).
+    // `PROG-064`: a banned pickle name fails before anything is opened or created.
     policy::reject_banned_pickle_filename(&normalized_source)?;
 
     let src_meta = fs::symlink_metadata(&normalized_source).map_err(|source| FetchError::Io {
@@ -553,11 +573,14 @@ pub fn import_local_model(
 
 /// Scans `dir` for installed models, rejecting symlinks, banned pickle files, insecure
 /// permissions, size/SHA-256 mismatches, and missing required models.
+///
+/// Checks every manifest entry and collects every problem before failing, so one run lists them
+/// all; a missing optional model is reported but not a failure. Fails with
+/// [`FetchError::VerificationFailed`] listing every problem, or on an unreadable `dir`.
 pub fn verify_models_dir(manifest: &ModelManifest, dir: &Path) -> FetchResult<VerifyReport> {
     let canonical_dir = paths::validate_existing_models_dir(dir)?;
     let mut failures = Vec::new();
 
-    // First scan the entire directory tree for symlinks, special files, or banned pickle files.
     scan_dir_for_forbidden_entries(&canonical_dir, Path::new(""), &mut failures)?;
 
     let mut verified_models = Vec::with_capacity(manifest.models.len());
@@ -741,6 +764,9 @@ pub fn verify_models_dir(manifest: &ModelManifest, dir: &Path) -> FetchResult<Ve
 /// Computes a deterministic `(total_bytes, lowercase_sha256_hex)` fingerprint for a directory tree,
 /// rejecting symlinks, special files, banned pickle filenames, and (when `enforce_private_perms`)
 /// any directory not `0700` or file not `0600`.
+///
+/// CoreML blob names are allowed only when `root` ends in `.mlmodelc`. Fails as
+/// [`hash_directory_tree_with_context`] does.
 pub fn hash_directory_tree(root: &Path, enforce_private_perms: bool) -> FetchResult<(u64, String)> {
     let allow_coreml_blobs = root
         .extension()
@@ -750,6 +776,10 @@ pub fn hash_directory_tree(root: &Path, enforce_private_perms: bool) -> FetchRes
 
 /// Computes a deterministic `(total_bytes, lowercase_sha256_hex)` fingerprint with explicit
 /// `.mlmodelc` CoreML binary blob context.
+///
+/// Hashes files in byte order of their `/`-joined relative path, each framed as
+/// `F\0<path>\0<len LE>` then its bytes, so renames and moves change the digest. Fails on a
+/// forbidden entry, a wrong mode, an I/O error, or a file that changes length mid-hash.
 pub fn hash_directory_tree_with_context(
     root: &Path,
     enforce_private_perms: bool,
@@ -818,6 +848,9 @@ pub fn hash_directory_tree_with_context(
 /// Safely extracts a `.tar` or `.tar.gz` archive into an already-created `0700` `target_dir`,
 /// enforcing path safety, regular/directory-only entry types, pickle hard-ban, file count ceiling,
 /// and streaming uncompressed byte ceiling.
+///
+/// CoreML blob names stay banned. Returns the uncompressed bytes written; fails as
+/// [`extract_verified_archive_with_context`] does.
 pub fn extract_verified_archive(
     archive_path: &Path,
     is_gzip: bool,
@@ -835,6 +868,10 @@ pub fn extract_verified_archive(
 
 /// Safely extracts a `.tar` or `.tar.gz` archive with explicit `.mlmodelc` CoreML binary blob
 /// allowlist context (`coremldata.bin`, `weight.bin`).
+///
+/// Returns the uncompressed bytes written. Fails on a symlinked or non-regular archive, or as
+/// the tar walk does: an unsafe path, a link or special entry, more than 4096 entries, or
+/// more than `max_uncompressed_bytes`. Partial output is left for the caller's guard.
 pub fn extract_verified_archive_with_context(
     archive_path: &Path,
     is_gzip: bool,
@@ -856,6 +893,11 @@ pub fn extract_verified_archive_with_context(
     }
 }
 
+/// Unpacks tar entries from `reader` into `target_dir` as `0700` dirs and `0600` files.
+///
+/// A directory entry for the root `.` is skipped. Returns the total bytes written. Fails on an
+/// unsafe or root-targeting file path, a symlink, hardlink, or other entry type, more than
+/// [`MAX_ARCHIVE_FILES`] entries, more than `max_uncompressed_bytes`, or an I/O error.
 fn extract_tar_reader<R: Read>(
     reader: R,
     target_dir: &Path,
@@ -935,7 +977,7 @@ fn extract_tar_reader<R: Read>(
                         source,
                     })?;
 
-                // Stream without trusting header size alone to defeat gzip/tar bombs.
+                // Count bytes actually read, not the header's size: a lying header is a tar bomb.
                 loop {
                     let n = entry.read(&mut buf).map_err(|source| FetchError::Io {
                         context: "read tar entry payload",
@@ -984,6 +1026,11 @@ fn extract_tar_reader<R: Read>(
     Ok(total_uncompressed)
 }
 
+/// Streams `reader` into `part_file`, hashing as it goes, then fsyncs the file.
+///
+/// Aborts as soon as more than `max_bytes` arrive. With `pinned`, the final size and SHA-256
+/// must match exactly. Returns `(bytes, sha256_hex)`. Fails with `StreamOversized`,
+/// `StreamTruncated`, `ChecksumMismatch`, or an I/O error.
 fn stream_and_verify_exact<R: Read>(
     reader: &mut R,
     mut part_file: File,
@@ -1047,6 +1094,8 @@ fn stream_and_verify_exact<R: Read>(
     Ok((total_bytes, actual_sha256))
 }
 
+/// Checks an observed size and digest against the pin. Fails with `StreamOversized`,
+/// `StreamTruncated`, or `ChecksumMismatch`, checked in that order.
 fn verify_exact_size_and_hash(
     model_id: &str,
     observed_bytes: u64,
@@ -1078,6 +1127,10 @@ fn verify_exact_size_and_hash(
     Ok(())
 }
 
+/// Hashes a regular file opened with `O_NOFOLLOW`, returning `(bytes, sha256_hex)`.
+///
+/// Fails with `StreamOversized` once the file is longer than `expected_size`, by `fstat` or by
+/// bytes read; fails on a symlink, non-regular file, or I/O error. A short file is returned as is.
 fn hash_regular_file(path: &Path, expected_size: u64) -> FetchResult<(u64, String)> {
     let mut file = open_regular_file_nofollow(path)?;
     let meta = file.metadata().map_err(|source| FetchError::Io {
@@ -1125,6 +1178,9 @@ fn hash_regular_file(path: &Path, expected_size: u64) -> FetchResult<(u64, Strin
     Ok((total_bytes, encode_lower_hex(&hasher.finalize())))
 }
 
+/// Copies the bundle tree at `src_root` into `staged_dest` as `0700` dirs and `0600` files.
+///
+/// Returns the total bytes copied. Fails as [`copy_dir_recursive`] does.
 fn copy_directory_bundle_secure(
     src_root: &Path,
     staged_dest: &Path,
@@ -1147,6 +1203,11 @@ fn copy_directory_bundle_secure(
     Ok(total_bytes)
 }
 
+/// Copies directory `rel` under `src_root` into `staged_dest`, recursing into subdirectories.
+///
+/// `total_bytes` and `file_count` run across the whole tree. Fails on a banned pickle name, a
+/// symlink or special file, more than [`MAX_ARCHIVE_FILES`] entries, more than
+/// `max_total_bytes`, or an I/O error.
 #[allow(clippy::too_many_arguments)]
 fn copy_dir_recursive(
     src_root: &Path,
@@ -1178,7 +1239,6 @@ fn copy_dir_recursive(
         let name = entry.file_name();
         let entry_rel = rel.join(&name);
 
-        // Enforce pickle hard-ban on every nested file and directory unconditionally.
         policy::reject_banned_pickle_relative_path_with_context(&entry_rel, allow_coreml_blobs)?;
 
         let entry_src = entry.path();
@@ -1277,6 +1337,10 @@ fn copy_dir_recursive(
     Ok(())
 }
 
+/// Appends `(relative posix path, absolute path)` for every regular file under `rel` to `out`.
+///
+/// Fails on a banned pickle name, a symlink or special file, a wrong mode when
+/// `enforce_private_perms` (dirs `0700`, files `0600`), or an I/O error.
 fn collect_directory_files(
     root: &Path,
     rel: &Path,
@@ -1355,6 +1419,10 @@ fn collect_directory_files(
     Ok(())
 }
 
+/// Walks the tree under `rel`, pushing a message to `failures` for every banned pickle name,
+/// symlink, or special file instead of stopping at the first. Symlinks are not followed.
+///
+/// Fails only on an I/O error.
 fn scan_dir_for_forbidden_entries(
     root: &Path,
     rel: &Path,
@@ -1407,11 +1475,16 @@ fn scan_dir_for_forbidden_entries(
     Ok(())
 }
 
+/// Creates or validates the `0700` `.owo-staging` dir inside `canonical_dest`.
 fn ensure_staging_root(canonical_dest: &Path) -> FetchResult<PathBuf> {
     let staging_root = canonical_dest.join(STAGING_DIR_NAME);
     Ok(ensure_private_dir(&staging_root)?)
 }
 
+/// Creates a fresh `0600` `.owo-<model>-<token>.part` in `staging_root` with `O_NOFOLLOW`,
+/// returning it with a guard that deletes it on drop.
+///
+/// Fails when the file exists or cannot be created or chmodded.
 fn create_staged_part_file(
     staging_root: &Path,
     model_id: &str,
@@ -1429,7 +1502,7 @@ fn create_staged_part_file(
             source,
         })?;
 
-    // Arm RAII guard immediately after creation so any subsequent chmod failure still cleans up.
+    // Guard before the chmod, so a chmod failure still deletes the file.
     let guard = PartFileGuard(Some(part_path));
     file.set_permissions(Permissions::from_mode(PRIVATE_FILE_MODE))
         .map_err(|source| FetchError::Io {
@@ -1440,6 +1513,9 @@ fn create_staged_part_file(
     Ok((file, guard))
 }
 
+/// Creates a fresh `0700` `.owo-<model>-<token>.dir` in `staging_root`, guarded for deletion.
+///
+/// Fails when it exists or cannot be created or chmodded.
 fn create_staged_dir(staging_root: &Path, model_id: &str) -> FetchResult<StagingDirGuard> {
     let token = next_staging_token(model_id);
     let staged_dir = staging_root.join(format!(".owo-{model_id}-{token}.dir"));
@@ -1461,6 +1537,9 @@ fn create_staged_dir(staging_root: &Path, model_id: &str) -> FetchResult<Staging
     Ok(guard)
 }
 
+/// Creates each missing directory along `rel` under `root` as `0700`, like `mkdir -p`.
+///
+/// Fails on a symlink or non-directory in the path, or an I/O error.
 fn create_private_subdirs_under(root: &Path, rel: &Path) -> FetchResult<()> {
     let mut cur = root.to_path_buf();
     for component in rel.components() {
@@ -1575,6 +1654,7 @@ fn atomic_install_directory(
     }
 }
 
+/// Fails with `SymlinkRejected` when `path` is a symlink; an absent path is fine.
 fn reject_existing_symlink(path: &Path) -> FetchResult<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -1591,6 +1671,10 @@ fn reject_existing_symlink(path: &Path) -> FetchResult<()> {
     }
 }
 
+/// Opens `path` read-only with `O_NOFOLLOW | O_NONBLOCK` and checks it is a regular file.
+///
+/// `O_NONBLOCK` keeps a FIFO from hanging the open. Fails with `SymlinkRejected` on a symlink,
+/// `UnsafePath` on a non-regular file, or an I/O error.
 fn open_regular_file_nofollow(path: &Path) -> FetchResult<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -1620,6 +1704,7 @@ fn open_regular_file_nofollow(path: &Path) -> FetchResult<File> {
     Ok(file)
 }
 
+/// Fsyncs directory `dir` so a rename into it is durable. Fails on an open or sync error.
 fn sync_directory(dir: &Path) -> FetchResult<()> {
     let handle = OpenOptions::new()
         .read(true)
@@ -1636,6 +1721,9 @@ fn sync_directory(dir: &Path) -> FetchResult<()> {
     Ok(())
 }
 
+/// A 24-hex-char token unique to this process, call, and instant, for staging names.
+///
+/// Hashes PID, a counter, wall-clock nanos (`0` if the clock is before 1970), and `label`.
 fn next_staging_token(label: &str) -> String {
     let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -1651,6 +1739,8 @@ fn next_staging_token(label: &str) -> String {
     encode_lower_hex(&digest[..12])
 }
 
+/// Checks an MLX bundle has `config.json`, `model.safetensors`, and `tokenizer.json` as
+/// regular files. Fails with `InvalidDestination` naming the first missing or bad one.
 fn validate_mlx_bundle_required_files(bundle_dir: &Path, model_id: &str) -> FetchResult<()> {
     for required in ["config.json", "model.safetensors", "tokenizer.json"] {
         let candidate = bundle_dir.join(required);
@@ -1672,6 +1762,7 @@ fn validate_mlx_bundle_required_files(bundle_dir: &Path, model_id: &str) -> Fetc
     Ok(())
 }
 
+/// Builds an [`InstallReport`]; an `unpinned` import gets a trust warning with its size and digest.
 fn build_install_report(
     entry: &ModelEntry,
     installed_path: PathBuf,
@@ -1709,7 +1800,7 @@ pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Helper to compute the SHA-256 hex digest of an in-memory byte slice.
+/// Lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     encode_lower_hex(&digest)
