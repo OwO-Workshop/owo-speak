@@ -7,9 +7,11 @@
 use std::ffi::{CString, c_char, c_float};
 use std::time::Instant;
 
+use owo_audio::rms_safe;
 use zeroize::Zeroizing;
 
 use crate::error::{AsrError, AsrResult};
+use crate::filter::DEFAULT_MIN_RMS_FLOOR;
 use crate::types::{AsrBackend, AsrMetrics, AsrRequest, AsrSegment, AsrTranscript, WordSpan};
 
 /// Maximum number of contextual hotword terms supported by Apple `DictationTranscriber`
@@ -167,6 +169,12 @@ impl AsrBackend for AppleSpeechBackend {
         let rtfx = AsrMetrics::compute_rtfx(duration_ms, inference_ms);
 
         let trimmed = raw_text.trim();
+        if trimmed.is_empty() && rms_safe(request.samples_16k()) >= DEFAULT_MIN_RMS_FLOOR {
+            return Err(AsrError::InferenceFailed {
+                backend: "apple-speech-macos26",
+                detail: "Apple Speech returned no text for non-silent audio".to_owned(),
+            });
+        }
         if trimmed.is_empty() {
             return Ok(AsrTranscript::empty(AsrMetrics {
                 audio_duration_ms: duration_ms,

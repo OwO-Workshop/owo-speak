@@ -484,4 +484,77 @@ mod apple_speech_tests {
             AppleSpeechAvailability::AssetsMissing | AppleSpeechAvailability::OsUnsupported
         ));
     }
+
+    fn sim_backend(reply: &str) -> AsrResult<AppleSpeechBackend> {
+        AppleSpeechBackend::with_runtime(
+            AppleSpeechConfig::default(),
+            Box::new(SimAppleSpeech {
+                availability: AppleSpeechAvailability::Available,
+                captured_terms: Arc::new(Mutex::new(Vec::new())),
+                captured_adds_punctuation: Arc::new(Mutex::new(Vec::new())),
+                reply: reply.to_owned(),
+            }),
+        )
+    }
+
+    #[test]
+    fn apple_speech_empty_text_from_non_silent_audio_is_an_error() -> AsrResult<()> {
+        let mut backend = sim_backend("  ")?;
+        let speech = AsrRequest::new(vec![0.1_f32; 8_000], None, None, 0)?;
+        assert!(matches!(
+            backend.transcribe_segment(&speech),
+            Err(AsrError::InferenceFailed {
+                backend: "apple-speech-macos26",
+                ..
+            })
+        ));
+
+        let silence = AsrRequest::new(vec![0.0_f32; 8_000], None, None, 0)?;
+        assert!(backend.transcribe_segment(&silence)?.is_empty());
+        Ok(())
+    }
+
+    /// Live smoke test of the real shim: set `OWO_SPEAK_APPLE_SPEECH_LIVE=1` on macOS 26 with
+    /// the en-US dictation assets installed. Synthesizes speech with `say`.
+    #[test]
+    fn live_apple_speech_transcribes_say_clip_when_enabled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if std::env::var_os("OWO_SPEAK_APPLE_SPEECH_LIVE").is_none() {
+            return Ok(());
+        }
+        let wav = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("owo-asr-apple-speech-{}.wav", std::process::id()));
+        let status = std::process::Command::new("/usr/bin/say")
+            .arg("-o")
+            .arg(&wav)
+            .args([
+                "--data-format=LEI16@16000",
+                "The quick brown fox jumps over the lazy dog",
+            ])
+            .status()?;
+        assert!(status.success(), "say failed: {status}");
+        let bytes = std::fs::read(&wav);
+        std::fs::remove_file(&wav)?;
+        let bytes = bytes?;
+        let data_at = bytes
+            .windows(4)
+            .position(|w| w == b"data")
+            .ok_or("wav has no data chunk")?;
+        let pcm = bytes.get(data_at + 8..).ok_or("wav data chunk truncated")?;
+        let samples: Vec<f32> = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| f32::from(i16::from_le_bytes(*b)) / 32_768.0)
+            .collect();
+
+        let mut backend = AppleSpeechBackend::open(AppleSpeechConfig::default())?;
+        let transcript = backend.transcribe_segment(&AsrRequest::new(samples, None, None, 0)?)?;
+        let text = transcript.full_text().expose().to_lowercase();
+        eprintln!("apple-speech: `{text}`");
+        for word in ["quick", "fox", "lazy", "dog"] {
+            assert!(text.contains(word), "missing `{word}` in `{text}`");
+        }
+        Ok(())
+    }
 }
