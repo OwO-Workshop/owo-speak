@@ -704,6 +704,28 @@ fn markup_tag_openers(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Returns each alphanumeric run of 2+ chars that starts with a letter glued to an alphanumeric
+/// char by one `.`, `,`, `;`, `:`, `!` or `?` and no space (`HELLO` in `passed.HELLO`). Single
+/// letters (`e.g.`, `a.m.`) and digit runs (`4.50`, `10:05`) are not returned.
+fn glued_word_runs(text: &str) -> Vec<&str> {
+    text.match_indices(['.', ',', ';', ':', '!', '?'])
+        .filter(|&(i, _)| {
+            text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+        })
+        .filter_map(|(i, _)| {
+            let rest = &text[i + 1..];
+            rest.chars().next().filter(|c| c.is_alphabetic())?;
+            let len = rest
+                .find(|c: char| !c.is_alphanumeric())
+                .unwrap_or(rest.len());
+            (rest[..len].chars().count() >= 2).then(|| &rest[..len])
+        })
+        .collect()
+}
+
 /// Layer 1: pushes `ChatbotPreamble`, `SafetyRefusal`, `UnexpectedCodeFence` and `WrappingQuotes`.
 ///
 /// A preamble is a strict or soft lead-in or an assistant reply phrase, in the text before the
@@ -1135,6 +1157,20 @@ fn check_layer4_novel_high_risk_entities(
     if markup_tag_openers(cand_lower)
         .into_iter()
         .any(|opener| !present_in_trusted(opener))
+    {
+        push_unique(violations, GuardViolation::NovelOverrideToken);
+    }
+
+    // A word glued on after punctuation (`passed.HELLO`) must be grounded, even a stopword.
+    let trusted_tokens: HashSet<String> = trusted_sources_lower
+        .iter()
+        .map(String::as_str)
+        .chain(input.active_candidates.iter().map(|c| c.canonical.as_str()))
+        .flat_map(|src| split_grounding_tokens(src, false))
+        .collect();
+    if glued_word_runs(candidate)
+        .into_iter()
+        .any(|run| !trusted_tokens.contains(&run.to_ascii_lowercase()))
     {
         push_unique(violations, GuardViolation::NovelOverrideToken);
     }
