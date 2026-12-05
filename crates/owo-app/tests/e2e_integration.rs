@@ -1210,6 +1210,36 @@ fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_ba
 }
 
 #[test]
+fn e2e_eval_json_prints_the_report_then_exits_nonzero_when_a_gate_fails() -> TestResult {
+    let root = fresh_test_root("json-gate-fail")?;
+    let baseline = root.join("b.json");
+    fs::write(
+        &baseline,
+        r#"{"schema_version":1,"name":"impossible","backend":"deterministic","suite":"wispr","thresholds":{"min_formatting_match_score":0.99}}"#,
+    )?;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_owo-speak"))
+        .args([
+            "eval",
+            "--suite",
+            "wispr",
+            "--backend",
+            "deterministic",
+            "--json",
+        ])
+        .arg("--baseline")
+        .arg(&baseline)
+        .env("HOME", &root)
+        .output()?;
+    assert!(!out.status.success(), "a failed gate must exit non-zero");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["all_gates_passed"], false);
+    assert!(report["metrics"]["formatting"]["formatting_match_score"].is_f64());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("evaluation gate failed"));
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
 fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> TestResult {
     use owo_app::{
         DesktopCommand, LiveDesktopCoordinator, TranscriptFeedModel, WorkerEvent, parse_trigger_key,

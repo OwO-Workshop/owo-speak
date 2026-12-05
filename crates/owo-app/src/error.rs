@@ -29,6 +29,9 @@ pub enum AppError {
     EvalGateFailed {
         /// Concise failure summary citing failed gates.
         summary: String,
+        /// The `--json` report, which `owo-speak` prints to stdout before the error; `None` without
+        /// `--json` or when the run stopped before a report existed.
+        report_json: Option<String>,
     },
     /// Filesystem or OS I/O error with operation context.
     #[error("i/o error during {context}: {source}")]

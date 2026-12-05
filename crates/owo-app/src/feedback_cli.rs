@@ -1949,6 +1949,7 @@ fn percentile_u64(sorted: &[u64], pct: usize) -> u64 {
 /// Runs `owo-speak eval` inside an `AppEnv`, supporting `--suite dogfood`, `--suite dogfood-audio`
 /// (in-memory `.owoa` decrypt -> `decode_wav_bytes` -> ASR + cleanup), `--compare-last`, and
 /// `--record-history` backed by encrypted `eval_history.enc`.
+/// A failed gate under `--json` still carries the report in `EvalGateFailed::report_json`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_eval_in_env<K, C>(
     env: &mut AppEnv<K, C>,
@@ -1989,6 +1990,15 @@ where
         })?;
     }
 
+    let report_json = json_output
+        .then(|| serde_json::to_string_pretty(&outcome))
+        .transpose()
+        .map_err(|err| AppError::Config {
+            context: "eval report json",
+            message: err.to_string(),
+        })?
+        .map(|text| format!("{text}\n"));
+
     let report = &outcome.report;
     if !report.all_gates_passed {
         let failed: Vec<String> = report
@@ -2004,15 +2014,12 @@ where
             .collect();
         return Err(AppError::EvalGateFailed {
             summary: failed.join("; "),
+            report_json,
         });
     }
 
-    if json_output {
-        let text = serde_json::to_string_pretty(&outcome).map_err(|err| AppError::Config {
-            context: "eval report json",
-            message: err.to_string(),
-        })?;
-        return Ok(format!("{text}\n"));
+    if let Some(text) = report_json {
+        return Ok(text);
     }
 
     let cleanup_lat = report.latency.by_stage.get("cleanup");
