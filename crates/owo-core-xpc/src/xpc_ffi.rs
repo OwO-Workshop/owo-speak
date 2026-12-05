@@ -200,6 +200,7 @@ impl XpcPeerAuthPolicy {
 
 /// Owned RAII handle wrapping a macOS `xpc_shmem_t` object.
 pub struct XpcShmemHandle {
+    /// The owned `xpc_shmem_t`; released on drop.
     raw: NonNull<c_void>,
 }
 
@@ -267,6 +268,7 @@ impl Drop for XpcShmemHandle {
 /// Owned RAII client connection to the App-Sandboxed `dev.constdecimalserrno.owo-speak.core`
 /// XPC service, enforcing peer authentication before activation.
 pub struct XpcClientConnection {
+    /// The owned, activated `xpc_connection_t`; released on drop.
     conn: NonNull<c_void>,
 }
 
@@ -596,6 +598,8 @@ pub unsafe fn run_xpc_main(peer_handler: RawXpcPeerCallback) -> ! {
     unsafe { owo_xpc_main_run(peer_handler) }
 }
 
+/// Event handler for the client connection: replies are synchronous, so unsolicited events are
+/// ignored.
 unsafe extern "C" fn noop_client_event_handler(
     _peer: RawXpcObject,
     _event: RawXpcObject,

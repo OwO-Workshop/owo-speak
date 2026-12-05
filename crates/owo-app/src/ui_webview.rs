@@ -215,6 +215,7 @@ pub fn render_speak_webview_html(snapshot: &SpeakWebViewSnapshot) -> String {
     html
 }
 
+/// Writes the header: product title, the zero-network badge and the doctor's health badge.
 fn render_topbar(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let health_badge = if snapshot.doctor.healthy {
         "<span class=\"owo-badge owo-badge-ok\">Healthy</span>"
@@ -257,6 +258,7 @@ fn render_topbar(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let _ = writeln!(html, "  </header>");
 }
 
+/// Writes the five-panel navigation with a count badge on the vocabulary entry.
 fn render_sidebar(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let _ = writeln!(
         html,
@@ -309,6 +311,7 @@ fn render_sidebar(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let _ = writeln!(html, "  </nav>");
 }
 
+/// Writes the status panel: backends, LoRA adapter and control-socket state.
 fn render_status_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let asr = escape_html(&snapshot.doctor.backends.asr);
     let cleanup = escape_html(&snapshot.doctor.backends.cleanup);
@@ -402,6 +405,7 @@ fn render_status_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let _ = writeln!(html, "    </section>");
 }
 
+/// Writes the settings panel: active theme (with its selector) and the `speak.toml` values.
 fn render_settings_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let cfg = &snapshot.config;
     let _ = writeln!(
@@ -492,13 +496,13 @@ fn render_trigger_choices(html: &mut String, token: &str, current: &str) {
     );
 }
 
+/// Writes the dictionary and snippets cards; snippet payloads are never rendered.
 fn render_vocab_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let _ = writeln!(
         html,
         "    <section class=\"owo-stack\" data-owo-panel=\"vocab\" id=\"panel-vocab\" hidden>"
     );
 
-    // Dictionary card
     let _ = writeln!(html, "      <article class=\"owo-card\">");
     let _ = writeln!(
         html,
@@ -535,7 +539,7 @@ fn render_vocab_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let _ = writeln!(html, "        </div>");
     let _ = writeln!(html, "      </article>");
 
-    // Snippets card (triggers only; payloads redacted in static HTML export!)
+    // Triggers only: payloads are redacted in the static HTML export.
     let _ = writeln!(html, "      <article class=\"owo-card\">");
     let _ = writeln!(
         html,
@@ -567,6 +571,7 @@ fn render_vocab_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let _ = writeln!(html, "    </section>");
 }
 
+/// Writes the feedback panel: vault state and telemetry counts, never raw text.
 fn render_feedback_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let tel = &snapshot.feedback_telemetry;
     let apsr = tel
@@ -632,6 +637,7 @@ fn render_feedback_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let _ = writeln!(html, "    </section>");
 }
 
+/// Writes the transcripts panel: the indexed count only, never a transcript body.
 fn render_transcripts_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let _ = writeln!(
         html,
@@ -674,6 +680,7 @@ fn render_transcripts_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) 
     let _ = writeln!(html, "    </section>");
 }
 
+/// Writes one metric card; `label`, `value` and `sub` are HTML-escaped.
 fn render_metric_card(html: &mut String, label: &str, value: &str, sub: &str) {
     let _ = writeln!(html, "        <article class=\"owo-card\">");
     let _ = writeln!(html, "          <div class=\"owo-card-body\">");
@@ -696,6 +703,7 @@ fn render_metric_card(html: &mut String, label: &str, value: &str, sub: &str) {
     let _ = writeln!(html, "        </article>");
 }
 
+/// Writes one two-cell table row; `key` and `value` are HTML-escaped.
 fn render_kv_row(html: &mut String, key: &str, value: &str) {
     let _ = writeln!(
         html,
@@ -705,6 +713,7 @@ fn render_kv_row(html: &mut String, key: &str, value: &str) {
     );
 }
 
+/// Concatenates the embedded token, theme and UI-kit CSS with the panel styles.
 fn build_inline_css() -> String {
     let mut css = String::with_capacity(
         EMBEDDED_TOKENS_CSS.len() + EMBEDDED_THEMES_CSS.len() + EMBEDDED_OWO_UI_CSS.len() + 512,
@@ -725,6 +734,7 @@ fn build_inline_css() -> String {
     css
 }
 
+/// Concatenates the embedded UI-kit JS with the theme-switch and panel-navigation boot script.
 fn build_inline_js() -> String {
     let mut js = String::with_capacity(EMBEDDED_OWO_UI_JS.len() + 2048);
     js.push_str(EMBEDDED_OWO_UI_JS);
@@ -822,6 +832,8 @@ fn build_inline_js() -> String {
     js
 }
 
+/// Normalises `raw` (trimmed, lower-cased, `-` as `_`) to a shared theme preset id, falling back
+/// to `owo_brass` for an unknown one.
 fn canonical_webview_preset(raw: &str) -> &'static str {
     let key = raw.trim().to_ascii_lowercase().replace('-', "_");
     for preset in SHARED_THEME_PRESETS {
@@ -832,6 +844,7 @@ fn canonical_webview_preset(raw: &str) -> &'static str {
     "owo_brass"
 }
 
+/// Human label for a theme preset id; unknown ids read as `OwO Brass`.
 fn theme_display_label(preset: &str) -> &'static str {
     match preset {
         "owo_brass" => "OwO Brass",
@@ -847,6 +860,7 @@ fn theme_display_label(preset: &str) -> &'static str {
     }
 }
 
+/// Escapes `&`, `<`, `>` and both quote characters so `raw` is safe in HTML text and attributes.
 fn escape_html(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -862,11 +876,13 @@ fn escape_html(raw: &str) -> String {
     out
 }
 
+/// Standard base64 of the SHA-256 digest of `bytes`, the form a CSP hash source takes.
 fn sha256_base64(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     base64_encode(&digest)
 }
 
+/// Standard padded base64 (RFC 4648 alphabet) of `input`.
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -992,7 +1008,6 @@ mod tests {
     fn webview_bundle_embeds_ui_kit_all_9_themes_strict_csp_and_escapes_html() {
         let html = render_speak_webview_html(&sample_snapshot());
 
-        // Strict CSP with computed SHA-256 hashes, zero unsafe-inline / unsafe-eval.
         assert!(html.contains("Content-Security-Policy"));
         assert!(html.contains("default-src 'self'"));
         assert!(html.contains("object-src 'none'"));
@@ -1000,12 +1015,10 @@ mod tests {
         assert!(!html.contains("unsafe-inline"));
         assert!(!html.contains("unsafe-eval"));
 
-        // Zero external CDN / network asset links.
         assert!(!html.contains("href=\"http"));
         assert!(!html.contains("src=\"http"));
         assert!(!html.contains("url(http"));
 
-        // Embedded .owo-spec/ui-kit + themes.css + all 9 OwO Line themes present.
         assert!(html.contains("data-owo-theme=\"nord\""));
         assert!(html.contains("OwOUI"));
         assert!(html.contains("--owo-bg-window"));
@@ -1016,7 +1029,6 @@ mod tests {
             );
         }
 
-        // All 5 panels rendered.
         for panel in ["status", "settings", "vocab", "feedback", "transcripts"] {
             assert!(
                 html.contains(&format!("data-owo-panel=\"{panel}\"")),
@@ -1024,7 +1036,6 @@ mod tests {
             );
         }
 
-        // Dynamic strings strictly HTML-escaped (zero XSS).
         assert!(html.contains("my &lt;secret&gt; trigger"));
         assert!(html.contains("Q4 &lt;Architecture&gt; Review"));
         assert!(!html.contains("<secret>"));

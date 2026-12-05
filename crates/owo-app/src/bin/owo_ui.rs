@@ -14,6 +14,7 @@ use owo_app::live_app::{bench_dictation_wav, run_live_desktop_app};
 use owo_app::ui_host::{UiHostConfig, UiHostController};
 use owo_core::disable_core_dumps;
 
+/// Builds the host config from `speak.toml`, using defaults when the paths or file cannot be read.
 fn load_host_config() -> UiHostConfig {
     let speak_cfg = AppPaths::from_default_env()
         .ok()

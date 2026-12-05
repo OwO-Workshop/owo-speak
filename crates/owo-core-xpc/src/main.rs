@@ -26,6 +26,7 @@ use owo_core_xpc::{
     run_xpc_main, send_reply_payload,
 };
 
+/// The engine type `owo-core.xpc` serves: live ASR, live cleanup, Keychain-keyed store.
 type LiveEngine = CoreEngine<LiveAsrBox, LiveCleanupBackend, KeychainKeyProvider>;
 
 /// Stand-in ASR when neither Parakeet nor Apple Speech opens: every call fails with the reason,
@@ -94,7 +95,10 @@ fn open_backends(config: &BackendConfig) -> Reconfigured<LiveAsrBox, LiveCleanup
     }
 }
 
+/// The one engine, set by [`init_engine`] before `xpc_main` starts; the mutex serialises requests.
 static ENGINE: OnceLock<Mutex<LiveEngine>> = OnceLock::new();
+/// The consumer end of the client's shared-memory PCM ring, replaced whenever a request hands
+/// over a new one.
 static ACTIVE_SHMEM: OnceLock<Mutex<Option<DualChannelShmemRing>>> = OnceLock::new();
 
 fn main() -> ExitCode {
@@ -121,6 +125,10 @@ fn main() -> ExitCode {
     }
 }
 
+/// Opens the transcript store and builds the default dictation pipeline and backend config,
+/// then stores the reconfigurable engine in [`ENGINE`] and an empty slot in [`ACTIVE_SHMEM`].
+///
+/// Fails with a message if the store or pipeline cannot open or either static is already set.
 fn init_engine(core_dumps_disabled: bool) -> Result<(), String> {
     let store_dir = default_transcript_store_dir().map_err(|err| err.to_string())?;
     let store = TranscriptStore::open(store_dir, KeychainKeyProvider::default_speak())
@@ -151,6 +159,8 @@ fn init_engine(core_dumps_disabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Peer requirement for incoming connections: `OWO_SPEAK_XPC_PEER_REQUIREMENT` as a code-signing
+/// requirement when set and non-empty, otherwise the `owo-ui` bundle id.
 fn peer_auth_policy() -> XpcPeerAuthPolicy {
     if let Ok(req) = std::env::var("OWO_SPEAK_XPC_PEER_REQUIREMENT") {
         let trimmed = req.trim();
@@ -163,6 +173,11 @@ fn peer_auth_policy() -> XpcPeerAuthPolicy {
     XpcPeerAuthPolicy::bundle_identifier_pinned(OWO_UI_BUNDLE_ID)
 }
 
+/// `xpc_main` peer handler: authenticates `peer` against [`peer_auth_policy`] and activates it
+/// with [`handle_peer_event`]. A peer that fails authentication is cancelled, never activated.
+///
+/// # Safety
+/// `peer` must be a fresh inactive `xpc_connection_t` from `xpc_main`.
 unsafe extern "C" fn handle_incoming_peer(peer: RawXpcObject) {
     let policy = peer_auth_policy();
     // SAFETY: `peer` is a freshly delivered inactive `xpc_connection_t` from `xpc_main`.
@@ -171,6 +186,13 @@ unsafe extern "C" fn handle_incoming_peer(peer: RawXpcObject) {
     }
 }
 
+/// Handles one request frame: stashes any shared-memory ring, runs the engine, and replies with
+/// the (zeroizing) response bytes. An engine-lock failure or a bad frame gets an error reply.
+///
+/// Events that are not request dictionaries get no reply.
+///
+/// # Safety
+/// `peer` and `event` must be live XPC objects for the duration of the call.
 unsafe extern "C" fn handle_peer_event(peer: RawXpcObject, event: RawXpcObject, _ctx: *mut c_void) {
     // SAFETY: `event` is a live `xpc_object_t` delivered to this event handler.
     let Some(extracted) = (unsafe { extract_event_payload(event, MAX_XPC_FRAME_BYTES) }) else {

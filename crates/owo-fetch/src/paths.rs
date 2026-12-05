@@ -210,6 +210,8 @@ pub(crate) fn strip_trailing_slashes(path: &Path) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(&bytes[..end]))
 }
 
+/// Rejects, without touching the filesystem, a destination that is empty, holds control
+/// bytes or characters, or has a `..` component, with [`FetchError::InvalidDestination`].
 fn validate_destination_lexical(path: &Path) -> FetchResult<()> {
     let raw = path.as_os_str().as_encoded_bytes();
     if raw.is_empty() {
@@ -280,12 +282,14 @@ fn reject_unsafe_existing_parent(dest: &Path) -> FetchResult<()> {
     Ok(())
 }
 
+/// Whether any component of `path` ends in `.app`.
 fn is_inside_app_bundle(path: &Path) -> bool {
     path.components().any(|component| {
         matches!(component, Component::Normal(seg) if seg.to_string_lossy().ends_with(".app"))
     })
 }
 
+/// Reads env var `key` as a path, treating unset and empty as `None`.
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .filter(|val| !val.is_empty())
@@ -323,7 +327,6 @@ mod tests {
         let override_dir = fake_home.join("Library/Application Support/owo-speak/models");
         let cli_dir = fake_home.join("Applications/OwO Speak.app/Contents/Resources/models");
 
-        // 1. Default XPC container: compatible, no warning.
         let env_default = PathEnv {
             home_dir: Some(fake_home.clone()),
             models_dir_override: None,
@@ -334,7 +337,6 @@ mod tests {
         assert_eq!(r1.path, xpc_default);
         assert!(r1.ane_sandbox_warning.is_none());
 
-        // 2. App Group overrides default: compatible, no warning.
         let env_group = PathEnv {
             home_dir: Some(fake_home.clone()),
             models_dir_override: None,
@@ -345,7 +347,6 @@ mod tests {
         assert_eq!(r2.path, group_dir.join("models"));
         assert!(r2.ane_sandbox_warning.is_none());
 
-        // 3. OWO_SPEAK_MODELS_DIR overrides App Group: outside container -> emits ANE warning.
         let env_override = PathEnv {
             home_dir: Some(fake_home.clone()),
             models_dir_override: Some(override_dir.clone()),
@@ -356,19 +357,16 @@ mod tests {
         assert_eq!(r3.path, override_dir);
         assert!(r3.ane_sandbox_warning.is_some());
 
-        // 4. --dest beats everything: inside .app bundle -> no ANE warning.
         let r4 = resolve_destination(Some(&cli_dir), &env_override)?;
         assert_eq!(r4.source, DestinationSource::CliFlag);
         assert_eq!(r4.path, cli_dir);
         assert!(r4.ane_sandbox_warning.is_none());
 
-        // 5. Traversal in --dest is rejected.
         assert!(matches!(
             resolve_destination(Some(Path::new("/var/empty/../escape")), &env_default),
             Err(FetchError::Core(OwoError::UnsafePath { .. }))
         ));
 
-        // 6. Missing HOME with no overrides fails closed.
         assert!(matches!(
             resolve_destination(None, &PathEnv::default()),
             Err(FetchError::InvalidDestination { .. })
@@ -380,7 +378,6 @@ mod tests {
     fn prepare_destination_rejects_group_world_writable_parent_and_symlinks() -> FetchResult<()> {
         let root = test_temp_root("parents")?;
 
-        // Group-writable parent (0o775) rejected.
         let writable_group = root.join("group-writable");
         fs::create_dir(&writable_group).map_err(|source| FetchError::Io {
             context: "create group-writable parent",
@@ -397,7 +394,6 @@ mod tests {
             Err(FetchError::Core(OwoError::InsecurePermissions { .. }))
         ));
 
-        // World-writable parent (0o777) rejected.
         let writable_world = root.join("world-writable");
         fs::create_dir(&writable_world).map_err(|source| FetchError::Io {
             context: "create world-writable parent",
@@ -414,7 +410,6 @@ mod tests {
             Err(FetchError::Core(OwoError::InsecurePermissions { .. }))
         ));
 
-        // Symlink destination rejected.
         let real_dir = root.join("real-dest");
         fs::create_dir(&real_dir).map_err(|source| FetchError::Io {
             context: "create real dest",
@@ -436,13 +431,11 @@ mod tests {
             Err(FetchError::Core(OwoError::SymlinkRejected { .. }))
         ));
 
-        // Symlink parent rejected.
         assert!(matches!(
             prepare_destination_dir(&link_dest.join("models")),
             Err(FetchError::Core(OwoError::SymlinkRejected { .. }))
         ));
 
-        // Clean 0700 parent succeeds and creates 0700 dest.
         let clean_dest = root.join("clean-parent").join("models");
         let canonical = prepare_destination_dir(&clean_dest)?;
         let mode = fs::symlink_metadata(&canonical)

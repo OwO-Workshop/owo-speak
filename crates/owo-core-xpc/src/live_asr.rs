@@ -226,6 +226,10 @@ pub fn discover_coreml_parakeet_config(
     Ok(None)
 }
 
+/// Checks `cfg`'s own invariants, then that each of the four model bundles (preprocessor,
+/// encoder, decoder, joint) is a valid `.mlmodelc` under the approved root within `limits`.
+///
+/// Fails with a message naming the first bad bundle.
 fn validate_coreml_parakeet_config(
     cfg: &CoreMlParakeetConfig,
     limits: &ModelBundleLimits,
@@ -341,6 +345,10 @@ pub fn open_live_asr_backend_for_model(
     ))
 }
 
+/// Opens the CoreML ANE Parakeet backend from `models_dir`.
+///
+/// Returns `Ok(None)` when no Parakeet bundle is installed. Fails with a message when one is
+/// found but invalid or fails to load.
 fn try_open_coreml_parakeet(
     models_dir: &Path,
     preferred_model_id: Option<&str>,

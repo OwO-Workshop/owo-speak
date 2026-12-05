@@ -144,6 +144,8 @@ fn deterministic_first(request: &CleanupRequest) -> CleanupRequest {
     }
 }
 
+/// Copies `request`'s phonetic candidates and token cap onto a request for `user_turn` and
+/// `transcript`.
 fn clone_request(request: &CleanupRequest, user_turn: &str, transcript: &str) -> CleanupRequest {
     let out = CleanupRequest::new(user_turn, transcript)
         .with_phonetic_candidates(request.phonetic_candidates().to_vec());
@@ -315,6 +317,10 @@ pub fn resolve_live_cleanup_backend(
     }
 }
 
+/// Finds the Qwen3 MLX bundle for `model_id`: `OWO_SPEAK_CLEANUP_MODEL` wins and must be valid
+/// (no search happens if it is set), else the bundle is discovered under `models_dir`.
+///
+/// Fails with a message saying what is missing or that the models dir does not exist.
 fn discover_qwen3_model_dir_checked(
     models_dir: Option<&Path>,
     model_id: &str,
@@ -403,6 +409,8 @@ fn resolve_lora_adapter_input(
     Ok(Some((bundle_dir.to_path_buf(), candidate)))
 }
 
+/// Picks the LoRA adapter file in `dir`, preferring `adapters.safetensors` over
+/// `adapter_model.safetensors`; fails with a message when neither exists.
 fn pick_adapter_filename_in_dir(dir: &Path) -> Result<&'static str, String> {
     for candidate in ["adapters.safetensors", "adapter_model.safetensors"] {
         if dir.join(candidate).is_file() {
@@ -415,6 +423,11 @@ fn pick_adapter_filename_in_dir(dir: &Path) -> Result<&'static str, String> {
     ))
 }
 
+/// Loads the Qwen3 config, tokenizer and Metal weights from `bundle_dir`, applying the LoRA
+/// adapter when one is given.
+///
+/// Returns the engine plus the adapter path actually applied. Fails with a message naming the
+/// stage that broke.
 fn try_open_qwen3_metal(
     bundle_dir: &Path,
     lora_adapter_path: Option<&Path>,

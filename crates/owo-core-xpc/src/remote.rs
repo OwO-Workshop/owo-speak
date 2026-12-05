@@ -70,6 +70,7 @@ fn static_backend_name(name: Option<&str>) -> &'static str {
     }
 }
 
+/// Codec error for a reply whose variant does not match the request `operation`.
 fn unexpected(operation: &'static str, response: &CoreResponse) -> XpcCoreError {
     XpcCoreError::Codec {
         context: operation,
@@ -79,13 +80,18 @@ fn unexpected(operation: &'static str, response: &CoreResponse) -> XpcCoreError 
 
 /// Transport plus the `Configure` it must (re)send before use.
 struct RemoteCore<T> {
+    /// Transport every request travels over.
     transport: T,
+    /// Config re-sent as `Configure` whenever the XPC may have forgotten it.
     config: BackendConfig,
+    /// `true` until `config` is acknowledged, and again after a transport error.
     needs_configure: bool,
+    /// Backends the XPC reported on the last `Configure`.
     backends: CoreBackends,
 }
 
 impl<T: CoreTransport> RemoteCore<T> {
+    /// Builds the core and sends `config` as `Configure` straight away; fails if that call does.
     fn connect(transport: T, config: BackendConfig) -> XpcCoreResult<Self> {
         let mut core = Self {
             transport,
@@ -97,6 +103,7 @@ impl<T: CoreTransport> RemoteCore<T> {
         Ok(core)
     }
 
+    /// Sends `Configure` if one is owed and records the backends the XPC reports; no-op otherwise.
     fn ensure_configured(&mut self) -> XpcCoreResult<()> {
         if self.needs_configure {
             let reply = self.send(&CoreRequest::Configure(self.config.clone()), None)?;
@@ -106,6 +113,10 @@ impl<T: CoreTransport> RemoteCore<T> {
         Ok(())
     }
 
+    /// Sends one request, turning an error reply into [`XpcCoreError::Remote`].
+    ///
+    /// A transport failure marks the core as needing `Configure` again, since the XPC may have
+    /// relaunched.
     fn send(&mut self, request: &CoreRequest, pcm: Option<&[u8]>) -> XpcCoreResult<CoreResponse> {
         match self.transport.call_with_pcm(request, pcm) {
             Ok(CoreResponse::Error { code, message }) => {
@@ -121,6 +132,9 @@ impl<T: CoreTransport> RemoteCore<T> {
         }
     }
 
+    /// Sends `request` after making sure the core is configured.
+    ///
+    /// If the XPC answers `not_configured`, configures it and retries once.
     fn call(&mut self, request: &CoreRequest, pcm: Option<&[u8]>) -> XpcCoreResult<CoreResponse> {
         self.ensure_configured()?;
         match self.send(request, pcm) {
@@ -137,6 +151,7 @@ impl<T: CoreTransport> RemoteCore<T> {
 
 /// [`AsrBackend`] that transcribes inside `owo-core.xpc` (PCM travels as the `owo_pcm` sidecar).
 pub struct RemoteAsrBackend<T: CoreTransport> {
+    /// Shared configure-and-retry core that owns the transport.
     core: RemoteCore<T>,
 }
 
@@ -149,6 +164,7 @@ impl<T: CoreTransport> RemoteAsrBackend<T> {
     }
 }
 
+/// Maps a transport failure to `BackendUnavailable` and any other error to `InferenceFailed`.
 fn asr_error(err: XpcCoreError) -> AsrError {
     match err {
         XpcCoreError::Transport { .. } => AsrError::BackendUnavailable {
@@ -202,8 +218,11 @@ impl<T: CoreTransport> AsrBackend for RemoteAsrBackend<T> {
 /// [`CleanupBackend`] that runs cleanup inside `owo-core.xpc`. Cleanup telemetry is not carried
 /// over the wire, so its `CleanupResponse::telemetry` is all zeros.
 pub struct RemoteCleanupBackend<T: CoreTransport> {
+    /// Shared configure-and-retry core that owns the transport.
     core: RemoteCore<T>,
+    /// Last prompt passed to `warm_static_prefix`, kept so it can be re-sent after a relaunch.
     system_prompt: Option<String>,
+    /// RAM state from the last `CleanupAck`.
     ram_state: RamState,
 }
 
@@ -222,6 +241,8 @@ impl<T: CoreTransport> RemoteCleanupBackend<T> {
         ))
     }
 
+    /// Sends a cleanup-lifecycle `request` and stores the RAM state the XPC acknowledges; any other
+    /// reply is a codec error.
     fn ack(&mut self, request: &CoreRequest) -> LlmResult<()> {
         match self.core.call(request, None).map_err(llm_error)? {
             CoreResponse::CleanupAck { ram_state } => {
@@ -232,11 +253,13 @@ impl<T: CoreTransport> RemoteCleanupBackend<T> {
         }
     }
 
+    /// Sends `action` as a `CleanupLifecycle` request and records the acknowledged RAM state.
     fn lifecycle(&mut self, action: CleanupLifecycleAction) -> LlmResult<()> {
         self.ack(&CoreRequest::CleanupLifecycle { action })
     }
 }
 
+/// Maps a transport failure to `BackendUnavailable` and any other error to `InferenceFailed`.
 fn llm_error(err: XpcCoreError) -> LlmError {
     match err {
         XpcCoreError::Transport { .. } => LlmError::BackendUnavailable {

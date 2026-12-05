@@ -2286,6 +2286,7 @@ fn stream_into(file: &mut fs::File, hasher: &mut Sha256) -> std::io::Result<()> 
     }
 }
 
+/// Lower-case hex encoding of `bytes`.
 fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
