@@ -1550,11 +1550,9 @@ fn lifecycle_coordinator_enforces_idle_thresholds_pressure_escalation_and_hotkey
     clock.advance_ms((DEFAULT_DEEP_SLEEP_IDLE_MS - DEFAULT_STANDBY_IDLE_MS) - 1);
     assert_eq!(coordinator.poll_idle_transitions()?, RamState::Standby);
 
-    // 300.000 s idle -> DeepSleep
     clock.advance_ms(1);
     assert_eq!(coordinator.poll_idle_transitions()?, RamState::DeepSleep);
 
-    // on_hotkey_down() triggers async reload back to Active
     let woke = coordinator.on_hotkey_down()?;
     assert!(woke);
     assert_eq!(dispatcher.dispatches.load(Ordering::SeqCst), 1);
