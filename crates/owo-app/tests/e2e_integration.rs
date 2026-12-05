@@ -2532,6 +2532,18 @@ fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
 
     coord.apply_armed_trigger(
         TriggerKey::RightOption,
+        false,
+        AccessibilityStatus::NotTrusted,
+        false,
+    )?;
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("No hotkey armed") && !notice.contains("Cmd+O"),
+        "{notice:?}"
+    );
+
+    coord.apply_armed_trigger(
+        TriggerKey::RightOption,
         true,
         AccessibilityStatus::Trusted,
         false,

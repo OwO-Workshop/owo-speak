@@ -445,7 +445,7 @@ pub struct LiveDesktopCoordinator {
     paths: MenuBarPaths,
     /// Whether the `CGEventTap` is armed.
     tap_armed: bool,
-    /// Whether the last arming left no hotkey at all (tap unarmed and Carbon `Cmd+O` failed).
+    /// Whether the last arming left no hotkey at all (tap unarmed, no Carbon `Cmd+O`).
     hotkey_unarmed: bool,
     /// Monotonic ns of the last tap re-arm attempt, to rate-limit retries.
     last_tap_retry_ns: u64,
@@ -582,9 +582,7 @@ impl LiveDesktopCoordinator {
         cmd_o_fallback: bool,
     ) -> AppResult<()> {
         self.desired_trigger = desired;
-        self.hotkey_unarmed = !tap_armed
-            && !cmd_o_fallback
-            && matches!(desired, TriggerKey::Fn | TriggerKey::CommandO);
+        self.hotkey_unarmed = !tap_armed && !cmd_o_fallback;
         let active = if desired == TriggerKey::Fn && !tap_armed && cmd_o_fallback {
             TriggerKey::CommandO
         } else {
@@ -606,8 +604,14 @@ impl LiveDesktopCoordinator {
     /// trigger differs from the desired one.
     fn trigger_notice(&self) -> Option<String> {
         if self.hotkey_unarmed {
+            let fallback = if matches!(self.desired_trigger, TriggerKey::Fn | TriggerKey::CommandO)
+            {
+                " and Cmd+O registration failed"
+            } else {
+                ""
+            };
             return Some(format!(
-                "No hotkey armed: Cmd+O registration failed and {} needs Accessibility",
+                "No hotkey armed: {} needs Accessibility{fallback}",
                 trigger_display_label(self.desired_trigger)
             ));
         }

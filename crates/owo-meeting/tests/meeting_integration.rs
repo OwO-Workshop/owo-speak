@@ -462,6 +462,7 @@ fn tap_ring_overflow_surfaces_as_ch1_dropped_samples_in_meeting_stats()
     assert_eq!(session.stats().ch1_dropped_samples, 476);
 
     let _ = session.stop()?;
+    assert_eq!(session.stats().ch1_dropped_samples, 476);
     Ok(())
 }
 

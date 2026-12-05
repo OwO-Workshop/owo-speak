@@ -544,7 +544,6 @@ where
 
         // `Ch1` drains first so its reference is queued before the `Ch0` frames it must gate.
         let mut ch1_safe_wm_ht = None;
-        self.stats.ch1_dropped_samples = self.tap.dropped_samples();
         if let Some((n_ch1, ch1_ht)) = self.tap.drain_chunk(&mut self.drain_scratch)? {
             self.clock.observe_origin(ch1_ht)?;
             if self.record.segments.is_empty() {
@@ -756,7 +755,10 @@ where
     /// Returns current non-PII session statistics.
     #[must_use]
     pub fn stats(&self) -> MeetingStats {
-        self.stats
+        MeetingStats {
+            ch1_dropped_samples: self.tap.dropped_samples(),
+            ..self.stats
+        }
     }
 
     /// Maximum concurrent `AsrBackend` calls observed across the session (always `<= 1`).
