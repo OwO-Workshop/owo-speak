@@ -305,7 +305,14 @@ mod tests {
     fn test_temp_root(label: &str) -> FetchResult<PathBuf> {
         let base =
             std::env::temp_dir().join(format!("owo-fetch-paths-{label}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
+        if let Err(source) = fs::remove_dir_all(&base)
+            && source.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(FetchError::Io {
+                context: "clear stale test root",
+                source,
+            });
+        }
         fs::create_dir_all(&base).map_err(|source| FetchError::Io {
             context: "create test root",
             source,
@@ -448,7 +455,10 @@ mod tests {
             & POSIX_MODE_MASK;
         assert_eq!(mode, owo_core::PRIVATE_DIR_MODE);
 
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root).map_err(|source| FetchError::Io {
+            context: "remove test root",
+            source,
+        })?;
         Ok(())
     }
 }

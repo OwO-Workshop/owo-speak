@@ -19,7 +19,10 @@ fn run() -> FetchResult<()> {
 
     let output = execute_command(command, &manifest, &env, &transport)?;
     for warning in &output.warnings {
-        let _ = writeln!(io::stderr(), "{warning}");
+        writeln!(io::stderr(), "{warning}").map_err(|source| owo_fetch::FetchError::Io {
+            context: "write CLI warning to stderr",
+            source,
+        })?;
     }
     io::stdout()
         .write_all(output.stdout.as_bytes())
@@ -34,6 +37,10 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "stderr is the last channel left; the exit code still reports failure"
+            )]
             let _ = writeln!(io::stderr(), "error: {err}");
             ExitCode::FAILURE
         }

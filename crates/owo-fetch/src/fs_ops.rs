@@ -126,8 +126,14 @@ impl PartFileGuard {
 
 impl Drop for PartFileGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = fs::remove_file(path);
+        if let Some(path) = self.0.take()
+            && let Err(err) = fs::remove_file(&path)
+            && err.kind() != ErrorKind::NotFound
+        {
+            eprintln!(
+                "owo-fetch: failed to remove partial download {}: {err}",
+                path.display()
+            );
         }
     }
 }
@@ -137,7 +143,17 @@ struct EmptyStagingRootGuard(PathBuf);
 
 impl Drop for EmptyStagingRootGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
+        if let Err(err) = fs::remove_dir(&self.0)
+            && !matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+            )
+        {
+            eprintln!(
+                "owo-fetch: failed to remove staging root {}: {err}",
+                self.0.display()
+            );
+        }
     }
 }
 
@@ -156,8 +172,14 @@ impl StagingDirGuard {
 
 impl Drop for StagingDirGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = fs::remove_dir_all(path);
+        if let Some(path) = self.0.take()
+            && let Err(err) = fs::remove_dir_all(&path)
+            && err.kind() != ErrorKind::NotFound
+        {
+            eprintln!(
+                "owo-fetch: failed to remove staged directory {}: {err}",
+                path.display()
+            );
         }
     }
 }
@@ -1514,18 +1536,35 @@ fn atomic_install_directory(
                 source,
             })?;
             if let Err(rename_err) = fs::rename(staged_bundle, final_path) {
-                // Best-effort rollback of previous bundle before propagating the rename error.
-                let _ = fs::rename(&backup, final_path);
+                // A failed restore leaves no model at `final_path`, so say where the old one is.
+                if let Err(restore_err) = fs::rename(&backup, final_path) {
+                    return Err(FetchError::Io {
+                        context: "restore previous bundle after failed replacement",
+                        source: std::io::Error::new(
+                            restore_err.kind(),
+                            format!(
+                                "{restore_err}; previous bundle left at `{}`; replacement rename failed: {rename_err}",
+                                backup.display()
+                            ),
+                        ),
+                    });
+                }
                 return Err(FetchError::Io {
                     context: "atomic rename of replacement .mlmodelc bundle",
                     source: rename_err,
                 });
             }
-            let _ = if meta.is_dir() {
+            // The new bundle is installed; a stale backup only wastes disk, so log, don't fail.
+            if let Err(err) = if meta.is_dir() {
                 fs::remove_dir_all(&backup)
             } else {
                 fs::remove_file(&backup)
-            };
+            } {
+                eprintln!(
+                    "owo-fetch: failed to remove replaced bundle backup {}: {err}",
+                    backup.display()
+                );
+            }
             sync_directory(canonical_dest)?;
             Ok(())
         }
