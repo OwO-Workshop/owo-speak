@@ -493,6 +493,37 @@ fn e2e_doctor_warns_when_models_sit_in_the_legacy_unsandboxed_dir() -> TestResul
 }
 
 #[test]
+fn e2e_doctor_fails_an_unparseable_speak_toml_instead_of_using_defaults() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = fresh_test_root("doctor-bad-config")?;
+    let (env, _clipboard) = test_env(&root);
+    let cfg_dir = env
+        .paths
+        .config_path
+        .parent()
+        .ok_or("config path has no parent")?;
+    fs::create_dir_all(cfg_dir)?;
+    fs::set_permissions(cfg_dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
+    fs::write(&env.paths.config_path, "this is = = not toml")?;
+    fs::set_permissions(
+        &env.paths.config_path,
+        fs::Permissions::from_mode(PRIVATE_FILE_MODE),
+    )?;
+
+    let report = build_doctor_report(&env, None, None)?;
+    let check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "speak_config")
+        .ok_or("doctor should report the unreadable speak.toml")?;
+    assert_eq!(check.status, "fail", "{}", check.detail);
+    assert!(!report.healthy);
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
 fn e2e_doctor_echoes_live_xpc_backends_without_opening_models() -> TestResult {
     let root = fresh_test_root("doctor-live-backends")?;
     let (env, _clipboard) = test_env(&root);

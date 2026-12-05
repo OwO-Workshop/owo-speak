@@ -405,11 +405,11 @@ where
 }
 
 /// `owo-speak control-socket-serve`: runs the opt-in `control.sock` (with the feedback vault)
-/// and feeds it JSONL live-state lines read from stdin until EOF or a read error.
+/// and feeds it JSONL live-state lines read from stdin until EOF.
 ///
 /// Returns a notice without binding anything when `speak.toml` leaves the socket disabled.
-/// Lines over `MAX_CONTROL_REQUEST_BYTES` or not UTF-8 are dropped whole. Fails only on a config
-/// or bind error.
+/// Lines over `MAX_CONTROL_REQUEST_BYTES` or not UTF-8 are dropped whole; a malformed line is
+/// reported on stderr and skipped. Fails on a config, bind or stdin read error.
 fn run_control_socket_serve<K, C>(env: &AppEnv<K, C>) -> AppResult<String>
 where
     K: KeyProvider + Clone + Send + Sync + 'static,
@@ -445,7 +445,9 @@ where
                 if line_buf.len() <= MAX_CONTROL_REQUEST_BYTES
                     && let Ok(text) = std::str::from_utf8(&line_buf)
                 {
-                    let _ = handle.apply_pipe_line(text);
+                    if let Err(err) = handle.apply_pipe_line(text) {
+                        eprintln!("owo-speak: control.sock live-state line dropped: {err}");
+                    }
                 } else {
                     // Skip the rest of an oversized line so the next read starts on a new line.
                     while line_buf.last() != Some(&b'\n') {
@@ -458,7 +460,12 @@ where
                 }
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(source) => {
+                return Err(AppError::Io {
+                    context: "read control.sock live-state pipe",
+                    source,
+                });
+            }
         }
     }
     drop(handle);
@@ -517,8 +524,8 @@ pub fn start_opt_in_control_socket<K: KeyProvider + Send + Sync + 'static>(
 /// [`FeedbackStore`] for zero-raw-text `get_feedback_summary` queries.
 ///
 /// Returns `Ok(None)` when disabled, binding nothing. A feedback vault that fails to open is
-/// left off and the socket still serves transcripts. Fails when the transcript store cannot open
-/// or the socket cannot bind or spawn.
+/// reported on stderr and left off; the socket still serves transcripts. Fails when the
+/// transcript store cannot open or the socket cannot bind or spawn.
 pub fn start_opt_in_control_socket_with_feedback<
     K: KeyProvider + Send + Sync + 'static,
     FK: KeyProvider + Send + Sync + 'static,
@@ -539,8 +546,13 @@ pub fn start_opt_in_control_socket_with_feedback<
     else {
         return Ok(None);
     };
-    if let Ok(fb_store) = FeedbackStore::open(paths.feedback_dir(), feedback_key_provider) {
-        server = server.with_feedback_store(Arc::new(fb_store), config.feedback.enabled);
+    match FeedbackStore::open(paths.feedback_dir(), feedback_key_provider) {
+        Ok(fb_store) => {
+            server = server.with_feedback_store(Arc::new(fb_store), config.feedback.enabled);
+        }
+        Err(err) => {
+            eprintln!("owo-speak: feedback vault did not open, feedback summary is off: {err}")
+        }
     }
     Ok(Some(server.spawn()?))
 }
@@ -1738,8 +1750,8 @@ fn apple_fn_doctor_check(trigger: TriggerKey, conflict: FnConflictStatus) -> Doc
 ///
 /// A backend running on a fallback is a `warn` row naming the reason; a live backend of
 /// `unavailable` (nothing opened) is `fail`. `healthy` is false when any row is `fail`. An
-/// unreadable `speak.toml` is read as the defaults. Setting `RLIMIT_CORE = 0` is a side effect of
-/// the check. Never returns `Err`.
+/// unreadable `speak.toml` is a `fail` row and the rest is checked with the defaults. Setting
+/// `RLIMIT_CORE = 0` is a side effect of the check. Never returns `Err`.
 ///
 /// `live` is the backend status `owo-core.xpc` already reported (from `owo-ui`); when given, the
 /// backend rows echo it instead of probing bundles and loading the cleanup model in-process.
@@ -1806,7 +1818,17 @@ where
         detail: "kTCCServiceAudioCapture has no public macOS preflight API; verified at meeting tap start (zero Screen Recording)".to_owned(),
     });
 
-    let cfg = load_speak_config(&env.paths.config_path).unwrap_or_default();
+    let cfg = match load_speak_config(&env.paths.config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "speak_config".to_owned(),
+                status: "fail".to_owned(),
+                detail: format!("speak.toml unreadable, checking with defaults: {err}"),
+            });
+            SpeakConfig::default()
+        }
+    };
     let trigger =
         resolve_trigger_with_override(std::env::var("OWO_SPEAK_TRIGGER").ok().as_deref(), &cfg);
     checks.push(apple_fn_doctor_check(trigger, check_fn_conflict(trigger)));
@@ -2038,7 +2060,7 @@ fn live_backend_checks(live: &DoctorBackendStatus) -> [DoctorCheck; 2] {
 
 /// Doctor row `name` for a private dir: `ok` when `dir` is `0700` and every regular file
 /// directly inside is `0600`, `fail` for a symlink or any other mode, `info` when it does not
-/// exist yet, `warn` when it cannot be inspected. An unreadable listing passes as `ok`.
+/// exist yet, `warn` when it cannot be inspected. An unreadable listing or entry is `fail`.
 fn inspect_private_dir_perms(name: &str, dir: &Path) -> DoctorCheck {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
@@ -2051,22 +2073,35 @@ fn inspect_private_dir_perms(name: &str, dir: &Path) -> DoctorCheck {
             }
             let mode = meta.mode() & 0o7777;
             if mode == PRIVATE_DIR_MODE {
-                if let Ok(read_dir) = fs::read_dir(dir) {
-                    for entry in read_dir.flatten() {
-                        if let Ok(fmeta) = fs::symlink_metadata(entry.path())
-                            && fmeta.is_file()
-                            && (fmeta.mode() & 0o7777) != PRIVATE_FILE_MODE
-                        {
-                            return DoctorCheck {
-                                name: name.to_owned(),
-                                status: "fail".to_owned(),
-                                detail: format!(
-                                    "{} has mode {:04o} (expected 0600)",
-                                    entry.path().display(),
-                                    fmeta.mode() & 0o7777
-                                ),
-                            };
-                        }
+                let listing = fs::read_dir(dir).and_then(|read_dir| {
+                    read_dir
+                        .map(|entry| {
+                            let path = entry?.path();
+                            fs::symlink_metadata(&path).map(|fmeta| (path, fmeta))
+                        })
+                        .collect::<std::io::Result<Vec<_>>>()
+                });
+                let entries = match listing {
+                    Ok(entries) => entries,
+                    Err(err) => {
+                        return DoctorCheck {
+                            name: name.to_owned(),
+                            status: "fail".to_owned(),
+                            detail: format!("cannot list {}: {err}", dir.display()),
+                        };
+                    }
+                };
+                for (path, fmeta) in entries {
+                    if fmeta.is_file() && (fmeta.mode() & 0o7777) != PRIVATE_FILE_MODE {
+                        return DoctorCheck {
+                            name: name.to_owned(),
+                            status: "fail".to_owned(),
+                            detail: format!(
+                                "{} has mode {:04o} (expected 0600)",
+                                path.display(),
+                                fmeta.mode() & 0o7777
+                            ),
+                        };
                     }
                 }
                 DoctorCheck {
@@ -2422,6 +2457,34 @@ mod tests {
             assert_eq!(check.status, "ok");
             assert!(check.detail.contains("not used"), "{}", check.detail);
         }
+    }
+
+    #[test]
+    fn private_dir_check_fails_when_the_listing_is_unreadable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("owo-doctor-unlistable-{}", std::process::id()));
+        match fs::remove_dir_all(&dir) {
+            Err(err) if err.kind() != ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
+        // An ACL deny keeps the mode at 0700 while `read_dir` fails with EACCES.
+        let status = std::process::Command::new("/bin/chmod")
+            .arg("+a")
+            .arg("everyone deny list")
+            .arg(&dir)
+            .status()?;
+        assert!(status.success(), "chmod +a failed: {status}");
+
+        let check = inspect_private_dir_perms("store_dir", &dir);
+        fs::remove_dir(&dir)?;
+        assert_eq!(check.status, "fail", "{}", check.detail);
+        Ok(())
     }
 
     /// Builds `<target>/owo-doctor-models-<label>-<pid>/` with one `m.mlmodelc` bundle.
