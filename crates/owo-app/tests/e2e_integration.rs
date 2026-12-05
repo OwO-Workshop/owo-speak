@@ -91,6 +91,9 @@ fn fresh_test_root(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     }
     let seq = E2E_SEQ.fetch_add(1, Ordering::Relaxed);
     let root = base.join(format!("owo-e2e-{label}-{}-{seq}", std::process::id()));
+    if root.exists() {
+        fs::remove_dir_all(&root)?;
+    }
     fs::create_dir_all(&root)?;
     fs::set_permissions(&root, fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
     Ok(root)

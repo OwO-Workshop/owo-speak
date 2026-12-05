@@ -1414,8 +1414,9 @@ fn test_pld_bit_exact_equivalence_gpu_kv_zeroing_and_ram_lifecycle() {
     fixture.cleanup();
 }
 
-/// A weights file whose payload starts with a 2-byte `pad` tensor, leaving every `U32` weight
-/// 2 bytes off 4-byte alignment, fails to load with `MisalignedTensor` instead of handing Metal a
+/// `serialize_aligned_safetensors` starts the payload 16-byte aligned, and a weights file whose
+/// payload starts with a 2-byte `pad` tensor, leaving every `U32` weight 2 bytes off 4-byte
+/// alignment, fails to load with `MisalignedTensor` instead of handing Metal a
 /// misaligned buffer offset.
 #[test]
 fn test_misaligned_safetensors_rejected_cleanly() {
@@ -1443,6 +1444,10 @@ fn test_misaligned_safetensors_rejected_cleanly() {
     let orig_res = std::fs::read(fixture.model_root.join(&fixture.weights_rel));
     assert!(orig_res.is_ok());
     let Ok(orig_bytes) = orig_res else { return };
+    assert!(
+        matches!(safetensors::SafeTensors::read_metadata(&orig_bytes), Ok((n, _)) if (8 + n).is_multiple_of(16)),
+        "fixture payload not 16-aligned"
+    );
     let padded_res = prepend_pad_tensor(&orig_bytes);
     assert!(padded_res.is_ok(), "prepend pad tensor: {padded_res:?}");
     let Ok(padded_bytes) = padded_res else { return };
