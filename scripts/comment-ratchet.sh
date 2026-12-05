@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-CEILING=276
+CEILING=277
 FILES=(
   crates/owo-audio/src/meter.rs
   crates/owo-audio/src/pipeline.rs
@@ -32,6 +32,8 @@ FILES=(
   scripts/privacy-gate.sh
   crates/owo-llm/src/deterministic.rs
   crates/owo-llm/tests/llm_tests.rs
+  crates/owo-fetch/src/manifest.rs
+  crates/owo-fetch/models.toml
 )
 
 # `//` not preceded by `/` or `:` (skips `///` and `https://`) and not followed by a docstring
@@ -50,6 +52,8 @@ count_comments() {
       /^[[:space:]]*#/ { if (!run) start = NR; run++; next }
       { if (run && start != 2 && $0 !~ /^[A-Z_][A-Z0-9_]*=/ && $0 !~ /^[a-z_][a-z0-9_]*\(\)/) n += run; run = 0 }
       END { if (run && start != 2) n += run; print n + 0 }' "$2" ;;
+    # TOML has no docstring syntax either: its leading header block is the file's docstring.
+    *.toml) awk '/^[[:space:]]*#/ { if (NR == 1) hdr = 1; if (!hdr) n++; next } { hdr = 0 } END { print n + 0 }' "$2" ;;
     *) echo "ERROR: comment ratchet has no rule for $1" >&2; return 1 ;;
   esac
 }

@@ -72,7 +72,7 @@ pub struct ModelEntry {
     pub display_name: String,
     /// Pipeline role (`asr`, `cleanup`, `diarizer`).
     pub role: ModelRole,
-    /// Safe weight container format (`mlmodelc`, `safetensors`, `gguf`).
+    /// Safe weight container format (`mlmodelc`, `mlx_bundle`, `safetensors`, `gguf`).
     pub format: ModelFormat,
     /// Pinned HTTPS URL on an allowlisted host.
     pub url: String,
@@ -93,6 +93,9 @@ pub struct ModelEntry {
     /// Required human-readable attribution notice.
     pub attribution: String,
     /// Whether the model is optional (absent optional models do not fail `--verify`).
+    ///
+    /// Exactly the models in `owo_core::ModelSelection::default()` are required, so `--verify`
+    /// passes on a machine holding only the defaults; a test pins the two sets together.
     pub optional: bool,
 }
 
@@ -141,6 +144,9 @@ impl ModelManifest {
     }
 
     /// Parses and validates a `models.toml` document against every schema and security invariant.
+    ///
+    /// Fails with [`FetchError::ManifestParse`] on malformed TOML or unknown fields, otherwise
+    /// with whatever [`Self::validate`] rejects.
     pub fn parse_and_validate(toml_str: &str) -> FetchResult<Self> {
         let manifest: Self = toml::from_str(toml_str).map_err(|err| FetchError::ManifestParse {
             message: err.to_string(),
@@ -158,6 +164,9 @@ impl ModelManifest {
     }
 
     /// Validates every invariant on this manifest.
+    ///
+    /// Fails with [`FetchError::ManifestValidation`] on a wrong `schema_version` or an empty
+    /// model list, then on the first entry `validate_entry` rejects.
     pub fn validate(&self) -> FetchResult<()> {
         if self.schema_version != SUPPORTED_MANIFEST_SCHEMA_VERSION {
             return Err(FetchError::ManifestValidation {
@@ -185,6 +194,12 @@ impl ModelManifest {
     }
 }
 
+/// Checks one entry's id, pins, URL, license and attribution against the security policy, and
+/// records its id in `seen_ids`.
+///
+/// Fails on the first violation: [`FetchError::ManifestValidation`] names the field, while a
+/// download or license URL rejected by [`policy`] returns that check's error (for example
+/// [`FetchError::DisallowedUrl`] or [`FetchError::BannedPickleArtifact`]).
 fn validate_entry(entry: &ModelEntry, seen_ids: &mut BTreeSet<String>) -> FetchResult<()> {
     if !policy::validate_model_id(&entry.id) {
         return Err(FetchError::ManifestValidation {
@@ -438,7 +453,6 @@ optional = false
 "#;
         assert!(ModelManifest::parse_and_validate(base).is_ok());
 
-        // Uppercase SHA-256 rejected
         let bad_hash = base.replace(
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -451,7 +465,6 @@ optional = false
             })
         ));
 
-        // Zero byte_size rejected
         let zero_size = base.replace("byte_size = 1024", "byte_size = 0");
         assert!(matches!(
             ModelManifest::parse_and_validate(&zero_size),
@@ -461,7 +474,6 @@ optional = false
             })
         ));
 
-        // Non-OSI license (e.g. Gemma/Llama proprietary) rejected
         let bad_license = base.replace("Apache-2.0", "Gemma-Terms-of-Use");
         assert!(matches!(
             ModelManifest::parse_and_validate(&bad_license),
@@ -471,21 +483,18 @@ optional = false
             })
         ));
 
-        // Plain HTTP rejected
         let plain_http = base.replace("https://huggingface.co", "http://huggingface.co");
         assert!(matches!(
             ModelManifest::parse_and_validate(&plain_http),
             Err(FetchError::DisallowedUrl { .. })
         ));
 
-        // Pickle URL rejected
         let pickle_url = base.replace("model.safetensors", "pytorch_model.bin");
         assert!(matches!(
             ModelManifest::parse_and_validate(&pickle_url),
             Err(FetchError::BannedPickleArtifact { .. })
         ));
 
-        // Duplicate model id rejected
         let dup = format!(
             "{base}\n[[models]]\nid = \"test-model\"\ndisplay_name = \"Dup\"\nrole = \"cleanup\"\nformat = \"gguf\"\nurl = \"https://huggingface.co/org/repo/resolve/main/m.gguf\"\nbyte_size = 10\nsha256 = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\nlicense_spdx = \"MIT\"\nlicense_url = \"https://opensource.org/license/mit\"\nattribution = \"Dup\"\noptional = true\n"
         );
