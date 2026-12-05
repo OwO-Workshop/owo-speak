@@ -869,8 +869,9 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
     /// Spawns a background accept loop until [`ControlSocketHandle::shutdown`] is called.
     ///
     /// The returned handle owns the socket file from here on. A failed connection is logged and
-    /// the loop keeps accepting. Fails when the listener was already taken or the thread
-    /// cannot spawn.
+    /// the loop keeps accepting; a run of accept errors is logged once and backs off
+    /// [`ACCEPT_ERROR_BACKOFF`] per error. Fails when the listener was already taken or the
+    /// thread cannot spawn.
     pub fn spawn(mut self) -> StoreResult<ControlSocketHandle> {
         let listener = self.listener.take().ok_or_else(|| StoreError::Io {
             context: "spawn control socket server",
@@ -951,6 +952,8 @@ impl ControlSocketHandle {
     }
 
     /// Updates the live desktop state snapshot surfaced in `status` and broadcasts `StateChanged`.
+    ///
+    /// Replaces the whole state, so it also clears a poisoned live-state lock.
     pub fn update_live_state(&self, state: ControlLiveState, timestamp_unix_ms: u64) {
         self.runtime.update_live_state(state, timestamp_unix_ms);
     }
