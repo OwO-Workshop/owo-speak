@@ -863,6 +863,20 @@ fn apple_fn_usage_type_maps_all_known_values_and_unknown() {
     );
 }
 
+#[test]
+fn fn_conflict_warning_names_the_globe_action_only_when_conflicted() {
+    assert_eq!(FnConflictStatus::None.warning(), None);
+    assert_eq!(
+        FnConflictStatus::ShowEmojiAndSymbols.warning().as_deref(),
+        Some("Warning: Globe/Fn key set to Show Emoji & Symbols — Open Keyboard Settings")
+    );
+    assert!(
+        FnConflictStatus::Unknown(7)
+            .warning()
+            .is_some_and(|w| w.contains("Non-zero AppleFnUsageType"))
+    );
+}
+
 // ============================================================================
 // 2. Hard Security Abort Gate, TOCTOU Focus Guard & Terminal Sanitizer tests
 // ============================================================================

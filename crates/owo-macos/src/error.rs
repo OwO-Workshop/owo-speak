@@ -53,6 +53,20 @@ impl FnConflictStatus {
     pub fn has_conflict(self) -> bool {
         !matches!(self, Self::None)
     }
+
+    /// Menu bar / settings page warning naming the Globe key action, or `None` without a conflict.
+    pub fn warning(self) -> Option<String> {
+        let action = match self {
+            Self::None => return None,
+            Self::ChangeInputSource => "Change Input Source",
+            Self::ShowEmojiAndSymbols => "Show Emoji & Symbols",
+            Self::StartDictation => "Start Apple Dictation",
+            Self::Unknown(_) => "Non-zero AppleFnUsageType",
+        };
+        Some(format!(
+            "Warning: Globe/Fn key set to {action} — Open Keyboard Settings"
+        ))
+    }
 }
 
 /// Focus target change detected between dictation start and text injection (TOCTOU guard).

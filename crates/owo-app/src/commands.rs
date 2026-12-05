@@ -56,6 +56,7 @@ use zeroize::Zeroizing;
 
 use crate::cli::{CliCommand, EvalBackendChoice, EvalSuiteFilter, ExportFormat};
 use crate::error::{AppError, AppResult};
+use crate::ui_host::resolve_trigger_with_override;
 use crate::wav::read_wav_mono_f32;
 
 /// Narrow clipboard seam so `transcripts copy` can be verified headlessly without mutating
@@ -1590,6 +1591,30 @@ fn resolve_repo_eval_dataset(rel_str: &str) -> AppResult<PathBuf> {
     })
 }
 
+/// Doctor row for `AppleFnUsageType`: WARNs only when `trigger` is `Fn` and macOS claims the Globe key.
+fn apple_fn_doctor_check(trigger: TriggerKey, conflict: FnConflictStatus) -> DoctorCheck {
+    let (status, detail) = match (trigger, conflict) {
+        (TriggerKey::Fn, FnConflictStatus::None) => {
+            ("ok", "AppleFnUsageType = 0 (no Fn key conflict)".to_owned())
+        }
+        (TriggerKey::Fn, other) => (
+            "warn",
+            format!(
+                "AppleFnUsageType conflict ({other:?}): set System Settings -> Keyboard -> Press 🌐 key to Do Nothing"
+            ),
+        ),
+        (other, _) => (
+            "ok",
+            format!("Globe/Fn key not used (dictation trigger is {other:?})"),
+        ),
+    };
+    DoctorCheck {
+        name: "apple_fn_usage_type".to_owned(),
+        status: status.to_owned(),
+        detail,
+    }
+}
+
 /// Executes all local `owo-speak doctor` checks (platform, macOS version, TCC, `AppleFnUsageType`,
 /// Keychain key availability, `0700`/`0600` permissions, XPC bundle, `control.sock`, model digests).
 pub fn build_doctor_report<K, C>(
@@ -1658,22 +1683,11 @@ where
         detail: "kTCCServiceAudioCapture has no public macOS preflight API; verified at meeting tap start (zero Screen Recording)".to_owned(),
     });
 
-    // 5. `AppleFnUsageType` conflict check.
-    let fn_conflict = check_fn_conflict(TriggerKey::Fn);
-    let (fn_status, fn_detail) = match fn_conflict {
-        FnConflictStatus::None => ("ok", "AppleFnUsageType = 0 (no Fn key conflict)".to_owned()),
-        other => (
-            "warn",
-            format!(
-                "AppleFnUsageType conflict ({other:?}): set System Settings -> Keyboard -> Press 🌐 key to Do Nothing"
-            ),
-        ),
-    };
-    checks.push(DoctorCheck {
-        name: "apple_fn_usage_type".to_owned(),
-        status: fn_status.to_owned(),
-        detail: fn_detail,
-    });
+    // 5. `AppleFnUsageType` conflict check (only matters when the configured trigger is `Fn`).
+    let cfg = load_speak_config(&env.paths.config_path).unwrap_or_default();
+    let trigger =
+        resolve_trigger_with_override(std::env::var("OWO_SPEAK_TRIGGER").ok().as_deref(), &cfg);
+    checks.push(apple_fn_doctor_check(trigger, check_fn_conflict(trigger)));
 
     // 6. Keychain encryption key availability (read-only probe).
     match env.key_provider.load_key() {
@@ -1705,7 +1719,6 @@ where
     ));
 
     // 8. `control.sock` opt-in default check.
-    let cfg = load_speak_config(&env.paths.config_path).unwrap_or_default();
     let sock_exists = env.paths.control_socket_path.exists();
     let (sock_status, sock_detail) = if !cfg.mux_control_socket_enabled && !sock_exists {
         (
@@ -2017,4 +2030,27 @@ pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apple_fn_doctor_check_warns_only_for_a_conflicted_fn_trigger() {
+        let conflicted = FnConflictStatus::ShowEmojiAndSymbols;
+        assert_eq!(
+            apple_fn_doctor_check(TriggerKey::Fn, conflicted).status,
+            "warn"
+        );
+        assert_eq!(
+            apple_fn_doctor_check(TriggerKey::Fn, FnConflictStatus::None).status,
+            "ok"
+        );
+        for trigger in [TriggerKey::RightOption, TriggerKey::CommandO] {
+            let check = apple_fn_doctor_check(trigger, conflicted);
+            assert_eq!(check.status, "ok");
+            assert!(check.detail.contains("not used"), "{}", check.detail);
+        }
+    }
 }
