@@ -13,21 +13,33 @@ import CoreMedia
 import Foundation
 import Speech
 
+/// FFI status: success; the transcript (possibly empty) is in the output buffer.
 private let kSpeechOk: Int32 = 0
+/// FFI status: the OS or SDK has no on-device Apple Speech; Rust maps it to `BackendUnavailable`.
 private let kSpeechOsUnsupported: Int32 = 1
+/// FFI status: locale assets or Speech Recognition permission missing; also `BackendUnavailable`.
 private let kSpeechAssetMissing: Int32 = 2
+/// FFI status: a null pointer, empty audio or a too-small output buffer was passed, or the PCM
+/// buffer could not be allocated.
 private let kSpeechInvalidArg: Int32 = 3
+/// FFI status: recognition or audio conversion failed or timed out; the message is in `errBuf`.
 private let kSpeechInferenceFailed: Int32 = 4
+/// Most contextual strings forwarded; mirrors the Rust-side `MAX_APPLE_CONTEXTUAL_STRINGS` cap.
 private let kMaxContextualStrings: Int = 100
-// 200 ms of 16 kHz mono silence padded at both segment boundaries to prevent clipping edge phonemes.
+/// 200 ms of 16 kHz mono silence padded at both segment boundaries, so edge phonemes aren't clipped.
 private let kSilencePadSamples: Int = 3_200
 
+/// Returns `samples` with `kSilencePadSamples` zeros added before and after.
 private func padSamplesWithSilence(_ samples: [Float]) -> [Float] {
     var padded = [Float](repeating: 0.0, count: samples.count + (kSilencePadSamples * 2))
     padded.replaceSubrange(kSilencePadSamples..<(kSilencePadSamples + samples.count), with: samples)
     return padded
 }
 
+/// Copies `text` as NUL-terminated UTF-8 into `buffer`, truncated to `capacity - 1` bytes.
+///
+/// Returns the bytes written (without the NUL); writes nothing and returns 0 for a null buffer or
+/// capacity below 2. Truncation may split a multi-byte character; Rust decodes it lossily.
 private func writeUtf8(
     _ text: String,
     buffer: UnsafeMutablePointer<UInt8>?,
@@ -42,20 +54,27 @@ private func writeUtf8(
     return bytes.count
 }
 
+/// Lock-guarded box handing one value from a detached task or callback back to the blocked
+/// FFI caller thread.
 private final class BoxedResult<T>: @unchecked Sendable {
+    /// Guards every read and write of `storage`; it's what makes the `@unchecked Sendable` sound.
     private let lock = NSLock()
+    /// The latest value set (or the initial one).
     private var storage: T
 
+    /// Boxes `initial` as the value `get` returns until the first `set`.
     init(_ initial: T) {
         self.storage = initial
     }
 
+    /// Replaces the stored value.
     func set(_ value: T) {
         lock.lock()
         storage = value
         lock.unlock()
     }
 
+    /// Returns a copy of the stored value.
     func get() -> T {
         lock.lock()
         let value = storage
@@ -65,6 +84,8 @@ private final class BoxedResult<T>: @unchecked Sendable {
 }
 
 #if OWO_MACOS26_SPEECH_SDK
+/// Returns the installed `DictationTranscriber` locale matching `identifier` (case-insensitive),
+/// else its installed supported equivalent, else nil. Read-only: never downloads assets.
 @available(macOS 26.0, *)
 private func resolveInstalledLocale(identifier: String) async -> Locale? {
     let requested = Locale(identifier: identifier)
@@ -84,6 +105,12 @@ private func resolveInstalledLocale(identifier: String) async -> Locale? {
     return nil
 }
 
+/// Transcribes `samples` (16 kHz mono) with `DictationTranscriber` (`.shortDictation`), biased by
+/// up to 100 `contextualTerms`.
+///
+/// Returns `(status, text, error)`: `kSpeechOk` with the joined results (possibly empty),
+/// `kSpeechAssetMissing` when the locale isn't installed (the caller then tries the legacy
+/// recognizer), or `kSpeechInvalidArg` / `kSpeechInferenceFailed` with a message.
 @available(macOS 26.0, *)
 private func runDictationTranscriber(
     localeId: String,
@@ -182,6 +209,7 @@ private func runDictationTranscriber(
 }
 #endif
 
+/// Copies `samples` into a new 16 kHz mono float32 buffer; nil if allocation fails.
 private func make16kMonoBuffer(samples: [Float]) -> AVAudioPCMBuffer? {
     guard let sourceFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
@@ -208,9 +236,7 @@ private func make16kMonoBuffer(samples: [Float]) -> AVAudioPCMBuffer? {
     return pcmBuffer
 }
 
-/// Strict on-device `SFSpeechRecognizer` fallback for macOS 15 Sequoia (and macOS 26 when
-/// `DictationTranscriber` assets aren't installed). Enforces `supportsOnDeviceRecognition == true`
-/// and `requiresOnDeviceRecognition = true` so audio NEVER leaves the Mac.
+/// True when an `SFSpeechRecognizer` exists for `localeId` and supports on-device recognition.
 private func isLegacyOnDeviceAvailable(localeId: String) -> Bool {
     guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)) else {
         return false
@@ -218,6 +244,14 @@ private func isLegacyOnDeviceAvailable(localeId: String) -> Bool {
     return recognizer.supportsOnDeviceRecognition
 }
 
+/// Strict on-device `SFSpeechRecognizer` fallback for macOS 15 Sequoia (and macOS 26 when
+/// `DictationTranscriber` assets aren't installed). Enforces `supportsOnDeviceRecognition == true`
+/// and `requiresOnDeviceRecognition = true` so audio NEVER leaves the Mac.
+///
+/// Asks for Speech Recognition permission when it's undetermined (waits up to 15 s), then waits
+/// up to 12 s for the final result. Returns `(status, text, error)`: `kSpeechOk` with the text,
+/// `kSpeechAssetMissing` when unsupported or not authorized, or `kSpeechInferenceFailed` on a
+/// recognizer error or timeout.
 private func runLegacyOnDeviceSpeechRecognizer(
     localeId: String,
     samples: [Float],
