@@ -2456,6 +2456,8 @@ pub(crate) fn now_unix_ms() -> u64 {
 mod tests {
     use super::*;
 
+    /// Two builds of `s3_010`'s prompt get the same spotlighting tag, and another S3 case gets
+    /// a different one. With OS randomness the tag, and so Qwen3's output, changed every run.
     #[test]
     fn eval_case_prompts_are_the_same_on_every_run() -> Result<(), Box<dyn std::error::Error>> {
         let (_, cases) = load_eval_cases_for_suite(EvalSuiteFilter::S3, None)?;
