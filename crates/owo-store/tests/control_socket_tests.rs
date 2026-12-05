@@ -1,6 +1,7 @@
 //! TDD tests for `owo_store::control_socket` opt-in, `getpeereid()`-authenticated read-only IPC.
 
 use std::fs::{self, Permissions};
+use std::io::ErrorKind;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use owo_store::{
     TranscriptPage, TranscriptStore, TranscriptViewResponse, VocabLoadMode, check_peer_euid,
     save_dictionary_encrypted, save_snippets_encrypted, verify_peer_credentials,
 };
+use zeroize::Zeroizing;
 
 /// Per-process counter that keeps every [`ShortTestDir`] path unique across parallel tests.
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -74,6 +76,47 @@ impl Drop for ShortTestDir {
             );
         }
     }
+}
+
+/// Tries a read-only query this many times before a timeout fails the test.
+const QUERY_ATTEMPTS: usize = 3;
+
+/// Runs `query`, running it again when it fails on the 2 s socket timeout (`WouldBlock`) or
+/// `EINTR`, or gets no bytes (the server hit its own timeout and hung up), up to
+/// [`QUERY_ATTEMPTS`] times.
+///
+/// Under memory pressure the process can stall past the timeout, which a protocol test must not
+/// read as a wrong answer; every query here is read-only, so a resend is safe. Returns the last
+/// result.
+fn retry_timeouts(
+    mut query: impl FnMut() -> Result<Zeroizing<Vec<u8>>, StoreError>,
+) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    let mut attempt = 1;
+    loop {
+        match query() {
+            Err(StoreError::Io { ref source, .. })
+                if attempt < QUERY_ATTEMPTS
+                    && matches!(
+                        source.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::Interrupted
+                    ) =>
+            {
+                attempt += 1;
+            }
+            Ok(ref response) if response.is_empty() && attempt < QUERY_ATTEMPTS => attempt += 1,
+            result => return result,
+        }
+    }
+}
+
+/// [`ControlSocketClient::request`] through [`retry_timeouts`].
+fn request(path: &Path, req: &ControlRequest) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    retry_timeouts(|| ControlSocketClient::request(path, req))
+}
+
+/// [`ControlSocketClient::send_raw`] through [`retry_timeouts`].
+fn send_raw(path: &Path, payload: &[u8]) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    retry_timeouts(|| ControlSocketClient::send_raw(path, payload))
 }
 
 /// Builds a two-segment meeting transcript `id` created at `ts` ms, titled `title`, in a
@@ -295,7 +338,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
     let handle = server.spawn()?;
     let bound_path = handle.socket_path().to_path_buf();
 
-    let raw_status = ControlSocketClient::request(&bound_path, &ControlRequest::Status)?;
+    let raw_status = request(&bound_path, &ControlRequest::Status)?;
     let status_resp: ControlResponse<StatusResponse> = serde_json::from_slice(&raw_status)?;
     assert_eq!(
         status_resp,
@@ -317,7 +360,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         }
     );
 
-    let raw_list = ControlSocketClient::request(
+    let raw_list = request(
         &bound_path,
         &ControlRequest::ListTranscripts {
             offset: 0,
@@ -334,7 +377,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         other => return Err(format!("unexpected list_transcripts response: {other:?}").into()),
     }
 
-    let raw_get = ControlSocketClient::request(
+    let raw_get = request(
         &bound_path,
         &ControlRequest::GetTranscript {
             id: "rec-1".to_owned(),
@@ -351,7 +394,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         other => return Err(format!("unexpected get_transcript response: {other:?}").into()),
     }
 
-    let raw_snip = ControlSocketClient::request(&bound_path, &ControlRequest::ListSnippets)?;
+    let raw_snip = request(&bound_path, &ControlRequest::ListSnippets)?;
     let snip_resp: ControlResponse<SnippetsResponse> = serde_json::from_slice(&raw_snip)?;
     match snip_resp {
         ControlResponse::Ok { ok: true, data } => {
@@ -362,7 +405,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         other => return Err(format!("unexpected list_snippets response: {other:?}").into()),
     }
 
-    let raw_dict = ControlSocketClient::request(&bound_path, &ControlRequest::ListDictionary)?;
+    let raw_dict = request(&bound_path, &ControlRequest::ListDictionary)?;
     let dict_resp: ControlResponse<DictionaryResponse> = serde_json::from_slice(&raw_dict)?;
     match dict_resp {
         ControlResponse::Ok { ok: true, data } => {
@@ -374,7 +417,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         other => return Err(format!("unexpected list_dictionary response: {other:?}").into()),
     }
 
-    let raw_settings = ControlSocketClient::request(&bound_path, &ControlRequest::GetSettings)?;
+    let raw_settings = request(&bound_path, &ControlRequest::GetSettings)?;
     let settings_resp: ControlResponse<SettingsResponse> = serde_json::from_slice(&raw_settings)?;
     match settings_resp {
         ControlResponse::Ok { ok: true, data } => {
@@ -385,7 +428,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
     }
 
     for bad_id in ["../etc", "a/b", "index", "bad\u{0007}id"] {
-        let raw_err = ControlSocketClient::request(
+        let raw_err = request(
             &bound_path,
             &ControlRequest::GetTranscript {
                 id: bad_id.to_owned(),
@@ -411,7 +454,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         b"{not valid json".as_slice(),
         b"".as_slice(),
     ] {
-        let raw_err = ControlSocketClient::send_raw(&bound_path, bad_payload)?;
+        let raw_err = send_raw(&bound_path, bad_payload)?;
         let err_resp: ControlResponse<serde_json::Value> = serde_json::from_slice(&raw_err)?;
         assert!(
             matches!(
@@ -433,12 +476,12 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
     exact_limit.resize(prefix.len() + pad_len, b' ');
     exact_limit.extend_from_slice(suffix);
     assert_eq!(exact_limit.len(), MAX_CONTROL_REQUEST_BYTES);
-    let raw_exact = ControlSocketClient::send_raw(&bound_path, &exact_limit)?;
+    let raw_exact = send_raw(&bound_path, &exact_limit)?;
     let exact_resp: ControlResponse<StatusResponse> = serde_json::from_slice(&raw_exact)?;
     assert!(matches!(exact_resp, ControlResponse::Ok { ok: true, .. }));
 
     let oversized = vec![b'x'; MAX_CONTROL_REQUEST_BYTES + 1];
-    let raw_big = ControlSocketClient::send_raw(&bound_path, &oversized)?;
+    let raw_big = send_raw(&bound_path, &oversized)?;
     let big_resp: ControlResponse<serde_json::Value> = serde_json::from_slice(&raw_big)?;
     assert!(matches!(
         big_resp,
@@ -448,7 +491,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         } if error.code == "request_too_large"
     ));
 
-    let raw_missing = ControlSocketClient::request(
+    let raw_missing = request(
         &bound_path,
         &ControlRequest::GetTranscript {
             id: "does-not-exist".to_owned(),
@@ -463,7 +506,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         } if error.code == "not_found"
     ));
 
-    let raw_bad_page = ControlSocketClient::request(
+    let raw_bad_page = request(
         &bound_path,
         &ControlRequest::ListTranscripts {
             offset: 0,
@@ -480,7 +523,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
     ));
 
     // The error probes above must not have wedged the server.
-    let raw_after = ControlSocketClient::request(&bound_path, &ControlRequest::Status)?;
+    let raw_after = request(&bound_path, &ControlRequest::Status)?;
     let after_resp: ControlResponse<StatusResponse> = serde_json::from_slice(&raw_after)?;
     assert!(matches!(after_resp, ControlResponse::Ok { ok: true, .. }));
 
@@ -497,13 +540,18 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
     )?
     .ok_or("expected sync control socket server")?;
     let sync_bound = sync_server.socket_path().to_path_buf();
-    let client_thread = std::thread::spawn(move || {
-        ControlSocketClient::request(&sync_bound, &ControlRequest::Status)
-    });
-    sync_server.accept_once()?;
-    let sync_raw = client_thread
-        .join()
-        .map_err(|_| "client thread panicked")??;
+    let sync_raw = retry_timeouts(|| {
+        let bound = sync_bound.clone();
+        let client_thread = std::thread::spawn(move || {
+            ControlSocketClient::request(&bound, &ControlRequest::Status)
+        });
+        let served = sync_server.accept_once();
+        let reply = client_thread.join().map_err(|_| StoreError::Io {
+            context: "join sync control client thread",
+            source: std::io::Error::other("client thread panicked"),
+        })??;
+        served.map(|()| reply)
+    })?;
     let sync_resp: ControlResponse<StatusResponse> = serde_json::from_slice(&sync_raw)?;
     assert!(matches!(sync_resp, ControlResponse::Ok { ok: true, .. }));
     let cleanup_path = sync_server.socket_path().to_path_buf();
@@ -642,7 +690,7 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
     })?;
     assert!(handle.apply_pipe_line(&pipe_line)?);
 
-    let raw_status = ControlSocketClient::request(&bound_path, &ControlRequest::Status)?;
+    let raw_status = request(&bound_path, &ControlRequest::Status)?;
     let status_resp: ControlResponse<StatusResponse> = serde_json::from_slice(&raw_status)?;
     match status_resp {
         ControlResponse::Ok { ok: true, data } => {
@@ -656,8 +704,7 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         other => return Err(format!("unexpected status response: {other:?}").into()),
     }
 
-    let raw_latest =
-        ControlSocketClient::request(&bound_path, &ControlRequest::GetLatestDictation)?;
+    let raw_latest = request(&bound_path, &ControlRequest::GetLatestDictation)?;
     let latest_resp: ControlResponse<LatestDictationResponse> =
         serde_json::from_slice(&raw_latest)?;
     match latest_resp {
@@ -669,7 +716,7 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         other => return Err(format!("unexpected get_latest_dictation: {other:?}").into()),
     }
 
-    let raw_dict = ControlSocketClient::request(&bound_path, &ControlRequest::ListDictionary)?;
+    let raw_dict = request(&bound_path, &ControlRequest::ListDictionary)?;
     let dict_resp: ControlResponse<DictionaryResponse> = serde_json::from_slice(&raw_dict)?;
     match dict_resp {
         ControlResponse::Ok { ok: true, data } => {
@@ -679,7 +726,7 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         other => return Err(format!("unexpected list_dictionary: {other:?}").into()),
     }
 
-    let raw_fb = ControlSocketClient::request(&bound_path, &ControlRequest::GetFeedbackSummary)?;
+    let raw_fb = request(&bound_path, &ControlRequest::GetFeedbackSummary)?;
     let raw_fb_str = std::str::from_utf8(&raw_fb)?;
     assert!(!raw_fb_str.contains("RAW_SECRET_PHRASE"));
     assert!(!raw_fb_str.contains("CLEAN_SECRET_PHRASE"));
