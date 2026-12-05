@@ -616,7 +616,7 @@ pub struct EvalHistoryEntry {
     pub run_at_unix_ms: u64,
     /// Suite identifier (e.g. `"all"`, `"dogfood"`).
     pub suite: String,
-    /// Backend label (e.g. `"deterministic"`, `"qwen3-0.6b-q4-k-m"`).
+    /// Backend label (e.g. `"deterministic"`, `"qwen3-metal"`).
     pub backend: String,
     /// Number of evaluated cases.
     pub total_cases: usize,

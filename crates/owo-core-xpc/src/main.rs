@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::{Mutex, OnceLock};
 
 use owo_asr::FixtureAsrBackend;
-use owo_core::{CleanupProvider, KeychainKeyProvider, disable_core_dumps};
+use owo_core::{CleanupProvider, KeychainKeyProvider, ModelSelection, disable_core_dumps};
 use owo_dictation::{DictationPipeline, PhoneticIndex, PipelineConfig, SnippetEngine};
 use owo_store::{TranscriptStore, default_transcript_store_dir};
 
@@ -63,7 +63,7 @@ fn init_engine(core_dumps_disabled: bool) -> Result<(), String> {
     let cleanup = resolve_live_cleanup_backend(
         models_dir.as_deref(),
         CleanupProvider::Auto,
-        "qwen3-0.6b",
+        &ModelSelection::default().cleanup_model_id,
         None,
     );
     eprintln!(

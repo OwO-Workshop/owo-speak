@@ -4,11 +4,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use zeroize::Zeroizing;
+
 use crate::xpc_ffi::OWO_CORE_XPC_SERVICE_ID;
 use owo_core::CleanupProvider;
 use owo_llm::{
     CleanupBackend, CleanupRequest, CleanupResponse, DeterministicCleanupBackend, LlmResult,
-    PrefixHandle, RamState,
+    PrefixHandle, RamState, clean_transcript_deterministic_with_candidates,
 };
 use owo_qwen3_metal::{
     MetalRuntime, Qwen3BpeTokenizer, Qwen3Config, Qwen3MetalConfig, Qwen3MetalEngine,
@@ -52,7 +54,7 @@ impl CleanupBackend for LiveCleanupBackend {
 
     fn rewrite_with_pld(&mut self, request: &CleanupRequest) -> LlmResult<CleanupResponse> {
         match self {
-            Self::Qwen3Metal(engine) => engine.rewrite_with_pld(request),
+            Self::Qwen3Metal(engine) => engine.rewrite_with_pld(&deterministic_first(request)),
             Self::Deterministic(det) => det.rewrite_with_pld(request),
         }
     }
@@ -111,6 +113,44 @@ pub struct LiveCleanupResolution {
     pub lora_adapter: Option<PathBuf>,
     /// Explicit diagnostic reason when falling back from `qwen3-metal` to `deterministic`.
     pub fallback_reason: Option<String>,
+}
+
+/// Runs the deterministic filler/self-repair/ITN pass on the dictated transcript before Qwen3
+/// sees it, so the model only polishes punctuation and formatting. Command Mode, a transcript
+/// the pass empties, and a turn without a `<TRANSCRIPT_*>` block pass through unchanged.
+fn deterministic_first(request: &CleanupRequest) -> CleanupRequest {
+    let turn = request.user_turn();
+    let raw = request.raw_asr_transcript();
+    // The transcript block is the last span of the turn, right before its closing tag.
+    let span = turn.rfind("</TRANSCRIPT_").and_then(|close| {
+        turn[..close]
+            .rfind(raw)
+            .map(|start| start..start + raw.len())
+    });
+    let pre = clean_transcript_deterministic_with_candidates(raw, request.phonetic_candidates());
+    match span {
+        Some(span)
+            if !raw.is_empty() && !pre.trim().is_empty() && !turn.contains("<INSTRUCTION_") =>
+        {
+            let rewritten = Zeroizing::new(format!(
+                "{}{}{}",
+                &turn[..span.start],
+                pre.as_str(),
+                &turn[span.end..]
+            ));
+            clone_request(request, &rewritten, &pre)
+        }
+        _ => clone_request(request, turn, raw),
+    }
+}
+
+fn clone_request(request: &CleanupRequest, user_turn: &str, transcript: &str) -> CleanupRequest {
+    let out = CleanupRequest::new(user_turn, transcript)
+        .with_phonetic_candidates(request.phonetic_candidates().to_vec());
+    match request.max_tokens() {
+        Some(max) => out.with_max_tokens(max),
+        None => out,
+    }
 }
 
 /// Models dir inside the sandboxed XPC's own container: the one place `owo-core.xpc` can read
@@ -173,10 +213,10 @@ pub fn discover_qwen3_model_dir(models_dir: Option<&Path>, model_id: &str) -> Op
     }
 
     for candidate in [
-        "qwen3-0.6b",
-        "qwen3-0.6b-mlx",
         "qwen3-1.7b",
         "qwen3-1.7b-mlx",
+        "qwen3-0.6b",
+        "qwen3-0.6b-mlx",
     ] {
         let p = root.join(candidate);
         if is_valid_qwen3_bundle_dir(&p) {
@@ -423,6 +463,44 @@ fn try_open_qwen3_metal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deterministic_pass_rewrites_only_the_transcript_block() {
+        // `raw` also appears in the STYLE header, a RECENT_STYLE example and the tag hex.
+        let raw = "um a";
+        let turn =
+            "STYLE: um a\nRECENT_STYLE: um a -> A\n<TRANSCRIPT_a1a1>\num a\n</TRANSCRIPT_a1a1>";
+        let pre = deterministic_first(&CleanupRequest::new(turn, raw));
+        let expected = clean_transcript_deterministic_with_candidates(raw, &[]);
+        assert_eq!(
+            pre.user_turn(),
+            format!(
+                "STYLE: um a\nRECENT_STYLE: um a -> A\n<TRANSCRIPT_a1a1>\n{}\n</TRANSCRIPT_a1a1>",
+                expected.as_str()
+            )
+        );
+
+        // A transcript the deterministic pass empties goes to Qwen3 unchanged (guards decide).
+        let fillers = "<TRANSCRIPT_b2>\num uh\n</TRANSCRIPT_b2>";
+        let kept = deterministic_first(&CleanupRequest::new(fillers, "um uh"));
+        assert_eq!(kept.user_turn(), fillers);
+    }
+
+    #[test]
+    fn qwen3_sees_the_deterministic_pass_of_a_dictation_but_command_mode_passes_through() {
+        let raw = "so um ship the uh fix today";
+        let turn = format!("STYLE: x\n<TRANSCRIPT_ab12>\n{raw}\n</TRANSCRIPT_ab12>");
+        let pre = deterministic_first(&CleanupRequest::new(turn.clone(), raw).with_max_tokens(40));
+        let expected = clean_transcript_deterministic_with_candidates(raw, &[]);
+        assert_eq!(pre.raw_asr_transcript(), expected.as_str());
+        assert_eq!(pre.user_turn(), turn.replace(raw, &expected));
+        assert_eq!(pre.max_tokens(), Some(40));
+
+        let command = "<SELECTED_TEXT_cd34>\nso um ship it\n</SELECTED_TEXT_cd34>\n<INSTRUCTION_ab12>\nmake it formal\n</INSTRUCTION_ab12>";
+        let passed = deterministic_first(&CleanupRequest::new(command, "so um ship it"));
+        assert_eq!(passed.user_turn(), command);
+        assert_eq!(passed.raw_asr_transcript(), "so um ship it");
+    }
 
     #[test]
     fn deterministic_provider_always_selects_deterministic_backend() {

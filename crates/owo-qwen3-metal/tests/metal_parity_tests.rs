@@ -113,6 +113,31 @@ fn test_config_validation_qwen3_0_6b_and_1_7b_and_rejections() {
 }
 
 #[test]
+fn test_real_mlx_config_with_both_quantization_keys_prefers_quantization() {
+    // mlx-lm writes both keys; `quantization` wins when they disagree.
+    let dir = create_private_test_dir("mlx-both-quant-keys");
+    let json = r#"{
+        "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
+        "attention_bias": false, "head_dim": 128, "hidden_act": "silu", "hidden_size": 1024,
+        "intermediate_size": 3072, "num_attention_heads": 16, "num_hidden_layers": 28,
+        "num_key_value_heads": 8, "rms_norm_eps": 1e-06, "rope_theta": 1000000,
+        "tie_word_embeddings": true, "vocab_size": 151936,
+        "quantization": {"group_size": 64, "bits": 4},
+        "quantization_config": {"group_size": 32, "bits": 8}
+    }"#;
+    assert!(fs::write(dir.join("config.json"), json).is_ok());
+
+    let loaded = Qwen3Config::load_production_from_json(&dir, Path::new("config.json"));
+    let quant = loaded.as_ref().ok().and_then(|cfg| cfg.quantization);
+    assert_eq!(
+        quant.map(|q| (q.group_size, q.bits)),
+        Some((64, 4)),
+        "load result: {loaded:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_security_pickle_ban_symlink_escape_sha256_and_corrupt_safetensors() {
     for ext in ["pt", "pth", "bin", "ckpt", "pkl", "pickle", "PT", "PKL"] {
         let p = PathBuf::from(format!("model.{ext}"));
@@ -1485,7 +1510,7 @@ fn test_bf16_weights_cow_conversion_and_quantization_config_alias() {
     assert!(std::fs::write(fixture.model_root.join(&cfg_rel), cfg_json).is_ok());
 
     let mut engine_cfg =
-        Qwen3MetalConfig::production(fixture.model_root.clone(), cfg_rel, bf16_rel);
+        Qwen3MetalConfig::production(fixture.model_root.clone(), cfg_rel.clone(), bf16_rel);
     engine_cfg.require_production_config = false;
     engine_cfg.max_ctx = max_ctx;
     engine_cfg.max_batch = 16;
@@ -1531,7 +1556,46 @@ fn test_bf16_weights_cow_conversion_and_quantization_config_alias() {
         assert_eq!(bytes_after, bf16_st_bytes);
     }
 
+    // Upstream `mlx-community/Qwen3-1.7B-4bit` has a header that leaves every tensor 2 bytes off
+    // 4-byte alignment; the loader must realign it in memory and produce identical logits.
+    let shifted_rel = std::path::PathBuf::from("model_bf16_shifted.safetensors");
+    let shifted_bytes = shift_safetensors_payload(&bf16_st_bytes, 2);
+    assert!(std::fs::write(fixture.model_root.join(&shifted_rel), &shifted_bytes).is_ok());
+    let mut shifted_cfg =
+        Qwen3MetalConfig::production(fixture.model_root.clone(), cfg_rel, shifted_rel);
+    shifted_cfg.require_production_config = false;
+    shifted_cfg.max_ctx = max_ctx;
+    shifted_cfg.max_batch = 16;
+    let Ok(tok3) = ByteFallbackTokenizer::new(cfg.vocab_size, vec![127]) else {
+        return;
+    };
+    let shifted_res = Qwen3MetalEngine::load(Arc::clone(&rt), shifted_cfg, Box::new(tok3));
+    assert!(
+        shifted_res.is_ok(),
+        "misaligned-header engine load failed: {shifted_res:?}"
+    );
+    let Ok(mut shifted_engine) = shifted_res else {
+        return;
+    };
+    let shifted_out = shifted_engine.forward_batch_logits(&prompt, 0);
+    assert!(shifted_out.is_ok());
+    if let Ok((shifted_logits, _)) = shifted_out {
+        assert_eq!(shifted_logits, bf16_logits);
+    }
+
     fixture.cleanup();
+}
+
+/// Pads the `safetensors` JSON header with `pad` spaces, shifting the whole payload by `pad` bytes.
+fn shift_safetensors_payload(st_bytes: &[u8], pad: usize) -> Vec<u8> {
+    let mut len_arr = [0_u8; 8];
+    len_arr.copy_from_slice(&st_bytes[..8]);
+    let header_len = u64::from_le_bytes(len_arr) as usize;
+    let mut out = ((header_len + pad) as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&st_bytes[8..8 + header_len]);
+    out.extend(std::iter::repeat_n(b' ', pad));
+    out.extend_from_slice(&st_bytes[8 + header_len..]);
+    out
 }
 
 #[test]

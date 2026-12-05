@@ -1316,18 +1316,19 @@ pub fn execute_live_eval_with_options(
 pub(crate) fn open_eval_cleanup_backend(
     backend: EvalBackendChoice,
 ) -> AppResult<(LiveCleanupBackend, &'static str)> {
+    let model_id = owo_core::ModelSelection::default().cleanup_model_id;
     match backend {
         EvalBackendChoice::Deterministic => Ok(open_live_cleanup_backend(
             None,
             CleanupProvider::Deterministic,
-            "qwen3-0.6b",
+            &model_id,
         )),
         EvalBackendChoice::Auto => {
             let models_dir = crate::live_app::discover_models_dir();
             Ok(open_live_cleanup_backend(
                 models_dir.as_deref(),
                 CleanupProvider::Auto,
-                "qwen3-0.6b",
+                &model_id,
             ))
         }
         EvalBackendChoice::Qwen3 => {
@@ -1335,7 +1336,7 @@ pub(crate) fn open_eval_cleanup_backend(
             let (llm, label) = open_live_cleanup_backend(
                 models_dir.as_deref(),
                 CleanupProvider::LocalQwen3,
-                "qwen3-0.6b",
+                &model_id,
             );
             if label != "qwen3-metal" {
                 return Err(AppError::CliUsage {
@@ -1798,15 +1799,11 @@ where
             status: "ok".to_owned(),
             detail: format!("active={asr_label} (bundle={})", bundle.display()),
         },
-        (_, Some(reason)) => {
-            let is_not_installed =
-                reason.contains("does not exist") || reason.contains("no CoreML Parakeet");
-            DoctorCheck {
-                name: "asr_backend".to_owned(),
-                status: if is_not_installed { "info" } else { "warn" }.to_owned(),
-                detail: format!("active={asr_label} (fallback: {reason})"),
-            }
-        }
+        (_, Some(reason)) => DoctorCheck {
+            name: "asr_backend".to_owned(),
+            status: "warn".to_owned(),
+            detail: format!("FALLBACK active={asr_label} ({reason})"),
+        },
         (None, None) => DoctorCheck {
             name: "asr_backend".to_owned(),
             status: "info".to_owned(),
@@ -1852,12 +1849,10 @@ where
             .fallback_reason
             .as_deref()
             .unwrap_or("qwen3-metal unavailable");
-        let is_not_installed = cfg.dictation.cleanup_provider == CleanupProvider::Auto
-            && (reason.contains("does not exist") || reason.contains("no valid Qwen3 MLX bundle"));
         DoctorCheck {
             name: "cleanup_backend".to_owned(),
-            status: if is_not_installed { "info" } else { "warn" }.to_owned(),
-            detail: format!("active={cleanup_label} (fallback: {reason})"),
+            status: "warn".to_owned(),
+            detail: format!("FALLBACK active={cleanup_label} ({reason})"),
         }
     };
     checks.push(cleanup_check);

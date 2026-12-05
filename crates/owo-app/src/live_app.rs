@@ -1157,12 +1157,15 @@ fn format_status_line(menu: &MenuBarState, backends: &RuntimeBackendStatus) -> S
     } else {
         backends.cleanup_backend.clone()
     };
+    let fallback = |reason: &Option<String>| if reason.is_some() { " (FALLBACK)" } else { "" };
     format!(
-        "Status: {}  •  {}  •  ASR: {}  •  Cleanup: {}  •  Accessibility: {ax_label}",
+        "Status: {}  •  {}  •  ASR: {}{}  •  Cleanup: {}{}  •  Accessibility: {ax_label}",
         menu.dictation.label(),
         menu.hotkey.label(),
         backends.asr_flavor.label(),
+        fallback(&backends.asr_fallback_reason),
         cleanup_suffix,
+        fallback(&backends.cleanup_fallback_reason),
     )
 }
 
@@ -1460,7 +1463,7 @@ pub fn open_live_asr_backend_for_model(
         AppError::Config {
             context: "live ASR backend",
             message: format!(
-                "no local ASR backend available (install Parakeet .mlmodelc via owo-fetch or enable Apple on-device Speech): {err}"
+                "no local ASR backend available (no Parakeet bundle in the models dir and Apple on-device Speech failed): {err}"
             ),
         }
     })?;
