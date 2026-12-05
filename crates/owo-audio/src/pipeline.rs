@@ -16,6 +16,7 @@ use crate::error::AudioResult;
 use crate::meter::{MeterAnalyzer, MeterConsumer, MeterProducer, MeterRing};
 use crate::preroll::{
     AudioTransferConsumer, AudioTransferRing, HostTimeBase, PreRollRing, PreRollSnapshot,
+    TransferStats,
 };
 use crate::vad::{VadDecision, VadEngine};
 use crate::workgroup::{WorkgroupOps, WorkgroupStatus};
@@ -290,6 +291,11 @@ impl DspWorker {
     /// fails as [`PreRollRing::snapshot_preroll`] does.
     pub fn snapshot_preroll(&self, duration_ms: u16) -> AudioResult<PreRollSnapshot> {
         self.preroll.snapshot_preroll(duration_ms)
+    }
+
+    /// Returns the drop and push counters of the transfer ring this worker drains.
+    pub fn transfer_stats(&self) -> Arc<TransferStats> {
+        self.consumer.stats()
     }
 
     /// Returns `true` when the active resampler uses the 48 -> 16 kHz `vDSP_desamp` fast path.

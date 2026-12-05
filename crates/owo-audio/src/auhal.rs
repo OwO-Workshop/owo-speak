@@ -439,7 +439,8 @@ impl AuhalStream {
     /// Captures mono `f32` at the device's native rate (no OS resampling). The granted buffer size
     /// is verified, not trusted. Fails with the config's validation error,
     /// [`AudioError::AudioComponentNotFound`], [`AudioError::InvalidHardwareParameter`] on a
-    /// granted buffer size or hardware format out of range, or [`AudioError::CoreAudio`] on any
+    /// granted buffer size or hardware format out of range (a buffer larger than the render slice
+    /// or the transfer ring could never land whole), or [`AudioError::CoreAudio`] on any
     /// CoreAudio call; everything created before the failure is torn down.
     pub fn open(
         device: &AudioDeviceInfo,
@@ -449,11 +450,14 @@ impl AuhalStream {
     ) -> AudioResult<Self> {
         config.validate()?;
 
-        let granted_buffer_frames = negotiate_buffer_frame_size(
-            device.id,
-            config.buffer_frames,
+        let slice_frames = slice_frames_for_device(
             config.max_frames_per_slice,
-        )?;
+            device_max_buffer_frames(device.id),
+        );
+        let grant_bound =
+            slice_frames.min(u32::try_from(config.transfer_ring_capacity).unwrap_or(u32::MAX));
+        let granted_buffer_frames =
+            negotiate_buffer_frame_size(device.id, config.buffer_frames, grant_bound)?;
 
         let mut desc = auhal_component_description();
         // SAFETY: `desc` is a valid initialized `AudioComponentDescription`; null `in_component`
@@ -476,10 +480,6 @@ impl AuhalStream {
 
         // Wrap `unit` in an incomplete `AuhalStream` immediately so any error path cleans up
         // via ordered Drop teardown without leaking the AudioUnit or `io_ctx`.
-        let slice_frames = slice_frames_for_device(
-            config.max_frames_per_slice,
-            device_max_buffer_frames(device.id),
-        );
         let scratch = Zeroizing::new(vec![0.0_f32; slice_frames as usize].into_boxed_slice());
         let io_ctx = Box::into_raw(Box::new(IoProcContext {
             unit,
@@ -730,12 +730,11 @@ impl Drop for AuhalStream {
 ///
 /// The request may be refused (a read-only size on some virtual or locked devices); only the
 /// read-back counts. Fails with [`AudioError::CoreAudio`] when the read-back fails, or
-/// [`AudioError::InvalidHardwareParameter`] when the granted size is outside
-/// `1..=max_frames_per_slice`.
+/// [`AudioError::InvalidHardwareParameter`] when the granted size is outside `1..=slice_frames`.
 fn negotiate_buffer_frame_size(
     device_id: AudioObjectID,
     requested: RequestedBufferFrames,
-    max_frames_per_slice: u32,
+    slice_frames: u32,
 ) -> AudioResult<u32> {
     let address = AudioObjectPropertyAddress {
         mSelector: kAudioDevicePropertyBufferFrameSize,
@@ -776,10 +775,17 @@ fn negotiate_buffer_frame_size(
             status: get_status,
         });
     }
-    if granted == 0 || granted > max_frames_per_slice {
+    check_granted_buffer_frames(granted, slice_frames)
+}
+
+/// Accepts a granted buffer size of `1..=slice_frames`, the most the render scratch holds.
+///
+/// Fails with [`AudioError::InvalidHardwareParameter`] otherwise.
+fn check_granted_buffer_frames(granted: u32, slice_frames: u32) -> AudioResult<u32> {
+    if granted == 0 || granted > slice_frames {
         return Err(AudioError::InvalidHardwareParameter {
             parameter: "BufferFrameSize",
-            detail: format!("granted {granted} frames outside 1..={max_frames_per_slice}"),
+            detail: format!("granted {granted} frames outside 1..={slice_frames}"),
         });
     }
     Ok(granted)
@@ -962,6 +968,17 @@ mod tests {
         assert_eq!(status, AUDIO_NO_ERROR);
         assert_eq!(consumer.stats().dropped_samples(), 5_000);
         assert_eq!(ctx.render_errors.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn granted_buffer_up_to_the_device_slice_passes_the_open_time_check() {
+        let slice = slice_frames_for_device(4_096, Some(8_192.0));
+        assert!(matches!(
+            check_granted_buffer_frames(8_192, slice),
+            Ok(8_192)
+        ));
+        assert!(check_granted_buffer_frames(0, slice).is_err());
+        assert!(check_granted_buffer_frames(8_193, slice).is_err());
     }
 
     #[test]

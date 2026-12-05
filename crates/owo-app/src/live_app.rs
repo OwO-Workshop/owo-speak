@@ -35,7 +35,8 @@ use owo_asr::{
 use owo_audio::{
     AudioConfig, AudioSupervisor, AudioTransferConsumer, AuhalCaptureFactory, CaptureMode,
     CoreAudioHardware, DspWorker, EarshotVad, HostTimeBase, PRE_ROLL_MAX_MS, PRE_ROLL_MIN_MS,
-    PreRollSnapshot, RouteHandlingOutcome, TARGET_SAMPLE_RATE_HZ, VadAudioFrame, VadEngine,
+    PreRollSnapshot, RouteHandlingOutcome, TARGET_SAMPLE_RATE_HZ, TransferStats, VadAudioFrame,
+    VadEngine,
 };
 use owo_core::{
     AppContext, DictionaryEntry, FeedbackSettings, KeyProvider, KeychainKeyProvider,
@@ -388,6 +389,11 @@ pub enum WorkerEvent {
         /// Saved encrypted record ID.
         record_id: String,
         /// `Ch1` samples the tap ring dropped because the worker fell behind; `0` when none.
+        dropped_samples: u64,
+    },
+    /// The dictation that just ended lost mic samples because its transfer ring overflowed.
+    MicAudioDropped {
+        /// Mic samples dropped during the dictation.
         dropped_samples: u64,
     },
     /// Meeting Mode failed to start or run.
@@ -1044,6 +1050,12 @@ impl LiveDesktopCoordinator {
                 let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
                 out.push(DesktopCommand::SyncUi);
             }
+            WorkerEvent::MicAudioDropped { dropped_samples } => {
+                self.show_last_error(&format!(
+                    "dictation audio dropped {dropped_samples} samples; the transcript may have gaps"
+                ));
+                out.push(DesktopCommand::SyncUi);
+            }
             WorkerEvent::MeetingFailed { reason } => {
                 self.menu_state.meeting.active = false;
                 self.meeting_started_ns = None;
@@ -1659,6 +1671,20 @@ struct ActiveDictationRun {
     clause_trace_accum: ClauseTraceAccum,
     /// 16 kHz audio kept for the feedback record; `Some` only when feedback audio capture is on.
     captured_audio_16k: Option<Zeroizing<Vec<i16>>>,
+    /// Mic transfer counters when the dictation started.
+    mic_stats_at_start: Arc<TransferStats>,
+    /// `mic_stats_at_start`'s dropped samples when the dictation started.
+    mic_dropped_at_start: u64,
+}
+
+/// Mic samples dropped since `start_count` was read from `start`. A route rebuild swaps in a
+/// fresh ring, so `now` then counts from zero and drops on the old ring after the start are lost.
+fn mic_drops_since(start: &Arc<TransferStats>, start_count: u64, now: &Arc<TransferStats>) -> u64 {
+    if Arc::ptr_eq(start, now) {
+        now.dropped_samples().saturating_sub(start_count)
+    } else {
+        now.dropped_samples()
+    }
 }
 
 /// Guard violations and snippet use collected while clauses are formatted.
@@ -3073,6 +3099,7 @@ fn run_pipeline_worker_loop(
                             &paths,
                             &shared_meter,
                             &feedback_worker,
+                            &event_tx,
                         );
                         send_while_running(&event_tx, outcome);
                     }
@@ -3360,6 +3387,9 @@ fn begin_live_dictation(
         (fresh, None)
     };
 
+    let mic_stats_at_start = audio.dsp.transfer_stats();
+    let mic_dropped_at_start = mic_stats_at_start.dropped_samples();
+
     // Audio keeps buffering in the transfer ring while the context extracts.
     let s0_started = Instant::now();
     let extracted_context = if let Some(worker) = context_worker {
@@ -3512,6 +3542,8 @@ fn begin_live_dictation(
             progressive_clauses: Vec::new(),
             clause_trace_accum: ClauseTraceAccum::default(),
             captured_audio_16k,
+            mic_stats_at_start,
+            mic_dropped_at_start,
         },
         asr_flavor,
         asr_fallback_reason,
@@ -3544,12 +3576,14 @@ fn empty_transcript_event(session_id: u64, metrics: &owo_asr::AsrMetrics) -> Wor
 /// runs voice commands, cleanup, paste and the feedback hand-off.
 ///
 /// Returns the `WorkerEvent` that reports the outcome (committed, empty, aborted or failed).
+/// When the mic ring dropped samples during the dictation, `MicAudioDropped` goes out first.
 fn finish_live_dictation(
     mut run: ActiveDictationRun,
     worker_state: &mut PersistentWorkerState,
     paths: &AppPaths,
     shared_meter: &SharedMeterBuffer,
     feedback_worker: &FeedbackRecorderWorker,
+    event_tx: &mpsc::Sender<WorkerEvent>,
 ) -> WorkerEvent {
     let session_id = run.session_id;
     let s1_audio_ms = u64::try_from(run.started_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -3572,6 +3606,20 @@ fn finish_live_dictation(
         },
     );
     shared_meter.clear();
+    let mic_dropped = mic_drops_since(
+        &run.mic_stats_at_start,
+        run.mic_dropped_at_start,
+        &run.audio.dsp.transfer_stats(),
+    );
+    if mic_dropped > 0 {
+        eprintln!("owo-ui: dictation mic dropped {mic_dropped} samples");
+        send_while_running(
+            event_tx,
+            WorkerEvent::MicAudioDropped {
+                dropped_samples: mic_dropped,
+            },
+        );
+    }
     if let Err(reason) = tail {
         worker_state.recycle_dictation_run(run);
         return WorkerEvent::DictationFailed { session_id, reason };
@@ -5288,6 +5336,20 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn mic_drops_count_from_the_dictation_start_and_restart_on_a_rebuilt_ring() {
+        let (mut tx, _rx) = AudioTransferRing::channel(4_096);
+        let stats = tx.stats();
+        tx.push_chunk(&vec![0.0; 5_000], 0);
+        let start = stats.dropped_samples();
+        tx.push_chunk(&vec![0.0; 100], 0);
+        assert_eq!(mic_drops_since(&stats, start, &stats), 100);
+
+        let (mut rebuilt, _rebuilt_rx) = AudioTransferRing::channel(4_096);
+        rebuilt.push_chunk(&vec![0.0; 4_106], 0);
+        assert_eq!(mic_drops_since(&stats, start, &rebuilt.stats()), 10);
+    }
 
     /// Fake ASR that records each request's sample count and answers `utterance<n>` for the n-th call.
     struct RecordingAsrBackend {

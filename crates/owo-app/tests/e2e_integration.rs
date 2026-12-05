@@ -1786,6 +1786,35 @@ fn meeting_stop_with_dropped_tap_samples_shows_a_notice() -> TestResult {
     Ok(())
 }
 
+/// A dictation whose mic ring dropped samples ends with a notice naming the count and the gaps.
+#[test]
+fn dictation_with_dropped_mic_samples_shows_a_notice() -> TestResult {
+    use owo_app::{LiveDesktopCoordinator, UiHostConfig, WorkerEvent};
+    use owo_macos::{AccessibilityStatus, MenuBarPaths};
+
+    let root = fresh_test_root("dictation-dropped")?;
+    let mut coord = LiveDesktopCoordinator::new(
+        &UiHostConfig::default(),
+        MenuBarPaths::from_home(&root),
+        true,
+        AccessibilityStatus::Trusted,
+    )?;
+    let _ = coord.on_worker_event(
+        WorkerEvent::MicAudioDropped {
+            dropped_samples: 2_400,
+        },
+        1_000_000_000,
+    );
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("2400") && notice.contains("gaps"),
+        "{notice:?}"
+    );
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
 /// A failed meeting or dictation puts the HUD in `Error`, ends the meeting, and shows the
 /// worker's reason in the feed and the menu bar.
 #[test]
