@@ -54,11 +54,14 @@ pub const STATIC_SYSTEM_PROMPT: &str = concat!(
 
 /// Number of random bytes encoded into each per-request XML spotlighting tag (8 hex chars).
 const DELIMITER_RANDOM_BYTES: usize = 4;
-/// Multiplier for dynamic `max_tokens = ceil(input_tokens * 1.35) + 16`.
+/// Numerator of the 1.35 multiplier in dynamic `max_tokens = ceil(input_tokens * 1.35) + 16`.
 const MAX_TOKENS_NUMERATOR: usize = 135;
+/// Shared denominator of both `max_tokens` multipliers, so they stay integer math (`1.35`, `1.50`).
 const MAX_TOKENS_DENOMINATOR: usize = 100;
-/// Multiplier for Command Mode `max_tokens = ceil(max(sel, instr) * 1.50) + 32`.
+/// Numerator of the 1.50 multiplier in Command Mode
+/// `max_tokens = ceil(max(sel, instr) * 1.50) + 32`.
 const COMMAND_MAX_TOKENS_NUMERATOR: usize = 150;
+/// Tokens added to the Command Mode budget so a short selection still has room to rewrite (`32`).
 const COMMAND_MAX_TOKENS_HEADROOM: usize = 32;
 
 /// Injectable randomness seam for per-request spotlighting delimiter tags.
@@ -72,6 +75,7 @@ pub trait RandomSource: Send + Sync {
 pub struct OsRandomSource;
 
 impl RandomSource for OsRandomSource {
+    /// Fills `dest` from the OS CSPRNG; fails with `RandomnessFailed` carrying the OS error code.
     fn fill_bytes(&self, dest: &mut [u8]) -> DictationResult<()> {
         getrandom::fill(dest).map_err(|err| DictationError::RandomnessFailed {
             os_error: err.raw_os_error(),
@@ -89,6 +93,7 @@ pub struct SpotlightingConfig {
 }
 
 impl Default for SpotlightingConfig {
+    /// Datamarking on and the full [`MAX_UNTRUSTED_CONTEXT_CHARS`] context budget.
     fn default() -> Self {
         Self {
             datamark_untrusted_context: true,
@@ -116,6 +121,8 @@ pub struct PromptBundle {
 }
 
 impl fmt::Debug for PromptBundle {
+    /// Prints every field except the system prompt and candidates, which print as their lengths;
+    /// the user turn prints through `SensitiveText`'s own redacting `Debug`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PromptBundle")
             .field("system_prompt_len", &self.system_prompt.len())
@@ -129,8 +136,9 @@ impl fmt::Debug for PromptBundle {
     }
 }
 
-/// Strips invisible Unicode Tags (`U+E0000..=U+E007F`), zero-width chars, BiDi overrides,
-/// and C0/C1 controls (preserving `\n` and `\t`).
+/// Returns `input` without the chars [`is_forbidden_invisible_or_control`] flags: every Unicode
+/// Default_Ignorable code point (tags, zero-width, soft hyphen, variation selectors, ...), BiDi
+/// controls, and C0/C1 controls except `\n` and `\t`.
 pub fn strip_invisible_and_control(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -142,8 +150,9 @@ pub fn strip_invisible_and_control(input: &str) -> String {
     out
 }
 
-/// Strips ANSI CSI (`\x1b\[[0-9;?]*[ -/]*[@-~]`), OSC (`\x1b\]...(\x07|\x1b\\)`),
-/// stray ESC bytes, and C0/C1 control characters (preserving `\n` and `\t`) from LLM output.
+/// Strips from LLM output ANSI CSI (`ESC [` params, up to a final byte `0x40..=0x7E`), OSC (`ESC ]`
+/// up to BEL or `ESC \`), any other ESC plus the byte after it, a trailing lone ESC, and every
+/// char [`is_forbidden_invisible_or_control`] flags (C0/C1 except `\n`/`\t`, invisible chars).
 pub fn strip_ansi_and_control_output(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut cleaned = String::with_capacity(input.len());
@@ -153,7 +162,6 @@ pub fn strip_ansi_and_control_output(input: &str) -> String {
         if bytes[i] == 0x1B {
             if i + 1 < bytes.len() {
                 match bytes[i + 1] {
-                    // ANSI CSI sequence: ESC [ <params> <final byte 0x40..=0x7E>
                     b'[' => {
                         i += 2;
                         while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
@@ -164,7 +172,6 @@ pub fn strip_ansi_and_control_output(input: &str) -> String {
                         }
                         continue;
                     }
-                    // ANSI OSC sequence: ESC ] ... (BEL 0x07 or ST ESC \)
                     b']' => {
                         i += 2;
                         while i < bytes.len() {
@@ -191,7 +198,6 @@ pub fn strip_ansi_and_control_output(input: &str) -> String {
             }
         }
 
-        // Safe UTF-8 step from current valid char boundary.
         let rest = &input[i..];
         let Some(ch) = rest.chars().next() else {
             break;
@@ -362,13 +368,11 @@ pub fn build_prompt_bundle_with_style_examples(
 
     let mut user_turn = String::with_capacity(sanitized_asr.len() + 256);
 
-    // 1. Compact STYLE header (10-20 tokens) strictly in the dynamic user turn.
     if let Some(style) = profile.style_header() {
         user_turn.push_str(style);
         user_turn.push('\n');
     }
 
-    // 2. Retrieved VOCAB & CODE_SYMBOLS (sanitized against delimiter breakout).
     if !phonetic.vocab.is_empty() {
         let terms: Vec<String> = phonetic
             .vocab
@@ -397,8 +401,6 @@ pub fn build_prompt_bundle_with_style_examples(
         }
     }
 
-    // 2b. Optional dynamic 2–3 shot personal style correction examples strictly in user turn
-    //     so `STATIC_SYSTEM_PROMPT` stays byte-invariant for 0 ms KV prefix caching.
     if !recent_style_examples.is_empty() {
         let sanitized_pairs: Vec<(String, String)> = recent_style_examples
             .iter()
@@ -436,7 +438,6 @@ pub fn build_prompt_bundle_with_style_examples(
         }
     }
 
-    // 3. Optional Command Mode `<SELECTED_TEXT_*>` or Dictation Mode `<UNTRUSTED_DATA_*>`.
     let mut untrusted_data_tag = None;
     let mut command_selection_clean = String::new();
     if has_command_selection {
@@ -497,7 +498,6 @@ pub fn build_prompt_bundle_with_style_examples(
         }
     }
 
-    // 4. Spotlighted raw transcript (or Command Mode instruction) wrapped in random XML delimiters.
     user_turn.push('<');
     user_turn.push_str(&transcript_tag);
     user_turn.push_str(">\n");
@@ -523,9 +523,10 @@ pub fn build_prompt_bundle_with_style_examples(
     })
 }
 
-/// Estimates `ceil(input_tokens * 1.35) + 16` with checked integer arithmetic.
+/// Estimates `ceil(input_tokens * 1.35) + 16` with checked integer arithmetic, taking input tokens
+/// as the larger of the word count and `chars / 4` (at least 1) so dense text is not undercounted.
+/// Fails with `ArithmeticOverflow` on overflow.
 fn compute_max_tokens(asr: &str) -> DictationResult<usize> {
-    // Conservative token count approximation (~1.3 tokens/word or chars/4, whichever is larger).
     let word_est = asr.split_whitespace().count();
     let char_est = asr.chars().count().div_ceil(4);
     let input_tokens = word_est.max(char_est).max(1);
@@ -547,7 +548,9 @@ fn compute_max_tokens(asr: &str) -> DictationResult<usize> {
         })
 }
 
-/// Scales Command Mode `max_tokens` to the selected text (`ceil(max(sel, instr) * 1.50) + 32`).
+/// Scales Command Mode `max_tokens` to the selected text (`ceil(max(sel, instr) * 1.50) + 32`),
+/// each side estimated as the larger of its word count and `chars / 4`. Fails with
+/// `ArithmeticOverflow` on overflow.
 fn compute_command_max_tokens(selected_text: &str, instruction: &str) -> DictationResult<usize> {
     let sel_words = selected_text.split_whitespace().count();
     let sel_chars = selected_text.chars().count().div_ceil(4);
@@ -633,6 +636,8 @@ fn strip_untrusted_xml_breakouts(payload: &str) -> String {
     current
 }
 
+/// Returns `haystack` with every non-overlapping ASCII-case-insensitive match of `needle` removed,
+/// scanning left to right; an empty needle leaves it unchanged.
 fn remove_ascii_case_insensitive(haystack: &str, needle: &str) -> String {
     if needle.is_empty() || haystack.len() < needle.len() {
         return haystack.to_owned();
@@ -656,7 +661,9 @@ fn datamark_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join("^")
 }
 
+/// Lowercase hex encoding of `bytes`, two chars per byte.
 fn hex_lower(bytes: &[u8]) -> String {
+    /// Nibble-to-digit table.
     const LUT: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -666,14 +673,18 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// Whether `ch` must never reach a prompt or a paste. That covers:
+/// - the Unicode Tags block (`U+E0000..=U+E007F`), used for invisible prompt injection;
+/// - zero-width chars (ZWSP, ZWNJ, ZWJ, WORD JOINER, BOM);
+/// - the rest of Unicode Default_Ignorable_Code_Point (soft hyphen, CGJ, LRM/RLM, Hangul
+///   fillers, variation selectors, invisible math), which renders as nothing and so can hide or
+///   split a word;
+/// - BiDi override and isolate controls;
+/// - C0 controls except `\n` and `\t`, DEL, and C1 controls.
 fn is_forbidden_invisible_or_control(ch: char) -> bool {
     let code = ch as u32;
-    // Unicode Tags block (U+E0000..=U+E007F) used for invisible prompt injection.
     (0xE0000..=0xE007F).contains(&code)
-        // Zero-width characters (ZWSP, ZWNJ, ZWJ, WORD JOINER, BOM).
         || matches!(code, 0x200B..=0x200D | 0x2060 | 0xFEFF)
-        // The rest of Unicode Default_Ignorable_Code_Point: renders as nothing, so it can hide or
-        // split a word (soft hyphen, CGJ, LRM/RLM, fillers, variation selectors, invisible math).
         || matches!(
             code,
             0x00AD
@@ -692,9 +703,7 @@ fn is_forbidden_invisible_or_control(ch: char) -> bool {
                 | 0x1D173..=0x1D17A
                 | 0xE0080..=0xE0FFF
         )
-        // Bidirectional override/isolate control characters.
         || matches!(code, 0x202A..=0x202E | 0x2066..=0x2069)
-        // C0 controls (except `\n` and `\t`), DEL, and C1 controls.
         || (code <= 0x1F && !matches!(ch, '\n' | '\t'))
         || (0x7F..=0x9F).contains(&code)
 }
