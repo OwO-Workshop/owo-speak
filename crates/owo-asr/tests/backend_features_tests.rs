@@ -509,6 +509,11 @@ mod apple_speech_tests {
 
     /// Live smoke test of the real shim: set `OWO_SPEAK_APPLE_SPEECH_LIVE=1` on macOS 26 with
     /// the en-US dictation assets installed. Synthesizes speech with `say`.
+    ///
+    /// Also asserts Speech logged no `unallocated locales` fault for this process, which it does
+    /// when a module's locale was never reserved through `AssetInventory`. Reservations outlive
+    /// the process per code-signing identifier, so only a binary re-signed with a fresh
+    /// `codesign -i` identifier proves a missing reserve call.
     #[test]
     fn live_apple_speech_transcribes_say_clip_when_enabled()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -550,6 +555,23 @@ mod apple_speech_tests {
         for word in ["quick", "fox", "lazy", "dog"] {
             assert!(text.contains(word), "missing `{word}` in `{text}`");
         }
+
+        let predicate = format!(
+            "processIdentifier == {} AND eventMessage CONTAINS \"unallocated locales\"",
+            std::process::id()
+        );
+        let log = std::process::Command::new("/usr/bin/log")
+            .args(["show", "--last", "5m", "--style", "compact", "--predicate"])
+            .arg(&predicate)
+            .output()?;
+        if !log.status.success() {
+            return Err(format!("log show failed: {}", log.status).into());
+        }
+        let log_text = String::from_utf8_lossy(&log.stdout);
+        assert!(
+            !log_text.contains("unallocated locales"),
+            "Speech warned about an unreserved locale:\n{log_text}"
+        );
         Ok(())
     }
 }
