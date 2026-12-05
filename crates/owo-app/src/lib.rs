@@ -94,7 +94,6 @@ pub fn write_stderr(line: std::fmt::Arguments<'_>) {
 ///
 /// A closed reader (`EPIPE`, e.g. `| head`) also returns `status`, silently, where `print!` would
 /// panic. Any other write error goes to stderr and returns `ExitCode::FAILURE`.
-#[must_use]
 pub fn write_stdout(text: &str, status: std::process::ExitCode) -> std::process::ExitCode {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
