@@ -268,4 +268,5 @@ Response:
 | `crypto_error` | AEAD decryption, Poly1305 tag, envelope header, or version check failed |
 | `security_error` | Symlink, insecure permissions, `/tmp`, or path-escape violation |
 | `limit_exceeded` | Payload or collection size exceeded enforced security cap |
+| `lock_poisoned` | An internal lock was poisoned by a panicked thread; a poisoned live state clears on the next full state update |
 | `store_error` | Other typed storage or I/O failure |
