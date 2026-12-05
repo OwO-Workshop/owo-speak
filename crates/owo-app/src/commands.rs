@@ -1714,7 +1714,8 @@ fn eval_case_pipeline(case: &EvalCase) -> AppResult<DictationPipeline> {
 }
 
 /// Spotlighting-tag bytes fixed per eval case. The model's output changes with the random tag,
-/// so the eval pins it: a case gives the same output on every run. Live dictation keeps
+/// so the eval pins it: a case gives the same output on every run. Not random, which breaks
+/// the [`RandomSource`] contract on purpose and only here; live dictation keeps
 /// [`owo_dictation::OsRandomSource`].
 struct CaseSeededRandom([u8; 32]);
 

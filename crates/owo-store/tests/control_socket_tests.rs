@@ -540,13 +540,18 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
     )?
     .ok_or("expected sync control socket server")?;
     let sync_bound = sync_server.socket_path().to_path_buf();
-    let client_thread = std::thread::spawn(move || {
-        ControlSocketClient::request(&sync_bound, &ControlRequest::Status)
-    });
-    sync_server.accept_once()?;
-    let sync_raw = client_thread
-        .join()
-        .map_err(|_| "client thread panicked")??;
+    let sync_raw = retry_timeouts(|| {
+        let bound = sync_bound.clone();
+        let client_thread = std::thread::spawn(move || {
+            ControlSocketClient::request(&bound, &ControlRequest::Status)
+        });
+        let served = sync_server.accept_once();
+        let reply = client_thread.join().map_err(|_| StoreError::Io {
+            context: "join sync control client thread",
+            source: std::io::Error::other("client thread panicked"),
+        })??;
+        served.map(|()| reply)
+    })?;
     let sync_resp: ControlResponse<StatusResponse> = serde_json::from_slice(&sync_raw)?;
     assert!(matches!(sync_resp, ControlResponse::Ok { ok: true, .. }));
     let cleanup_path = sync_server.socket_path().to_path_buf();
