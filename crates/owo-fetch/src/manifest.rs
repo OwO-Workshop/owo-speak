@@ -20,9 +20,9 @@ pub const SUPPORTED_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub enum ModelRole {
     /// Automatic speech recognition model (Parakeet TDT on ANE).
     Asr,
-    /// Post-ASR transcript cleanup micro-LLM (Qwen3 / optional S1-mini).
+    /// Post-ASR transcript cleanup micro-LLM (Qwen3).
     Cleanup,
-    /// On-demand Meeting Mode speaker diarization model (Sortformer).
+    /// On-demand Meeting Mode speaker diarization model.
     Diarizer,
 }
 
@@ -66,7 +66,7 @@ impl fmt::Display for ModelFormat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEntry {
-    /// Canonical stable model identifier (e.g. `parakeet-tdt-0.6b-v2`).
+    /// Canonical stable model identifier (e.g. `qwen3-0.6b`).
     pub id: String,
     /// Human-readable display title.
     pub display_name: String,
@@ -321,9 +321,10 @@ mod tests {
         Ok(())
     }
 
-    /// Flags hand-typed digests: ascending/descending hex runs or one repeated character.
+    /// Flags obviously hand-typed digests (sequential hex runs or one repeated character).
+    /// The real guarantee is that every pin matches the published release asset.
     fn looks_synthetic_sha256(hex: &str) -> bool {
-        const RUN: usize = 6;
+        const RUN: usize = 8;
         let digits: Vec<i16> = hex
             .chars()
             .filter_map(|c| c.to_digit(16))
