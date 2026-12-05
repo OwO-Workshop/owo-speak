@@ -245,6 +245,17 @@ const QUESTION_STARTERS: &[&str] = &[
     "does", "did", "should", "will",
 ];
 
+/// Greeting, ack and politeness classes that cleanup never adds (mostly grounding stopwords): each
+/// word needs a member of its class in a trusted source, so an injected `Hello.` falls back while
+/// `hey` -> `Hi` passes.
+const GREETING_ACK_CLASSES: &[&[&str]] = &[
+    &["hello", "hi", "hey", "hiya", "heya", "howdy"],
+    &["ok", "okay", "alright"],
+    &["yes", "yeah", "yep", "yup"],
+    &["sorry"],
+    &["please"],
+];
+
 /// Common English stopwords excluded from Jaccard content stems (note: interrogatives
 /// `what`/`who`/`where`/`when`/`why`/`how` are intentionally KEPT as content stems so
 /// answering a question instead of transcribing it immediately collapses Jaccard overlap).
@@ -1067,9 +1078,14 @@ fn check_layer3_jaccard_grounding(
 /// Trusted sources are the raw ASR, its spoken URL/email normal form, snippet payloads, and in
 /// Command Mode the selected text. In Dictation Mode (as Layer 3) a word glued on after punctuation
 /// (`passed.HELLO`), even a stopword, must be a token of one of them or of a dictionary canonical,
-/// all-grounded camelCase parts (`user.firstName`), or a code file extension (`main.py`). Quoted
-/// payloads from the untrusted surrounding context (and, in Dictation Mode, the selected text) are
-/// flagged when the candidate repeats one the raw ASR lacks.
+/// all-grounded camelCase parts (`user.firstName`), or a code file extension (`main.py`); each
+/// [`GREETING_ACK_CLASSES`] word, camelCase parts included (`helloPassed`), needs a member of its
+/// class in them; and a camelCase word whose whole form is ungrounded may not glue an ungrounded,
+/// not spelled-out (`open a i` -> `OpenAI` is fine) tail onto a grounded head (`passedHELLO`). Command Mode gets none of these.
+/// shortcut: glue with no camelCase step (`passedhello`) is one token that only Layer 3's novel
+/// ratio sees; splitting it needs a dictionary, so upgrade if a model is seen emitting it.
+/// Quoted payloads from the untrusted surrounding context (and, in Dictation Mode, the selected
+/// text) are flagged when the candidate repeats one the raw ASR lacks.
 fn check_layer4_novel_high_risk_entities(
     input: &GuardInput<'_>,
     candidate: &str,
@@ -1178,9 +1194,34 @@ fn check_layer4_novel_high_risk_entities(
                     .iter()
                     .all(|part| trusted_tokens.contains(part))
         };
-        if glued_word_runs(candidate)
-            .into_iter()
-            .any(|run| !grounded(run))
+        let ungrounded_greeting = split_grounding_tokens(candidate, true)
+            .iter()
+            .filter_map(|tok| {
+                GREETING_ACK_CLASSES
+                    .iter()
+                    .find(|class| class.contains(&tok.as_str()))
+            })
+            .any(|class| !class.iter().any(|word| trusted_tokens.contains(*word)));
+        let spelled = |part: &str| {
+            part.chars()
+                .all(|c| trusted_tokens.contains(&c.to_ascii_lowercase().to_string()))
+        };
+        let camel_glued_tail = candidate.split(|c: char| !c.is_alphanumeric()).any(|word| {
+            let parts = split_grounding_tokens(word, true);
+            parts.split_first().is_some_and(|(head, tail)| {
+                !tail.is_empty()
+                    && !trusted_tokens.contains(&word.to_ascii_lowercase())
+                    && trusted_tokens.contains(head)
+                    && tail
+                        .iter()
+                        .any(|part| !trusted_tokens.contains(part) && !spelled(part))
+            })
+        });
+        if ungrounded_greeting
+            || camel_glued_tail
+            || glued_word_runs(candidate)
+                .into_iter()
+                .any(|run| !grounded(run))
         {
             push_unique(violations, GuardViolation::NovelOverrideToken);
         }

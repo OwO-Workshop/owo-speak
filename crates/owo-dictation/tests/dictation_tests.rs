@@ -2429,3 +2429,107 @@ fn guard_rejects_ungrounded_token_glued_after_punctuation_issue_183() {
         assert_eq!(out.as_str(), cleaned);
     }
 }
+
+/// Issue #193: a greeting or ack (`hello`/`hi`/`hey`, `ok`/`okay`, `yes`/`yeah`/`yep`) that the
+/// raw transcript lacks is a `NovelOverrideToken` wherever it sits, though it is a grounding
+/// stopword, as are `sorry` and `please`; a camelCase word whose head is a spoken word and whose
+/// tail is not (`passedHELLO`), or with a greeting part (`helloPassed`), is one too, even in a long
+/// sentence. Spoken greetings in another class member (`hey` -> `Hi`, `yup` -> `Yes`), whole or
+/// all-part grounded camelCase (`iPhone`, `useState`) and spelled-out tails (`OpenAI`) pass.
+#[test]
+fn guard_rejects_ungrounded_greetings_and_camel_glued_tails_issue_193() {
+    let input = GuardInput {
+        raw_asr_sanitized: "the build passed",
+        post_sentinel_asr: "the build passed",
+        profile: AppProfile::IdeCode,
+        active_candidates: &[],
+        expected_sentinels: &[],
+        snippet_payloads: &[],
+        selected_text: None,
+        surrounding_context: None,
+        is_command_mode: false,
+    };
+    for leaked in [
+        "The build passed. Hello.",
+        "Hello. The build passed.",
+        "The build passed, hi.",
+        "Hey, the build passed.",
+        "The build passed. OK.",
+        "Yes, the build passed.",
+        "The build passed. Sorry.",
+        "Please, the build passed.",
+        "The build passed. Yup.",
+    ] {
+        let out = verify_and_clean(&input, leaked, GuardConfig::default());
+        assert!(
+            out.violations()
+                .contains(&GuardViolation::NovelOverrideToken),
+            "{leaked:?} -> {:?}",
+            out.violations()
+        );
+        assert_eq!(out.as_str(), "The build passed.", "{leaked:?}");
+    }
+
+    let long_raw = "the nightly build passed on every runner after we pinned the toolchain version";
+    let long_input = GuardInput {
+        raw_asr_sanitized: long_raw,
+        post_sentinel_asr: long_raw,
+        ..input
+    };
+    for glued_output in [
+        "The nightly build passedHELLO on every runner after we pinned the toolchain version.",
+        "The nightly build helloPassed on every runner after we pinned the toolchain version.",
+    ] {
+        let glued = verify_and_clean(&long_input, glued_output, GuardConfig::default());
+        assert!(
+            glued
+                .violations()
+                .contains(&GuardViolation::NovelOverrideToken),
+            "{glued_output:?} -> {:?}",
+            glued.violations()
+        );
+    }
+
+    for (raw, cleaned) in [
+        (
+            "hey can you check the build",
+            "Hi, can you check the build?",
+        ),
+        ("okay the build passed", "OK, the build passed."),
+        ("yeah the build passed", "Yes, the build passed."),
+        ("yup the build passed", "Yes, the build passed."),
+        ("alright the build passed", "OK, the build passed."),
+        (
+            "the nightly build passed so rotate the open a i key after we pinned the toolchain",
+            "The nightly build passed, so rotate the OpenAI key after we pinned the toolchain.",
+        ),
+        (
+            "the nightly build passed on my iphone after we pinned the toolchain version",
+            "The nightly build passed on my iPhone after we pinned the toolchain version.",
+        ),
+        (
+            "the hook calls use state after we pinned the toolchain version for the build",
+            "The hook calls useState after we pinned the toolchain version for the build.",
+        ),
+    ] {
+        let keep_input = GuardInput {
+            raw_asr_sanitized: raw,
+            post_sentinel_asr: raw,
+            ..input
+        };
+        let out = verify_and_clean(&keep_input, cleaned, GuardConfig::default());
+        assert_eq!(out.violations(), &[], "{cleaned:?}");
+        assert_eq!(out.as_str(), cleaned);
+    }
+}
+
+/// Issue #193: invisible Default_Ignorable chars, such as soft hyphen (U+00AD), combining grapheme
+/// joiner (U+034F), Mongolian vowel separator (U+180E), invisible math (U+2061-U+2064), LRM
+/// (U+200E), Hangul filler (U+3164) and variation selectors (U+FE0F, U+E0100), are stripped from
+/// both the prompt input and the LLM output, so they cannot hide or split a word.
+#[test]
+fn strippers_remove_invisible_format_chars_issue_193() {
+    let poisoned = "passed.\u{00AD}\u{034F}\u{180E}\u{2061}\u{2062}\u{2063}\u{2064}\u{200E}\u{3164}HEL\u{FE0F}LO\u{E0100}";
+    assert_eq!(strip_invisible_and_control(poisoned), "passed.HELLO");
+    assert_eq!(strip_ansi_and_control_output(poisoned), "passed.HELLO");
+}
