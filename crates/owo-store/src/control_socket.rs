@@ -904,6 +904,7 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
                         )
                     },
                     |message| eprintln!("owo-store: {message}"),
+                    thread::sleep,
                 );
             })
             .map_err(|source| StoreError::Io {
@@ -1345,12 +1346,14 @@ fn remove_socket_file_best_effort(socket_path: &Path) {
 
 /// Serves each accepted connection until `stop` is set, passing failures to `report`.
 ///
-/// A run of back-to-back accept errors is reported once, with a backoff after each.
+/// A run of back-to-back accept errors is reported once, with a `pause` of
+/// [`ACCEPT_ERROR_BACKOFF`] after each.
 fn run_accept_loop(
     incoming: impl IntoIterator<Item = std::io::Result<UnixStream>>,
     stop: &AtomicBool,
     mut serve: impl FnMut(UnixStream) -> StoreResult<()>,
     mut report: impl FnMut(String),
+    mut pause: impl FnMut(Duration),
 ) {
     let mut accept_failing = false;
     for incoming in incoming {
@@ -1373,7 +1376,7 @@ fn run_accept_loop(
                     report(format!("control socket accept failed: {err}"));
                 }
                 accept_failing = true;
-                thread::sleep(ACCEPT_ERROR_BACKOFF);
+                pause(ACCEPT_ERROR_BACKOFF);
             }
         }
     }
@@ -1836,6 +1839,7 @@ mod tests {
         ];
         let mut served = 0_usize;
         let mut reports = Vec::new();
+        let mut pauses = Vec::new();
         run_accept_loop(
             incoming,
             &AtomicBool::new(false),
@@ -1844,7 +1848,9 @@ mod tests {
                 Ok(())
             },
             |message| reports.push(message),
+            |pause| pauses.push(pause),
         );
+        assert_eq!(pauses, [ACCEPT_ERROR_BACKOFF; 2]);
         assert_eq!(served, 1);
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert!(
