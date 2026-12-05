@@ -71,7 +71,7 @@ const CASING_STOP_WORDS: &[&str] = &[
 ];
 
 /// Common code file extensions recognized when resolving spoken paths and `@filename` mentions.
-const CODE_EXTENSIONS: &[&str] = &[
+pub(crate) const CODE_EXTENSIONS: &[&str] = &[
     "rs", "ts", "tsx", "js", "jsx", "py", "go", "swift", "metal", "md", "toml", "json", "yaml",
     "yml", "sh", "sql", "c", "h", "cpp", "hpp", "html", "css", "txt",
 ];
