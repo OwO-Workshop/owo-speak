@@ -5,6 +5,8 @@
 //!   `HotkeyStateMachine`, `HudStateMachine`, `MenuBarState`, Accessibility retry, and Meeting timer.
 //! - `LivePipelineWorker` — off-UI-thread audio/ASR/cleanup/injection & dual-channel Meeting Mode
 //!   worker (zero blocking on AppKit's main thread so the 120 Hz Metal `o w o` pill stays smooth).
+//!   The ML runtimes (Parakeet ASR, Qwen3 cleanup) run inside the sandboxed `owo-core.xpc`, reached
+//!   through `RemoteAsrBackend` / `RemoteCleanupBackend`; there is no in-process fallback.
 //! - [`run_live_desktop_app`] — native AppKit `NSApplicationActivationPolicy::Accessory` (`LSUIElement`)
 //!   runloop mounting `NativeMenuBarController`, `OwOPillWindow`, `MetalWaveformRenderer`, and
 //!   `EventTapHandle`.
@@ -39,7 +41,11 @@ use owo_core::{
     AppContext, DictionaryEntry, FeedbackSettings, KeychainKeyProvider, MAX_CONTEXT_CHARS,
     SpeakConfig, ToneProfile, disable_core_dumps,
 };
-use owo_core_xpc::{CoreEngine, LiveCleanupBackend, resolve_live_cleanup_backend};
+use owo_core_xpc::{
+    BackendConfig, CoreBackends, CoreEngine, OWO_CORE_XPC_SERVICE_ID, RemoteAsrBackend,
+    RemoteCleanupBackend, XpcClientConnection, XpcCoreClient, XpcCoreError, XpcCoreResult,
+    XpcPeerAuthPolicy,
+};
 pub use owo_core_xpc::{
     LiveAsrBox, LiveAsrFlavor, LiveAsrProbe, approved_model_root_for,
     discover_coreml_parakeet_config, open_live_asr_backend, open_live_asr_backend_for_model,
@@ -1796,7 +1802,8 @@ impl Drop for LivePipelineWorker {
     }
 }
 
-type PersistentCoreEngine = CoreEngine<FixtureAsrBackend, LiveCleanupBackend, KeychainKeyProvider>;
+type PersistentCoreEngine =
+    CoreEngine<FixtureAsrBackend, RemoteCleanupBackend<XpcCoreClient>, KeychainKeyProvider>;
 
 /// Snapshot of config and vocabulary file mtimes used to detect live reloads.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1843,33 +1850,10 @@ impl PersistentWorkerState {
         let speak_config = load_speak_config(&paths.config_path).unwrap_or_default();
         let vocab_stamp = VocabMtimeStamp::capture(paths);
         let dictionary_entries = load_dictionary_entries(paths, &key_provider);
-        let models_dir = discover_models_dir();
-        let (cached_asr, asr_flavor, asr_fallback_reason) = match open_live_asr_backend_for_model(
-            models_dir.as_deref(),
-            Some(&speak_config.models.asr_model_id),
-        ) {
-            Ok((backend, flavor, fallback_reason)) => (
-                Some(SharedAsrBackend::new(backend)),
-                flavor,
-                fallback_reason,
-            ),
-            Err(_) => {
-                let probe = probe_live_asr_backend(
-                    models_dir.as_deref(),
-                    Some(&speak_config.models.asr_model_id),
-                );
-                (None, probe.flavor, probe.fallback_reason)
-            }
-        };
-        let (engine, cleanup_label, lora_adapter, cleanup_fallback_reason) =
-            build_persistent_engine(paths, &key_provider, &speak_config);
-        let backend_status = RuntimeBackendStatus {
-            asr_flavor,
-            cleanup_backend: cleanup_label.to_owned(),
-            lora_adapter,
-            asr_fallback_reason,
-            cleanup_fallback_reason,
-        };
+        let (engine, backend_status) = build_persistent_engine(paths, &key_provider, &speak_config);
+        let cached_asr = open_remote_asr(&speak_config)
+            .ok()
+            .map(|(asr, _)| SharedAsrBackend::new(Box::new(asr)));
         eprintln!(
             "owo-ui: active backends — asr={} cleanup={}{}",
             backend_status.asr_flavor.label(),
@@ -1906,15 +1890,14 @@ impl PersistentWorkerState {
                 self.backend_status.asr_fallback_reason.clone(),
             ));
         }
-        let models_dir = discover_models_dir();
-        let (backend, flavor, fallback_reason) = open_live_asr_backend_for_model(
-            models_dir.as_deref(),
-            Some(&self.speak_config.models.asr_model_id),
-        )
-        .map_err(|err| err.to_string())?;
-        let shared = SharedAsrBackend::new(backend);
+        let (backend, backends) = open_remote_asr(&self.speak_config)?;
+        let shared = SharedAsrBackend::new(Box::new(backend));
         self.cached_asr = Some(shared.clone());
-        Ok((shared, flavor, fallback_reason))
+        Ok((
+            shared,
+            asr_flavor_of(&backends),
+            backends.asr_fallback_reason,
+        ))
     }
 
     fn refresh_if_changed(&mut self, paths: &AppPaths) -> bool {
@@ -1934,21 +1917,11 @@ impl PersistentWorkerState {
 
         if self.engine.is_none() || backend_changed {
             self.cached_asr = None;
-            let models_dir = discover_models_dir();
-            let asr_probe = probe_live_asr_backend(
-                models_dir.as_deref(),
-                Some(&self.speak_config.models.asr_model_id),
-            );
-            let (engine, cleanup_label, lora_adapter, cleanup_fallback_reason) =
+            // Sends the new `Configure`, so `owo-core.xpc` reopens its backends now.
+            let (engine, backend_status) =
                 build_persistent_engine(paths, &self.key_provider, &self.speak_config);
             self.engine = engine;
-            self.backend_status = RuntimeBackendStatus {
-                asr_flavor: asr_probe.flavor,
-                cleanup_backend: cleanup_label.to_owned(),
-                lora_adapter,
-                asr_fallback_reason: asr_probe.fallback_reason,
-                cleanup_fallback_reason,
-            };
+            self.backend_status = backend_status;
             return true;
         } else if let Some(engine) = self.engine.as_mut()
             && let Ok(pipeline) =
@@ -2003,13 +1976,16 @@ pub fn bench_dictation_wav(wav_path: &Path, runs: usize) -> AppResult<String> {
     let paths = AppPaths::from_default_env()?;
     let key_provider = KeychainKeyProvider::default_speak();
     let speak_config = load_speak_config(&paths.config_path).unwrap_or_default();
-    let models_dir = discover_models_dir();
-    let (mut asr, _, asr_fallback) = open_live_asr_backend_for_model(
-        models_dir.as_deref(),
-        Some(&speak_config.models.asr_model_id),
-    )?;
-    let (engine, cleanup_label, _, cleanup_fallback) =
-        build_persistent_engine(&paths, &key_provider, &speak_config);
+    let (mut asr, _) = open_remote_asr(&speak_config).map_err(|message| AppError::Config {
+        context: "bench-dictation",
+        message,
+    })?;
+    let (engine, status) = build_persistent_engine(&paths, &key_provider, &speak_config);
+    let (asr_fallback, cleanup_label, cleanup_fallback) = (
+        status.asr_fallback_reason,
+        status.cleanup_backend,
+        status.cleanup_fallback_reason,
+    );
     let mut engine = engine.ok_or_else(|| AppError::Config {
         context: "bench-dictation",
         message: "dictation engine unavailable".to_owned(),
@@ -2087,49 +2063,117 @@ fn load_dictionary_entries(
     .unwrap_or_default()
 }
 
+/// Prefixes an `owo-core.xpc` connect/configure error the way dictation failures report it.
+fn xpc_unavailable(err: &XpcCoreError) -> String {
+    format!("owo-core.xpc unavailable: {err}")
+}
+
+fn backend_config(speak_config: &SpeakConfig) -> BackendConfig {
+    BackendConfig {
+        asr_model_id: speak_config.models.asr_model_id.clone(),
+        cleanup_provider: speak_config.dictation.cleanup_provider,
+        cleanup_model_id: speak_config.models.cleanup_model_id.clone(),
+        lora_adapter_path: speak_config.models.lora_adapter_path.clone(),
+    }
+}
+
+/// Opens an authenticated client connection to `owo-core.xpc` (same peer policy as
+/// `ui_host::connect_and_ping_xpc`).
+fn connect_core() -> XpcCoreResult<XpcCoreClient> {
+    XpcClientConnection::connect(
+        OWO_CORE_XPC_SERVICE_ID,
+        &XpcPeerAuthPolicy::bundle_identifier_pinned(OWO_CORE_XPC_SERVICE_ID),
+    )
+    .map(XpcCoreClient::new)
+}
+
+/// Connects a [`RemoteAsrBackend`] on its own XPC connection, configured from `speak_config`.
+fn open_remote_asr(
+    speak_config: &SpeakConfig,
+) -> Result<(RemoteAsrBackend<XpcCoreClient>, CoreBackends), String> {
+    connect_core()
+        .and_then(|client| RemoteAsrBackend::connect(client, backend_config(speak_config)))
+        .map_err(|err| xpc_unavailable(&err))
+}
+
+fn asr_flavor_of(backends: &CoreBackends) -> LiveAsrFlavor {
+    if backends.asr_backend.as_deref() == Some("coreml-ane-parakeet-tdt") {
+        LiveAsrFlavor::CoreMlParakeetAne
+    } else {
+        LiveAsrFlavor::AppleOnDeviceSpeech
+    }
+}
+
+/// Builds the UI status from the backends `owo-core.xpc` reported for `speak_config`.
+fn runtime_status(backends: &CoreBackends, speak_config: &SpeakConfig) -> RuntimeBackendStatus {
+    let cleanup_backend = backends
+        .cleanup_backend
+        .clone()
+        .unwrap_or_else(|| "unknown".to_owned());
+    // The XPC falls back to deterministic when a configured LoRA fails, so Qwen3 without a
+    // fallback means the adapter is attached.
+    let lora_attached =
+        cleanup_backend == "qwen3-metal" && backends.cleanup_fallback_reason.is_none();
+    RuntimeBackendStatus {
+        asr_flavor: asr_flavor_of(backends),
+        lora_adapter: speak_config
+            .models
+            .lora_adapter_path
+            .clone()
+            .filter(|_| lora_attached),
+        cleanup_backend,
+        asr_fallback_reason: backends.asr_fallback_reason.clone(),
+        cleanup_fallback_reason: backends.cleanup_fallback_reason.clone(),
+    }
+}
+
 fn build_persistent_engine(
     paths: &AppPaths,
     key_provider: &KeychainKeyProvider,
     speak_config: &SpeakConfig,
-) -> (
-    Option<PersistentCoreEngine>,
-    &'static str,
-    Option<PathBuf>,
-    Option<String>,
-) {
-    let models_dir = discover_models_dir();
-    let cleanup = resolve_live_cleanup_backend(
-        models_dir.as_deref(),
-        speak_config.dictation.cleanup_provider,
-        &speak_config.models.cleanup_model_id,
-        speak_config.models.lora_adapter_path.as_deref(),
-    );
-    let label = cleanup.label;
-    let lora_adapter = cleanup.lora_adapter;
-    let fallback_reason = cleanup.fallback_reason;
+) -> (Option<PersistentCoreEngine>, RuntimeBackendStatus) {
+    let (cleanup, backends) = match connect_core()
+        .and_then(|client| RemoteCleanupBackend::connect(client, backend_config(speak_config)))
+    {
+        Ok(connected) => connected,
+        Err(err) => {
+            // Fail closed: no in-process ASR/cleanup fallback when the XPC is unreachable.
+            let reason = xpc_unavailable(&err);
+            eprintln!("owo-ui: {reason}");
+            let status = RuntimeBackendStatus {
+                asr_flavor: LiveAsrFlavor::AppleOnDeviceSpeech,
+                cleanup_backend: "unavailable".to_owned(),
+                lora_adapter: None,
+                asr_fallback_reason: Some(reason.clone()),
+                cleanup_fallback_reason: Some(reason),
+            };
+            return (None, status);
+        }
+    };
+    let status = runtime_status(&backends, speak_config);
 
     let store = match TranscriptStore::open(&paths.store_dir, key_provider.clone()) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("owo-ui: failed to open encrypted transcript store: {err}");
-            return (None, label, lora_adapter, fallback_reason);
+            return (None, status);
         }
     };
     let pipeline = match build_dictation_pipeline_with_config(paths, key_provider, speak_config) {
         Ok(p) => p,
         Err(err) => {
             eprintln!("owo-ui: failed to initialize dictation pipeline: {err}");
-            return (None, label, lora_adapter, fallback_reason);
+            return (None, status);
         }
     };
     let engine = CoreEngine::new(
         FixtureAsrBackend::new(Vec::new()),
-        cleanup.backend,
+        cleanup,
         pipeline,
         store,
         disable_core_dumps().is_ok(),
     );
-    (Some(engine), label, lora_adapter, fallback_reason)
+    (Some(engine), status)
 }
 
 /// Maximum hotword hints passed to live ASR backends (matches Apple Speech 100-term cap).
@@ -2573,7 +2617,7 @@ fn run_pipeline_worker_loop(
                         if let Some(mut warm) = worker_state.warm_audio.take() {
                             warm.stop();
                         }
-                        match begin_live_meeting(&paths) {
+                        match begin_live_meeting(&paths, &worker_state.speak_config) {
                             Ok((session, record_id)) => {
                                 active_meeting = Some(session);
                                 active_meeting_id = Some(record_id.clone());
@@ -3014,22 +3058,24 @@ fn finish_live_dictation(
     }
 
     if worker_state.engine.is_none() {
-        let (engine, cleanup_label, lora_adapter, cleanup_fallback_reason) =
-            build_persistent_engine(
-                paths,
-                &worker_state.key_provider,
-                &worker_state.speak_config,
-            );
+        let (engine, backend_status) = build_persistent_engine(
+            paths,
+            &worker_state.key_provider,
+            &worker_state.speak_config,
+        );
         worker_state.engine = engine;
-        worker_state.backend_status.cleanup_backend = cleanup_label.to_owned();
-        worker_state.backend_status.lora_adapter = lora_adapter;
-        worker_state.backend_status.cleanup_fallback_reason = cleanup_fallback_reason;
+        worker_state.backend_status = backend_status;
     }
     let Some(engine) = worker_state.engine.as_mut() else {
-        return WorkerEvent::DictationFailed {
-            session_id,
-            reason: "encrypted transcript store or dictation pipeline unavailable".to_owned(),
-        };
+        let reason = worker_state
+            .backend_status
+            .cleanup_fallback_reason
+            .clone()
+            .filter(|r| r.starts_with("owo-core.xpc unavailable"))
+            .unwrap_or_else(|| {
+                "encrypted transcript store or dictation pipeline unavailable".to_owned()
+            });
+        return WorkerEvent::DictationFailed { session_id, reason };
     };
 
     let record_id = format!("dict-{}", run.started_unix_ms);
@@ -3557,11 +3603,13 @@ fn load_recent_transcript_entries(paths: &AppPaths, limit: usize) -> Vec<Transcr
     entries
 }
 
-fn begin_live_meeting(paths: &AppPaths) -> Result<(LiveMeetingSession, String), String> {
+fn begin_live_meeting(
+    paths: &AppPaths,
+    speak_config: &SpeakConfig,
+) -> Result<(LiveMeetingSession, String), String> {
     let now_ms = now_unix_ms();
     let record_id = format!("meeting-{now_ms}");
-    let models_dir = discover_models_dir();
-    let (asr, _) = open_live_asr_backend(models_dir.as_deref()).map_err(|err| err.to_string())?;
+    let (asr, _) = open_remote_asr(speak_config)?;
     let mic = LiveAuhalMicSource::open().map_err(|err| err.to_string())?;
     let tap = CoreAudioProcessTap::open(TapMode::GlobalExcludeSelf {
         exclude_bundle_ids: Vec::new(),
@@ -3580,7 +3628,7 @@ fn begin_live_meeting(paths: &AppPaths) -> Result<(LiveMeetingSession, String), 
         tap,
         Box::new(ch0_vad),
         Box::new(ch1_vad),
-        LiveAsrBox(asr),
+        LiveAsrBox(Box::new(asr)),
         store,
         HostTimeBase::system(),
     )
