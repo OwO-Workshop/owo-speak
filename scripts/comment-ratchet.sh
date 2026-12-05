@@ -75,6 +75,7 @@ FILES=(
   crates/owo-store/tests/store_tests.rs
   crates/owo-store/tests/vocab_tests.rs
   crates/owo-dictation/src/code_format.rs
+  crates/owo-dictation/src/prompt.rs
 )
 
 # `//` not preceded by `/` or `:` (skips `///` and `https://`) and not followed by a docstring
