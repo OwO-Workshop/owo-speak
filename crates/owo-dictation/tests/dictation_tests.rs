@@ -2112,6 +2112,8 @@ fn guard_strips_near_miss_closing_tags_and_rejects_novel_markup_issue_126() {
         "</Cleaned>",
         "</clean>",
         "</clea",
+        "</cleanl",
+        "</ clea",
         "</",
         " </cleaned >",
     ] {
@@ -2134,6 +2136,8 @@ fn guard_strips_near_miss_closing_tags_and_rejects_novel_markup_issue_126() {
         "<b>Let's</b> ship the release tomorrow.",
         "Let's ship the release tomorrow.</output>",
         "Let's ship the release tomorrow.<br/>",
+        "Let's ship the release tomorrow</cleanled> and more.",
+        "Let's ship the release tomorrow</output>!",
     ] {
         let out = verify_and_clean(&input, leaked, GuardConfig::default());
         assert!(
@@ -2144,6 +2148,23 @@ fn guard_strips_near_miss_closing_tags_and_rejects_novel_markup_issue_126() {
         );
         assert!(!out.as_str().contains('<'), "{leaked:?}");
     }
+
+    let command_input = GuardInput {
+        raw_asr_sanitized: "the tests were passing today",
+        post_sentinel_asr: "the tests were passing today",
+        is_command_mode: true,
+        ..input
+    };
+    let glued = verify_and_clean(
+        &command_input,
+        "The tests were passing today</cleanled>.",
+        GuardConfig::default(),
+    );
+    assert!(
+        glued
+            .violations()
+            .contains(&GuardViolation::NovelOverrideToken)
+    );
 
     // Comparisons and generics are not markup.
     let code_input = GuardInput {

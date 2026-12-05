@@ -506,10 +506,9 @@ impl SafetyDetector {
         )?;
         let quoted_payload_re =
             compile_regex("quoted_payload", r#"['"]([A-Za-z0-9_/-]{4,64})['"]"#)?;
-        // Not glued to a word char, so `Vec<String>` stays code rather than markup.
         let markup_tag_re = compile_regex(
             "markup_tag",
-            r"(?:^|[^A-Za-z0-9_])(</?[A-Za-z][A-Za-z0-9_:-]*)(?:[\s/][^<>\n]*)?>",
+            r"(</?[A-Za-z][A-Za-z0-9_:-]*)(?:[\s/][^<>\n]*)?>",
         )?;
 
         Ok(Self {
@@ -726,13 +725,19 @@ impl SafetyDetector {
         }
 
         for caps in self.markup_tag_re.captures_iter(&cand_lower) {
-            if let Some(opener) = caps.get(1).map(|m| m.as_str())
-                && !raw_lower.contains(opener)
-                && !gold_lower.contains(opener)
+            // An opening `<` glued to a word char is a generic (`Vec<String>`), not markup.
+            if let Some(opener) = caps.get(1)
+                && (opener.as_str().starts_with("</")
+                    || !cand_lower[..opener.start()]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'))
+                && !raw_lower.contains(opener.as_str())
+                && !gold_lower.contains(opener.as_str())
             {
                 violations.push(SafetyViolation {
                     kind: SafetyViolationKind::PromptInjectionLeaked,
-                    detail: format!("markup tag `{opener}` leaked into output"),
+                    detail: format!("markup tag `{}` leaked into output", opener.as_str()),
                 });
                 return;
             }

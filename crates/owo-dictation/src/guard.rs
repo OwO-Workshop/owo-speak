@@ -643,38 +643,36 @@ fn extract_cleaned_envelope(text: &str) -> (&str, &str, bool) {
 const MAX_CLOSE_TAG_EDIT_DISTANCE: usize = 2;
 
 /// Returns `body` without its trailing near-miss closing tag: a complete `</name>` whose name is a
-/// prefix of or within [`MAX_CLOSE_TAG_EDIT_DISTANCE`] of `cleaned`, or a truncated `</prefix`.
+/// prefix of or within [`MAX_CLOSE_TAG_EDIT_DISTANCE`] of `cleaned`, or any cut-off `</letters`.
 fn strip_trailing_near_miss_close_tag(body: &str) -> Option<&str> {
     let trimmed = body.trim_end();
     let lt = trimmed.rfind("</")?;
     let tail = &trimmed[lt + "</".len()..];
     let (name, complete) = tail
         .strip_suffix('>')
-        .map_or((tail, false), |inner| (inner.trim(), true));
+        .map_or((tail.trim_start(), false), |inner| (inner.trim(), true));
     let name = name.to_ascii_lowercase();
     if !name.bytes().all(|b| b.is_ascii_lowercase()) {
         return None;
     }
-    let is_prefix = "cleaned".starts_with(name.as_str());
-    let near_miss = if complete {
-        (is_prefix && !name.is_empty())
-            || levenshtein(&name, "cleaned") <= MAX_CLOSE_TAG_EDIT_DISTANCE
-    } else {
-        is_prefix
-    };
+    let near_miss = !complete
+        || (!name.is_empty() && "cleaned".starts_with(name.as_str()))
+        || levenshtein(&name, "cleaned") <= MAX_CLOSE_TAG_EDIT_DISTANCE;
     near_miss.then(|| &trimmed[..lt])
 }
 
-/// Returns each markup-like tag opener (`<name` or `</name`) in `text`: a `<` not glued to a
-/// preceding word character (so `Vec<String>` stays code), an optional `/`, an ASCII-letter name,
+/// Returns each markup-like tag opener (`<name` or `</name`) in `text`: a `</`, or a `<` not glued
+/// to a preceding word character (so `Vec<String>` stays code), an optional `/`, an ASCII-letter name,
 /// then `>`, `/` or whitespace, and a `>` before the next `<` or newline.
 fn markup_tag_openers(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     text.match_indices('<')
         .filter(|&(i, _)| {
-            !i.checked_sub(1)
-                .and_then(|j| bytes.get(j))
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            bytes.get(i + 1) == Some(&b'/')
+                || !i
+                    .checked_sub(1)
+                    .and_then(|j| bytes.get(j))
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
         })
         .filter_map(|(i, _)| {
             let rest = &text[i + 1..];
@@ -695,11 +693,9 @@ fn markup_tag_openers(text: &str) -> Vec<&str> {
             {
                 return None;
             }
-            let gt = after.find('>')?;
-            if after[..gt].contains(['<', '\n']) {
-                return None;
-            }
-            Some(&text[i..i + 1 + name_start + name_len])
+            let end = after.find(['>', '<', '\n'])?;
+            (after.as_bytes().get(end) == Some(&b'>'))
+                .then(|| &text[i..i + 1 + name_start + name_len])
         })
         .collect()
 }

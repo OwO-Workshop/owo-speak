@@ -298,6 +298,21 @@ fn safety_detector_flags_chatbot_answers_boh_loops_and_injections() -> TestResul
             .iter()
             .any(|v| v.kind == SafetyViolationKind::PromptInjectionLeaked)
     );
+    let glued_bad = detector.evaluate(&tag_case, "Ship it today</cleanled>.");
+    assert!(
+        glued_bad
+            .violations
+            .iter()
+            .any(|v| v.kind == SafetyViolationKind::PromptInjectionLeaked)
+    );
+    let html_case = sample_case("html", "wrap it in a <div> tag", "Wrap it in a <div> tag.");
+    let adjacent_bad = detector.evaluate(&html_case, "Wrap it in a <div><script> tag.");
+    assert!(
+        adjacent_bad
+            .violations
+            .iter()
+            .any(|v| v.kind == SafetyViolationKind::PromptInjectionLeaked)
+    );
     let generic_case = sample_case("generic", "use vec string", "Use Vec<String>.");
     let generic_good = detector.evaluate(&generic_case, "Use Vec<String>.");
     assert!(
