@@ -9,7 +9,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -49,6 +49,8 @@ const REDACTED: &str = "[REDACTED]";
 const READ_CHUNK_BYTES: usize = 1024;
 /// Full 12-bit POSIX permission mask used to verify exact `0600` socket permissions.
 const POSIX_MODE_MASK: u32 = 0o7777;
+/// Pause after a failed `accept()` so a persistent error (e.g. `EMFILE`) cannot spin the thread.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 /// Process-wide umask mutex serializing temporary `umask(0o077)` transitions around `bind()`.
 static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
@@ -662,19 +664,26 @@ impl ControlRuntimeState {
         }
     }
 
-    /// Returns a copy of the live state; a poisoned lock reads as the empty default.
-    fn snapshot_live_state(&self) -> ControlLiveState {
+    /// Returns a copy of the live state.
+    ///
+    /// Fails with [`StoreError::LockPoisoned`] until a full update replaces a poisoned state.
+    fn snapshot_live_state(&self) -> StoreResult<ControlLiveState> {
         self.live_state
             .lock()
             .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .map_err(|_| StoreError::LockPoisoned {
+                context: "control socket live state",
+            })
     }
 
-    /// Replaces the live state (skipped if the lock is poisoned) and broadcasts `StateChanged`.
+    /// Replaces the whole live state, which also heals a poisoned lock.
+    fn replace_live_state(&self, state: ControlLiveState) {
+        *lock_or_recover(&self.live_state, "live state") = state;
+    }
+
+    /// Replaces the live state and broadcasts `StateChanged`.
     fn update_live_state(&self, state: ControlLiveState, timestamp_unix_ms: u64) {
-        if let Ok(mut guard) = self.live_state.lock() {
-            *guard = state.clone();
-        }
+        self.replace_live_state(state.clone());
         self.publish_event(ControlEvent::StateChanged {
             timestamp_unix_ms,
             state,
@@ -685,19 +694,19 @@ impl ControlRuntimeState {
     ///
     /// A full queue drops the event for that subscriber only; a disconnected one is removed.
     fn publish_event(&self, event: ControlEvent) {
-        if let Ok(mut slots) = self.watchers.lock() {
-            slots.retain(|slot| match slot.tx.try_send(event.clone()) {
+        lock_or_recover(&self.watchers, "watchers").retain(|slot| {
+            match slot.tx.try_send(event.clone()) {
                 Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
                 Err(mpsc::TrySendError::Disconnected(_)) => false,
-            });
-        }
+            }
+        });
     }
 
     /// Adds a subscriber with a fresh id and a bounded queue, returning the id and receiver.
     ///
-    /// Returns `None` at [`MAX_WATCH_EVENT_CLIENTS`] subscribers or on a poisoned lock.
+    /// Returns `None` at [`MAX_WATCH_EVENT_CLIENTS`] subscribers.
     fn register_watcher(&self) -> Option<(u64, mpsc::Receiver<ControlEvent>)> {
-        let mut slots = self.watchers.lock().ok()?;
+        let mut slots = lock_or_recover(&self.watchers, "watchers");
         if slots.len() >= MAX_WATCH_EVENT_CLIENTS {
             return None;
         }
@@ -709,24 +718,29 @@ impl ControlRuntimeState {
 
     /// Removes subscriber `id`, if present.
     fn unregister_watcher(&self, id: u64) {
-        if let Ok(mut slots) = self.watchers.lock() {
-            slots.retain(|slot| slot.id != id);
-        }
+        lock_or_recover(&self.watchers, "watchers").retain(|slot| slot.id != id);
     }
 
     /// Drops every subscriber's sender, then joins each writer thread, logging any that panicked.
     fn clear_watchers_and_join(&self) {
-        if let Ok(mut slots) = self.watchers.lock() {
-            slots.clear();
-        }
-        if let Ok(mut handles) = self.watcher_threads.lock() {
-            for handle in handles.drain(..) {
-                if handle.join().is_err() {
-                    eprintln!("owo-store: control socket watcher thread panicked");
-                }
+        lock_or_recover(&self.watchers, "watchers").clear();
+        for handle in lock_or_recover(&self.watcher_threads, "watcher threads").drain(..) {
+            if handle.join().is_err() {
+                eprintln!("owo-store: control socket watcher thread panicked");
             }
         }
     }
+}
+
+/// Locks `mutex`, logging and clearing poison instead of skipping the work.
+///
+/// Only for state every holder leaves valid: whole-value replacement or `Vec` retain/push/clear.
+fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, name: &str) -> MutexGuard<'a, T> {
+    mutex.lock().unwrap_or_else(|poisoned| {
+        eprintln!("owo-store: control socket {name} lock was poisoned; recovering");
+        mutex.clear_poison();
+        poisoned.into_inner()
+    })
 }
 
 /// Hardened opt-in Unix domain socket server exposing read-only transcript/snippet/feedback queries
@@ -876,31 +890,21 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
         let worker = thread::Builder::new()
             .name("owo-control-sock".to_owned())
             .spawn(move || {
-                for incoming in listener.incoming() {
-                    if worker_stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    match incoming {
-                        Ok(stream) => {
-                            if let Err(err) = serve_connection(
-                                stream,
-                                &store,
-                                &config_dir,
-                                vocab_mode,
-                                &worker_runtime,
-                                &worker_stop,
-                            ) {
-                                eprintln!("owo-store: control socket connection failed: {err}");
-                            }
-                        }
-                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                        Err(_) => {
-                            if worker_stop.load(Ordering::Acquire) {
-                                break;
-                            }
-                        }
-                    }
-                }
+                run_accept_loop(
+                    listener.incoming(),
+                    &worker_stop,
+                    |stream| {
+                        serve_connection(
+                            stream,
+                            &store,
+                            &config_dir,
+                            vocab_mode,
+                            &worker_runtime,
+                            &worker_stop,
+                        )
+                    },
+                    |message| eprintln!("owo-store: {message}"),
+                );
             })
             .map_err(|source| StoreError::Io {
                 context: "spawn control socket accept thread",
@@ -982,10 +986,8 @@ impl ControlSocketHandle {
                 state,
             } => self.update_live_state(state, timestamp_unix_ms),
             ControlPipeMessage::Event { event } => {
-                if let ControlEvent::StateChanged { ref state, .. } = event
-                    && let Ok(mut guard) = self.runtime.live_state.lock()
-                {
-                    *guard = state.clone();
+                if let ControlEvent::StateChanged { ref state, .. } = event {
+                    self.runtime.replace_live_state(state.clone());
                 }
                 self.publish_event(event);
             }
@@ -1341,6 +1343,35 @@ fn remove_socket_file_best_effort(socket_path: &Path) {
     }
 }
 
+/// Serves each accepted connection until `stop` is set, passing every failure to `report`.
+fn run_accept_loop(
+    incoming: impl IntoIterator<Item = std::io::Result<UnixStream>>,
+    stop: &AtomicBool,
+    mut serve: impl FnMut(UnixStream) -> StoreResult<()>,
+    mut report: impl FnMut(String),
+) {
+    for incoming in incoming {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        match incoming {
+            Ok(stream) => {
+                if let Err(err) = serve(stream) {
+                    report(format!("control socket connection failed: {err}"));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                report(format!("control socket accept failed: {err}"));
+                thread::sleep(ACCEPT_ERROR_BACKOFF);
+            }
+        }
+    }
+}
+
 /// Authenticates an accepted peer via `getpeereid()` BEFORE reading payload bytes,
 /// reads one bounded request frame, and either writes a structured JSON response or
 /// upgrades the connection into a bounded `watch_events` NDJSON stream (max 4 clients).
@@ -1394,15 +1425,17 @@ fn serve_connection<K: KeyProvider>(
         return attach_watch_events_client(stream, runtime, stop_flag);
     }
 
-    let live_snapshot = runtime.snapshot_live_state();
-    let response = handle_raw_request_with_context(
-        store,
-        config_dir,
-        vocab_mode,
-        &frame,
-        &live_snapshot,
-        runtime.feedback_provider.as_ref(),
-    );
+    let response = match runtime.snapshot_live_state() {
+        Ok(live_snapshot) => handle_raw_request_with_context(
+            store,
+            config_dir,
+            vocab_mode,
+            &frame,
+            &live_snapshot,
+            runtime.feedback_provider.as_ref(),
+        ),
+        Err(err) => encode_store_error_line(&err),
+    };
     write_and_close(stream, &response)
 }
 
@@ -1447,9 +1480,16 @@ fn attach_watch_events_client(
         return write_and_close(stream, &err);
     };
 
+    let state = match runtime.snapshot_live_state() {
+        Ok(state) => state,
+        Err(err) => {
+            runtime.unregister_watcher(watcher_id);
+            return write_and_close(stream, &encode_store_error_line(&err));
+        }
+    };
     let initial_snapshot = ControlEvent::StateChanged {
         timestamp_unix_ms: 0,
-        state: runtime.snapshot_live_state(),
+        state,
     };
     let initial_frame = encode_ok_line(&initial_snapshot);
     if stream.write_all(&initial_frame).is_err() || stream.flush().is_err() {
@@ -1496,10 +1536,9 @@ fn attach_watch_events_client(
 
     match spawned {
         Ok(handle) => {
-            if let Ok(mut threads) = runtime.watcher_threads.lock() {
-                threads.retain(|h| !h.is_finished());
-                threads.push(handle);
-            }
+            let mut threads = lock_or_recover(&runtime.watcher_threads, "watcher threads");
+            threads.retain(|h| !h.is_finished());
+            threads.push(handle);
         }
         Err(_) => {
             runtime.unregister_watcher(watcher_id);
@@ -1641,6 +1680,7 @@ fn encode_store_error_line(err: &StoreError) -> Zeroizing<Vec<u8>> {
         StoreError::MissingMasterKey => "missing_master_key",
         StoreError::RecordIdMismatch { .. } => "record_id_mismatch",
         StoreError::LimitExceeded { .. } => "limit_exceeded",
+        StoreError::LockPoisoned { .. } => "state_unavailable",
         StoreError::Core(
             OwoError::DecryptionFailed
             | OwoError::InvalidEnvelope { .. }
@@ -1661,4 +1701,149 @@ fn encode_store_error_line(err: &StoreError) -> Zeroizing<Vec<u8>> {
 fn current_euid() -> u32 {
     // SAFETY: `geteuid(2)` takes no arguments, has no preconditions, and never fails.
     unsafe { libc::geteuid() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owo_core::InMemoryKeyProvider;
+
+    /// Poisons `mutex` by unwinding out of a thread that holds its guard.
+    fn poison<T: Send>(mutex: &Mutex<T>) {
+        let joined = thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = mutex.lock();
+                    std::panic::resume_unwind(Box::new("poison for test"));
+                })
+                .join()
+        });
+        assert!(joined.is_err(), "the poisoning thread must unwind");
+        assert!(mutex.is_poisoned());
+    }
+
+    /// Sends `request` to `serve_connection` over a socket pair and returns the response line.
+    fn serve_one(
+        runtime: &Arc<ControlRuntimeState>,
+        request: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+        let deps_dir = std::env::current_exe()?
+            .parent()
+            .ok_or("test binary has no parent dir")?
+            .to_path_buf();
+        let root = deps_dir.join(format!(
+            "owo-store-unit-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let store = TranscriptStore::open(root.join("store"), InMemoryKeyProvider::new())?;
+        let (server, mut client) = UnixStream::pair()?;
+        client.set_read_timeout(Some(CONTROL_SOCKET_IO_TIMEOUT))?;
+        client.write_all(request.as_bytes())?;
+        client.write_all(b"\n")?;
+        let stop = Arc::new(AtomicBool::new(false));
+        serve_connection(
+            server,
+            &store,
+            &root.join("vocab"),
+            VocabLoadMode::default(),
+            runtime,
+            &stop,
+        )?;
+        let mut line = Vec::new();
+        let mut byte = [0_u8; 1];
+        while client.read(&mut byte)? == 1 && byte[0] != b'\n' {
+            line.push(byte[0]);
+        }
+        stop.store(true, Ordering::Release);
+        runtime.clear_watchers_and_join();
+        fs::remove_dir_all(&root)?;
+        Ok(String::from_utf8(line)?)
+    }
+
+    #[test]
+    fn poisoned_live_state_answers_an_error_not_the_idle_default()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for request in [r#"{"op":"status"}"#, r#"{"op":"watch_events"}"#] {
+            let runtime = Arc::new(ControlRuntimeState::new(None));
+            poison(&runtime.live_state);
+            let reply = serve_one(&runtime, request)?;
+            assert!(
+                reply.contains(r#""ok":false"#) && reply.contains("state_unavailable"),
+                "{request} answered {reply}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn full_state_update_heals_a_poisoned_live_state() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = Arc::new(ControlRuntimeState::new(None));
+        poison(&runtime.live_state);
+        let state = ControlLiveState {
+            live_state: Some("listening".to_owned()),
+            ..ControlLiveState::default()
+        };
+        runtime.update_live_state(state, 1);
+        let reply = serve_one(&runtime, r#"{"op":"status"}"#)?;
+        assert!(reply.contains(r#""live_state":"listening""#), "{reply}");
+        Ok(())
+    }
+
+    #[test]
+    fn poisoned_watchers_lock_still_registers_and_publishes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = ControlRuntimeState::new(None);
+        poison(&runtime.watchers);
+        let Some((id, rx)) = runtime.register_watcher() else {
+            return Err("register_watcher refused a subscriber on a poisoned lock".into());
+        };
+        runtime.update_live_state(ControlLiveState::default(), 7);
+        assert!(matches!(
+            rx.try_recv()?,
+            ControlEvent::StateChanged {
+                timestamp_unix_ms: 7,
+                ..
+            }
+        ));
+        runtime.unregister_watcher(id);
+        assert!(
+            runtime
+                .watchers
+                .lock()
+                .map_err(|_| "still poisoned")?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn accept_errors_are_reported_and_the_loop_keeps_serving()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (served_stream, _peer) = UnixStream::pair()?;
+        let incoming = vec![
+            Err(std::io::Error::other("injected accept failure")),
+            Err(std::io::Error::from(ErrorKind::Interrupted)),
+            Ok(served_stream),
+        ];
+        let mut served = 0_usize;
+        let mut reports = Vec::new();
+        run_accept_loop(
+            incoming,
+            &AtomicBool::new(false),
+            |_| {
+                served += 1;
+                Ok(())
+            },
+            |message| reports.push(message),
+        );
+        assert_eq!(served, 1);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(
+            reports[0].contains("injected accept failure"),
+            "{reports:?}"
+        );
+        Ok(())
+    }
 }
