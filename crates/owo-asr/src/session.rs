@@ -964,3 +964,118 @@ fn duration_ms_to_samples(ms: u64) -> usize {
     let samples = (u128::from(ms) * u128::from(ASR_SAMPLE_RATE_HZ)) / 1_000;
     usize::try_from(samples).unwrap_or(MAX_SEGMENT_SAMPLES)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::sync::mpsc::{Receiver, RecvError, Sender, TryRecvError};
+    use std::time::Duration;
+
+    use owo_audio::VAD_FRAME_SAMPLES;
+
+    use super::*;
+
+    /// Backend that reports each call on `entered`, then blocks until the test drops the gate.
+    struct GatedBackend {
+        entered: Sender<()>,
+        gate: Receiver<Infallible>,
+    }
+
+    impl AsrBackend for GatedBackend {
+        fn transcribe_segment(&mut self, _request: &AsrRequest) -> AsrResult<AsrTranscript> {
+            self.entered
+                .send(())
+                .map_err(|_| AsrError::WorkerDisconnected)?;
+            let Err(RecvError) = self.gate.recv();
+            Ok(AsrTranscript::empty(AsrMetrics::default()))
+        }
+        fn supports_hotwords(&self) -> bool {
+            false
+        }
+        fn backend_name(&self) -> &'static str {
+            "gated"
+        }
+    }
+
+    fn test_failure(detail: &str) -> AsrError {
+        AsrError::InferenceFailed {
+            backend: "gated",
+            detail: detail.to_owned(),
+        }
+    }
+
+    fn push_frames(
+        session: &mut ProgressiveAsrSession,
+        frames: usize,
+        is_speech: bool,
+        host_time: &mut u64,
+    ) -> AsrResult<()> {
+        let (sample, probability) = if is_speech { (0.2, 0.92) } else { (0.0, 0.02) };
+        let frame = vec![sample; VAD_FRAME_SAMPLES];
+        for _ in 0..frames {
+            session.push_frame(
+                &frame,
+                VadDecision {
+                    is_speech,
+                    probability,
+                },
+                *host_time,
+            )?;
+            *host_time += 16_000_000;
+        }
+        Ok(())
+    }
+
+    /// Deterministic twin of the ignored `cancel_aborts_queued_clauses_cleanly_without_hanging`
+    /// wall-clock gate in `tests/progressive_session_tests.rs`: clause 0 is held in flight with
+    /// 4 clauses queued behind it, so the worker's flag checks decide the outcome, not the clock.
+    #[test]
+    fn cancel_never_transcribes_clauses_queued_behind_the_in_flight_one() -> AsrResult<()> {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel::<Infallible>();
+        let mut session = ProgressiveAsrSession::start(
+            Box::new(GatedBackend {
+                entered: entered_tx,
+                gate: gate_rx,
+            }),
+            ProgressiveConfig::default(),
+        )?;
+        // Rebound so it drops before `session` on an early return; Drop joins the gated worker.
+        let gate_tx = gate_tx;
+        let mut host_time = 0_u64;
+        for _ in 0..5 {
+            push_frames(&mut session, 38, true, &mut host_time)?;
+            push_frames(&mut session, 32, false, &mut host_time)?;
+        }
+        assert_eq!(session.clauses_dispatched, 5);
+
+        // Hang guard only: the worker takes clause 0 at once, so 10 s means a deadlock.
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| test_failure("worker never took clause 0 within the 10 s hang guard"))?;
+        assert_eq!(entered_rx.try_recv(), Err(TryRecvError::Empty));
+
+        // cancel() joins the gated worker, so it runs on its own thread and the gate opens only
+        // once cancel() has set the flag; the 10 s deadline is a hang guard only.
+        let cancelled = Arc::clone(&session.cancelled);
+        let canceller = thread::spawn(move || session.cancel());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cancelled.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return Err(test_failure("cancel() never set its flag"));
+            }
+            thread::yield_now();
+        }
+        drop(gate_tx);
+        canceller
+            .join()
+            .map_err(|_| test_failure("cancel() panicked"))?;
+
+        assert_eq!(
+            entered_rx.try_recv(),
+            Err(TryRecvError::Disconnected),
+            "cancel() must skip every queued clause and join the worker, dropping the backend"
+        );
+        Ok(())
+    }
+}

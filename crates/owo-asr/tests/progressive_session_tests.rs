@@ -266,6 +266,7 @@ fn twenty_second_multi_clause_finalize_sends_only_tail_within_100ms_modeled_budg
         push_silence_ms(&mut session, 512, &mut host_time)?;
         assert_eq!(session.progress().clauses_dispatched, clause_idx + 1);
     }
+    // Hang guard only: the backend returns at once, so 10 s means the worker deadlocked.
     let wait_deadline = Instant::now() + Duration::from_secs(10);
     while session.progress().clauses_committed < 4 && Instant::now() < wait_deadline {
         std::thread::sleep(Duration::from_millis(5));
@@ -416,7 +417,12 @@ fn silence_only_session_emits_zero_output_without_invoking_backend() -> AsrResul
     Ok(())
 }
 
+/// Wall-clock gate on shared CI runners flakes on scheduler noise (#113); the deterministic
+/// twin is `session::tests::cancel_never_transcribes_clauses_queued_behind_the_in_flight_one`.
+/// Run this one on an Apple Silicon Mac with
+/// `cargo test -p owo-asr --test progressive_session_tests -- --ignored`.
 #[test]
+#[ignore = "wall-clock perf gate; run locally on Apple Silicon with -- --ignored"]
 fn cancel_aborts_queued_clauses_cleanly_without_hanging() -> AsrResult<()> {
     let calls = Arc::new(AtomicUsize::new(0));
 
