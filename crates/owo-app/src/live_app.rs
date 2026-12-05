@@ -1110,7 +1110,6 @@ impl LiveDesktopCoordinator {
         } else {
             DictationDisplayState::Listening
         };
-        // A new dictation replaces any last-error notice.
         self.refresh_trigger_notice();
         self.feed.set_delivery("Opening microphone…".to_owned());
         self.refresh_feed_status();
@@ -2131,7 +2130,6 @@ impl PersistentWorkerState {
                 .map(|p| format!(" lora={}", p.display()))
                 .unwrap_or_default()
         );
-        // Retried at the next dictation start, which reports the error if it persists.
         let warm_audio = WarmAudioPipeline::open_always_warm()
             .inspect_err(|reason| {
                 eprintln!("owo-ui: warm microphone unavailable at startup: {reason}")
@@ -2280,7 +2278,6 @@ impl PersistentWorkerState {
         match outcome {
             Ok(_) => self.ram_transition_failing = false,
             Err(reason) => {
-                // Retried every poll, so a down XPC would otherwise log every 5 s.
                 if !self.ram_transition_failing {
                     eprintln!("owo-ui: engine {reason}");
                 }
@@ -3187,7 +3184,6 @@ fn run_pipeline_worker_loop(
                     }
                 }
                 Err(err) => {
-                    // A failed step can lose committed segments, so the meeting ends here.
                     if let Err(stop_err) = session.stop() {
                         eprintln!("owo-ui: meeting stop after a failed step failed: {stop_err}");
                     }
@@ -3239,7 +3235,6 @@ fn begin_live_dictation(
     let (mut audio, preroll_snapshot) = if let Some(mut warm) = worker_state.warm_audio.take() {
         warm.handle_route_events();
         match warm.supervisor.begin_dictation() {
-            // Always-warm capture is already live.
             Ok(None) => {}
             Ok(Some(session)) => match DspWorker::new(
                 session.transfer_consumer,
@@ -3476,7 +3471,6 @@ fn finish_live_dictation(
         POST_RELEASE_SILENCE_STOP_MS,
         AUDIO_POLL_SLEEP,
         || {
-            // Field-level borrow: `run.audio.dsp` is already lent to the tail capture.
             if let Err(err) = run.audio.supervisor.end_dictation() {
                 eprintln!("owo-ui: ending dictation capture failed: {err}");
             }
@@ -5371,7 +5365,6 @@ mod tests {
         }));
         let mut asr = ProgressiveAsrSession::start(Box::new(shared), ProgressiveConfig::default())?;
 
-        // A non-finite sample makes the DSP step fail, the same way a dead worker fails the drain.
         let mut chunk = synth_48k_tone(7_680, 0.25);
         chunk[100] = f32::NAN;
         tx.push_chunk(&chunk, 1_000_000);
@@ -5391,7 +5384,6 @@ mod tests {
             received_samples: Arc::new(Mutex::new(Vec::new())),
         }));
         let mut asr = ProgressiveAsrSession::start(Box::new(shared), ProgressiveConfig::default())?;
-        // Non-finite audio is rejected by the ASR push, like any failed push.
         let snap = PreRollSnapshot {
             samples: owo_core::SensitivePcm::from_samples(&[f32::NAN; 600]),
             start_host_time: 0,
