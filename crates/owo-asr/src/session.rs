@@ -422,6 +422,9 @@ impl ProgressiveAsrSession {
 
     /// Flushes only the remaining trailing audio tail, awaits in-flight clauses in strict
     /// chronological sequence order, stitches boundaries, and zeroizes all scratch buffers.
+    ///
+    /// Fails with the first worker error, or with [`AsrError::InferenceFailed`] if the worker
+    /// thread panicked; either way the committed clauses are cleared, never returned partially.
     pub fn finalize(mut self) -> AsrResult<AsrTranscript> {
         let finalize_start = Instant::now();
 
@@ -863,6 +866,9 @@ impl ProgressiveAsrSession {
         self.trailing_silence_ms = 0;
     }
 
+    /// Signals cancellation, closes the job channel, joins the worker, and zeroizes every
+    /// audio and transcript buffer. Runs from `cancel()` and `Drop`, so it cannot fail: a
+    /// worker panic is logged to stderr and zeroizing still happens.
     fn abort_and_zeroize(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         self.job_tx.take();
