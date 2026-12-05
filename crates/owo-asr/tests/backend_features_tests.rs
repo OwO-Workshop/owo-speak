@@ -557,7 +557,7 @@ mod apple_speech_tests {
         }
 
         let predicate = format!(
-            "processID == {} AND eventMessage CONTAINS \"unallocated locales\"",
+            "processIdentifier == {} AND eventMessage CONTAINS \"unallocated locales\"",
             std::process::id()
         );
         let log = std::process::Command::new("/usr/bin/log")

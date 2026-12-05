@@ -110,6 +110,9 @@ private func resolveInstalledLocale(identifier: String) async -> Locale? {
 ///
 /// Reserves the locale with `AssetInventory.reserve(locale:)` first, as Speech requires of every
 /// module's locale. It does so only once the locale is installed, so no asset download starts.
+/// shortcut: reservations are never released, so past `AssetInventory.maximumReservedLocales`
+/// distinct locales reserve throws and the legacy recognizer takes over; release stale ones
+/// if per-app locale switching becomes common.
 ///
 /// Returns `(status, text, error)`: `kSpeechOk` with the joined results (possibly empty),
 /// `kSpeechAssetMissing` when the locale isn't installed or can't be reserved (the caller then
