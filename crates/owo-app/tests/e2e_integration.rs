@@ -2462,6 +2462,19 @@ fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
     let notice = coord.menu_state().notice.clone().unwrap_or_default();
     assert!(notice.contains("Fn") && notice.contains("Accessibility") && notice.contains("Cmd+O"));
 
+    coord.on_worker_event(
+        owo_app::WorkerEvent::TranscriptActionFailed {
+            reason: "copying the transcript failed: disk".to_owned(),
+        },
+        1_000,
+    );
+    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(notice.contains("Cmd+O"), "{notice}");
+    assert!(
+        notice.contains("Last error: copying the transcript failed"),
+        "{notice}"
+    );
+
     coord.apply_armed_trigger(
         TriggerKey::RightOption,
         true,
