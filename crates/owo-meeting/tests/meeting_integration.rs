@@ -55,8 +55,22 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = fs::set_permissions(&self.path, Permissions::from_mode(0o700));
-        let _ = fs::remove_dir_all(&self.path);
+        if let Err(err) = fs::set_permissions(&self.path, Permissions::from_mode(0o700))
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "owo-meeting test: failed to restore permissions on {}: {err}",
+                self.path.display()
+            );
+        }
+        if let Err(err) = fs::remove_dir_all(&self.path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "owo-meeting test: failed to remove {}: {err}",
+                self.path.display()
+            );
+        }
     }
 }
 

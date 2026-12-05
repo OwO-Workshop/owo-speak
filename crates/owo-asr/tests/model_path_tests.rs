@@ -36,7 +36,14 @@ impl TempTestDir {
 
 impl Drop for TempTestDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if let Err(err) = fs::remove_dir_all(&self.path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "owo-asr test: failed to remove {}: {err}",
+                self.path.display()
+            );
+        }
     }
 }
 

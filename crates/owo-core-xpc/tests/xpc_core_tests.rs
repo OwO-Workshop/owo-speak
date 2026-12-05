@@ -259,7 +259,7 @@ fn core_engine_wipes_kv_cache_and_persists_encrypted_dictation() -> TestResult {
         other => return Err(format!("unexpected ping response: {other:?}").into()),
     }
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
 
@@ -354,7 +354,7 @@ fn core_engine_honors_cleanup_levels_and_style_presets_end_to_end() -> TestResul
         "Formal override should capitalize opening word"
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
 

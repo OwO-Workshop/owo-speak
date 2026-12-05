@@ -50,7 +50,14 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if let Err(err) = fs::remove_dir_all(&self.path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "owo-store test: failed to remove {}: {err}",
+                self.path.display()
+            );
+        }
     }
 }
 
