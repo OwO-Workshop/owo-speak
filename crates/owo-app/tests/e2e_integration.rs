@@ -1241,6 +1241,8 @@ fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_ba
 /// `OWO_SPEAK_TRIGGER` over `speak.toml` over Fn. The feed names the active key, and Fn plus Cmd
 /// upgrades to Command Mode while a late partial is dropped. A Fn conflict is surfaced and cleared,
 /// a dead tap retries, and the Cmd+O fallback returns to Fn once Accessibility is trusted.
+/// `owo-speak eval --json` with an unreachable baseline threshold prints the full JSON report to
+/// stdout, then exits non-zero with "evaluation gate failed" on stderr.
 #[test]
 fn e2e_eval_json_prints_the_report_then_exits_nonzero_when_a_gate_fails() -> TestResult {
     let root = fresh_test_root("json-gate-fail")?;
@@ -2525,8 +2527,9 @@ fn e2e_cli_ui_export_and_mcp_arg_parsing() -> TestResult {
     Ok(())
 }
 
-/// With Accessibility missing, the Fn trigger falls back to Cmd+O with a notice. A re-arm then
-/// applies the `speak.toml` trigger (Right Option), arms the tap and clears the notice.
+/// With Accessibility missing, the Fn trigger falls back to Cmd+O with a notice, and a later
+/// worker error shows beside that notice instead of replacing it. A re-arm then applies the
+/// `speak.toml` trigger (Right Option), arms the tap and clears the notice.
 #[test]
 fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
 -> Result<(), Box<dyn std::error::Error>> {
