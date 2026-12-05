@@ -26,14 +26,18 @@ const ANCHOR_RING_CAPACITY: usize = 256;
 /// Nanoseconds per second for Mach host-time conversion.
 const NANOS_PER_SEC: u128 = 1_000_000_000;
 
+/// C layout of Mach's `mach_timebase_info_data_t`, filled by [`mach_timebase_info`].
 #[repr(C)]
 struct MachTimebaseInfo {
+    /// Tick-to-nanosecond numerator.
     numer: u32,
+    /// Tick-to-nanosecond denominator.
     denom: u32,
 }
 
 #[link(name = "System", kind = "framework")]
 unsafe extern "C" {
+    /// Writes the Mach tick timebase into `info`; returns `0` (`KERN_SUCCESS`) on success.
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
 }
 
@@ -57,6 +61,8 @@ impl HostTimeBase {
     pub const NANOS_1TO1: Self = Self { numer: 1, denom: 1 };
 
     /// Queries the live macOS `mach_timebase_info` kernel ratio.
+    ///
+    /// Falls back to [`Self::APPLE_SILICON_24MHZ`] if the call fails or returns a zero term.
     pub fn system() -> Self {
         let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
         // SAFETY: `info` is a valid, aligned stack local written by the macOS Mach syscall.
@@ -72,6 +78,10 @@ impl HostTimeBase {
     }
 
     /// Converts a sample duration at `sample_rate_hz` into Mach `mHostTime` ticks (rounded to nearest).
+    ///
+    /// Computes `samples * 1e9 * denom / (sample_rate_hz * numer)` in `u128`. Fails with
+    /// [`AudioError::InvalidHardwareParameter`] on a zero rate or timebase term, and
+    /// [`AudioError::ArithmeticOverflow`] when the result does not fit `u64`.
     pub fn samples_to_ticks(self, samples: u64, sample_rate_hz: u32) -> AudioResult<u64> {
         if sample_rate_hz == 0 || self.numer == 0 || self.denom == 0 {
             return Err(AudioError::InvalidHardwareParameter {
@@ -79,8 +89,6 @@ impl HostTimeBase {
                 detail: "sample rate and Mach timebase must be non-zero".to_owned(),
             });
         }
-        // nanos = samples * 1e9 / sample_rate_hz
-        // ticks = nanos * denom / numer = samples * 1e9 * denom / (sample_rate_hz * numer)
         let num = (samples as u128)
             .checked_mul(NANOS_PER_SEC)
             .and_then(|v| v.checked_mul(self.denom as u128))
@@ -99,6 +107,9 @@ impl HostTimeBase {
     }
 
     /// Converts Mach `mHostTime` ticks into monotonic nanoseconds.
+    ///
+    /// Fails with [`AudioError::InvalidHardwareParameter`] on a zero denominator, and
+    /// [`AudioError::ArithmeticOverflow`] when the result does not fit `u64`.
     pub fn ticks_to_nanos(self, ticks: u64) -> AudioResult<u64> {
         if self.denom == 0 {
             return Err(AudioError::InvalidHardwareParameter {
@@ -129,8 +140,11 @@ pub struct HostTimeAnchor {
 /// Shared lock-free telemetry counters for Tier-1 SPSC transfer health.
 #[derive(Debug, Default)]
 pub struct TransferStats {
+    /// Samples the producer could not fit in the ring.
     dropped_samples: AtomicU64,
+    /// Host-time anchors the producer could not fit in the anchor ring.
     dropped_anchors: AtomicU64,
+    /// Samples the producer wrote into the ring.
     pushed_samples: AtomicU64,
 }
 
@@ -153,23 +167,32 @@ impl TransferStats {
 
 /// Tier-1 wait-free SPSC producer owned strictly by the real-time audio capture callback.
 pub struct AudioTransferProducer {
+    /// Write half of the mono PCM ring.
     pcm: Producer<f32>,
+    /// Write half of the anchor ring: one anchor per chunk that wrote any samples.
     anchors: Producer<HostTimeAnchor>,
+    /// Counters shared with the consumer.
     stats: Arc<TransferStats>,
+    /// Stream index the next written sample gets; dropped samples do not advance it.
     next_sample_index: u64,
 }
 
 impl AudioTransferProducer {
     /// Pushes a mono PCM chunk and its `mHostTime` anchor wait-free with zero allocations.
     ///
-    /// Returns the number of samples written. Any overflow samples are accounted in
-    /// [`TransferStats::dropped_samples`] without blocking or corrupting SPSC invariants.
+    /// Returns the number of samples written; the ring keeps the head of the chunk and drops its
+    /// tail. Dropped samples add to [`TransferStats::dropped_samples`]. The anchor is pushed only
+    /// when at least one sample was written; a full anchor ring adds to
+    /// [`TransferStats::dropped_anchors`] instead.
     pub fn push_chunk(&mut self, samples: &[f32], host_time: u64) -> usize {
         self.push_with(samples.len(), host_time, |i| samples[i])
     }
 
     /// Like [`Self::push_chunk`], but sample `i` of the `len`-sample chunk is `sample_at(i)`, so
     /// callers can transform (e.g. downmix) straight into the ring without a scratch buffer.
+    ///
+    /// `sample_at` is called once for each `i` in `0..written`, in order, and never for dropped
+    /// samples.
     pub fn push_with(
         &mut self,
         len: usize,
@@ -236,15 +259,23 @@ impl AudioTransferProducer {
 
 /// Tier-1 wait-free SPSC consumer owned by the off-RT DSP worker thread.
 pub struct AudioTransferConsumer {
+    /// Read half of the mono PCM ring.
     pcm: Consumer<f32>,
+    /// Read half of the anchor ring.
     anchors: Consumer<HostTimeAnchor>,
+    /// Counters shared with the producer.
     stats: Arc<TransferStats>,
+    /// Samples popped so far; the stream index of the next sample to pop.
     consumed_samples: u64,
+    /// Newest anchor at or before the end of the last popped chunk; `None` until one arrives.
     latest_anchor: Option<HostTimeAnchor>,
 }
 
 impl AudioTransferConsumer {
     /// Drains up to `dst.len()` mono PCM samples wait-free and returns `(count, latest_anchor)`.
+    ///
+    /// Pops every anchor whose `sample_index` is at or before the end of the drained chunk, so
+    /// `latest_anchor` is the one to interpolate this chunk's start time from.
     pub fn pop_chunk(&mut self, dst: &mut [f32]) -> (usize, Option<HostTimeAnchor>) {
         let available = self.pcm.slots();
         let to_read = available.min(dst.len());
@@ -263,7 +294,6 @@ impl AudioTransferConsumer {
         }
 
         let chunk_end_index = self.consumed_samples.wrapping_add(read as u64);
-        // Advance anchors whose `sample_index` falls within or before this drained chunk.
         while let Ok(peek) = self.anchors.peek() {
             if peek.sample_index <= chunk_end_index {
                 if let Ok(anchor) = self.anchors.pop() {
@@ -355,10 +385,15 @@ impl Zeroize for PreRollBacking {
 /// Backed by a fixed `Box<[f32; 8000]>` wrapped in `Zeroizing` (`32 KiB`, zero `Vec`
 /// reallocation ghost copies) and explicitly zeroized on `reset()` and `Drop`.
 pub struct PreRollRing {
+    /// Circular PCM storage, wiped on reset and drop.
     samples: Zeroizing<PreRollBacking>,
+    /// Slot the next sample is written to.
     write_pos: usize,
+    /// Valid samples held (`0..=8000`).
     filled: usize,
+    /// `mHostTime` just past the newest sample; `None` before the first push.
     latest_end_host_time: Option<u64>,
+    /// Converts sample counts to host-time ticks.
     timebase: HostTimeBase,
 }
 
@@ -408,6 +443,9 @@ impl PreRollRing {
     }
 
     /// Appends chronological 16 kHz mono samples stamped with the `mHostTime` of `samples[0]`.
+    ///
+    /// Overwrites the oldest samples once full. Fails with [`AudioError::NonFiniteSample`] on a
+    /// NaN or infinite sample (nothing is written), or when the tick conversion fails.
     pub fn push_samples(&mut self, samples: &[f32], chunk_start_host_time: u64) -> AudioResult<()> {
         if samples.is_empty() {
             return Ok(());
@@ -447,6 +485,9 @@ impl PreRollRing {
 
     /// Returns up to `duration_ms` (`1..=500 ms`) of chronological pre-roll PCM samples
     /// plus the interpolated `mHostTime` of the first returned sample.
+    ///
+    /// Fails with [`AudioError::InvalidPreRollDuration`] outside `1..=500 ms`, or when the copy
+    /// or tick conversion fails.
     pub fn snapshot_preroll(&self, duration_ms: u16) -> AudioResult<PreRollSnapshot> {
         if !(PRE_ROLL_MIN_MS..=PRE_ROLL_MAX_MS).contains(&duration_ms) {
             return Err(AudioError::InvalidPreRollDuration {
@@ -553,7 +594,6 @@ mod tests {
         assert_eq!(stats.pushed_samples(), 4);
         assert_eq!(stats.dropped_samples(), 0);
 
-        // Push 20 samples into remaining 12 slots -> 12 accepted, 8 dropped cleanly.
         let big = [0.5_f32; 20];
         let pushed2 = tx.push_chunk(&big, 2_000);
         assert_eq!(pushed2, 12);
@@ -576,8 +616,7 @@ mod tests {
         let tb = HostTimeBase::NANOS_1TO1;
         let mut ring = PreRollRing::with_timebase(tb);
 
-        // Push 12,000 samples (750 ms at 16 kHz) in 200-sample (12.5 ms) chunks,
-        // forcing full wrap-around across the 8000-sample (500 ms) ring.
+        // 12,000 samples into the 8,000-sample ring forces a full wrap-around.
         let base_host_time: u64 = 10_000_000_000;
         let chunk_samples = 200_usize;
         let chunk_ns = tb.samples_to_ticks(chunk_samples as u64, TARGET_SAMPLE_RATE_HZ)?;
@@ -590,7 +629,6 @@ mod tests {
 
         assert_eq!(ring.len(), PRE_ROLL_CAPACITY_SAMPLES);
 
-        // Request 400 ms (6400 samples): should return samples 5600..12000 in exact order.
         let snap = ring.snapshot_preroll(400)?;
         assert_eq!(snap.sample_rate_hz, TARGET_SAMPLE_RATE_HZ);
         assert_eq!(snap.samples.len(), 6_400);
@@ -601,7 +639,6 @@ mod tests {
         let expected_start = base_host_time + tb.samples_to_ticks(5_600, TARGET_SAMPLE_RATE_HZ)?;
         assert_eq!(snap.start_host_time, expected_start);
 
-        // Request full 500 ms (8000 samples): should return samples 4000..12000 with zero onset clipping.
         let full = ring.snapshot_preroll(500)?;
         assert_eq!(full.samples.len(), 8_000);
         assert_eq!(full.samples.expose()[0], 4_000.0);
@@ -616,12 +653,11 @@ mod tests {
     fn preroll_ring_apple_silicon_24mhz_timebase_interpolation_is_exact() -> AudioResult<()> {
         let tb = HostTimeBase::APPLE_SILICON_24MHZ;
         let mut ring = PreRollRing::with_timebase(tb);
-        // 500 ms at 24 MHz = exactly 12,000,000 ticks.
         let chunk = vec![0.25_f32; 8_000];
         ring.push_samples(&chunk, 100_000_000)?;
         let snap = ring.snapshot_preroll(500)?;
         assert_eq!(snap.start_host_time, 100_000_000);
-        // 250 ms snapshot starts 250 ms (6,000,000 ticks) after start.
+        // 250 ms at 24 MHz is 6,000,000 ticks.
         let half = ring.snapshot_preroll(250)?;
         assert_eq!(half.start_host_time, 106_000_000);
         Ok(())
@@ -651,8 +687,11 @@ mod tests {
         assert_zeroize_on_drop::<PreRollRing>();
 
         let wiped = Arc::new(AtomicU64::new(0));
+        /// Zeroize probe that counts how often its backing ends fully wiped.
         struct DropProbe {
+            /// Storage the probe wipes.
             backing: PreRollBacking,
+            /// Wipes that left every slot zero.
             wiped: Arc<AtomicU64>,
         }
         impl Zeroize for DropProbe {
