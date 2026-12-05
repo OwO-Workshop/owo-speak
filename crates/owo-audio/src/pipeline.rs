@@ -590,7 +590,9 @@ impl<H: AudioHardwareBackend, F: CaptureFactory> AudioSupervisor<H, F> {
 
 impl<H: AudioHardwareBackend, F: CaptureFactory> Drop for AudioSupervisor<H, F> {
     fn drop(&mut self) {
-        let _ = self.stop_active_stream();
+        if let Err(err) = self.stop_active_stream() {
+            eprintln!("owo-audio: failed to stop capture stream on drop: {err}");
+        }
     }
 }
 
