@@ -395,7 +395,7 @@ pub enum WorkerEvent {
         /// Short non-PII error message.
         reason: String,
     },
-    /// Copy or export of the last transcript failed.
+    /// Copying, exporting or flagging the last transcript failed.
     TranscriptActionFailed {
         /// Short non-PII error message.
         reason: String,
@@ -427,7 +427,7 @@ fn send_while_running<T>(tx: &mpsc::Sender<T>, msg: T) {
 pub struct LiveDesktopCoordinator {
     /// Maps hotkey events to dictation start, commit and cancel (and double-tap upgrades to Command Mode).
     hotkey_sm: HotkeyStateMachine,
-    /// Trigger the user chose in `speak.toml`; the active trigger falls back to `Fn` while Accessibility is not granted.
+    /// Trigger the user chose in `speak.toml`; while `Fn` lacks Accessibility the active trigger falls back to `Cmd+O`.
     desired_trigger: TriggerKey,
     /// Drives the HUD pill's visual state.
     hud_sm: HudStateMachine,

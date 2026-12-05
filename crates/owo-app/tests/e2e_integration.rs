@@ -719,7 +719,6 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     assert_eq!(coord.menu_state().hotkey, HotkeySummary::CommandO);
     assert_eq!(coord.hud_state(), HudState::Resting);
 
-    // Tick after 2s retries arming the event tap when Accessibility isn't granted yet.
     let retry_cmds = coord.on_tick(2_500_000_000);
     assert!(retry_cmds.contains(&DesktopCommand::RetryEventTap));
     assert!(coord.set_tap_status(true, AccessibilityStatus::Trusted));
@@ -1274,8 +1273,6 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert_eq!(parse_trigger_key("Cmd+O"), Some(TriggerKey::CommandO));
     assert_eq!(parse_trigger_key("Fn"), Some(TriggerKey::Fn));
 
-    // UiHostConfig::from_speak_config enforces OWO_SPEAK_TRIGGER > speak.toml > TriggerKey::Fn
-    // and wires enable_command_mode + resting_pill_enabled.
     let default_speak = SpeakConfig::default();
     let cfg_default = UiHostConfig::from_speak_config_with_env(&default_speak, None);
     assert_eq!(cfg_default.hotkey.trigger, TriggerKey::Fn);
