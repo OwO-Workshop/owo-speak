@@ -456,7 +456,7 @@ impl CoreAudioTapOps {
             // and `!self.io_proc_live` guarantees either `AudioDeviceCreateIOProcID` never succeeded
             // or `AudioDeviceDestroyIOProcID` returned `AUDIO_NO_ERROR` so CoreAudio's RT thread
             // cannot invoke `tap_hal_io_proc` again. The pointer is nulled right after, so it is
-            // freed once. Dropping the box also zeroizes the RT scratch slice.
+            // freed once.
             let _ = unsafe { Box::from_raw(self.io_context_ptr) };
             self.io_context_ptr = std::ptr::null_mut();
         }
@@ -555,9 +555,6 @@ impl TapTeardownOps for CoreAudioTapOps {
 struct TapIoProcRtState {
     /// Producer half of the ring the consumer drains in `drain_chunk`.
     producer: AudioTransferProducer,
-    /// Preallocated mono downmix buffer (4,096 frames), so the IOProc never allocates; a
-    /// larger multichannel buffer is truncated to it.
-    scratch: Zeroizing<Box<[f32]>>,
 }
 
 /// Heap-pinned context passed as `in_client_data` to `AudioDeviceCreateIOProcID`.
@@ -632,15 +629,12 @@ unsafe extern "C-unwind" fn tap_hal_io_proc(
     if channels == 1 {
         rt.producer.push_chunk(raw_samples, host_time);
     } else {
-        let frame_count = (float_count / channels).min(rt.scratch.len());
         let inv = 1.0_f32 / (channels as f32);
-        for (frame_idx, dst) in rt.scratch[..frame_count].iter_mut().enumerate() {
-            let base = frame_idx * channels;
-            let sum: f32 = raw_samples[base..base + channels].iter().copied().sum();
-            *dst = sum * inv;
-        }
         rt.producer
-            .push_chunk(&rt.scratch[..frame_count], host_time);
+            .push_with(float_count / channels, host_time, |frame_idx| {
+                let base = frame_idx * channels;
+                raw_samples[base..base + channels].iter().sum::<f32>() * inv
+            });
     }
 
     AUDIO_NO_ERROR
@@ -731,10 +725,7 @@ impl CoreAudioProcessTap {
 
         let (producer, consumer) = AudioTransferRing::channel(DEFAULT_TRANSFER_RING_CAPACITY);
         let io_ctx = Box::new(TapIoProcContext {
-            rt: UnsafeCell::new(TapIoProcRtState {
-                producer,
-                scratch: Zeroizing::new(vec![0.0_f32; 4_096].into_boxed_slice()),
-            }),
+            rt: UnsafeCell::new(TapIoProcRtState { producer }),
             stopped: AtomicBool::new(false),
         });
         let io_ctx_ptr = Box::into_raw(io_ctx);
@@ -2113,6 +2104,83 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn io_proc_downmixes_every_frame_of_a_multichannel_buffer_past_the_scratch_size() {
+        use objc2_core_audio_types::{
+            AudioBuffer, AudioTimeStampFlags, SMPTETime, SMPTETimeFlags, SMPTETimeType,
+        };
+
+        const FRAMES: usize = 5_000;
+        const HOST_TIME: u64 = 7_000_000;
+        let (producer, mut consumer) = AudioTransferRing::channel(DEFAULT_TRANSFER_RING_CAPACITY);
+        let ctx = TapIoProcContext {
+            rt: UnsafeCell::new(TapIoProcRtState { producer }),
+            stopped: AtomicBool::new(false),
+        };
+        let mut interleaved: Vec<f32> = (0..FRAMES)
+            .flat_map(|i| [i as f32, i as f32 + 2.0])
+            .collect();
+        let abl = AudioBufferList {
+            mNumberBuffers: 1,
+            mBuffers: [AudioBuffer {
+                mNumberChannels: 2,
+                mDataByteSize: (interleaved.len() * size_of::<f32>()) as u32,
+                mData: interleaved.as_mut_ptr().cast::<c_void>(),
+            }],
+        };
+        let ts = AudioTimeStamp {
+            mSampleTime: 0.0,
+            mHostTime: HOST_TIME,
+            mRateScalar: 1.0,
+            mWordClockTime: 0,
+            mSMPTETime: SMPTETime {
+                mSubframes: 0,
+                mSubframeDivisor: 0,
+                mCounter: 0,
+                mType: SMPTETimeType(0),
+                mFlags: SMPTETimeFlags(0),
+                mHours: 0,
+                mMinutes: 0,
+                mSeconds: 0,
+                mFrames: 0,
+            },
+            mFlags: AudioTimeStampFlags::HostTimeValid,
+            mReserved: 0,
+        };
+        let mut out_abl = abl;
+
+        // SAFETY: every pointer is a live local that outlives the call, and only this call touches `ctx`.
+        let status = unsafe {
+            tap_hal_io_proc(
+                0,
+                NonNull::from(&ts),
+                NonNull::from(&abl),
+                NonNull::from(&ts),
+                NonNull::from(&mut out_abl),
+                NonNull::from(&ts),
+                (&raw const ctx).cast_mut().cast::<c_void>(),
+            )
+        };
+        assert_eq!(status, AUDIO_NO_ERROR);
+
+        let mut out = vec![0.0_f32; FRAMES + 1];
+        let (read, anchor) = consumer.pop_chunk(&mut out);
+        assert_eq!(
+            read, FRAMES,
+            "every frame past the 4,096-frame scratch must arrive"
+        );
+        let mono_mean_of_i_and_i_plus_2: Vec<f32> = (0..FRAMES).map(|i| i as f32 + 1.0).collect();
+        assert_eq!(&out[..FRAMES], mono_mean_of_i_and_i_plus_2.as_slice());
+        assert_eq!(
+            anchor,
+            Some(HostTimeAnchor {
+                sample_index: 0,
+                host_time: HOST_TIME,
+            })
+        );
+        assert_eq!(consumer.stats().dropped_samples(), 0);
     }
 
     #[test]

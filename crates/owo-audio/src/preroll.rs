@@ -165,25 +165,36 @@ impl AudioTransferProducer {
     /// Returns the number of samples written. Any overflow samples are accounted in
     /// [`TransferStats::dropped_samples`] without blocking or corrupting SPSC invariants.
     pub fn push_chunk(&mut self, samples: &[f32], host_time: u64) -> usize {
-        if samples.is_empty() {
+        self.push_with(samples.len(), host_time, |i| samples[i])
+    }
+
+    /// Like [`Self::push_chunk`], but sample `i` of the `len`-sample chunk is `sample_at(i)`, so
+    /// callers can transform (e.g. downmix) straight into the ring without a scratch buffer.
+    pub fn push_with(
+        &mut self,
+        len: usize,
+        host_time: u64,
+        sample_at: impl Fn(usize) -> f32,
+    ) -> usize {
+        if len == 0 {
             return 0;
         }
 
         let start_index = self.next_sample_index;
         let available = self.pcm.slots();
-        let to_write = available.min(samples.len());
-        let dropped = samples.len() - to_write;
+        let to_write = available.min(len);
+        let dropped = len - to_write;
 
         if to_write > 0
             && let Ok(mut chunk) = self.pcm.write_chunk_uninit(to_write)
         {
             let (first, second) = chunk.as_mut_slices();
             let first_len = first.len();
-            for (dst, &src) in first.iter_mut().zip(&samples[..first_len]) {
-                dst.write(src);
+            for (i, dst) in first.iter_mut().enumerate() {
+                dst.write(sample_at(i));
             }
-            for (dst, &src) in second.iter_mut().zip(&samples[first_len..to_write]) {
-                dst.write(src);
+            for (i, dst) in second.iter_mut().enumerate() {
+                dst.write(sample_at(first_len + i));
             }
             // SAFETY: Every element across `first` and `second` (`first.len() + second.len() == to_write`)
             // was initialized above before committing `to_write` slots to the SPSC ring.
