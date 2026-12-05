@@ -46,19 +46,30 @@ use zeroize::Zeroizing;
 ///   hash of the diverged prefix so any un-rolled-back KV corruption immediately breaks parity.
 #[derive(Debug, Clone)]
 struct DeterministicOracleBackend {
+    /// Word -> token id; ids 0 and 1 are `<bos>` / `<eos>`.
     vocab_to_id: HashMap<String, u32>,
+    /// Token id -> word, the inverse of `vocab_to_id`.
     id_to_vocab: Vec<String>,
+    /// End-of-sequence ids reported to the decoder.
     eos_ids: Vec<u32>,
+    /// KV slots the prompt occupies; generation is scored from here.
     prompt_len: usize,
+    /// Simulated KV cache contents, checked against `start_pos` on every eval.
     kv_tokens: Vec<u32>,
+    /// The output the oracle steers greedy decoding towards.
     target_tokens: Vec<u32>,
+    /// Batched forward passes so far, to measure PLD step reduction.
     eval_calls: usize,
+    /// KV truncations so far, to prove rejected drafts roll back.
     truncate_calls: usize,
 }
 
+/// The oracle's end-of-sequence token id.
 const EOS_TOKEN_ID: u32 = 1;
 
 impl DeterministicOracleBackend {
+    /// Builds an oracle whose vocabulary covers `words` and `target_words`, targeting
+    /// `target_words`, with `prompt_len` zeroed prompt slots already in the KV cache.
     fn from_corpus(words: &[&str], target_words: &[&str], prompt_len: usize) -> Self {
         let mut vocab_to_id = HashMap::new();
         let mut id_to_vocab = vec!["<bos>".to_owned(), "<eos>".to_owned()];
@@ -78,7 +89,6 @@ impl DeterministicOracleBackend {
             .filter_map(|w| vocab_to_id.get(*w).copied())
             .collect();
 
-        // Populate initial prompt slots in KV cache.
         let kv_tokens = vec![0_u32; prompt_len];
 
         Self {
@@ -93,6 +103,7 @@ impl DeterministicOracleBackend {
         }
     }
 
+    /// Maps `words` to token ids, skipping words outside the vocabulary.
     fn encode_words(&self, words: &[&str]) -> Vec<u32> {
         words
             .iter()
@@ -100,10 +111,13 @@ impl DeterministicOracleBackend {
             .collect()
     }
 
+    /// The first target token (EOS for an empty target), the token prefill predicts.
     fn first_token(&self) -> u32 {
         self.target_tokens.first().copied().unwrap_or(EOS_TOKEN_ID)
     }
 
+    /// Predicts the next token after `kv_prefix`: the next target token while generation matches
+    /// the target, else a hash of the diverged prefix; EOS inside the prompt or past the target.
     fn predict_after(&self, kv_prefix: &[u32]) -> u32 {
         if kv_prefix.len() < self.prompt_len {
             return EOS_TOKEN_ID;
@@ -184,10 +198,13 @@ impl TokenStepBackend for DeterministicOracleBackend {
     }
 }
 
+/// A private `0700` temp directory removed on drop.
 #[derive(Debug)]
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
+    /// Creates a unique `owo-llm-<label>-<pid>-<seq>` dir under the system temp dir at `0700`.
+    /// Fails with [`LlmError::Io`] when it can't be created or chmodded.
     fn new(label: &str) -> LlmResult<Self> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -206,6 +223,7 @@ impl TempDirGuard {
         Ok(Self(path))
     }
 
+    /// The directory's path.
     fn path(&self) -> &Path {
         &self.0
     }
@@ -281,11 +299,13 @@ fn build_synthetic_gguf(
     buf
 }
 
+/// Appends a GGUF string: little-endian `u64` byte length, then the bytes.
 fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
 }
 
+/// Lowercase hex SHA-256 of `bytes`.
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
@@ -294,10 +314,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     }
     out
 }
-
-// ============================================================================
-// 1. Backend helpers & static Qwen3 /no_think template tests
-// ============================================================================
 
 #[test]
 fn compute_max_tokens_matches_formula_and_checks_overflow() -> LlmResult<()> {
@@ -338,16 +354,17 @@ fn static_qwen3_no_think_template_format_and_redaction() {
     assert!(dbg.contains("[REDACTED]"));
 }
 
-// ============================================================================
-// 2. Prompt Lookup Decoding (PLD) lossless equivalence & >= 2.5x speedup tests
-// ============================================================================
-
 #[test]
 fn pld_bit_exact_equivalence_across_all_edge_cases() -> LlmResult<()> {
+    /// One PLD equivalence scenario.
     struct Case<'a> {
+        /// Label printed on failure.
         name: &'a str,
+        /// Prompt words PLD drafts from.
         haystack: Vec<&'a str>,
+        /// Output the oracle steers towards.
         target: Vec<&'a str>,
+        /// Decode budget.
         max_tokens: usize,
     }
 
@@ -787,15 +804,9 @@ fn pld_draft_lookup_falls_back_from_trigram_to_bigram() {
         find_pld_draft(&haystack, &[99, 30, 40], 3, 2, 12),
         &[50, 60, 70]
     );
-    // Respects draft_k cap.
     assert_eq!(find_pld_draft(&haystack, &[20, 30, 40], 3, 2, 2), &[50, 60]);
-    // Empty draft when fewer than min_ngram generated tokens.
     assert!(find_pld_draft(&haystack, &[30], 3, 2, 12).is_empty());
 }
-
-// ============================================================================
-// 3. DeterministicCleanupBackend & owo-dictation integration tests
-// ============================================================================
 
 #[test]
 fn deterministic_cleanup_handles_fillers_semantic_like_stutters_repairs_itn_and_sentinels() {
@@ -843,7 +854,6 @@ fn deterministic_cleanup_handles_fillers_semantic_like_stutters_repairs_itn_and_
 
 #[test]
 fn deterministic_cleanup_keeps_spoken_number_compounds_whole() {
-    // Issue #127: half of a spoken compound is never rewritten on its own.
     assert_eq!(
         clean_transcript_deterministic("lets meet at four thirty").as_str(),
         "Let's meet at four thirty."
@@ -860,7 +870,6 @@ fn deterministic_cleanup_keeps_spoken_number_compounds_whole() {
         clean_transcript_deterministic("lets meet at three").as_str(),
         "Let's meet at 3."
     );
-    // Issue #127: repeated number words are digits, not stutters.
     assert_eq!(
         clean_transcript_deterministic("due april fifteenth twenty twenty six").as_str(),
         "Due april fifteenth twenty twenty six."
@@ -973,6 +982,7 @@ fn deterministic_backend_honors_kv_prefix_zero_kv_and_ram_state_transitions() ->
     Ok(())
 }
 
+/// A [`RandomSource`] that repeats four fixed bytes, so spotlighting tags are reproducible.
 struct FixedRandom([u8; 4]);
 
 impl RandomSource for FixedRandom {
@@ -1038,7 +1048,6 @@ fn deterministic_cleanup_strips_soft_fillers_collapses_phonetic_stutters_and_app
 -> LlmResult<()> {
     use owo_dictation::{PhoneticCategory, PhoneticEntry, RetrievedCandidate};
 
-    // Soft discourse fillers stripped while preserving semantic "actually" and repair cues.
     assert_eq!(
         clean_transcript_deterministic(
             "so um I think we should like basically ship the uh the fix today you know"
@@ -1063,14 +1072,12 @@ fn deterministic_cleanup_strips_soft_fillers_collapses_phonetic_stutters_and_app
         "I actually liked the dark pill design."
     );
 
-    // Pure-filler utterance yields empty string (never resurrected into "Like.").
     assert_eq!(clean_transcript_deterministic("like").as_str(), "");
     assert_eq!(
         clean_transcript_deterministic("um uh like basically").as_str(),
         ""
     );
 
-    // Adjacent phonetic/homophone stutters collapse cleanly while ordinary distinct words stay intact.
     assert_eq!(
         clean_transcript_deterministic("using WISPR whisper daily").as_str(),
         "Using whisper daily."
@@ -1085,8 +1092,6 @@ fn deterministic_cleanup_strips_soft_fillers_collapses_phonetic_stutters_and_app
         "Put it in an archive and test toast notifications."
     );
 
-    // High-confidence (>= 0.85) PhoneticRAG alias substitution runs through DeterministicCleanupBackend,
-    // while low-confidence (< 0.85) candidates are NOT substituted.
     let phonetic = PhoneticIndex::build(vec![PhoneticEntry {
         canonical: "OwO Speak".to_owned(),
         aliases: vec!["oh woe speak".to_owned()],
@@ -1134,7 +1139,6 @@ fn deterministic_cleanup_strips_soft_fillers_collapses_phonetic_stutters_and_app
     // Slack (`AppProfile::Chat`) strips trailing period on short chat messages.
     assert_eq!(finalized.expose_text(), "Try OwO Speak for dictation");
 
-    // Candidates below 0.85 must NOT substitute deterministically.
     let low_conf_req = CleanupRequest::new("user", "check the kernel logs")
         .with_phonetic_candidates(vec![RetrievedCandidate {
             canonical: "Colonel".to_owned(),
@@ -1148,10 +1152,6 @@ fn deterministic_cleanup_strips_soft_fillers_collapses_phonetic_stutters_and_app
 
     Ok(())
 }
-
-// ============================================================================
-// 4. Safe-Rust GGUF Pre-Validator security tests
-// ============================================================================
 
 #[test]
 fn gguf_validator_bans_all_pickle_extensions_case_insensitively() {
@@ -1294,7 +1294,6 @@ fn gguf_file_validator_enforces_root_jail_symlink_rejection_and_sha256_pin() -> 
         source,
     })?;
 
-    // Valid with matching pin
     let pin = ModelManifestPin {
         expected_bytes: valid_bytes.len() as u64,
         expected_sha256_hex: sha256_hex(&valid_bytes),
@@ -1310,7 +1309,6 @@ fn gguf_file_validator_enforces_root_jail_symlink_rejection_and_sha256_pin() -> 
         Some(pin.expected_sha256_hex.as_str())
     );
 
-    // SHA-256 mismatch
     let bad_hash_pin = ModelManifestPin {
         expected_bytes: valid_bytes.len() as u64,
         expected_sha256_hex: "0".repeat(64),
@@ -1325,7 +1323,6 @@ fn gguf_file_validator_enforces_root_jail_symlink_rejection_and_sha256_pin() -> 
         Err(LlmError::ModelSha256Mismatch { .. })
     ));
 
-    // Byte-size mismatch
     let bad_size_pin = ModelManifestPin {
         expected_bytes: (valid_bytes.len() as u64) + 1,
         expected_sha256_hex: sha256_hex(&valid_bytes),
@@ -1390,21 +1387,21 @@ fn gguf_file_validator_enforces_root_jail_symlink_rejection_and_sha256_pin() -> 
     Ok(())
 }
 
-// ============================================================================
-// 5. 3-State 16 GB Apple Silicon RAM Lifecycle Coordinator tests
-// ============================================================================
-
+/// A manually advanced [`LifecycleClock`] for idle-timeout tests.
 struct MockClock {
+    /// Current time in milliseconds.
     now_ms: AtomicU64,
 }
 
 impl MockClock {
+    /// Starts the clock at `start_ms`.
     fn new(start_ms: u64) -> Self {
         Self {
             now_ms: AtomicU64::new(start_ms),
         }
     }
 
+    /// Moves the clock forward by `delta_ms`.
     fn advance_ms(&self, delta_ms: u64) {
         self.now_ms.fetch_add(delta_ms, Ordering::SeqCst);
     }
@@ -1416,9 +1413,12 @@ impl LifecycleClock for MockClock {
     }
 }
 
+/// A [`MemoryAdviceHook`] that records calls instead of touching memory.
 #[derive(Default)]
 struct MockMemoryAdvice {
+    /// Page-aligned `(addr, len)` ranges that would have been `MADV_DONTNEED`ed.
     madvise_ranges: Mutex<Vec<(usize, usize)>>,
+    /// Metal purgeable states set, in order.
     metal_states: Mutex<Vec<MetalPurgeableState>>,
 }
 
@@ -1448,8 +1448,10 @@ impl MemoryAdviceHook for MockMemoryAdvice {
     }
 }
 
+/// A [`ReloadDispatcher`] that runs each reload inline and counts them.
 #[derive(Default)]
 struct RecordingImmediateDispatcher {
+    /// Reloads dispatched so far.
     dispatches: AtomicUsize,
 }
 
@@ -1465,7 +1467,6 @@ fn madvise_16kb_alignment_math_stays_strictly_interior() {
     let page = APPLE_SILICON_PAGE_SIZE;
     assert_eq!(page, 16_384);
 
-    // Exact page-aligned 2-page region -> unchanged
     assert_eq!(
         align_madvise_range(page * 4, page * 2),
         Some((page * 4, page * 2))
@@ -1477,7 +1478,6 @@ fn madvise_16kb_alignment_math_stays_strictly_interior() {
         Some((page * 5, page))
     );
 
-    // Smaller than a single full interior page -> None
     assert_eq!(align_madvise_range(page * 4 + 1, page), None);
     assert_eq!(align_madvise_range(page * 4, page - 1), None);
     assert_eq!(align_madvise_range(page * 4, 0), None);
@@ -1540,7 +1540,6 @@ fn lifecycle_coordinator_enforces_idle_thresholds_pressure_escalation_and_hotkey
 
     assert_eq!(coordinator.ram_state()?, RamState::Active);
 
-    // 89.999 s idle -> still Active
     clock.advance_ms(DEFAULT_STANDBY_IDLE_MS - 1);
     assert_eq!(coordinator.poll_idle_transitions()?, RamState::Active);
 
@@ -1569,7 +1568,6 @@ fn lifecycle_coordinator_enforces_idle_thresholds_pressure_escalation_and_hotkey
         assert_eq!(states.last().copied(), Some(MetalPurgeableState::Volatile));
     }
 
-    // 299.999 s idle -> still Standby
     clock.advance_ms((DEFAULT_DEEP_SLEEP_IDLE_MS - DEFAULT_STANDBY_IDLE_MS) - 1);
     assert_eq!(coordinator.poll_idle_transitions()?, RamState::Standby);
 
@@ -1583,7 +1581,6 @@ fn lifecycle_coordinator_enforces_idle_thresholds_pressure_escalation_and_hotkey
     assert_eq!(dispatcher.dispatches.load(Ordering::SeqCst), 1);
     assert_eq!(coordinator.ram_state()?, RamState::Active);
 
-    // Repeated hotkey while already Active does not dispatch redundant reload
     assert!(!coordinator.on_hotkey_down()?);
     assert_eq!(dispatcher.dispatches.load(Ordering::SeqCst), 1);
 
@@ -1607,16 +1604,13 @@ fn lifecycle_coordinator_enforces_idle_thresholds_pressure_escalation_and_hotkey
         coordinator.handle_memory_pressure(MemoryPressureLevel::Critical)?,
         RamState::DeepSleep
     );
-    // Normal does not spuriously wake DeepSleep without user hotkey
     assert_eq!(
         coordinator.handle_memory_pressure(MemoryPressureLevel::Normal)?,
         RamState::DeepSleep
     );
-    // Hotkey wakes from Critical DeepSleep cleanly
     assert!(coordinator.on_hotkey_down()?);
     assert_eq!(coordinator.ram_state()?, RamState::Active);
 
-    // Live macOS DISPATCH_SOURCE_TYPE_MEMORYPRESSURE monitor creates & drops cleanly without leaks
     let monitor = MemoryPressureMonitor::start(|_level| {})?;
     drop(monitor);
     let attached = coordinator.attach_macos_pressure_monitor()?;
@@ -1631,7 +1625,6 @@ fn deterministic_command_mode_transforms_bullets_numbered_snake_camel_and_code_b
     use owo_dictation::ProfileSignals;
     use owo_llm::apply_deterministic_command_transform;
 
-    // 1. Direct deterministic command transform coverage.
     assert_eq!(
         apply_deterministic_command_transform(
             "Pin versions, run clippy, and verify zero network crates.",
@@ -1669,8 +1662,6 @@ fn deterministic_command_mode_transforms_bullets_numbered_snake_camel_and_code_b
         Some("```rust\ncargo test --workspace\n```")
     );
 
-    // 2. End-to-end Command Mode via DictationPipeline (including AgentPrompt inside terminal!)
-    //    + DeterministicCleanupBackend + 7-layer guard acceptance.
     let pipeline = DictationPipeline::with_seams(
         SnippetEngine::compile(Vec::new())?,
         PhoneticIndex::build(Vec::new())?,
