@@ -15,9 +15,30 @@ use crate::config::TARGET_SAMPLE_RATE_HZ;
 pub const HUD_BAND_COUNT: usize = 8;
 
 /// Center frequencies (Hz) of the 8 logarithmically spaced voice visualizer bands at 16 kHz.
+///
+/// Band 0 sits at 110 Hz because each Goertzel bin over a 256-sample frame is only ~62.5 Hz wide:
+/// a higher first band misses the 85..170 Hz fundamentals of low voices entirely.
 const HUD_BAND_FREQS_HZ: [f32; HUD_BAND_COUNT] = [
-    160.0, 280.0, 480.0, 820.0, 1_400.0, 2_300.0, 3_700.0, 5_600.0,
+    110.0, 190.0, 320.0, 560.0, 1_000.0, 1_700.0, 2_900.0, 4_800.0,
 ];
+
+/// Absolute noise gate (dBFS): broadband levels below this read as silence so the pill stays calm.
+const METER_NOISE_GATE_DBFS: f32 = -58.0;
+
+/// Dynamic range (dB) under the adaptive reference that maps onto `0.0..=1.0` loudness.
+const METER_DISPLAY_RANGE_DB: f32 = 30.0;
+
+/// Most AGC gain: a voice at or above this level always reaches full scale.
+const AGC_REFERENCE_MIN_DBFS: f32 = -36.0;
+
+/// Least AGC gain: the reference never climbs past this, however loud the input.
+const AGC_REFERENCE_MAX_DBFS: f32 = -6.0;
+
+/// AGC release rate: after a loud burst the reference falls this many dB per second of audio.
+const AGC_RELEASE_DB_PER_SEC: f32 = 12.0;
+
+/// Share of the loudness every band gets regardless of spectral shape, so all bars move with speech.
+const BAND_LOUDNESS_BED: f32 = 0.25;
 
 /// Fast attack smoothing factor so pill bars react instantaneously (< 1 display frame) to plosives.
 const METER_ATTACK_ALPHA: f32 = 0.65;
@@ -78,20 +99,23 @@ pub fn peak_magnitude_vdsp(samples: &[f32]) -> f32 {
 pub struct MeterFrame {
     /// Monotonic Mach `mHostTime` associated with this meter frame.
     pub host_time: u64,
-    /// Smoothed RMS amplitude in `0.0..=1.0`.
+    /// Smoothed AGC-normalized loudness in `0.0..=1.0` (`0.0` = gated silence, `1.0` = at the
+    /// adaptive reference), so quiet and loud voices both drive the pill near full scale.
     pub rms: f32,
     /// Instantaneous peak absolute amplitude in `0.0..=1.0`.
     pub peak: f32,
-    /// Smoothed 8-band energy levels in `0.0..=1.0` spanning 160 Hz .. 5.6 kHz.
+    /// Smoothed 8-band levels in `0.0..=1.0` spanning 110 Hz .. 4.8 kHz: the loudness scaled by
+    /// each band's share of the loudest band.
     pub bands: [f32; HUD_BAND_COUNT],
     /// Latest VAD speech flag synchronized with this audio window.
     pub is_speech: bool,
 }
 
-/// Zero-allocation stateful HUD meter analyzer computing smoothed RMS, peak, and 8-band levels.
+/// Zero-allocation stateful HUD meter analyzer computing smoothed AGC loudness, peak, and 8-band levels.
 #[derive(Debug, Clone)]
 pub struct MeterAnalyzer {
     band_coeffs: [f32; HUD_BAND_COUNT],
+    agc_reference_dbfs: f32,
     smoothed_rms: f32,
     smoothed_bands: [f32; HUD_BAND_COUNT],
 }
@@ -106,38 +130,42 @@ impl MeterAnalyzer {
         }
         Self {
             band_coeffs,
+            agc_reference_dbfs: AGC_REFERENCE_MIN_DBFS,
             smoothed_rms: 0.0,
             smoothed_bands: [0.0; HUD_BAND_COUNT],
         }
     }
 
     /// Analyzes a 16 kHz mono frame using `vDSP_rmsqv` + `vDSP_maxmgv` + 8-band Goertzel envelopes.
+    ///
+    /// Broadband RMS sets the loudness through the AGC, so no frequency range is weighted down;
+    /// the Goertzel bands only shape how that loudness spreads across the bars.
     pub fn analyze(&mut self, samples: &[f32], host_time: u64, is_speech: bool) -> MeterFrame {
-        let raw_rms = clamp_unit(rms_vdsp(samples));
+        let level_dbfs = amplitude_to_dbfs(rms_vdsp(samples));
         let peak = clamp_unit(peak_magnitude_vdsp(samples));
 
-        self.smoothed_rms = smooth_envelope(self.smoothed_rms, raw_rms);
+        let elapsed_sec = samples.len() as f32 / TARGET_SAMPLE_RATE_HZ as f32;
+        self.agc_reference_dbfs =
+            agc_reference_step(self.agc_reference_dbfs, level_dbfs, elapsed_sec);
+        let loudness = level_to_amplitude(level_dbfs, self.agc_reference_dbfs);
 
-        if !samples.is_empty() {
-            let norm = samples.len() as f32;
-            for (idx, &coeff) in self.band_coeffs.iter().enumerate() {
-                let mut s1 = 0.0_f32;
-                let mut s2 = 0.0_f32;
-                for &sample in samples {
-                    let s0 = sample + coeff * s1 - s2;
-                    s2 = s1;
-                    s1 = s0;
-                }
-                let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
-                // Convert Goertzel magnitude to perceptual 0..=1 bar height (soft-compressed).
-                let mag = clamp_unit(power.sqrt() * 2.0 / norm);
-                let boosted = clamp_unit((mag * 3.0).sqrt());
-                self.smoothed_bands[idx] = smooth_envelope(self.smoothed_bands[idx], boosted);
-            }
+        self.smoothed_rms = smooth_envelope(self.smoothed_rms, loudness);
+
+        let mags: [f32; HUD_BAND_COUNT] = if samples.is_empty() {
+            [0.0; HUD_BAND_COUNT]
         } else {
-            for band in &mut self.smoothed_bands {
-                *band = smooth_envelope(*band, 0.0);
-            }
+            self.band_coeffs
+                .map(|coeff| goertzel_magnitude(samples, coeff))
+        };
+        let loudest = mags.iter().fold(0.0_f32, |acc, &m| acc.max(m));
+        for (band, &mag) in self.smoothed_bands.iter_mut().zip(mags.iter()) {
+            let shape = if loudest > 0.0 {
+                (mag / loudest).sqrt()
+            } else {
+                0.0
+            };
+            let target = loudness * (BAND_LOUDNESS_BED + (1.0 - BAND_LOUDNESS_BED) * shape);
+            *band = smooth_envelope(*band, target);
         }
 
         MeterFrame {
@@ -149,8 +177,9 @@ impl MeterAnalyzer {
         }
     }
 
-    /// Resets smoothed meter envelopes back to zero.
+    /// Resets smoothed meter envelopes back to zero and the AGC back to full sensitivity.
     pub fn reset(&mut self) {
+        self.agc_reference_dbfs = AGC_REFERENCE_MIN_DBFS;
         self.smoothed_rms = 0.0;
         self.smoothed_bands = [0.0; HUD_BAND_COUNT];
     }
@@ -160,6 +189,46 @@ impl Default for MeterAnalyzer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Linear RMS amplitude to dBFS; zero and non-finite input map to `-inf` (below any gate).
+#[inline]
+fn amplitude_to_dbfs(amplitude: f32) -> f32 {
+    if amplitude.is_finite() && amplitude > 0.0 {
+        20.0 * amplitude.log10()
+    } else {
+        f32::NEG_INFINITY
+    }
+}
+
+/// One AGC step: the reference jumps straight up to louder input (fast attack) and otherwise
+/// falls at [`AGC_RELEASE_DB_PER_SEC`] (slow release), clamped to the allowed gain range.
+#[inline]
+fn agc_reference_step(reference_dbfs: f32, level_dbfs: f32, elapsed_sec: f32) -> f32 {
+    let released = reference_dbfs - AGC_RELEASE_DB_PER_SEC * elapsed_sec;
+    released
+        .max(level_dbfs)
+        .clamp(AGC_REFERENCE_MIN_DBFS, AGC_REFERENCE_MAX_DBFS)
+}
+
+/// Maps a broadband level linearly in dB onto `0.0..=1.0` between the noise floor and the AGC
+/// reference. The floor never drops under [`METER_NOISE_GATE_DBFS`], so silence reads exactly `0.0`.
+#[inline]
+fn level_to_amplitude(level_dbfs: f32, reference_dbfs: f32) -> f32 {
+    let floor_dbfs = (reference_dbfs - METER_DISPLAY_RANGE_DB).max(METER_NOISE_GATE_DBFS);
+    clamp_unit((level_dbfs - floor_dbfs) / (reference_dbfs - floor_dbfs))
+}
+
+/// Goertzel magnitude of `samples` at the bin whose `2 cos(w)` coefficient is `coeff`.
+#[inline]
+fn goertzel_magnitude(samples: &[f32], coeff: f32) -> f32 {
+    let (s1, s2) = samples
+        .iter()
+        .fold((0.0_f32, 0.0_f32), |(s1, s2), &sample| {
+            (sample + coeff * s1 - s2, s1)
+        });
+    let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+    power.sqrt() * 2.0 / samples.len() as f32
 }
 
 #[inline]
@@ -349,24 +418,132 @@ mod tests {
         assert_eq!(rx.pop().map(|f| f.host_time), Some(2_000));
     }
 
+    /// Harmonic-rich voiced signal: fundamental `f0_hz` plus 7 harmonics rolling off at 1/k,
+    /// scaled so the whole frame hits `target_rms` (a stand-in for a low, chesty voice).
+    fn voiced_frame(f0_hz: f32, target_rms: f32, frame_idx: usize) -> Vec<f32> {
+        let raw: Vec<f32> = (0..256)
+            .map(|i| {
+                let t = (frame_idx * 256 + i) as f32 / 16_000.0;
+                (1..=8)
+                    .map(|k| (2.0 * std::f32::consts::PI * f0_hz * k as f32 * t).sin() / k as f32)
+                    .sum()
+            })
+            .collect();
+        let gain = target_rms / rms_safe(&raw);
+        raw.iter().map(|s| s * gain).collect()
+    }
+
+    fn run_frames(analyzer: &mut MeterAnalyzer, f0_hz: f32, rms: f32, frames: usize) -> MeterFrame {
+        let mut last = analyzer.analyze(&[], 0, false);
+        for idx in 0..frames {
+            last = analyzer.analyze(&voiced_frame(f0_hz, rms, idx), idx as u64, true);
+        }
+        last
+    }
+
+    fn max_band(frame: &MeterFrame) -> f32 {
+        frame.bands.iter().fold(0.0_f32, |acc, &b| acc.max(b))
+    }
+
+    #[test]
+    fn quiet_low_pitched_voice_drives_near_full_scale_motion() {
+        // ~-44 dBFS, 100 Hz fundamental: a quiet, low voice a laptop mic actually hears.
+        let mut analyzer = MeterAnalyzer::new();
+        let frame = run_frames(&mut analyzer, 100.0, 0.006, 20);
+        assert!(
+            frame.rms > 0.5,
+            "quiet low voice level too flat: {}",
+            frame.rms
+        );
+        assert!(
+            max_band(&frame) > 0.5,
+            "quiet low voice bars too flat: {:?}",
+            frame.bands
+        );
+    }
+
+    #[test]
+    fn low_fundamental_lights_the_lowest_band() {
+        let mut analyzer = MeterAnalyzer::new();
+        let tone: Vec<f32> = (0..256)
+            .map(|i| 0.02 * (2.0 * std::f32::consts::PI * 100.0 * (i as f32) / 16_000.0).sin())
+            .collect();
+        let mut frame = analyzer.analyze(&tone, 0, true);
+        for step in 1..10 {
+            frame = analyzer.analyze(&tone, step, true);
+        }
+        assert!(
+            frame.bands[0] > 0.5,
+            "100 Hz fundamental missed by band 0: {:?}",
+            frame.bands
+        );
+        assert!(frame.bands[0] >= max_band(&frame) * 0.99);
+    }
+
+    #[test]
+    fn loud_voice_stays_in_range_and_agc_recovers_for_a_later_quiet_voice() {
+        let mut analyzer = MeterAnalyzer::new();
+        let loud = run_frames(&mut analyzer, 100.0, 0.3, 20);
+        assert!(
+            loud.rms > 0.9 && loud.rms <= 1.0,
+            "loud voice level: {}",
+            loud.rms
+        );
+
+        // Right after a loud burst the reference is high, so a quiet voice reads small...
+        let just_after = run_frames(&mut analyzer, 100.0, 0.006, 3);
+        // ...and the slow release brings it back near full scale within ~3 s (190 x 16 ms).
+        let recovered = run_frames(&mut analyzer, 100.0, 0.006, 190);
+        assert!(
+            just_after.rms < 0.4,
+            "AGC attack too slow to hold loud ref: {}",
+            just_after.rms
+        );
+        assert!(
+            recovered.rms > 0.5,
+            "AGC release never recovered: {}",
+            recovered.rms
+        );
+    }
+
+    #[test]
+    fn silence_and_room_noise_stay_calm() {
+        let mut analyzer = MeterAnalyzer::new();
+        let mut seed = 0x0BAD_F00D_u64;
+        for step in 0..200 {
+            // ~-66 dBFS broadband noise floor (quiet room through a laptop mic).
+            let noise: Vec<f32> = (0..256).map(|_| 0.0009 * xorshift64(&mut seed)).collect();
+            let frame = analyzer.analyze(&noise, step, false);
+            assert!(frame.rms < 0.02, "noise jitter on level: {}", frame.rms);
+            assert!(
+                max_band(&frame) < 0.02,
+                "noise jitter on bars: {:?}",
+                frame.bands
+            );
+        }
+        let silent = analyzer.analyze(&[0.0_f32; 256], 999, false);
+        assert_eq!(silent.rms, 0.0);
+        assert_eq!(max_band(&silent), 0.0);
+    }
+
     #[test]
     fn meter_analyzer_separates_low_and_high_frequency_bands_and_decays_on_silence() {
         let mut analyzer = MeterAnalyzer::new();
         let low_tone: Vec<f32> = (0..256)
-            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 280.0 * (i as f32) / 16_000.0).sin())
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 190.0 * (i as f32) / 16_000.0).sin())
             .collect();
         let f_low = analyzer.analyze(&low_tone, 1, true);
         assert!(f_low.rms > 0.15);
         assert!(f_low.peak > 0.45);
-        // Band 1 (280 Hz) must dominate band 7 (5600 Hz).
+        // Band 1 (190 Hz) must dominate band 7 (4800 Hz).
         assert!(f_low.bands[1] > f_low.bands[7] * 3.0);
 
         analyzer.reset();
         let high_tone: Vec<f32> = (0..256)
-            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 3_700.0 * (i as f32) / 16_000.0).sin())
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 2_900.0 * (i as f32) / 16_000.0).sin())
             .collect();
         let f_high = analyzer.analyze(&high_tone, 2, true);
-        // Band 6 (3700 Hz) must dominate band 0 (160 Hz).
+        // Band 6 (2900 Hz) must dominate band 0 (110 Hz).
         assert!(f_high.bands[6] > f_high.bands[0] * 3.0);
 
         let silent = [0.0_f32; 256];
