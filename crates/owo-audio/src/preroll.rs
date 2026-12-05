@@ -519,6 +519,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn push_with_wraps_the_ring_in_order_and_counts_overflow() {
+        let (mut tx, mut rx) = AudioTransferRing::channel(16);
+        assert_eq!(tx.push_with(12, 1_000, |_| 9.0), 12);
+        let mut drained = [0.0_f32; 8];
+        assert_eq!(rx.pop_chunk(&mut drained).0, 8);
+
+        assert_eq!(tx.push_with(14, 2_000, |i| i as f32), 12);
+        assert_eq!(tx.stats().dropped_samples(), 2);
+
+        let mut out = [0.0_f32; 16];
+        let (read, anchor) = rx.pop_chunk(&mut out);
+        assert_eq!(read, 16);
+        let wrapped: Vec<f32> = (0..12).map(|i| i as f32).collect();
+        assert_eq!(&out[..4], &[9.0; 4]);
+        assert_eq!(&out[4..16], wrapped.as_slice());
+        assert_eq!(
+            anchor,
+            Some(HostTimeAnchor {
+                sample_index: 12,
+                host_time: 2_000,
+            })
+        );
+    }
+
+    #[test]
     fn transfer_ring_preserves_samples_anchors_and_tracks_overruns_lock_free() {
         let (mut tx, mut rx) = AudioTransferRing::channel(16);
         let stats = tx.stats();
