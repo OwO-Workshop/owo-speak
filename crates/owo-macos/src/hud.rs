@@ -269,6 +269,8 @@ pub enum HudAction {
     Cancel,
     /// Right Warm Ink `✓` button clicked — commit active dictation immediately.
     Commit,
+    /// Resting pill capsule clicked — start hands-free dictation without stealing focus.
+    StartDictation,
 }
 
 /// Events fed into the pure [`HudStateMachine`].
@@ -564,6 +566,12 @@ impl HudStateMachine {
                     ) {
                         action = Some(HudAction::Commit);
                         self.enter(HudState::Processing, timestamp_ns, None);
+                    }
+                }
+                HudAction::StartDictation => {
+                    if self.state == HudState::Resting {
+                        action = Some(HudAction::StartDictation);
+                        self.enter(HudState::Listening, timestamp_ns, None);
                     }
                 }
             },
@@ -1301,7 +1309,7 @@ impl OwOPillPanel {
     }
 }
 
-/// Callback type invoked when the user clicks the pill's left `×` cancel or right `✓` commit button.
+/// Callback type invoked when the user clicks the resting pill or active `×`/`✓` buttons.
 pub type PillActionCallback = Arc<dyn Fn(HudAction) + Send + Sync + 'static>;
 
 struct PillButtonTargetIvars {
@@ -1327,6 +1335,13 @@ define_class!(
         fn on_commit_clicked(&self, _sender: Option<&AnyObject>) {
             if let Some(cb) = self.ivars().callback.borrow().as_ref() {
                 cb(HudAction::Commit);
+            }
+        }
+
+        #[unsafe(method(onRestingPillClicked:))]
+        fn on_resting_pill_clicked(&self, _sender: Option<&AnyObject>) {
+            if let Some(cb) = self.ivars().callback.borrow().as_ref() {
+                cb(HudAction::StartDictation);
             }
         }
     }
@@ -1360,6 +1375,7 @@ pub struct OwOPillWindow {
     cancel_btn: Retained<NSButton>,
     waveform_host_view: Retained<NSView>,
     commit_btn: Retained<NSButton>,
+    resting_btn: Retained<NSButton>,
     _button_target: Retained<OwOPillButtonTarget>,
     layout: PillLayout,
     config: HudConfig,
@@ -1447,10 +1463,20 @@ impl OwOPillWindow {
         );
         content_root.addSubview(&commit_btn);
 
-        let hide_controls = initial_state == HudState::Resting;
-        cancel_btn.setHidden(hide_controls);
-        commit_btn.setHidden(hide_controls);
-        waveform_host_view.setHidden(hide_controls);
+        let resting_btn = build_resting_pill_button(
+            initial_local,
+            &button_target,
+            sel!(onRestingPillClicked:),
+            mtm,
+        );
+        content_root.addSubview(&resting_btn);
+
+        let is_resting = initial_state == HudState::Resting;
+        cancel_btn.setHidden(is_resting);
+        commit_btn.setHidden(is_resting);
+        waveform_host_view.setHidden(is_resting);
+        resting_btn.setHidden(!is_resting);
+        panel.setIgnoresMouseEvents(!initial_state.is_visible());
 
         let (backdrop_kind, backdrop) = match detect_preferred_backdrop() {
             BackdropKind::LiquidGlass => {
@@ -1518,6 +1544,7 @@ impl OwOPillWindow {
             cancel_btn,
             waveform_host_view,
             commit_btn,
+            resting_btn,
             _button_target: button_target,
             layout,
             config,
@@ -1588,11 +1615,14 @@ impl OwOPillWindow {
         let theme = self.palette.borrow().hud_theme_for_state(state);
         self.apply_backdrop_colors(&theme);
 
+        self.panel.setIgnoresMouseEvents(!state.is_visible());
+
         if state.is_visible() {
-            let hide_controls = state == HudState::Resting;
-            self.cancel_btn.setHidden(hide_controls);
-            self.commit_btn.setHidden(hide_controls);
-            self.waveform_host_view.setHidden(hide_controls);
+            let is_resting = state == HudState::Resting;
+            self.cancel_btn.setHidden(is_resting);
+            self.commit_btn.setHidden(is_resting);
+            self.waveform_host_view.setHidden(is_resting);
+            self.resting_btn.setHidden(!is_resting);
 
             if let Ok(target_frame) =
                 anchor_pill_frame_for_state(self.config, self.last_screen.get(), state)
@@ -1655,6 +1685,7 @@ impl OwOPillWindow {
         if size_changed {
             self.root_container.setFrame(local);
             self.content_root.setFrame(local);
+            self.resting_btn.setFrame(local);
             match &self.backdrop {
                 NativeBackdrop::LiquidGlass(glass) => {
                     glass.setFrame(local);
@@ -1735,6 +1766,27 @@ fn build_circular_pill_button(
     button.setTitle(&NSString::from_str(""));
     button.setWantsLayer(true);
     style_circular_pill_button(&button, frame.size, fill, glyph_color, glyph);
+
+    // SAFETY: `target` outlives the button inside `OwOPillWindow` and implements `action`.
+    unsafe {
+        let control: &NSControl = &button;
+        control.setTarget(Some(target));
+        control.setAction(Some(action));
+    }
+
+    button
+}
+
+fn build_resting_pill_button(
+    frame: Rect,
+    target: &OwOPillButtonTarget,
+    action: objc2::runtime::Sel,
+    mtm: MainThreadMarker,
+) -> Retained<NSButton> {
+    let button = NSButton::initWithFrame(NSButton::alloc(mtm), frame.to_ns_rect());
+    button.setBordered(false);
+    button.setTransparent(true);
+    button.setTitle(&NSString::from_str(""));
 
     // SAFETY: `target` outlives the button inside `OwOPillWindow` and implements `action`.
     unsafe {
@@ -2190,6 +2242,84 @@ mod tests {
         assert!(code_only.contains("setContentView"));
         assert!(code_only.contains("setHasShadow(false)"));
         assert!(code_only.contains("setMaskImage"));
+        assert!(code_only.contains("setIgnoresMouseEvents(!state.is_visible())"));
+        assert!(code_only.contains("onRestingPillClicked:"));
+    }
+
+    #[test]
+    fn resting_pill_click_starts_dictation_and_ignores_non_resting_states()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut ctrl =
+            HudDisplayLinkController::new(HudConfig::default(), MockDisplayLink::default())?;
+        assert_eq!(ctrl.state(), HudState::Resting);
+        assert!(ctrl.backend().is_paused());
+
+        let started = ctrl.handle_event(HudEvent::ButtonClicked {
+            action: HudAction::StartDictation,
+            timestamp_ns: 1_000_000,
+        });
+        assert_eq!(started.previous, HudState::Resting);
+        assert_eq!(started.current, HudState::Listening);
+        assert_eq!(started.action, Some(HudAction::StartDictation));
+        assert!(!started.display_link_paused);
+        assert!(!ctrl.backend().is_paused());
+
+        let states: [(HudEvent, HudState); 8] = [
+            (
+                HudEvent::StartListening {
+                    timestamp_ns: 2_000_000,
+                },
+                HudState::Listening,
+            ),
+            (
+                HudEvent::StartCommandListening {
+                    timestamp_ns: 3_000_000,
+                },
+                HudState::CommandListening,
+            ),
+            (
+                HudEvent::StartProcessing {
+                    timestamp_ns: 4_000_000,
+                },
+                HudState::Processing,
+            ),
+            (
+                HudEvent::StartMeeting {
+                    timestamp_ns: 5_000_000,
+                },
+                HudState::MeetingRecording,
+            ),
+            (
+                HudEvent::CommitSuccess {
+                    timestamp_ns: 6_000_000,
+                },
+                HudState::Committed,
+            ),
+            (
+                HudEvent::ShowError {
+                    timestamp_ns: 7_000_000,
+                },
+                HudState::Error,
+            ),
+            (
+                HudEvent::EnterSleep {
+                    timestamp_ns: 8_000_000,
+                },
+                HudState::Sleeping,
+            ),
+            (HudEvent::Hide, HudState::Hidden),
+        ];
+        for (enter_ev, expected_state) in states {
+            ctrl.handle_event(enter_ev);
+            assert_eq!(ctrl.state(), expected_state);
+            let noop = ctrl.handle_event(HudEvent::ButtonClicked {
+                action: HudAction::StartDictation,
+                timestamp_ns: 9_000_000,
+            });
+            assert_eq!(noop.action, None);
+            assert_eq!(noop.current, expected_state);
+        }
+        Ok(())
     }
 
     #[test]

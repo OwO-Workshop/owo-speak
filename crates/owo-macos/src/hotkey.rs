@@ -330,6 +330,17 @@ impl HotkeyStateMachine {
         self.state
     }
 
+    /// Enters [`HotkeyState::HandsFreeActive`] from an external trigger (such as clicking the
+    /// resting OwO Pill), so `Escape` cancels and a trigger tap commits hands-free dictation.
+    pub fn enter_hands_free(&mut self) {
+        self.state = HotkeyState::HandsFreeActive;
+        self.press_started_ns = None;
+        self.last_short_tap_release_ns = None;
+        self.second_tap_candidate = false;
+        self.hands_free_stop_pressed = false;
+        self.cmd_o_held = false;
+    }
+
     /// Advances the state machine by one [`RawTapEvent`] and returns emitted actions.
     pub fn handle_event(&mut self, event: RawTapEvent) -> Vec<HotkeyAction> {
         match event {
