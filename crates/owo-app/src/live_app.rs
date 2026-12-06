@@ -17,7 +17,7 @@ use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -757,14 +757,20 @@ impl LiveDesktopCoordinator {
     }
 
     /// Feeds one raw `CGEventTap` event through [`HotkeyStateMachine`] and maps actions to commands.
+    ///
+    /// `Esc` also cancels an active dictation session (e.g. during in-flight transcription or
+    /// cleanup) after [`HotkeyStateMachine`] has already returned to `Idle`.
     pub fn on_tap_event(&mut self, event: RawTapEvent) -> Vec<DesktopCommand> {
-        let immediate_cancel = matches!(
-            event,
+        let escape_timestamp_ns = match event {
             RawTapEvent::KeyDown {
+                timestamp_ns,
                 keycode: KVK_ESCAPE,
                 ..
-            } | RawTapEvent::OtherKeyPressed { .. }
-        );
+            } => Some(timestamp_ns),
+            _ => None,
+        };
+        let immediate_cancel =
+            escape_timestamp_ns.is_some() || matches!(event, RawTapEvent::OtherKeyPressed { .. });
         let actions = self.hotkey_sm.handle_event(event);
         let mut out = Vec::new();
         for action in actions {
@@ -784,6 +790,11 @@ impl LiveDesktopCoordinator {
                 }
                 HotkeyAction::EnterHandsFree { .. } | HotkeyAction::TapReenabled { .. } => {}
             }
+        }
+        if let Some(timestamp_ns) = escape_timestamp_ns
+            && self.active_dictation_id.is_some()
+        {
+            self.cancel_dictation_transition(timestamp_ns, false, &mut out);
         }
         out
     }
@@ -2109,12 +2120,62 @@ impl MicAudioSource for LiveAuhalMicSource {
 type LiveMeetingSession =
     MeetingSession<LiveAuhalMicSource, CoreAudioProcessTap, LiveAsrBox, KeychainKeyProvider>;
 
+/// Lock-free cancellation watermark shared between the UI thread and the live pipeline worker.
+///
+/// Tracks the highest cancelled `session_id` via `fetch_max` so cancelling a newer session cannot
+/// erase an earlier in-flight session's cancellation while it is still finishing.
+#[derive(Clone, Default)]
+struct SessionCancelToken {
+    /// Highest cancelled dictation `session_id` (`0` means none cancelled yet).
+    cancelled_through: Arc<AtomicU64>,
+}
+
+impl SessionCancelToken {
+    /// Creates a fresh cancellation token with no cancelled sessions.
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks `session_id` (and any earlier session) as cancelled immediately across threads.
+    fn cancel(&self, session_id: u64) {
+        self.cancelled_through
+            .fetch_max(session_id, Ordering::AcqRel);
+    }
+
+    /// Returns `true` if `session_id` has been cancelled.
+    fn is_cancelled(&self, session_id: u64) -> bool {
+        session_id > 0 && self.cancelled_through.load(Ordering::Acquire) >= session_id
+    }
+}
+
+/// Builds the worker abort event emitted when the user cancels an in-flight dictation.
+fn cancelled_dictation_event(session_id: u64) -> WorkerEvent {
+    WorkerEvent::DictationAborted {
+        session_id,
+        reason: "cancelled by user".to_owned(),
+    }
+}
+
+/// Runs `op` only while `session_id` has not been cancelled; otherwise returns `Err(DictationAborted)`.
+fn run_if_not_cancelled<T>(
+    session_id: u64,
+    cancel_token: &SessionCancelToken,
+    op: impl FnOnce() -> T,
+) -> Result<T, WorkerEvent> {
+    if cancel_token.is_cancelled(session_id) {
+        return Err(cancelled_dictation_event(session_id));
+    }
+    Ok(op())
+}
+
 /// Handle to the live-pipeline worker thread: commands go in, events come out.
 struct LivePipelineWorker {
     /// Command channel into the worker.
     cmd_tx: mpsc::Sender<WorkerCommand>,
     /// Event channel out of the worker, polled from the UI tick.
     event_rx: mpsc::Receiver<WorkerEvent>,
+    /// Shared cancellation token read by in-flight `finish_live_dictation` before side effects.
+    cancel_token: SessionCancelToken,
     /// Worker thread handle; `None` after shutdown.
     join: Option<JoinHandle<()>>,
 }
@@ -2124,11 +2185,19 @@ impl LivePipelineWorker {
     fn spawn(paths: AppPaths, shared_meter: Arc<SharedMeterBuffer>) -> AppResult<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
+        let cancel_token = SessionCancelToken::new();
+        let worker_cancel_token = cancel_token.clone();
 
         let join = thread::Builder::new()
             .name("owo-ui-live-pipeline".to_owned())
             .spawn(move || {
-                run_pipeline_worker_loop(paths, shared_meter, cmd_rx, event_tx);
+                run_pipeline_worker_loop(
+                    paths,
+                    shared_meter,
+                    cmd_rx,
+                    event_tx,
+                    worker_cancel_token,
+                );
             })
             .map_err(|source| AppError::Io {
                 context: "spawn owo-ui live pipeline worker",
@@ -2138,12 +2207,16 @@ impl LivePipelineWorker {
         Ok(Self {
             cmd_tx,
             event_rx,
+            cancel_token,
             join: Some(join),
         })
     }
 
     /// Queues `cmd`; a stopped worker drops it and that is logged.
     fn send(&self, cmd: WorkerCommand) {
+        if let WorkerCommand::CancelDictation { session_id } = cmd {
+            self.cancel_token.cancel(session_id);
+        }
         if self.cmd_tx.send(cmd).is_err() {
             eprintln!("owo-ui: live pipeline worker is not running, command dropped");
         }
@@ -2944,6 +3017,7 @@ fn run_pipeline_worker_loop(
     shared_meter: Arc<SharedMeterBuffer>,
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     event_tx: mpsc::Sender<WorkerEvent>,
+    cancel_token: SessionCancelToken,
 ) {
     let context_worker =
         ContextExtractor::new(RealContextBackend, ContextExtractorConfig::default())
@@ -3109,24 +3183,31 @@ fn run_pipeline_worker_loop(
                         .is_some_and(|r| r.session_id == session_id)
                         && let Some(run) = active_dictation.take()
                     {
-                        if worker_state.refresh_if_changed(&paths) {
-                            send_while_running(
+                        if cancel_token.is_cancelled(session_id) {
+                            worker_state.recycle_dictation_run(run);
+                            shared_meter.clear();
+                            send_while_running(&event_tx, cancelled_dictation_event(session_id));
+                        } else {
+                            if worker_state.refresh_if_changed(&paths) {
+                                send_while_running(
+                                    &event_tx,
+                                    WorkerEvent::BackendsUpdated {
+                                        status: worker_state.backend_status.clone(),
+                                    },
+                                );
+                            }
+                            worker_state.record_activity();
+                            let outcome = finish_live_dictation(
+                                run,
+                                &mut worker_state,
+                                &paths,
+                                &shared_meter,
+                                &feedback_worker,
                                 &event_tx,
-                                WorkerEvent::BackendsUpdated {
-                                    status: worker_state.backend_status.clone(),
-                                },
+                                &cancel_token,
                             );
+                            send_while_running(&event_tx, outcome);
                         }
-                        worker_state.record_activity();
-                        let outcome = finish_live_dictation(
-                            run,
-                            &mut worker_state,
-                            &paths,
-                            &shared_meter,
-                            &feedback_worker,
-                            &event_tx,
-                        );
-                        send_while_running(&event_tx, outcome);
                     }
                 }
                 WorkerCommand::CancelDictation { session_id } => {
@@ -3609,6 +3690,7 @@ fn finish_live_dictation(
     shared_meter: &SharedMeterBuffer,
     feedback_worker: &FeedbackRecorderWorker,
     event_tx: &mpsc::Sender<WorkerEvent>,
+    cancel_token: &SessionCancelToken,
 ) -> WorkerEvent {
     let session_id = run.session_id;
     let s1_audio_ms = u64::try_from(run.started_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -3625,12 +3707,19 @@ fn finish_live_dictation(
             }
         },
         |step| {
+            if cancel_token.is_cancelled(session_id) {
+                return false;
+            }
             let _ = shared_meter.publish_latest_from_consumer(&mut run.audio.meter_consumer);
             thread::sleep(step);
-            true
+            !cancel_token.is_cancelled(session_id)
         },
     );
     shared_meter.clear();
+    if cancel_token.is_cancelled(session_id) {
+        worker_state.recycle_dictation_run(run);
+        return cancelled_dictation_event(session_id);
+    }
     let mic_dropped = mic_drops_since(
         &run.mic_stats_at_start,
         run.mic_dropped_at_start,
@@ -3672,6 +3761,10 @@ fn finish_live_dictation(
         }
     };
     let s2_asr_ms = u64::try_from(s2_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    if cancel_token.is_cancelled(session_id) {
+        return cancelled_dictation_event(session_id);
+    }
 
     let raw_text = transcript.full_text().expose().trim().to_owned();
     if raw_text.is_empty() {
@@ -3725,7 +3818,7 @@ fn finish_live_dictation(
         worker_state.engine = engine;
         worker_state.backend_status = backend_status;
     }
-    let Some(engine) = worker_state.engine.as_mut() else {
+    if worker_state.engine.is_none() {
         let reason = worker_state
             .backend_status
             .cleanup_fallback_reason
@@ -3735,7 +3828,7 @@ fn finish_live_dictation(
                 "encrypted transcript store or dictation pipeline unavailable".to_owned()
             });
         return WorkerEvent::DictationFailed { session_id, reason };
-    };
+    }
 
     let record_id = format!("dict-{}", run.started_unix_ms);
 
@@ -3763,6 +3856,10 @@ fn finish_live_dictation(
         undo_before_reinject = Some(last);
     }
 
+    if cancel_token.is_cancelled(session_id) {
+        return cancelled_dictation_event(session_id);
+    }
+
     let s3_started = Instant::now();
     let (
         final_text,
@@ -3784,7 +3881,7 @@ fn finish_live_dictation(
             .clause_formatter
             .finalize_tail(&effective_raw_text, |tail| {
                 format_clause_with_engine(
-                    Some(engine),
+                    worker_state.engine.as_mut(),
                     session_id,
                     u64::MAX,
                     tail,
@@ -3804,15 +3901,6 @@ fn finish_live_dictation(
             combined
         };
         let trimmed = stitched.trim().to_owned();
-        if !trimmed.is_empty()
-            && let Err(err) =
-                engine.save_preformatted_dictation(&record_id, &trimmed, &effective_app_context)
-        {
-            return WorkerEvent::DictationFailed {
-                session_id,
-                reason: format!("encrypted transcript save failed: {err}"),
-            };
-        }
         let used_snip = run.clause_trace_accum.used_snippet_hydration;
         let c_in = (!used_snip).then(|| raw_text.clone());
         let c_out = (!used_snip).then(|| trimmed.clone());
@@ -3825,6 +3913,12 @@ fn finish_live_dictation(
             used_snip,
         )
     } else {
+        let Some(engine) = worker_state.engine.as_mut() else {
+            return WorkerEvent::DictationFailed {
+                session_id,
+                reason: "encrypted transcript store or dictation pipeline unavailable".to_owned(),
+            };
+        };
         match engine.run_dictation_text_with_context(
             &record_id,
             &effective_raw_text,
@@ -3834,7 +3928,7 @@ fn finish_live_dictation(
             run.cursor_after.as_deref(),
             &run.code_symbols,
             effective_command_mode,
-            true,
+            false,
         ) {
             Ok(reply) => (
                 reply.clean_text.trim().to_owned(),
@@ -3857,6 +3951,9 @@ fn finish_live_dictation(
         }
     };
     let s3_cleanup_ms = u64::try_from(s3_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if cancel_token.is_cancelled(session_id) {
+        return cancelled_dictation_event(session_id);
+    }
     if final_text.is_empty() {
         return WorkerEvent::DictationEmpty { session_id };
     }
@@ -3909,13 +4006,23 @@ fn finish_live_dictation(
     if let Ok(mut injector) = injector {
         if let Some(focus) = focus {
             resolved_focus = Some(focus.clone());
-            if let Some(ref prev) = undo_before_reinject
-                && let Err(err) =
+            if let Some(ref prev) = undo_before_reinject {
+                if cancel_token.is_cancelled(session_id) {
+                    return cancelled_dictation_event(session_id);
+                }
+                if let Err(err) =
                     injector.undo_last_injection(prev.is_terminal, prev.char_count, &focus)
-            {
-                eprintln!("owo-ui: undoing the previous injection failed: {err}");
+                {
+                    eprintln!("owo-ui: undoing the previous injection failed: {err}");
+                }
             }
-            match injector.inject(&final_text, &focus) {
+            let inject_res = match run_if_not_cancelled(session_id, cancel_token, || {
+                injector.inject(&final_text, &focus)
+            }) {
+                Ok(res) => res,
+                Err(ev) => return ev,
+            };
+            match inject_res {
                 Ok(InjectionResult::Aborted(abort)) => {
                     return WorkerEvent::DictationAborted {
                         session_id,
@@ -3965,9 +4072,15 @@ fn finish_live_dictation(
                     delivery = "Nothing to inject after sanitization".to_owned();
                 }
                 Ok(InjectionResult::FocusChanged(mismatch)) => {
+                    if cancel_token.is_cancelled(session_id) {
+                        return cancelled_dictation_event(session_id);
+                    }
                     match classify_focus_mismatch(&mismatch) {
                         FocusMismatchRecovery::RetrySameApp => {
                             if let Ok(live) = RealFocusProbeBackend.probe_security_and_focus() {
+                                if cancel_token.is_cancelled(session_id) {
+                                    return cancelled_dictation_event(session_id);
+                                }
                                 resolved_focus = Some(live.focus.clone());
                                 if let Some(ref prev) = undo_before_reinject
                                     && let Err(err) = injector.undo_last_injection(
@@ -3980,7 +4093,14 @@ fn finish_live_dictation(
                                         "owo-ui: undoing the previous injection failed: {err}"
                                     );
                                 }
-                                match injector.inject(&final_text, &live.focus) {
+                                let retry_res =
+                                    match run_if_not_cancelled(session_id, cancel_token, || {
+                                        injector.inject(&final_text, &live.focus)
+                                    }) {
+                                        Ok(res) => res,
+                                        Err(ev) => return ev,
+                                    };
+                                match retry_res {
                                     Ok(InjectionResult::Aborted(abort)) => {
                                         return WorkerEvent::DictationAborted {
                                             session_id,
@@ -3988,6 +4108,9 @@ fn finish_live_dictation(
                                         };
                                     }
                                     Err(MacOsError::Accessibility { .. }) => {
+                                        if cancel_token.is_cancelled(session_id) {
+                                            return cancelled_dictation_event(session_id);
+                                        }
                                         injection_outcome =
                                             InjectionOutcomeKind::CopiedFallbackNoAccessibility;
                                         prompt_accessibility_once();
@@ -3997,12 +4120,18 @@ fn finish_live_dictation(
                                         );
                                     }
                                     Ok(InjectionResult::FocusChanged(_)) => {
+                                        if cancel_token.is_cancelled(session_id) {
+                                            return cancelled_dictation_event(session_id);
+                                        }
                                         injection_outcome =
                                             InjectionOutcomeKind::CopiedFallbackFocusChanged;
                                         delivery =
                                             copy_for_user(&final_text, "Copied to clipboard");
                                     }
                                     Err(_) => {
+                                        if cancel_token.is_cancelled(session_id) {
+                                            return cancelled_dictation_event(session_id);
+                                        }
                                         injection_outcome =
                                             InjectionOutcomeKind::CopiedFallbackError;
                                         delivery =
@@ -4037,6 +4166,9 @@ fn finish_live_dictation(
                                     }
                                 }
                             } else {
+                                if cancel_token.is_cancelled(session_id) {
+                                    return cancelled_dictation_event(session_id);
+                                }
                                 injection_outcome = InjectionOutcomeKind::CopiedFallbackNoFocus;
                                 delivery = copy_for_user(&final_text, "Copied to clipboard");
                             }
@@ -4049,6 +4181,9 @@ fn finish_live_dictation(
                     }
                 }
                 Err(MacOsError::Accessibility { .. }) => {
+                    if cancel_token.is_cancelled(session_id) {
+                        return cancelled_dictation_event(session_id);
+                    }
                     injection_outcome = InjectionOutcomeKind::CopiedFallbackNoAccessibility;
                     prompt_accessibility_once();
                     delivery = copy_for_user(
@@ -4057,6 +4192,9 @@ fn finish_live_dictation(
                     );
                 }
                 Err(err) => {
+                    if cancel_token.is_cancelled(session_id) {
+                        return cancelled_dictation_event(session_id);
+                    }
                     injection_outcome = InjectionOutcomeKind::CopiedFallbackError;
                     delivery = copy_for_user(
                         &final_text,
@@ -4065,11 +4203,32 @@ fn finish_live_dictation(
                 }
             }
         } else {
+            if cancel_token.is_cancelled(session_id) {
+                return cancelled_dictation_event(session_id);
+            }
             injection_outcome = InjectionOutcomeKind::CopiedFallbackNoFocus;
             delivery = copy_for_user(&final_text, "Copied to clipboard (no focused window)");
         }
     }
     let s4_inject_ms = u64::try_from(s4_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    if let Some((bundle_id, pid)) = injected_target {
+        worker_state.last_injection = Some(LastInjection::new(
+            final_text.clone(),
+            bundle_id,
+            pid,
+            now_unix_ms(),
+        ));
+    }
+    if let Some(engine) = worker_state.engine.as_ref()
+        && let Err(err) =
+            engine.save_preformatted_dictation(&record_id, &final_text, &effective_app_context)
+    {
+        return WorkerEvent::DictationFailed {
+            session_id,
+            reason: format!("encrypted transcript save failed: {err}"),
+        };
+    }
 
     // Feedback persistence and the edit watcher run on a background thread to keep them off the paste path.
     if worker_state.speak_config.feedback.enabled {
@@ -4122,15 +4281,6 @@ fn finish_live_dictation(
             focused_subrole,
             paste_completed_unix_ms,
         })));
-    }
-
-    if let Some((bundle_id, pid)) = injected_target {
-        worker_state.last_injection = Some(LastInjection::new(
-            final_text.clone(),
-            bundle_id,
-            pid,
-            now_unix_ms(),
-        ));
     }
 
     WorkerEvent::DictationCommitted {
@@ -5911,6 +6061,187 @@ mod tests {
                 .on_hud_action(HudAction::StartDictation, 11_100_000_000)
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn esc_cancels_during_transcribing_and_listening_and_is_noop_when_idle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut coord = LiveDesktopCoordinator::new(
+            &UiHostConfig::default(),
+            MenuBarPaths::from_home(Path::new("owo-test-home")),
+            true,
+            AccessibilityStatus::Trusted,
+        )?;
+        let esc_event = |timestamp_ns| RawTapEvent::KeyDown {
+            timestamp_ns,
+            keycode: KVK_ESCAPE,
+            flags: owo_macos::ModifierFlags::empty(),
+        };
+
+        assert!(coord.on_tap_event(esc_event(100_000_000)).is_empty());
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+
+        let _ = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 1_000_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::SECONDARY_FN,
+        });
+        assert_eq!(coord.hud_state(), HudState::Listening);
+        let cancel_listening = coord.on_tap_event(esc_event(1_400_000_000));
+        assert_eq!(
+            cancel_listening,
+            vec![
+                DesktopCommand::CancelDictation { session_id: 1 },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+
+        let _ = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 2_000_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::SECONDARY_FN,
+        });
+        let _ = coord.on_tap_event(RawTapEvent::Tick {
+            timestamp_ns: 2_400_000_000,
+        });
+        let commit_cmds = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 2_500_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::empty(),
+        });
+        assert_eq!(
+            commit_cmds,
+            vec![
+                DesktopCommand::CommitDictation { session_id: 2 },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        assert_eq!(coord.hud_state(), HudState::Processing);
+        assert_eq!(
+            coord.menu_state().dictation,
+            DictationDisplayState::Transcribing
+        );
+
+        let cancel_transcribing = coord.on_tap_event(esc_event(2_600_000_000));
+        assert_eq!(
+            cancel_transcribing,
+            vec![
+                DesktopCommand::CancelDictation { session_id: 2 },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+
+        assert!(
+            coord
+                .on_worker_event(
+                    WorkerEvent::DictationAborted {
+                        session_id: 2,
+                        reason: "cancelled by user".to_owned(),
+                    },
+                    2_700_000_000,
+                )
+                .is_empty()
+        );
+        assert_eq!(coord.hud_state(), HudState::Resting);
+
+        let _ = coord.on_hud_action(HudAction::StartDictation, 3_000_000_000);
+        let _ = coord.on_hud_action(HudAction::Commit, 3_500_000_000);
+        assert_eq!(coord.hud_state(), HudState::Processing);
+        assert_eq!(
+            coord.menu_state().dictation,
+            DictationDisplayState::Transcribing
+        );
+        let pill_cancel = coord.on_hud_action(HudAction::Cancel, 3_600_000_000);
+        assert_eq!(
+            pill_cancel,
+            vec![
+                DesktopCommand::CancelDictation { session_id: 3 },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+
+        assert!(coord.on_tap_event(esc_event(3_700_000_000)).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_cancel_token_aborts_before_injection_and_preserves_monotonic_watermark() {
+        let token = SessionCancelToken::new();
+        assert!(!token.is_cancelled(0));
+        assert!(!token.is_cancelled(1));
+
+        token.cancel(1);
+        let inject_ran = AtomicBool::new(false);
+        let aborted = run_if_not_cancelled(1, &token, || {
+            inject_ran.store(true, Ordering::SeqCst);
+            "pasted"
+        });
+        assert!(matches!(
+            aborted,
+            Err(WorkerEvent::DictationAborted { session_id: 1, .. })
+        ));
+        assert!(!inject_ran.load(Ordering::SeqCst));
+
+        let completed = run_if_not_cancelled(2, &token, || {
+            inject_ran.store(true, Ordering::SeqCst);
+            "pasted"
+        });
+        assert!(matches!(completed, Ok("pasted")));
+        assert!(inject_ran.load(Ordering::SeqCst));
+
+        token.cancel(3);
+        token.cancel(4);
+        assert!(token.is_cancelled(3));
+        assert!(token.is_cancelled(4));
+        assert!(!token.is_cancelled(5));
+        assert!(!token.is_cancelled(0));
+    }
+
+    #[test]
+    fn post_release_tail_exits_early_when_session_is_cancelled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tb = HostTimeBase::NANOS_1TO1;
+        let (mut tx, rx) = AudioTransferRing::channel(DEFAULT_TRANSFER_RING_CAPACITY);
+        let (meter_tx, _meter_rx) = MeterRing::channel(64);
+        let mut dsp =
+            DspWorker::with_timebase(rx, 48_000, Box::new(RmsTestVad(0.05)), meter_tx, tb)?;
+        let shared = SharedAsrBackend::new(Box::new(RecordingAsrBackend {
+            calls: Arc::new(AtomicUsize::new(0)),
+            received_samples: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let mut asr = ProgressiveAsrSession::start(Box::new(shared), ProgressiveConfig::default())?;
+        let token = SessionCancelToken::new();
+
+        tx.push_chunk(&synth_48k_tone(7_680, 0.25), 1_000_000);
+        let mut ticks = 0_u64;
+        let mut stop_called = false;
+        capture_post_release_tail(
+            &mut dsp,
+            &mut asr,
+            POST_RELEASE_TAIL_GRACE_MS,
+            POST_RELEASE_SILENCE_STOP_MS,
+            Duration::from_millis(8),
+            || {
+                stop_called = true;
+            },
+            |_| {
+                ticks += 1;
+                if ticks == 2 {
+                    token.cancel(9);
+                }
+                !token.is_cancelled(9)
+            },
+        )?;
+        assert!(stop_called);
+        assert_eq!(ticks, 2, "tail grace must abort as soon as Esc cancels");
         Ok(())
     }
 }
