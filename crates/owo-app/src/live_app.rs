@@ -17,7 +17,7 @@ use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -758,13 +758,16 @@ impl LiveDesktopCoordinator {
 
     /// Feeds one raw `CGEventTap` event through [`HotkeyStateMachine`] and maps actions to commands.
     pub fn on_tap_event(&mut self, event: RawTapEvent) -> Vec<DesktopCommand> {
-        let immediate_cancel = matches!(
-            event,
+        let escape_timestamp_ns = match event {
             RawTapEvent::KeyDown {
+                timestamp_ns,
                 keycode: KVK_ESCAPE,
                 ..
-            } | RawTapEvent::OtherKeyPressed { .. }
-        );
+            } => Some(timestamp_ns),
+            _ => None,
+        };
+        let immediate_cancel =
+            escape_timestamp_ns.is_some() || matches!(event, RawTapEvent::OtherKeyPressed { .. });
         let actions = self.hotkey_sm.handle_event(event);
         let mut out = Vec::new();
         for action in actions {
@@ -784,6 +787,11 @@ impl LiveDesktopCoordinator {
                 }
                 HotkeyAction::EnterHandsFree { .. } | HotkeyAction::TapReenabled { .. } => {}
             }
+        }
+        if let Some(timestamp_ns) = escape_timestamp_ns
+            && self.active_dictation_id.is_some()
+        {
+            self.cancel_dictation_transition(timestamp_ns, false, &mut out);
         }
         out
     }
@@ -2109,12 +2117,93 @@ impl MicAudioSource for LiveAuhalMicSource {
 type LiveMeetingSession =
     MeetingSession<LiveAuhalMicSource, CoreAudioProcessTap, LiveAsrBox, KeychainKeyProvider>;
 
+/// Lock-free cancellation watermark shared between the UI thread and the live pipeline worker.
+///
+/// Tracks the highest cancelled `session_id` via `fetch_max` so cancelling a newer session cannot
+/// erase an earlier in-flight session's cancellation while it is still finishing.
+#[derive(Clone, Default)]
+struct SessionCancelToken {
+    /// Highest cancelled dictation `session_id` (`0` means none cancelled yet).
+    cancelled_through: Arc<AtomicU64>,
+}
+
+impl SessionCancelToken {
+    /// Creates a fresh cancellation token with no cancelled sessions.
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks `session_id` (and any earlier session) as cancelled immediately across threads.
+    fn cancel(&self, session_id: u64) {
+        self.cancelled_through
+            .fetch_max(session_id, Ordering::AcqRel);
+    }
+
+    /// Returns `true` if `session_id` has been cancelled.
+    fn is_cancelled(&self, session_id: u64) -> bool {
+        session_id > 0 && self.cancelled_through.load(Ordering::Acquire) >= session_id
+    }
+}
+
+/// Builds the worker abort event emitted when the user cancels an in-flight dictation.
+fn cancelled_dictation_event(session_id: u64) -> WorkerEvent {
+    WorkerEvent::DictationAborted {
+        session_id,
+        reason: "cancelled by user".to_owned(),
+    }
+}
+
+/// Result of one guarded post-ASR pipeline stage.
+enum PostAsrOutcome<T> {
+    /// Stage completed normally and produced `T`.
+    Completed(T),
+    /// Stage ended early (cancelled, empty, aborted, or failed) with `WorkerEvent`.
+    Early(WorkerEvent),
+}
+
+/// Runs cleanup, checks cancellation before any clipboard/injection/transcript side effects,
+/// runs injection, and persists the transcript only if the session was not cancelled.
+fn finish_after_asr_if_active<E, T, D, C, I, S>(
+    session_id: u64,
+    cancel_token: &SessionCancelToken,
+    ctx: &mut E,
+    run_cleanup: C,
+    run_inject: I,
+    save_transcript: S,
+) -> PostAsrOutcome<(T, D)>
+where
+    C: FnOnce(&mut E) -> PostAsrOutcome<T>,
+    I: FnOnce(&T) -> PostAsrOutcome<D>,
+    S: FnOnce(&mut E, &T) -> Result<(), String>,
+{
+    if cancel_token.is_cancelled(session_id) {
+        return PostAsrOutcome::Early(cancelled_dictation_event(session_id));
+    }
+    let cleaned = match run_cleanup(ctx) {
+        PostAsrOutcome::Completed(value) => value,
+        PostAsrOutcome::Early(event) => return PostAsrOutcome::Early(event),
+    };
+    if cancel_token.is_cancelled(session_id) {
+        return PostAsrOutcome::Early(cancelled_dictation_event(session_id));
+    }
+    let delivered = match run_inject(&cleaned) {
+        PostAsrOutcome::Completed(value) => value,
+        PostAsrOutcome::Early(event) => return PostAsrOutcome::Early(event),
+    };
+    if let Err(reason) = save_transcript(ctx, &cleaned) {
+        return PostAsrOutcome::Early(WorkerEvent::DictationFailed { session_id, reason });
+    }
+    PostAsrOutcome::Completed((cleaned, delivered))
+}
+
 /// Handle to the live-pipeline worker thread: commands go in, events come out.
 struct LivePipelineWorker {
     /// Command channel into the worker.
     cmd_tx: mpsc::Sender<WorkerCommand>,
     /// Event channel out of the worker, polled from the UI tick.
     event_rx: mpsc::Receiver<WorkerEvent>,
+    /// Shared cancellation token read by in-flight `finish_live_dictation` before side effects.
+    cancel_token: SessionCancelToken,
     /// Worker thread handle; `None` after shutdown.
     join: Option<JoinHandle<()>>,
 }
@@ -2124,11 +2213,19 @@ impl LivePipelineWorker {
     fn spawn(paths: AppPaths, shared_meter: Arc<SharedMeterBuffer>) -> AppResult<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
+        let cancel_token = SessionCancelToken::new();
+        let worker_cancel_token = cancel_token.clone();
 
         let join = thread::Builder::new()
             .name("owo-ui-live-pipeline".to_owned())
             .spawn(move || {
-                run_pipeline_worker_loop(paths, shared_meter, cmd_rx, event_tx);
+                run_pipeline_worker_loop(
+                    paths,
+                    shared_meter,
+                    cmd_rx,
+                    event_tx,
+                    worker_cancel_token,
+                );
             })
             .map_err(|source| AppError::Io {
                 context: "spawn owo-ui live pipeline worker",
@@ -2138,12 +2235,16 @@ impl LivePipelineWorker {
         Ok(Self {
             cmd_tx,
             event_rx,
+            cancel_token,
             join: Some(join),
         })
     }
 
     /// Queues `cmd`; a stopped worker drops it and that is logged.
     fn send(&self, cmd: WorkerCommand) {
+        if let WorkerCommand::CancelDictation { session_id } = cmd {
+            self.cancel_token.cancel(session_id);
+        }
         if self.cmd_tx.send(cmd).is_err() {
             eprintln!("owo-ui: live pipeline worker is not running, command dropped");
         }
@@ -2944,6 +3045,7 @@ fn run_pipeline_worker_loop(
     shared_meter: Arc<SharedMeterBuffer>,
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     event_tx: mpsc::Sender<WorkerEvent>,
+    cancel_token: SessionCancelToken,
 ) {
     let context_worker =
         ContextExtractor::new(RealContextBackend, ContextExtractorConfig::default())
@@ -3109,24 +3211,31 @@ fn run_pipeline_worker_loop(
                         .is_some_and(|r| r.session_id == session_id)
                         && let Some(run) = active_dictation.take()
                     {
-                        if worker_state.refresh_if_changed(&paths) {
-                            send_while_running(
+                        if cancel_token.is_cancelled(session_id) {
+                            worker_state.recycle_dictation_run(run);
+                            shared_meter.clear();
+                            send_while_running(&event_tx, cancelled_dictation_event(session_id));
+                        } else {
+                            if worker_state.refresh_if_changed(&paths) {
+                                send_while_running(
+                                    &event_tx,
+                                    WorkerEvent::BackendsUpdated {
+                                        status: worker_state.backend_status.clone(),
+                                    },
+                                );
+                            }
+                            worker_state.record_activity();
+                            let outcome = finish_live_dictation(
+                                run,
+                                &mut worker_state,
+                                &paths,
+                                &shared_meter,
+                                &feedback_worker,
                                 &event_tx,
-                                WorkerEvent::BackendsUpdated {
-                                    status: worker_state.backend_status.clone(),
-                                },
+                                &cancel_token,
                             );
+                            send_while_running(&event_tx, outcome);
                         }
-                        worker_state.record_activity();
-                        let outcome = finish_live_dictation(
-                            run,
-                            &mut worker_state,
-                            &paths,
-                            &shared_meter,
-                            &feedback_worker,
-                            &event_tx,
-                        );
-                        send_while_running(&event_tx, outcome);
                     }
                 }
                 WorkerCommand::CancelDictation { session_id } => {
@@ -3609,6 +3718,7 @@ fn finish_live_dictation(
     shared_meter: &SharedMeterBuffer,
     feedback_worker: &FeedbackRecorderWorker,
     event_tx: &mpsc::Sender<WorkerEvent>,
+    cancel_token: &SessionCancelToken,
 ) -> WorkerEvent {
     let session_id = run.session_id;
     let s1_audio_ms = u64::try_from(run.started_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -3625,12 +3735,19 @@ fn finish_live_dictation(
             }
         },
         |step| {
+            if cancel_token.is_cancelled(session_id) {
+                return false;
+            }
             let _ = shared_meter.publish_latest_from_consumer(&mut run.audio.meter_consumer);
             thread::sleep(step);
-            true
+            !cancel_token.is_cancelled(session_id)
         },
     );
     shared_meter.clear();
+    if cancel_token.is_cancelled(session_id) {
+        worker_state.recycle_dictation_run(run);
+        return cancelled_dictation_event(session_id);
+    }
     let mic_dropped = mic_drops_since(
         &run.mic_stats_at_start,
         run.mic_dropped_at_start,
@@ -3672,6 +3789,10 @@ fn finish_live_dictation(
         }
     };
     let s2_asr_ms = u64::try_from(s2_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    if cancel_token.is_cancelled(session_id) {
+        return cancelled_dictation_event(session_id);
+    }
 
     let raw_text = transcript.full_text().expose().trim().to_owned();
     if raw_text.is_empty() {
@@ -3725,7 +3846,7 @@ fn finish_live_dictation(
         worker_state.engine = engine;
         worker_state.backend_status = backend_status;
     }
-    let Some(engine) = worker_state.engine.as_mut() else {
+    if worker_state.engine.is_none() {
         let reason = worker_state
             .backend_status
             .cleanup_fallback_reason
@@ -3735,7 +3856,7 @@ fn finish_live_dictation(
                 "encrypted transcript store or dictation pipeline unavailable".to_owned()
             });
         return WorkerEvent::DictationFailed { session_id, reason };
-    };
+    }
 
     let record_id = format!("dict-{}", run.started_unix_ms);
 
@@ -3763,313 +3884,443 @@ fn finish_live_dictation(
         undo_before_reinject = Some(last);
     }
 
-    let s3_started = Instant::now();
-    let (
+    let agent_multiline_shift_return = worker_state
+        .speak_config
+        .dictation
+        .agent_multiline_shift_return;
+    let focused_subrole = run
+        .extracted_context
+        .as_ref()
+        .and_then(|ctx| ctx.subrole.clone());
+
+    struct CleanedDictation {
+        final_text: String,
+        cleanup_input: Option<String>,
+        cleanup_output: Option<String>,
+        execution_path: String,
+        guard_violations: Vec<String>,
+        used_snippet_hydration: bool,
+        s3_cleanup_ms: u64,
+    }
+
+    struct DeliveredDictation {
+        delivery: String,
+        injection_outcome: InjectionOutcomeKind,
+        resolved_focus: Option<FocusSnapshot>,
+        injected_target: Option<(String, i32)>,
+        s4_inject_ms: u64,
+    }
+
+    let (cleaned, delivered) = match finish_after_asr_if_active(
+        session_id,
+        cancel_token,
+        worker_state,
+        |state| {
+            let s3_started = Instant::now();
+            let (
+                final_text,
+                cleanup_input,
+                cleanup_output,
+                execution_path,
+                guard_violations,
+                used_snippet_hydration,
+            ) = if should_use_progressive_tail_finalize(
+                effective_command_mode,
+                run.progressive_enabled,
+                run.clause_formatter.ingested_count(),
+                &effective_raw_text,
+            ) {
+                let Some(engine) = state.engine.as_mut() else {
+                    return PostAsrOutcome::Early(WorkerEvent::DictationFailed {
+                        session_id,
+                        reason: "encrypted transcript store or dictation pipeline unavailable"
+                            .to_owned(),
+                    });
+                };
+                let app_ctx = &effective_app_context;
+                let signals = &run.profile_signals;
+                let symbols = &run.code_symbols;
+                let combined = run
+                    .clause_formatter
+                    .finalize_tail(&effective_raw_text, |tail| {
+                        format_clause_with_engine(
+                            Some(engine),
+                            session_id,
+                            u64::MAX,
+                            tail,
+                            app_ctx,
+                            signals,
+                            symbols,
+                            &mut run.clause_trace_accum,
+                        )
+                    });
+                let stitched = if run.cursor_before.is_some() || run.cursor_after.is_some() {
+                    stitch_at_caret(
+                        &combined,
+                        run.cursor_before.as_deref(),
+                        run.cursor_after.as_deref(),
+                    )
+                } else {
+                    combined
+                };
+                let trimmed = stitched.trim().to_owned();
+                let used_snip = run.clause_trace_accum.used_snippet_hydration;
+                let c_in = (!used_snip).then(|| raw_text.clone());
+                let c_out = (!used_snip).then(|| trimmed.clone());
+                (
+                    trimmed,
+                    c_in,
+                    c_out,
+                    "progressive_clauses".to_owned(),
+                    std::mem::take(&mut run.clause_trace_accum.guard_violations),
+                    used_snip,
+                )
+            } else {
+                let cleanup_res = match state.engine.as_mut() {
+                    Some(engine) => engine.run_dictation_text_with_context(
+                        &record_id,
+                        &effective_raw_text,
+                        &effective_app_context,
+                        &run.profile_signals,
+                        run.cursor_before.as_deref(),
+                        run.cursor_after.as_deref(),
+                        &run.code_symbols,
+                        effective_command_mode,
+                        false,
+                    ),
+                    None => {
+                        return PostAsrOutcome::Early(WorkerEvent::DictationFailed {
+                            session_id,
+                            reason: "encrypted transcript store or dictation pipeline unavailable"
+                                .to_owned(),
+                        });
+                    }
+                };
+                match cleanup_res {
+                    Ok(reply) => (
+                        reply.clean_text.trim().to_owned(),
+                        reply.cleanup_input.clone(),
+                        reply.cleanup_output.clone(),
+                        reply.execution_path.clone(),
+                        reply.guard_violations.clone(),
+                        reply.used_snippet_hydration,
+                    ),
+                    Err(err) => {
+                        // The remote cleanup maps transport failures to `BackendUnavailable`.
+                        if matches!(err, XpcCoreError::Llm(LlmError::BackendUnavailable { .. })) {
+                            state.drop_xpc_clients();
+                        }
+                        return PostAsrOutcome::Early(WorkerEvent::DictationFailed {
+                            session_id,
+                            reason: format!("dictation cleanup failed: {err}"),
+                        });
+                    }
+                }
+            };
+            let s3_cleanup_ms = u64::try_from(s3_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if final_text.is_empty() {
+                return PostAsrOutcome::Early(WorkerEvent::DictationEmpty { session_id });
+            }
+            PostAsrOutcome::Completed(CleanedDictation {
+                final_text,
+                cleanup_input,
+                cleanup_output,
+                execution_path,
+                guard_violations,
+                used_snippet_hydration,
+                s3_cleanup_ms,
+            })
+        },
+        |cleaned| {
+            let final_text = &cleaned.final_text;
+            let active_profile = classify_profile_with_agent(
+                &effective_app_context.bundle_id,
+                run.profile_signals.browser_host.as_deref(),
+                run.profile_signals.ax_subrole.as_deref(),
+                run.profile_signals.ax_placeholder.as_deref(),
+                run.profile_signals.coding_agent_process.as_deref(),
+            );
+
+            // shortcut: dictated text stays on the clipboard so Cmd+V works after the paste; only
+            // OWO_SPEAK_RESTORE_CLIPBOARD=1 restores the prior clipboard, upgrade to a preferences toggle.
+            let keep_on_clipboard =
+                std::env::var("OWO_SPEAK_RESTORE_CLIPBOARD").ok().as_deref() != Some("1");
+            let injection_cfg = InjectionConfig {
+                restore_clipboard: !keep_on_clipboard,
+                modifier_settle_ms: 35,
+                terminal_multiline_shift_return: active_profile == AppProfile::AgentPrompt
+                    && agent_multiline_shift_return,
+                ..InjectionConfig::default()
+            };
+
+            let mut delivery = "Saved locally".to_owned();
+            let mut injection_outcome = InjectionOutcomeKind::NothingToInject;
+            let mut resolved_focus: Option<FocusSnapshot> = None;
+            let mut injected_target: Option<(String, i32)> = None;
+
+            let s4_started = Instant::now();
+            let injector = TextInjector::new(
+                RealPasteboardBackend,
+                RealKeyEventBackend,
+                RealDirectAxBackend,
+                RealFocusProbeBackend,
+                ThreadSleeper,
+                injection_cfg,
+            );
+            if let Err(err) = &injector {
+                eprintln!("owo-ui: text injector unavailable: {err}");
+                delivery = format!("Saved locally (paste unavailable: {err})");
+            }
+            if let Ok(mut injector) = injector {
+                if cancel_token.is_cancelled(session_id) {
+                    return PostAsrOutcome::Early(cancelled_dictation_event(session_id));
+                }
+                if let Some(focus) = focus {
+                    resolved_focus = Some(focus.clone());
+                    if let Some(ref prev) = undo_before_reinject
+                        && let Err(err) =
+                            injector.undo_last_injection(prev.is_terminal, prev.char_count, &focus)
+                    {
+                        eprintln!("owo-ui: undoing the previous injection failed: {err}");
+                    }
+                    if cancel_token.is_cancelled(session_id) {
+                        return PostAsrOutcome::Early(cancelled_dictation_event(session_id));
+                    }
+                    match injector.inject(final_text, &focus) {
+                        Ok(InjectionResult::Aborted(abort)) => {
+                            return PostAsrOutcome::Early(WorkerEvent::DictationAborted {
+                                session_id,
+                                reason: format!("injection aborted: {abort:?}"),
+                            });
+                        }
+                        Ok(InjectionResult::InsertedDirectAx) => {
+                            injection_outcome = InjectionOutcomeKind::InsertedDirectAx;
+                            injected_target = Some((focus.bundle_id.clone(), focus.pid));
+                            if keep_on_clipboard {
+                                delivery = copy_for_user(
+                                    final_text,
+                                    "Pasted at cursor (AX) + copied to clipboard",
+                                );
+                            } else {
+                                delivery = "Pasted at cursor (AX)".to_owned();
+                            }
+                        }
+                        Ok(InjectionResult::PastedAndRestored) => {
+                            injection_outcome = InjectionOutcomeKind::PastedAndRestored;
+                            injected_target = Some((focus.bundle_id.clone(), focus.pid));
+                            delivery = "Pasted at cursor (Cmd+V, clipboard restored)".to_owned();
+                        }
+                        Ok(InjectionResult::PastedWithoutRestore { .. }) => {
+                            injection_outcome = InjectionOutcomeKind::PastedWithoutRestore;
+                            injected_target = Some((focus.bundle_id.clone(), focus.pid));
+                            delivery = if keep_on_clipboard {
+                                copy_for_user(
+                                    final_text,
+                                    "Pasted at cursor (Cmd+V) + copied to clipboard",
+                                )
+                            } else {
+                                "Pasted at cursor (Cmd+V) + copied to clipboard".to_owned()
+                            };
+                        }
+                        Ok(InjectionResult::TypedUnicodeChunks { .. }) => {
+                            injection_outcome = InjectionOutcomeKind::TypedUnicodeChunks;
+                            injected_target = Some((focus.bundle_id.clone(), focus.pid));
+                            delivery = if keep_on_clipboard {
+                                copy_for_user(final_text, "Typed at cursor + copied to clipboard")
+                            } else {
+                                "Typed at cursor + copied to clipboard".to_owned()
+                            };
+                        }
+                        Ok(InjectionResult::NothingToInject) => {
+                            injection_outcome = InjectionOutcomeKind::NothingToInject;
+                            delivery = "Nothing to inject after sanitization".to_owned();
+                        }
+                        Ok(InjectionResult::FocusChanged(mismatch)) => {
+                            if cancel_token.is_cancelled(session_id) {
+                                return PostAsrOutcome::Early(cancelled_dictation_event(
+                                    session_id,
+                                ));
+                            }
+                            match classify_focus_mismatch(&mismatch) {
+                                FocusMismatchRecovery::RetrySameApp => {
+                                    if let Ok(live) =
+                                        RealFocusProbeBackend.probe_security_and_focus()
+                                    {
+                                        if cancel_token.is_cancelled(session_id) {
+                                            return PostAsrOutcome::Early(
+                                                cancelled_dictation_event(session_id),
+                                            );
+                                        }
+                                        resolved_focus = Some(live.focus.clone());
+                                        if let Some(ref prev) = undo_before_reinject
+                                            && let Err(err) = injector.undo_last_injection(
+                                                prev.is_terminal,
+                                                prev.char_count,
+                                                &live.focus,
+                                            )
+                                        {
+                                            eprintln!(
+                                                "owo-ui: undoing the previous injection failed: {err}"
+                                            );
+                                        }
+                                        if cancel_token.is_cancelled(session_id) {
+                                            return PostAsrOutcome::Early(
+                                                cancelled_dictation_event(session_id),
+                                            );
+                                        }
+                                        match injector.inject(final_text, &live.focus) {
+                                            Ok(InjectionResult::Aborted(abort)) => {
+                                                return PostAsrOutcome::Early(
+                                                    WorkerEvent::DictationAborted {
+                                                        session_id,
+                                                        reason: format!(
+                                                            "injection aborted: {abort:?}"
+                                                        ),
+                                                    },
+                                                );
+                                            }
+                                            Err(MacOsError::Accessibility { .. }) => {
+                                                injection_outcome = InjectionOutcomeKind::CopiedFallbackNoAccessibility;
+                                                prompt_accessibility_once();
+                                                delivery = copy_for_user(
+                                                    final_text,
+                                                    "Copied to clipboard — enable Accessibility for OwO Speak to auto-paste",
+                                                );
+                                            }
+                                            Ok(InjectionResult::FocusChanged(_)) => {
+                                                injection_outcome = InjectionOutcomeKind::CopiedFallbackFocusChanged;
+                                                delivery = copy_for_user(
+                                                    final_text,
+                                                    "Copied to clipboard",
+                                                );
+                                            }
+                                            Err(_) => {
+                                                injection_outcome =
+                                                    InjectionOutcomeKind::CopiedFallbackError;
+                                                delivery = copy_for_user(
+                                                    final_text,
+                                                    "Copied to clipboard",
+                                                );
+                                            }
+                                            Ok(retry_ok) => {
+                                                injection_outcome = match retry_ok {
+                                                    InjectionResult::InsertedDirectAx => {
+                                                        InjectionOutcomeKind::InsertedDirectAx
+                                                    }
+                                                    InjectionResult::PastedAndRestored => {
+                                                        InjectionOutcomeKind::PastedAndRestored
+                                                    }
+                                                    InjectionResult::PastedWithoutRestore {
+                                                        ..
+                                                    } => InjectionOutcomeKind::PastedWithoutRestore,
+                                                    InjectionResult::TypedUnicodeChunks {
+                                                        ..
+                                                    } => InjectionOutcomeKind::TypedUnicodeChunks,
+                                                    _ => InjectionOutcomeKind::NothingToInject,
+                                                };
+                                                injected_target = Some((
+                                                    live.focus.bundle_id.clone(),
+                                                    live.focus.pid,
+                                                ));
+                                                if keep_on_clipboard {
+                                                    delivery = copy_for_user(
+                                                        final_text,
+                                                        "Pasted at cursor + copied to clipboard",
+                                                    );
+                                                } else {
+                                                    delivery = "Pasted at cursor".to_owned();
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        injection_outcome =
+                                            InjectionOutcomeKind::CopiedFallbackNoFocus;
+                                        delivery = copy_for_user(final_text, "Copied to clipboard");
+                                    }
+                                }
+                                FocusMismatchRecovery::CopyToClipboard => {
+                                    injection_outcome =
+                                        InjectionOutcomeKind::CopiedFallbackFocusChanged;
+                                    delivery = copy_for_user(
+                                        final_text,
+                                        "Copied to clipboard (focus changed)",
+                                    );
+                                }
+                            }
+                        }
+                        Err(MacOsError::Accessibility { .. }) => {
+                            if cancel_token.is_cancelled(session_id) {
+                                return PostAsrOutcome::Early(cancelled_dictation_event(
+                                    session_id,
+                                ));
+                            }
+                            injection_outcome = InjectionOutcomeKind::CopiedFallbackNoAccessibility;
+                            prompt_accessibility_once();
+                            delivery = copy_for_user(
+                                final_text,
+                                "Copied to clipboard — enable Accessibility for OwO Speak to auto-paste",
+                            );
+                        }
+                        Err(err) => {
+                            if cancel_token.is_cancelled(session_id) {
+                                return PostAsrOutcome::Early(cancelled_dictation_event(
+                                    session_id,
+                                ));
+                            }
+                            injection_outcome = InjectionOutcomeKind::CopiedFallbackError;
+                            delivery = copy_for_user(
+                                final_text,
+                                &format!("Copied to clipboard (paste fallback: {err})"),
+                            );
+                        }
+                    }
+                } else {
+                    injection_outcome = InjectionOutcomeKind::CopiedFallbackNoFocus;
+                    delivery = copy_for_user(final_text, "Copied to clipboard (no focused window)");
+                }
+            }
+            let s4_inject_ms = u64::try_from(s4_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            PostAsrOutcome::Completed(DeliveredDictation {
+                delivery,
+                injection_outcome,
+                resolved_focus,
+                injected_target,
+                s4_inject_ms,
+            })
+        },
+        |state, cleaned| {
+            if let Some(engine) = state.engine.as_ref() {
+                engine
+                    .save_preformatted_dictation(
+                        &record_id,
+                        &cleaned.final_text,
+                        &effective_app_context,
+                    )
+                    .map_err(|err| format!("encrypted transcript save failed: {err}"))?;
+            }
+            Ok(())
+        },
+    ) {
+        PostAsrOutcome::Completed(pair) => pair,
+        PostAsrOutcome::Early(event) => return event,
+    };
+
+    let CleanedDictation {
         final_text,
         cleanup_input,
         cleanup_output,
         execution_path,
         guard_violations,
         used_snippet_hydration,
-    ) = if should_use_progressive_tail_finalize(
-        effective_command_mode,
-        run.progressive_enabled,
-        run.clause_formatter.ingested_count(),
-        &effective_raw_text,
-    ) {
-        let app_ctx = &effective_app_context;
-        let signals = &run.profile_signals;
-        let symbols = &run.code_symbols;
-        let combined = run
-            .clause_formatter
-            .finalize_tail(&effective_raw_text, |tail| {
-                format_clause_with_engine(
-                    Some(engine),
-                    session_id,
-                    u64::MAX,
-                    tail,
-                    app_ctx,
-                    signals,
-                    symbols,
-                    &mut run.clause_trace_accum,
-                )
-            });
-        let stitched = if run.cursor_before.is_some() || run.cursor_after.is_some() {
-            stitch_at_caret(
-                &combined,
-                run.cursor_before.as_deref(),
-                run.cursor_after.as_deref(),
-            )
-        } else {
-            combined
-        };
-        let trimmed = stitched.trim().to_owned();
-        if !trimmed.is_empty()
-            && let Err(err) =
-                engine.save_preformatted_dictation(&record_id, &trimmed, &effective_app_context)
-        {
-            return WorkerEvent::DictationFailed {
-                session_id,
-                reason: format!("encrypted transcript save failed: {err}"),
-            };
-        }
-        let used_snip = run.clause_trace_accum.used_snippet_hydration;
-        let c_in = (!used_snip).then(|| raw_text.clone());
-        let c_out = (!used_snip).then(|| trimmed.clone());
-        (
-            trimmed,
-            c_in,
-            c_out,
-            "progressive_clauses".to_owned(),
-            std::mem::take(&mut run.clause_trace_accum.guard_violations),
-            used_snip,
-        )
-    } else {
-        match engine.run_dictation_text_with_context(
-            &record_id,
-            &effective_raw_text,
-            &effective_app_context,
-            &run.profile_signals,
-            run.cursor_before.as_deref(),
-            run.cursor_after.as_deref(),
-            &run.code_symbols,
-            effective_command_mode,
-            true,
-        ) {
-            Ok(reply) => (
-                reply.clean_text.trim().to_owned(),
-                reply.cleanup_input.clone(),
-                reply.cleanup_output.clone(),
-                reply.execution_path.clone(),
-                reply.guard_violations.clone(),
-                reply.used_snippet_hydration,
-            ),
-            Err(err) => {
-                // The remote cleanup maps transport failures to `BackendUnavailable`.
-                if matches!(err, XpcCoreError::Llm(LlmError::BackendUnavailable { .. })) {
-                    worker_state.drop_xpc_clients();
-                }
-                return WorkerEvent::DictationFailed {
-                    session_id,
-                    reason: format!("dictation cleanup failed: {err}"),
-                };
-            }
-        }
-    };
-    let s3_cleanup_ms = u64::try_from(s3_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if final_text.is_empty() {
-        return WorkerEvent::DictationEmpty { session_id };
-    }
-
-    let active_profile = classify_profile_with_agent(
-        &effective_app_context.bundle_id,
-        run.profile_signals.browser_host.as_deref(),
-        run.profile_signals.ax_subrole.as_deref(),
-        run.profile_signals.ax_placeholder.as_deref(),
-        run.profile_signals.coding_agent_process.as_deref(),
-    );
-
-    // shortcut: dictated text stays on the clipboard so Cmd+V works after the paste; only
-    // OWO_SPEAK_RESTORE_CLIPBOARD=1 restores the prior clipboard, upgrade to a preferences toggle.
-    let keep_on_clipboard =
-        std::env::var("OWO_SPEAK_RESTORE_CLIPBOARD").ok().as_deref() != Some("1");
-    let injection_cfg = InjectionConfig {
-        restore_clipboard: !keep_on_clipboard,
-        modifier_settle_ms: 35,
-        terminal_multiline_shift_return: active_profile == AppProfile::AgentPrompt
-            && worker_state
-                .speak_config
-                .dictation
-                .agent_multiline_shift_return,
-        ..InjectionConfig::default()
-    };
-
-    let mut delivery = "Saved locally".to_owned();
-    let mut injection_outcome = InjectionOutcomeKind::NothingToInject;
-    let mut resolved_focus: Option<FocusSnapshot> = None;
-    let focused_subrole = run
-        .extracted_context
-        .as_ref()
-        .and_then(|ctx| ctx.subrole.clone());
-    let mut injected_target: Option<(String, i32)> = None;
-
-    let s4_started = Instant::now();
-    let injector = TextInjector::new(
-        RealPasteboardBackend,
-        RealKeyEventBackend,
-        RealDirectAxBackend,
-        RealFocusProbeBackend,
-        ThreadSleeper,
-        injection_cfg,
-    );
-    if let Err(err) = &injector {
-        eprintln!("owo-ui: text injector unavailable: {err}");
-        delivery = format!("Saved locally (paste unavailable: {err})");
-    }
-    if let Ok(mut injector) = injector {
-        if let Some(focus) = focus {
-            resolved_focus = Some(focus.clone());
-            if let Some(ref prev) = undo_before_reinject
-                && let Err(err) =
-                    injector.undo_last_injection(prev.is_terminal, prev.char_count, &focus)
-            {
-                eprintln!("owo-ui: undoing the previous injection failed: {err}");
-            }
-            match injector.inject(&final_text, &focus) {
-                Ok(InjectionResult::Aborted(abort)) => {
-                    return WorkerEvent::DictationAborted {
-                        session_id,
-                        reason: format!("injection aborted: {abort:?}"),
-                    };
-                }
-                Ok(InjectionResult::InsertedDirectAx) => {
-                    injection_outcome = InjectionOutcomeKind::InsertedDirectAx;
-                    injected_target = Some((focus.bundle_id.clone(), focus.pid));
-                    if keep_on_clipboard {
-                        delivery = copy_for_user(
-                            &final_text,
-                            "Pasted at cursor (AX) + copied to clipboard",
-                        );
-                    } else {
-                        delivery = "Pasted at cursor (AX)".to_owned();
-                    }
-                }
-                Ok(InjectionResult::PastedAndRestored) => {
-                    injection_outcome = InjectionOutcomeKind::PastedAndRestored;
-                    injected_target = Some((focus.bundle_id.clone(), focus.pid));
-                    delivery = "Pasted at cursor (Cmd+V, clipboard restored)".to_owned();
-                }
-                Ok(InjectionResult::PastedWithoutRestore { .. }) => {
-                    injection_outcome = InjectionOutcomeKind::PastedWithoutRestore;
-                    injected_target = Some((focus.bundle_id.clone(), focus.pid));
-                    delivery = if keep_on_clipboard {
-                        copy_for_user(
-                            &final_text,
-                            "Pasted at cursor (Cmd+V) + copied to clipboard",
-                        )
-                    } else {
-                        "Pasted at cursor (Cmd+V) + copied to clipboard".to_owned()
-                    };
-                }
-                Ok(InjectionResult::TypedUnicodeChunks { .. }) => {
-                    injection_outcome = InjectionOutcomeKind::TypedUnicodeChunks;
-                    injected_target = Some((focus.bundle_id.clone(), focus.pid));
-                    delivery = if keep_on_clipboard {
-                        copy_for_user(&final_text, "Typed at cursor + copied to clipboard")
-                    } else {
-                        "Typed at cursor + copied to clipboard".to_owned()
-                    };
-                }
-                Ok(InjectionResult::NothingToInject) => {
-                    injection_outcome = InjectionOutcomeKind::NothingToInject;
-                    delivery = "Nothing to inject after sanitization".to_owned();
-                }
-                Ok(InjectionResult::FocusChanged(mismatch)) => {
-                    match classify_focus_mismatch(&mismatch) {
-                        FocusMismatchRecovery::RetrySameApp => {
-                            if let Ok(live) = RealFocusProbeBackend.probe_security_and_focus() {
-                                resolved_focus = Some(live.focus.clone());
-                                if let Some(ref prev) = undo_before_reinject
-                                    && let Err(err) = injector.undo_last_injection(
-                                        prev.is_terminal,
-                                        prev.char_count,
-                                        &live.focus,
-                                    )
-                                {
-                                    eprintln!(
-                                        "owo-ui: undoing the previous injection failed: {err}"
-                                    );
-                                }
-                                match injector.inject(&final_text, &live.focus) {
-                                    Ok(InjectionResult::Aborted(abort)) => {
-                                        return WorkerEvent::DictationAborted {
-                                            session_id,
-                                            reason: format!("injection aborted: {abort:?}"),
-                                        };
-                                    }
-                                    Err(MacOsError::Accessibility { .. }) => {
-                                        injection_outcome =
-                                            InjectionOutcomeKind::CopiedFallbackNoAccessibility;
-                                        prompt_accessibility_once();
-                                        delivery = copy_for_user(
-                                            &final_text,
-                                            "Copied to clipboard — enable Accessibility for OwO Speak to auto-paste",
-                                        );
-                                    }
-                                    Ok(InjectionResult::FocusChanged(_)) => {
-                                        injection_outcome =
-                                            InjectionOutcomeKind::CopiedFallbackFocusChanged;
-                                        delivery =
-                                            copy_for_user(&final_text, "Copied to clipboard");
-                                    }
-                                    Err(_) => {
-                                        injection_outcome =
-                                            InjectionOutcomeKind::CopiedFallbackError;
-                                        delivery =
-                                            copy_for_user(&final_text, "Copied to clipboard");
-                                    }
-                                    Ok(retry_ok) => {
-                                        injection_outcome = match retry_ok {
-                                            InjectionResult::InsertedDirectAx => {
-                                                InjectionOutcomeKind::InsertedDirectAx
-                                            }
-                                            InjectionResult::PastedAndRestored => {
-                                                InjectionOutcomeKind::PastedAndRestored
-                                            }
-                                            InjectionResult::PastedWithoutRestore { .. } => {
-                                                InjectionOutcomeKind::PastedWithoutRestore
-                                            }
-                                            InjectionResult::TypedUnicodeChunks { .. } => {
-                                                InjectionOutcomeKind::TypedUnicodeChunks
-                                            }
-                                            _ => InjectionOutcomeKind::NothingToInject,
-                                        };
-                                        injected_target =
-                                            Some((live.focus.bundle_id.clone(), live.focus.pid));
-                                        if keep_on_clipboard {
-                                            delivery = copy_for_user(
-                                                &final_text,
-                                                "Pasted at cursor + copied to clipboard",
-                                            );
-                                        } else {
-                                            delivery = "Pasted at cursor".to_owned();
-                                        }
-                                    }
-                                }
-                            } else {
-                                injection_outcome = InjectionOutcomeKind::CopiedFallbackNoFocus;
-                                delivery = copy_for_user(&final_text, "Copied to clipboard");
-                            }
-                        }
-                        FocusMismatchRecovery::CopyToClipboard => {
-                            injection_outcome = InjectionOutcomeKind::CopiedFallbackFocusChanged;
-                            delivery =
-                                copy_for_user(&final_text, "Copied to clipboard (focus changed)");
-                        }
-                    }
-                }
-                Err(MacOsError::Accessibility { .. }) => {
-                    injection_outcome = InjectionOutcomeKind::CopiedFallbackNoAccessibility;
-                    prompt_accessibility_once();
-                    delivery = copy_for_user(
-                        &final_text,
-                        "Copied to clipboard — enable Accessibility for OwO Speak to auto-paste",
-                    );
-                }
-                Err(err) => {
-                    injection_outcome = InjectionOutcomeKind::CopiedFallbackError;
-                    delivery = copy_for_user(
-                        &final_text,
-                        &format!("Copied to clipboard (paste fallback: {err})"),
-                    );
-                }
-            }
-        } else {
-            injection_outcome = InjectionOutcomeKind::CopiedFallbackNoFocus;
-            delivery = copy_for_user(&final_text, "Copied to clipboard (no focused window)");
-        }
-    }
-    let s4_inject_ms = u64::try_from(s4_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        s3_cleanup_ms,
+    } = cleaned;
+    let DeliveredDictation {
+        delivery,
+        injection_outcome,
+        resolved_focus,
+        injected_target,
+        s4_inject_ms,
+    } = delivered;
 
     // Feedback persistence and the edit watcher run on a background thread to keep them off the paste path.
     if worker_state.speak_config.feedback.enabled {
@@ -5911,6 +6162,249 @@ mod tests {
                 .on_hud_action(HudAction::StartDictation, 11_100_000_000)
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn esc_cancels_during_transcribing_and_listening_and_is_noop_when_idle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut coord = LiveDesktopCoordinator::new(
+            &UiHostConfig::default(),
+            MenuBarPaths::from_home(Path::new("owo-test-home")),
+            true,
+            AccessibilityStatus::Trusted,
+        )?;
+        let esc_event = |timestamp_ns| RawTapEvent::KeyDown {
+            timestamp_ns,
+            keycode: KVK_ESCAPE,
+            flags: owo_macos::ModifierFlags::empty(),
+        };
+
+        assert!(coord.on_tap_event(esc_event(100_000_000)).is_empty());
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+
+        let _ = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 1_000_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::SECONDARY_FN,
+        });
+        assert_eq!(coord.hud_state(), HudState::Listening);
+        let cancel_listening = coord.on_tap_event(esc_event(1_400_000_000));
+        assert_eq!(
+            cancel_listening,
+            vec![
+                DesktopCommand::CancelDictation { session_id: 1 },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+
+        let _ = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 2_000_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::SECONDARY_FN,
+        });
+        let _ = coord.on_tap_event(RawTapEvent::Tick {
+            timestamp_ns: 2_400_000_000,
+        });
+        let commit_cmds = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 2_500_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::empty(),
+        });
+        assert_eq!(
+            commit_cmds,
+            vec![
+                DesktopCommand::CommitDictation { session_id: 2 },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        assert_eq!(coord.hud_state(), HudState::Processing);
+        assert_eq!(
+            coord.menu_state().dictation,
+            DictationDisplayState::Transcribing
+        );
+
+        let cancel_transcribing = coord.on_tap_event(esc_event(2_600_000_000));
+        assert_eq!(
+            cancel_transcribing,
+            vec![
+                DesktopCommand::CancelDictation { session_id: 2 },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+
+        assert!(
+            coord
+                .on_worker_event(
+                    WorkerEvent::DictationAborted {
+                        session_id: 2,
+                        reason: "cancelled by user".to_owned(),
+                    },
+                    2_700_000_000,
+                )
+                .is_empty()
+        );
+        assert_eq!(coord.hud_state(), HudState::Resting);
+
+        let _ = coord.on_hud_action(HudAction::StartDictation, 3_000_000_000);
+        let _ = coord.on_hud_action(HudAction::Commit, 3_500_000_000);
+        assert_eq!(coord.hud_state(), HudState::Processing);
+        assert_eq!(
+            coord.menu_state().dictation,
+            DictationDisplayState::Transcribing
+        );
+        let pill_cancel = coord.on_hud_action(HudAction::Cancel, 3_600_000_000);
+        assert_eq!(
+            pill_cancel,
+            vec![
+                DesktopCommand::CancelDictation { session_id: 3 },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+
+        assert!(coord.on_tap_event(esc_event(3_700_000_000)).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_cancel_token_aborts_before_cleanup_and_before_injection_with_zero_side_effects() {
+        let token = SessionCancelToken::new();
+
+        token.cancel(1);
+        let cleanup_ran = AtomicBool::new(false);
+        let inject_ran = AtomicBool::new(false);
+        let save_ran = AtomicBool::new(false);
+        let mut ctx = ();
+        let pre_cleanup = finish_after_asr_if_active(
+            1,
+            &token,
+            &mut ctx,
+            |_| {
+                cleanup_ran.store(true, Ordering::SeqCst);
+                PostAsrOutcome::Completed("hello".to_owned())
+            },
+            |_| {
+                inject_ran.store(true, Ordering::SeqCst);
+                PostAsrOutcome::Completed(())
+            },
+            |_, _| {
+                save_ran.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            pre_cleanup,
+            PostAsrOutcome::Early(WorkerEvent::DictationAborted { session_id: 1, .. })
+        ));
+        assert!(!cleanup_ran.load(Ordering::SeqCst));
+        assert!(!inject_ran.load(Ordering::SeqCst));
+        assert!(!save_ran.load(Ordering::SeqCst));
+
+        let cleanup_ran = AtomicBool::new(false);
+        let inject_ran = AtomicBool::new(false);
+        let save_ran = AtomicBool::new(false);
+        let mid_cleanup = finish_after_asr_if_active(
+            2,
+            &token,
+            &mut ctx,
+            |_| {
+                cleanup_ran.store(true, Ordering::SeqCst);
+                token.cancel(2);
+                PostAsrOutcome::Completed("should never paste".to_owned())
+            },
+            |_| {
+                inject_ran.store(true, Ordering::SeqCst);
+                PostAsrOutcome::Completed(())
+            },
+            |_, _| {
+                save_ran.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            mid_cleanup,
+            PostAsrOutcome::Early(WorkerEvent::DictationAborted { session_id: 2, .. })
+        ));
+        assert!(cleanup_ran.load(Ordering::SeqCst));
+        assert!(!inject_ran.load(Ordering::SeqCst));
+        assert!(!save_ran.load(Ordering::SeqCst));
+
+        let inject_ran = AtomicBool::new(false);
+        let save_ran = AtomicBool::new(false);
+        let next_session = finish_after_asr_if_active(
+            3,
+            &token,
+            &mut ctx,
+            |_| PostAsrOutcome::Completed("fresh text".to_owned()),
+            |text| {
+                assert_eq!(text, "fresh text");
+                inject_ran.store(true, Ordering::SeqCst);
+                PostAsrOutcome::Completed("pasted")
+            },
+            |_, text| {
+                assert_eq!(text, "fresh text");
+                save_ran.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            next_session,
+            PostAsrOutcome::Completed((ref text, "pasted")) if text == "fresh text"
+        ));
+        assert!(inject_ran.load(Ordering::SeqCst));
+        assert!(save_ran.load(Ordering::SeqCst));
+
+        token.cancel(4);
+        token.cancel(5);
+        assert!(token.is_cancelled(4));
+        assert!(token.is_cancelled(5));
+        assert!(!token.is_cancelled(6));
+    }
+
+    #[test]
+    fn post_release_tail_exits_early_when_session_is_cancelled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tb = HostTimeBase::NANOS_1TO1;
+        let (mut tx, rx) = AudioTransferRing::channel(DEFAULT_TRANSFER_RING_CAPACITY);
+        let (meter_tx, _meter_rx) = MeterRing::channel(64);
+        let mut dsp =
+            DspWorker::with_timebase(rx, 48_000, Box::new(RmsTestVad(0.05)), meter_tx, tb)?;
+        let shared = SharedAsrBackend::new(Box::new(RecordingAsrBackend {
+            calls: Arc::new(AtomicUsize::new(0)),
+            received_samples: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let mut asr = ProgressiveAsrSession::start(Box::new(shared), ProgressiveConfig::default())?;
+        let token = SessionCancelToken::new();
+
+        tx.push_chunk(&synth_48k_tone(7_680, 0.25), 1_000_000);
+        let mut ticks = 0_u64;
+        let mut stop_called = false;
+        capture_post_release_tail(
+            &mut dsp,
+            &mut asr,
+            POST_RELEASE_TAIL_GRACE_MS,
+            POST_RELEASE_SILENCE_STOP_MS,
+            Duration::from_millis(8),
+            || {
+                stop_called = true;
+            },
+            |_| {
+                ticks += 1;
+                if ticks == 2 {
+                    token.cancel(9);
+                }
+                !token.is_cancelled(9)
+            },
+        )?;
+        assert!(stop_called);
+        assert_eq!(ticks, 2, "tail grace must abort as soon as Esc cancels");
         Ok(())
     }
 }
