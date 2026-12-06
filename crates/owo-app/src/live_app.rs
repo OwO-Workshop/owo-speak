@@ -61,16 +61,17 @@ use owo_macos::{
     AccessibilityStatus, AudioCaptureTccStatus, CarbonHotKeyHandle, ContextExtractError,
     ContextExtractor, ContextExtractorConfig, ContextWorker, DictationDisplayState, EditOutcome,
     EditWatchConfig, EventTapHandle, ExtractedContext, FnConflictStatus, FocusMismatch,
-    FocusProbeBackend, FocusSnapshot, HotkeyAction, HotkeyStateMachine, HotkeySummary, HudAction,
-    HudEvent, HudState, HudStateMachine, InjectionConfig, InjectionResult, KVK_ESCAPE, MacOsError,
-    MenuBarAction, MenuBarPaths, MenuBarState, MetalWaveformRenderer, MicrophoneTccStatus,
-    NativeMenuBarController, OwOPillWindow, PasteboardBackend, PostPasteEditWatcher, RawTapEvent,
-    RealAxEditProbeBackend, RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend,
-    RealKeyEventBackend, RealPasteboardBackend, Rect, RepoContext, RepoSymbol, ScreenGeometry,
-    SharedMeterBuffer, SystemSettingsPane, TccPermissionsState, TextInjector, ThemePaths,
-    ThemeWatcher, ThreadSleeper, TransientMarkers, TriggerKey, accessibility_status,
-    active_screen_geometry, check_fn_conflict, configure_accessory_activation_policy,
-    is_terminal_bundle, open_system_settings_pane, request_accessibility_trust_prompt,
+    FocusProbeBackend, FocusSnapshot, HotkeyAction, HotkeyState, HotkeyStateMachine, HotkeySummary,
+    HudAction, HudEvent, HudState, HudStateMachine, InjectionConfig, InjectionResult, KVK_ESCAPE,
+    MacOsError, MenuBarAction, MenuBarPaths, MenuBarState, MetalWaveformRenderer,
+    MicrophoneTccStatus, NativeMenuBarController, OwOPillWindow, PasteboardBackend,
+    PostPasteEditWatcher, RawTapEvent, RealAxEditProbeBackend, RealContextBackend,
+    RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend, RealPasteboardBackend, Rect,
+    RepoContext, RepoSymbol, ScreenGeometry, SharedMeterBuffer, SystemSettingsPane,
+    TccPermissionsState, TextInjector, ThemePaths, ThemeWatcher, ThreadSleeper, TransientMarkers,
+    TriggerKey, accessibility_status, active_screen_geometry, check_fn_conflict,
+    configure_accessory_activation_policy, is_terminal_bundle, open_system_settings_pane,
+    request_accessibility_trust_prompt,
 };
 use owo_meeting::{
     CoreAudioProcessTap, MeetingConfig, MeetingError, MeetingEvent, MeetingResult, MeetingSession,
@@ -790,36 +791,27 @@ impl LiveDesktopCoordinator {
     /// Handles a click on the floating OwO Pill (resting capsule or active `×`/`✓` buttons).
     pub fn on_hud_action(&mut self, action: HudAction, now_ns: u64) -> Vec<DesktopCommand> {
         let mut out = Vec::new();
+        if action == HudAction::StartDictation
+            && (self.is_session_active()
+                || self.active_dictation_id.is_some()
+                || self.hud_sm.state() != HudState::Resting)
+        {
+            return out;
+        }
+        let _ = self.hud_sm.handle_event(HudEvent::ButtonClicked {
+            action,
+            timestamp_ns: now_ns,
+        });
+        if let Ok(fresh) = HotkeyStateMachine::new(self.hotkey_sm.config()) {
+            self.hotkey_sm = fresh;
+        }
         match action {
             HudAction::StartDictation => {
-                if self.is_session_active() || self.active_dictation_id.is_some() {
-                    return out;
-                }
-                if let Ok(fresh) = HotkeyStateMachine::new(self.hotkey_sm.config()) {
-                    self.hotkey_sm = fresh;
-                }
+                self.hotkey_sm.enter_hands_free();
                 self.start_dictation_transition(false, now_ns, &mut out);
             }
-            HudAction::Cancel => {
-                let _ = self.hud_sm.handle_event(HudEvent::ButtonClicked {
-                    action,
-                    timestamp_ns: now_ns,
-                });
-                if let Ok(fresh) = HotkeyStateMachine::new(self.hotkey_sm.config()) {
-                    self.hotkey_sm = fresh;
-                }
-                self.cancel_dictation_transition(now_ns, false, &mut out);
-            }
-            HudAction::Commit => {
-                let _ = self.hud_sm.handle_event(HudEvent::ButtonClicked {
-                    action,
-                    timestamp_ns: now_ns,
-                });
-                if let Ok(fresh) = HotkeyStateMachine::new(self.hotkey_sm.config()) {
-                    self.hotkey_sm = fresh;
-                }
-                self.commit_dictation_transition(now_ns, &mut out);
-            }
+            HudAction::Cancel => self.cancel_dictation_transition(now_ns, false, &mut out),
+            HudAction::Commit => self.commit_dictation_transition(now_ns, &mut out),
         }
         out
     }
@@ -976,6 +968,7 @@ impl LiveDesktopCoordinator {
                     return out;
                 }
                 self.active_dictation_id = None;
+                self.clear_hands_free_hotkey_state();
                 self.feed.remove_entry(&format!("live-{session_id}"));
                 self.menu_state.dictation = DictationDisplayState::Idle;
                 let entry_id = record_id
@@ -1003,6 +996,7 @@ impl LiveDesktopCoordinator {
                     return out;
                 }
                 self.active_dictation_id = None;
+                self.clear_hands_free_hotkey_state();
                 self.feed.remove_entry(&format!("live-{session_id}"));
                 self.menu_state.dictation = DictationDisplayState::Idle;
                 self.feed.set_delivery(
@@ -1018,6 +1012,7 @@ impl LiveDesktopCoordinator {
                     return out;
                 }
                 self.active_dictation_id = None;
+                self.clear_hands_free_hotkey_state();
                 self.feed.remove_entry(&format!("live-{session_id}"));
                 self.menu_state.dictation = DictationDisplayState::Idle;
                 self.feed.set_delivery(format!("Last: Aborted ({reason})"));
@@ -1030,6 +1025,7 @@ impl LiveDesktopCoordinator {
                     return out;
                 }
                 self.active_dictation_id = None;
+                self.clear_hands_free_hotkey_state();
                 self.feed.remove_entry(&format!("live-{session_id}"));
                 self.menu_state.dictation = DictationDisplayState::Idle;
                 if reason.to_ascii_lowercase().contains("microphone") {
@@ -1156,6 +1152,15 @@ impl LiveDesktopCoordinator {
             out.push(DesktopCommand::SyncUi);
         }
         out
+    }
+
+    /// Resets `hotkey_sm` to `Idle` if a dictation ends while `HandsFreeActive`.
+    fn clear_hands_free_hotkey_state(&mut self) {
+        if self.hotkey_sm.state() == HotkeyState::HandsFreeActive
+            && let Ok(fresh) = HotkeyStateMachine::new(self.hotkey_sm.config())
+        {
+            self.hotkey_sm = fresh;
+        }
     }
 
     /// Shows `reason` in the feed's delivery line and as the menu bar notice until the next
@@ -5822,6 +5827,90 @@ mod tests {
             ]
         );
         assert_eq!(coord.hud_state(), HudState::Resting);
+
+        let started3 = coord.on_hud_action(HudAction::StartDictation, 5_000_000_000);
+        assert_eq!(
+            started3,
+            vec![
+                DesktopCommand::StartDictation {
+                    session_id: 3,
+                    command_mode: false,
+                },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        let esc_cancelled = coord.on_tap_event(RawTapEvent::KeyDown {
+            timestamp_ns: 5_100_000_000,
+            keycode: KVK_ESCAPE,
+            flags: owo_macos::ModifierFlags::empty(),
+        });
+        assert_eq!(
+            esc_cancelled,
+            vec![
+                DesktopCommand::CancelDictation { session_id: 3 },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        assert_eq!(coord.hud_state(), HudState::Resting);
+
+        let started4 = coord.on_hud_action(HudAction::StartDictation, 6_000_000_000);
+        assert_eq!(
+            started4,
+            vec![
+                DesktopCommand::StartDictation {
+                    session_id: 4,
+                    command_mode: false,
+                },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        let _ = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 6_100_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::SECONDARY_FN,
+        });
+        let tap_committed = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 6_180_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::empty(),
+        });
+        assert_eq!(
+            tap_committed,
+            vec![
+                DesktopCommand::CommitDictation { session_id: 4 },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        let _ = coord.on_worker_event(
+            WorkerEvent::DictationFailed {
+                session_id: 4,
+                reason: "mic unavailable".to_owned(),
+            },
+            6_200_000_000,
+        );
+        assert_eq!(coord.hud_state(), HudState::Error);
+        assert!(
+            coord
+                .on_hud_action(HudAction::StartDictation, 6_300_000_000)
+                .is_empty()
+        );
+
+        let _ = coord.on_tick(10_000_000_000);
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        let _ = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 11_000_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::SECONDARY_FN.union(owo_macos::ModifierFlags::COMMAND),
+        });
+        assert_eq!(
+            coord.menu_state().dictation,
+            DictationDisplayState::CommandMode
+        );
+        assert!(
+            coord
+                .on_hud_action(HudAction::StartDictation, 11_100_000_000)
+                .is_empty()
+        );
         Ok(())
     }
 }

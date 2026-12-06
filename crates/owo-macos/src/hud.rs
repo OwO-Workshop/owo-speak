@@ -1309,7 +1309,7 @@ impl OwOPillPanel {
     }
 }
 
-/// Callback type invoked when the user clicks the pill's left `×` cancel or right `✓` commit button.
+/// Callback type invoked when the user clicks the resting pill or active `×`/`✓` buttons.
 pub type PillActionCallback = Arc<dyn Fn(HudAction) + Send + Sync + 'static>;
 
 struct PillButtonTargetIvars {
@@ -1389,12 +1389,6 @@ pub struct OwOPillWindow {
 /// and never cause backdrop re-tint or panel re-ordering flicker on repeated `SyncUi` ticks.
 pub(crate) fn should_apply_hud_state(previous: Option<HudState>, next: HudState) -> bool {
     previous != Some(next)
-}
-
-/// Returns `true` only when the panel is completely hidden; `Resting` and all active states must
-/// accept mouse clicks without activating `OwO Speak`.
-pub(crate) const fn should_ignore_mouse_events(state: HudState) -> bool {
-    !state.is_visible()
 }
 
 /// Returns `true` when `next` differs from `previous` by more than sub-pixel epsilon so
@@ -1482,7 +1476,7 @@ impl OwOPillWindow {
         commit_btn.setHidden(is_resting);
         waveform_host_view.setHidden(is_resting);
         resting_btn.setHidden(!is_resting);
-        panel.setIgnoresMouseEvents(should_ignore_mouse_events(initial_state));
+        panel.setIgnoresMouseEvents(!initial_state.is_visible());
 
         let (backdrop_kind, backdrop) = match detect_preferred_backdrop() {
             BackdropKind::LiquidGlass => {
@@ -1621,8 +1615,7 @@ impl OwOPillWindow {
         let theme = self.palette.borrow().hud_theme_for_state(state);
         self.apply_backdrop_colors(&theme);
 
-        self.panel
-            .setIgnoresMouseEvents(should_ignore_mouse_events(state));
+        self.panel.setIgnoresMouseEvents(!state.is_visible());
 
         if state.is_visible() {
             let is_resting = state == HudState::Resting;
@@ -2249,7 +2242,7 @@ mod tests {
         assert!(code_only.contains("setContentView"));
         assert!(code_only.contains("setHasShadow(false)"));
         assert!(code_only.contains("setMaskImage"));
-        assert!(code_only.contains("setIgnoresMouseEvents"));
+        assert!(code_only.contains("setIgnoresMouseEvents(!state.is_visible())"));
         assert!(code_only.contains("onRestingPillClicked:"));
     }
 
@@ -2325,20 +2318,6 @@ mod tests {
             });
             assert_eq!(noop.action, None);
             assert_eq!(noop.current, expected_state);
-        }
-
-        assert!(should_ignore_mouse_events(HudState::Hidden));
-        for visible in [
-            HudState::Resting,
-            HudState::Listening,
-            HudState::CommandListening,
-            HudState::Processing,
-            HudState::MeetingRecording,
-            HudState::Committed,
-            HudState::Error,
-            HudState::Sleeping,
-        ] {
-            assert!(!should_ignore_mouse_events(visible));
         }
         Ok(())
     }
