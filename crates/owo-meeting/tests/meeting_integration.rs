@@ -894,3 +894,72 @@ fn end_to_end_surfaces_mic_and_tap_audio_drops_as_events_and_stats()
     let _ = session.stop()?;
     Ok(())
 }
+
+#[test]
+fn remote_diarizer_returning_me_is_coerced_to_others_and_default_falls_back_gracefully()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct MisbehavingMeDiarizer;
+    impl owo_meeting::SpeakerDiarizer for MisbehavingMeDiarizer {
+        fn identify_speaker(
+            &mut self,
+            _samples_16k: &[f32],
+            _start_ms: u64,
+            _end_ms: u64,
+        ) -> owo_meeting::MeetingResult<SpeakerLabel> {
+            Ok(SpeakerLabel::Me)
+        }
+        fn reset(&mut self) {}
+        fn backend_name(&self) -> &'static str {
+            "misbehaving-test"
+        }
+    }
+
+    let dir = TestDir::new("e2e-diarize-coerce")?;
+    let store = TranscriptStore::open(dir.path(), InMemoryKeyProvider::new())?;
+    let timebase = HostTimeBase::APPLE_SILICON_24MHZ;
+    let origin_ht = 24_000_000_u64;
+    let voice = synth_distinct_voice_48k(4_800 * 5, 195.0, 720.0, 1_850.0);
+    let silence = vec![0.0_f32; 4_800];
+
+    let mut ch0_chunks = Vec::new();
+    let mut ch1_chunks = Vec::new();
+    for step in 0..12_usize {
+        let ht = origin_ht + (step as u64) * 2_400_000;
+        let ch1 = if (1..6).contains(&step) {
+            let off = (step - 1) * 4_800;
+            voice[off..off + 4_800].to_vec()
+        } else {
+            silence.clone()
+        };
+        ch0_chunks.push(FixtureAudioChunk::new(silence.clone(), ht));
+        ch1_chunks.push(FixtureAudioChunk::new(ch1, ht).with_running_output(true));
+    }
+
+    let mut cfg = MeetingConfig::new("meeting-diarize-coerce");
+    cfg.vad.clause_pause_ms = 200;
+    cfg.vad.pre_roll_ms = 64;
+    let mut session = MeetingSession::start(
+        cfg,
+        FixtureMicSource::new(48_000, ch0_chunks),
+        FixtureTapSource::new(48_000, ch1_chunks, TransportType::Bluetooth),
+        Box::new(EnergySpectralVad::new()),
+        Box::new(EnergySpectralVad::new()),
+        ScriptedSingleAsr::new(["Remote turn stays remote."]),
+        store,
+        timebase,
+    )?;
+    assert_eq!(session.diarizer_backend_name(), "none");
+    session = session.with_diarizer(Box::new(MisbehavingMeDiarizer));
+    assert_eq!(session.diarizer_backend_name(), "misbehaving-test");
+
+    let _ = session.drain_available(20)?;
+    let _ = session.stop()?;
+
+    let loaded = session
+        .store()
+        .load("meeting-diarize-coerce")?
+        .ok_or("expected encrypted transcript")?;
+    assert_eq!(loaded.record.segments.len(), 1);
+    assert_eq!(loaded.record.segments[0].speaker, SpeakerLabel::Others);
+    Ok(())
+}

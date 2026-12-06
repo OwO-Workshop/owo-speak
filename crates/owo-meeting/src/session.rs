@@ -713,26 +713,7 @@ where
             ch0_safe_wm_ht = safe_ht;
         }
 
-        let ch0_dropped = self.mic.dropped_samples();
-        if ch0_dropped > self.last_ch0_dropped_samples {
-            let delta = ch0_dropped - self.last_ch0_dropped_samples;
-            self.last_ch0_dropped_samples = ch0_dropped;
-            events.push(MeetingEvent::AudioDropped {
-                speaker: MeetingSpeaker::Me,
-                dropped_samples: delta,
-                total_dropped_samples: ch0_dropped,
-            });
-        }
-        let ch1_dropped = self.tap.dropped_samples();
-        if ch1_dropped > self.last_ch1_dropped_samples {
-            let delta = ch1_dropped - self.last_ch1_dropped_samples;
-            self.last_ch1_dropped_samples = ch1_dropped;
-            events.push(MeetingEvent::AudioDropped {
-                speaker: MeetingSpeaker::Others,
-                dropped_samples: delta,
-                total_dropped_samples: ch1_dropped,
-            });
-        }
+        self.collect_drop_events(&mut events);
 
         // After both drains: the first session-ms conversion locks the clock origin, and both
         // channels must get to pull it earlier first.
@@ -797,6 +778,7 @@ where
         let mut events = Vec::new();
         let mic_stop = self.mic.stop();
         let tap_stop = self.tap.stop();
+        self.collect_drop_events(&mut events);
 
         let pending_ch1 = self.ch1_segmenter.flush();
         let pending_ch0 = self.ch0_segmenter.flush();
@@ -849,7 +831,34 @@ where
         }
     }
 
+    /// Appends [`MeetingEvent::AudioDropped`] for any newly dropped mic or tap ring samples.
+    fn collect_drop_events(&mut self, events: &mut Vec<MeetingEvent>) {
+        let ch0_dropped = self.mic.dropped_samples();
+        if ch0_dropped > self.last_ch0_dropped_samples {
+            let delta = ch0_dropped - self.last_ch0_dropped_samples;
+            self.last_ch0_dropped_samples = ch0_dropped;
+            events.push(MeetingEvent::AudioDropped {
+                speaker: MeetingSpeaker::Me,
+                dropped_samples: delta,
+                total_dropped_samples: ch0_dropped,
+            });
+        }
+        let ch1_dropped = self.tap.dropped_samples();
+        if ch1_dropped > self.last_ch1_dropped_samples {
+            let delta = ch1_dropped - self.last_ch1_dropped_samples;
+            self.last_ch1_dropped_samples = ch1_dropped;
+            events.push(MeetingEvent::AudioDropped {
+                speaker: MeetingSpeaker::Others,
+                dropped_samples: delta,
+                total_dropped_samples: ch1_dropped,
+            });
+        }
+    }
+
     /// Runs the configured local [`SpeakerDiarizer`] on remote (`Ch1`) utterances prior to ASR.
+    ///
+    /// Coerces [`owo_core::SpeakerLabel::Me`] back to [`owo_core::SpeakerLabel::Others`] so a
+    /// remote diarizer can never violate `Ch0`/`Ch1` channel isolation or bleed deduplication.
     fn assign_remote_speaker(&mut self, utt: &mut PendingUtterance) -> MeetingResult<()> {
         if !utt.speaker.is_remote() {
             return Ok(());
@@ -858,9 +867,13 @@ where
         let duration_ms =
             ((utt.samples_16k.len() as u64) * 1_000) / u64::from(TARGET_SAMPLE_RATE_HZ);
         let end_ms = start_ms.saturating_add(duration_ms);
-        let label = self
+        let label = match self
             .diarizer
-            .identify_speaker(&utt.samples_16k, start_ms, end_ms)?;
+            .identify_speaker(&utt.samples_16k, start_ms, end_ms)?
+        {
+            owo_core::SpeakerLabel::Me => owo_core::SpeakerLabel::Others,
+            other => other,
+        };
         utt.speaker = MeetingSpeaker::from_speaker_label(label);
         Ok(())
     }

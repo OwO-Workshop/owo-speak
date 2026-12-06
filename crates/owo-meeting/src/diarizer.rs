@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use owo_asr::{ApprovedModelRoot, ModelBundleLimits, validate_mlmodelc_bundle};
 use owo_audio::TARGET_SAMPLE_RATE_HZ;
 use owo_core::SpeakerLabel;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::{MeetingError, MeetingResult};
 
@@ -37,6 +37,9 @@ pub const DEFAULT_DIARIZER_MIN_VOICED_MS: u64 = 250;
 
 /// Minimum configurable `min_voiced_ms` (100 ms).
 pub const MIN_DIARIZER_VOICED_MS: u64 = 100;
+
+/// Maximum configurable `min_voiced_ms` (30 s, matching the ASR segment cap).
+pub const MAX_DIARIZER_VOICED_MS: u64 = 30_000;
 
 /// Default exponential moving-average weight when updating an existing speaker centroid.
 pub const DEFAULT_CENTROID_UPDATE_WEIGHT: f32 = 0.25;
@@ -93,11 +96,11 @@ impl DiarizerConfig {
                 ),
             });
         }
-        if self.min_voiced_ms < MIN_DIARIZER_VOICED_MS {
+        if !(MIN_DIARIZER_VOICED_MS..=MAX_DIARIZER_VOICED_MS).contains(&self.min_voiced_ms) {
             return Err(MeetingError::InvalidConfig {
                 field: "diarizer.min_voiced_ms",
                 reason: format!(
-                    "{} ms must be >= {MIN_DIARIZER_VOICED_MS} ms",
+                    "{} ms must be in {MIN_DIARIZER_VOICED_MS}..={MAX_DIARIZER_VOICED_MS} ms",
                     self.min_voiced_ms
                 ),
             });
@@ -174,13 +177,11 @@ impl SpeakerDiarizer for NoopDiarizer {
     }
 }
 
-/// Session-scoped speaker centroid wiped from RAM on drop/reset.
+/// Session-scoped speaker centroid wiped from RAM on drop/reset via [`Zeroizing`].
 struct SpeakerCluster {
     speaker_id: u8,
     centroid: Zeroizing<Vec<f32>>,
 }
-
-impl ZeroizeOnDrop for SpeakerCluster {}
 
 /// Deterministic online cosine-similarity clusterer assigning `Speaker(1)`, `Speaker(2)`, …
 pub struct OnlineSpeakerClusterer {
@@ -253,19 +254,13 @@ impl OnlineSpeakerClusterer {
             })?;
             self.clusters.push(SpeakerCluster {
                 speaker_id,
-                centroid: Zeroizing::new(normed),
+                centroid: normed,
             });
             return Ok(SpeakerLabel::Speaker(speaker_id));
         }
 
         if let Some(idx) = best_idx {
-            let cluster = &mut self.clusters[idx];
-            update_centroid_ema(
-                &mut cluster.centroid,
-                &normed,
-                self.config.centroid_update_weight,
-            );
-            return Ok(SpeakerLabel::Speaker(cluster.speaker_id));
+            return Ok(SpeakerLabel::Speaker(self.clusters[idx].speaker_id));
         }
 
         Ok(SpeakerLabel::Others)
@@ -279,16 +274,7 @@ impl OnlineSpeakerClusterer {
 
     /// Wipes all cached speaker centroids from RAM.
     pub fn reset(&mut self) {
-        for cluster in &mut self.clusters {
-            cluster.centroid.zeroize();
-        }
         self.clusters.clear();
-    }
-}
-
-impl Drop for OnlineSpeakerClusterer {
-    fn drop(&mut self) {
-        self.reset();
     }
 }
 
@@ -303,8 +289,16 @@ impl<E: SpeakerEmbedder> EmbeddingSpeakerDiarizer<E> {
     /// Builds a diarizer pairing `embedder` with an online clusterer configured by `config`.
     pub fn new(embedder: E, config: DiarizerConfig) -> MeetingResult<Self> {
         let clusterer = OnlineSpeakerClusterer::new(config)?;
+        let scaled = config
+            .min_voiced_ms
+            .checked_mul(u64::from(TARGET_SAMPLE_RATE_HZ))
+            .ok_or(MeetingError::ArithmeticOverflow {
+                context: "EmbeddingSpeakerDiarizer::new",
+            })?;
         let min_voiced_samples =
-            ((config.min_voiced_ms as usize) * (TARGET_SAMPLE_RATE_HZ as usize)) / 1_000;
+            usize::try_from(scaled / 1_000).map_err(|_| MeetingError::ArithmeticOverflow {
+                context: "EmbeddingSpeakerDiarizer::new",
+            })?;
         Ok(Self {
             embedder,
             clusterer,
@@ -332,10 +326,8 @@ impl<E: SpeakerEmbedder> SpeakerDiarizer for EmbeddingSpeakerDiarizer<E> {
         let Some(embedding) = self.embedder.extract_embedding(samples_16k)? else {
             return Ok(SpeakerLabel::Others);
         };
-        let mut embedding = Zeroizing::new(embedding);
-        let label = self.clusterer.assign(&embedding)?;
-        embedding.zeroize();
-        Ok(label)
+        let embedding = Zeroizing::new(embedding);
+        self.clusterer.assign(&embedding)
     }
 
     fn reset(&mut self) {
@@ -400,14 +392,12 @@ impl SpeakerEmbedder for AcousticSpeakerEmbedder {
             }
 
             let (f0_hz, harmonicity) = estimate_pitch_autocorr(frame, sr);
-            let mut frame_bands = [0.0_f32; ACOUSTIC_BAND_CENTERS_HZ.len()];
             let mut total_band_energy = 1e-12_f32;
             let mut weighted_freq = 0.0_f32;
 
             for (i, &freq_hz) in ACOUSTIC_BAND_CENTERS_HZ.iter().enumerate() {
                 let mag = goertzel_magnitude(frame, freq_hz, sr);
                 let log_mag = (1.0 + mag / (rms * (ACOUSTIC_FRAME_LEN as f32) + 1e-6)).ln();
-                frame_bands[i] = log_mag;
                 band_acc[i] += log_mag;
                 total_band_energy += mag;
                 weighted_freq += freq_hz * mag;
@@ -516,7 +506,7 @@ pub fn probe_diarizer_bundle(models_dir: Option<&Path>, model_id: &str) -> Diari
     }
 }
 
-fn l2_normalize(vec: &[f32]) -> MeetingResult<Option<Vec<f32>>> {
+fn l2_normalize(vec: &[f32]) -> MeetingResult<Option<Zeroizing<Vec<f32>>>> {
     let mut sum_sq = 0.0_f64;
     for &v in vec {
         if !v.is_finite() {
@@ -527,11 +517,11 @@ fn l2_normalize(vec: &[f32]) -> MeetingResult<Option<Vec<f32>>> {
         sum_sq += f64::from(v) * f64::from(v);
     }
     let norm = sum_sq.sqrt();
-    if norm <= 1e-12 {
+    if !norm.is_finite() || norm <= 1e-12 {
         return Ok(None);
     }
-    let inv = (1.0 / norm) as f32;
-    Ok(Some(vec.iter().map(|&v| v * inv).collect()))
+    let normed: Vec<f32> = vec.iter().map(|&v| (f64::from(v) / norm) as f32).collect();
+    Ok(Some(Zeroizing::new(normed)))
 }
 
 fn dot_product(a: &[f32], b: &[f32]) -> f32 {
@@ -539,18 +529,19 @@ fn dot_product(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn update_centroid_ema(centroid: &mut [f32], sample: &[f32], alpha: f32) {
-    let keep = 1.0 - alpha;
+    let keep = f64::from(1.0 - alpha);
+    let alpha_f64 = f64::from(alpha);
+    let mut next = Zeroizing::new(Vec::with_capacity(centroid.len()));
     let mut sum_sq = 0.0_f64;
-    for (c, &s) in centroid.iter_mut().zip(sample.iter()) {
-        let updated = keep * *c + alpha * s;
-        *c = updated;
-        sum_sq += f64::from(updated) * f64::from(updated);
+    for (&c, &s) in centroid.iter().zip(sample.iter()) {
+        let updated = keep * f64::from(c) + alpha_f64 * f64::from(s);
+        next.push(updated);
+        sum_sq += updated * updated;
     }
     let norm = sum_sq.sqrt();
-    if norm > 1e-12 {
-        let inv = (1.0 / norm) as f32;
-        for c in centroid.iter_mut() {
-            *c *= inv;
+    if norm.is_finite() && norm > 1e-12 {
+        for (dst, &val) in centroid.iter_mut().zip(next.iter()) {
+            *dst = (val / norm) as f32;
         }
     }
 }
@@ -559,8 +550,8 @@ fn frame_rms(frame: &[f32]) -> f32 {
     if frame.is_empty() {
         return 0.0;
     }
-    let sum_sq: f32 = frame.iter().map(|&s| s * s).sum();
-    (sum_sq / (frame.len() as f32)).sqrt()
+    let sum_sq: f64 = frame.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (sum_sq / (frame.len() as f64)).sqrt() as f32
 }
 
 fn zero_crossing_rate(frame: &[f32]) -> f32 {
@@ -593,27 +584,27 @@ fn estimate_pitch_autocorr(frame: &[f32], sample_rate_hz: f32) -> (f32, f32) {
     let min_lag = ((sample_rate_hz / 420.0).floor() as usize).max(1);
     let max_lag = ((sample_rate_hz / 70.0).ceil() as usize).min(frame.len() / 2);
 
-    let energy: f32 = frame.iter().map(|&s| s * s).sum();
-    if energy <= 1e-12 {
+    let energy: f64 = frame.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    if !energy.is_finite() || energy <= 1e-12 {
         return (150.0, 0.0);
     }
 
     let mut best_lag = min_lag;
-    let mut best_corr = 0.0_f32;
+    let mut best_corr = 0.0_f64;
     for lag in min_lag..=max_lag {
-        let mut dot = 0.0_f32;
-        let mut e0 = 0.0_f32;
-        let mut e1 = 0.0_f32;
+        let mut dot = 0.0_f64;
+        let mut e0 = 0.0_f64;
+        let mut e1 = 0.0_f64;
         let len = frame.len() - lag;
         for i in 0..len {
-            let a = frame[i];
-            let b = frame[i + lag];
+            let a = f64::from(frame[i]);
+            let b = f64::from(frame[i + lag]);
             dot += a * b;
             e0 += a * a;
             e1 += b * b;
         }
         let denom = (e0 * e1).sqrt();
-        if denom > 1e-12 {
+        if denom.is_finite() && denom > 1e-12 {
             let corr = dot / denom;
             if corr > best_corr {
                 best_corr = corr;
@@ -623,7 +614,7 @@ fn estimate_pitch_autocorr(frame: &[f32], sample_rate_hz: f32) -> (f32, f32) {
     }
 
     let f0 = sample_rate_hz / (best_lag as f32);
-    (f0, best_corr.clamp(0.0, 1.0))
+    (f0, (best_corr as f32).clamp(0.0, 1.0))
 }
 
 #[cfg(test)]
@@ -676,6 +667,12 @@ mod tests {
             ..DiarizerConfig::default()
         };
         assert!(bad_voiced.validate().is_err());
+
+        let too_long_voiced = DiarizerConfig {
+            min_voiced_ms: MAX_DIARIZER_VOICED_MS + 1,
+            ..DiarizerConfig::default()
+        };
+        assert!(too_long_voiced.validate().is_err());
 
         let bad_weight = DiarizerConfig {
             centroid_update_weight: 0.0,

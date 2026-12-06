@@ -571,6 +571,10 @@ impl MicAudioSource for ShmemMicConsumer {
             })
     }
 
+    fn dropped_samples(&self) -> u64 {
+        self.ring.dropped_samples(ShmemChannel::Ch0Me)
+    }
+
     fn stop(&mut self) -> MeetingResult<()> {
         self.ring.zeroize_payloads();
         Ok(())
@@ -620,6 +624,10 @@ impl AudioTapSource for ShmemTapConsumer {
 
     fn active_output_transport(&self) -> MeetingResult<TransportType> {
         Ok(self.output_transport)
+    }
+
+    fn dropped_samples(&self) -> u64 {
+        self.ring.dropped_samples(ShmemChannel::Ch1Others)
     }
 
     fn stop(&mut self) -> MeetingResult<()> {

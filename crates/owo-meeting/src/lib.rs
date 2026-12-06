@@ -47,9 +47,9 @@ pub use diarizer::{
     AcousticSpeakerDiarizer, AcousticSpeakerEmbedder, DEFAULT_CENTROID_UPDATE_WEIGHT,
     DEFAULT_DIARIZER_MAX_SPEAKERS, DEFAULT_DIARIZER_MIN_VOICED_MS, DEFAULT_DIARIZER_MODEL_ID,
     DEFAULT_DIARIZER_SIMILARITY_THRESHOLD, DiarizerConfig, DiarizerProbeStatus,
-    EmbeddingSpeakerDiarizer, MAX_DIARIZER_SPEAKERS, MIN_DIARIZER_VOICED_MS, NoopDiarizer,
-    OnlineSpeakerClusterer, SpeakerDiarizer, SpeakerEmbedder, new_acoustic_diarizer,
-    probe_diarizer_bundle,
+    EmbeddingSpeakerDiarizer, MAX_DIARIZER_SPEAKERS, MAX_DIARIZER_VOICED_MS,
+    MIN_DIARIZER_VOICED_MS, NoopDiarizer, OnlineSpeakerClusterer, SpeakerDiarizer, SpeakerEmbedder,
+    new_acoustic_diarizer, probe_diarizer_bundle,
 };
 pub use error::{AUDIO_CAPTURE_PERMISSION_SETTINGS_PATH, MeetingError, MeetingResult};
 pub use merger::{
