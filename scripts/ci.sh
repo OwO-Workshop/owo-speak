@@ -45,9 +45,9 @@ if [ -f "Cargo.toml" ]; then
     cargo deny check bans
   fi
 
-  echo "==> Regenerating app icon from bundle/icon/make-icon.swift (iconset sizes + iconutil pack)"
+  echo "==> Regenerating app icon from .owo-spec/assets/product-icons/png/owo-speak.png (iconset sizes + iconutil pack)"
   ./scripts/make-icon.sh "target/icon-check.icns"
-  # Warning only: CoreGraphics anti-aliasing may differ by a few bytes across macOS releases.
+  # Warning only: sips resampling may differ by a few bytes across macOS releases.
   if ! cmp -s target/icon-check.icns bundle/OwO-Speak.icns; then
     echo "WARNING: bundle/OwO-Speak.icns differs from the generator output; run ./scripts/make-icon.sh if the generator changed" >&2
   fi
