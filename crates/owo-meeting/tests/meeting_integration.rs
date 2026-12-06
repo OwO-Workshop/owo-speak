@@ -690,3 +690,207 @@ fn end_to_end_earshot_vad_dual_channel_session_commits_clean_encrypted_transcrip
     );
     Ok(())
 }
+
+/// Synthesizes 48 kHz voiced formant speech with custom pitch and formant centers for diarization tests.
+fn synth_distinct_voice_48k(num_samples: usize, f0: f32, f1: f32, f2: f32) -> Vec<f32> {
+    let sr = 48_000.0_f32;
+    (0..num_samples)
+        .map(|n| {
+            let t = (n as f32) / sr;
+            let f_inst = f0 * (1.0 + 0.02 * (2.0 * std::f32::consts::PI * 3.0 * t).sin());
+            let mut acc = 0.0_f32;
+            for h in 1..=16 {
+                let freq = f_inst * (h as f32);
+                let g1 = (-((freq - f1) / 140.0).powi(2)).exp();
+                let g2 = 0.8 * (-((freq - f2) / 220.0).powi(2)).exp();
+                let gain = (g1 + g2) / (h as f32).sqrt();
+                acc += gain * (2.0 * std::f32::consts::PI * freq * t).sin();
+            }
+            (acc * 0.45).clamp(-0.95, 0.95)
+        })
+        .collect()
+}
+
+#[test]
+fn end_to_end_multi_speaker_diarization_persists_and_exports_speaker_1_2_3_with_me()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new("e2e-diarize")?;
+    let store = TranscriptStore::open(dir.path(), InMemoryKeyProvider::new())?;
+
+    let timebase = HostTimeBase::APPLE_SILICON_24MHZ;
+    let ticks_per_100ms = 2_400_000_u64;
+    let origin_ht = 24_000_000_u64;
+
+    let silence_100ms = vec![0.0_f32; 4_800];
+    let spk1_voice = synth_distinct_voice_48k(4_800 * 6, 105.0, 420.0, 1_100.0);
+    let spk2_voice = synth_distinct_voice_48k(4_800 * 6, 195.0, 720.0, 1_850.0);
+    let spk3_voice = synth_distinct_voice_48k(4_800 * 6, 295.0, 950.0, 2_600.0);
+    let me_voice = synth_distinct_voice_48k(4_800 * 6, 150.0, 560.0, 1_450.0);
+
+    let mut ch0_chunks = Vec::new();
+    let mut ch1_chunks = Vec::new();
+    for step in 0..52_usize {
+        let ht = origin_ht + (step as u64) * ticks_per_100ms;
+
+        let ch0 = if (11..17).contains(&step) {
+            let off = (step - 11) * 4_800;
+            me_voice[off..off + 4_800].to_vec()
+        } else {
+            silence_100ms.clone()
+        };
+        let ch1 = if (2..8).contains(&step) {
+            let off = (step - 2) * 4_800;
+            spk1_voice[off..off + 4_800].to_vec()
+        } else if (20..26).contains(&step) {
+            let off = (step - 20) * 4_800;
+            spk2_voice[off..off + 4_800].to_vec()
+        } else if (29..35).contains(&step) {
+            let off = (step - 29) * 4_800;
+            spk3_voice[off..off + 4_800].to_vec()
+        } else if (38..44).contains(&step) {
+            let off = (step - 38) * 4_800;
+            spk1_voice[off..off + 4_800].to_vec()
+        } else {
+            silence_100ms.clone()
+        };
+
+        ch0_chunks.push(FixtureAudioChunk::new(ch0, ht));
+        ch1_chunks.push(FixtureAudioChunk::new(ch1, ht).with_running_output(true));
+    }
+
+    let mic = FixtureMicSource::new(48_000, ch0_chunks);
+    let tap = FixtureTapSource::new(48_000, ch1_chunks, TransportType::Bluetooth);
+    let asr = ScriptedSingleAsr::new([
+        "Speaker one kicks off the review.",
+        "Me confirms the timeline.",
+        "Speaker two shares design notes.",
+        "Speaker three raises a security check.",
+        "Speaker one wraps up action items.",
+    ]);
+
+    let mut cfg = MeetingConfig::new("meeting-diarize-001");
+    cfg.title = Some("Architecture Review".to_owned());
+    cfg.vad.clause_pause_ms = 200;
+    cfg.vad.pre_roll_ms = 64;
+    cfg.diarizer.acoustic_fallback_enabled = true;
+
+    let mut session = MeetingSession::start(
+        cfg,
+        mic,
+        tap,
+        Box::new(EnergySpectralVad::new()),
+        Box::new(EnergySpectralVad::new()),
+        asr,
+        store,
+        timebase,
+    )?;
+    assert_eq!(session.diarizer_backend_name(), "acoustic-cluster");
+
+    let mut observed_event_speakers = Vec::new();
+    for ev in session.drain_available(60)? {
+        if let MeetingEvent::SegmentCommitted { segment, .. } = ev {
+            observed_event_speakers.push(segment.speaker.to_speaker_label());
+        }
+    }
+    for ev in session.stop()? {
+        if let MeetingEvent::SegmentCommitted { segment, .. } = ev {
+            observed_event_speakers.push(segment.speaker.to_speaker_label());
+        }
+    }
+
+    let expected_speakers = vec![
+        SpeakerLabel::Speaker(1),
+        SpeakerLabel::Me,
+        SpeakerLabel::Speaker(2),
+        SpeakerLabel::Speaker(3),
+        SpeakerLabel::Speaker(1),
+    ];
+    assert_eq!(observed_event_speakers, expected_speakers);
+
+    let loaded = session
+        .store()
+        .load("meeting-diarize-001")?
+        .ok_or("expected encrypted diarized transcript")?;
+    let persisted_speakers: Vec<SpeakerLabel> =
+        loaded.record.segments.iter().map(|s| s.speaker).collect();
+    assert_eq!(persisted_speakers, expected_speakers);
+
+    let rendered_md = owo_store::render_transcript_markdown(&loaded);
+    for rendered in [loaded.clean_text.as_str(), rendered_md.as_str()] {
+        assert!(
+            rendered.contains("Me: Me confirms the timeline."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Speaker 1: Speaker one kicks off the review."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Speaker 2: Speaker two shares design notes."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Speaker 3: Speaker three raises a security check."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Speaker 1: Speaker one wraps up action items."),
+            "{rendered}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn end_to_end_surfaces_mic_and_tap_audio_drops_as_events_and_stats()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new("e2e-drops")?;
+    let store = TranscriptStore::open(dir.path(), InMemoryKeyProvider::new())?;
+
+    let mic = FixtureMicSource::new(16_000, Vec::new()).with_dropped_samples(128);
+    let tap = FixtureTapSource::new(16_000, Vec::new(), TransportType::Bluetooth)
+        .with_dropped_samples(512);
+
+    let mut session = MeetingSession::start(
+        MeetingConfig::new("meeting-drops-001"),
+        mic,
+        tap,
+        Box::new(EnergySpectralVad::new()),
+        Box::new(EnergySpectralVad::new()),
+        ScriptedSingleAsr::new([]),
+        store,
+        HostTimeBase::NANOS_1TO1,
+    )?;
+
+    let events = session.step()?;
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        MeetingEvent::AudioDropped {
+            speaker: owo_meeting::MeetingSpeaker::Me,
+            dropped_samples: 128,
+            total_dropped_samples: 128,
+        }
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        MeetingEvent::AudioDropped {
+            speaker: owo_meeting::MeetingSpeaker::Others,
+            dropped_samples: 512,
+            total_dropped_samples: 512,
+        }
+    )));
+
+    let second = session.step()?;
+    assert!(
+        !second
+            .iter()
+            .any(|ev| matches!(ev, MeetingEvent::AudioDropped { .. }))
+    );
+
+    let stats = session.stats();
+    assert_eq!(stats.ch0_dropped_samples, 128);
+    assert_eq!(stats.ch1_dropped_samples, 512);
+
+    let _ = session.stop()?;
+    Ok(())
+}

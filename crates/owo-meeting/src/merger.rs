@@ -36,16 +36,25 @@ pub(crate) fn wipe_f32_vec_all_capacity(buf: &mut Vec<f32>) {
     buf.zeroize();
 }
 
-/// Canonical dual-channel meeting speaker identifier.
+/// Canonical meeting speaker identifier across `Ch0 (Me)` and `Ch1 (Others / Speaker N)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MeetingSpeaker {
     /// Local microphone stream (`Ch0: Me`).
     Me,
-    /// Remote system / app audio tap stream (`Ch1: Others`).
+    /// Remote system / app audio tap stream (`Ch1: Others`, undiarized fallback).
     Others,
+    /// Diarized remote speaker slot (`Ch1: Speaker 1`, `Speaker 2`, …).
+    Speaker(u8),
 }
 
 impl MeetingSpeaker {
+    /// Returns `true` when this speaker came from the remote `Ch1` system/app audio tap.
+    #[inline]
+    #[must_use]
+    pub const fn is_remote(self) -> bool {
+        matches!(self, Self::Others | Self::Speaker(_))
+    }
+
     /// Converts into `owo-core`'s [`SpeakerLabel`] for encrypted `owo-store` persistence.
     #[inline]
     #[must_use]
@@ -53,6 +62,18 @@ impl MeetingSpeaker {
         match self {
             Self::Me => SpeakerLabel::Me,
             Self::Others => SpeakerLabel::Others,
+            Self::Speaker(num) => SpeakerLabel::Speaker(num),
+        }
+    }
+
+    /// Converts from `owo-core`'s [`SpeakerLabel`] into [`MeetingSpeaker`].
+    #[inline]
+    #[must_use]
+    pub const fn from_speaker_label(label: SpeakerLabel) -> Self {
+        match label {
+            SpeakerLabel::Me => Self::Me,
+            SpeakerLabel::Others => Self::Others,
+            SpeakerLabel::Speaker(num) => Self::Speaker(num),
         }
     }
 }
@@ -393,7 +414,7 @@ impl ChronologicalMerger {
             MeetingSpeaker::Me => {
                 self.ch0_watermark_ms = self.ch0_watermark_ms.max(watermark_ms);
             }
-            MeetingSpeaker::Others => {
+            MeetingSpeaker::Others | MeetingSpeaker::Speaker(_) => {
                 self.ch1_watermark_ms = self.ch1_watermark_ms.max(watermark_ms);
             }
         }
@@ -433,11 +454,8 @@ impl ChronologicalMerger {
                 .cmp(&b.start_ms)
                 .then_with(|| a.host_time_ns.cmp(&b.host_time_ns))
                 .then_with(|| {
-                    // Prefer `Others` before `Me` at identical timestamps so bleed dedup sees `Others` first.
-                    let rank = |s: MeetingSpeaker| match s {
-                        MeetingSpeaker::Others => 0_u8,
-                        MeetingSpeaker::Me => 1_u8,
-                    };
+                    // Prefer remote (`Others` / `Speaker(n)`) before `Me` at identical timestamps so bleed dedup sees remote first.
+                    let rank = |s: MeetingSpeaker| if s.is_remote() { 0_u8 } else { 1_u8 };
                     rank(a.speaker).cmp(&rank(b.speaker))
                 })
         });
@@ -463,7 +481,7 @@ impl ChronologicalMerger {
             let pending_others: Vec<(u64, u64, usize)> = pending_snapshot
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| s.speaker == MeetingSpeaker::Others)
+                .filter(|(_, s)| s.speaker.is_remote())
                 .map(|(idx, s)| (s.start_ms, s.end_ms, idx))
                 .collect();
 
@@ -516,7 +534,7 @@ impl ChronologicalMerger {
                 continue;
             }
 
-            if seg.speaker == MeetingSpeaker::Others && self.deduplicator.is_some() {
+            if seg.speaker.is_remote() && self.deduplicator.is_some() {
                 self.recent_others.push_back(RecentOthersSpan {
                     start_ms: seg.start_ms,
                     end_ms: seg.end_ms,

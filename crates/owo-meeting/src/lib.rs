@@ -14,6 +14,8 @@ compile_error!("owo-meeting targets Apple Silicon macOS (aarch64-apple-darwin) e
 pub mod bleed;
 /// Validated Meeting Mode configuration (`TapMode`, permission monitor, bleed guard, VAD).
 pub mod config;
+/// Local Apple Silicon multi-speaker diarization (`SpeakerDiarizer`, online cosine clustering, bundle probe).
+pub mod diarizer;
 /// Typed fail-closed errors and System Settings permission guidance for `owo-meeting`.
 pub mod error;
 /// `mHostTime` chronological merger and single shared serialized `AsrBackend` queue.
@@ -40,6 +42,14 @@ pub use config::{
     MAX_PERMISSION_ZERO_WINDOW_MS, MAX_TAP_BUNDLE_IDS, MAX_TRANSCRIPT_DEDUP_WINDOW_MS,
     MIN_MEETING_CLAUSE_PAUSE_MS, MIN_PERMISSION_ZERO_WINDOW_MS, MeetingConfig,
     PermissionMonitorConfig, TapMode,
+};
+pub use diarizer::{
+    AcousticSpeakerDiarizer, AcousticSpeakerEmbedder, DEFAULT_CENTROID_UPDATE_WEIGHT,
+    DEFAULT_DIARIZER_MAX_SPEAKERS, DEFAULT_DIARIZER_MIN_VOICED_MS, DEFAULT_DIARIZER_MODEL_ID,
+    DEFAULT_DIARIZER_SIMILARITY_THRESHOLD, DiarizerConfig, DiarizerProbeStatus,
+    EmbeddingSpeakerDiarizer, MAX_DIARIZER_SPEAKERS, MIN_DIARIZER_VOICED_MS, NoopDiarizer,
+    OnlineSpeakerClusterer, SpeakerDiarizer, SpeakerEmbedder, new_acoustic_diarizer,
+    probe_diarizer_bundle,
 };
 pub use error::{AUDIO_CAPTURE_PERMISSION_SETTINGS_PATH, MeetingError, MeetingResult};
 pub use merger::{

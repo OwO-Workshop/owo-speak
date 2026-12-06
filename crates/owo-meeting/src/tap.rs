@@ -131,6 +131,12 @@ pub trait MicAudioSource: Send {
     /// Drains up to `dst.len()` mono `f32` samples and returns `Ok(Some((count, start_host_time)))`.
     fn drain_chunk(&mut self, dst: &mut [f32]) -> MeetingResult<Option<(usize, u64)>>;
 
+    /// Total samples the microphone producer dropped because its ring was full; `0` for sources
+    /// that cannot drop.
+    fn dropped_samples(&self) -> u64 {
+        0
+    }
+
     /// Stops microphone capture and wipes any transfer scratch state.
     fn stop(&mut self) -> MeetingResult<()>;
 }
@@ -1792,6 +1798,8 @@ pub struct FixtureTapSource {
     running_output: bool,
     /// Fixed output transport.
     output_transport: TransportType,
+    /// Simulated dropped sample count reported by [`AudioTapSource::dropped_samples`].
+    dropped_samples: u64,
     /// Set by `stop`.
     stopped: bool,
 }
@@ -1810,6 +1818,7 @@ impl FixtureTapSource {
             chunks: chunks.into_iter().collect(),
             running_output: false,
             output_transport,
+            dropped_samples: 0,
             stopped: false,
         }
     }
@@ -1818,6 +1827,13 @@ impl FixtureTapSource {
     #[must_use]
     pub fn with_running_output(mut self, running: bool) -> Self {
         self.running_output = running;
+        self
+    }
+
+    /// Sets a simulated ring-overflow dropped sample count for testing drop reporting.
+    #[must_use]
+    pub fn with_dropped_samples(mut self, dropped_samples: u64) -> Self {
+        self.dropped_samples = dropped_samples;
         self
     }
 
@@ -1854,6 +1870,10 @@ impl AudioTapSource for FixtureTapSource {
         Ok(self.output_transport)
     }
 
+    fn dropped_samples(&self) -> u64 {
+        self.dropped_samples
+    }
+
     /// Marks stopped and discards undrained chunks; never fails.
     fn stop(&mut self) -> MeetingResult<()> {
         self.stopped = true;
@@ -1870,6 +1890,8 @@ pub struct FixtureMicSource {
     timebase: HostTimeBase,
     /// Scripted chunks still to drain.
     chunks: VecDeque<FixtureAudioChunk>,
+    /// Simulated dropped sample count reported by [`MicAudioSource::dropped_samples`].
+    dropped_samples: u64,
     /// Set by `stop`.
     stopped: bool,
 }
@@ -1882,8 +1904,16 @@ impl FixtureMicSource {
             sample_rate_hz,
             timebase: HostTimeBase::APPLE_SILICON_24MHZ,
             chunks: chunks.into_iter().collect(),
+            dropped_samples: 0,
             stopped: false,
         }
+    }
+
+    /// Sets a simulated ring-overflow dropped sample count for testing drop reporting.
+    #[must_use]
+    pub fn with_dropped_samples(mut self, dropped_samples: u64) -> Self {
+        self.dropped_samples = dropped_samples;
+        self
     }
 
     /// Returns `true` if [`MicAudioSource::stop`] was called.
@@ -1907,6 +1937,10 @@ impl MicAudioSource for FixtureMicSource {
             self.timebase,
             None,
         )
+    }
+
+    fn dropped_samples(&self) -> u64 {
+        self.dropped_samples
     }
 
     /// Marks stopped and discards undrained chunks; never fails.

@@ -563,3 +563,87 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
 
     Ok(())
 }
+
+#[test]
+fn encrypted_store_persists_and_exports_multi_speaker_diarized_meeting()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = TestDir::new("diarized-meeting")?;
+    let store = TranscriptStore::open(fixture.path(), InMemoryKeyProvider::new())?;
+
+    let record = TranscriptRecord {
+        record_id: "meeting-diarized-store".to_owned(),
+        mode: SessionMode::Meeting,
+        created_at_unix_ms: 1_700_000_000_000,
+        host_time_ns: 1_000_000_000,
+        segments: vec![
+            TranscriptSegment {
+                speaker: SpeakerLabel::Me,
+                start_ms: 0,
+                end_ms: 1_000,
+                host_time_ns: 1_000_000_000,
+                text: "Let's review the rollout.".to_owned(),
+            },
+            TranscriptSegment {
+                speaker: SpeakerLabel::Speaker(1),
+                start_ms: 1_200,
+                end_ms: 2_400,
+                host_time_ns: 2_200_000_000,
+                text: "Audio capture is green.".to_owned(),
+            },
+            TranscriptSegment {
+                speaker: SpeakerLabel::Speaker(2),
+                start_ms: 2_600,
+                end_ms: 3_800,
+                host_time_ns: 3_600_000_000,
+                text: "Diarization labels look clean.".to_owned(),
+            },
+            TranscriptSegment {
+                speaker: SpeakerLabel::Speaker(3),
+                start_ms: 4_000,
+                end_ms: 5_200,
+                host_time_ns: 5_000_000_000,
+                text: "Ship it.".to_owned(),
+            },
+        ],
+    };
+
+    let stored = StoredTranscript::new(
+        record,
+        1_700_000_005_000,
+        Some("Multi-Speaker Standup".to_owned()),
+        None,
+        "[00:00] Me: Let's review the rollout.\n[00:01] Speaker 1: Audio capture is green.\n[00:02] Speaker 2: Diarization labels look clean.\n[00:04] Speaker 3: Ship it.",
+    )?;
+    store.save(&stored)?;
+
+    let loaded = store
+        .load("meeting-diarized-store")?
+        .ok_or("expected diarized meeting record")?;
+    assert_eq!(loaded.record.segments[0].speaker, SpeakerLabel::Me);
+    assert_eq!(loaded.record.segments[1].speaker, SpeakerLabel::Speaker(1));
+    assert_eq!(loaded.record.segments[2].speaker, SpeakerLabel::Speaker(2));
+    assert_eq!(loaded.record.segments[3].speaker, SpeakerLabel::Speaker(3));
+
+    let md = owo_store::render_transcript_markdown(&loaded);
+    assert!(
+        md.contains("[00:00.0] Me: Let's review the rollout."),
+        "{}",
+        md.as_str()
+    );
+    assert!(
+        md.contains("[00:01.2] Speaker 1: Audio capture is green."),
+        "{}",
+        md.as_str()
+    );
+    assert!(
+        md.contains("[00:02.6] Speaker 2: Diarization labels look clean."),
+        "{}",
+        md.as_str()
+    );
+    assert!(
+        md.contains("[00:04.0] Speaker 3: Ship it."),
+        "{}",
+        md.as_str()
+    );
+    Ok(())
+}
