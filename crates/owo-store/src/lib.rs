@@ -28,8 +28,7 @@ pub use control_socket::{
     ServicePermissionKind, ServiceRpcHandler, ServiceRpcRequest, ServiceRpcResponse,
     ServiceSettingsPane, SettingsResponse, SnippetsResponse, StatusResponse,
     TranscriptCopyResponse, TranscriptFlagResponse, TranscriptViewResponse, build_feedback_summary,
-    check_peer_euid, handle_raw_request, handle_raw_request_with_context,
-    handle_raw_request_with_service_rpc, verify_peer_credentials,
+    check_peer_euid, handle_raw_request, handle_raw_request_with_context, verify_peer_credentials,
 };
 pub use error::{StoreError, StoreResult};
 pub use feedback::{

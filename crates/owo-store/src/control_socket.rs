@@ -144,7 +144,7 @@ pub enum ServiceRpcRequest {
 pub struct DictationActionResponse {
     /// Whether dictation is currently active after handling the request.
     pub active: bool,
-    /// Current live dictation state label (`idle`, `listening`, `processing`, `command_mode`).
+    /// Current live dictation state label (`idle`, `listening`, `transcribing`, `command_mode`).
     pub state: String,
 }
 
@@ -702,7 +702,7 @@ pub fn handle_raw_request_with_context<K: KeyProvider>(
 
 /// Dispatches a single raw JSON request frame with optional live state, feedback provider,
 /// and Service RPC handler.
-pub fn handle_raw_request_with_service_rpc<K: KeyProvider>(
+fn handle_raw_request_with_service_rpc<K: KeyProvider>(
     store: &TranscriptStore<K>,
     config_dir: &Path,
     vocab_mode: VocabLoadMode,
@@ -1056,8 +1056,8 @@ fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, name: &str) -> MutexGuard<'a, T> 
     })
 }
 
-/// Hardened opt-in Unix domain socket server exposing read-only transcript/snippet/feedback queries
-/// and bounded `watch_events` NDJSON streaming.
+/// Hardened Unix domain socket server exposing transcript/snippet/feedback queries,
+/// Service RPC actions, and bounded `watch_events` NDJSON streaming.
 ///
 /// Dropping an unspawned server unlinks the socket file it bound.
 pub struct ControlSocketServer<K: KeyProvider> {
@@ -1083,9 +1083,10 @@ pub struct ControlSocketServer<K: KeyProvider> {
 }
 
 impl<K: KeyProvider + 'static> ControlSocketServer<K> {
-    /// Binds `control.sock` ONLY when `config.mux_control_socket_enabled == true`.
+    /// Binds `control.sock` ONLY when `config.mux_control_socket_enabled == true` (default ON for
+    /// headless OwO Speak; explicit `false` opts out).
     ///
-    /// Returns `Ok(None)` without touching the filesystem when disabled (default). When enabled,
+    /// Returns `Ok(None)` without touching the filesystem when disabled. When enabled,
     /// creates the `0700` parent if needed and replaces a stale socket the user owns. Fails on a
     /// temp-dir path, a path with no parent or filename, a symlink or non-socket in the way,
     /// or a bind whose result is not a `0600` socket owned by this user.

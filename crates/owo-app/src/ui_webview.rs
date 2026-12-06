@@ -340,12 +340,12 @@ fn render_status_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
         .unwrap_or_else(|| "none".to_owned());
     let sock_label = if snapshot.config.mux_control_socket_enabled {
         if snapshot.control_socket_present {
-            "Opted-in (bound 0600)"
+            "Enabled (bound 0600)"
         } else {
-            "Opted-in (idle)"
+            "Enabled (idle)"
         }
     } else {
-        "Disabled (fail-closed default)"
+        "Disabled (opted out in speak.toml)"
     };
 
     let _ = writeln!(

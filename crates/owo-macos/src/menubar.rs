@@ -3,7 +3,7 @@
 //! Exposes Dictation status + hotkey summary, `AppleFnUsageType` conflict banner, Meeting Mode
 //! toggle with live tabular elapsed timer (`MM:SS` / `HH:MM:SS`) and silent-zero `AudioCapture`
 //! trap alert, quick actions (Copy/Export Last Transcript, Transcripts Folder, Snippets,
-//! Personal Dictionary, opt-in `OwO Mux` `control.sock` toggle defaulting OFF, Open Settings),
+//! Personal Dictionary, `control.sock` toggle defaulting ON for headless Speak, Open Settings),
 //! TCC permissions status with System Settings deep links, and clean Quit.
 
 use std::cell::RefCell;

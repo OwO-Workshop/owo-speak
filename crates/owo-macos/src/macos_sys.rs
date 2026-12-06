@@ -112,7 +112,7 @@ unsafe extern "C" {
 
 /// Maps `AVAuthorizationStatus` (`0 = NotDetermined`, `1 = Restricted`, `2 = Denied`, `3 = Authorized`)
 /// to [`MicrophoneTccStatus`]. Unknown values fail closed to [`MicrophoneTccStatus::NotDetermined`].
-pub fn parse_av_authorization_status(raw: isize) -> MicrophoneTccStatus {
+fn parse_av_authorization_status(raw: isize) -> MicrophoneTccStatus {
     match raw {
         3 => MicrophoneTccStatus::Granted,
         1 | 2 => MicrophoneTccStatus::Denied,
