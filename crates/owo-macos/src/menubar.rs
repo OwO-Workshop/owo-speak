@@ -278,7 +278,7 @@ pub struct MenuBarState {
     pub meeting: MeetingTimerState,
     /// Whether at least one transcript exists to copy or export.
     pub has_last_transcript: bool,
-    /// Opt-in `OwO Mux` local `control.sock` toggle (strictly `false` / OFF by default).
+    /// Local `control.sock` Service RPC & query socket toggle (`true` / ON by default for headless Speak).
     pub control_socket_enabled: bool,
     /// Opt-in dogfood feedback vault enabled (`false` / OFF by default).
     #[serde(default)]
@@ -298,7 +298,7 @@ impl Default for MenuBarState {
             fn_conflict: FnConflictStatus::None,
             meeting: MeetingTimerState::default(),
             has_last_transcript: false,
-            control_socket_enabled: false,
+            control_socket_enabled: true,
             feedback_enabled: false,
             permissions: TccPermissionsState::default(),
             notice: None,
@@ -893,21 +893,21 @@ mod tests {
     }
 
     #[test]
-    fn default_menu_model_has_control_socket_off_and_honest_tcc_rows() {
+    fn default_menu_model_has_control_socket_on_and_honest_tcc_rows() {
         let state = MenuBarState::default();
-        assert!(!state.control_socket_enabled);
+        assert!(state.control_socket_enabled);
         assert_eq!(status_bar_title(&state), "");
         assert!(!state.should_show_fn_conflict_warning());
 
         let items = build_menu_model(&state);
 
-        // Control socket toggle defaults OFF (checked = Some(false)).
+        // Control socket toggle defaults ON (checked = Some(true)) for headless OwO Speak.
         let sock_item = items.iter().find(|it| {
             matches!(
                 it,
                 MenuBarItem::Action {
                     action: MenuBarAction::ToggleControlSocket,
-                    checked: Some(false),
+                    checked: Some(true),
                     ..
                 }
             )

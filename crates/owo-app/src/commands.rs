@@ -1,12 +1,14 @@
 //! Command handlers for `owo-speak` CLI with injectable environment seams for headless tests.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_asr::{
     AcousticSummary, AsrMetrics, AsrSegment, AsrTranscript, FixtureAsrBackend, HallucinationFilter,
@@ -44,12 +46,13 @@ use owo_meeting::{
     FixtureAudioChunk, FixtureMicSource, FixtureTapSource, MeetingConfig, MeetingSession, TapMode,
 };
 use owo_store::{
-    ControlSocketHandle, ControlSocketServer, DICTIONARY_TOML_FILENAME, FeedbackStore,
-    MAX_CONTROL_REQUEST_BYTES, MAX_DICTIONARY_ENTRIES, SNIPPETS_TOML_FILENAME, StoredTranscript,
-    TranscriptStore, VocabLoadMode, default_app_support_dir, default_control_socket_path,
-    default_transcript_store_dir, default_vocab_config_dir, load_dictionary, load_dictionary_toml,
-    load_snippets, load_snippets_toml, render_transcript_markdown, validate_non_tmp_dir,
-    validate_transcript_id,
+    ControlErrorBody, ControlPipeRpcRequest, ControlResponse, ControlSocketHandle,
+    ControlSocketServer, DICTIONARY_TOML_FILENAME, FeedbackStore, MAX_CONTROL_REQUEST_BYTES,
+    MAX_DICTIONARY_ENTRIES, RpcResponseSink, SNIPPETS_TOML_FILENAME, ServiceRpcHandler,
+    ServiceRpcRequest, ServiceRpcResponse, StoredTranscript, TranscriptStore, VocabLoadMode,
+    default_app_support_dir, default_control_socket_path, default_transcript_store_dir,
+    default_vocab_config_dir, load_dictionary, load_dictionary_toml, load_snippets,
+    load_snippets_toml, render_transcript_markdown, validate_non_tmp_dir, validate_transcript_id,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -411,17 +414,147 @@ where
 /// Returns a notice without binding anything when `speak.toml` leaves the socket disabled.
 /// Lines over `MAX_CONTROL_REQUEST_BYTES` or not UTF-8 are dropped whole; a malformed line is
 /// reported on stderr and skipped. Fails on a config, bind or stdin read error.
+/// Maximum concurrent in-flight Service RPC requests bridged over the `owo-ui` stdout/stdin pipe.
+const MAX_PENDING_PIPE_RPCS: usize = 32;
+/// Maximum wait for `owo-ui` to answer a bridged Service RPC (strictly under the 2 s socket timeout).
+const PIPE_RPC_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Bidirectional JSONL RPC bridge between `owo-speak control-socket serve` and its parent `owo-ui`.
+struct PipeRpcBridge {
+    next_id: AtomicU64,
+    pending: Mutex<HashMap<u64, mpsc::SyncSender<ControlResponse<ServiceRpcResponse>>>>,
+    stdout_lock: Mutex<()>,
+}
+
+impl PipeRpcBridge {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            stdout_lock: Mutex::new(()),
+        }
+    }
+
+    /// Sends `request` over stdout as one JSONL [`ControlPipeRpcRequest`] and awaits the matching
+    /// [`ControlPipeMessage::RpcResponse`] delivered via [`Self::complete`].
+    fn call(&self, request: ServiceRpcRequest) -> Result<ServiceRpcResponse, ControlErrorBody> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut pending = self.pending.lock().map_err(|_| ControlErrorBody {
+                code: "internal_error".to_owned(),
+                message: "control socket RPC bridge lock poisoned".to_owned(),
+            })?;
+            if pending.len() >= MAX_PENDING_PIPE_RPCS {
+                return Err(ControlErrorBody {
+                    code: "busy".to_owned(),
+                    message: format!(
+                        "too many concurrent control.sock RPC requests (max {MAX_PENDING_PIPE_RPCS})"
+                    ),
+                });
+            }
+            pending.insert(id, tx);
+        }
+
+        let frame = ControlPipeRpcRequest { id, request };
+        let encoded = match serde_json::to_string(&frame) {
+            Ok(line) => line,
+            Err(err) => {
+                self.remove_pending(id);
+                return Err(ControlErrorBody {
+                    code: "internal_error".to_owned(),
+                    message: format!("failed to encode Service RPC pipe frame: {err}"),
+                });
+            }
+        };
+
+        let write_result = self
+            .stdout_lock
+            .lock()
+            .map_err(|_| "control socket stdout lock poisoned".to_owned())
+            .and_then(|_guard| {
+                let mut stdout = std::io::stdout().lock();
+                stdout
+                    .write_all(encoded.as_bytes())
+                    .and_then(|()| stdout.write_all(b"\n"))
+                    .and_then(|()| stdout.flush())
+                    .map_err(|err| err.to_string())
+            });
+        if let Err(err) = write_result {
+            self.remove_pending(id);
+            return Err(ControlErrorBody {
+                code: "service_unavailable".to_owned(),
+                message: format!(
+                    "failed to forward Service RPC to OwO Speak desktop runtime: {err}"
+                ),
+            });
+        }
+
+        match rx.recv_timeout(PIPE_RPC_TIMEOUT) {
+            Ok(ControlResponse::Ok { data, .. }) => Ok(data),
+            Ok(ControlResponse::Err { error, .. }) => Err(error),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.remove_pending(id);
+                Err(ControlErrorBody {
+                    code: "timeout".to_owned(),
+                    message: "OwO Speak desktop runtime did not answer Service RPC in time"
+                        .to_owned(),
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ControlErrorBody {
+                code: "service_unavailable".to_owned(),
+                message: "OwO Speak desktop runtime disconnected before answering Service RPC"
+                    .to_owned(),
+            }),
+        }
+    }
+
+    /// Delivers a response received on stdin to the waiting socket handler thread.
+    fn complete(&self, id: u64, response: ControlResponse<ServiceRpcResponse>) {
+        if let Ok(mut pending) = self.pending.lock()
+            && let Some(tx) = pending.remove(&id)
+        {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "caller may have already timed out and dropped its receiver"
+            )]
+            let _ = tx.try_send(response);
+        }
+    }
+
+    /// Drops all pending waiters so in-flight calls fail fast when the pipe closes.
+    fn cancel_all(&self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.clear();
+        }
+    }
+
+    fn remove_pending(&self, id: u64) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&id);
+        }
+    }
+}
+
 fn run_control_socket_serve<K, C>(env: &AppEnv<K, C>) -> AppResult<String>
 where
     K: KeyProvider + Clone + Send + Sync + 'static,
     C: ClipboardCopier,
 {
     let config = load_speak_config(&env.paths.config_path)?;
-    let Some(handle) = start_opt_in_control_socket_with_feedback(
+    let bridge = Arc::new(PipeRpcBridge::new());
+    let call_bridge = Arc::clone(&bridge);
+    let rpc_handler: ServiceRpcHandler = Arc::new(move |req| call_bridge.call(req));
+    let sink_bridge = Arc::clone(&bridge);
+    let rpc_sink: RpcResponseSink = Arc::new(move |id, resp| sink_bridge.complete(id, resp));
+
+    let Some(handle) = start_control_socket_with_feedback_and_rpc(
         &env.paths,
         &config,
         env.key_provider.clone(),
         env.feedback_key_provider.clone(),
+        Some(rpc_handler),
+        Some(rpc_sink),
     )?
     else {
         return Ok(
@@ -469,12 +602,13 @@ where
             }
         }
     }
+    bridge.cancel_all();
     drop(handle);
     Ok(String::new())
 }
 
-/// Loads `~/.config/owo/speak.toml` if present, otherwise returns fail-closed defaults
-/// (`mux_control_socket_enabled = false`).
+/// Loads `~/.config/owo/speak.toml` if present, otherwise returns defaults
+/// (`mux_control_socket_enabled = true` for headless OwO Speak).
 pub fn load_speak_config(config_path: &Path) -> AppResult<SpeakConfig> {
     let Some(parent) = config_path.parent() else {
         return Ok(SpeakConfig::default());
@@ -521,12 +655,11 @@ pub fn start_opt_in_control_socket<K: KeyProvider + Send + Sync + 'static>(
     Ok(server.map(ControlSocketServer::spawn).transpose()?)
 }
 
-/// Starts the opt-in read-only `control.sock` v2 server with an attached isolated
-/// [`FeedbackStore`] for zero-raw-text `get_feedback_summary` queries.
+/// Starts the `control.sock` v2 server with an attached isolated [`FeedbackStore`] for
+/// zero-raw-text `get_feedback_summary` queries.
 ///
-/// Returns `Ok(None)` when disabled, binding nothing. A feedback vault that fails to open is
-/// reported on stderr and left off; the socket still serves transcripts. Fails when the
-/// transcript store cannot open or the socket cannot bind or spawn.
+/// Returns `Ok(None)` when disabled in `speak.toml`, binding nothing. A feedback vault that
+/// fails to open is reported on stderr and left off; the socket still serves transcripts.
 pub fn start_opt_in_control_socket_with_feedback<
     K: KeyProvider + Send + Sync + 'static,
     FK: KeyProvider + Send + Sync + 'static,
@@ -535,6 +668,29 @@ pub fn start_opt_in_control_socket_with_feedback<
     config: &SpeakConfig,
     key_provider: K,
     feedback_key_provider: FK,
+) -> AppResult<Option<ControlSocketHandle>> {
+    start_control_socket_with_feedback_and_rpc(
+        paths,
+        config,
+        key_provider,
+        feedback_key_provider,
+        None,
+        None,
+    )
+}
+
+/// Starts `control.sock` with optional feedback store, live [`ServiceRpcHandler`], and
+/// [`RpcResponseSink`] for the `owo-ui` stdin/stdout pipe bridge.
+fn start_control_socket_with_feedback_and_rpc<
+    K: KeyProvider + Send + Sync + 'static,
+    FK: KeyProvider + Send + Sync + 'static,
+>(
+    paths: &AppPaths,
+    config: &SpeakConfig,
+    key_provider: K,
+    feedback_key_provider: FK,
+    service_rpc_handler: Option<ServiceRpcHandler>,
+    rpc_response_sink: Option<RpcResponseSink>,
 ) -> AppResult<Option<ControlSocketHandle>> {
     let store = Arc::new(TranscriptStore::open(&paths.store_dir, key_provider)?);
     let Some(mut server) = ControlSocketServer::bind_if_enabled(
@@ -554,6 +710,12 @@ pub fn start_opt_in_control_socket_with_feedback<
         Err(err) => {
             eprintln!("owo-speak: feedback vault did not open, feedback summary is off: {err}")
         }
+    }
+    if let Some(handler) = service_rpc_handler {
+        server = server.with_service_rpc_handler(handler);
+    }
+    if let Some(sink) = rpc_response_sink {
+        server = server.with_rpc_response_sink(sink);
     }
     Ok(Some(server.spawn()?))
 }
@@ -1895,12 +2057,12 @@ where
     let (sock_status, sock_detail) = if !cfg.mux_control_socket_enabled && !sock_exists {
         (
             "ok",
-            "control.sock disabled by default and absent on disk".to_owned(),
+            "control.sock disabled in speak.toml and absent on disk".to_owned(),
         )
     } else if cfg.mux_control_socket_enabled {
         (
-            "info",
-            format!("control.sock opted in via speak.toml (exists={sock_exists})"),
+            "ok",
+            format!("control.sock enabled (default-on; exists={sock_exists})"),
         )
     } else {
         (

@@ -16,7 +16,7 @@ fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
 #[test]
 fn speak_config_defaults_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
     let config = SpeakConfig::default();
-    assert!(!config.mux_control_socket_enabled);
+    assert!(config.mux_control_socket_enabled);
     assert!(!config.meeting.retain_raw_audio);
     assert!(!config.command.allow_accessibility_context);
     assert_eq!(config.hotkeys.mode, HotkeyMode::EventTapOptIn);
@@ -34,7 +34,10 @@ fn speak_config_defaults_fail_closed() -> Result<(), Box<dyn std::error::Error>>
 fn speak_config_empty_toml_yields_fail_closed_defaults() -> Result<(), Box<dyn std::error::Error>> {
     let config = SpeakConfig::from_toml_str("")?;
     assert_eq!(config, SpeakConfig::default());
-    assert!(!config.mux_control_socket_enabled);
+    assert!(config.mux_control_socket_enabled);
+
+    let opted_out = SpeakConfig::from_toml_str("mux_control_socket_enabled = false\n")?;
+    assert!(!opted_out.mux_control_socket_enabled);
     Ok(())
 }
 
