@@ -12,10 +12,11 @@ use std::ptr::{self, NonNull};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2::{MainThreadMarker, sel};
+use objc2::runtime::{AnyClass, Bool, ProtocolObject};
+use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{
     NSPasteboard, NSPasteboardAccessBehavior, NSPasteboardItem, NSPasteboardWriting, NSWorkspace,
 };
@@ -40,6 +41,7 @@ use crate::injection::{
     PasteboardAccessBehavior, PasteboardBackend, PasteboardItemSnapshot, PasteboardSnapshot,
     TransientMarkers,
 };
+use crate::menubar::MicrophoneTccStatus;
 use crate::repo::validate_clean_absolute_path;
 use crate::security::{
     DEFAULT_SURROUNDING_AFTER_CHARS, DEFAULT_SURROUNDING_BEFORE_CHARS, FocusSnapshot, KVK_ANSI_V,
@@ -101,6 +103,66 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn CFHash(cf: *const CFType) -> usize;
     fn CFRelease(cf: *const c_void);
+}
+
+#[link(name = "AVFoundation", kind = "framework")]
+unsafe extern "C" {
+    static AVMediaTypeAudio: *const NSString;
+}
+
+/// Maps `AVAuthorizationStatus` (`0 = NotDetermined`, `1 = Restricted`, `2 = Denied`, `3 = Authorized`)
+/// to [`MicrophoneTccStatus`]. Unknown values fail closed to [`MicrophoneTccStatus::NotDetermined`].
+fn parse_av_authorization_status(raw: isize) -> MicrophoneTccStatus {
+    match raw {
+        3 => MicrophoneTccStatus::Granted,
+        1 | 2 => MicrophoneTccStatus::Denied,
+        _ => MicrophoneTccStatus::NotDetermined,
+    }
+}
+
+/// Queries current Microphone (`kTCCServiceMicrophone`) TCC authorization via
+/// `+[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]` without prompting.
+pub fn microphone_authorization_status() -> MicrophoneTccStatus {
+    let Some(cls) = AnyClass::get(c"AVCaptureDevice") else {
+        return MicrophoneTccStatus::NotDetermined;
+    };
+    // SAFETY: `AVMediaTypeAudio` is an immutable `AVFoundation` constant initialized before `main`,
+    // and `+[AVCaptureDevice authorizationStatusForMediaType:]` is thread-safe and returns `NSInteger`.
+    let raw: isize = unsafe {
+        let media_type = AVMediaTypeAudio;
+        if media_type.is_null() {
+            return MicrophoneTccStatus::NotDetermined;
+        }
+        msg_send![cls, authorizationStatusForMediaType: media_type]
+    };
+    parse_av_authorization_status(raw)
+}
+
+/// Requests Microphone (`kTCCServiceMicrophone`) TCC authorization in-process via
+/// `+[AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:]`
+/// when status is `NotDetermined`, returning the current status immediately without blocking.
+pub fn request_microphone_access_prompt() -> MicrophoneTccStatus {
+    let status = microphone_authorization_status();
+    if status != MicrophoneTccStatus::NotDetermined {
+        return status;
+    }
+    let Some(cls) = AnyClass::get(c"AVCaptureDevice") else {
+        return MicrophoneTccStatus::NotDetermined;
+    };
+    let handler = RcBlock::new(|_granted: Bool| {});
+    // SAFETY: `AVMediaTypeAudio` is an immutable `AVFoundation` constant; `RcBlock` provides a
+    // heap-copied Objective-C block matching `void (^)(BOOL)` retained by `AVFoundation` until invoked.
+    unsafe {
+        let media_type = AVMediaTypeAudio;
+        if !media_type.is_null() {
+            let _: () = msg_send![
+                cls,
+                requestAccessForMediaType: media_type,
+                completionHandler: &*handler
+            ];
+        }
+    }
+    MicrophoneTccStatus::NotDetermined
 }
 
 /// Runs a fallible closure synchronously on the macOS main thread, avoiding deadlock if already on main.
@@ -1307,7 +1369,10 @@ pub(crate) fn extract_hostname_only(raw_url: &str) -> Option<String> {
 mod tests {
     use crate::security::is_terminal_bundle;
 
-    use super::{MAX_UNBUNDLED_NAME_LEN, extract_hostname_only, resolve_frontmost_bundle_id};
+    use super::{
+        MAX_UNBUNDLED_NAME_LEN, MicrophoneTccStatus, extract_hostname_only,
+        parse_av_authorization_status, resolve_frontmost_bundle_id,
+    };
 
     #[test]
     fn extract_hostname_only_strips_paths_queries_ports_and_userinfo() {
@@ -1393,5 +1458,29 @@ mod tests {
         };
         assert!(cap_suffix.len() <= MAX_UNBUNDLED_NAME_LEN);
         assert!(!cap_suffix.ends_with('-'));
+    }
+
+    #[test]
+    fn parse_av_authorization_status_maps_all_cases() {
+        assert_eq!(
+            parse_av_authorization_status(0),
+            MicrophoneTccStatus::NotDetermined
+        );
+        assert_eq!(
+            parse_av_authorization_status(1),
+            MicrophoneTccStatus::Denied
+        );
+        assert_eq!(
+            parse_av_authorization_status(2),
+            MicrophoneTccStatus::Denied
+        );
+        assert_eq!(
+            parse_av_authorization_status(3),
+            MicrophoneTccStatus::Granted
+        );
+        assert_eq!(
+            parse_av_authorization_status(99),
+            MicrophoneTccStatus::NotDetermined
+        );
     }
 }

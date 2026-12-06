@@ -14,9 +14,13 @@ use owo_core::{
     TranscriptSegment, atomic_write_private,
 };
 use owo_store::{
-    CONTROL_PROTOCOL_VERSION, ControlRequest, ControlResponse, ControlSocketClient,
-    ControlSocketServer, DictionaryResponse, MAX_CONTROL_REQUEST_BYTES, SettingsResponse,
-    SnippetsResponse, StatusResponse, StoreError, StoredTranscript, TranscriptAppContext,
+    CONTROL_PROTOCOL_VERSION, ControlErrorBody, ControlPipeMessage, ControlRequest,
+    ControlResponse, ControlSocketClient, ControlSocketServer, DictationActionResponse,
+    DictionaryResponse, MAX_CONTROL_REQUEST_BYTES, MeetingActionResponse,
+    PermissionOpenSettingsResponse, PermissionRequestAction, PermissionRequestResponse,
+    PermissionsStatusResponse, ServicePermissionKind, ServiceRpcRequest, ServiceRpcResponse,
+    ServiceSettingsPane, SettingsResponse, SnippetsResponse, StatusResponse, StoreError,
+    StoredTranscript, TranscriptAppContext, TranscriptCopyResponse, TranscriptFlagResponse,
     TranscriptPage, TranscriptStore, TranscriptViewResponse, VocabLoadMode, check_peer_euid,
     save_dictionary_encrypted, save_snippets_encrypted, verify_peer_credentials,
 };
@@ -157,18 +161,23 @@ fn sample_transcript(id: &str, ts: u64, title: &str) -> Result<StoredTranscript,
     )
 }
 
-/// The default `SpeakConfig` leaves the socket off: `bind_if_enabled` returns `None` and creates
-/// neither the socket nor its parent dir.
+/// Explicitly opting out (`mux_control_socket_enabled = false`) leaves the socket off:
+/// `bind_if_enabled` returns `None` and creates neither the socket nor its parent dir.
 #[test]
-fn control_socket_disabled_by_default_binds_nothing() -> Result<(), Box<dyn std::error::Error>> {
+fn control_socket_opt_out_binds_nothing() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = ShortTestDir::new("off")?;
     let store = Arc::new(TranscriptStore::open(
         fixture.path().join("t"),
         InMemoryKeyProvider::new(),
     )?);
     let socket_path = fixture.path().join("nope/control.sock");
-    let cfg = SpeakConfig::default();
-    assert!(!cfg.mux_control_socket_enabled);
+    let default_cfg = SpeakConfig::default();
+    assert!(default_cfg.mux_control_socket_enabled);
+
+    let cfg = SpeakConfig {
+        mux_control_socket_enabled: false,
+        ..default_cfg
+    };
 
     let bound = ControlSocketServer::bind_if_enabled(
         &cfg,
@@ -828,5 +837,310 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
     drop(rep_reader);
     handle.shutdown()?;
     assert!(!bound_path.exists());
+    Ok(())
+}
+
+/// Every Service RPC verb (`dictation.start|stop`, `meeting.start|stop`, `transcript.copy_last`,
+/// `transcript.flag_last`, `permissions.status|request|open_settings`) is served over the `0600`
+/// `getpeereid()`-authenticated socket, rejects unknown fields/permissions, propagates handler
+/// errors, and returns `service_unavailable` when no live runtime is attached.
+#[test]
+fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = ShortTestDir::new("rpc")?;
+    let store = Arc::new(TranscriptStore::open(
+        fixture.path().join("t"),
+        InMemoryKeyProvider::new(),
+    )?);
+    let cfg = SpeakConfig::default();
+    assert!(cfg.mux_control_socket_enabled);
+
+    let unattached_path = fixture.path().join("no-rpc/control.sock");
+    let unattached_handle = ControlSocketServer::bind_if_enabled(
+        &cfg,
+        &unattached_path,
+        Arc::clone(&store),
+        fixture.path().join("cfg"),
+        VocabLoadMode::EncryptedPreferred,
+    )?
+    .ok_or("expected control.sock bound by default")?
+    .spawn()?;
+    let raw_unavail = request(
+        unattached_handle.socket_path(),
+        &ControlRequest::DictationStart,
+    )?;
+    let resp_unavail: ControlResponse<serde_json::Value> = serde_json::from_slice(&raw_unavail)?;
+    assert!(matches!(
+        resp_unavail,
+        ControlResponse::Err { ok: false, ref error } if error.code == "service_unavailable"
+    ));
+    unattached_handle.shutdown()?;
+
+    let seen_rpc = Arc::new(std::sync::Mutex::new(Vec::<ServiceRpcRequest>::new()));
+    let seen_for_handler = Arc::clone(&seen_rpc);
+    let seen_sink = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let seen_for_sink = Arc::clone(&seen_sink);
+
+    let socket_path = fixture.path().join("run/control.sock");
+    let server = ControlSocketServer::bind_if_enabled(
+        &cfg,
+        &socket_path,
+        store,
+        fixture.path().join("cfg"),
+        VocabLoadMode::EncryptedPreferred,
+    )?
+    .ok_or("expected control.sock bound")?
+    .with_service_rpc_handler(Arc::new(move |req| {
+        seen_for_handler
+            .lock()
+            .map_err(|_| ControlErrorBody {
+                code: "internal_error".to_owned(),
+                message: "lock poisoned".to_owned(),
+            })?
+            .push(req.clone());
+        match req {
+            ServiceRpcRequest::DictationStart => {
+                Ok(ServiceRpcResponse::Dictation(DictationActionResponse {
+                    active: true,
+                    state: "listening".to_owned(),
+                }))
+            }
+            ServiceRpcRequest::DictationStop => {
+                Ok(ServiceRpcResponse::Dictation(DictationActionResponse {
+                    active: false,
+                    state: "idle".to_owned(),
+                }))
+            }
+            ServiceRpcRequest::MeetingStart => {
+                Ok(ServiceRpcResponse::Meeting(MeetingActionResponse {
+                    active: true,
+                    elapsed_secs: 0,
+                }))
+            }
+            ServiceRpcRequest::MeetingStop => {
+                Ok(ServiceRpcResponse::Meeting(MeetingActionResponse {
+                    active: false,
+                    elapsed_secs: 42,
+                }))
+            }
+            ServiceRpcRequest::TranscriptCopyLast => {
+                Ok(ServiceRpcResponse::TranscriptCopy(TranscriptCopyResponse {
+                    copied: true,
+                    record_id: Some("dict-1".to_owned()),
+                }))
+            }
+            ServiceRpcRequest::TranscriptFlagLast => Err(ControlErrorBody {
+                code: "disabled".to_owned(),
+                message: "feedback vault is disabled in speak.toml".to_owned(),
+            }),
+            ServiceRpcRequest::PermissionsStatus => Ok(ServiceRpcResponse::PermissionsStatus(
+                PermissionsStatusResponse {
+                    microphone: "granted".to_owned(),
+                    accessibility: "not_trusted".to_owned(),
+                    audio_capture: "unverified_until_capture".to_owned(),
+                },
+            )),
+            ServiceRpcRequest::PermissionsRequest { permission } => {
+                let (action, status) = match permission {
+                    ServicePermissionKind::Microphone => {
+                        (PermissionRequestAction::AlreadyGranted, "granted")
+                    }
+                    ServicePermissionKind::Accessibility => {
+                        (PermissionRequestAction::Prompted, "not_trusted")
+                    }
+                    ServicePermissionKind::AudioCapture => (
+                        PermissionRequestAction::OpenedSettings,
+                        "unverified_until_capture",
+                    ),
+                };
+                Ok(ServiceRpcResponse::PermissionRequest(
+                    PermissionRequestResponse {
+                        permission,
+                        action,
+                        status: status.to_owned(),
+                    },
+                ))
+            }
+            ServiceRpcRequest::PermissionsOpenSettings { permission } => Ok(
+                ServiceRpcResponse::PermissionOpenSettings(PermissionOpenSettingsResponse {
+                    permission,
+                    opened: true,
+                }),
+            ),
+        }
+    }))
+    .with_rpc_response_sink(Arc::new(move |id, _resp| {
+        if let Ok(mut guard) = seen_for_sink.lock() {
+            guard.push(id);
+        }
+    }));
+
+    let handle = server.spawn()?;
+    let sock = handle.socket_path().to_path_buf();
+
+    let raw = request(&sock, &ControlRequest::DictationStart)?;
+    let resp: ControlResponse<DictationActionResponse> = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        resp,
+        ControlResponse::Ok {
+            ok: true,
+            data: DictationActionResponse {
+                active: true,
+                state: "listening".to_owned(),
+            },
+        }
+    );
+    let raw = request(&sock, &ControlRequest::DictationStop)?;
+    let resp: ControlResponse<DictationActionResponse> = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        resp,
+        ControlResponse::Ok {
+            ok: true,
+            data: DictationActionResponse {
+                active: false,
+                state: "idle".to_owned(),
+            },
+        }
+    );
+
+    let raw = request(&sock, &ControlRequest::MeetingStart)?;
+    let resp: ControlResponse<MeetingActionResponse> = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        resp,
+        ControlResponse::Ok {
+            ok: true,
+            data: MeetingActionResponse {
+                active: true,
+                elapsed_secs: 0,
+            },
+        }
+    );
+    let raw = request(&sock, &ControlRequest::MeetingStop)?;
+    let resp: ControlResponse<MeetingActionResponse> = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        resp,
+        ControlResponse::Ok {
+            ok: true,
+            data: MeetingActionResponse {
+                active: false,
+                elapsed_secs: 42,
+            },
+        }
+    );
+
+    let raw = request(&sock, &ControlRequest::TranscriptCopyLast)?;
+    let resp: ControlResponse<TranscriptCopyResponse> = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        resp,
+        ControlResponse::Ok {
+            ok: true,
+            data: TranscriptCopyResponse {
+                copied: true,
+                record_id: Some("dict-1".to_owned()),
+            },
+        }
+    );
+    let raw = request(&sock, &ControlRequest::TranscriptFlagLast)?;
+    let resp: ControlResponse<TranscriptFlagResponse> = serde_json::from_slice(&raw)?;
+    assert!(matches!(
+        resp,
+        ControlResponse::Err { ok: false, ref error } if error.code == "disabled"
+    ));
+
+    let raw = request(&sock, &ControlRequest::PermissionsStatus)?;
+    let resp: ControlResponse<PermissionsStatusResponse> = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        resp,
+        ControlResponse::Ok {
+            ok: true,
+            data: PermissionsStatusResponse {
+                microphone: "granted".to_owned(),
+                accessibility: "not_trusted".to_owned(),
+                audio_capture: "unverified_until_capture".to_owned(),
+            },
+        }
+    );
+
+    let raw = request(
+        &sock,
+        &ControlRequest::PermissionsRequest {
+            permission: ServicePermissionKind::Accessibility,
+        },
+    )?;
+    let resp: ControlResponse<PermissionRequestResponse> = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        resp,
+        ControlResponse::Ok {
+            ok: true,
+            data: PermissionRequestResponse {
+                permission: ServicePermissionKind::Accessibility,
+                action: PermissionRequestAction::Prompted,
+                status: "not_trusted".to_owned(),
+            },
+        }
+    );
+
+    let raw = send_raw(
+        &sock,
+        b"{\"op\":\"permissions.request\",\"permission\":\"system_audio\"}\n",
+    )?;
+    let resp: ControlResponse<PermissionRequestResponse> = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        resp,
+        ControlResponse::Ok {
+            ok: true,
+            data: PermissionRequestResponse {
+                permission: ServicePermissionKind::AudioCapture,
+                action: PermissionRequestAction::OpenedSettings,
+                status: "unverified_until_capture".to_owned(),
+            },
+        }
+    );
+
+    let raw = request(
+        &sock,
+        &ControlRequest::PermissionsOpenSettings {
+            permission: ServiceSettingsPane::Keyboard,
+        },
+    )?;
+    let resp: ControlResponse<PermissionOpenSettingsResponse> = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        resp,
+        ControlResponse::Ok {
+            ok: true,
+            data: PermissionOpenSettingsResponse {
+                permission: ServiceSettingsPane::Keyboard,
+                opened: true,
+            },
+        }
+    );
+
+    let raw = send_raw(
+        &sock,
+        b"{\"op\":\"permissions.request\",\"permission\":\"screen_recording\"}\n",
+    )?;
+    let resp: ControlResponse<serde_json::Value> = serde_json::from_slice(&raw)?;
+    assert!(matches!(
+        resp,
+        ControlResponse::Err { ok: false, ref error } if error.code == "invalid_request"
+    ));
+
+    let pipe_resp = serde_json::to_string(&ControlPipeMessage::RpcResponse {
+        id: 7,
+        response: ControlResponse::Ok {
+            ok: true,
+            data: ServiceRpcResponse::Dictation(DictationActionResponse {
+                active: true,
+                state: "listening".to_owned(),
+            }),
+        },
+    })?;
+    assert!(handle.apply_pipe_line(&pipe_resp)?);
+    assert_eq!(
+        seen_sink.lock().map_err(|_| "lock poisoned")?.as_slice(),
+        &[7]
+    );
+    assert_eq!(seen_rpc.lock().map_err(|_| "lock poisoned")?.len(), 10);
+
+    handle.shutdown()?;
     Ok(())
 }

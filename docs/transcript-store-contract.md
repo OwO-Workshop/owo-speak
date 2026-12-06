@@ -113,14 +113,17 @@ Every `.owot`, `index.enc`, and `.owoc` file uses `owo_core::crypto`'s binary AE
 
 ---
 
-## 5. Opt-In Read-Only Control Socket (`control.sock`)
+## 5. Local Control Socket (`control.sock`) — Queries & Service RPC
 
 ### Lifecycle & Authentication
 
-- **Fail-closed default:** `SpeakConfig.mux_control_socket_enabled` defaults to `false`. When
-  disabled, `ControlSocketServer::bind_if_enabled` returns `Ok(None)` without creating directories
+- **Default-ON for headless Speak (ADR-0003):** `SpeakConfig.mux_control_socket_enabled` defaults to
+  `true` so `owo ui speak` (via `owo-control`'s `/api/svc/speak/<tool>` proxy) can control
+  dictation/meetings, copy/flag transcripts, and query/request macOS TCC permissions out of the
+  box. Users can still opt out by setting `mux_control_socket_enabled = false` in `speak.toml`, in
+  which case `ControlSocketServer::bind_if_enabled` returns `Ok(None)` without creating directories
   or binding any socket.
-- **Hardened bind:** When opted in, `control.sock` is bound inside a verified `0700` parent
+- **Hardened bind:** When enabled, `control.sock` is bound inside a verified `0700` parent
   directory under a serialized `umask(0o077)` guard, set and verified to exact mode `0600` owned
   by `geteuid()`. Existing symlinks or non-socket files at the socket path fail closed.
 - **Mandatory peer authentication:** On every accepted connection, the server calls macOS
@@ -130,12 +133,16 @@ Every `.owot`, `index.enc`, and `.owoc` file uses `owo_core::crypto`'s binary AE
 ### Framing Limits
 
 - Transport: newline-delimited JSON over `AF_UNIX` `SOCK_STREAM` (one request/response per
-  connection).
+  connection, or NDJSON streaming for `watch_events`).
 - Max request frame: `16 KiB` (`16,384` bytes). Oversized frames return `request_too_large`
   without unbounded allocation.
 - Read/write socket timeout: `2 seconds`.
-- Strictly read-only: zero shell execution, zero write/update/delete verbs (`deny_unknown_fields`
-  on every request schema).
+- Strict allowlist: zero shell execution or arbitrary file verbs (`deny_unknown_fields` on every
+  request schema). Service RPC verbs (`dictation.start`, `dictation.stop`, `meeting.start`,
+  `meeting.stop`, `transcript.copy_last`, `transcript.flag_last`, `permissions.status`,
+  `permissions.request`, `permissions.open_settings`) bridge to the live `owo-ui` process over
+  bounded stdin/stdout JSONL pipes so `owo-ui` keeps zero network/socket symbols and raises macOS
+  TCC prompts in-process.
 
 ### Request & Response Schemas
 

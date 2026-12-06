@@ -398,7 +398,7 @@ impl Default for FeedbackSettings {
 }
 
 /// Top-level user configuration loaded from `~/.config/owo/speak.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SpeakConfig {
     /// Dictation Mode configuration.
@@ -419,8 +419,26 @@ pub struct SpeakConfig {
     pub feedback: FeedbackSettings,
     /// Optional absolute directory override for the encrypted Transcript Store (never `/tmp`).
     pub transcript_store_dir: Option<PathBuf>,
-    /// Opt-in flag enabling the read-only `control.sock` query socket for OwO Mux (fail-closed `false`).
+    /// Enables the `0600` `getpeereid()`-authenticated `control.sock` Service RPC & query socket
+    /// (default `true` for headless OwO Speak; set `false` to opt out).
     pub mux_control_socket_enabled: bool,
+}
+
+impl Default for SpeakConfig {
+    fn default() -> Self {
+        Self {
+            dictation: DictationSettings::default(),
+            meeting: MeetingSettings::default(),
+            command: CommandSettings::default(),
+            hotkeys: HotkeyBinding::default(),
+            models: ModelSelection::default(),
+            style: StyleSettings::default(),
+            hud: HudSettings::default(),
+            feedback: FeedbackSettings::default(),
+            transcript_store_dir: None,
+            mux_control_socket_enabled: true,
+        }
+    }
 }
 
 impl SpeakConfig {
