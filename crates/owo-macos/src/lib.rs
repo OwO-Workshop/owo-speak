@@ -98,7 +98,8 @@ pub use macos_sys::{
     RealAxEditProbeBackend, RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend,
     RealKeyEventBackend, RealPasteboardBackend, detect_terminal_coding_agent,
     invalidate_cached_v_keycode, is_secure_event_input_enabled, match_coding_agent_process_name,
-    query_frontmost_app, resolve_active_v_keycode, resolve_active_z_keycode,
+    microphone_authorization_status, parse_av_authorization_status, query_frontmost_app,
+    request_microphone_access_prompt, resolve_active_v_keycode, resolve_active_z_keycode,
     resolve_terminal_shell_cwd,
 };
 pub use menubar::{

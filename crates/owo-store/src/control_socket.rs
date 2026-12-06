@@ -59,7 +59,199 @@ fn default_page_limit() -> usize {
     DEFAULT_PAGE_LIMIT
 }
 
-/// Read-only query verbs accepted over `control.sock` (zero mutation or shell verbs).
+/// macOS TCC permission kinds controllable via `permissions.request` on `control.sock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServicePermissionKind {
+    /// Microphone (`kTCCServiceMicrophone`).
+    Microphone,
+    /// Accessibility (`kTCCServiceAccessibility`).
+    Accessibility,
+    /// System Audio Recording Only (`kTCCServiceAudioCapture`).
+    #[serde(alias = "system_audio")]
+    AudioCapture,
+}
+
+/// System Settings privacy/keyboard panes reachable via `permissions.open_settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceSettingsPane {
+    /// Privacy & Security -> Microphone.
+    Microphone,
+    /// Privacy & Security -> Accessibility.
+    Accessibility,
+    /// Privacy & Security -> System Audio Recording Only.
+    #[serde(alias = "system_audio")]
+    AudioCapture,
+    /// Keyboard settings (`AppleFnUsageType` / Globe key).
+    Keyboard,
+}
+
+/// Action taken by `permissions.request` inside the OwO Speak process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionRequestAction {
+    /// macOS native TCC prompt was raised in-process by OwO Speak.
+    Prompted,
+    /// Prompt could not be re-raised; opened the matching System Settings pane instead.
+    OpenedSettings,
+    /// Permission was already granted.
+    AlreadyGranted,
+}
+
+/// Service RPC action verbs dispatched to the live OwO Speak desktop runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "tool", deny_unknown_fields)]
+pub enum ServiceRpcRequest {
+    /// Start hands-free dictation capture.
+    #[serde(rename = "dictation.start")]
+    DictationStart,
+    /// Stop/commit active dictation capture.
+    #[serde(rename = "dictation.stop")]
+    DictationStop,
+    /// Start dual-channel Meeting Mode capture.
+    #[serde(rename = "meeting.start")]
+    MeetingStart,
+    /// Stop active Meeting Mode capture.
+    #[serde(rename = "meeting.stop")]
+    MeetingStop,
+    /// Copy the most recent transcript to the macOS pasteboard.
+    #[serde(rename = "transcript.copy_last")]
+    TranscriptCopyLast,
+    /// Flag the most recent dictation in the encrypted feedback vault.
+    #[serde(rename = "transcript.flag_last")]
+    TranscriptFlagLast,
+    /// Return current Microphone, Accessibility, and System Audio permission states.
+    #[serde(rename = "permissions.status")]
+    PermissionsStatus,
+    /// Raise the native macOS TCC prompt in-process, or open System Settings if non-re-raisable.
+    #[serde(rename = "permissions.request")]
+    PermissionsRequest {
+        /// Which TCC permission to request.
+        permission: ServicePermissionKind,
+    },
+    /// Open the matching macOS System Settings pane.
+    #[serde(rename = "permissions.open_settings")]
+    PermissionsOpenSettings {
+        /// Which System Settings pane to open.
+        permission: ServiceSettingsPane,
+    },
+}
+
+/// Response payload for `dictation.start` and `dictation.stop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DictationActionResponse {
+    /// Whether dictation is currently active after handling the request.
+    pub active: bool,
+    /// Current live dictation state label (`idle`, `listening`, `processing`, `command_mode`).
+    pub state: String,
+}
+
+/// Response payload for `meeting.start` and `meeting.stop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeetingActionResponse {
+    /// Whether Meeting Mode is currently active after handling the request.
+    pub active: bool,
+    /// Elapsed meeting seconds (`0` when stopped or just started).
+    pub elapsed_secs: u64,
+}
+
+/// Response payload for `transcript.copy_last`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptCopyResponse {
+    /// Always `true` on success.
+    pub copied: bool,
+    /// Associated encrypted transcript record ID, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_id: Option<String>,
+}
+
+/// Response payload for `transcript.flag_last`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptFlagResponse {
+    /// Always `true` on success.
+    pub flagged: bool,
+    /// Flagged feedback trace or transcript record ID, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+}
+
+/// Response payload for `permissions.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionsStatusResponse {
+    /// Microphone TCC status (`not_determined`, `granted`, `denied`).
+    pub microphone: String,
+    /// Accessibility TCC status (`trusted`, `not_trusted`, `tap_unavailable`).
+    pub accessibility: String,
+    /// System Audio Capture status (`unverified_until_capture`, `active_audio_detected`, `silent_zero_detected`).
+    pub audio_capture: String,
+}
+
+/// Response payload for `permissions.request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionRequestResponse {
+    /// Requested TCC permission kind.
+    pub permission: ServicePermissionKind,
+    /// Action taken by the OwO Speak process.
+    pub action: PermissionRequestAction,
+    /// Current status label after the request attempt.
+    pub status: String,
+}
+
+/// Response payload for `permissions.open_settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionOpenSettingsResponse {
+    /// Target System Settings pane.
+    pub permission: ServiceSettingsPane,
+    /// Always `true` when `NSWorkspace::openURL` accepted the deep link.
+    pub opened: bool,
+}
+
+/// Typed response union for all Service RPC actions on `control.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ServiceRpcResponse {
+    /// Response for `dictation.start` / `dictation.stop`.
+    Dictation(DictationActionResponse),
+    /// Response for `meeting.start` / `meeting.stop`.
+    Meeting(MeetingActionResponse),
+    /// Response for `transcript.copy_last`.
+    TranscriptCopy(TranscriptCopyResponse),
+    /// Response for `transcript.flag_last`.
+    TranscriptFlag(TranscriptFlagResponse),
+    /// Response for `permissions.status`.
+    PermissionsStatus(PermissionsStatusResponse),
+    /// Response for `permissions.request`.
+    PermissionRequest(PermissionRequestResponse),
+    /// Response for `permissions.open_settings`.
+    PermissionOpenSettings(PermissionOpenSettingsResponse),
+}
+
+/// Callback executing live Service RPC actions inside the OwO Speak desktop runtime.
+pub type ServiceRpcHandler =
+    Arc<dyn Fn(ServiceRpcRequest) -> Result<ServiceRpcResponse, ControlErrorBody> + Send + Sync>;
+
+/// Callback delivering an `RpcResponse` frame received over the `owo-ui -> owo-speak` stdin pipe.
+pub type RpcResponseSink = Arc<dyn Fn(u64, ControlResponse<ServiceRpcResponse>) + Send + Sync>;
+
+/// JSONL message written by `owo-speak control-socket serve` to stdout for `owo-ui` to execute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlPipeRpcRequest {
+    /// Monotonic correlation ID echoed back in [`ControlPipeMessage::RpcResponse`].
+    pub id: u64,
+    /// Service RPC action to execute inside the live OwO Speak desktop process.
+    pub request: ServiceRpcRequest,
+}
+
+/// Query and Service RPC verbs accepted over `control.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlRequest {
@@ -91,6 +283,39 @@ pub enum ControlRequest {
     GetFeedbackSummary,
     /// Subscribes to a bounded real-time NDJSON event stream (max 4 `getpeereid()` clients).
     WatchEvents,
+    /// Service RPC: start dictation capture.
+    #[serde(rename = "dictation.start")]
+    DictationStart,
+    /// Service RPC: stop/commit active dictation capture.
+    #[serde(rename = "dictation.stop")]
+    DictationStop,
+    /// Service RPC: start Meeting Mode capture.
+    #[serde(rename = "meeting.start")]
+    MeetingStart,
+    /// Service RPC: stop active Meeting Mode capture.
+    #[serde(rename = "meeting.stop")]
+    MeetingStop,
+    /// Service RPC: copy the last transcript to the macOS pasteboard.
+    #[serde(rename = "transcript.copy_last")]
+    TranscriptCopyLast,
+    /// Service RPC: flag the last dictation in the encrypted feedback vault.
+    #[serde(rename = "transcript.flag_last")]
+    TranscriptFlagLast,
+    /// Service RPC: query Microphone, Accessibility, and System Audio TCC states.
+    #[serde(rename = "permissions.status")]
+    PermissionsStatus,
+    /// Service RPC: raise a native TCC prompt in-process or open System Settings.
+    #[serde(rename = "permissions.request")]
+    PermissionsRequest {
+        /// Which TCC permission to request.
+        permission: ServicePermissionKind,
+    },
+    /// Service RPC: open a macOS System Settings privacy/keyboard pane.
+    #[serde(rename = "permissions.open_settings")]
+    PermissionsOpenSettings {
+        /// Which System Settings pane to open.
+        permission: ServiceSettingsPane,
+    },
 }
 
 /// Optional live desktop runtime metadata pushed over the `owo-ui -> owo-speak` stdin JSONL pipe.
@@ -174,6 +399,13 @@ pub enum ControlPipeMessage {
     Event {
         /// Event payload to fan out.
         event: ControlEvent,
+    },
+    /// Delivers the result of a [`ControlPipeRpcRequest`] executed in `owo-ui`.
+    RpcResponse {
+        /// Correlation ID matching the [`ControlPipeRpcRequest::id`].
+        id: u64,
+        /// Structured success or error envelope for the socket caller.
+        response: ControlResponse<ServiceRpcResponse>,
     },
 }
 
@@ -457,6 +689,28 @@ pub fn handle_raw_request_with_context<K: KeyProvider>(
     live_state: &ControlLiveState,
     feedback_provider: Option<&FeedbackSummaryProvider>,
 ) -> Zeroizing<Vec<u8>> {
+    handle_raw_request_with_service_rpc(
+        store,
+        config_dir,
+        vocab_mode,
+        raw,
+        live_state,
+        feedback_provider,
+        None,
+    )
+}
+
+/// Dispatches a single raw JSON request frame with optional live state, feedback provider,
+/// and Service RPC handler.
+pub fn handle_raw_request_with_service_rpc<K: KeyProvider>(
+    store: &TranscriptStore<K>,
+    config_dir: &Path,
+    vocab_mode: VocabLoadMode,
+    raw: &[u8],
+    live_state: &ControlLiveState,
+    feedback_provider: Option<&FeedbackSummaryProvider>,
+    service_rpc_handler: Option<&ServiceRpcHandler>,
+) -> Zeroizing<Vec<u8>> {
     if raw.len() > MAX_CONTROL_REQUEST_BYTES {
         return encode_error_line(
             "request_too_large",
@@ -487,14 +741,16 @@ pub fn handle_raw_request_with_context<K: KeyProvider>(
         request,
         live_state,
         feedback_provider,
+        service_rpc_handler,
     )
 }
 
-/// Runs one parsed read-only `request` and encodes its response line.
+/// Runs one parsed `request` and encodes its response line.
 ///
 /// `get_feedback_summary` with no provider answers an all-zero summary; `watch_events` answers
-/// `stream_required`, as only a live socket connection can stream. Store errors map to stable
-/// codes via [`encode_store_error_line`].
+/// `stream_required`, as only a live socket connection can stream. Service RPC verbs without a
+/// registered handler answer `service_unavailable`. Store errors map to stable codes via
+/// [`encode_store_error_line`].
 fn dispatch_parsed_request<K: KeyProvider>(
     store: &TranscriptStore<K>,
     config_dir: &Path,
@@ -502,6 +758,7 @@ fn dispatch_parsed_request<K: KeyProvider>(
     request: ControlRequest,
     live_state: &ControlLiveState,
     feedback_provider: Option<&FeedbackSummaryProvider>,
+    service_rpc_handler: Option<&ServiceRpcHandler>,
 ) -> Zeroizing<Vec<u8>> {
     match request {
         ControlRequest::Status => match store.status_stats() {
@@ -565,6 +822,52 @@ fn dispatch_parsed_request<K: KeyProvider>(
             "stream_required",
             "watch_events requires an active streaming control socket connection".to_owned(),
         ),
+        ControlRequest::DictationStart => {
+            dispatch_service_rpc(ServiceRpcRequest::DictationStart, service_rpc_handler)
+        }
+        ControlRequest::DictationStop => {
+            dispatch_service_rpc(ServiceRpcRequest::DictationStop, service_rpc_handler)
+        }
+        ControlRequest::MeetingStart => {
+            dispatch_service_rpc(ServiceRpcRequest::MeetingStart, service_rpc_handler)
+        }
+        ControlRequest::MeetingStop => {
+            dispatch_service_rpc(ServiceRpcRequest::MeetingStop, service_rpc_handler)
+        }
+        ControlRequest::TranscriptCopyLast => {
+            dispatch_service_rpc(ServiceRpcRequest::TranscriptCopyLast, service_rpc_handler)
+        }
+        ControlRequest::TranscriptFlagLast => {
+            dispatch_service_rpc(ServiceRpcRequest::TranscriptFlagLast, service_rpc_handler)
+        }
+        ControlRequest::PermissionsStatus => {
+            dispatch_service_rpc(ServiceRpcRequest::PermissionsStatus, service_rpc_handler)
+        }
+        ControlRequest::PermissionsRequest { permission } => dispatch_service_rpc(
+            ServiceRpcRequest::PermissionsRequest { permission },
+            service_rpc_handler,
+        ),
+        ControlRequest::PermissionsOpenSettings { permission } => dispatch_service_rpc(
+            ServiceRpcRequest::PermissionsOpenSettings { permission },
+            service_rpc_handler,
+        ),
+    }
+}
+
+/// Invokes the registered [`ServiceRpcHandler`], returning `service_unavailable` if none is attached.
+fn dispatch_service_rpc(
+    request: ServiceRpcRequest,
+    handler: Option<&ServiceRpcHandler>,
+) -> Zeroizing<Vec<u8>> {
+    let Some(handler) = handler else {
+        return encode_error_line(
+            "service_unavailable",
+            "live OwO Speak desktop runtime is not attached to control.sock".to_owned(),
+        );
+    };
+    match handler(request) {
+        Ok(data) => encode_ok_line(&data),
+        Err(err) => encode_error_line(&err.code, err.message),
     }
 }
 
@@ -644,6 +947,10 @@ struct ControlRuntimeState {
     live_state: Mutex<ControlLiveState>,
     /// Source of `get_feedback_summary` metrics; `None` answers an all-zero summary.
     feedback_provider: Option<FeedbackSummaryProvider>,
+    /// Live Service RPC handler bridged to `owo-ui`; `None` answers `service_unavailable`.
+    service_rpc_handler: Option<ServiceRpcHandler>,
+    /// Sink delivering `ControlPipeMessage::RpcResponse` frames from `owo-ui` stdin.
+    rpc_response_sink: Option<RpcResponseSink>,
     /// Active `watch_events` subscribers, at most [`MAX_WATCH_EVENT_CLIENTS`].
     watchers: Mutex<Vec<WatcherSlot>>,
     /// Writer threads of `watch_events` subscribers, joined on shutdown.
@@ -653,11 +960,17 @@ struct ControlRuntimeState {
 }
 
 impl ControlRuntimeState {
-    /// Empty live state and no subscribers, serving `feedback_provider` for feedback summaries.
-    fn new(feedback_provider: Option<FeedbackSummaryProvider>) -> Self {
+    /// Empty live state and no subscribers, serving optional feedback and Service RPC callbacks.
+    fn new(
+        feedback_provider: Option<FeedbackSummaryProvider>,
+        service_rpc_handler: Option<ServiceRpcHandler>,
+        rpc_response_sink: Option<RpcResponseSink>,
+    ) -> Self {
         Self {
             live_state: Mutex::new(ControlLiveState::default()),
             feedback_provider,
+            service_rpc_handler,
+            rpc_response_sink,
             watchers: Mutex::new(Vec::new()),
             watcher_threads: Mutex::new(Vec::new()),
             next_watcher_id: AtomicU64::new(1),
@@ -761,6 +1074,10 @@ pub struct ControlSocketServer<K: KeyProvider> {
     vocab_mode: VocabLoadMode,
     /// Source of `get_feedback_summary` metrics; `None` answers an all-zero summary.
     feedback_provider: Option<FeedbackSummaryProvider>,
+    /// Live Service RPC handler bridged to `owo-ui`; `None` answers `service_unavailable`.
+    service_rpc_handler: Option<ServiceRpcHandler>,
+    /// Sink delivering `ControlPipeMessage::RpcResponse` frames from `owo-ui` stdin.
+    rpc_response_sink: Option<RpcResponseSink>,
     /// Whether `Drop` must unlink the socket; cleared when the handle takes ownership.
     owns_socket_file: bool,
 }
@@ -813,6 +1130,8 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
             config_dir,
             vocab_mode,
             feedback_provider: None,
+            service_rpc_handler: None,
+            rpc_response_sink: None,
             owns_socket_file: true,
         }))
     }
@@ -821,6 +1140,20 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
     #[must_use]
     pub fn with_feedback_summary_provider(mut self, provider: FeedbackSummaryProvider) -> Self {
         self.feedback_provider = Some(provider);
+        self
+    }
+
+    /// Attaches a live [`ServiceRpcHandler`] for Service RPC verbs on `control.sock`.
+    #[must_use]
+    pub fn with_service_rpc_handler(mut self, handler: ServiceRpcHandler) -> Self {
+        self.service_rpc_handler = Some(handler);
+        self
+    }
+
+    /// Attaches a [`RpcResponseSink`] invoked when `apply_pipe_line` receives `RpcResponse`.
+    #[must_use]
+    pub fn with_rpc_response_sink(mut self, sink: RpcResponseSink) -> Self {
+        self.rpc_response_sink = Some(sink);
         self
     }
 
@@ -854,7 +1187,11 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
             context: "accept control socket connection",
             source,
         })?;
-        let runtime = Arc::new(ControlRuntimeState::new(self.feedback_provider.clone()));
+        let runtime = Arc::new(ControlRuntimeState::new(
+            self.feedback_provider.clone(),
+            self.service_rpc_handler.clone(),
+            self.rpc_response_sink.clone(),
+        ));
         let stop_flag = Arc::new(AtomicBool::new(false));
         serve_connection(
             stream,
@@ -883,7 +1220,11 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
         let store = Arc::clone(&self.store);
         let config_dir = self.config_dir.clone();
         let vocab_mode = self.vocab_mode;
-        let runtime = Arc::new(ControlRuntimeState::new(self.feedback_provider.take()));
+        let runtime = Arc::new(ControlRuntimeState::new(
+            self.feedback_provider.take(),
+            self.service_rpc_handler.take(),
+            self.rpc_response_sink.take(),
+        ));
         let worker_runtime = Arc::clone(&runtime);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop_flag);
@@ -994,6 +1335,11 @@ impl ControlSocketHandle {
                     self.runtime.replace_live_state(state.clone());
                 }
                 self.publish_event(event);
+            }
+            ControlPipeMessage::RpcResponse { id, response } => {
+                if let Some(sink) = &self.runtime.rpc_response_sink {
+                    sink(id, response);
+                }
             }
         }
         Ok(true)
@@ -1439,13 +1785,14 @@ fn serve_connection<K: KeyProvider>(
     }
 
     let response = match runtime.snapshot_live_state() {
-        Ok(live_snapshot) => handle_raw_request_with_context(
+        Ok(live_snapshot) => handle_raw_request_with_service_rpc(
             store,
             config_dir,
             vocab_mode,
             &frame,
             &live_snapshot,
             runtime.feedback_provider.as_ref(),
+            runtime.service_rpc_handler.as_ref(),
         ),
         Err(err) => encode_store_error_line(&err),
     };
@@ -1778,7 +2125,7 @@ mod tests {
     fn poisoned_live_state_answers_an_error_not_the_idle_default()
     -> Result<(), Box<dyn std::error::Error>> {
         for request in [r#"{"op":"status"}"#, r#"{"op":"watch_events"}"#] {
-            let runtime = Arc::new(ControlRuntimeState::new(None));
+            let runtime = Arc::new(ControlRuntimeState::new(None, None, None));
             poison(&runtime.live_state);
             let reply = serve_one(&runtime, request)?;
             assert!(
@@ -1791,7 +2138,7 @@ mod tests {
 
     #[test]
     fn full_state_update_heals_a_poisoned_live_state() -> Result<(), Box<dyn std::error::Error>> {
-        let runtime = Arc::new(ControlRuntimeState::new(None));
+        let runtime = Arc::new(ControlRuntimeState::new(None, None, None));
         poison(&runtime.live_state);
         let state = ControlLiveState {
             live_state: Some("listening".to_owned()),
@@ -1806,7 +2153,7 @@ mod tests {
     #[test]
     fn poisoned_watchers_lock_still_registers_and_publishes()
     -> Result<(), Box<dyn std::error::Error>> {
-        let runtime = ControlRuntimeState::new(None);
+        let runtime = ControlRuntimeState::new(None, None, None);
         poison(&runtime.watchers);
         let Some((id, rx)) = runtime.register_watcher() else {
             return Err("register_watcher refused a subscriber on a poisoned lock".into());

@@ -405,19 +405,19 @@ fn e2e_dual_channel_meeting_mode_encryption_and_opt_in_control_socket() -> TestR
     assert_eq!(parsed_json["record"]["record_id"], "meeting-q4-sync");
 
     let default_cfg = SpeakConfig::default();
-    assert!(!default_cfg.mux_control_socket_enabled);
+    assert!(default_cfg.mux_control_socket_enabled);
+    let opted_out_cfg = SpeakConfig {
+        mux_control_socket_enabled: false,
+        ..default_cfg.clone()
+    };
     let disabled_handle =
-        start_opt_in_control_socket(&env.paths, &default_cfg, env.key_provider.clone())?;
+        start_opt_in_control_socket(&env.paths, &opted_out_cfg, env.key_provider.clone())?;
     assert!(disabled_handle.is_none());
     assert!(!env.paths.control_socket_path.exists());
 
-    let opted_in_cfg = SpeakConfig {
-        mux_control_socket_enabled: true,
-        ..SpeakConfig::default()
-    };
     let live_handle =
-        start_opt_in_control_socket(&env.paths, &opted_in_cfg, env.key_provider.clone())?
-            .ok_or("expected control socket to bind when opted in")?;
+        start_opt_in_control_socket(&env.paths, &default_cfg, env.key_provider.clone())?
+            .ok_or("expected control socket to bind by default")?;
     let sock_meta = fs::symlink_metadata(&env.paths.control_socket_path)?;
     assert_eq!(sock_meta.mode() & 0o7777, PRIVATE_FILE_MODE);
 
@@ -1078,12 +1078,13 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
     );
     assert!(!coord.feed_model().render_feed_text().contains("live-1"));
 
-    let enable_cmds = coord.on_menu_action(MenuBarAction::ToggleControlSocket, 3_000_000_000);
-    assert!(enable_cmds.contains(&DesktopCommand::SetControlSocketEnabled(true)));
     assert!(coord.menu_state().control_socket_enabled);
-    let disable_cmds = coord.on_menu_action(MenuBarAction::ToggleControlSocket, 3_100_000_000);
+    let disable_cmds = coord.on_menu_action(MenuBarAction::ToggleControlSocket, 3_000_000_000);
     assert!(disable_cmds.contains(&DesktopCommand::SetControlSocketEnabled(false)));
     assert!(!coord.menu_state().control_socket_enabled);
+    let enable_cmds = coord.on_menu_action(MenuBarAction::ToggleControlSocket, 3_100_000_000);
+    assert!(enable_cmds.contains(&DesktopCommand::SetControlSocketEnabled(true)));
+    assert!(coord.menu_state().control_socket_enabled);
 
     let root = fresh_test_root("sock-cfg")?;
     let cfg_path = root.join("config").join("speak.toml");
