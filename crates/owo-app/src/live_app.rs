@@ -787,19 +787,39 @@ impl LiveDesktopCoordinator {
         out
     }
 
-    /// Handles a click on the floating OwO Pill's left `×` or right `✓` circular button.
+    /// Handles a click on the floating OwO Pill (resting capsule or active `×`/`✓` buttons).
     pub fn on_hud_action(&mut self, action: HudAction, now_ns: u64) -> Vec<DesktopCommand> {
         let mut out = Vec::new();
-        let _ = self.hud_sm.handle_event(HudEvent::ButtonClicked {
-            action,
-            timestamp_ns: now_ns,
-        });
-        if let Ok(fresh) = HotkeyStateMachine::new(self.hotkey_sm.config()) {
-            self.hotkey_sm = fresh;
-        }
         match action {
-            HudAction::Cancel => self.cancel_dictation_transition(now_ns, false, &mut out),
-            HudAction::Commit => self.commit_dictation_transition(now_ns, &mut out),
+            HudAction::StartDictation => {
+                if self.is_session_active() || self.active_dictation_id.is_some() {
+                    return out;
+                }
+                if let Ok(fresh) = HotkeyStateMachine::new(self.hotkey_sm.config()) {
+                    self.hotkey_sm = fresh;
+                }
+                self.start_dictation_transition(false, now_ns, &mut out);
+            }
+            HudAction::Cancel => {
+                let _ = self.hud_sm.handle_event(HudEvent::ButtonClicked {
+                    action,
+                    timestamp_ns: now_ns,
+                });
+                if let Ok(fresh) = HotkeyStateMachine::new(self.hotkey_sm.config()) {
+                    self.hotkey_sm = fresh;
+                }
+                self.cancel_dictation_transition(now_ns, false, &mut out);
+            }
+            HudAction::Commit => {
+                let _ = self.hud_sm.handle_event(HudEvent::ButtonClicked {
+                    action,
+                    timestamp_ns: now_ns,
+                });
+                if let Ok(fresh) = HotkeyStateMachine::new(self.hotkey_sm.config()) {
+                    self.hotkey_sm = fresh;
+                }
+                self.commit_dictation_transition(now_ns, &mut out);
+            }
         }
         out
     }
@@ -5708,5 +5728,100 @@ mod tests {
                 if reason.starts_with("flagging the dictation failed: ")),
             "{event:?}"
         );
+    }
+
+    #[test]
+    fn hud_start_dictation_from_idle_starts_hands_free_and_is_noop_when_busy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut coord = LiveDesktopCoordinator::new(
+            &UiHostConfig::default(),
+            MenuBarPaths::from_home(Path::new("owo-test-home")),
+            true,
+            AccessibilityStatus::Trusted,
+        )?;
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+
+        let started = coord.on_hud_action(HudAction::StartDictation, 1_000_000_000);
+        assert_eq!(
+            started,
+            vec![
+                DesktopCommand::StartDictation {
+                    session_id: 1,
+                    command_mode: false,
+                },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        assert_eq!(coord.hud_state(), HudState::Listening);
+        assert_eq!(
+            coord.menu_state().dictation,
+            DictationDisplayState::Listening
+        );
+
+        assert!(
+            coord
+                .on_hud_action(HudAction::StartDictation, 1_100_000_000)
+                .is_empty()
+        );
+        assert_eq!(coord.hud_state(), HudState::Listening);
+
+        let committed = coord.on_hud_action(HudAction::Commit, 2_000_000_000);
+        assert_eq!(
+            committed,
+            vec![
+                DesktopCommand::CommitDictation { session_id: 1 },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        assert_eq!(coord.hud_state(), HudState::Processing);
+        assert_eq!(
+            coord.menu_state().dictation,
+            DictationDisplayState::Transcribing
+        );
+        assert!(
+            coord
+                .on_hud_action(HudAction::StartDictation, 2_100_000_000)
+                .is_empty()
+        );
+        assert_eq!(coord.hud_state(), HudState::Processing);
+
+        let _ = coord.on_worker_event(WorkerEvent::DictationEmpty { session_id: 1 }, 2_500_000_000);
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+
+        let _ = coord.on_menu_action(MenuBarAction::StartMeeting, 3_000_000_000);
+        assert_eq!(coord.hud_state(), HudState::MeetingRecording);
+        assert!(coord.menu_state().meeting.active);
+        assert!(
+            coord
+                .on_hud_action(HudAction::StartDictation, 3_100_000_000)
+                .is_empty()
+        );
+        assert_eq!(coord.hud_state(), HudState::MeetingRecording);
+        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+
+        let _ = coord.on_menu_action(MenuBarAction::StopMeeting, 4_000_000_000);
+        let started2 = coord.on_hud_action(HudAction::StartDictation, 4_500_000_000);
+        assert_eq!(
+            started2,
+            vec![
+                DesktopCommand::StartDictation {
+                    session_id: 2,
+                    command_mode: false,
+                },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        let cancelled = coord.on_hud_action(HudAction::Cancel, 4_600_000_000);
+        assert_eq!(
+            cancelled,
+            vec![
+                DesktopCommand::CancelDictation { session_id: 2 },
+                DesktopCommand::SyncUi,
+            ]
+        );
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        Ok(())
     }
 }
