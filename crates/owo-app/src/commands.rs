@@ -2042,6 +2042,33 @@ where
         }
     };
 
+    let diarizer_probe = owo_meeting::probe_diarizer_bundle(
+        Some(&env.paths.models_dir),
+        owo_meeting::DEFAULT_DIARIZER_MODEL_ID,
+    );
+    let diarizer_check = if let Some(bundle) = &diarizer_probe.bundle_path {
+        DoctorCheck {
+            name: "diarizer_backend".to_owned(),
+            status: "ok".to_owned(),
+            detail: format!(
+                "ready model={} (bundle={})",
+                diarizer_probe.model_id,
+                bundle.display()
+            ),
+        }
+    } else {
+        let reason = diarizer_probe
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("optional diarizer bundle not installed; degrades gracefully to Others");
+        DoctorCheck {
+            name: "diarizer_backend".to_owned(),
+            status: "info".to_owned(),
+            detail: format!("fallback=others ({reason})"),
+        }
+    };
+    checks.push(diarizer_check);
+
     let healthy = !checks.iter().any(|c| c.status == "fail");
     Ok(DoctorReport {
         healthy,
@@ -2701,5 +2728,102 @@ mod tests {
             toml::from_str::<PinnedManifest>(PINNED_MODELS_TOML)
                 .is_ok_and(|m| !m.models.is_empty())
         );
+    }
+
+    #[test]
+    fn doctor_reports_diarizer_backend_fallback_and_ready_bundle() -> AppResult<()> {
+        let raw_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("owo-doctor-diarizer-{}", std::process::id()));
+        if raw_root.exists() {
+            fs::remove_dir_all(&raw_root).map_err(|source| AppError::Io {
+                context: "clean diarizer doctor fixture",
+                source,
+            })?;
+        }
+        let raw_models_dir = raw_root.join("models");
+        fs::create_dir_all(&raw_models_dir).map_err(|source| AppError::Io {
+            context: "create diarizer doctor models dir",
+            source,
+        })?;
+        let root = fs::canonicalize(&raw_root).map_err(|source| AppError::Io {
+            context: "canonicalize diarizer doctor root",
+            source,
+        })?;
+        let models_dir = root.join("models");
+
+        struct NoopClipboard;
+        impl ClipboardCopier for NoopClipboard {
+            fn copy_text(&self, _text: &str) -> AppResult<()> {
+                Ok(())
+            }
+        }
+
+        let env = AppEnv {
+            paths: AppPaths {
+                store_dir: root.join("transcripts"),
+                vocab_dir: root.join("vocab"),
+                config_path: root.join("speak.toml"),
+                control_socket_path: root.join("control.sock"),
+                app_support_dir: root.clone(),
+                models_dir: models_dir.clone(),
+            },
+            key_provider: owo_core::InMemoryKeyProvider::new(),
+            feedback_key_provider: owo_core::InMemoryKeyProvider::new(),
+            clipboard: NoopClipboard,
+            fixture_asr: None,
+        };
+        let live = DoctorBackendStatus {
+            asr: "parakeet-tdt".to_owned(),
+            asr_fallback_reason: None,
+            cleanup: "deterministic".to_owned(),
+            cleanup_fallback_reason: None,
+            lora_adapter: None,
+        };
+
+        let report_missing = build_doctor_report(&env, None, Some(&live))?;
+        let diarizer_missing = report_missing
+            .checks
+            .iter()
+            .find(|c| c.name == "diarizer_backend")
+            .ok_or_else(|| AppError::Config {
+                context: "doctor diarizer check",
+                message: "missing diarizer_backend row".to_owned(),
+            })?;
+        assert_eq!(diarizer_missing.status, "info");
+        assert!(diarizer_missing.detail.contains("fallback=others"));
+
+        let bundle = models_dir.join(format!(
+            "{}.mlmodelc",
+            owo_meeting::DEFAULT_DIARIZER_MODEL_ID
+        ));
+        fs::create_dir_all(&bundle).map_err(|source| AppError::Io {
+            context: "create diarizer mlmodelc bundle",
+            source,
+        })?;
+        fs::write(bundle.join("coremldata.bin"), b"compiled-coreml-diarizer").map_err(
+            |source| AppError::Io {
+                context: "write diarizer coremldata",
+                source,
+            },
+        )?;
+
+        let report_ready = build_doctor_report(&env, None, Some(&live))?;
+        let diarizer_ready = report_ready
+            .checks
+            .iter()
+            .find(|c| c.name == "diarizer_backend")
+            .ok_or_else(|| AppError::Config {
+                context: "doctor diarizer check",
+                message: "missing diarizer_backend row".to_owned(),
+            })?;
+        assert_eq!(diarizer_ready.status, "ok");
+        assert!(diarizer_ready.detail.contains("ready model="));
+
+        fs::remove_dir_all(&root).map_err(|source| AppError::Io {
+            context: "remove diarizer doctor fixture",
+            source,
+        })?;
+        Ok(())
     }
 }

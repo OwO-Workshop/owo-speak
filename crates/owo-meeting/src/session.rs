@@ -22,6 +22,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::bleed::{SpeakerBleedGate, TranscriptBleedDeduplicator, requires_speaker_bleed_guard};
 use crate::config::{ChannelVadConfig, MeetingConfig};
+use crate::diarizer::{NoopDiarizer, SpeakerDiarizer, new_acoustic_diarizer};
 use crate::error::MeetingResult;
 use crate::merger::{
     ChronologicalMerger, MeetingClock, MeetingSegment, MeetingSpeaker, PendingUtterance,
@@ -67,6 +68,15 @@ pub enum MeetingEvent {
         /// Number of `Ch0` duplicate text segments attributed to `Others` in this step.
         transcript_duplicates_dropped: usize,
     },
+    /// One of the capture rings (`Ch0` mic or `Ch1` system audio tap) dropped overflow samples.
+    AudioDropped {
+        /// Capture stream that dropped samples (`Me` for `Ch0` mic, `Others` for `Ch1` tap).
+        speaker: MeetingSpeaker,
+        /// Newly dropped samples observed since the previous step.
+        dropped_samples: u64,
+        /// Cumulative dropped samples on this channel for the session.
+        total_dropped_samples: u64,
+    },
     /// Meeting session stopped cleanly and all RAM-only audio buffers were zeroized.
     SessionStopped {
         /// Total chronological segments persisted in encrypted `owo-store`.
@@ -89,6 +99,8 @@ pub struct MeetingStats {
     pub segments_committed: usize,
     /// Total incremental encrypted `owo-store` writes performed during the session.
     pub incremental_store_writes: usize,
+    /// Total `Ch0` samples the mic ring dropped because this session fell behind.
+    pub ch0_dropped_samples: u64,
     /// Total `Ch1` samples the tap dropped because this session fell behind its ring.
     pub ch1_dropped_samples: u64,
 }
@@ -382,6 +394,8 @@ where
     permission_monitor: TapPermissionMonitor,
     /// The one ASR backend both channels share, one call at a time.
     asr_queue: SerialAsrQueue<B>,
+    /// Local session-scoped speaker diarizer for `Ch1` remote utterances.
+    diarizer: Box<dyn SpeakerDiarizer>,
     /// Session origin and `mHostTime` -> session-ms conversion.
     clock: MeetingClock,
     /// Orders both channels' segments by time and drops transcript-level bleed duplicates.
@@ -396,6 +410,10 @@ where
     drain_scratch: Zeroizing<Vec<f32>>,
     /// Per-step 16 kHz PCM; zeroized after every step.
     resampled_scratch: Zeroizing<Vec<f32>>,
+    /// Last observed `Ch0` dropped sample count (for emitting delta [`MeetingEvent::AudioDropped`]).
+    last_ch0_dropped_samples: u64,
+    /// Last observed `Ch1` dropped sample count (for emitting delta [`MeetingEvent::AudioDropped`]).
+    last_ch1_dropped_samples: u64,
     /// Running counters returned by [`Self::stats`].
     stats: MeetingStats,
     /// Set by `stop`; later `step`/`stop` calls are no-ops.
@@ -463,6 +481,11 @@ where
             config.hotwords.clone(),
             config.language_tag.clone(),
         );
+        let diarizer: Box<dyn SpeakerDiarizer> = if config.diarizer.acoustic_fallback_enabled {
+            Box::new(new_acoustic_diarizer(config.diarizer)?)
+        } else {
+            Box::new(NoopDiarizer)
+        };
         let clock = MeetingClock::new(timebase);
         let created_at_unix_ms = now_unix_ms();
 
@@ -487,6 +510,7 @@ where
             ch1_bleed_queue: Zeroizing::new(Vec::with_capacity(MAX_CH1_BLEED_QUEUE_SAMPLES)),
             permission_monitor,
             asr_queue,
+            diarizer,
             clock,
             merger,
             store,
@@ -494,9 +518,25 @@ where
             created_at_unix_ms,
             drain_scratch: Zeroizing::new(vec![0.0_f32; DRAIN_CHUNK_SAMPLES]),
             resampled_scratch: Zeroizing::new(vec![0.0_f32; resampled_cap]),
+            last_ch0_dropped_samples: 0,
+            last_ch1_dropped_samples: 0,
             stats: MeetingStats::default(),
             stopped: false,
         })
+    }
+
+    /// Replaces the session's local remote-channel [`SpeakerDiarizer`] (e.g., CoreML/ANE or custom
+    /// embedder) prior to stepping.
+    #[must_use]
+    pub fn with_diarizer(mut self, diarizer: Box<dyn SpeakerDiarizer>) -> Self {
+        self.diarizer = diarizer;
+        self
+    }
+
+    /// Returns the active diarizer backend identifier (`"none"`, `"acoustic-cluster"`, etc.).
+    #[must_use]
+    pub fn diarizer_backend_name(&self) -> &'static str {
+        self.diarizer.backend_name()
     }
 
     /// Polls one incremental step across `Ch1 (Others)` and `Ch0 (Me)`, runs lockstep bleed gating,
@@ -514,6 +554,27 @@ where
         // Always wipe per-step PCM scratch buffers even if an error occurred mid-step.
         self.wipe_step_scratch();
         result
+    }
+
+    /// Polls up to `max_steps` incremental steps in lockstep, stopping early once a step processes
+    /// no new audio on either channel. Useful after slow ASR turns in long meetings to catch up on
+    /// buffered ring audio without overflowing capture rings.
+    pub fn drain_available(&mut self, max_steps: usize) -> MeetingResult<Vec<MeetingEvent>> {
+        let mut all_events = Vec::new();
+        for _ in 0..max_steps {
+            let prev_ch0 = self.stats.ch0_samples_16k;
+            let prev_ch1 = self.stats.ch1_samples_16k;
+            let events = self.step()?;
+            let had_events = !events.is_empty();
+            all_events.extend(events);
+            if self.stats.ch0_samples_16k == prev_ch0
+                && self.stats.ch1_samples_16k == prev_ch1
+                && !had_events
+            {
+                break;
+            }
+        }
+        Ok(all_events)
     }
 
     /// One [`Self::step`] without the scratch wipe: re-checks the output transport (toggling the
@@ -652,6 +713,8 @@ where
             ch0_safe_wm_ht = safe_ht;
         }
 
+        self.collect_drop_events(&mut events);
+
         // After both drains: the first session-ms conversion locks the clock origin, and both
         // channels must get to pull it earlier first.
         if let Some(ht) = ch1_safe_wm_ht {
@@ -663,7 +726,8 @@ where
             self.merger.advance_watermark(MeetingSpeaker::Me, wm_ms);
         }
 
-        for utt in completed_utterances {
+        for mut utt in completed_utterances {
+            self.assign_remote_speaker(&mut utt)?;
             let segments = self.asr_queue.transcribe(utt, &mut self.clock)?;
             for seg in segments {
                 self.merger.push(seg);
@@ -714,11 +778,13 @@ where
         let mut events = Vec::new();
         let mic_stop = self.mic.stop();
         let tap_stop = self.tap.stop();
+        self.collect_drop_events(&mut events);
 
         let pending_ch1 = self.ch1_segmenter.flush();
         let pending_ch0 = self.ch0_segmenter.flush();
 
-        for utt in [pending_ch1, pending_ch0].into_iter().flatten() {
+        for mut utt in [pending_ch1, pending_ch0].into_iter().flatten() {
+            self.assign_remote_speaker(&mut utt)?;
             let segments = self.asr_queue.transcribe(utt, &mut self.clock)?;
             for seg in segments {
                 self.merger.push(seg);
@@ -754,14 +820,62 @@ where
 
     /// Returns current non-PII session statistics.
     ///
-    /// `ch1_dropped_samples` is read from the tap on each call, so it stays current after
-    /// [`Self::stop`]; the other counters update as `step` and `stop` run.
+    /// `ch0_dropped_samples` and `ch1_dropped_samples` are read from the sources on each call, so
+    /// they stay current after [`Self::stop`]; the other counters update as `step` and `stop` run.
     #[must_use]
     pub fn stats(&self) -> MeetingStats {
         MeetingStats {
+            ch0_dropped_samples: self.mic.dropped_samples(),
             ch1_dropped_samples: self.tap.dropped_samples(),
             ..self.stats
         }
+    }
+
+    /// Appends [`MeetingEvent::AudioDropped`] for any newly dropped mic or tap ring samples.
+    fn collect_drop_events(&mut self, events: &mut Vec<MeetingEvent>) {
+        let ch0_dropped = self.mic.dropped_samples();
+        if ch0_dropped > self.last_ch0_dropped_samples {
+            let delta = ch0_dropped - self.last_ch0_dropped_samples;
+            self.last_ch0_dropped_samples = ch0_dropped;
+            events.push(MeetingEvent::AudioDropped {
+                speaker: MeetingSpeaker::Me,
+                dropped_samples: delta,
+                total_dropped_samples: ch0_dropped,
+            });
+        }
+        let ch1_dropped = self.tap.dropped_samples();
+        if ch1_dropped > self.last_ch1_dropped_samples {
+            let delta = ch1_dropped - self.last_ch1_dropped_samples;
+            self.last_ch1_dropped_samples = ch1_dropped;
+            events.push(MeetingEvent::AudioDropped {
+                speaker: MeetingSpeaker::Others,
+                dropped_samples: delta,
+                total_dropped_samples: ch1_dropped,
+            });
+        }
+    }
+
+    /// Runs the configured local [`SpeakerDiarizer`] on remote (`Ch1`) utterances prior to ASR.
+    ///
+    /// Coerces [`owo_core::SpeakerLabel::Me`] back to [`owo_core::SpeakerLabel::Others`] so a
+    /// remote diarizer can never violate `Ch0`/`Ch1` channel isolation or bleed deduplication.
+    fn assign_remote_speaker(&mut self, utt: &mut PendingUtterance) -> MeetingResult<()> {
+        if !utt.speaker.is_remote() {
+            return Ok(());
+        }
+        let (start_ms, _) = self.clock.host_time_to_session_ms(utt.start_host_time)?;
+        let duration_ms =
+            ((utt.samples_16k.len() as u64) * 1_000) / u64::from(TARGET_SAMPLE_RATE_HZ);
+        let end_ms = start_ms.saturating_add(duration_ms);
+        let label = match self
+            .diarizer
+            .identify_speaker(&utt.samples_16k, start_ms, end_ms)?
+        {
+            owo_core::SpeakerLabel::Me => owo_core::SpeakerLabel::Others,
+            other => other,
+        };
+        utt.speaker = MeetingSpeaker::from_speaker_label(label);
+        Ok(())
     }
 
     /// Maximum concurrent `AsrBackend` calls observed across the session (always `<= 1`).
@@ -833,6 +947,7 @@ where
         self.bleed_gate.reset();
         self.ch0_segmenter.wipe_ram();
         self.ch1_segmenter.wipe_ram();
+        self.diarizer.reset();
         self.merger.clear();
     }
 }
@@ -868,15 +983,20 @@ fn render_clean_meeting_text(record: &TranscriptRecord) -> Zeroizing<String> {
     let mut out = Zeroizing::new(String::new());
     for seg in &record.segments {
         let ts = owo_store::format_timestamp_ms(seg.start_ms);
-        let label = match seg.speaker {
-            owo_core::SpeakerLabel::Me => "Me",
-            owo_core::SpeakerLabel::Others => "Others",
-            owo_core::SpeakerLabel::Speaker(_) => "Speaker",
-        };
         if !out.is_empty() {
             out.push('\n');
         }
-        let _ = write!(out, "[{ts}] {label}: {}", seg.text);
+        match seg.speaker {
+            owo_core::SpeakerLabel::Me => {
+                let _ = write!(out, "[{ts}] Me: {}", seg.text);
+            }
+            owo_core::SpeakerLabel::Others => {
+                let _ = write!(out, "[{ts}] Others: {}", seg.text);
+            }
+            owo_core::SpeakerLabel::Speaker(num) => {
+                let _ = write!(out, "[{ts}] Speaker {num}: {}", seg.text);
+            }
+        }
     }
     out
 }

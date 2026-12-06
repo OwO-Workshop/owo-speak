@@ -6,6 +6,7 @@
 
 use owo_asr::{HotwordHints, MAX_LANGUAGE_TAG_BYTES, MAX_SEGMENT_DURATION_SECS};
 
+use crate::diarizer::DiarizerConfig;
 use crate::error::{MeetingError, MeetingResult};
 
 /// Default sustained all-zero window (1.8 s) before [`crate::TapPermissionMonitor`] flags
@@ -350,6 +351,8 @@ pub struct MeetingConfig {
     pub bleed_guard: BleedGuardConfig,
     /// Per-channel VAD utterance segmentation settings.
     pub vad: ChannelVadConfig,
+    /// Local multi-speaker diarization settings for `Ch1` remote audio.
+    pub diarizer: DiarizerConfig,
     /// Optional custom-vocabulary hotword hints passed to the shared `AsrBackend`.
     pub hotwords: Option<HotwordHints>,
     /// Optional BCP-47 language tag passed to the shared `AsrBackend`.
@@ -366,6 +369,7 @@ impl MeetingConfig {
             permission_monitor: PermissionMonitorConfig::default(),
             bleed_guard: BleedGuardConfig::default(),
             vad: ChannelVadConfig::default(),
+            diarizer: DiarizerConfig::default(),
             hotwords: None,
             language_tag: None,
         }
@@ -410,6 +414,7 @@ impl MeetingConfig {
         self.permission_monitor.validate()?;
         self.bleed_guard.validate()?;
         self.vad.validate()?;
+        self.diarizer.validate()?;
         Ok(())
     }
 }
