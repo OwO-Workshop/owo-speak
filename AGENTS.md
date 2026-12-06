@@ -16,7 +16,7 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter and policies synce
    - Heterogeneous Apple Silicon architecture: CPU (`objc2-core-audio` AUHAL + `vDSP` + `earshot` VAD) + ANE (CoreML `MLProgram` Parakeet TDT) + Metal GPU (`CleanupBackend` → `owo-qwen3-metal` custom MSL + 120 Hz `CAMetalDisplayLink` `NSGlassEffectView` pill).
 4. **Standalone First, Ecosystem Ready:**
    - **OwO Speak** works 100% standalone with zero dependency on `OwO Mux`, `OwO Hardware`, or `OwO Harness`.
-   - Exposes a clean, opt-in (disabled by default), read-only local query socket (`~/Library/Application Support/owo-speak/control.sock`, `0600`, `getpeereid()` auth) so `OwO Mux` can optionally render a `Transcripts` tab and copy snippets without ever touching plaintext files on disk.
+   - Exposes a hardened, default-ON (opt-out via `mux_control_socket_enabled = false`), `getpeereid()`-authenticated local query & Service RPC socket (`~/Library/Application Support/owo-speak/control.sock`, `0600`) for `owo ui speak` and optional `OwO Mux` integration without ever touching plaintext files on disk.
 
 ## Canonical Product Identity
 
@@ -26,7 +26,7 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter and policies synce
 - **CLI / Downloader:** `owo-speak`, `owo-fetch`
 - **Config & Vocabulary:** `~/.config/owo/speak.toml`, `~/.config/owo/speak/dictionary.toml`, `~/.config/owo/speak/snippets.toml`
 - **Transcript Store:** `~/Library/Application Support/owo-speak/transcripts/` (`0700` dir, `0600` AEAD-encrypted `*.owot` & `index.enc` records; macOS Keychain `WhenUnlockedThisDeviceOnly` key; zero plaintext on disk)
-- **Control Socket:** `~/Library/Application Support/owo-speak/control.sock` (`0600`, `getpeereid()` auth, opt-in / disabled by default)
+- **Control Socket:** `~/Library/Application Support/owo-speak/control.sock` (`0600`, `getpeereid()` auth, default-ON for headless Speak per ADR-0003; opt-out via `mux_control_socket_enabled = false`)
 - **Env Prefix:** `OWO_SPEAK_*`
 
 ## Verification Commands

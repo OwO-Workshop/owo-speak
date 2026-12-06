@@ -4447,6 +4447,55 @@ fn rpc_err(code: &str, message: impl Into<String>) -> ControlResponse<ServiceRpc
     }
 }
 
+/// Preserves `TapUnavailable` when `AXIsProcessTrusted()` is true but the tap died.
+fn resolve_ax_status(
+    coordinator: &LiveDesktopCoordinator,
+    perms: &dyn PermissionBackend,
+) -> AccessibilityStatus {
+    let live_ax = perms.accessibility_status();
+    if live_ax == AccessibilityStatus::Trusted
+        && coordinator.menu_state.permissions.accessibility == AccessibilityStatus::TapUnavailable
+    {
+        AccessibilityStatus::TapUnavailable
+    } else {
+        live_ax
+    }
+}
+
+/// Opens `pane` as the `permissions.request` fallback when macOS cannot re-raise the TCC prompt.
+fn open_settings_fallback(
+    perms: &dyn PermissionBackend,
+    permission: ServicePermissionKind,
+    pane: SystemSettingsPane,
+    label: &str,
+    status: String,
+    sync_ui: bool,
+) -> (ControlResponse<ServiceRpcResponse>, Vec<DesktopCommand>) {
+    match perms.open_system_settings(pane) {
+        Ok(()) => (
+            rpc_ok(ServiceRpcResponse::PermissionRequest(
+                PermissionRequestResponse {
+                    permission,
+                    action: PermissionRequestAction::OpenedSettings,
+                    status,
+                },
+            )),
+            if sync_ui {
+                vec![DesktopCommand::SyncUi]
+            } else {
+                Vec::new()
+            },
+        ),
+        Err(err) => (
+            rpc_err(
+                "platform_error",
+                format!("failed to open {label} System Settings: {err}"),
+            ),
+            Vec::new(),
+        ),
+    }
+}
+
 /// Executes one Service RPC action in-process against `coordinator` and `perms`.
 fn handle_service_rpc_request(
     coordinator: &mut LiveDesktopCoordinator,
@@ -4543,15 +4592,7 @@ fn handle_service_rpc_request(
         }
         ServiceRpcRequest::PermissionsStatus => {
             let mic = perms.microphone_status();
-            let live_ax = perms.accessibility_status();
-            let ax = if live_ax == AccessibilityStatus::Trusted
-                && coordinator.menu_state.permissions.accessibility
-                    == AccessibilityStatus::TapUnavailable
-            {
-                AccessibilityStatus::TapUnavailable
-            } else {
-                live_ax
-            };
+            let ax = resolve_ax_status(coordinator, perms);
             coordinator.menu_state.permissions.microphone = mic;
             coordinator.menu_state.permissions.accessibility = ax;
             let audio_capture = coordinator.menu_state.permissions.audio_capture;
@@ -4595,39 +4636,18 @@ fn handle_service_rpc_request(
                             vec![DesktopCommand::SyncUi],
                         )
                     }
-                    MicrophoneTccStatus::Denied => {
-                        match perms.open_system_settings(SystemSettingsPane::Microphone) {
-                            Ok(()) => (
-                                rpc_ok(ServiceRpcResponse::PermissionRequest(
-                                    PermissionRequestResponse {
-                                        permission,
-                                        action: PermissionRequestAction::OpenedSettings,
-                                        status: microphone_status_slug(current),
-                                    },
-                                )),
-                                vec![DesktopCommand::SyncUi],
-                            ),
-                            Err(err) => (
-                                rpc_err(
-                                    "platform_error",
-                                    format!("failed to open Microphone System Settings: {err}"),
-                                ),
-                                Vec::new(),
-                            ),
-                        }
-                    }
+                    MicrophoneTccStatus::Denied => open_settings_fallback(
+                        perms,
+                        permission,
+                        SystemSettingsPane::Microphone,
+                        "Microphone",
+                        microphone_status_slug(current),
+                        true,
+                    ),
                 }
             }
             ServicePermissionKind::Accessibility => {
-                let live_ax = perms.accessibility_status();
-                let current = if live_ax == AccessibilityStatus::Trusted
-                    && coordinator.menu_state.permissions.accessibility
-                        == AccessibilityStatus::TapUnavailable
-                {
-                    AccessibilityStatus::TapUnavailable
-                } else {
-                    live_ax
-                };
+                let current = resolve_ax_status(coordinator, perms);
                 coordinator.menu_state.permissions.accessibility = current;
                 match current {
                     AccessibilityStatus::Trusted => (
@@ -4654,27 +4674,14 @@ fn handle_service_rpc_request(
                             vec![DesktopCommand::SyncUi],
                         )
                     }
-                    AccessibilityStatus::TapUnavailable => {
-                        match perms.open_system_settings(SystemSettingsPane::Accessibility) {
-                            Ok(()) => (
-                                rpc_ok(ServiceRpcResponse::PermissionRequest(
-                                    PermissionRequestResponse {
-                                        permission,
-                                        action: PermissionRequestAction::OpenedSettings,
-                                        status: accessibility_status_slug(current),
-                                    },
-                                )),
-                                vec![DesktopCommand::SyncUi],
-                            ),
-                            Err(err) => (
-                                rpc_err(
-                                    "platform_error",
-                                    format!("failed to open Accessibility System Settings: {err}"),
-                                ),
-                                Vec::new(),
-                            ),
-                        }
-                    }
+                    AccessibilityStatus::TapUnavailable => open_settings_fallback(
+                        perms,
+                        permission,
+                        SystemSettingsPane::Accessibility,
+                        "Accessibility",
+                        accessibility_status_slug(current),
+                        true,
+                    ),
                 }
             }
             ServicePermissionKind::AudioCapture => {
@@ -4691,25 +4698,14 @@ fn handle_service_rpc_request(
                         Vec::new(),
                     )
                 } else {
-                    match perms.open_system_settings(SystemSettingsPane::AudioCapture) {
-                        Ok(()) => (
-                            rpc_ok(ServiceRpcResponse::PermissionRequest(
-                                PermissionRequestResponse {
-                                    permission,
-                                    action: PermissionRequestAction::OpenedSettings,
-                                    status: audio_capture_status_slug(current),
-                                },
-                            )),
-                            Vec::new(),
-                        ),
-                        Err(err) => (
-                            rpc_err(
-                                "platform_error",
-                                format!("failed to open System Audio System Settings: {err}"),
-                            ),
-                            Vec::new(),
-                        ),
-                    }
+                    open_settings_fallback(
+                        perms,
+                        permission,
+                        SystemSettingsPane::AudioCapture,
+                        "System Audio",
+                        audio_capture_status_slug(current),
+                        false,
+                    )
                 }
             }
         },
@@ -4797,11 +4793,17 @@ impl ControlSocketHelper {
                                             && let Ok(text) = std::str::from_utf8(&buf)
                                         {
                                             let trimmed = text.trim();
-                                            if !trimmed.is_empty()
-                                                && let Ok(req) = serde_json::from_str::<ControlPipeRpcRequest>(trimmed)
-                                                && tx.try_send(req).is_err()
-                                            {
-                                                eprintln!("owo-ui: dropped incoming control.sock RPC request (queue full or closed)");
+                                            if !trimmed.is_empty() {
+                                                match serde_json::from_str::<ControlPipeRpcRequest>(trimmed) {
+                                                    Ok(req) => {
+                                                        if tx.try_send(req).is_err() {
+                                                            eprintln!("owo-ui: dropped incoming control.sock RPC request (queue full or closed)");
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        eprintln!("owo-ui: malformed control.sock RPC pipe line dropped: {err}");
+                                                    }
+                                                }
                                             }
                                         } else {
                                             while buf.last() != Some(&b'\n') {
@@ -4892,34 +4894,27 @@ impl ControlSocketHelper {
     fn stop(&mut self) {
         self.last_sent_state = None;
         self.rpc_rx = None;
-        let Some(mut child) = self.child.take() else {
-            if let Some(handle) = self.stdout_reader.take()
-                && handle.join().is_err()
-            {
-                eprintln!("owo-ui: control.sock RPC reader thread panicked");
-            }
-            return;
-        };
-        // Closing stdin is the EOF `owo-speak control-socket serve` waits for to drop its
-        // `ControlSocketHandle`, which unlinks `control.sock`.
-        drop(child.stdin.take());
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                if let Some(handle) = self.stdout_reader.take()
-                    && handle.join().is_err()
-                {
-                    eprintln!("owo-ui: control.sock RPC reader thread panicked");
+        if let Some(mut child) = self.child.take() {
+            // Closing stdin is the EOF `owo-speak control-socket serve` waits for to drop its
+            // `ControlSocketHandle`, which unlinks `control.sock`.
+            drop(child.stdin.take());
+            let mut exited = false;
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
                 }
-                return;
+                thread::sleep(Duration::from_millis(10));
             }
-            thread::sleep(Duration::from_millis(10));
-        }
-        if let Err(err) = child.kill() {
-            eprintln!("owo-ui: killing the control.sock helper failed: {err}");
-        }
-        if let Err(err) = child.wait() {
-            eprintln!("owo-ui: reaping the control.sock helper failed: {err}");
+            if !exited {
+                if let Err(err) = child.kill() {
+                    eprintln!("owo-ui: killing the control.sock helper failed: {err}");
+                }
+                if let Err(err) = child.wait() {
+                    eprintln!("owo-ui: reaping the control.sock helper failed: {err}");
+                }
+            }
         }
         if let Some(handle) = self.stdout_reader.take()
             && handle.join().is_err()
@@ -6523,6 +6518,22 @@ mod tests {
                 SystemSettingsPane::Keyboard,
             ]
         );
+
+        let mut failing_perms =
+            MockPermissionBackend::new(MicrophoneTccStatus::Denied, AccessibilityStatus::Trusted);
+        failing_perms.open_error = Some("NSWorkspace rejected URL".to_owned());
+        let (resp, _) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::PermissionsOpenSettings {
+                permission: ServiceSettingsPane::Microphone,
+            },
+            760,
+            &failing_perms,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Err { ok: false, ref error } if error.code == "platform_error"
+        ));
         Ok(())
     }
 }

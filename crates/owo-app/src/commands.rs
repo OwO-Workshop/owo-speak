@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, IsTerminal, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -408,30 +408,40 @@ where
     }
 }
 
-/// `owo-speak control-socket-serve`: runs the opt-in `control.sock` (with the feedback vault)
-/// and feeds it JSONL live-state lines read from stdin until EOF.
-///
-/// Returns a notice without binding anything when `speak.toml` leaves the socket disabled.
-/// Lines over `MAX_CONTROL_REQUEST_BYTES` or not UTF-8 are dropped whole; a malformed line is
-/// reported on stderr and skipped. Fails on a config, bind or stdin read error.
 /// Maximum concurrent in-flight Service RPC requests bridged over the `owo-ui` stdout/stdin pipe.
 const MAX_PENDING_PIPE_RPCS: usize = 32;
 /// Maximum wait for `owo-ui` to answer a bridged Service RPC (strictly under the 2 s socket timeout).
 const PIPE_RPC_TIMEOUT: Duration = Duration::from_millis(1_500);
 
+/// Internal state of [`PipeRpcBridge`] protected by a single mutex so shutdown cannot race with `call()`.
+struct PipeRpcState {
+    closed: bool,
+    pending: HashMap<u64, mpsc::SyncSender<ControlResponse<ServiceRpcResponse>>>,
+}
+
 /// Bidirectional JSONL RPC bridge between `owo-speak control-socket serve` and its parent `owo-ui`.
 struct PipeRpcBridge {
     next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, mpsc::SyncSender<ControlResponse<ServiceRpcResponse>>>>,
-    stdout_lock: Mutex<()>,
+    state: Mutex<PipeRpcState>,
+}
+
+/// RAII guard cancelling all pending [`PipeRpcBridge`] waiters on any exit path.
+struct CancelBridgeOnDrop(Arc<PipeRpcBridge>);
+
+impl Drop for CancelBridgeOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel_all();
+    }
 }
 
 impl PipeRpcBridge {
     fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
-            stdout_lock: Mutex::new(()),
+            state: Mutex::new(PipeRpcState {
+                closed: false,
+                pending: HashMap::new(),
+            }),
         }
     }
 
@@ -441,11 +451,17 @@ impl PipeRpcBridge {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(1);
         {
-            let mut pending = self.pending.lock().map_err(|_| ControlErrorBody {
+            let mut state = self.state.lock().map_err(|_| ControlErrorBody {
                 code: "internal_error".to_owned(),
                 message: "control socket RPC bridge lock poisoned".to_owned(),
             })?;
-            if pending.len() >= MAX_PENDING_PIPE_RPCS {
+            if state.closed {
+                return Err(ControlErrorBody {
+                    code: "service_unavailable".to_owned(),
+                    message: "OwO Speak desktop runtime is shutting down".to_owned(),
+                });
+            }
+            if state.pending.len() >= MAX_PENDING_PIPE_RPCS {
                 return Err(ControlErrorBody {
                     code: "busy".to_owned(),
                     message: format!(
@@ -453,7 +469,7 @@ impl PipeRpcBridge {
                     ),
                 });
             }
-            pending.insert(id, tx);
+            state.pending.insert(id, tx);
         }
 
         let frame = ControlPipeRpcRequest { id, request };
@@ -468,18 +484,13 @@ impl PipeRpcBridge {
             }
         };
 
-        let write_result = self
-            .stdout_lock
-            .lock()
-            .map_err(|_| "control socket stdout lock poisoned".to_owned())
-            .and_then(|_guard| {
-                let mut stdout = std::io::stdout().lock();
-                stdout
-                    .write_all(encoded.as_bytes())
-                    .and_then(|()| stdout.write_all(b"\n"))
-                    .and_then(|()| stdout.flush())
-                    .map_err(|err| err.to_string())
-            });
+        let write_result = {
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(encoded.as_bytes())
+                .and_then(|()| stdout.write_all(b"\n"))
+                .and_then(|()| stdout.flush())
+        };
         if let Err(err) = write_result {
             self.remove_pending(id);
             return Err(ControlErrorBody {
@@ -511,8 +522,8 @@ impl PipeRpcBridge {
 
     /// Delivers a response received on stdin to the waiting socket handler thread.
     fn complete(&self, id: u64, response: ControlResponse<ServiceRpcResponse>) {
-        if let Ok(mut pending) = self.pending.lock()
-            && let Some(tx) = pending.remove(&id)
+        if let Ok(mut state) = self.state.lock()
+            && let Some(tx) = state.pending.remove(&id)
         {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -522,39 +533,51 @@ impl PipeRpcBridge {
         }
     }
 
-    /// Drops all pending waiters so in-flight calls fail fast when the pipe closes.
+    /// Marks the bridge closed and drops all pending waiters so shutdown never stalls.
     fn cancel_all(&self) {
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.clear();
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            state.pending.clear();
         }
     }
 
     fn remove_pending(&self, id: u64) {
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.remove(&id);
+        if let Ok(mut state) = self.state.lock() {
+            state.pending.remove(&id);
         }
     }
 }
 
+/// `owo-speak control-socket serve`: runs `control.sock` (with the feedback vault and, when
+/// piped from `owo-ui`, the bidirectional Service RPC bridge) until stdin EOF.
+///
+/// Returns a notice without binding anything when `speak.toml` leaves the socket disabled.
+/// Lines over `MAX_CONTROL_REQUEST_BYTES` or not UTF-8 are dropped whole; a malformed line is
+/// reported on stderr and skipped. Fails on a config, bind or stdin read error.
 fn run_control_socket_serve<K, C>(env: &AppEnv<K, C>) -> AppResult<String>
 where
     K: KeyProvider + Clone + Send + Sync + 'static,
     C: ClipboardCopier,
 {
     let config = load_speak_config(&env.paths.config_path)?;
-    let bridge = Arc::new(PipeRpcBridge::new());
-    let call_bridge = Arc::clone(&bridge);
-    let rpc_handler: ServiceRpcHandler = Arc::new(move |req| call_bridge.call(req));
-    let sink_bridge = Arc::clone(&bridge);
-    let rpc_sink: RpcResponseSink = Arc::new(move |id, resp| sink_bridge.complete(id, resp));
+    let (bridge, rpc_handler, rpc_sink) = if std::io::stdout().is_terminal() {
+        (None, None, None)
+    } else {
+        let bridge = Arc::new(PipeRpcBridge::new());
+        let call_bridge = Arc::clone(&bridge);
+        let handler: ServiceRpcHandler = Arc::new(move |req| call_bridge.call(req));
+        let sink_bridge = Arc::clone(&bridge);
+        let sink: RpcResponseSink = Arc::new(move |id, resp| sink_bridge.complete(id, resp));
+        (Some(bridge), Some(handler), Some(sink))
+    };
 
     let Some(handle) = start_control_socket_with_feedback_and_rpc(
         &env.paths,
         &config,
         env.key_provider.clone(),
         env.feedback_key_provider.clone(),
-        Some(rpc_handler),
-        Some(rpc_sink),
+        rpc_handler,
+        rpc_sink,
     )?
     else {
         return Ok(
@@ -562,6 +585,7 @@ where
                 .to_owned(),
         );
     };
+    let _cancel_bridge = bridge.map(CancelBridgeOnDrop);
 
     // Stdin is `owo-ui`'s pipe: EOF ends the session, and dropping `handle` unlinks the socket.
     let mut reader = BufReader::new(std::io::stdin());
@@ -602,7 +626,7 @@ where
             }
         }
     }
-    bridge.cancel_all();
+    drop(_cancel_bridge);
     drop(handle);
     Ok(String::new())
 }
@@ -773,14 +797,22 @@ where
 {
     let config = load_speak_config(&env.paths.config_path)?;
     if daemon {
-        let handle = start_opt_in_control_socket(&env.paths, &config, env.key_provider.clone())?;
-        let sock_status = if handle.is_some() {
-            format!("bound {}", env.paths.control_socket_path.display())
+        let sock_status = if !config.mux_control_socket_enabled {
+            "disabled in speak.toml (set mux_control_socket_enabled = true to enable)".to_owned()
+        } else if env.paths.control_socket_path.exists() {
+            format!("active at {}", env.paths.control_socket_path.display())
         } else {
-            "disabled (default; set mux_control_socket_enabled = true in speak.toml to opt in)"
-                .to_owned()
+            let handle =
+                start_opt_in_control_socket(&env.paths, &config, env.key_provider.clone())?;
+            let status = if handle.is_some() {
+                format!("bound {}", env.paths.control_socket_path.display())
+            } else {
+                "disabled in speak.toml (set mux_control_socket_enabled = true to enable)"
+                    .to_owned()
+            };
+            drop(handle);
+            status
         };
-        drop(handle);
         return Ok(format!(
             "owo-speak daemon preflight ready (zero-network core; control.sock: {sock_status})\n"
         ));
