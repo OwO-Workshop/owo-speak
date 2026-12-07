@@ -843,7 +843,7 @@ where
     C: ClipboardCopier,
 {
     let cfg = load_speak_config(&env.paths.config_path)?;
-    let fb = &cfg.feedback;
+    let fb = &cfg.runtime.feedback;
     let store = open_feedback_store(env)?;
     let summary = build_feedback_summary(&store, fb.enabled)?;
     let vault_disk_bytes = store.vault_disk_bytes()?;
@@ -915,19 +915,19 @@ where
     C: ClipboardCopier,
 {
     let mut cfg = load_speak_config(&env.paths.config_path)?;
-    cfg.feedback.enabled = true;
+    cfg.runtime.feedback.enabled = true;
     if capture_audio {
-        cfg.feedback.capture_audio = true;
+        cfg.runtime.feedback.capture_audio = true;
     }
     if let Some(mode) = dict_learning {
-        cfg.feedback.dict_learning = mode;
+        cfg.runtime.feedback.dict_learning = mode;
     }
     let written = save_speak_config(&env.paths.config_path, &cfg)?;
     Ok(format!(
         "Feedback vault enabled in {} (capture_audio={}, dict_learning={:?})\n",
         written.display(),
-        cfg.feedback.capture_audio,
-        cfg.feedback.dict_learning
+        cfg.runtime.feedback.capture_audio,
+        cfg.runtime.feedback.dict_learning
     ))
 }
 
@@ -941,15 +941,15 @@ where
     C: ClipboardCopier,
 {
     let mut cfg = load_speak_config(&env.paths.config_path)?;
-    cfg.feedback.enabled = false;
+    cfg.runtime.feedback.enabled = false;
     if !keep_audio {
-        cfg.feedback.capture_audio = false;
+        cfg.runtime.feedback.capture_audio = false;
     }
     let written = save_speak_config(&env.paths.config_path, &cfg)?;
     Ok(format!(
         "Feedback vault disabled in {} (capture_audio={})\n",
         written.display(),
-        cfg.feedback.capture_audio
+        cfg.runtime.feedback.capture_audio
     ))
 }
 
@@ -1576,7 +1576,7 @@ where
 {
     let cfg = load_speak_config(&env.paths.config_path)?;
     let store = open_feedback_store(env)?;
-    let threshold = u32::from(cfg.feedback.dict_promote_threshold.max(1));
+    let threshold = u32::from(cfg.runtime.feedback.dict_promote_threshold.max(1));
 
     match action {
         DictSuggestionsCommand::List { json } => {
@@ -1798,7 +1798,7 @@ where
 {
     let cfg = load_speak_config(&env.paths.config_path)?;
     let store = open_feedback_store(env)?;
-    let report = store.prune(&cfg.feedback, now_unix_ms())?;
+    let report = store.prune(&cfg.runtime.feedback, now_unix_ms())?;
     if json {
         let val = serde_json::json!({
             "traces_removed": report.traces_removed,
@@ -2143,7 +2143,7 @@ where
         None => {
             let (asr_backend, _flavor, _reason) = open_live_asr_backend_for_model(
                 Some(&env.paths.models_dir),
-                Some(&cfg.models.asr_model_id),
+                Some(cfg.asr.model.as_str()),
             )?;
             asr_backend
         }

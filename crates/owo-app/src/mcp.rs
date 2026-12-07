@@ -759,9 +759,9 @@ impl McpServer {
             "latest_updated_at_unix_ms": latest_updated_at_unix_ms,
             "dictionary_count": dictionary_count,
             "snippet_count": snippet_count,
-            "control_socket_enabled": cfg.mux_control_socket_enabled,
+            "control_socket_enabled": cfg.meetings.control_socket_enabled,
             "control_socket_present": env.paths.control_socket_path.exists(),
-            "feedback_enabled": cfg.feedback.enabled,
+            "feedback_enabled": cfg.runtime.feedback.enabled,
             "mcp_policy_tier": self.config.policy.mode.as_str()
         }))
     }
@@ -924,39 +924,142 @@ where
 
     for (key, val) in map {
         match key.as_str() {
-            "mux_control_socket_enabled"
+            "control_socket_enabled"
+            | "mux_control_socket_enabled"
+            | "emit_mux_readonly_feed"
             | "allow_accessibility_context"
             | "retain_raw_audio"
+            | "audio_retention_days"
             | "feedback_enabled"
             | "feedback_capture_audio"
             | "feedback"
+            | "vault"
+            | "anti_chatbot_guard"
             | "transcript_store_dir" => {
                 return Err(format!(
                     "`{key}` is a security-boundary setting; use `owo_speak_security_config_set` (requires prompt-user approval)"
                 ));
             }
+            "input_device" => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| "`input_device` must be a string".to_owned())?;
+                cfg.audio.input_device = s.trim().to_owned();
+                updated_fields.push(key.clone());
+            }
+            "sample_rate_hz" => {
+                let raw = val
+                    .as_u64()
+                    .ok_or_else(|| "`sample_rate_hz` must be an integer".to_owned())?;
+                cfg.audio.sample_rate_hz =
+                    u32::try_from(raw).map_err(|_| "`sample_rate_hz` out of range".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            "vad_aggressiveness" => {
+                let raw = val
+                    .as_u64()
+                    .ok_or_else(|| "`vad_aggressiveness` must be an integer".to_owned())?;
+                cfg.audio.vad_aggressiveness = u8::try_from(raw)
+                    .map_err(|_| "`vad_aggressiveness` out of range".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            "realtime_workgroup" => {
+                cfg.audio.realtime_workgroup = val
+                    .as_bool()
+                    .ok_or_else(|| "`realtime_workgroup` must be a boolean".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            "asr_model" => {
+                cfg.asr.model = serde_json::from_value(val.clone())
+                    .map_err(|err| format!("invalid `asr_model`: {err}"))?;
+                updated_fields.push(key.clone());
+            }
+            "spotter_model" => {
+                cfg.asr.spotter_model = serde_json::from_value(val.clone())
+                    .map_err(|err| format!("invalid `spotter_model`: {err}"))?;
+                updated_fields.push(key.clone());
+            }
+            "compute_units" => {
+                cfg.asr.compute_units = serde_json::from_value(val.clone())
+                    .map_err(|err| format!("invalid `compute_units`: {err}"))?;
+                updated_fields.push(key.clone());
+            }
+            "language" => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| "`language` must be a string".to_owned())?;
+                cfg.asr.language = s.trim().to_owned();
+                updated_fields.push(key.clone());
+            }
+            "cleanup_backend" => {
+                cfg.cleanup.backend = serde_json::from_value(val.clone())
+                    .map_err(|err| format!("invalid `cleanup_backend`: {err}"))?;
+                updated_fields.push(key.clone());
+            }
+            "cleanup_model" => {
+                cfg.cleanup.model = serde_json::from_value(val.clone())
+                    .map_err(|err| format!("invalid `cleanup_model`: {err}"))?;
+                updated_fields.push(key.clone());
+            }
+            "prompt_lookup_decoding" => {
+                cfg.cleanup.prompt_lookup_decoding = val
+                    .as_bool()
+                    .ok_or_else(|| "`prompt_lookup_decoding` must be a boolean".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            "max_output_ratio" => {
+                cfg.cleanup.max_output_ratio = val
+                    .as_f64()
+                    .ok_or_else(|| "`max_output_ratio` must be a number".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            "pill_position" => {
+                cfg.pill.position = serde_json::from_value(val.clone())
+                    .map_err(|err| format!("invalid `pill_position`: {err}"))?;
+                updated_fields.push(key.clone());
+            }
+            "waveform_fps" => {
+                let raw = val
+                    .as_u64()
+                    .ok_or_else(|| "`waveform_fps` must be an integer".to_owned())?;
+                cfg.pill.waveform_fps =
+                    u16::try_from(raw).map_err(|_| "`waveform_fps` out of range".to_owned())?;
+                updated_fields.push(key.clone());
+            }
+            "trigger_mode" => {
+                cfg.pill.trigger_mode = serde_json::from_value(val.clone())
+                    .map_err(|err| format!("invalid `trigger_mode`: {err}"))?;
+                updated_fields.push(key.clone());
+            }
+            "public_glossary" => {
+                cfg.public_glossary = serde_json::from_value(val.clone())
+                    .map_err(|err| format!("invalid `public_glossary`: {err}"))?;
+                updated_fields.push(key.clone());
+            }
             "cleanup_level" => {
                 let s = val
                     .as_str()
                     .ok_or_else(|| "`cleanup_level` must be a string".to_owned())?;
-                cfg.dictation.cleanup_level = parse_cleanup_level(s)?;
+                cfg.runtime.dictation.cleanup_level = parse_cleanup_level(s)?;
                 updated_fields.push(key.clone());
             }
             "cleanup_provider" => {
                 let s = val
                     .as_str()
                     .ok_or_else(|| "`cleanup_provider` must be a string".to_owned())?;
-                cfg.dictation.cleanup_provider = parse_cleanup_provider(s)?;
+                cfg.runtime.dictation.cleanup_provider = parse_cleanup_provider(s)?;
                 updated_fields.push(key.clone());
             }
-            "enable_llm_cleanup" => {
-                cfg.dictation.enable_llm_cleanup = val
+            "enable_llm_cleanup" | "cleanup_enabled" => {
+                let enabled = val
                     .as_bool()
-                    .ok_or_else(|| "`enable_llm_cleanup` must be a boolean".to_owned())?;
+                    .ok_or_else(|| format!("`{key}` must be a boolean"))?;
+                cfg.cleanup.enabled = enabled;
+                cfg.runtime.dictation.enable_llm_cleanup = enabled;
                 updated_fields.push(key.clone());
             }
             "progressive_pause_cleanup" => {
-                cfg.dictation.progressive_pause_cleanup = val
+                cfg.runtime.dictation.progressive_pause_cleanup = val
                     .as_bool()
                     .ok_or_else(|| "`progressive_pause_cleanup` must be a boolean".to_owned())?;
                 updated_fields.push(key.clone());
@@ -965,7 +1068,7 @@ where
                 let raw = val
                     .as_u64()
                     .ok_or_else(|| "`pre_roll_ms` must be an integer".to_owned())?;
-                cfg.dictation.pre_roll_ms =
+                cfg.runtime.dictation.pre_roll_ms =
                     u32::try_from(raw).map_err(|_| "`pre_roll_ms` out of range".to_owned())?;
                 updated_fields.push(key.clone());
             }
@@ -973,7 +1076,7 @@ where
                 let raw = val
                     .as_u64()
                     .ok_or_else(|| "`vad_pause_ms` must be an integer".to_owned())?;
-                cfg.dictation.vad_pause_ms =
+                cfg.runtime.dictation.vad_pause_ms =
                     u32::try_from(raw).map_err(|_| "`vad_pause_ms` out of range".to_owned())?;
                 updated_fields.push(key.clone());
             }
@@ -981,55 +1084,55 @@ where
                 let s = val
                     .as_str()
                     .ok_or_else(|| "`default_style` must be a string".to_owned())?;
-                cfg.style.default_preset = parse_style_preset(s)?;
+                cfg.runtime.style.default_preset = parse_style_preset(s)?;
                 updated_fields.push(key.clone());
             }
             "personal_chat_style" => {
                 let s = val
                     .as_str()
                     .ok_or_else(|| "`personal_chat_style` must be a string".to_owned())?;
-                cfg.style.personal_chat = parse_style_preset(s)?;
+                cfg.runtime.style.personal_chat = parse_style_preset(s)?;
                 updated_fields.push(key.clone());
             }
             "work_chat_style" => {
                 let s = val
                     .as_str()
                     .ok_or_else(|| "`work_chat_style` must be a string".to_owned())?;
-                cfg.style.work_chat = parse_style_preset(s)?;
+                cfg.runtime.style.work_chat = parse_style_preset(s)?;
                 updated_fields.push(key.clone());
             }
             "email_style" => {
                 let s = val
                     .as_str()
                     .ok_or_else(|| "`email_style` must be a string".to_owned())?;
-                cfg.style.email = parse_style_preset(s)?;
+                cfg.runtime.style.email = parse_style_preset(s)?;
                 updated_fields.push(key.clone());
             }
             "dictation_shortcut" => {
                 let s = val
                     .as_str()
                     .ok_or_else(|| "`dictation_shortcut` must be a string".to_owned())?;
-                cfg.hotkeys.dictation_shortcut = s.trim().to_owned();
+                cfg.runtime.hotkeys.dictation_shortcut = s.trim().to_owned();
                 updated_fields.push(key.clone());
             }
             "command_shortcut" => {
                 let s = val
                     .as_str()
                     .ok_or_else(|| "`command_shortcut` must be a string".to_owned())?;
-                cfg.hotkeys.command_shortcut = s.trim().to_owned();
+                cfg.runtime.hotkeys.command_shortcut = s.trim().to_owned();
                 updated_fields.push(key.clone());
             }
             "meeting_shortcut" => {
                 let s = val
                     .as_str()
                     .ok_or_else(|| "`meeting_shortcut` must be a string".to_owned())?;
-                cfg.hotkeys.meeting_shortcut = s.trim().to_owned();
+                cfg.runtime.hotkeys.meeting_shortcut = s.trim().to_owned();
                 updated_fields.push(key.clone());
             }
-            "resting_pill_enabled" => {
-                cfg.hud.resting_pill_enabled = val
+            "resting_pill_enabled" | "pill_enabled" => {
+                cfg.pill.enabled = val
                     .as_bool()
-                    .ok_or_else(|| "`resting_pill_enabled` must be a boolean".to_owned())?;
+                    .ok_or_else(|| format!("`{key}` must be a boolean"))?;
                 updated_fields.push(key.clone());
             }
             other => {
@@ -1064,32 +1167,46 @@ where
     for (key, val) in map {
         match key.as_str() {
             "approval_token" => {}
-            "mux_control_socket_enabled" => {
-                cfg.mux_control_socket_enabled = val
+            "control_socket_enabled" | "mux_control_socket_enabled" => {
+                cfg.meetings.control_socket_enabled = val
                     .as_bool()
-                    .ok_or_else(|| "`mux_control_socket_enabled` must be a boolean".to_owned())?;
+                    .ok_or_else(|| format!("`{key}` must be a boolean"))?;
+                updated_fields.push(key.clone());
+            }
+            "emit_mux_readonly_feed" => {
+                cfg.meetings.emit_mux_readonly_feed = val
+                    .as_bool()
+                    .ok_or_else(|| "`emit_mux_readonly_feed` must be a boolean".to_owned())?;
                 updated_fields.push(key.clone());
             }
             "allow_accessibility_context" => {
-                cfg.command.allow_accessibility_context = val
+                cfg.runtime.command.allow_accessibility_context = val
                     .as_bool()
                     .ok_or_else(|| "`allow_accessibility_context` must be a boolean".to_owned())?;
                 updated_fields.push(key.clone());
             }
             "retain_raw_audio" => {
-                cfg.meeting.retain_raw_audio = val
+                cfg.meetings.retain_raw_audio = val
                     .as_bool()
                     .ok_or_else(|| "`retain_raw_audio` must be a boolean".to_owned())?;
                 updated_fields.push(key.clone());
             }
+            "audio_retention_days" => {
+                let raw = val
+                    .as_u64()
+                    .ok_or_else(|| "`audio_retention_days` must be an integer".to_owned())?;
+                cfg.meetings.audio_retention_days = u16::try_from(raw)
+                    .map_err(|_| "`audio_retention_days` out of range".to_owned())?;
+                updated_fields.push(key.clone());
+            }
             "feedback_enabled" => {
-                cfg.feedback.enabled = val
+                cfg.runtime.feedback.enabled = val
                     .as_bool()
                     .ok_or_else(|| "`feedback_enabled` must be a boolean".to_owned())?;
                 updated_fields.push(key.clone());
             }
             "feedback_capture_audio" => {
-                cfg.feedback.capture_audio = val
+                cfg.runtime.feedback.capture_audio = val
                     .as_bool()
                     .ok_or_else(|| "`feedback_capture_audio` must be a boolean".to_owned())?;
                 updated_fields.push(key.clone());
@@ -1109,11 +1226,14 @@ where
         "status": "updated",
         "updated_fields": updated_fields,
         "security": {
-            "mux_control_socket_enabled": cfg.mux_control_socket_enabled,
-            "allow_accessibility_context": cfg.command.allow_accessibility_context,
-            "retain_raw_audio": cfg.meeting.retain_raw_audio,
-            "feedback_enabled": cfg.feedback.enabled,
-            "feedback_capture_audio": cfg.feedback.capture_audio
+            "control_socket_enabled": cfg.meetings.control_socket_enabled,
+            "mux_control_socket_enabled": cfg.meetings.control_socket_enabled,
+            "emit_mux_readonly_feed": cfg.meetings.emit_mux_readonly_feed,
+            "allow_accessibility_context": cfg.runtime.command.allow_accessibility_context,
+            "retain_raw_audio": cfg.meetings.retain_raw_audio,
+            "audio_retention_days": cfg.meetings.audio_retention_days,
+            "feedback_enabled": cfg.runtime.feedback.enabled,
+            "feedback_capture_audio": cfg.runtime.feedback.capture_audio
         }
     }))
 }
@@ -1336,10 +1456,10 @@ where
     };
 
     Ok(json!({
-        "enabled": cfg.feedback.enabled,
-        "capture_audio": cfg.feedback.capture_audio,
-        "dict_learning": cfg.feedback.dict_learning,
-        "retention_days": cfg.feedback.retention_days,
+        "enabled": cfg.runtime.feedback.enabled,
+        "capture_audio": cfg.runtime.feedback.capture_audio,
+        "dict_learning": cfg.runtime.feedback.dict_learning,
+        "retention_days": cfg.runtime.feedback.retention_days,
         "trace_count": trace_count,
         "dict_candidate_count": candidate_count,
         "auto_paste_success_rate": telemetry.auto_paste_success_rate(),
@@ -1612,11 +1732,29 @@ pub fn mcp_tool_catalog() -> Vec<Value> {
         }),
         json!({
             "name": "owo_speak_config_set",
-            "description": "Update validated non-security OwO Speak settings (cleanup level/provider, style presets, hotkey shortcuts, resting pill) atomically.",
+            "description": "Update validated non-security OwO Speak settings (audio, asr, cleanup, pill, public_glossary, style presets, hotkey shortcuts) atomically.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "input_device": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "sample_rate_hz": { "type": "integer", "enum": [16000, 48000] },
+                    "vad_aggressiveness": { "type": "integer", "minimum": 0, "maximum": 3 },
+                    "realtime_workgroup": { "type": "boolean" },
+                    "asr_model": { "type": "string", "enum": ["parakeet-tdt-0.6b-ane", "whisper-large-v3-turbo-mlx"] },
+                    "spotter_model": { "type": "string", "enum": ["parakeet-110m-ctc-ane", "none"] },
+                    "compute_units": { "type": "string", "enum": ["cpuAndNeuralEngine", "cpuAndGPU"] },
+                    "language": { "type": "string", "pattern": "^[a-z]{2}(-[A-Z]{2})?$|^auto$" },
+                    "cleanup_enabled": { "type": "boolean" },
+                    "cleanup_backend": { "type": "string", "enum": ["llama-cpp-2", "owo-qwen3-metal"] },
+                    "cleanup_model": { "type": "string", "enum": ["qwen3-0.6b", "qwen3-1.7b"] },
+                    "prompt_lookup_decoding": { "type": "boolean" },
+                    "max_output_ratio": { "type": "number", "minimum": 1.0, "maximum": 2.5 },
+                    "pill_enabled": { "type": "boolean" },
+                    "pill_position": { "type": "string", "enum": ["top-center", "bottom-center", "cursor"] },
+                    "waveform_fps": { "type": "integer", "enum": [60, 120] },
+                    "trigger_mode": { "type": "string", "enum": ["fn-hold-or-double-tap", "pad-talk-key", "custom"] },
+                    "public_glossary": { "type": "array", "maxItems": 500, "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 128 } },
                     "cleanup_level": { "type": "string", "enum": ["verbatim", "light", "medium"] },
                     "cleanup_provider": { "type": "string", "enum": ["auto", "local_qwen3", "deterministic"] },
                     "enable_llm_cleanup": { "type": "boolean" },
@@ -1751,14 +1889,17 @@ pub fn mcp_tool_catalog() -> Vec<Value> {
         }),
         json!({
             "name": "owo_speak_security_config_set",
-            "description": "[Trust-boundary: prompt-user approval required] Update security-boundary toggles in speak.toml (control.sock, AX context, raw audio retention, feedback capture).",
+            "description": "[Trust-boundary: prompt-user approval required] Update security-boundary toggles in speak.toml (control.sock, Mux readonly feed, AX context, raw audio retention, feedback capture).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "control_socket_enabled": { "type": "boolean" },
                     "mux_control_socket_enabled": { "type": "boolean" },
+                    "emit_mux_readonly_feed": { "type": "boolean" },
                     "allow_accessibility_context": { "type": "boolean" },
                     "retain_raw_audio": { "type": "boolean" },
+                    "audio_retention_days": { "type": "integer", "minimum": 0, "maximum": 365 },
                     "feedback_enabled": { "type": "boolean" },
                     "feedback_capture_audio": { "type": "boolean" },
                     "approval_token": { "type": "string", "description": "Verified human approval token." }
@@ -2022,17 +2163,29 @@ mod tests {
                 "cleanup_level": "light",
                 "default_style": "formal",
                 "resting_pill_enabled": false,
-                "dictation_shortcut": "RightOption"
+                "dictation_shortcut": "RightOption",
+                "language": "en-US",
+                "public_glossary": ["CoreAudio", "Parakeet"]
             }),
         )?;
         assert!(!err);
 
         let (err, cfg) = call_tool_json(&server, &mut fx.env, "owo_speak_config_get", json!({}))?;
         assert!(!err);
-        assert_eq!(cfg["dictation"]["cleanup_level"], "light");
-        assert_eq!(cfg["style"]["default_preset"], "formal");
-        assert_eq!(cfg["hud"]["resting_pill_enabled"], false);
-        assert_eq!(cfg["hotkeys"]["dictation_shortcut"], "RightOption");
+        assert_eq!(cfg["schema_version"], 1);
+        assert_eq!(cfg["pill"]["enabled"], false);
+        assert_eq!(cfg["asr"]["language"], "en-US");
+        assert_eq!(cfg["public_glossary"], json!(["CoreAudio", "Parakeet"]));
+        let reloaded = load_speak_config(&fx.env.paths.config_path)?;
+        assert_eq!(
+            reloaded.runtime.dictation.cleanup_level,
+            owo_core::CleanupLevel::Light
+        );
+        assert_eq!(
+            reloaded.runtime.style.default_preset,
+            owo_core::StylePreset::Formal
+        );
+        assert_eq!(reloaded.runtime.hotkeys.dictation_shortcut, "RightOption");
 
         let (err, sec_rej) = call_tool_json(
             &server,
@@ -2207,7 +2360,11 @@ mod tests {
         }
 
         assert_eq!(fb_store.list_traces()?.len(), 1);
-        assert!(load_speak_config(&fx.env.paths.config_path)?.mux_control_socket_enabled);
+        assert!(
+            load_speak_config(&fx.env.paths.config_path)?
+                .meetings
+                .control_socket_enabled
+        );
 
         let (err, listed) = call_tool_json(
             &server,
@@ -2239,8 +2396,13 @@ mod tests {
             }),
         )?;
         assert!(!err);
+        assert_eq!(sec_ok["security"]["control_socket_enabled"], false);
         assert_eq!(sec_ok["security"]["mux_control_socket_enabled"], false);
-        assert!(!load_speak_config(&fx.env.paths.config_path)?.mux_control_socket_enabled);
+        assert!(
+            !load_speak_config(&fx.env.paths.config_path)?
+                .meetings
+                .control_socket_enabled
+        );
 
         let (err, purged) = call_tool_json(
             &server,

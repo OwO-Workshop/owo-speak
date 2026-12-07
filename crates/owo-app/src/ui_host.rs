@@ -39,7 +39,7 @@ pub fn resolve_trigger_from_env() -> TriggerKey {
 }
 
 /// Resolves the active dictation trigger enforcing precedence:
-/// `OWO_SPEAK_TRIGGER` > `speak.toml [hotkeys].dictation_shortcut` > [`TriggerKey::Fn`].
+/// `OWO_SPEAK_TRIGGER` > `speak.local.toml [hotkeys].dictation_shortcut` > [`TriggerKey::Fn`].
 #[must_use]
 pub fn resolve_trigger_with_override(
     env_override: Option<&str>,
@@ -47,7 +47,7 @@ pub fn resolve_trigger_with_override(
 ) -> TriggerKey {
     env_override
         .and_then(parse_trigger_key)
-        .or_else(|| parse_trigger_key(&speak_cfg.hotkeys.dictation_shortcut))
+        .or_else(|| parse_trigger_key(&speak_cfg.runtime.hotkeys.dictation_shortcut))
         .unwrap_or(TriggerKey::Fn)
 }
 
@@ -62,8 +62,8 @@ pub struct UiHostConfig {
 
 impl UiHostConfig {
     /// Constructs a [`UiHostConfig`] from `speak_cfg`, enforcing trigger precedence
-    /// (`OWO_SPEAK_TRIGGER` > `speak.toml [hotkeys].dictation_shortcut` > `TriggerKey::Fn`),
-    /// wiring `enable_command_mode = speak_cfg.command.enabled`, and applying HUD settings.
+    /// (`OWO_SPEAK_TRIGGER` > `speak.local.toml [hotkeys].dictation_shortcut` > `TriggerKey::Fn`),
+    /// wiring `enable_command_mode = speak_cfg.runtime.command.enabled`, and applying `[pill]` settings.
     #[must_use]
     pub fn from_speak_config(speak_cfg: &SpeakConfig) -> Self {
         let env_override = std::env::var("OWO_SPEAK_TRIGGER").ok();
@@ -77,11 +77,11 @@ impl UiHostConfig {
         Self {
             hotkey: HotkeyConfig {
                 trigger: resolve_trigger_with_override(env_override, speak_cfg),
-                enable_command_mode: speak_cfg.command.enabled,
+                enable_command_mode: speak_cfg.runtime.command.enabled,
                 ..HotkeyConfig::default()
             },
             hud: HudConfig {
-                resting_pill_enabled: speak_cfg.hud.resting_pill_enabled,
+                resting_pill_enabled: speak_cfg.pill.enabled,
                 ..HudConfig::default()
             },
         }

@@ -744,6 +744,7 @@ dependencies = [
  "libc",
  "secrecy",
  "serde",
+ "serde_json",
  "thiserror",
  "toml",
  "zeroize",

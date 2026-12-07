@@ -4,10 +4,11 @@ use std::path::PathBuf;
 
 use owo_core::{
     AppContext, DEFAULT_PRE_ROLL_MS, DEFAULT_VAD_PAUSE_MS, DictionaryEntry, HotkeyMode,
-    MAX_CONFIG_BYTES, MAX_CONTEXT_CHARS, MAX_DICTIONARY_ALIASES, MAX_DICTIONARY_TERM_CHARS,
-    MAX_PRE_ROLL_MS, MAX_SNIPPET_PAYLOAD_CHARS, MAX_SNIPPET_TRIGGER_CHARS, MAX_VAD_PAUSE_MS,
-    MIN_PRE_ROLL_MS, MIN_VAD_PAUSE_MS, OwoError, SessionMode, SnippetEntry, SpeakConfig,
-    SpeakerLabel, ToneProfile, TranscriptRecord, TranscriptSegment,
+    LocalRuntimeConfig, MAX_CONFIG_BYTES, MAX_CONTEXT_CHARS, MAX_DICTIONARY_ALIASES,
+    MAX_DICTIONARY_TERM_CHARS, MAX_PRE_ROLL_MS, MAX_SNIPPET_PAYLOAD_CHARS,
+    MAX_SNIPPET_TRIGGER_CHARS, MAX_VAD_PAUSE_MS, MIN_PRE_ROLL_MS, MIN_VAD_PAUSE_MS, OwoError,
+    SPEAK_CONFIG_SCHEMA_VERSION, SessionMode, SnippetEntry, SpeakConfig, SpeakerLabel, ToneProfile,
+    TranscriptRecord, TranscriptSegment,
 };
 use zeroize::ZeroizeOnDrop;
 
@@ -16,37 +17,47 @@ fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
 #[test]
 fn speak_config_defaults_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
     let config = SpeakConfig::default();
-    assert!(config.mux_control_socket_enabled);
-    assert!(!config.meeting.retain_raw_audio);
-    assert!(!config.command.allow_accessibility_context);
-    assert_eq!(config.hotkeys.mode, HotkeyMode::EventTapOptIn);
-    assert_eq!(config.hotkeys.dictation_shortcut, "Fn");
-    assert_eq!(config.hotkeys.command_shortcut, "Fn+Cmd");
-    assert_eq!(config.dictation.pre_roll_ms, DEFAULT_PRE_ROLL_MS);
-    assert_eq!(config.dictation.vad_pause_ms, DEFAULT_VAD_PAUSE_MS);
-    assert!(config.hud.resting_pill_enabled);
-    assert!(config.transcript_store_dir.is_none());
+    assert_eq!(config.schema_version, SPEAK_CONFIG_SCHEMA_VERSION);
+    assert!(config.meetings.control_socket_enabled);
+    assert!(!config.meetings.retain_raw_audio);
+    assert!(!config.meetings.emit_mux_readonly_feed);
+    assert!(config.cleanup.anti_chatbot_guard);
+    assert!(!config.runtime.command.allow_accessibility_context);
+    assert_eq!(config.runtime.hotkeys.mode, HotkeyMode::EventTapOptIn);
+    assert_eq!(config.runtime.hotkeys.dictation_shortcut, "Fn");
+    assert_eq!(config.runtime.hotkeys.command_shortcut, "Fn+Cmd");
+    assert_eq!(config.runtime.dictation.pre_roll_ms, DEFAULT_PRE_ROLL_MS);
+    assert_eq!(config.runtime.dictation.vad_pause_ms, DEFAULT_VAD_PAUSE_MS);
+    assert!(config.pill.enabled);
+    assert!(config.runtime.transcript_store_dir.is_none());
     config.validate()?;
     Ok(())
 }
 
 #[test]
-fn speak_config_empty_toml_yields_fail_closed_defaults() -> Result<(), Box<dyn std::error::Error>> {
-    let config = SpeakConfig::from_toml_str("")?;
+fn speak_config_minimal_toml_yields_fail_closed_defaults() -> Result<(), Box<dyn std::error::Error>>
+{
+    let config = SpeakConfig::from_toml_str("schema_version = 1\n")?;
     assert_eq!(config, SpeakConfig::default());
-    assert!(config.mux_control_socket_enabled);
+    assert!(config.meetings.control_socket_enabled);
 
-    let opted_out = SpeakConfig::from_toml_str("mux_control_socket_enabled = false\n")?;
-    assert!(!opted_out.mux_control_socket_enabled);
+    let opted_out = SpeakConfig::from_toml_str(
+        "schema_version = 1\n[meetings]\ncontrol_socket_enabled = false\n",
+    )?;
+    assert!(!opted_out.meetings.control_socket_enabled);
     Ok(())
 }
 
 #[test]
 fn speak_config_rejects_oversized_toml_before_parsing() {
-    let exact_limit = " ".repeat(MAX_CONFIG_BYTES);
+    let prefix = "schema_version = 1\n";
+    let exact_limit = format!("{prefix}{}", " ".repeat(MAX_CONFIG_BYTES - prefix.len()));
     assert!(SpeakConfig::from_toml_str(&exact_limit).is_ok());
 
-    let over_limit = " ".repeat(MAX_CONFIG_BYTES + 1);
+    let over_limit = format!(
+        "{prefix}{}",
+        " ".repeat(MAX_CONFIG_BYTES - prefix.len() + 1)
+    );
     let err = SpeakConfig::from_toml_str(&over_limit).err();
     assert!(matches!(
         err,
@@ -59,29 +70,29 @@ fn speak_config_rejects_oversized_toml_before_parsing() {
 
 #[test]
 fn speak_config_rejects_malformed_and_unknown_fields() {
-    let malformed = SpeakConfig::from_toml_str("mux_control_socket_enabled = [invalid");
+    let malformed = SpeakConfig::from_toml_str("schema_version = [invalid");
     assert!(matches!(malformed, Err(OwoError::ConfigParse { .. })));
 
-    let unknown = SpeakConfig::from_toml_str("unexpected_flag = true\n");
+    let unknown = SpeakConfig::from_toml_str("schema_version = 1\nunexpected_flag = true\n");
     assert!(matches!(unknown, Err(OwoError::ConfigParse { .. })));
 }
 
 #[test]
-fn speak_config_validates_numeric_boundaries_both_sides() -> Result<(), Box<dyn std::error::Error>>
-{
+fn local_runtime_config_validates_numeric_boundaries_both_sides()
+-> Result<(), Box<dyn std::error::Error>> {
     let at_min = format!(
         "[dictation]\npre_roll_ms = {MIN_PRE_ROLL_MS}\nvad_pause_ms = {MIN_VAD_PAUSE_MS}\n"
     );
-    SpeakConfig::from_toml_str(&at_min)?;
+    LocalRuntimeConfig::from_toml_str(&at_min)?;
 
     let at_max = format!(
         "[dictation]\npre_roll_ms = {MAX_PRE_ROLL_MS}\nvad_pause_ms = {MAX_VAD_PAUSE_MS}\n"
     );
-    SpeakConfig::from_toml_str(&at_max)?;
+    LocalRuntimeConfig::from_toml_str(&at_max)?;
 
     let below_min = format!("[dictation]\npre_roll_ms = {}\n", MIN_PRE_ROLL_MS - 1);
     assert!(matches!(
-        SpeakConfig::from_toml_str(&below_min),
+        LocalRuntimeConfig::from_toml_str(&below_min),
         Err(OwoError::ConfigValidation {
             field: "dictation.pre_roll_ms",
             ..
@@ -90,7 +101,7 @@ fn speak_config_validates_numeric_boundaries_both_sides() -> Result<(), Box<dyn 
 
     let above_max = format!("[dictation]\npre_roll_ms = {}\n", MAX_PRE_ROLL_MS + 1);
     assert!(matches!(
-        SpeakConfig::from_toml_str(&above_max),
+        LocalRuntimeConfig::from_toml_str(&above_max),
         Err(OwoError::ConfigValidation {
             field: "dictation.pre_roll_ms",
             ..
@@ -99,7 +110,7 @@ fn speak_config_validates_numeric_boundaries_both_sides() -> Result<(), Box<dyn 
 
     let vad_below = format!("[dictation]\nvad_pause_ms = {}\n", MIN_VAD_PAUSE_MS - 1);
     assert!(matches!(
-        SpeakConfig::from_toml_str(&vad_below),
+        LocalRuntimeConfig::from_toml_str(&vad_below),
         Err(OwoError::ConfigValidation {
             field: "dictation.vad_pause_ms",
             ..
@@ -108,7 +119,7 @@ fn speak_config_validates_numeric_boundaries_both_sides() -> Result<(), Box<dyn 
 
     let vad_above = format!("[dictation]\nvad_pause_ms = {}\n", MAX_VAD_PAUSE_MS + 1);
     assert!(matches!(
-        SpeakConfig::from_toml_str(&vad_above),
+        LocalRuntimeConfig::from_toml_str(&vad_above),
         Err(OwoError::ConfigValidation {
             field: "dictation.vad_pause_ms",
             ..
@@ -118,7 +129,7 @@ fn speak_config_validates_numeric_boundaries_both_sides() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn speak_config_rejects_unsafe_store_dir_tmp_and_bad_model_ids() {
+fn speak_config_rejects_unsafe_store_dir_tmp_and_bad_vault_dirs() {
     for bad_dir in [
         "../escape/store",
         "relative/store",
@@ -127,10 +138,8 @@ fn speak_config_rejects_unsafe_store_dir_tmp_and_bad_model_ids() {
         "/private/tmp/owo-store",
         "/var/data/../escape",
     ] {
-        let cfg = SpeakConfig {
-            transcript_store_dir: Some(PathBuf::from(bad_dir)),
-            ..SpeakConfig::default()
-        };
+        let mut cfg = SpeakConfig::default();
+        cfg.runtime.transcript_store_dir = Some(PathBuf::from(bad_dir));
         assert!(matches!(
             cfg.validate(),
             Err(OwoError::ConfigValidation {
@@ -140,13 +149,19 @@ fn speak_config_rejects_unsafe_store_dir_tmp_and_bad_model_ids() {
         ));
     }
 
-    for bad_model in ["bad/model", ".", "..", ".hidden", " padded "] {
+    for bad_vault_dir in [
+        "",
+        "   ",
+        "../escape/vault",
+        "/tmp/owo-vault",
+        "/private/tmp/owo-vault",
+    ] {
         let mut cfg = SpeakConfig::default();
-        cfg.models.asr_model_id = bad_model.to_owned();
+        cfg.vault.vault_dir = bad_vault_dir.to_owned();
         assert!(matches!(
             cfg.validate(),
             Err(OwoError::ConfigValidation {
-                field: "models.asr_model_id",
+                field: "vault.vault_dir",
                 ..
             })
         ));
@@ -430,7 +445,7 @@ fn app_context_enforces_bounds_redacts_debug_and_blocks_whitespace_bypass()
 }
 
 #[test]
-fn speak_config_parses_cleanup_level_provider_and_style_presets()
+fn local_runtime_config_parses_cleanup_level_provider_and_style_presets()
 -> Result<(), Box<dyn std::error::Error>> {
     use owo_core::{CleanupLevel, CleanupProvider, MAX_STYLE_OVERRIDES, StylePreset};
 
@@ -450,7 +465,7 @@ fn speak_config_parses_cleanup_level_provider_and_style_presets()
         "com.tinyspeck.slackmacgap" = "excited"
         "com.apple.MobileSMS" = "very_casual"
     "#;
-    let parsed = SpeakConfig::from_toml_str(toml_cfg)?;
+    let parsed = LocalRuntimeConfig::from_toml_str(toml_cfg)?;
     assert_eq!(parsed.dictation.cleanup_level, CleanupLevel::Light);
     assert_eq!(
         parsed.dictation.cleanup_provider,
@@ -472,6 +487,7 @@ fn speak_config_parses_cleanup_level_provider_and_style_presets()
     let mut too_many = SpeakConfig::default();
     for i in 0..=MAX_STYLE_OVERRIDES {
         too_many
+            .runtime
             .style
             .per_app_overrides
             .insert(format!("com.example.app{i}"), StylePreset::Casual);
@@ -487,61 +503,63 @@ fn speak_config_parses_cleanup_level_provider_and_style_presets()
 }
 
 #[test]
-fn speak_config_hud_resting_pill_defaults_true_and_round_trips_toml()
+fn speak_config_pill_enabled_defaults_true_and_round_trips_toml()
 -> Result<(), Box<dyn std::error::Error>> {
-    let default_cfg = SpeakConfig::from_toml_str("")?;
-    assert!(default_cfg.hud.resting_pill_enabled);
+    let default_cfg = SpeakConfig::from_toml_str("schema_version = 1\n")?;
+    assert!(default_cfg.pill.enabled);
 
-    let disabled = SpeakConfig::from_toml_str("[hud]\nresting_pill_enabled = false\n")?;
-    assert!(!disabled.hud.resting_pill_enabled);
+    let disabled = SpeakConfig::from_toml_str("schema_version = 1\n[pill]\nenabled = false\n")?;
+    assert!(!disabled.pill.enabled);
 
     let serialized = toml::to_string_pretty(&disabled)?;
     let round_tripped = SpeakConfig::from_toml_str(&serialized)?;
     assert_eq!(round_tripped, disabled);
-    assert!(!round_tripped.hud.resting_pill_enabled);
+    assert!(!round_tripped.pill.enabled);
 
-    let unknown_hud_field = SpeakConfig::from_toml_str("[hud]\nunknown_option = true\n");
+    let unknown_pill_field =
+        SpeakConfig::from_toml_str("schema_version = 1\n[pill]\nunknown_option = true\n");
     assert!(matches!(
-        unknown_hud_field,
+        unknown_pill_field,
         Err(OwoError::ConfigParse { .. })
     ));
     Ok(())
 }
 
 #[test]
-fn speak_config_validates_optional_lora_adapter_path() -> Result<(), Box<dyn std::error::Error>> {
-    let default_cfg = SpeakConfig::from_toml_str("")?;
-    assert_eq!(default_cfg.models.lora_adapter_path, None);
+fn local_runtime_config_validates_optional_lora_adapter_path()
+-> Result<(), Box<dyn std::error::Error>> {
+    let default_cfg = LocalRuntimeConfig::from_toml_str("")?;
+    assert_eq!(default_cfg.lora_adapter_path, None);
 
-    let rel_cfg = SpeakConfig::from_toml_str(
-        "[models]\nlora_adapter_path = \"adapters/dictation.safetensors\"\n",
+    let rel_cfg = LocalRuntimeConfig::from_toml_str(
+        "lora_adapter_path = \"adapters/dictation.safetensors\"\n",
     )?;
     assert_eq!(
-        rel_cfg.models.lora_adapter_path.as_deref(),
+        rel_cfg.lora_adapter_path.as_deref(),
         Some(std::path::Path::new("adapters/dictation.safetensors"))
     );
 
-    let abs_cfg = SpeakConfig::from_toml_str(
-        "[models]\nlora_adapter_path = \"/Library/Application Support/owo-speak/adapters/lora\"\n",
+    let abs_cfg = LocalRuntimeConfig::from_toml_str(
+        "lora_adapter_path = \"/Library/Application Support/owo-speak/adapters/lora\"\n",
     )?;
     assert_eq!(
-        abs_cfg.models.lora_adapter_path.as_deref(),
+        abs_cfg.lora_adapter_path.as_deref(),
         Some(std::path::Path::new(
             "/Library/Application Support/owo-speak/adapters/lora"
         ))
     );
 
     for bad_toml in [
-        "[models]\nlora_adapter_path = \"\"\n",
-        "[models]\nlora_adapter_path = \"../escape/adapters.safetensors\"\n",
-        "[models]\nlora_adapter_path = \"/tmp/adapters.safetensors\"\n",
-        "[models]\nlora_adapter_path = \"/private/tmp/adapters.safetensors\"\n",
+        "lora_adapter_path = \"\"\n",
+        "lora_adapter_path = \"../escape/adapters.safetensors\"\n",
+        "lora_adapter_path = \"/tmp/adapters.safetensors\"\n",
+        "lora_adapter_path = \"/private/tmp/adapters.safetensors\"\n",
     ] {
         assert!(
             matches!(
-                SpeakConfig::from_toml_str(bad_toml),
+                LocalRuntimeConfig::from_toml_str(bad_toml),
                 Err(OwoError::ConfigValidation {
-                    field: "models.lora_adapter_path",
+                    field: "lora_adapter_path",
                     ..
                 })
             ),
@@ -552,11 +570,11 @@ fn speak_config_validates_optional_lora_adapter_path() -> Result<(), Box<dyn std
 }
 
 #[test]
-fn speak_config_feedback_defaults_fail_closed_and_round_trip_toml()
+fn local_runtime_config_feedback_defaults_fail_closed_and_round_trip_toml()
 -> Result<(), Box<dyn std::error::Error>> {
     use owo_core::{DictLearningMode, FeedbackSettings};
 
-    let default_cfg = SpeakConfig::from_toml_str("")?;
+    let default_cfg = LocalRuntimeConfig::from_toml_str("")?;
     assert_eq!(default_cfg.feedback, FeedbackSettings::default());
     assert!(!default_cfg.feedback.enabled);
     assert!(!default_cfg.feedback.capture_audio);
@@ -585,7 +603,7 @@ fn speak_config_feedback_defaults_fail_closed_and_round_trip_toml()
         dict_promote_threshold = 3
         excluded_bundles = ["com.example.secret", "org.example.private"]
     "#;
-    let parsed = SpeakConfig::from_toml_str(custom_toml)?;
+    let parsed = LocalRuntimeConfig::from_toml_str(custom_toml)?;
     assert!(parsed.feedback.enabled);
     assert!(parsed.feedback.capture_audio);
     assert_eq!(parsed.feedback.edit_sample_delays_secs, vec![3, 10, 30]);
@@ -603,54 +621,54 @@ fn speak_config_feedback_defaults_fail_closed_and_round_trip_toml()
     );
 
     let serialized = toml::to_string_pretty(&parsed)?;
-    let round_tripped = SpeakConfig::from_toml_str(&serialized)?;
+    let round_tripped = LocalRuntimeConfig::from_toml_str(&serialized)?;
     assert_eq!(round_tripped, parsed);
 
     // Invalid ranges & non-monotonic sample delays fail closed.
     assert!(matches!(
-        SpeakConfig::from_toml_str("[feedback]\nretention_days = 0\n"),
+        LocalRuntimeConfig::from_toml_str("[feedback]\nretention_days = 0\n"),
         Err(OwoError::ConfigValidation {
             field: "feedback.retention_days",
             ..
         })
     ));
     assert!(matches!(
-        SpeakConfig::from_toml_str("[feedback]\nmax_traces = 0\n"),
+        LocalRuntimeConfig::from_toml_str("[feedback]\nmax_traces = 0\n"),
         Err(OwoError::ConfigValidation {
             field: "feedback.max_traces",
             ..
         })
     ));
     assert!(matches!(
-        SpeakConfig::from_toml_str("[feedback]\nmax_disk_mb = 0\n"),
+        LocalRuntimeConfig::from_toml_str("[feedback]\nmax_disk_mb = 0\n"),
         Err(OwoError::ConfigValidation {
             field: "feedback.max_disk_mb",
             ..
         })
     ));
     assert!(matches!(
-        SpeakConfig::from_toml_str("[feedback]\ndict_promote_threshold = 0\n"),
+        LocalRuntimeConfig::from_toml_str("[feedback]\ndict_promote_threshold = 0\n"),
         Err(OwoError::ConfigValidation {
             field: "feedback.dict_promote_threshold",
             ..
         })
     ));
     assert!(matches!(
-        SpeakConfig::from_toml_str("[feedback]\nedit_sample_delays_secs = [15, 5]\n"),
+        LocalRuntimeConfig::from_toml_str("[feedback]\nedit_sample_delays_secs = [15, 5]\n"),
         Err(OwoError::ConfigValidation {
             field: "feedback.edit_sample_delays_secs",
             ..
         })
     ));
     assert!(matches!(
-        SpeakConfig::from_toml_str("[feedback]\nedit_sample_delays_secs = [0, 5]\n"),
+        LocalRuntimeConfig::from_toml_str("[feedback]\nedit_sample_delays_secs = [0, 5]\n"),
         Err(OwoError::ConfigValidation {
             field: "feedback.edit_sample_delays_secs",
             ..
         })
     ));
     assert!(matches!(
-        SpeakConfig::from_toml_str("[feedback]\nunknown_key = true\n"),
+        LocalRuntimeConfig::from_toml_str("[feedback]\nunknown_key = true\n"),
         Err(OwoError::ConfigParse { .. })
     ));
     Ok(())

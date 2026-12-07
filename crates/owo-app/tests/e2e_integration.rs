@@ -405,11 +405,9 @@ fn e2e_dual_channel_meeting_mode_encryption_and_opt_in_control_socket() -> TestR
     assert_eq!(parsed_json["record"]["record_id"], "meeting-q4-sync");
 
     let default_cfg = SpeakConfig::default();
-    assert!(default_cfg.mux_control_socket_enabled);
-    let opted_out_cfg = SpeakConfig {
-        mux_control_socket_enabled: false,
-        ..default_cfg.clone()
-    };
+    assert!(default_cfg.meetings.control_socket_enabled);
+    let mut opted_out_cfg = default_cfg.clone();
+    opted_out_cfg.meetings.control_socket_enabled = false;
     let disabled_handle =
         start_opt_in_control_socket(&env.paths, &opted_out_cfg, env.key_provider.clone())?;
     assert!(disabled_handle.is_none());
@@ -1063,13 +1061,10 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
 
     let root = fresh_test_root("sock-cfg")?;
     let cfg_path = root.join("config").join("speak.toml");
-    let cfg = owo_core::SpeakConfig {
-        mux_control_socket_enabled: true,
-        ..owo_core::SpeakConfig::default()
-    };
+    let cfg = owo_core::SpeakConfig::default();
     owo_app::save_speak_config(&cfg_path, &cfg)?;
     let loaded = owo_app::load_speak_config(&cfg_path)?;
-    assert!(loaded.mux_control_socket_enabled);
+    assert!(loaded.meetings.control_socket_enabled);
     assert_eq!(
         parse_args(["control-socket", "serve"])?,
         owo_app::CliCommand::ControlSocketServe
@@ -1290,9 +1285,9 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert!(cfg_default.hud.resting_pill_enabled);
 
     let mut toml_speak = SpeakConfig::default();
-    toml_speak.hotkeys.dictation_shortcut = "right+option".to_owned();
-    toml_speak.command.enabled = false;
-    toml_speak.hud.resting_pill_enabled = false;
+    toml_speak.runtime.hotkeys.dictation_shortcut = "right+option".to_owned();
+    toml_speak.runtime.command.enabled = false;
+    toml_speak.pill.enabled = false;
     let cfg_toml = UiHostConfig::from_speak_config_with_env(&toml_speak, None);
     assert_eq!(cfg_toml.hotkey.trigger, TriggerKey::RightOption);
     assert!(!cfg_toml.hotkey.enable_command_mode);
@@ -1303,7 +1298,7 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert!(!cfg_env.hotkey.enable_command_mode);
 
     let mut legacy_speak = SpeakConfig::default();
-    legacy_speak.hotkeys.dictation_shortcut = "Cmd+Shift+Space".to_owned();
+    legacy_speak.runtime.hotkeys.dictation_shortcut = "Cmd+Shift+Space".to_owned();
     let cfg_fallback = UiHostConfig::from_speak_config_with_env(&legacy_speak, None);
     assert_eq!(cfg_fallback.hotkey.trigger, TriggerKey::Fn);
 
@@ -1678,7 +1673,7 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     );
 
     let mut verbatim_cfg = SpeakConfig::default();
-    verbatim_cfg.dictation.cleanup_level = CleanupLevel::Verbatim;
+    verbatim_cfg.runtime.dictation.cleanup_level = CleanupLevel::Verbatim;
     save_speak_config(&env.paths.config_path, &verbatim_cfg)?;
     let verbatim_out = dispatch_command(
         parse_args(["dictate", "--fixture", "um hello hello world", "--no-save"])?,
@@ -1687,8 +1682,8 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     assert_eq!(verbatim_out.trim(), "um hello hello world");
 
     let mut light_cfg = SpeakConfig::default();
-    light_cfg.dictation.cleanup_level = CleanupLevel::Light;
-    light_cfg.style.default_preset = StylePreset::VeryCasual;
+    light_cfg.runtime.dictation.cleanup_level = CleanupLevel::Light;
+    light_cfg.runtime.style.default_preset = StylePreset::VeryCasual;
     save_speak_config(&env.paths.config_path, &light_cfg)?;
     let light_out = dispatch_command(
         parse_args(["dictate", "--fixture", "um sounds sounds good", "--no-save"])?,
@@ -2037,8 +2032,8 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     )?;
     assert!(enable_out.contains("Feedback vault enabled"));
     let cfg = owo_app::load_speak_config(&env.paths.config_path)?;
-    assert!(cfg.feedback.enabled);
-    assert!(cfg.feedback.capture_audio);
+    assert!(cfg.runtime.feedback.enabled);
+    assert!(cfg.runtime.feedback.capture_audio);
 
     // Seed `fb-clean` (eligible for `promote --sanitize`) and `fb-leaky` (PII and ADR-0002
     // patterns) as encrypted feedback traces.

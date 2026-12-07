@@ -15,8 +15,8 @@ With the menu bar removed (`#98`), `control.sock` becomes the sole headless cont
 
 ## Decision
 
-1. **`SpeakConfig.mux_control_socket_enabled` defaults to `true`** (both in `SpeakConfig::default()` and when omitted in `~/.config/owo/speak.toml`).
-2. **Explicit opt-out remains supported:** setting `mux_control_socket_enabled = false` in `speak.toml` disables binding completely (`ControlSocketServer::bind_if_enabled` returns `Ok(None)` without creating directories or binding a socket).
+1. **`SpeakConfig.meetings.control_socket_enabled` defaults to `true`** (both in `SpeakConfig::default()` and when omitted in `~/.config/owo/speak.toml`; legacy `mux_control_socket_enabled` is migrated in-memory).
+2. **Explicit opt-out remains supported:** setting `[meetings] control_socket_enabled = false` in `speak.toml` disables binding completely (`ControlSocketServer::bind_if_enabled` returns `Ok(None)` without creating directories or binding a socket).
 3. **Security boundaries remain strict and fail-closed:**
    - `0600` Unix domain socket inside a verified `0700` user-owned directory (no TCP listeners, zero network symbols in `owo-ui`).
    - Mandatory `getpeereid(2)` same-UID peer authentication before reading any request byte.
@@ -27,5 +27,5 @@ With the menu bar removed (`#98`), `control.sock` becomes the sole headless cont
 ## Consequences
 
 - Fresh headless `OwO Speak` installs work out of the box with `owo ui speak` and `owo-control`'s product RPC proxy.
-- Security-sensitive users who want zero local IPC can still set `mux_control_socket_enabled = false` in `speak.toml`.
+- Security-sensitive users who want zero local IPC can still set `[meetings] control_socket_enabled = false` in `speak.toml`.
 - Follow-up: propagate this default-ON note to `OwO-Workshop/owo-spec` (`products/owo-speak.md` and `schemas/v1/speak.schema.json`) without hand-editing `.owo-spec/` in this repo.
