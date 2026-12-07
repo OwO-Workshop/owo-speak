@@ -40,7 +40,10 @@ pub const MAX_WATCH_EVENT_QUEUE: usize = 64;
 /// Maximum number of live transcript entries retained in RAM for `live.snapshot` polling.
 pub const MAX_LIVE_TRANSCRIPT_ENTRIES: usize = 256;
 /// Maximum UTF-8 byte length of a single live transcript entry's `text` payload.
-pub const MAX_LIVE_ENTRY_TEXT_BYTES: usize = 4096;
+///
+/// Kept at 2048 bytes so even worst-case 6x JSON `\u00XX` escaping stays strictly below
+/// [`MAX_CONTROL_REQUEST_BYTES`] (16 KiB) on the `owo-ui -> owo-speak` stdin pipe.
+pub const MAX_LIVE_ENTRY_TEXT_BYTES: usize = 2048;
 /// Strict maximum byte size for a single incoming JSON request frame (16 KiB).
 pub const MAX_CONTROL_REQUEST_BYTES: usize = 16 * 1024;
 /// Maximum byte size accepted by the thin client when reading a JSON response (16 MiB).
@@ -437,7 +440,9 @@ pub enum ControlEvent {
 }
 
 /// JSONL message written by `owo-ui` into `owo-speak control-socket serve` stdin pipe.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Redacts `LiveTranscript::text` in `Debug` output and zeroizes it on `Drop`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "pipe_op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlPipeMessage {
     /// Replaces the live runtime state snapshot and broadcasts a `StateChanged` event.
@@ -483,6 +488,59 @@ pub enum ControlPipeMessage {
         is_final: bool,
     },
 }
+
+impl fmt::Debug for ControlPipeMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StateUpdate {
+                timestamp_unix_ms,
+                state,
+            } => f
+                .debug_struct("StateUpdate")
+                .field("timestamp_unix_ms", timestamp_unix_ms)
+                .field("state", state)
+                .finish(),
+            Self::Event { event } => f.debug_struct("Event").field("event", event).finish(),
+            Self::RpcResponse { id, response } => f
+                .debug_struct("RpcResponse")
+                .field("id", id)
+                .field("response", response)
+                .finish(),
+            Self::LiveSession {
+                mode,
+                record_id,
+                clear_entries,
+            } => f
+                .debug_struct("LiveSession")
+                .field("mode", mode)
+                .field("record_id", record_id)
+                .field("clear_entries", clear_entries)
+                .finish(),
+            Self::LiveTranscript {
+                timestamp_ms,
+                speaker,
+                text: _,
+                is_final,
+            } => f
+                .debug_struct("LiveTranscript")
+                .field("timestamp_ms", timestamp_ms)
+                .field("speaker", speaker)
+                .field("text", &REDACTED)
+                .field("is_final", is_final)
+                .finish(),
+        }
+    }
+}
+
+impl Drop for ControlPipeMessage {
+    fn drop(&mut self) {
+        if let Self::LiveTranscript { text, .. } = self {
+            text.zeroize();
+        }
+    }
+}
+
+impl ZeroizeOnDrop for ControlPipeMessage {}
 
 /// Active capture mode advertised by `live.snapshot` on `control.sock`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1175,7 +1233,12 @@ fn dispatch_parsed_request<K: KeyProvider>(
                     context: "control socket live transcript buffer",
                 }),
             },
-            None => encode_ok_line(&LiveTranscriptBuffer::default().snapshot(after_seq)),
+            None => encode_ok_line(&LiveSnapshotResponse {
+                mode: LiveSessionMode::Idle,
+                record_id: None,
+                latest_seq: 0,
+                entries: Vec::new(),
+            }),
         },
         ControlRequest::DictationStart => {
             dispatch_service_rpc(ServiceRpcRequest::DictationStart, service_rpc_handler)
@@ -2684,9 +2747,23 @@ mod tests {
         assert_eq!(snap.entries[2].speaker, "Others");
         assert!(!snap.entries[2].is_final);
 
-        // Debug output must redact live transcript text.
+        // Debug output must redact live transcript text on both entry and pipe message.
         let dbg = format!("{:?}", snap.entries[0]);
         assert!(dbg.contains(REDACTED) && !dbg.contains("two"), "{dbg}");
+        let pipe_dbg = format!(
+            "{:?}",
+            ControlPipeMessage::LiveTranscript {
+                timestamp_ms: 1,
+                speaker: SpeakerLabel::Me,
+                text: "secret-phrase".to_owned(),
+                is_final: true,
+            }
+        );
+        assert!(
+            pipe_dbg.contains(REDACTED) && !pipe_dbg.contains("secret-phrase"),
+            "{pipe_dbg}"
+        );
+        assert!(MAX_LIVE_ENTRY_TEXT_BYTES * 6 < MAX_CONTROL_REQUEST_BYTES);
 
         // Cursor polling returns only entries strictly after `after_seq`.
         let delta = buf.snapshot(3);

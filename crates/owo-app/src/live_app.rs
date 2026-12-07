@@ -4887,6 +4887,9 @@ struct ControlSocketHelper {
     child: Option<Child>,
     /// Last state sent, to skip duplicate updates.
     last_sent_state: Option<ControlLiveState>,
+    /// Active dictation session currently owning the `control.sock` live transcript stream
+    /// (`None` during Command Mode, Meeting Mode, or idle).
+    live_dictation_session_id: Option<u64>,
     /// Incoming Service RPC requests read from helper stdout.
     rpc_rx: Option<mpsc::Receiver<ControlPipeRpcRequest>>,
     /// Background thread reading JSONL RPC requests from helper stdout.
@@ -4899,6 +4902,7 @@ impl ControlSocketHelper {
         Self {
             child: None,
             last_sent_state: None,
+            live_dictation_session_id: None,
             rpc_rx: None,
             stdout_reader: None,
         }
@@ -5027,11 +5031,46 @@ impl ControlSocketHelper {
         record_id: Option<String>,
         clear_entries: bool,
     ) {
+        if mode == LiveSessionMode::Meeting {
+            self.live_dictation_session_id = None;
+        }
         let _ = self.send_pipe_message(&ControlPipeMessage::LiveSession {
             mode,
             record_id,
             clear_entries,
         });
+    }
+
+    /// Marks `session_id` as the active non-command-mode dictation owner of the live stream.
+    fn begin_live_dictation(&mut self, session_id: u64) {
+        self.live_dictation_session_id = Some(session_id);
+        self.set_live_session(LiveSessionMode::Dictation, None, true);
+    }
+
+    /// Releases live dictation ownership for `session_id` if it is still the active owner.
+    fn end_live_dictation(
+        &mut self,
+        session_id: u64,
+        record_id: Option<String>,
+        clear_entries: bool,
+    ) {
+        if self.live_dictation_session_id == Some(session_id) {
+            self.live_dictation_session_id = None;
+            self.set_live_session(LiveSessionMode::Idle, record_id, clear_entries);
+        }
+    }
+
+    /// Appends a live dictation turn only when `session_id` owns the live dictation stream.
+    fn push_live_dictation_turn(
+        &mut self,
+        session_id: u64,
+        timestamp_ms: u64,
+        text: &str,
+        is_final: bool,
+    ) {
+        if self.live_dictation_session_id == Some(session_id) && !text.trim().is_empty() {
+            self.push_live_transcript(timestamp_ms, SpeakerLabel::Me, text, is_final);
+        }
     }
 
     /// Appends one bounded live partial or finalized transcript turn to `control.sock`.
@@ -5060,15 +5099,17 @@ impl ControlSocketHelper {
         let Some(stdin) = child.stdin.as_mut() else {
             return false;
         };
-        let Ok(mut line) = serde_json::to_string(msg) else {
+        let Ok(encoded) = serde_json::to_string(msg) else {
             return false;
         };
+        let mut line = Zeroizing::new(encoded);
         line.push('\n');
         stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok()
     }
 
     /// Stops the helper: closes its stdin so it exits, waits up to 500 ms, then kills it.
     fn stop(&mut self) {
+        self.live_dictation_session_id = None;
         self.last_sent_state = None;
         self.rpc_rx = None;
         if let Some(mut child) = self.child.take() {
@@ -5312,14 +5353,10 @@ define_class!(
                         session_id,
                         live_text,
                     } => {
-                        if state.coordinator.active_dictation_id() == Some(*session_id)
-                            && state.coordinator.daemon_status().dictation
-                                != DictationDisplayState::CommandMode
-                            && !live_text.trim().is_empty()
-                        {
-                            state.control_socket_helper.push_live_transcript(
+                        if state.coordinator.active_dictation_id() == Some(*session_id) {
+                            state.control_socket_helper.push_live_dictation_turn(
+                                *session_id,
                                 now_unix_ms(),
-                                SpeakerLabel::Me,
                                 live_text,
                                 false,
                             );
@@ -5332,16 +5369,14 @@ define_class!(
                         ..
                     } => {
                         if state.coordinator.active_dictation_id() == Some(*session_id) {
-                            if !clean_text.trim().is_empty() {
-                                state.control_socket_helper.push_live_transcript(
-                                    now_unix_ms(),
-                                    SpeakerLabel::Me,
-                                    clean_text,
-                                    true,
-                                );
-                            }
-                            state.control_socket_helper.set_live_session(
-                                LiveSessionMode::Idle,
+                            state.control_socket_helper.push_live_dictation_turn(
+                                *session_id,
+                                now_unix_ms(),
+                                clean_text,
+                                true,
+                            );
+                            state.control_socket_helper.end_live_dictation(
+                                *session_id,
                                 record_id.clone(),
                                 false,
                             );
@@ -5358,11 +5393,9 @@ define_class!(
                     | WorkerEvent::DictationAborted { session_id, .. }
                     | WorkerEvent::DictationFailed { session_id, .. } => {
                         if state.coordinator.active_dictation_id() == Some(*session_id) {
-                            state.control_socket_helper.set_live_session(
-                                LiveSessionMode::Idle,
-                                None,
-                                false,
-                            );
+                            state
+                                .control_socket_helper
+                                .end_live_dictation(*session_id, None, false);
                         }
                     }
                     WorkerEvent::MeetingStarted { record_id } => {
@@ -5467,12 +5500,8 @@ define_class!(
                         {
                             eprintln!("owo-ui: moving the pill to the active screen failed: {err}");
                         }
-                        if !command_mode {
-                            state.control_socket_helper.set_live_session(
-                                LiveSessionMode::Dictation,
-                                None,
-                                true,
-                            );
+                        if !command_mode && !state.coordinator.daemon_status().meeting.active {
+                            state.control_socket_helper.begin_live_dictation(session_id);
                         }
                         state.worker.send(WorkerCommand::StartDictation {
                             session_id,
@@ -5480,6 +5509,9 @@ define_class!(
                         });
                     }
                     DesktopCommand::UpgradeToCommandMode { session_id } => {
+                        state
+                            .control_socket_helper
+                            .end_live_dictation(session_id, None, true);
                         state
                             .worker
                             .send(WorkerCommand::UpgradeToCommandMode { session_id });
@@ -5490,11 +5522,9 @@ define_class!(
                             .send(WorkerCommand::CommitDictation { session_id });
                     }
                     DesktopCommand::CancelDictation { session_id } => {
-                        state.control_socket_helper.set_live_session(
-                            LiveSessionMode::Idle,
-                            None,
-                            false,
-                        );
+                        state
+                            .control_socket_helper
+                            .end_live_dictation(session_id, None, false);
                         state
                             .worker
                             .send(WorkerCommand::CancelDictation { session_id });
