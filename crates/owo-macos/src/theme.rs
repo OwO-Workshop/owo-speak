@@ -195,6 +195,11 @@ impl UnifiedTheme {
                     blend_tint(self.surface, accent, 0.08, 0.93),
                 )
             }
+            HudState::MeetingDetected => (
+                self.accent,
+                self.accent.with_alpha(0.55),
+                blend_tint(self.surface, self.accent, 0.08, 0.92),
+            ),
             HudState::Committed => (
                 self.committed_accent,
                 self.committed_accent.with_alpha(0.55),

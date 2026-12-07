@@ -188,6 +188,8 @@ pub enum HudState {
     Processing,
     /// Dual-channel Meeting Mode recording (`#39C5CF` Telemetry Cyan + Satin Brass hairline).
     MeetingRecording,
+    /// Automatic meeting detection prompt (`×` = dismiss + snooze, `✓` = start meeting).
+    MeetingDetected,
     /// Brief commit confirmation flash (`#56D364` Status Green, default 600 ms).
     Committed,
     /// Permission, dead-tap, or text injection alert (`#FF6A5C` Alert Coral).
@@ -228,6 +230,7 @@ impl HudState {
             Self::CommandListening => 7,
             Self::Resting => 8,
             Self::Starting => 9,
+            Self::MeetingDetected => 10,
         }
     }
 
@@ -301,6 +304,11 @@ pub enum HudEvent {
     },
     /// Enter dual-channel Meeting Mode recording state.
     StartMeeting {
+        /// Monotonic nanosecond timestamp.
+        timestamp_ns: u64,
+    },
+    /// Show the automatic meeting detection prompt (`×` = dismiss + snooze, `✓` = start meeting).
+    ShowMeetingDetected {
         /// Monotonic nanosecond timestamp.
         timestamp_ns: u64,
     },
@@ -533,6 +541,9 @@ impl HudStateMachine {
             HudEvent::StartMeeting { timestamp_ns } => {
                 self.enter(HudState::MeetingRecording, timestamp_ns, None);
             }
+            HudEvent::ShowMeetingDetected { timestamp_ns } => {
+                self.enter(HudState::MeetingDetected, timestamp_ns, None);
+            }
             HudEvent::CommitSuccess { timestamp_ns } => {
                 if self.config.commit_flash_ns == 0 {
                     self.enter(self.config.idle_state(), timestamp_ns, None);
@@ -569,7 +580,10 @@ impl HudStateMachine {
                     }
                 }
                 HudAction::Commit => {
-                    if matches!(
+                    if self.state == HudState::MeetingDetected {
+                        action = Some(HudAction::Commit);
+                        self.enter(HudState::MeetingRecording, timestamp_ns, None);
+                    } else if matches!(
                         self.state,
                         HudState::Listening
                             | HudState::CommandListening
@@ -1414,7 +1428,10 @@ pub(crate) const fn is_cancel_button_visible(state: HudState) -> bool {
 pub(crate) const fn is_commit_button_visible(state: HudState) -> bool {
     matches!(
         state,
-        HudState::Listening | HudState::CommandListening | HudState::MeetingRecording
+        HudState::Listening
+            | HudState::CommandListening
+            | HudState::MeetingRecording
+            | HudState::MeetingDetected
     )
 }
 
@@ -2462,6 +2479,8 @@ mod tests {
         assert!(is_commit_button_visible(HudState::CommandListening));
         assert!(is_cancel_button_visible(HudState::MeetingRecording));
         assert!(is_commit_button_visible(HudState::MeetingRecording));
+        assert!(is_cancel_button_visible(HudState::MeetingDetected));
+        assert!(is_commit_button_visible(HudState::MeetingDetected));
 
         assert!(is_cancel_button_visible(HudState::Processing));
         assert!(!is_commit_button_visible(HudState::Processing));
@@ -2473,5 +2492,43 @@ mod tests {
         assert!(!is_commit_button_visible(HudState::Error));
         assert!(is_cancel_button_visible(HudState::Sleeping));
         assert!(!is_commit_button_visible(HudState::Sleeping));
+    }
+
+    #[test]
+    fn meeting_detected_prompt_handles_accept_dismiss_and_idle_collapse() -> MacOsResult<()> {
+        let mut sm = HudStateMachine::new(HudConfig::default())?;
+
+        let shown = sm.handle_event(HudEvent::ShowMeetingDetected {
+            timestamp_ns: 1_000,
+        });
+        assert_eq!(shown.current, HudState::MeetingDetected);
+        assert!(!shown.display_link_paused);
+        assert_eq!(HudState::MeetingDetected.shader_mode(), 10);
+
+        let accepted = sm.handle_event(HudEvent::ButtonClicked {
+            action: HudAction::Commit,
+            timestamp_ns: 2_000,
+        });
+        assert_eq!(accepted.current, HudState::MeetingRecording);
+        assert_eq!(accepted.action, Some(HudAction::Commit));
+
+        let _ = sm.handle_event(HudEvent::ShowMeetingDetected {
+            timestamp_ns: 3_000,
+        });
+        let dismissed = sm.handle_event(HudEvent::ButtonClicked {
+            action: HudAction::Cancel,
+            timestamp_ns: 4_000,
+        });
+        assert_eq!(dismissed.current, HudState::Resting);
+        assert!(dismissed.display_link_paused);
+        assert_eq!(dismissed.action, Some(HudAction::Cancel));
+
+        let _ = sm.handle_event(HudEvent::ShowMeetingDetected {
+            timestamp_ns: 5_000,
+        });
+        let collapsed = sm.handle_event(HudEvent::ReturnToIdle);
+        assert_eq!(collapsed.current, HudState::Resting);
+        assert!(collapsed.display_link_paused);
+        Ok(())
     }
 }

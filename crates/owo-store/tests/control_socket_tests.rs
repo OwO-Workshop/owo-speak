@@ -836,6 +836,34 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         ));
     }
 
+    let meeting_detected_line = serde_json::to_string(&ControlPipeMessage::Event {
+        event: ControlEvent::MeetingDetected {
+            timestamp_unix_ms: 5_100,
+            bundle_id: "us.zoom.xos".to_owned(),
+            app_name: "Zoom".to_owned(),
+            active: true,
+        },
+    })?;
+    assert!(handle.apply_pipe_line(&meeting_detected_line)?);
+
+    for reader in &mut readers {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let ev: ControlResponse<ControlEvent> = serde_json::from_str(&line)?;
+        assert_eq!(
+            ev,
+            ControlResponse::Ok {
+                ok: true,
+                data: ControlEvent::MeetingDetected {
+                    timestamp_unix_ms: 5_100,
+                    bundle_id: "us.zoom.xos".to_owned(),
+                    app_name: "Zoom".to_owned(),
+                    active: true,
+                },
+            }
+        );
+    }
+
     drop(readers.pop());
     // The watcher thread frees the slot on its next 50 ms poll, so retry until it does; the
     // 10 s deadline is a hang guard only.
@@ -948,6 +976,12 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
                     elapsed_secs: 42,
                 }))
             }
+            ServiceRpcRequest::MeetingDismissPrompt => {
+                Ok(ServiceRpcResponse::Meeting(MeetingActionResponse {
+                    active: false,
+                    elapsed_secs: 0,
+                }))
+            }
             ServiceRpcRequest::TranscriptCopyLast => {
                 Ok(ServiceRpcResponse::TranscriptCopy(TranscriptCopyResponse {
                     copied: true,
@@ -1049,6 +1083,18 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
             data: MeetingActionResponse {
                 active: false,
                 elapsed_secs: 42,
+            },
+        }
+    );
+    let raw = request(&sock, &ControlRequest::MeetingDismissPrompt)?;
+    let resp: ControlResponse<MeetingActionResponse> = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        resp,
+        ControlResponse::Ok {
+            ok: true,
+            data: MeetingActionResponse {
+                active: false,
+                elapsed_secs: 0,
             },
         }
     );
@@ -1165,7 +1211,7 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
         seen_sink.lock().map_err(|_| "lock poisoned")?.as_slice(),
         &[7]
     );
-    assert_eq!(seen_rpc.lock().map_err(|_| "lock poisoned")?.len(), 10);
+    assert_eq!(seen_rpc.lock().map_err(|_| "lock poisoned")?.len(), 11);
 
     handle.shutdown()?;
     Ok(())
