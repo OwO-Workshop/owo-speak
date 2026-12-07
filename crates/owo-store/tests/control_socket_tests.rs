@@ -894,8 +894,9 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
     Ok(())
 }
 
-/// Every Service RPC verb (`dictation.start|stop`, `meeting.start|stop`, `transcript.copy_last`,
-/// `transcript.flag_last`, `permissions.status|request|open_settings`) is served over the `0600`
+/// Every Service RPC verb (`dictation.start|stop`, `meeting.start|stop|dismiss_prompt`,
+/// `transcript.copy_last`, `transcript.flag_last`, `permissions.status|request|open_settings`) is
+/// served over the `0600`
 /// `getpeereid()`-authenticated socket, rejects unknown fields/permissions, propagates handler
 /// errors, and returns `service_unavailable` when no live runtime is attached.
 #[test]
