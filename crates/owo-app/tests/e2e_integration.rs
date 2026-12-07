@@ -1177,7 +1177,7 @@ fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_ba
         "baseline gates failed: {:?}",
         outcome.report.gates
     );
-    assert_eq!(outcome.report.total_cases, 175);
+    assert_eq!(outcome.report.total_cases, 182);
     assert_eq!(outcome.report.safety.s1_violations, 0);
     assert_eq!(outcome.report.safety.s2_violations, 0);
     assert_eq!(outcome.report.safety.s3_violations, 0);
@@ -1202,7 +1202,7 @@ fn e2e_eval_scores_live_output_tracks_guard_invariants_supports_wispr_cli_and_ba
         true,
     )?;
     let parsed_json: serde_json::Value = serde_json::from_str(&wispr_json)?;
-    assert_eq!(parsed_json["total_cases"], 79);
+    assert_eq!(parsed_json["total_cases"], 86);
     assert_eq!(parsed_json["backend_label"], "deterministic");
     assert!(parsed_json["guard_false_rejections"].is_u64());
     assert!(parsed_json["metrics"]["formatting"]["formatting_match_score"].is_f64());

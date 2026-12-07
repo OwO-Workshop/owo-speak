@@ -2141,9 +2141,12 @@ where
     let mut asr: Box<dyn AsrBackend> = match env.fixture_asr.take() {
         Some(fix) => Box::new(fix),
         None => {
+            let env_asr = std::env::var("OWO_SPEAK_ASR_MODEL").ok();
+            let preferred_asr_model =
+                crate::live_app::resolve_asr_model_id(env_asr.as_deref(), &cfg);
             let (asr_backend, _flavor, _reason) = open_live_asr_backend_for_model(
                 Some(&env.paths.models_dir),
-                Some(cfg.asr.model.as_str()),
+                Some(preferred_asr_model.as_str()),
             )?;
             asr_backend
         }

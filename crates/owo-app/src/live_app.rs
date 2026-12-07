@@ -1789,6 +1789,25 @@ impl AsrBackend for SharedAsrBackend {
     }
 }
 
+/// Maps `SpeakConfig.audio.vad_aggressiveness` (`0..=3`, default `2`) to an [`EarshotVad`]
+/// probability threshold in `(0.0, 1.0)`.
+fn vad_threshold_for_aggressiveness(aggressiveness: u8) -> f32 {
+    match aggressiveness {
+        0 => 0.30,
+        1 => 0.40,
+        2 => 0.50,
+        3 => 0.70,
+        _ => owo_audio::DEFAULT_VAD_THRESHOLD,
+    }
+}
+
+/// Constructs an [`EarshotVad`] configured for `aggressiveness`, falling back safely to
+/// `EarshotVad::new()` if threshold validation ever fails.
+fn build_earshot_vad(aggressiveness: u8) -> EarshotVad {
+    EarshotVad::with_threshold(vad_threshold_for_aggressiveness(aggressiveness))
+        .unwrap_or_else(|_| EarshotVad::new())
+}
+
 /// The always-warm microphone pipeline: capture supervisor, DSP worker and meter, kept running
 /// between dictations so the next hotkey press loses no audio.
 struct WarmAudioPipeline {
@@ -1798,13 +1817,15 @@ struct WarmAudioPipeline {
     dsp: DspWorker,
     /// Consumer end of the level meter that drives the waveform.
     meter_consumer: owo_audio::MeterConsumer,
+    /// Configured VAD aggressiveness tier (`0..=3`) used when rebuilding `dsp` after route changes.
+    vad_aggressiveness: u8,
 }
 
 impl WarmAudioPipeline {
     /// Starts capture in `AlwaysWarm` mode and builds its DSP worker.
     ///
     /// Fails with a message when the microphone cannot init, capture cannot start or returns no session.
-    fn open_always_warm() -> Result<Self, String> {
+    fn open_always_warm(vad_aggressiveness: u8) -> Result<Self, String> {
         let audio_cfg = AudioConfig {
             capture_mode: CaptureMode::AlwaysWarm,
             ..AudioConfig::default()
@@ -1819,7 +1840,7 @@ impl WarmAudioPipeline {
         let dsp = DspWorker::new(
             active_audio.transfer_consumer,
             active_audio.granted_format.sample_rate_hz,
-            Box::new(EarshotVad::new()),
+            Box::new(build_earshot_vad(vad_aggressiveness)),
             active_audio.meter_producer,
         )
         .map_err(|err| format!("DSP worker init failed: {err}"))?;
@@ -1827,6 +1848,7 @@ impl WarmAudioPipeline {
             supervisor,
             dsp,
             meter_consumer: active_audio.meter_consumer,
+            vad_aggressiveness,
         })
     }
 
@@ -1838,7 +1860,7 @@ impl WarmAudioPipeline {
             && let Ok(dsp) = DspWorker::new(
                 session.transfer_consumer,
                 session.granted_format.sample_rate_hz,
-                Box::new(EarshotVad::new()),
+                Box::new(build_earshot_vad(self.vad_aggressiveness)),
                 session.meter_producer,
             )
         {
@@ -2593,7 +2615,7 @@ impl PersistentWorkerState {
                 .map(|p| format!(" lora={}", p.display()))
                 .unwrap_or_default()
         );
-        let warm_audio = WarmAudioPipeline::open_always_warm()
+        let warm_audio = WarmAudioPipeline::open_always_warm(speak_config.audio.vad_aggressiveness)
             .inspect_err(|reason| {
                 eprintln!("owo-ui: warm microphone unavailable at startup: {reason}")
             })
@@ -2659,6 +2681,12 @@ impl PersistentWorkerState {
             || next_config.runtime.lora_adapter_path != self.speak_config.runtime.lora_adapter_path
             || next_config.asr.model != self.speak_config.asr.model;
         self.speak_config = next_config;
+        if let Some(warm) = self.warm_audio.as_mut()
+            && warm.vad_aggressiveness != self.speak_config.audio.vad_aggressiveness
+        {
+            warm.stop();
+            self.warm_audio = None;
+        }
         self.dictionary_entries = load_dictionary_entries(paths, &self.key_provider);
         self.vocab_stamp = current_stamp;
 
@@ -2862,10 +2890,21 @@ fn xpc_unavailable(err: &XpcCoreError) -> String {
     format!("owo-core.xpc unavailable: {err}")
 }
 
+/// Resolves the preferred ASR model ID, honoring a non-empty `OWO_SPEAK_ASR_MODEL` override
+/// before falling back to `cfg.asr.model`.
+#[must_use]
+pub(crate) fn resolve_asr_model_id(env_override: Option<&str>, cfg: &SpeakConfig) -> String {
+    env_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| cfg.asr.model.as_str().to_owned(), str::to_owned)
+}
+
 /// Maps `speak_config` onto the XPC `Configure` payload (models, cleanup provider, LoRA path).
 fn backend_config(speak_config: &SpeakConfig) -> BackendConfig {
+    let env_asr = std::env::var("OWO_SPEAK_ASR_MODEL").ok();
     BackendConfig {
-        asr_model_id: speak_config.asr.model.as_str().to_owned(),
+        asr_model_id: resolve_asr_model_id(env_asr.as_deref(), speak_config),
         cleanup_provider: speak_config.runtime.dictation.cleanup_provider,
         cleanup_model_id: speak_config.cleanup.model.as_str().to_owned(),
         lora_adapter_path: speak_config.runtime.lora_adapter_path.clone(),
@@ -3712,16 +3751,24 @@ fn begin_live_dictation(
         .progressive_pause_cleanup;
     let capture_feedback_audio = worker_state.speak_config.runtime.feedback.enabled
         && worker_state.speak_config.runtime.feedback.capture_audio;
+    let vad_aggressiveness = worker_state.speak_config.audio.vad_aggressiveness;
 
     // Capture must be live before the slow Accessibility extraction so early speech is not clipped.
-    let (mut audio, preroll_snapshot) = if let Some(mut warm) = worker_state.warm_audio.take() {
+    let warm_audio = match worker_state.warm_audio.take() {
+        Some(mut warm) if warm.vad_aggressiveness != vad_aggressiveness => {
+            warm.stop();
+            None
+        }
+        other => other,
+    };
+    let (mut audio, preroll_snapshot) = if let Some(mut warm) = warm_audio {
         warm.handle_route_events();
         match warm.supervisor.begin_dictation() {
             Ok(None) => {}
             Ok(Some(session)) => match DspWorker::new(
                 session.transfer_consumer,
                 session.granted_format.sample_rate_hz,
-                Box::new(EarshotVad::new()),
+                Box::new(build_earshot_vad(vad_aggressiveness)),
                 session.meter_producer,
             ) {
                 Ok(dsp) => {
@@ -3743,8 +3790,8 @@ fn begin_live_dictation(
         warm.dsp.clear_vad_accum();
         (warm, snap)
     } else {
-        let mut fresh =
-            WarmAudioPipeline::open_always_warm().map_err(DictationStartError::Failed)?;
+        let mut fresh = WarmAudioPipeline::open_always_warm(vad_aggressiveness)
+            .map_err(DictationStartError::Failed)?;
         if let Err(err) = fresh.supervisor.begin_dictation() {
             let reason = format!("microphone capture failed: {err}");
             return Err(worker_state.fail_dictation_start(fresh, reason));
@@ -3864,7 +3911,7 @@ fn begin_live_dictation(
         if let Some(audio_buf) = captured_audio_16k.as_mut() {
             append_pcm_f32_clamped_i16(audio_buf, preroll.samples.expose());
         }
-        let mut preroll_vad = EarshotVad::new();
+        let mut preroll_vad = build_earshot_vad(vad_aggressiveness);
         let injected = inject_preroll_snapshot_into_asr(
             preroll,
             &mut preroll_vad,
@@ -4713,8 +4760,8 @@ fn begin_live_meeting(
     } else {
         LiveMeetingTap::Disabled
     };
-    let ch0_vad = EarshotVad::new();
-    let ch1_vad = EarshotVad::new();
+    let ch0_vad = build_earshot_vad(speak_config.audio.vad_aggressiveness);
+    let ch1_vad = build_earshot_vad(speak_config.audio.vad_aggressiveness);
     let store = TranscriptStore::open(&paths.store_dir, KeychainKeyProvider::default_speak())
         .map_err(|err| err.to_string())?;
 
@@ -7848,5 +7895,38 @@ mod tests {
         assert_eq!(tap.dropped_samples(), 0);
         tap.stop()?;
         Ok(())
+    }
+
+    #[test]
+    fn vad_aggressiveness_maps_thresholds_and_builds_earshot_vad()
+    -> Result<(), owo_audio::AudioError> {
+        let expected = [(0, 0.30_f32), (1, 0.40_f32), (2, 0.50_f32), (3, 0.70_f32)];
+        let silence = [0.0_f32; owo_audio::VAD_FRAME_SAMPLES];
+        for (tier, threshold) in expected {
+            assert!((vad_threshold_for_aggressiveness(tier) - threshold).abs() < 1e-6);
+            let mut vad = build_earshot_vad(tier);
+            let decision = vad.process_frame(&silence)?;
+            assert!(!decision.is_speech);
+        }
+        assert!(
+            (vad_threshold_for_aggressiveness(99) - owo_audio::DEFAULT_VAD_THRESHOLD).abs() < 1e-6
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_asr_model_id_honors_env_override_and_falls_back_to_config() {
+        let cfg = SpeakConfig::default();
+        assert_eq!(resolve_asr_model_id(None, &cfg), cfg.asr.model.as_str());
+        assert_eq!(resolve_asr_model_id(Some(""), &cfg), cfg.asr.model.as_str());
+        assert_eq!(
+            resolve_asr_model_id(Some("   "), &cfg),
+            cfg.asr.model.as_str()
+        );
+        assert_eq!(resolve_asr_model_id(Some("v3"), &cfg), "v3");
+        assert_eq!(
+            resolve_asr_model_id(Some(" parakeet-tdt-0.6b-v3 "), &cfg),
+            "parakeet-tdt-0.6b-v3"
+        );
     }
 }

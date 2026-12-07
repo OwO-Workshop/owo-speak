@@ -2200,9 +2200,12 @@ where
             live.clone()
         }
         None => {
+            let env_asr = std::env::var("OWO_SPEAK_ASR_MODEL").ok();
+            let preferred_asr_model =
+                crate::live_app::resolve_asr_model_id(env_asr.as_deref(), &cfg);
             let asr_probe = crate::live_app::probe_live_asr_backend(
                 Some(&env.paths.models_dir),
-                Some(cfg.asr.model.as_str()),
+                Some(preferred_asr_model.as_str()),
             );
             let asr_label = asr_probe.flavor.label().to_owned();
             let asr_check = match (&asr_probe.bundle_path, &asr_probe.fallback_reason) {

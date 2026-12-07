@@ -336,6 +336,20 @@ pub fn parse_parakeet_vocab_json(json: &str) -> AsrResult<Vec<String>> {
         .collect())
 }
 
+/// One word being assembled from its SentencePiece pieces.
+struct WordAcc {
+    /// Word text so far, boundary markers stripped.
+    text: Zeroizing<String>,
+    /// Start of the word's first piece.
+    start_ms: u64,
+    /// End of the word's latest piece.
+    end_ms: u64,
+    /// Sum of piece confidences, averaged by `token_count` at the end.
+    conf_sum: f32,
+    /// Pieces merged into this word.
+    token_count: usize,
+}
+
 /// Decodes Parakeet TDT `(token_id, start_frame, duration_steps, confidence)` emissions into
 /// word-timed [`AsrSegment`] spans with monotonic timestamps and optional hotword canonicalization.
 pub fn decode_tdt_tokens(
@@ -344,20 +358,6 @@ pub fn decode_tdt_tokens(
     hotwords: Option<&HotwordHints>,
     audio_duration_ms: u64,
 ) -> AsrResult<Vec<AsrSegment>> {
-    /// One word being assembled from its SentencePiece pieces.
-    struct WordAcc {
-        /// Word text so far, boundary markers stripped.
-        text: Zeroizing<String>,
-        /// Start of the word's first piece.
-        start_ms: u64,
-        /// End of the word's latest piece.
-        end_ms: u64,
-        /// Sum of piece confidences, averaged by `token_count` at the end.
-        conf_sum: f32,
-        /// Pieces merged into this word.
-        token_count: usize,
-    }
-
     let mut words_acc: Vec<WordAcc> = Vec::new();
     let mut pending_boundary = false;
 
@@ -418,13 +418,14 @@ pub fn decode_tdt_tokens(
         return Ok(Vec::new());
     }
 
+    let words_acc = merge_and_canonicalize_words(words_acc, hotwords);
+
     let mut spans = Vec::with_capacity(words_acc.len());
     let mut full = Zeroizing::new(String::new());
     let mut total_conf = 0.0_f32;
     let mut prev_end = 0_u64;
 
     for acc in words_acc {
-        let canonical = Zeroizing::new(apply_hotword_canonicalization(acc.text.as_str(), hotwords));
         let avg_conf = (acc.conf_sum / (acc.token_count.max(1) as f32)).clamp(0.0, 1.0);
         let start_ms = acc.start_ms.max(prev_end);
         let end_ms = acc.end_ms.max(start_ms);
@@ -433,9 +434,9 @@ pub fn decode_tdt_tokens(
         if !full.is_empty() {
             full.push(' ');
         }
-        full.push_str(canonical.as_str());
+        full.push_str(acc.text.as_str());
         spans.push(WordSpan::new(
-            canonical.as_str(),
+            acc.text.as_str(),
             start_ms,
             end_ms,
             avg_conf,
@@ -449,22 +450,164 @@ pub fn decode_tdt_tokens(
     Ok(vec![segment])
 }
 
+/// Leading/trailing wrapper punctuation stripped when matching hotwords against punctuated tokens.
+const WRAPPER_PUNCT: &[char] = &[
+    '.', ',', '!', '?', ';', ':', '"', '\'', '(', ')', '[', ']', '{', '}', '“', '”', '‘', '’',
+];
+
+/// Sentence/clause boundary punctuation that blocks merging adjacent words into a hotword phrase.
+const CLAUSE_BOUNDARY_PUNCT: &[char] = &['.', ',', '!', '?', ';', ':'];
+
+/// Splits `word` into `(leading_wrapper, core, trailing_wrapper)` slices.
+fn split_wrapper_punct(word: &str) -> (&str, &str, &str) {
+    let after_lead = word.trim_start_matches(WRAPPER_PUNCT);
+    let lead_len = word.len() - after_lead.len();
+    let core = after_lead.trim_end_matches(WRAPPER_PUNCT);
+    let trail_start = lead_len + core.len();
+    (&word[..lead_len], core, &word[trail_start..])
+}
+
+/// Returns the canonical hotword term matching `candidate` (ASCII case-insensitive), if any.
+fn match_hotword_term<'a>(candidate: &str, hints: &'a HotwordHints) -> Option<&'a str> {
+    for entry in hints.entries() {
+        if candidate.eq_ignore_ascii_case(entry.term())
+            || entry
+                .aliases()
+                .any(|alias| candidate.eq_ignore_ascii_case(alias))
+        {
+            return Some(entry.term());
+        }
+    }
+    None
+}
+
 /// Returns the hotword's canonical term when `word` matches a term or alias
-/// (ASCII case-insensitive), else `word` unchanged.
+/// (ASCII case-insensitive), preserving outer wrapper punctuation when stripped to match.
 fn apply_hotword_canonicalization(word: &str, hotwords: Option<&HotwordHints>) -> String {
     let Some(hints) = hotwords else {
         return word.to_owned();
     };
-    for entry in hints.entries() {
-        if word.eq_ignore_ascii_case(entry.term())
-            || entry
-                .aliases()
-                .any(|alias| word.eq_ignore_ascii_case(alias))
-        {
-            return entry.term().to_owned();
-        }
+    if let Some(term) = match_hotword_term(word, hints) {
+        return term.to_owned();
+    }
+    let (lead, core, trail) = split_wrapper_punct(word);
+    if !core.is_empty()
+        && (!lead.is_empty() || !trail.is_empty())
+        && let Some(term) = match_hotword_term(core, hints)
+    {
+        return format!("{lead}{term}{trail}");
     }
     word.to_owned()
+}
+
+/// Attempts to match a 2- or 3-word slice against a multi-word hotword term/alias,
+/// refusing to cross clause-boundary punctuation on non-final words and preserving
+/// outer wrapper punctuation on the first and last words.
+fn try_match_hotword_phrase(window: &[WordAcc], hints: &HotwordHints) -> Option<String> {
+    if window.len() < 2 {
+        return None;
+    }
+
+    let raw_joined = window
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(term) = match_hotword_term(&raw_joined, hints) {
+        return Some(term.to_owned());
+    }
+
+    if window[..window.len() - 1]
+        .iter()
+        .any(|w| w.text.as_str().ends_with(CLAUSE_BOUNDARY_PUNCT))
+    {
+        return None;
+    }
+
+    let (lead, first_core, first_trail) = split_wrapper_punct(window[0].text.as_str());
+    let (last_lead, last_core, trail) = split_wrapper_punct(window[window.len() - 1].text.as_str());
+    if (lead.is_empty() && trail.is_empty())
+        || first_core.is_empty()
+        || last_core.is_empty()
+        || !first_trail.is_empty()
+        || !last_lead.is_empty()
+    {
+        return None;
+    }
+
+    let mut stripped_joined = String::from(first_core);
+    for mid in &window[1..window.len() - 1] {
+        stripped_joined.push(' ');
+        stripped_joined.push_str(mid.text.as_str());
+    }
+    stripped_joined.push(' ');
+    stripped_joined.push_str(last_core);
+
+    match_hotword_term(&stripped_joined, hints).map(|term| format!("{lead}{term}{trail}"))
+}
+
+/// Runs a greedy 3-word -> 2-word hotword phrase merge pass over `words_acc`, falling back to
+/// single-word canonicalization for unmatched tokens.
+fn merge_and_canonicalize_words(
+    words_acc: Vec<WordAcc>,
+    hotwords: Option<&HotwordHints>,
+) -> Vec<WordAcc> {
+    let Some(hints) = hotwords else {
+        return words_acc;
+    };
+    if hints.entries().is_empty() {
+        return words_acc;
+    }
+
+    let mut out = Vec::with_capacity(words_acc.len());
+    let mut i = 0;
+    while i < words_acc.len() {
+        let mut matched = false;
+        for span_len in [3_usize, 2_usize] {
+            if i + span_len <= words_acc.len()
+                && let Some(merged_text) =
+                    try_match_hotword_phrase(&words_acc[i..i + span_len], hints)
+            {
+                let window = &words_acc[i..i + span_len];
+                let start_ms = window[0].start_ms;
+                let end_ms = window
+                    .iter()
+                    .map(|w| w.end_ms)
+                    .max()
+                    .unwrap_or(start_ms)
+                    .max(start_ms);
+                let conf_sum = window.iter().map(|w| w.conf_sum).sum();
+                let token_count = window
+                    .iter()
+                    .fold(0_usize, |acc, w| acc.saturating_add(w.token_count));
+                out.push(WordAcc {
+                    text: Zeroizing::new(merged_text),
+                    start_ms,
+                    end_ms,
+                    conf_sum,
+                    token_count,
+                });
+                i += span_len;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            let acc = &words_acc[i];
+            out.push(WordAcc {
+                text: Zeroizing::new(apply_hotword_canonicalization(
+                    acc.text.as_str(),
+                    Some(hints),
+                )),
+                start_ms: acc.start_ms,
+                end_ms: acc.end_ms,
+                conf_sum: acc.conf_sum,
+                token_count: acc.token_count,
+            });
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Queries the live linked Apple `CoreML.framework` for `MLComputeUnits.cpuAndNeuralEngine` (`3`).
@@ -662,4 +805,140 @@ unsafe extern "C" {
 
     /// Releases a handle from `owo_coreml_parakeet_open`; must be called exactly once.
     fn owo_coreml_parakeet_close(raw_handle: *mut c_void);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::HotwordEntry;
+
+    fn make_hints(entries: &[(&str, &[&str])]) -> Result<HotwordHints, AsrError> {
+        let mut built = Vec::with_capacity(entries.len());
+        for &(term, aliases) in entries {
+            let alias_vec: Vec<String> = aliases.iter().map(|s| (*s).to_owned()).collect();
+            built.push(HotwordEntry::new(term, alias_vec)?);
+        }
+        HotwordHints::new(built)
+    }
+
+    fn emit_word_tokens(words: &[(&str, i32, i32, f32)]) -> (Vec<String>, Vec<TdtEmittedToken>) {
+        let mut vocab = Vec::with_capacity(words.len());
+        let mut tokens = Vec::with_capacity(words.len());
+        for (idx, &(piece, start_frame, duration_steps, confidence)) in words.iter().enumerate() {
+            vocab.push(piece.to_owned());
+            tokens.push(TdtEmittedToken {
+                token_id: i32::try_from(idx).unwrap_or(0),
+                start_frame,
+                duration_steps,
+                confidence,
+            });
+        }
+        (vocab, tokens)
+    }
+
+    #[test]
+    fn canonicalizes_punctuated_single_words_and_intrinsic_punctuation() -> Result<(), AsrError> {
+        let hints = make_hints(&[
+            ("Parakeet", &["para keet"]),
+            ("C++", &[]),
+            ("@guard.rs", &[]),
+        ])?;
+
+        assert_eq!(
+            apply_hotword_canonicalization("parakeet.", Some(&hints)),
+            "Parakeet."
+        );
+        assert_eq!(
+            apply_hotword_canonicalization("(parakeet),", Some(&hints)),
+            "(Parakeet),"
+        );
+        assert_eq!(
+            apply_hotword_canonicalization("“parakeet”?", Some(&hints)),
+            "“Parakeet”?"
+        );
+        assert_eq!(apply_hotword_canonicalization("c++", Some(&hints)), "C++");
+        assert_eq!(
+            apply_hotword_canonicalization("(c++),", Some(&hints)),
+            "(C++),"
+        );
+        assert_eq!(
+            apply_hotword_canonicalization("@guard.rs", Some(&hints)),
+            "@guard.rs"
+        );
+        assert_eq!(
+            apply_hotword_canonicalization("@guard.rs.", Some(&hints)),
+            "@guard.rs."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merges_three_word_and_two_word_hotword_phrases_with_timing_and_confidence()
+    -> Result<(), AsrError> {
+        let hints = make_hints(&[
+            ("ticket runbook", &["ticket run book"]),
+            ("OwO Speak", &["owo speak"]),
+        ])?;
+
+        let (vocab, tokens) = emit_word_tokens(&[
+            ("▁Run", 0, 2, 0.90),
+            ("▁(ticket", 2, 2, 0.60),
+            ("▁run", 4, 2, 0.80),
+            ("▁book).", 6, 3, 1.00),
+            ("▁In", 10, 1, 0.95),
+            ("▁owo", 12, 2, 0.70),
+            ("▁speak,", 14, 2, 0.90),
+            ("▁now.", 17, 2, 0.85),
+        ]);
+
+        let segments = decode_tdt_tokens(&tokens, &vocab, Some(&hints), 2_000)?;
+        assert_eq!(segments.len(), 1);
+        let seg = &segments[0];
+        assert_eq!(
+            seg.text.expose(),
+            "Run (ticket runbook). In OwO Speak, now."
+        );
+        assert_eq!(seg.words.len(), 5);
+
+        let phrase3 = &seg.words[1];
+        assert_eq!(phrase3.text.expose(), "(ticket runbook).");
+        assert_eq!(phrase3.start_ms, 2 * PARAKEET_FRAME_STRIDE_MS);
+        assert_eq!(phrase3.end_ms, 9 * PARAKEET_FRAME_STRIDE_MS);
+        assert!((phrase3.confidence - 0.80).abs() < 1e-4);
+
+        let phrase2 = &seg.words[3];
+        assert_eq!(phrase2.text.expose(), "OwO Speak,");
+        assert_eq!(phrase2.start_ms, 12 * PARAKEET_FRAME_STRIDE_MS);
+        assert_eq!(phrase2.end_ms, 16 * PARAKEET_FRAME_STRIDE_MS);
+        assert!((phrase2.confidence - 0.80).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_merge_phrases_across_clause_boundaries() -> Result<(), AsrError> {
+        let hints = make_hints(&[
+            ("ticket runbook", &["ticket run book"]),
+            ("OwO Speak", &["owo speak"]),
+            ("Dr. Smith", &["dr. smith"]),
+        ])?;
+
+        let (vocab, tokens) = emit_word_tokens(&[
+            ("▁ticket", 0, 1, 0.9),
+            ("▁run,", 1, 1, 0.9),
+            ("▁book", 2, 1, 0.9),
+            ("▁owo.", 4, 1, 0.9),
+            ("▁speak", 5, 1, 0.9),
+            ("▁dr.", 6, 1, 0.9),
+            ("▁smith", 7, 1, 0.9),
+        ]);
+
+        let segments = decode_tdt_tokens(&tokens, &vocab, Some(&hints), 1_000)?;
+        assert_eq!(segments.len(), 1);
+        assert_eq!(
+            segments[0].text.expose(),
+            "ticket run, book owo. speak Dr. Smith"
+        );
+        assert_eq!(segments[0].words.len(), 6);
+        Ok(())
+    }
 }

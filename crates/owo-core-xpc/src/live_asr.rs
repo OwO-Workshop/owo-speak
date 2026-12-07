@@ -123,13 +123,22 @@ pub fn discover_coreml_parakeet_config(
     };
 
     if let Some(raw_id) = preferred_model_id {
-        let id = raw_id.trim();
-        if !id.is_empty() && !id.contains(['/', '\\']) && id != ".." && id != "." {
-            if id.ends_with(".mlmodelc") {
-                push_unique(PathBuf::from(id));
+        let trimmed = raw_id.trim();
+        let normalized = match trimmed.to_ascii_lowercase().as_str() {
+            "v2" => "parakeet-tdt-0.6b-v2",
+            "v3" => "parakeet-tdt-0.6b-v3",
+            _ => trimmed,
+        };
+        if !normalized.is_empty()
+            && !normalized.contains(['/', '\\'])
+            && normalized != ".."
+            && normalized != "."
+        {
+            if normalized.ends_with(".mlmodelc") {
+                push_unique(PathBuf::from(normalized));
             } else {
-                push_unique(PathBuf::from(format!("{id}.mlmodelc")));
-                push_unique(PathBuf::from(id));
+                push_unique(PathBuf::from(format!("{normalized}.mlmodelc")));
+                push_unique(PathBuf::from(normalized));
             }
         }
     }
@@ -375,5 +384,121 @@ impl AsrBackend for LiveAsrBox {
 
     fn backend_name(&self) -> &'static str {
         self.0.backend_name()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Result<Self, String> {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "owo-speak-live-asr-test-{label}-{}-{n}",
+                std::process::id()
+            ));
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).map_err(|err| err.to_string())?;
+            }
+            std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+            Ok(Self(dir))
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            if let Err(err) = std::fs::remove_dir_all(&self.0)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("test cleanup failed for {}: {err}", self.0.display());
+            }
+        }
+    }
+
+    fn populate_stub_parakeet_bundle(target_dir: &Path) -> Result<(), String> {
+        for name in ["Preprocessor", "Encoder", "Decoder", "JointDecision"] {
+            let dir = target_dir.join(format!("{name}.mlmodelc"));
+            std::fs::create_dir_all(dir.join("weights")).map_err(|err| err.to_string())?;
+            std::fs::write(dir.join("coremldata.bin"), b"coreml-program")
+                .map_err(|err| err.to_string())?;
+            std::fs::write(dir.join("weights/weight.bin"), b"coreml-weights")
+                .map_err(|err| err.to_string())?;
+        }
+        let vocab = (0..1_024)
+            .map(|id| format!("\"{id}\": \"▁w{id}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        std::fs::write(
+            target_dir.join("parakeet_vocab.json"),
+            format!("{{{vocab}}}"),
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn selects_v2_or_v3_explicitly_and_defaults_to_v2_when_both_exist() -> Result<(), String> {
+        let root = TestDir::new("v2-v3-select")?;
+        let models_dir = root.0.join("Library/Application Support/owo-speak/models");
+        populate_stub_parakeet_bundle(&models_dir.join("parakeet-tdt-0.6b-v2.mlmodelc"))?;
+        populate_stub_parakeet_bundle(&models_dir.join("parakeet-tdt-0.6b-v3.mlmodelc"))?;
+
+        let v3_full = discover_coreml_parakeet_config(&models_dir, Some("parakeet-tdt-0.6b-v3"))?
+            .ok_or("expected v3 config for full id")?;
+        assert_eq!(
+            v3_full.encoder_rel,
+            PathBuf::from("parakeet-tdt-0.6b-v3.mlmodelc/Encoder.mlmodelc")
+        );
+
+        let v3_short = discover_coreml_parakeet_config(&models_dir, Some("v3"))?
+            .ok_or("expected v3 config for shorthand")?;
+        assert_eq!(
+            v3_short.encoder_rel,
+            PathBuf::from("parakeet-tdt-0.6b-v3.mlmodelc/Encoder.mlmodelc")
+        );
+
+        let v2_full = discover_coreml_parakeet_config(&models_dir, Some("parakeet-tdt-0.6b-v2"))?
+            .ok_or("expected v2 config for full id")?;
+        assert_eq!(
+            v2_full.encoder_rel,
+            PathBuf::from("parakeet-tdt-0.6b-v2.mlmodelc/Encoder.mlmodelc")
+        );
+
+        let v2_short = discover_coreml_parakeet_config(&models_dir, Some("v2"))?
+            .ok_or("expected v2 config for shorthand")?;
+        assert_eq!(
+            v2_short.encoder_rel,
+            PathBuf::from("parakeet-tdt-0.6b-v2.mlmodelc/Encoder.mlmodelc")
+        );
+
+        let default_none = discover_coreml_parakeet_config(&models_dir, None)?
+            .ok_or("expected default v2 config for None")?;
+        assert_eq!(
+            default_none.encoder_rel,
+            PathBuf::from("parakeet-tdt-0.6b-v2.mlmodelc/Encoder.mlmodelc")
+        );
+
+        let default_ane =
+            discover_coreml_parakeet_config(&models_dir, Some("parakeet-tdt-0.6b-ane"))?
+                .ok_or("expected default v2 config for parakeet-tdt-0.6b-ane")?;
+        assert_eq!(
+            default_ane.encoder_rel,
+            PathBuf::from("parakeet-tdt-0.6b-v2.mlmodelc/Encoder.mlmodelc")
+        );
+
+        for traversal in ["../v3", "..", "/etc"] {
+            let safe_fallback = discover_coreml_parakeet_config(&models_dir, Some(traversal))?
+                .ok_or_else(|| format!("expected safe v2 fallback for `{traversal}`"))?;
+            assert_eq!(
+                safe_fallback.encoder_rel,
+                PathBuf::from("parakeet-tdt-0.6b-v2.mlmodelc/Encoder.mlmodelc")
+            );
+        }
+        Ok(())
     }
 }
