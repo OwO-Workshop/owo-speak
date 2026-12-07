@@ -507,12 +507,6 @@ fn try_match_hotword_phrase(window: &[WordAcc], hints: &HotwordHints) -> Option<
     if window.len() < 2 {
         return None;
     }
-    if window[..window.len() - 1]
-        .iter()
-        .any(|w| w.text.as_str().ends_with(CLAUSE_BOUNDARY_PUNCT))
-    {
-        return None;
-    }
 
     let raw_joined = window
         .iter()
@@ -523,9 +517,17 @@ fn try_match_hotword_phrase(window: &[WordAcc], hints: &HotwordHints) -> Option<
         return Some(term.to_owned());
     }
 
+    if window[..window.len() - 1]
+        .iter()
+        .any(|w| w.text.as_str().ends_with(CLAUSE_BOUNDARY_PUNCT))
+    {
+        return None;
+    }
+
     let (lead, first_core, first_trail) = split_wrapper_punct(window[0].text.as_str());
     let (last_lead, last_core, trail) = split_wrapper_punct(window[window.len() - 1].text.as_str());
-    if first_core.is_empty()
+    if (lead.is_empty() && trail.is_empty())
+        || first_core.is_empty()
         || last_core.is_empty()
         || !first_trail.is_empty()
         || !last_lead.is_empty()
@@ -917,6 +919,7 @@ mod tests {
         let hints = make_hints(&[
             ("ticket runbook", &["ticket run book"]),
             ("OwO Speak", &["owo speak"]),
+            ("Dr. Smith", &["dr. smith"]),
         ])?;
 
         let (vocab, tokens) = emit_word_tokens(&[
@@ -925,12 +928,17 @@ mod tests {
             ("▁book", 2, 1, 0.9),
             ("▁owo.", 4, 1, 0.9),
             ("▁speak", 5, 1, 0.9),
+            ("▁dr.", 6, 1, 0.9),
+            ("▁smith", 7, 1, 0.9),
         ]);
 
         let segments = decode_tdt_tokens(&tokens, &vocab, Some(&hints), 1_000)?;
         assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].text.expose(), "ticket run, book owo. speak");
-        assert_eq!(segments[0].words.len(), 5);
+        assert_eq!(
+            segments[0].text.expose(),
+            "ticket run, book owo. speak Dr. Smith"
+        );
+        assert_eq!(segments[0].words.len(), 6);
         Ok(())
     }
 }

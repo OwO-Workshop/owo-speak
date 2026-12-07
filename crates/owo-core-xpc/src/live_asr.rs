@@ -490,6 +490,15 @@ mod tests {
             default_ane.encoder_rel,
             PathBuf::from("parakeet-tdt-0.6b-v2.mlmodelc/Encoder.mlmodelc")
         );
+
+        for traversal in ["../v3", "..", "/etc"] {
+            let safe_fallback = discover_coreml_parakeet_config(&models_dir, Some(traversal))?
+                .ok_or_else(|| format!("expected safe v2 fallback for `{traversal}`"))?;
+            assert_eq!(
+                safe_fallback.encoder_rel,
+                PathBuf::from("parakeet-tdt-0.6b-v2.mlmodelc/Encoder.mlmodelc")
+            );
+        }
         Ok(())
     }
 }

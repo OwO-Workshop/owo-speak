@@ -1789,8 +1789,6 @@ impl AsrBackend for SharedAsrBackend {
     }
 }
 
-/// The always-warm microphone pipeline: capture supervisor, DSP worker and meter, kept running
-/// between dictations so the next hotkey press loses no audio.
 /// Maps `SpeakConfig.audio.vad_aggressiveness` (`0..=3`, default `2`) to an [`EarshotVad`]
 /// probability threshold in `(0.0, 1.0)`.
 fn vad_threshold_for_aggressiveness(aggressiveness: u8) -> f32 {
@@ -1810,6 +1808,8 @@ fn build_earshot_vad(aggressiveness: u8) -> EarshotVad {
         .unwrap_or_else(|_| EarshotVad::new())
 }
 
+/// The always-warm microphone pipeline: capture supervisor, DSP worker and meter, kept running
+/// between dictations so the next hotkey press loses no audio.
 struct WarmAudioPipeline {
     /// Capture supervisor that owns the AUHAL session.
     supervisor: AudioSupervisor<CoreAudioHardware, AuhalCaptureFactory>,
@@ -2681,6 +2681,12 @@ impl PersistentWorkerState {
             || next_config.runtime.lora_adapter_path != self.speak_config.runtime.lora_adapter_path
             || next_config.asr.model != self.speak_config.asr.model;
         self.speak_config = next_config;
+        if let Some(warm) = self.warm_audio.as_mut()
+            && warm.vad_aggressiveness != self.speak_config.audio.vad_aggressiveness
+        {
+            warm.stop();
+            self.warm_audio = None;
+        }
         self.dictionary_entries = load_dictionary_entries(paths, &self.key_provider);
         self.vocab_stamp = current_stamp;
 
@@ -3748,8 +3754,14 @@ fn begin_live_dictation(
     let vad_aggressiveness = worker_state.speak_config.audio.vad_aggressiveness;
 
     // Capture must be live before the slow Accessibility extraction so early speech is not clipped.
-    let (mut audio, preroll_snapshot) = if let Some(mut warm) = worker_state.warm_audio.take() {
-        warm.vad_aggressiveness = vad_aggressiveness;
+    let warm_audio = match worker_state.warm_audio.take() {
+        Some(mut warm) if warm.vad_aggressiveness != vad_aggressiveness => {
+            warm.stop();
+            None
+        }
+        other => other,
+    };
+    let (mut audio, preroll_snapshot) = if let Some(mut warm) = warm_audio {
         warm.handle_route_events();
         match warm.supervisor.begin_dictation() {
             Ok(None) => {}
