@@ -15,7 +15,10 @@ if [ "$(wc -l < LICENSE | tr -d ' ')" -ne 201 ]; then
 fi
 
 echo "==> Checking shell script syntax"
-bash -n scripts/bundle-app.sh scripts/audit-zero-net.sh scripts/ci.sh scripts/comment-ratchet.sh scripts/make-icon.sh scripts/privacy-gate.sh scripts/release.sh scripts/wall-clock-guard.sh
+bash -n scripts/bundle-app.sh scripts/audit-zero-net.sh scripts/ci.sh scripts/comment-ratchet.sh scripts/make-icon.sh scripts/privacy-gate.sh scripts/release.sh scripts/test-uninstall.sh scripts/uninstall.sh scripts/wall-clock-guard.sh
+
+echo "==> Running uninstall.sh tests and dry-run verification"
+./scripts/test-uninstall.sh
 
 echo "==> Running comment ratchet"
 ./scripts/comment-ratchet.sh
@@ -54,6 +57,9 @@ if [ -f "Cargo.toml" ]; then
 
   echo "==> Building OwO Speak.app bundle and running zero-network binary audit"
   ./scripts/bundle-app.sh
+  BUNDLE_UNINSTALL="${OWO_BUNDLE_OUT_DIR:-$ROOT_DIR/target/bundle}/OwO Speak.app/Contents/Resources/uninstall.sh"
+  test -x "$BUNDLE_UNINSTALL"
+  bash -n "$BUNDLE_UNINSTALL"
 fi
 
 if [ -f "crates/owo-fetch/Cargo.toml" ]; then

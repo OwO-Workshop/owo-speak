@@ -165,6 +165,12 @@ jobs:
           ./scripts/bundle-app.sh
 
           APP_PATH="${GITHUB_WORKSPACE}/target/bundle/OwO Speak.app"
+          UNINSTALL_SCRIPT="${APP_PATH}/Contents/Resources/uninstall.sh"
+          if [ ! -x "$UNINSTALL_SCRIPT" ]; then
+            printf 'ERROR: bundled uninstall script missing or not executable: %s\n' "$UNINSTALL_SCRIPT" >&2
+            exit 1
+          fi
+          bash -n "$UNINSTALL_SCRIPT"
           DIST_DIR="${GITHUB_WORKSPACE}/dist"
           DMG_NAME="OwO-Speak-${VERSION}-arm64.dmg"
           DMG_PATH="${DIST_DIR}/${DMG_NAME}"
