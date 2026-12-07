@@ -1,5 +1,6 @@
 //! Opt-in, `getpeereid()` + `LOCAL_PEERTOKEN`-authenticated read-only Unix domain control socket for OwO Mux.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, Permissions};
 use std::io::{ErrorKind, Read, Write};
@@ -15,8 +16,8 @@ use std::time::Duration;
 
 use owo_core::{
     DictionaryEntry, KeyProvider, MAX_CONFIG_BYTES, OwoError, PRIVATE_FILE_MODE, SessionMode,
-    SnippetEntry, SpeakConfig, TranscriptRecord, ensure_private_dir, read_bounded_private,
-    validate_safe_subpath,
+    SnippetEntry, SpeakConfig, SpeakerLabel, TranscriptRecord, ensure_private_dir,
+    read_bounded_private, validate_safe_subpath,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -36,6 +37,13 @@ pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
 pub const MAX_WATCH_EVENT_CLIENTS: usize = 4;
 /// Bounded per-client event queue depth for `watch_events` subscribers.
 pub const MAX_WATCH_EVENT_QUEUE: usize = 64;
+/// Maximum number of live transcript entries retained in RAM for `live.snapshot` polling.
+pub const MAX_LIVE_TRANSCRIPT_ENTRIES: usize = 256;
+/// Maximum UTF-8 byte length of a single live transcript entry's `text` payload.
+///
+/// Kept at 2048 bytes so even worst-case 6x JSON `\u00XX` escaping stays strictly below
+/// [`MAX_CONTROL_REQUEST_BYTES`] (16 KiB) on the `owo-ui -> owo-speak` stdin pipe.
+pub const MAX_LIVE_ENTRY_TEXT_BYTES: usize = 2048;
 /// Strict maximum byte size for a single incoming JSON request frame (16 KiB).
 pub const MAX_CONTROL_REQUEST_BYTES: usize = 16 * 1024;
 /// Maximum byte size accepted by the thin client when reading a JSON response (16 MiB).
@@ -324,6 +332,13 @@ pub enum ControlRequest {
     GetFeedbackSummary,
     /// Subscribes to a bounded real-time NDJSON event stream (max 4 `getpeereid()` + `LOCAL_PEERTOKEN` clients).
     WatchEvents,
+    /// Returns the bounded in-memory live transcript snapshot after monotonic `after_seq`.
+    #[serde(rename = "live.snapshot", alias = "live_snapshot", alias = "live.poll")]
+    LiveSnapshot {
+        /// Exclusive monotonic sequence cursor (`0` returns all buffered entries).
+        #[serde(default)]
+        after_seq: u64,
+    },
     /// Service RPC: start dictation capture.
     #[serde(rename = "dictation.start")]
     DictationStart,
@@ -425,7 +440,9 @@ pub enum ControlEvent {
 }
 
 /// JSONL message written by `owo-ui` into `owo-speak control-socket serve` stdin pipe.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Redacts `LiveTranscript::text` in `Debug` output and zeroizes it on `Drop`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "pipe_op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlPipeMessage {
     /// Replaces the live runtime state snapshot and broadcasts a `StateChanged` event.
@@ -448,6 +465,260 @@ pub enum ControlPipeMessage {
         /// Structured success or error envelope for the socket caller.
         response: ControlResponse<ServiceRpcResponse>,
     },
+    /// Updates the active live transcript session mode and record ID (in-memory only).
+    LiveSession {
+        /// Active capture mode (`idle`, `dictation`, or `meeting`).
+        mode: LiveSessionMode,
+        /// Associated encrypted transcript record ID, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record_id: Option<String>,
+        /// When `true`, clears previous session entries while preserving monotonic `seq`.
+        #[serde(default)]
+        clear_entries: bool,
+    },
+    /// Appends one live partial or finalized transcript turn to the bounded in-memory ring buffer.
+    LiveTranscript {
+        /// Timestamp in milliseconds (session-relative for meetings or Unix epoch ms for dictation).
+        timestamp_ms: u64,
+        /// Speaker attribution label (`Me`, `Others`, or `Speaker(n)`).
+        speaker: SpeakerLabel,
+        /// Live partial or finalized transcript text (bounded to [`MAX_LIVE_ENTRY_TEXT_BYTES`]).
+        text: String,
+        /// `true` for finalized utterances, `false` for in-flight partial previews.
+        is_final: bool,
+    },
+}
+
+impl fmt::Debug for ControlPipeMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StateUpdate {
+                timestamp_unix_ms,
+                state,
+            } => f
+                .debug_struct("StateUpdate")
+                .field("timestamp_unix_ms", timestamp_unix_ms)
+                .field("state", state)
+                .finish(),
+            Self::Event { event } => f.debug_struct("Event").field("event", event).finish(),
+            Self::RpcResponse { id, response } => f
+                .debug_struct("RpcResponse")
+                .field("id", id)
+                .field("response", response)
+                .finish(),
+            Self::LiveSession {
+                mode,
+                record_id,
+                clear_entries,
+            } => f
+                .debug_struct("LiveSession")
+                .field("mode", mode)
+                .field("record_id", record_id)
+                .field("clear_entries", clear_entries)
+                .finish(),
+            Self::LiveTranscript {
+                timestamp_ms,
+                speaker,
+                text: _,
+                is_final,
+            } => f
+                .debug_struct("LiveTranscript")
+                .field("timestamp_ms", timestamp_ms)
+                .field("speaker", speaker)
+                .field("text", &REDACTED)
+                .field("is_final", is_final)
+                .finish(),
+        }
+    }
+}
+
+impl Drop for ControlPipeMessage {
+    fn drop(&mut self) {
+        if let Self::LiveTranscript { text, .. } = self {
+            text.zeroize();
+        }
+    }
+}
+
+impl ZeroizeOnDrop for ControlPipeMessage {}
+
+/// Active capture mode advertised by `live.snapshot` on `control.sock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveSessionMode {
+    /// No capture currently running.
+    #[default]
+    Idle,
+    /// Short-form voice dictation in progress.
+    Dictation,
+    /// Dual-channel Meeting Mode in progress.
+    Meeting,
+}
+
+/// Formats a [`SpeakerLabel`] for display in `live.snapshot` (`"Me"`, `"Others"`, or `"Speaker {n}"`).
+#[must_use]
+pub fn format_speaker_label(speaker: SpeakerLabel) -> String {
+    match speaker {
+        SpeakerLabel::Me => "Me".to_owned(),
+        SpeakerLabel::Others => "Others".to_owned(),
+        SpeakerLabel::Speaker(num) => format!("Speaker {num}"),
+    }
+}
+
+/// Truncates `text` to at most `max_bytes` UTF-8 bytes on a valid character boundary.
+#[must_use]
+pub fn truncate_live_text(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// Single in-memory live transcript entry returned by `live.snapshot`.
+///
+/// Redacts `text` in `Debug` output and zeroizes it on `Drop`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveTranscriptEntry {
+    /// Monotonic sequence number assigned by [`LiveTranscriptBuffer`].
+    pub seq: u64,
+    /// Timestamp in milliseconds (session-relative for meetings or Unix epoch ms for dictation).
+    pub timestamp_ms: u64,
+    /// Formatted speaker label (`"Me"`, `"Others"`, or `"Speaker {n}"`).
+    pub speaker: String,
+    /// Live partial or finalized transcript text.
+    pub text: String,
+    /// `true` for finalized utterances, `false` for in-flight partial previews.
+    pub is_final: bool,
+}
+
+impl fmt::Debug for LiveTranscriptEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveTranscriptEntry")
+            .field("seq", &self.seq)
+            .field("timestamp_ms", &self.timestamp_ms)
+            .field("speaker", &self.speaker)
+            .field("text", &REDACTED)
+            .field("is_final", &self.is_final)
+            .finish()
+    }
+}
+
+impl Drop for LiveTranscriptEntry {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for LiveTranscriptEntry {}
+
+/// Response payload for `{ "op": "live.snapshot", "after_seq": <u64> }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveSnapshotResponse {
+    /// Active capture mode (`idle`, `dictation`, or `meeting`).
+    pub mode: LiveSessionMode,
+    /// Associated encrypted transcript record ID, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_id: Option<String>,
+    /// Highest monotonic `seq` assigned so far (`0` when no entries have been published yet).
+    pub latest_seq: u64,
+    /// Ordered live entries with `seq > after_seq`.
+    pub entries: Vec<LiveTranscriptEntry>,
+}
+
+/// Bounded in-memory ring buffer storing live partial and finalized transcript turns.
+///
+/// Never touches disk. Evicted entries are dropped and zeroized immediately; `seq` remains
+/// strictly monotonic across session resets so cursor-polling clients never miss turns.
+#[derive(Debug)]
+pub struct LiveTranscriptBuffer {
+    mode: LiveSessionMode,
+    record_id: Option<String>,
+    next_seq: u64,
+    entries: VecDeque<LiveTranscriptEntry>,
+    max_entries: usize,
+}
+
+impl LiveTranscriptBuffer {
+    /// Creates an empty ring buffer retaining at most `max_entries` (clamped to `>= 1`).
+    #[must_use]
+    pub fn new(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            mode: LiveSessionMode::Idle,
+            record_id: None,
+            next_seq: 1,
+            entries: VecDeque::with_capacity(cap.min(MAX_LIVE_TRANSCRIPT_ENTRIES)),
+            max_entries: cap,
+        }
+    }
+
+    /// Updates active session metadata; when `clear_entries` is `true`, clears prior entries
+    /// while preserving the monotonic `next_seq` counter.
+    pub fn set_session(
+        &mut self,
+        mode: LiveSessionMode,
+        record_id: Option<String>,
+        clear_entries: bool,
+    ) {
+        self.mode = mode;
+        self.record_id = record_id;
+        if clear_entries {
+            self.entries.clear();
+        }
+    }
+
+    /// Appends one bounded live transcript entry, evicting the oldest if at capacity, and returns
+    /// its assigned monotonic `seq`.
+    pub fn push(
+        &mut self,
+        timestamp_ms: u64,
+        speaker: SpeakerLabel,
+        text: &str,
+        is_final: bool,
+    ) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        while self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(LiveTranscriptEntry {
+            seq,
+            timestamp_ms,
+            speaker: format_speaker_label(speaker),
+            text: truncate_live_text(text, MAX_LIVE_ENTRY_TEXT_BYTES),
+            is_final,
+        });
+        seq
+    }
+
+    /// Returns a snapshot containing all buffered entries with `seq > after_seq`.
+    #[must_use]
+    pub fn snapshot(&self, after_seq: u64) -> LiveSnapshotResponse {
+        let entries = self
+            .entries
+            .iter()
+            .filter(|entry| entry.seq > after_seq)
+            .cloned()
+            .collect();
+        LiveSnapshotResponse {
+            mode: self.mode,
+            record_id: self.record_id.clone(),
+            latest_seq: self.next_seq.saturating_sub(1),
+            entries,
+        }
+    }
+}
+
+impl Default for LiveTranscriptBuffer {
+    fn default() -> Self {
+        Self::new(MAX_LIVE_TRANSCRIPT_ENTRIES)
+    }
 }
 
 /// Structured error body returned inside `{ "ok": false, "error": ... }`.
@@ -824,11 +1095,13 @@ pub fn handle_raw_request_with_context<K: KeyProvider>(
         live_state,
         feedback_provider,
         None,
+        None,
     )
 }
 
-/// Dispatches a single raw JSON request frame with optional live state, feedback provider,
-/// and Service RPC handler.
+/// Dispatches a single raw JSON request frame with optional live state, live transcript ring,
+/// feedback provider, and Service RPC handler.
+#[allow(clippy::too_many_arguments)]
 fn handle_raw_request_with_service_rpc<K: KeyProvider>(
     store: &TranscriptStore<K>,
     config_dir: &Path,
@@ -837,6 +1110,7 @@ fn handle_raw_request_with_service_rpc<K: KeyProvider>(
     live_state: &ControlLiveState,
     feedback_provider: Option<&FeedbackSummaryProvider>,
     service_rpc_handler: Option<&ServiceRpcHandler>,
+    live_transcript: Option<&Mutex<LiveTranscriptBuffer>>,
 ) -> Zeroizing<Vec<u8>> {
     if raw.len() > MAX_CONTROL_REQUEST_BYTES {
         return encode_error_line(
@@ -869,6 +1143,7 @@ fn handle_raw_request_with_service_rpc<K: KeyProvider>(
         live_state,
         feedback_provider,
         service_rpc_handler,
+        live_transcript,
     )
 }
 
@@ -878,6 +1153,7 @@ fn handle_raw_request_with_service_rpc<K: KeyProvider>(
 /// `stream_required`, as only a live socket connection can stream. Service RPC verbs without a
 /// registered handler answer `service_unavailable`. Store errors map to stable codes via
 /// [`encode_store_error_line`].
+#[allow(clippy::too_many_arguments)]
 fn dispatch_parsed_request<K: KeyProvider>(
     store: &TranscriptStore<K>,
     config_dir: &Path,
@@ -886,6 +1162,7 @@ fn dispatch_parsed_request<K: KeyProvider>(
     live_state: &ControlLiveState,
     feedback_provider: Option<&FeedbackSummaryProvider>,
     service_rpc_handler: Option<&ServiceRpcHandler>,
+    live_transcript: Option<&Mutex<LiveTranscriptBuffer>>,
 ) -> Zeroizing<Vec<u8>> {
     match request {
         ControlRequest::Status => match store.status_stats() {
@@ -949,6 +1226,20 @@ fn dispatch_parsed_request<K: KeyProvider>(
             "stream_required",
             "watch_events requires an active streaming control socket connection".to_owned(),
         ),
+        ControlRequest::LiveSnapshot { after_seq } => match live_transcript {
+            Some(ring) => match ring.lock() {
+                Ok(guard) => encode_ok_line(&guard.snapshot(after_seq)),
+                Err(_) => encode_store_error_line(&StoreError::LockPoisoned {
+                    context: "control socket live transcript buffer",
+                }),
+            },
+            None => encode_ok_line(&LiveSnapshotResponse {
+                mode: LiveSessionMode::Idle,
+                record_id: None,
+                latest_seq: 0,
+                entries: Vec::new(),
+            }),
+        },
         ControlRequest::DictationStart => {
             dispatch_service_rpc(ServiceRpcRequest::DictationStart, service_rpc_handler)
         }
@@ -1072,6 +1363,8 @@ struct WatcherSlot {
 struct ControlRuntimeState {
     /// Latest live desktop state from the `owo-ui` pipe, surfaced in `status`.
     live_state: Mutex<ControlLiveState>,
+    /// Bounded in-memory ring buffer of live partial/final transcript turns for `live.snapshot`.
+    live_transcript: Mutex<LiveTranscriptBuffer>,
     /// Source of `get_feedback_summary` metrics; `None` answers an all-zero summary.
     feedback_provider: Option<FeedbackSummaryProvider>,
     /// Live Service RPC handler bridged to `owo-ui`; `None` answers `service_unavailable`.
@@ -1095,6 +1388,7 @@ impl ControlRuntimeState {
     ) -> Self {
         Self {
             live_state: Mutex::new(ControlLiveState::default()),
+            live_transcript: Mutex::new(LiveTranscriptBuffer::default()),
             feedback_provider,
             service_rpc_handler,
             rpc_response_sink,
@@ -1102,6 +1396,36 @@ impl ControlRuntimeState {
             watcher_threads: Mutex::new(Vec::new()),
             next_watcher_id: AtomicU64::new(1),
         }
+    }
+
+    /// Updates active live transcript session metadata (`mode`, `record_id`, optional clear).
+    fn set_live_session(
+        &self,
+        mode: LiveSessionMode,
+        record_id: Option<String>,
+        clear_entries: bool,
+    ) {
+        lock_or_recover(&self.live_transcript, "live transcript").set_session(
+            mode,
+            record_id,
+            clear_entries,
+        );
+    }
+
+    /// Appends one live partial/final transcript turn to the bounded in-memory ring buffer.
+    fn push_live_transcript(
+        &self,
+        timestamp_ms: u64,
+        speaker: SpeakerLabel,
+        text: &str,
+        is_final: bool,
+    ) -> u64 {
+        lock_or_recover(&self.live_transcript, "live transcript").push(
+            timestamp_ms,
+            speaker,
+            text,
+            is_final,
+        )
     }
 
     /// Returns a copy of the live state.
@@ -1432,6 +1756,29 @@ impl ControlSocketHandle {
         self.runtime.publish_event(event);
     }
 
+    /// Updates the in-memory live transcript session metadata surfaced by `live.snapshot`.
+    pub fn set_live_session(
+        &self,
+        mode: LiveSessionMode,
+        record_id: Option<String>,
+        clear_entries: bool,
+    ) {
+        self.runtime
+            .set_live_session(mode, record_id, clear_entries);
+    }
+
+    /// Appends one live partial/final transcript turn to the bounded in-memory ring buffer.
+    pub fn push_live_transcript(
+        &self,
+        timestamp_ms: u64,
+        speaker: SpeakerLabel,
+        text: &str,
+        is_final: bool,
+    ) -> u64 {
+        self.runtime
+            .push_live_transcript(timestamp_ms, speaker, text, is_final)
+    }
+
     /// Parses one JSONL line from the `owo-ui -> owo-speak control-socket serve` stdin pipe
     /// and applies it to the live state snapshot and event subscribers.
     ///
@@ -1453,21 +1800,36 @@ impl ControlSocketHandle {
                 context: "control.sock stdin pipe JSONL",
                 message: err.to_string(),
             })?;
-        match msg {
+        match &msg {
             ControlPipeMessage::StateUpdate {
                 timestamp_unix_ms,
                 state,
-            } => self.update_live_state(state, timestamp_unix_ms),
+            } => self.update_live_state(state.clone(), *timestamp_unix_ms),
             ControlPipeMessage::Event { event } => {
-                if let ControlEvent::StateChanged { ref state, .. } = event {
+                if let ControlEvent::StateChanged { state, .. } = event {
                     self.runtime.replace_live_state(state.clone());
                 }
-                self.publish_event(event);
+                self.publish_event(event.clone());
             }
             ControlPipeMessage::RpcResponse { id, response } => {
                 if let Some(sink) = &self.runtime.rpc_response_sink {
-                    sink(id, response);
+                    sink(*id, response.clone());
                 }
+            }
+            ControlPipeMessage::LiveSession {
+                mode,
+                record_id,
+                clear_entries,
+            } => {
+                self.set_live_session(*mode, record_id.clone(), *clear_entries);
+            }
+            ControlPipeMessage::LiveTranscript {
+                timestamp_ms,
+                speaker,
+                text,
+                is_final,
+            } => {
+                let _ = self.push_live_transcript(*timestamp_ms, *speaker, text, *is_final);
             }
         }
         Ok(true)
@@ -1920,6 +2282,7 @@ fn serve_connection<K: KeyProvider>(
             &live_snapshot,
             runtime.feedback_provider.as_ref(),
             runtime.service_rpc_handler.as_ref(),
+            Some(&runtime.live_transcript),
         ),
         Err(err) => encode_store_error_line(&err),
     };
@@ -2342,6 +2705,88 @@ mod tests {
         assert!(
             reports[0].contains("injected accept failure"),
             "{reports:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn format_speaker_label_formats_numeric_speakers_with_index() {
+        assert_eq!(format_speaker_label(SpeakerLabel::Me), "Me");
+        assert_eq!(format_speaker_label(SpeakerLabel::Others), "Others");
+        assert_eq!(format_speaker_label(SpeakerLabel::Speaker(1)), "Speaker 1");
+        assert_eq!(format_speaker_label(SpeakerLabel::Speaker(2)), "Speaker 2");
+        assert_eq!(
+            format_speaker_label(SpeakerLabel::Speaker(12)),
+            "Speaker 12"
+        );
+    }
+
+    #[test]
+    fn live_transcript_buffer_enforces_ring_bound_monotonic_seq_and_redaction() {
+        let mut buf = LiveTranscriptBuffer::new(3);
+        assert_eq!(buf.snapshot(0).mode, LiveSessionMode::Idle);
+        assert_eq!(buf.snapshot(0).latest_seq, 0);
+
+        buf.set_session(LiveSessionMode::Meeting, Some("mtg-1".to_owned()), true);
+        let s1 = buf.push(100, SpeakerLabel::Me, "one", true);
+        let s2 = buf.push(200, SpeakerLabel::Speaker(1), "two", true);
+        let s3 = buf.push(300, SpeakerLabel::Speaker(2), "three", true);
+        let s4 = buf.push(400, SpeakerLabel::Others, "four", false);
+        assert_eq!((s1, s2, s3, s4), (1, 2, 3, 4));
+
+        let snap = buf.snapshot(0);
+        assert_eq!(snap.mode, LiveSessionMode::Meeting);
+        assert_eq!(snap.record_id.as_deref(), Some("mtg-1"));
+        assert_eq!(snap.latest_seq, 4);
+        assert_eq!(snap.entries.len(), 3);
+        assert_eq!(snap.entries[0].seq, 2);
+        assert_eq!(snap.entries[0].speaker, "Speaker 1");
+        assert_eq!(snap.entries[1].seq, 3);
+        assert_eq!(snap.entries[1].speaker, "Speaker 2");
+        assert_eq!(snap.entries[2].seq, 4);
+        assert_eq!(snap.entries[2].speaker, "Others");
+        assert!(!snap.entries[2].is_final);
+
+        let dbg = format!("{:?}", snap.entries[0]);
+        assert!(dbg.contains(REDACTED) && !dbg.contains("two"), "{dbg}");
+        let pipe_dbg = format!(
+            "{:?}",
+            ControlPipeMessage::LiveTranscript {
+                timestamp_ms: 1,
+                speaker: SpeakerLabel::Me,
+                text: "secret-phrase".to_owned(),
+                is_final: true,
+            }
+        );
+        assert!(
+            pipe_dbg.contains(REDACTED) && !pipe_dbg.contains("secret-phrase"),
+            "{pipe_dbg}"
+        );
+        const { assert!(MAX_LIVE_ENTRY_TEXT_BYTES * 6 < MAX_CONTROL_REQUEST_BYTES) };
+
+        let delta = buf.snapshot(3);
+        assert_eq!(delta.entries.len(), 1);
+        assert_eq!(delta.entries[0].seq, 4);
+        assert!(buf.snapshot(4).entries.is_empty());
+
+        buf.set_session(LiveSessionMode::Dictation, None, true);
+        assert!(buf.snapshot(0).entries.is_empty());
+        let s5 = buf.push(500, SpeakerLabel::Me, &"é".repeat(3000), false);
+        assert_eq!(s5, 5);
+        let after_reset = buf.snapshot(4);
+        assert_eq!(after_reset.entries.len(), 1);
+        assert_eq!(after_reset.entries[0].seq, 5);
+        assert!(after_reset.entries[0].text.len() <= MAX_LIVE_ENTRY_TEXT_BYTES);
+    }
+
+    #[test]
+    fn poisoned_live_transcript_answers_lock_poisoned() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = Arc::new(ControlRuntimeState::new(None, None, None));
+        poison(&runtime.live_transcript);
+        let reply = serve_one(&runtime, r#"{"op":"live.snapshot"}"#)?;
+        assert!(
+            reply.contains(r#""ok":false"#) && reply.contains("lock_poisoned"),
+            "{reply}"
         );
         Ok(())
     }

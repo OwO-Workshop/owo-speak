@@ -869,8 +869,13 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     let _ = coord.on_tick(6_450_000_000);
     assert_eq!(coord.hud_state(), HudState::Resting);
 
+    let dict_start = coord.start_dictation(9_000_000_000);
+    assert!(!dict_start.contains(&DesktopCommand::OpenMeetingSurface));
+    let _ = coord.stop_dictation(9_100_000_000);
+
     let mtg_start = coord.start_meeting(10_000_000_000);
     assert!(mtg_start.contains(&DesktopCommand::StartMeeting));
+    assert!(mtg_start.contains(&DesktopCommand::OpenMeetingSurface));
     assert_eq!(coord.hud_state(), HudState::MeetingRecording);
     let tick_mtg = coord.on_tick(15_000_000_000);
     assert!(tick_mtg.contains(&DesktopCommand::SyncUi));

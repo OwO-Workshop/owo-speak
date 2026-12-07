@@ -18,6 +18,8 @@ use crate::error::{AppError, AppResult};
 pub const OWO_INSTALL_COMMAND: &str = "brew install OwO-Workshop/owo/owo";
 /// Canonical `owo ui` surface name for OwO Speak.
 pub const OWO_UI_SURFACE: &str = "speak";
+/// Canonical `owo ui` deep-link surface for live Meeting Mode transcripts.
+pub const OWO_UI_MEETING_SURFACE: &str = "speak/meeting";
 /// Marker file written (`0600`) inside `app_support_dir` after the first interactive launch.
 const FIRST_RUN_MARKER: &str = ".first-run-complete";
 /// Static AppleScript posting a macOS notification when `owo` is absent (zero untrusted input).
@@ -80,26 +82,31 @@ pub fn resolve_owo_bin(path_env: Option<&OsStr>, fallback_dirs: &[PathBuf]) -> O
         .find(|candidate| is_executable_file(candidate))
 }
 
-/// Invokes `<owo_bin> ui speak --detach` directly without a shell.
-pub fn launch_owo_ui_speak(owo_bin: &Path) -> AppResult<()> {
+/// Invokes `<owo_bin> ui <surface> --detach` directly without a shell.
+pub fn launch_owo_ui_surface(owo_bin: &Path, surface: &str) -> AppResult<()> {
     let status = Command::new(owo_bin)
-        .args(["ui", OWO_UI_SURFACE, "--detach"])
+        .args(["ui", surface, "--detach"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map_err(|source| AppError::Io {
-            context: "spawning owo ui speak --detach",
+            context: "spawning owo ui --detach",
             source,
         })?;
     if status.success() {
         Ok(())
     } else {
         Err(AppError::Config {
-            context: "owo ui speak --detach",
-            message: format!("{} exited with {status}", owo_bin.display()),
+            context: "owo ui --detach",
+            message: format!("{} ui {surface} exited with {status}", owo_bin.display()),
         })
     }
+}
+
+/// Invokes `<owo_bin> ui speak --detach` directly without a shell.
+pub fn launch_owo_ui_speak(owo_bin: &Path) -> AppResult<()> {
+    launch_owo_ui_surface(owo_bin, OWO_UI_SURFACE)
 }
 
 /// Posts a macOS notification with [`OWO_INSTALL_COMMAND`] when `owo` is absent.
@@ -160,6 +167,38 @@ pub fn open_settings_surface() -> AppResult<SettingsLaunchOutcome> {
         launch_owo_ui_speak,
         |_| notify_missing_owo_cli(),
     )
+}
+
+/// Opens `owo ui speak/meeting --detach` if `owo` is present; returns `Ok(None)` without
+/// blocking or raising a notification when `owo` is absent.
+pub fn open_meeting_surface_with<F>(
+    path_env: Option<&OsStr>,
+    fallback_dirs: &[PathBuf],
+    launch: F,
+) -> AppResult<Option<PathBuf>>
+where
+    F: FnOnce(&Path) -> AppResult<()>,
+{
+    let Some(owo_bin) = resolve_owo_bin(path_env, fallback_dirs) else {
+        return Ok(None);
+    };
+    launch(&owo_bin)?;
+    Ok(Some(owo_bin))
+}
+
+/// Production entry point: opens `owo ui speak/meeting --detach` if `owo` is installed, or
+/// returns `Ok(None)` gracefully when absent.
+///
+/// Blocking (spawns a child process); call off the AppKit main thread.
+pub fn open_meeting_surface() -> AppResult<Option<PathBuf>> {
+    let path_env = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let fallback_dirs = default_owo_fallback_dirs(home.as_deref());
+    open_meeting_surface_with(path_env.as_deref(), &fallback_dirs, |bin| {
+        launch_owo_ui_surface(bin, OWO_UI_MEETING_SURFACE)
+    })
 }
 
 /// Returns `true` when the daemon was started as a login item (must not auto-open settings).
@@ -377,6 +416,43 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+
+        fs::remove_dir_all(&root).map_err(io)?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_meeting_surface_launches_when_present_and_ignores_missing_owo() -> AppResult<()> {
+        let root = scratch("meeting-launch");
+        let io = |source| AppError::Io {
+            context: "meeting launch test",
+            source,
+        };
+        if root.exists() {
+            fs::remove_dir_all(&root).map_err(io)?;
+        }
+        let bin_dir = root.join("bin");
+        let expected_bin = bin_dir.join("owo");
+        write_executable(&expected_bin)?;
+
+        let mut launched = None;
+        let present = open_meeting_surface_with(Some(bin_dir.as_os_str()), &[], |bin| {
+            launched = Some(bin.to_path_buf());
+            Ok(())
+        })?;
+        assert_eq!(present, Some(expected_bin.clone()));
+        assert_eq!(launched, Some(expected_bin));
+        assert_eq!(OWO_UI_MEETING_SURFACE, "speak/meeting");
+
+        let empty_dir = root.join("empty");
+        fs::create_dir_all(&empty_dir).map_err(io)?;
+        let mut called_when_absent = false;
+        let absent = open_meeting_surface_with(Some(empty_dir.as_os_str()), &[], |_| {
+            called_when_absent = true;
+            Ok(())
+        })?;
+        assert_eq!(absent, None);
+        assert!(!called_when_absent);
 
         fs::remove_dir_all(&root).map_err(io)?;
         Ok(())

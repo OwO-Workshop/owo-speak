@@ -39,7 +39,7 @@ use owo_audio::{
 };
 use owo_core::{
     AppContext, DictionaryEntry, FeedbackSettings, KeyProvider, KeychainKeyProvider,
-    MAX_CONTEXT_CHARS, SpeakConfig, ToneProfile, disable_core_dumps,
+    MAX_CONTEXT_CHARS, SpeakConfig, SpeakerLabel, ToneProfile, disable_core_dumps,
 };
 use owo_core_xpc::{
     BackendConfig, CoreBackends, CoreEngine, OWO_CORE_XPC_SERVICE_ID, RemoteAsrBackend,
@@ -80,13 +80,13 @@ use owo_store::{
     ControlErrorBody, ControlEvent, ControlLiveState, ControlPipeMessage, ControlPipeRpcRequest,
     ControlResponse, DICTIONARY_ENCRYPTED_FILENAME, DictationActionResponse,
     FEEDBACK_AUDIO_SAMPLE_RATE_HZ, FEEDBACK_SCHEMA_VERSION, FeedbackSecurityContext, FeedbackStore,
-    FeedbackTrace, InjectionOutcomeKind, MAX_CONTROL_REQUEST_BYTES, MAX_FEEDBACK_AUDIO_SAMPLES,
-    MeetingActionResponse, PermissionOpenSettingsResponse, PermissionRequestAction,
-    PermissionRequestResponse, PermissionsStatusResponse, PostPasteEditRecord,
-    PostPasteOutcomeKind, ProgressiveClauseTrace, SNIPPETS_ENCRYPTED_FILENAME, SaveTraceOutcome,
-    ServicePermissionKind, ServiceRpcRequest, ServiceRpcResponse, ServiceSettingsPane,
-    StageLatenciesMs, TranscriptCopyResponse, TranscriptFlagResponse, TranscriptStore,
-    VocabLoadMode, load_dictionary,
+    FeedbackTrace, InjectionOutcomeKind, LiveSessionMode, MAX_CONTROL_REQUEST_BYTES,
+    MAX_FEEDBACK_AUDIO_SAMPLES, MAX_LIVE_ENTRY_TEXT_BYTES, MeetingActionResponse,
+    PermissionOpenSettingsResponse, PermissionRequestAction, PermissionRequestResponse,
+    PermissionsStatusResponse, PostPasteEditRecord, PostPasteOutcomeKind, ProgressiveClauseTrace,
+    SNIPPETS_ENCRYPTED_FILENAME, SaveTraceOutcome, ServicePermissionKind, ServiceRpcRequest,
+    ServiceRpcResponse, ServiceSettingsPane, StageLatenciesMs, TranscriptCopyResponse,
+    TranscriptFlagResponse, TranscriptStore, VocabLoadMode, load_dictionary, truncate_live_text,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -95,7 +95,8 @@ use crate::commands::{
 };
 use crate::error::{AppError, AppResult};
 use crate::settings_launcher::{
-    is_login_item_launch, open_settings_surface, should_open_settings_on_first_run,
+    is_login_item_launch, open_meeting_surface, open_settings_surface,
+    should_open_settings_on_first_run,
 };
 use crate::transcript_feed::{
     TranscriptEntry, TranscriptFeedModel, ready_delivery_line, trigger_display_label,
@@ -299,6 +300,8 @@ pub enum DesktopCommand {
     },
     /// Start live dual-channel Meeting Mode (`Me` + `Others`).
     StartMeeting,
+    /// Open `owo ui speak/meeting --detach` off the main thread (Meeting Mode only).
+    OpenMeetingSurface,
     /// Stop live Meeting Mode and finalize encrypted `*.owot` transcript.
     StopMeeting,
     /// Synchronize native `OwOPillWindow`, `MetalWaveformRenderer`, and `control.sock` live state.
@@ -372,6 +375,15 @@ pub enum WorkerEvent {
     MeetingStarted {
         /// Active encrypted record ID.
         record_id: String,
+    },
+    /// A finalized chronological speaker turn was committed during Meeting Mode.
+    MeetingSegmentCommitted {
+        /// Session-relative start timestamp in milliseconds.
+        timestamp_ms: u64,
+        /// Speaker label (`Me`, `Others`, or `Speaker(n)`).
+        speaker: SpeakerLabel,
+        /// Finalized segment text forwarded in memory to `control.sock`.
+        text: String,
     },
     /// Meeting Mode detected silent-zero `Ch1` (`kTCCServiceAudioCapture` denied).
     MeetingAudioCaptureDenied,
@@ -703,6 +715,12 @@ impl LiveDesktopCoordinator {
         self.last_transcript_id.as_deref()
     }
 
+    /// Active dictation session identifier, or `None` when no dictation is in flight.
+    #[must_use]
+    pub const fn active_dictation_id(&self) -> Option<u64> {
+        self.active_dictation_id
+    }
+
     /// Synchronizes the local `control.sock` flag (loaded from `speak.toml` at startup).
     pub fn set_control_socket_enabled(&mut self, enabled: bool) {
         self.daemon_status.control_socket_enabled = enabled;
@@ -842,6 +860,7 @@ impl LiveDesktopCoordinator {
                 timestamp_ns: now_ns,
             });
             out.push(DesktopCommand::StartMeeting);
+            out.push(DesktopCommand::OpenMeetingSurface);
             out.push(DesktopCommand::SyncUi);
         }
         out
@@ -1028,6 +1047,7 @@ impl LiveDesktopCoordinator {
                     AudioCaptureTccStatus::ActiveAudioDetected;
                 out.push(DesktopCommand::SyncUi);
             }
+            WorkerEvent::MeetingSegmentCommitted { .. } => {}
             WorkerEvent::MeetingAudioCaptureDenied => {
                 self.daemon_status.permissions.audio_capture =
                     AudioCaptureTccStatus::SilentZeroDetected;
@@ -3201,7 +3221,19 @@ fn run_pipeline_worker_loop(
                     if let Some(mut session) = active_meeting.take() {
                         let record_id = active_meeting_id.take().unwrap_or_default();
                         match session.stop() {
-                            Ok(_) => {
+                            Ok(events) => {
+                                for ev in events {
+                                    if let MeetingEvent::SegmentCommitted { segment, .. } = ev {
+                                        send_while_running(
+                                            &event_tx,
+                                            WorkerEvent::MeetingSegmentCommitted {
+                                                timestamp_ms: segment.start_ms,
+                                                speaker: segment.speaker.to_speaker_label(),
+                                                text: segment.text().to_owned(),
+                                            },
+                                        );
+                                    }
+                                }
                                 let dropped_samples = session.stats().ch1_dropped_samples;
                                 if dropped_samples > 0 {
                                     eprintln!(
@@ -3342,8 +3374,24 @@ fn run_pipeline_worker_loop(
             match session.step() {
                 Ok(events) => {
                     for ev in events {
-                        if matches!(ev, MeetingEvent::AudioCapturePermissionDenied { .. }) {
-                            send_while_running(&event_tx, WorkerEvent::MeetingAudioCaptureDenied);
+                        match ev {
+                            MeetingEvent::AudioCapturePermissionDenied { .. } => {
+                                send_while_running(
+                                    &event_tx,
+                                    WorkerEvent::MeetingAudioCaptureDenied,
+                                );
+                            }
+                            MeetingEvent::SegmentCommitted { segment, .. } => {
+                                send_while_running(
+                                    &event_tx,
+                                    WorkerEvent::MeetingSegmentCommitted {
+                                        timestamp_ms: segment.start_ms,
+                                        speaker: segment.speaker.to_speaker_label(),
+                                        text: segment.text().to_owned(),
+                                    },
+                                );
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -4839,6 +4887,9 @@ struct ControlSocketHelper {
     child: Option<Child>,
     /// Last state sent, to skip duplicate updates.
     last_sent_state: Option<ControlLiveState>,
+    /// Active dictation session currently owning the `control.sock` live transcript stream
+    /// (`None` during Command Mode, Meeting Mode, or idle).
+    live_dictation_session_id: Option<u64>,
     /// Incoming Service RPC requests read from helper stdout.
     rpc_rx: Option<mpsc::Receiver<ControlPipeRpcRequest>>,
     /// Background thread reading JSONL RPC requests from helper stdout.
@@ -4851,6 +4902,7 @@ impl ControlSocketHelper {
         Self {
             child: None,
             last_sent_state: None,
+            live_dictation_session_id: None,
             rpc_rx: None,
             stdout_reader: None,
         }
@@ -4972,6 +5024,72 @@ impl ControlSocketHelper {
         let _ = self.send_pipe_message(&ControlPipeMessage::Event { event });
     }
 
+    /// Updates the in-memory live transcript session metadata on `control.sock`.
+    fn set_live_session(
+        &mut self,
+        mode: LiveSessionMode,
+        record_id: Option<String>,
+        clear_entries: bool,
+    ) {
+        if mode == LiveSessionMode::Meeting {
+            self.live_dictation_session_id = None;
+        }
+        let _ = self.send_pipe_message(&ControlPipeMessage::LiveSession {
+            mode,
+            record_id,
+            clear_entries,
+        });
+    }
+
+    /// Marks `session_id` as the active non-command-mode dictation owner of the live stream.
+    fn begin_live_dictation(&mut self, session_id: u64) {
+        self.live_dictation_session_id = Some(session_id);
+        self.set_live_session(LiveSessionMode::Dictation, None, true);
+    }
+
+    /// Releases live dictation ownership for `session_id` if it is still the active owner.
+    fn end_live_dictation(
+        &mut self,
+        session_id: u64,
+        record_id: Option<String>,
+        clear_entries: bool,
+    ) {
+        if self.live_dictation_session_id == Some(session_id) {
+            self.live_dictation_session_id = None;
+            self.set_live_session(LiveSessionMode::Idle, record_id, clear_entries);
+        }
+    }
+
+    /// Appends a live dictation turn only when `session_id` owns the live dictation stream.
+    fn push_live_dictation_turn(
+        &mut self,
+        session_id: u64,
+        timestamp_ms: u64,
+        text: &str,
+        is_final: bool,
+    ) {
+        if self.live_dictation_session_id == Some(session_id) && !text.trim().is_empty() {
+            self.push_live_transcript(timestamp_ms, SpeakerLabel::Me, text, is_final);
+        }
+    }
+
+    /// Appends one bounded live partial or finalized transcript turn to `control.sock`.
+    fn push_live_transcript(
+        &mut self,
+        timestamp_ms: u64,
+        speaker: SpeakerLabel,
+        text: &str,
+        is_final: bool,
+    ) {
+        let bounded = truncate_live_text(text, MAX_LIVE_ENTRY_TEXT_BYTES);
+        let _ = self.send_pipe_message(&ControlPipeMessage::LiveTranscript {
+            timestamp_ms,
+            speaker,
+            text: bounded,
+            is_final,
+        });
+    }
+
     /// Writes `msg` as one JSON line to the helper's stdin. Returns `false` when there is no
     /// helper or the write fails.
     fn send_pipe_message(&mut self, msg: &ControlPipeMessage) -> bool {
@@ -4981,15 +5099,17 @@ impl ControlSocketHelper {
         let Some(stdin) = child.stdin.as_mut() else {
             return false;
         };
-        let Ok(mut line) = serde_json::to_string(msg) else {
+        let Ok(encoded) = serde_json::to_string(msg) else {
             return false;
         };
+        let mut line = Zeroizing::new(encoded);
         line.push('\n');
         stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok()
     }
 
     /// Stops the helper: closes its stdin so it exits, waits up to 500 ms, then kills it.
     fn stop(&mut self) {
+        self.live_dictation_session_id = None;
         self.last_sent_state = None;
         self.rpc_rx = None;
         if let Some(mut child) = self.child.take() {
@@ -5092,6 +5212,24 @@ fn spawn_open_settings_surface() {
         });
     if let Err(err) = spawned {
         eprintln!("owo-ui: failed to spawn Open Settings thread: {err}");
+    }
+}
+
+/// Spawns `owo ui speak/meeting --detach` off the main thread (non-blocking; ignores missing `owo`).
+fn spawn_open_meeting_surface() {
+    let spawned = thread::Builder::new()
+        .name("owo-open-meeting".to_owned())
+        .spawn(|| match open_meeting_surface() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                eprintln!("owo-ui: owo CLI not found; skipping meeting live transcript auto-open");
+            }
+            Err(err) => {
+                eprintln!("owo-ui: opening speak/meeting surface failed: {err}");
+            }
+        });
+    if let Err(err) = spawned {
+        eprintln!("owo-ui: failed to spawn Open Meeting thread: {err}");
     }
 }
 
@@ -5211,7 +5349,38 @@ define_class!(
             }
             while let Some(worker_ev) = state.worker.try_recv_event() {
                 match &worker_ev {
-                    WorkerEvent::DictationCommitted { record_id, .. } => {
+                    WorkerEvent::DictationPartial {
+                        session_id,
+                        live_text,
+                    } => {
+                        if state.coordinator.active_dictation_id() == Some(*session_id) {
+                            state.control_socket_helper.push_live_dictation_turn(
+                                *session_id,
+                                now_unix_ms(),
+                                live_text,
+                                false,
+                            );
+                        }
+                    }
+                    WorkerEvent::DictationCommitted {
+                        session_id,
+                        record_id,
+                        clean_text,
+                        ..
+                    } => {
+                        if state.coordinator.active_dictation_id() == Some(*session_id) {
+                            state.control_socket_helper.push_live_dictation_turn(
+                                *session_id,
+                                now_unix_ms(),
+                                clean_text,
+                                true,
+                            );
+                            state.control_socket_helper.end_live_dictation(
+                                *session_id,
+                                record_id.clone(),
+                                false,
+                            );
+                        }
                         state.control_socket_helper.send_event(
                             ControlEvent::DictationCommitted {
                                 timestamp_unix_ms: now_unix_ms(),
@@ -5220,7 +5389,21 @@ define_class!(
                             },
                         );
                     }
+                    WorkerEvent::DictationEmpty { session_id }
+                    | WorkerEvent::DictationAborted { session_id, .. }
+                    | WorkerEvent::DictationFailed { session_id, .. } => {
+                        if state.coordinator.active_dictation_id() == Some(*session_id) {
+                            state
+                                .control_socket_helper
+                                .end_live_dictation(*session_id, None, false);
+                        }
+                    }
                     WorkerEvent::MeetingStarted { record_id } => {
+                        state.control_socket_helper.set_live_session(
+                            LiveSessionMode::Meeting,
+                            Some(record_id.clone()),
+                            true,
+                        );
                         state.control_socket_helper.send_event(
                             ControlEvent::MeetingStateChanged {
                                 timestamp_unix_ms: now_unix_ms(),
@@ -5229,7 +5412,26 @@ define_class!(
                             },
                         );
                     }
+                    WorkerEvent::MeetingSegmentCommitted {
+                        timestamp_ms,
+                        speaker,
+                        text,
+                    } => {
+                        if !text.trim().is_empty() {
+                            state.control_socket_helper.push_live_transcript(
+                                *timestamp_ms,
+                                *speaker,
+                                text,
+                                true,
+                            );
+                        }
+                    }
                     WorkerEvent::MeetingStopped { record_id, .. } => {
+                        state.control_socket_helper.set_live_session(
+                            LiveSessionMode::Idle,
+                            Some(record_id.clone()),
+                            false,
+                        );
                         state.control_socket_helper.send_event(
                             ControlEvent::MeetingStateChanged {
                                 timestamp_unix_ms: now_unix_ms(),
@@ -5239,6 +5441,11 @@ define_class!(
                         );
                     }
                     WorkerEvent::MeetingFailed { .. } => {
+                        state.control_socket_helper.set_live_session(
+                            LiveSessionMode::Idle,
+                            None,
+                            false,
+                        );
                         state.control_socket_helper.send_event(
                             ControlEvent::MeetingStateChanged {
                                 timestamp_unix_ms: now_unix_ms(),
@@ -5293,12 +5500,18 @@ define_class!(
                         {
                             eprintln!("owo-ui: moving the pill to the active screen failed: {err}");
                         }
+                        if !command_mode && !state.coordinator.daemon_status().meeting.active {
+                            state.control_socket_helper.begin_live_dictation(session_id);
+                        }
                         state.worker.send(WorkerCommand::StartDictation {
                             session_id,
                             command_mode,
                         });
                     }
                     DesktopCommand::UpgradeToCommandMode { session_id } => {
+                        state
+                            .control_socket_helper
+                            .end_live_dictation(session_id, None, true);
                         state
                             .worker
                             .send(WorkerCommand::UpgradeToCommandMode { session_id });
@@ -5310,6 +5523,9 @@ define_class!(
                     }
                     DesktopCommand::CancelDictation { session_id } => {
                         state
+                            .control_socket_helper
+                            .end_live_dictation(session_id, None, false);
+                        state
                             .worker
                             .send(WorkerCommand::CancelDictation { session_id });
                     }
@@ -5320,6 +5536,9 @@ define_class!(
                             eprintln!("owo-ui: moving the pill to the active screen failed: {err}");
                         }
                         state.worker.send(WorkerCommand::StartMeeting);
+                    }
+                    DesktopCommand::OpenMeetingSurface => {
+                        spawn_open_meeting_surface();
                     }
                     DesktopCommand::StopMeeting => {
                         state.worker.send(WorkerCommand::StopMeeting);
