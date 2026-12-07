@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{MacOsError, MacOsResult};
 use crate::theme::UnifiedTheme;
 
-/// Default commit-confirmation flash duration (`150 ms`) before returning to idle.
-pub const DEFAULT_COMMIT_FLASH_NS: u64 = 150_000_000;
+/// Default commit-confirmation flash duration (`600 ms`) before returning to idle.
+pub const DEFAULT_COMMIT_FLASH_NS: u64 = 600_000_000;
 /// Default alert error display duration (`2_500 ms`) before returning to idle.
 pub const DEFAULT_ERROR_DISPLAY_NS: u64 = 2_500_000_000;
 /// Default active OwO Pill logical width in points.
@@ -178,6 +178,8 @@ pub enum HudState {
     Hidden,
     /// Condensed persistent idle capsule (`56 × 12 pt`); `CAMetalDisplayLink` MUST stay paused (`0 Hz / 0 mW`).
     Resting,
+    /// Audio capture & ASR warming up before microphone is live (`#8DB4FF` Starlight).
+    Starting,
     /// Active microphone listening / dictation recording (`#39C5CF` Telemetry Cyan).
     Listening,
     /// Active `Fn+Cmd` Command Mode listening (`#C8A86B` Satin Brass accent and border).
@@ -186,7 +188,7 @@ pub enum HudState {
     Processing,
     /// Dual-channel Meeting Mode recording (`#39C5CF` Telemetry Cyan + Satin Brass hairline).
     MeetingRecording,
-    /// Brief commit confirmation flash (`#56D364` Status Green, default 150 ms).
+    /// Brief commit confirmation flash (`#56D364` Status Green, default 600 ms).
     Committed,
     /// Permission, dead-tap, or text injection alert (`#FF6A5C` Alert Coral).
     Error,
@@ -225,6 +227,7 @@ impl HudState {
             Self::Sleeping => 6,
             Self::CommandListening => 7,
             Self::Resting => 8,
+            Self::Starting => 9,
         }
     }
 
@@ -276,6 +279,11 @@ pub enum HudAction {
 /// Events fed into the pure [`HudStateMachine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudEvent {
+    /// Enter audio/ASR warmup state before the microphone is active (`#8DB4FF` Starlight).
+    StartWarmup {
+        /// Monotonic nanosecond timestamp.
+        timestamp_ns: u64,
+    },
     /// Enter active dictation listening state.
     StartListening {
         /// Monotonic nanosecond timestamp.
@@ -510,6 +518,9 @@ impl HudStateMachine {
         let mut action = None;
 
         match event {
+            HudEvent::StartWarmup { timestamp_ns } => {
+                self.enter(HudState::Starting, timestamp_ns, None);
+            }
             HudEvent::StartListening { timestamp_ns } => {
                 self.enter(HudState::Listening, timestamp_ns, None);
             }
@@ -571,7 +582,7 @@ impl HudStateMachine {
                 HudAction::StartDictation => {
                     if self.state == HudState::Resting {
                         action = Some(HudAction::StartDictation);
-                        self.enter(HudState::Listening, timestamp_ns, None);
+                        self.enter(HudState::Starting, timestamp_ns, None);
                     }
                 }
             },
@@ -585,7 +596,7 @@ impl HudStateMachine {
         }
     }
 
-    /// Advances monotonic timers (e.g., `150 ms` `Committed` flash or `Error` auto-dismiss).
+    /// Advances monotonic timers (e.g., `600 ms` `Committed` flash or `Error` auto-dismiss).
     pub fn tick(&mut self, now_ns: u64) -> HudTransition {
         let previous = self.state;
         if let Some(deadline_ns) = self.auto_hide_deadline_ns
@@ -1391,6 +1402,22 @@ pub(crate) fn should_apply_hud_state(previous: Option<HudState>, next: HudState)
     previous != Some(next)
 }
 
+/// Returns `true` when the left `×` cancel button should be shown for `state`.
+pub(crate) const fn is_cancel_button_visible(state: HudState) -> bool {
+    !matches!(
+        state,
+        HudState::Hidden | HudState::Resting | HudState::Committed
+    )
+}
+
+/// Returns `true` when the right `✓` commit button should be shown for `state`.
+pub(crate) const fn is_commit_button_visible(state: HudState) -> bool {
+    matches!(
+        state,
+        HudState::Listening | HudState::CommandListening | HudState::MeetingRecording
+    )
+}
+
 /// Returns `true` when `next` differs from `previous` by more than sub-pixel epsilon so
 /// `reanchor_to_screen` avoids forcing unnecessary window redraws on identical display frames.
 pub(crate) fn should_reanchor_frame(previous: Option<Rect>, next: Rect) -> bool {
@@ -1472,8 +1499,8 @@ impl OwOPillWindow {
         content_root.addSubview(&resting_btn);
 
         let is_resting = initial_state == HudState::Resting;
-        cancel_btn.setHidden(is_resting);
-        commit_btn.setHidden(is_resting);
+        cancel_btn.setHidden(!is_cancel_button_visible(initial_state));
+        commit_btn.setHidden(!is_commit_button_visible(initial_state));
         waveform_host_view.setHidden(is_resting);
         resting_btn.setHidden(!is_resting);
         panel.setIgnoresMouseEvents(!initial_state.is_visible());
@@ -1619,8 +1646,8 @@ impl OwOPillWindow {
 
         if state.is_visible() {
             let is_resting = state == HudState::Resting;
-            self.cancel_btn.setHidden(is_resting);
-            self.commit_btn.setHidden(is_resting);
+            self.cancel_btn.setHidden(!is_cancel_button_visible(state));
+            self.commit_btn.setHidden(!is_commit_button_visible(state));
             self.waveform_host_view.setHidden(is_resting);
             self.resting_btn.setHidden(!is_resting);
 
@@ -1952,6 +1979,15 @@ mod tests {
         assert_eq!(OwOTokens::HAIRLINE.b, 255);
         assert!((OwOTokens::HAIRLINE.a - 0.085).abs() < 1e-6);
 
+        assert_eq!(HudState::Starting.theme().accent, OwOTokens::STARLIGHT);
+        assert_eq!(
+            HudState::Starting.theme().border.to_hex(),
+            OwOTokens::STARLIGHT.to_hex()
+        );
+        assert!(HudState::Starting.is_visible());
+        assert!(HudState::Starting.is_animating());
+        assert_eq!(HudState::Starting.shader_mode(), 9);
+        assert_eq!(DEFAULT_COMMIT_FLASH_NS, 600_000_000);
         assert_eq!(
             HudState::Listening.theme().accent,
             OwOTokens::TELEMETRY_CYAN
@@ -2012,7 +2048,7 @@ mod tests {
         assert_eq!(t2.current, HudState::Processing);
         assert!(!ctrl.backend().is_paused());
 
-        // CommitSuccess shows brief 150 ms Status Green flash, then collapses to 0 Hz Resting.
+        // CommitSuccess shows 600 ms Status Green flash, then collapses to 0 Hz Resting.
         let t3 = ctrl.handle_event(HudEvent::CommitSuccess {
             timestamp_ns: 3_000_000,
         });
@@ -2259,12 +2295,33 @@ mod tests {
             timestamp_ns: 1_000_000,
         });
         assert_eq!(started.previous, HudState::Resting);
-        assert_eq!(started.current, HudState::Listening);
+        assert_eq!(started.current, HudState::Starting);
         assert_eq!(started.action, Some(HudAction::StartDictation));
         assert!(!started.display_link_paused);
         assert!(!ctrl.backend().is_paused());
 
-        let states: [(HudEvent, HudState); 8] = [
+        let commit_during_starting = ctrl.handle_event(HudEvent::ButtonClicked {
+            action: HudAction::Commit,
+            timestamp_ns: 1_200_000,
+        });
+        assert_eq!(commit_during_starting.action, None);
+        assert_eq!(commit_during_starting.current, HudState::Starting);
+
+        let cancel_during_starting = ctrl.handle_event(HudEvent::ButtonClicked {
+            action: HudAction::Cancel,
+            timestamp_ns: 1_400_000,
+        });
+        assert_eq!(cancel_during_starting.action, Some(HudAction::Cancel));
+        assert_eq!(cancel_during_starting.current, HudState::Resting);
+        assert!(ctrl.backend().is_paused());
+
+        let states: [(HudEvent, HudState); 9] = [
+            (
+                HudEvent::StartWarmup {
+                    timestamp_ns: 1_800_000,
+                },
+                HudState::Starting,
+            ),
             (
                 HudEvent::StartListening {
                     timestamp_ns: 2_000_000,
@@ -2387,5 +2444,34 @@ mod tests {
         assert!(should_reanchor_frame(None, f1));
         assert!(!should_reanchor_frame(Some(f1), f_same));
         assert!(should_reanchor_frame(Some(f1), f_moved));
+    }
+
+    #[test]
+    fn pill_button_visibility_matches_lifecycle_states() {
+        assert!(!is_cancel_button_visible(HudState::Hidden));
+        assert!(!is_commit_button_visible(HudState::Hidden));
+        assert!(!is_cancel_button_visible(HudState::Resting));
+        assert!(!is_commit_button_visible(HudState::Resting));
+
+        assert!(is_cancel_button_visible(HudState::Starting));
+        assert!(!is_commit_button_visible(HudState::Starting));
+
+        assert!(is_cancel_button_visible(HudState::Listening));
+        assert!(is_commit_button_visible(HudState::Listening));
+        assert!(is_cancel_button_visible(HudState::CommandListening));
+        assert!(is_commit_button_visible(HudState::CommandListening));
+        assert!(is_cancel_button_visible(HudState::MeetingRecording));
+        assert!(is_commit_button_visible(HudState::MeetingRecording));
+
+        assert!(is_cancel_button_visible(HudState::Processing));
+        assert!(!is_commit_button_visible(HudState::Processing));
+
+        assert!(!is_cancel_button_visible(HudState::Committed));
+        assert!(!is_commit_button_visible(HudState::Committed));
+
+        assert!(is_cancel_button_visible(HudState::Error));
+        assert!(!is_commit_button_visible(HudState::Error));
+        assert!(is_cancel_button_visible(HudState::Sleeping));
+        assert!(!is_commit_button_visible(HudState::Sleeping));
     }
 }

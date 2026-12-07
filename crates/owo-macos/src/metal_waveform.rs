@@ -12,7 +12,7 @@ use std::process::Command;
 use std::ptr;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -53,6 +53,10 @@ pub const UNIFORM_RING_SLOTS: usize = 3;
 /// Byte stride between uniform slots: Metal's constant-buffer offset alignment (`256`), which
 /// also covers the 96-byte [`OwoPillUniforms`].
 pub const UNIFORM_SLOT_STRIDE_BYTES: usize = 256;
+/// Duration (seconds) of the ready-to-speak visual pop upon entering Listening from Starting.
+pub const READY_BURST_DURATION_SECS: f32 = 0.30;
+/// Duration (seconds) of the Committed SDF checkmark draw-on and green bloom envelope.
+pub const COMMIT_ANIMATION_DURATION_SECS: f32 = 0.60;
 
 /// `#[repr(C)]` uniform payload matching `struct OwoPillUniforms` in `shaders/owo_pill.metal`
 /// (exact size: 96 bytes, 16-byte aligned).
@@ -73,9 +77,9 @@ pub struct OwoPillUniforms {
     pub time_sec: f32,
     /// Smoothed RMS amplitude in `0.0..=1.0` (`offset 76`).
     pub rms: f32,
-    /// Peak amplitude in `0.0..=1.0` (`offset 80`).
+    /// Peak amplitude / ready-to-speak burst envelope in `0.0..=1.0` (`offset 80`).
     pub peak: f32,
-    /// State pulse / breathing envelope in `0.0..=1.0` (`offset 84`).
+    /// State pulse / breathing envelope / commit draw progress in `0.0..=1.0` (`offset 84`).
     pub pulse: f32,
     /// Numeric [`HudState::shader_mode`] discriminant (`offset 88`).
     pub mode: u32,
@@ -128,7 +132,7 @@ impl OwoPillUniforms {
     /// Colors, bands, RMS, peak and pulse clamp to `0.0..=1.0` (non-finite → `0.0`). Time wraps
     /// at one hour so `sin` keeps its precision, non-finite → `0.0`. A non-finite or non-positive
     /// viewport side becomes `1.0`; a scale below `1.0` or non-finite becomes `1.0`. Pulse is a
-    /// sine per state for Processing/Error/Sleeping, `1.0` for Committed, RMS-driven while
+    /// sine per state for Starting/Processing/Error/Sleeping, `1.0` for Committed, RMS-driven while
     /// listening or recording, and `0.0` when hidden or resting.
     pub fn from_frame_with_colors(
         state: HudState,
@@ -161,6 +165,7 @@ impl OwoPillUniforms {
         };
 
         let pulse = match state {
+            HudState::Starting => 0.5 + 0.5 * (safe_time * 3.5).sin(),
             HudState::Processing => 0.5 + 0.5 * (safe_time * 4.5).sin(),
             HudState::Committed => 1.0,
             HudState::Error => 0.5 + 0.5 * (safe_time * 7.5).sin(),
@@ -358,6 +363,10 @@ pub struct SharedHudRenderState {
     tint_bits: [AtomicU32; 4],
     /// Secondary ink RGBA, as `f32` bits.
     secondary_bits: [AtomicU32; 4],
+    /// Monotonic counter incremented on every state change (not on same-state recolors).
+    state_generation: AtomicU64,
+    /// Latched when transitioning `Starting -> Listening | CommandListening`, consumed on render.
+    ready_burst_pending: AtomicBool,
 }
 
 impl SharedHudRenderState {
@@ -377,6 +386,8 @@ impl SharedHudRenderState {
             scale_bits: AtomicU32::new(safe_scale.to_bits()),
             tint_bits: std::array::from_fn(|i| AtomicU32::new(tint[i].to_bits())),
             secondary_bits: std::array::from_fn(|i| AtomicU32::new(sec[i].to_bits())),
+            state_generation: AtomicU64::new(0),
+            ready_burst_pending: AtomicBool::new(false),
         }
     }
 
@@ -395,7 +406,15 @@ impl SharedHudRenderState {
         for (slot, val) in self.secondary_bits.iter().zip(sec) {
             slot.store(val.to_bits(), Ordering::Relaxed);
         }
-        self.mode.store(state.shader_mode(), Ordering::Release);
+        let next_mode = state.shader_mode();
+        let prev_mode = self.mode.swap(next_mode, Ordering::AcqRel);
+        if next_mode != prev_mode {
+            let from_starting = prev_mode == HudState::Starting.shader_mode()
+                && matches!(state, HudState::Listening | HudState::CommandListening);
+            self.ready_burst_pending
+                .store(from_starting, Ordering::Release);
+            self.state_generation.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Updates the display scale factor wait-free; a non-finite value or one below `1.0` is
@@ -418,6 +437,7 @@ impl SharedHudRenderState {
             6 => HudState::Sleeping,
             7 => HudState::CommandListening,
             8 => HudState::Resting,
+            9 => HudState::Starting,
             _ => HudState::Hidden,
         }
     }
@@ -437,6 +457,16 @@ impl SharedHudRenderState {
     /// Loads the current display scale factor.
     pub fn scale_factor(&self) -> f32 {
         f32::from_bits(self.scale_bits.load(Ordering::Relaxed))
+    }
+
+    /// Loads the monotonic state-transition generation counter.
+    pub fn state_generation(&self) -> u64 {
+        self.state_generation.load(Ordering::Acquire)
+    }
+
+    /// Consumes and returns whether the latest state transition armed the ready-to-speak burst.
+    pub fn take_ready_burst_pending(&self) -> bool {
+        self.ready_burst_pending.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -524,6 +554,12 @@ struct RenderDelegateState {
     last_generation: u64,
     /// Presentation timestamp of the first frame, the zero of the shader clock.
     first_timestamp: Option<f64>,
+    /// Last `SharedHudRenderState::state_generation` observed by the render callback.
+    last_state_generation: u64,
+    /// Presentation timestamp when the current state generation was first rendered.
+    state_entered_ts: Option<f64>,
+    /// Whether the current `Listening` / `CommandListening` state was entered from `Starting`.
+    entered_from_starting: bool,
     /// Committed-frame counter; modulo [`UNIFORM_RING_SLOTS`] picks the slot.
     slot_index: usize,
     /// Busy flag per ring slot, cleared by `slot_handlers`.
@@ -573,6 +609,38 @@ impl OwOMetalDisplayLinkDelegate {
     }
 }
 
+/// Applies state-entry transition envelopes to `uniforms` without altering the locked 96-byte ABI:
+/// - `Listening` / `CommandListening`: drives `peak` as a `300 ms` ready-to-speak burst when
+///   transitioning from `Starting` (and `0.0` otherwise so audio peaks do not trigger the burst).
+/// - `Committed`: drives `pulse` from `0.0` to `1.0` over `600 ms` for the SDF checkmark animation.
+pub(crate) fn apply_state_transition_uniforms(
+    uniforms: &mut OwoPillUniforms,
+    state: HudState,
+    entered_from_starting: bool,
+    state_elapsed_sec: f32,
+) {
+    let elapsed = if state_elapsed_sec.is_finite() && state_elapsed_sec > 0.0 {
+        state_elapsed_sec
+    } else {
+        0.0
+    };
+    match state {
+        HudState::Listening | HudState::CommandListening => {
+            let ready_burst = if entered_from_starting {
+                clamp_unit(1.0 - elapsed / READY_BURST_DURATION_SECS)
+            } else {
+                0.0
+            };
+            uniforms.peak = ready_burst;
+            uniforms.pulse = clamp_unit(uniforms.pulse.max(ready_burst));
+        }
+        HudState::Committed => {
+            uniforms.pulse = clamp_unit(elapsed / COMMIT_ANIMATION_DURATION_SECS);
+        }
+        _ => {}
+    }
+}
+
 /// Encodes and presents a single 120 Hz Metal SDF waveform frame with zero Rust heap allocations.
 ///
 /// Draws nothing for a non-animating state (resetting the smoother on the way out) or a drawable
@@ -582,11 +650,15 @@ impl OwOMetalDisplayLinkDelegate {
 /// skips the frame silently.
 fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayLinkUpdate) {
     let hud_state = state.render_state.state();
+    let state_gen = state.render_state.state_generation();
     if !hud_state.is_animating() {
         if state.was_visible {
             state.smoother.reset();
             state.was_visible = false;
         }
+        state.last_state_generation = state_gen;
+        state.state_entered_ts = None;
+        state.entered_from_starting = false;
         return;
     }
     if !state.was_visible {
@@ -613,6 +685,17 @@ fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayL
     let target_ts = update.targetPresentationTimestamp();
     let base_ts = *state.first_timestamp.get_or_insert(target_ts);
     let elapsed_sec = (target_ts - base_ts).max(0.0) as f32;
+    if state_gen != state.last_state_generation {
+        state.last_state_generation = state_gen;
+        state.state_entered_ts = Some(target_ts);
+        state.entered_from_starting = state.render_state.take_ready_burst_pending();
+        if matches!(hud_state, HudState::Starting) {
+            state.smoother.reset();
+        }
+    }
+    let state_elapsed_sec = state
+        .state_entered_ts
+        .map_or(0.0, |entered| (target_ts - entered).max(0.0) as f32);
 
     let (generation, raw_snap) = state.meter.load();
     let smoothed = if generation != state.last_generation {
@@ -623,7 +706,7 @@ fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayL
     };
 
     let (tint_rgba, secondary_rgba) = state.render_state.colors();
-    let uniforms = OwoPillUniforms::from_frame_with_colors(
+    let mut uniforms = OwoPillUniforms::from_frame_with_colors(
         hud_state,
         tint_rgba,
         secondary_rgba,
@@ -631,6 +714,12 @@ fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayL
         [width_px, height_px],
         elapsed_sec,
         state.render_state.scale_factor(),
+    );
+    apply_state_transition_uniforms(
+        &mut uniforms,
+        hud_state,
+        state.entered_from_starting,
+        state_elapsed_sec,
     );
 
     let byte_offset = slot * UNIFORM_SLOT_STRIDE_BYTES;
@@ -812,6 +901,9 @@ impl MetalWaveformRenderer {
             was_visible: false,
             last_generation: 0,
             first_timestamp: None,
+            last_state_generation: 0,
+            state_entered_ts: None,
+            entered_from_starting: false,
             slot_index: 0,
             slot_handlers: slot_release_handlers(&fences),
             fences,
@@ -1002,6 +1094,115 @@ mod tests {
         );
         assert_eq!(err_u.tint_color, OwOTokens::ALERT_CORAL.to_rgba_f32());
         assert_eq!(err_u.mode, 5);
+
+        let starting_u = OwoPillUniforms::from_frame(
+            HudState::Starting,
+            WaveformSnapshot::default(),
+            [240.0, 72.0],
+            0.5,
+            2.0,
+        );
+        assert_eq!(starting_u.tint_color, OwOTokens::STARLIGHT.to_rgba_f32());
+        assert_eq!(starting_u.mode, 9);
+        assert!(starting_u.pulse.is_finite() && (0.0..=1.0).contains(&starting_u.pulse));
+    }
+
+    #[test]
+    fn transition_envelopes_drive_ready_burst_and_committed_checkmark_progress() {
+        let mut ready_u = OwoPillUniforms::from_frame(
+            HudState::Listening,
+            WaveformSnapshot::default(),
+            [240.0, 72.0],
+            1.0,
+            2.0,
+        );
+        apply_state_transition_uniforms(&mut ready_u, HudState::Listening, true, 0.0);
+        assert!((ready_u.peak - 1.0).abs() < 1e-6);
+        assert!((ready_u.pulse - 1.0).abs() < 1e-6);
+
+        apply_state_transition_uniforms(
+            &mut ready_u,
+            HudState::Listening,
+            true,
+            READY_BURST_DURATION_SECS * 0.5,
+        );
+        assert!((ready_u.peak - 0.5).abs() < 1e-5);
+
+        apply_state_transition_uniforms(
+            &mut ready_u,
+            HudState::Listening,
+            true,
+            READY_BURST_DURATION_SECS + 0.1,
+        );
+        assert_eq!(ready_u.peak, 0.0);
+
+        let mut direct_u = OwoPillUniforms::from_frame(
+            HudState::Listening,
+            WaveformSnapshot {
+                peak: 0.9,
+                ..WaveformSnapshot::default()
+            },
+            [240.0, 72.0],
+            1.0,
+            2.0,
+        );
+        apply_state_transition_uniforms(&mut direct_u, HudState::Listening, false, 0.0);
+        assert_eq!(direct_u.peak, 0.0);
+
+        let mut done_u = OwoPillUniforms::from_frame(
+            HudState::Committed,
+            WaveformSnapshot::default(),
+            [240.0, 72.0],
+            2.0,
+            2.0,
+        );
+        apply_state_transition_uniforms(&mut done_u, HudState::Committed, false, 0.0);
+        assert_eq!(done_u.pulse, 0.0);
+        apply_state_transition_uniforms(
+            &mut done_u,
+            HudState::Committed,
+            false,
+            COMMIT_ANIMATION_DURATION_SECS * 0.5,
+        );
+        assert!((done_u.pulse - 0.5).abs() < 1e-5);
+        apply_state_transition_uniforms(
+            &mut done_u,
+            HudState::Committed,
+            false,
+            COMMIT_ANIMATION_DURATION_SECS,
+        );
+        assert!((done_u.pulse - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn shared_render_state_tracks_generation_and_ready_burst_across_subframe_transitions() {
+        let rs = SharedHudRenderState::new(2.0);
+        let gen0 = rs.state_generation();
+        assert!(!rs.take_ready_burst_pending());
+
+        rs.set_state(HudState::Starting);
+        let gen1 = rs.state_generation();
+        assert!(gen1 > gen0);
+        assert!(!rs.take_ready_burst_pending());
+
+        rs.set_state(HudState::Listening);
+        let gen2 = rs.state_generation();
+        assert!(gen2 > gen1);
+        assert!(rs.take_ready_burst_pending());
+        assert!(!rs.take_ready_burst_pending());
+
+        rs.set_state_with_theme(HudState::Listening, HudState::Listening.theme());
+        assert_eq!(rs.state_generation(), gen2);
+        assert!(!rs.take_ready_burst_pending());
+
+        rs.set_state(HudState::Resting);
+        let gen3 = rs.state_generation();
+        assert!(gen3 > gen2);
+        assert!(!rs.take_ready_burst_pending());
+
+        rs.set_state(HudState::Listening);
+        assert!(rs.state_generation() > gen3);
+        assert!(!rs.take_ready_burst_pending());
     }
 
     /// A marked slot stays busy until released, other slots stay free, and a slot outside the

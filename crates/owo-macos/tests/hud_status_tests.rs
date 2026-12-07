@@ -178,6 +178,7 @@ fn shared_hud_render_state_and_meter_bridge_handle_all_modes_and_decay() -> MacO
     for state in [
         HudState::Hidden,
         HudState::Resting,
+        HudState::Starting,
         HudState::Listening,
         HudState::CommandListening,
         HudState::Processing,
@@ -237,6 +238,15 @@ fn shared_hud_render_state_and_meter_bridge_handle_all_modes_and_decay() -> MacO
         OwoPillUniforms::from_frame(HudState::Resting, active, [112.0, 24.0], 1.5, 2.0);
     assert_eq!(rest_uniforms.mode, HudState::Resting.shader_mode());
     assert_eq!(rest_uniforms.pulse, 0.0);
+
+    let start_uniforms =
+        OwoPillUniforms::from_frame(HudState::Starting, active, [220.0, 72.0], 1.5, 2.0);
+    assert_eq!(start_uniforms.mode, HudState::Starting.shader_mode());
+    assert_eq!(
+        start_uniforms.tint_color,
+        OwOTokens::STARLIGHT.to_rgba_f32()
+    );
+    assert!((0.0..=1.0).contains(&start_uniforms.pulse));
 
     // Backdrop detection returns a valid enum variant without crashing headlessly.
     let backdrop = detect_preferred_backdrop();

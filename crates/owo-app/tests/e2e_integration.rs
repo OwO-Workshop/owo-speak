@@ -741,6 +741,13 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
         session_id: 1,
         command_mode: false,
     }));
+    assert_eq!(coord.hud_state(), HudState::Starting);
+
+    let mic_cmds = coord.on_worker_event(
+        WorkerEvent::MicrophoneActive { session_id: 1 },
+        3_050_000_000,
+    );
+    assert!(mic_cmds.contains(&DesktopCommand::SyncUi));
     assert_eq!(coord.hud_state(), HudState::Listening);
 
     let release_cmds = coord.on_tap_event(RawTapEvent::KeyUp {
@@ -762,6 +769,10 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     );
     assert!(done_cmds.contains(&DesktopCommand::SyncUi));
     assert_eq!(coord.hud_state(), HudState::Committed);
+    let _ = coord.on_tick(3_700_000_000 + 500_000_000);
+    assert_eq!(coord.hud_state(), HudState::Committed);
+    let _ = coord.on_tick(3_700_000_000 + 600_000_000);
+    assert_eq!(coord.hud_state(), HudState::Resting);
     assert_eq!(coord.last_transcript_id(), Some("dictation-42"));
     assert_eq!(
         coord.feed_model().latest_text(),
@@ -796,6 +807,11 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
         session_id: 1,
         command_mode: false,
     }));
+    assert_eq!(fn_coord.hud_state(), HudState::Starting);
+    let _ = fn_coord.on_worker_event(
+        WorkerEvent::MicrophoneActive { session_id: 1 },
+        1_040_000_000,
+    );
     assert_eq!(fn_coord.hud_state(), HudState::Listening);
 
     let fn_cmd_upgrade = fn_coord.on_tap_event(RawTapEvent::FlagsChanged {
@@ -809,7 +825,7 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     let tap1_down = coord.on_tap_event(RawTapEvent::KeyDown {
         keycode: KVK_ANSI_O,
         flags: ModifierFlags::COMMAND,
-        timestamp_ns: 4_000_000_000,
+        timestamp_ns: 4_500_000_000,
     });
     assert!(tap1_down.contains(&DesktopCommand::StartDictation {
         session_id: 2,
@@ -818,16 +834,16 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     let tap1_up = coord.on_tap_event(RawTapEvent::KeyUp {
         keycode: KVK_ANSI_O,
         flags: ModifierFlags::COMMAND,
-        timestamp_ns: 4_060_000_000,
+        timestamp_ns: 4_560_000_000,
     });
     assert!(tap1_up.contains(&DesktopCommand::CancelDictation { session_id: 2 }));
     // Smooth double-tap anti-flicker: HUD stays visible across the double-tap window so
     // Tap 1 -> Tap 2 never strobes the pill off and back on.
-    assert_eq!(coord.hud_state(), HudState::Listening);
+    assert_eq!(coord.hud_state(), HudState::Starting);
     let tap2_down = coord.on_tap_event(RawTapEvent::KeyDown {
         keycode: KVK_ANSI_O,
         flags: ModifierFlags::COMMAND,
-        timestamp_ns: 4_160_000_000,
+        timestamp_ns: 4_660_000_000,
     });
     assert!(tap2_down.contains(&DesktopCommand::StartDictation {
         session_id: 3,
@@ -836,17 +852,17 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     let _ = coord.on_tap_event(RawTapEvent::KeyUp {
         keycode: KVK_ANSI_O,
         flags: ModifierFlags::COMMAND,
-        timestamp_ns: 4_220_000_000,
+        timestamp_ns: 4_720_000_000,
     });
     let stale_abort = coord.on_worker_event(
         WorkerEvent::DictationAborted {
             session_id: 2,
             reason: "stale".to_owned(),
         },
-        4_230_000_000,
+        4_730_000_000,
     );
     assert!(stale_abort.is_empty());
-    assert_eq!(coord.hud_state(), HudState::Listening);
+    assert_eq!(coord.hud_state(), HudState::Starting);
 
     let cancel_cmds = coord.on_hud_action(HudAction::Cancel, 5_200_000_000);
     assert!(cancel_cmds.contains(&DesktopCommand::CancelDictation { session_id: 3 }));
@@ -857,13 +873,13 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
         flags: ModifierFlags::COMMAND,
         timestamp_ns: 6_000_000_000,
     });
-    assert_eq!(coord.hud_state(), HudState::Listening);
+    assert_eq!(coord.hud_state(), HudState::Starting);
     let _ = coord.on_tap_event(RawTapEvent::KeyUp {
         keycode: KVK_ANSI_O,
         flags: ModifierFlags::COMMAND,
         timestamp_ns: 6_060_000_000,
     });
-    assert_eq!(coord.hud_state(), HudState::Listening);
+    assert_eq!(coord.hud_state(), HudState::Starting);
     let _ = coord.on_tick(6_450_000_000);
     assert_eq!(coord.hud_state(), HudState::Resting);
 
@@ -1324,6 +1340,11 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
         session_id: 1,
         command_mode: false,
     }));
+    let _ = coord.on_worker_event(
+        WorkerEvent::MicrophoneActive { session_id: 1 },
+        1_050_000_000,
+    );
+    assert_eq!(coord.hud_state(), HudState::Listening);
     let _ = coord.on_tick(1_000_000_000 + DEFAULT_HOLD_THRESHOLD_NS);
     let _ = coord.on_worker_event(
         WorkerEvent::DictationPartial {
@@ -1375,7 +1396,7 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
         flags: ModifierFlags::SECONDARY_FN,
         timestamp_ns: 2_000_000_000,
     });
-    assert_eq!(coord.hud_state(), HudState::Listening);
+    assert_eq!(coord.hud_state(), HudState::Starting);
     let suppress_cmds = coord.on_tap_event(RawTapEvent::OtherKeyPressed {
         timestamp_ns: 2_050_000_000,
     });

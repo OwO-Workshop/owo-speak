@@ -19,9 +19,9 @@ struct OwoPillUniforms {
     float  time_sec;
     /// Smoothed AGC-normalized loudness in `0..=1` (offset 76).
     float  rms;
-    /// Peak magnitude in `0..=1` (offset 80); uploaded but unused by this shader.
+    /// Peak magnitude / ready-to-speak burst envelope in `0..=1` (offset 80).
     float  peak;
-    /// State breathing / processing pulse in `0..=1` (offset 84).
+    /// State breathing / processing pulse / commit draw progress in `0..=1` (offset 84).
     float  pulse;
     /// `HudState::shader_mode` discriminant (offset 88).
     uint   mode;
@@ -42,6 +42,15 @@ struct VertexOut {
 static inline float sd_capsule_y(float2 p, float hh, float r) {
     float2 q = float2(p.x, p.y - clamp(p.y, -hh, hh));
     return length(q) - r;
+}
+
+/// Unsigned distance from point `p` to line segment `a -> b`.
+static inline float sd_segment(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float denom = max(dot(ba, ba), 1e-6f);
+    float h = clamp(dot(pa, ba) / denom, 0.0f, 1.0f);
+    return length(pa - ba * h);
 }
 
 /// Band `idx` (0..7) of the uniforms' two `float4` halves; any index above 6 reads band 7.
@@ -71,13 +80,15 @@ vertex VertexOut owo_pill_vertex(uint vid [[vertex_id]]) {
     return out;
 }
 
-/// Procedural SDF fragment shader drawing the OwO Pill's 8 anti-aliased capsule bars with a
-/// soft halo, on a transparent background, as premultiplied RGBA.
+/// Procedural SDF fragment shader drawing the OwO Pill's 8 anti-aliased capsule bars (or a
+/// procedural SDF checkmark in Committed mode) with a soft halo, on a transparent background,
+/// as premultiplied RGBA.
 ///
-/// Bar heights follow `u.mode` (`HudState::shader_mode`): 0 Hidden and 8 Resting draw nothing;
-/// 2 Processing a traveling wave; 4 Committed an outward bloom scaled by `pulse`; 5 Error a fast
-/// alert wave; 6 Sleeping a low idle breath; every other mode (Listening, MeetingRecording,
-/// CommandListening) the live bands, floored at 30% of `rms`, plus a small idle motion.
+/// Modes follow `HudState::shader_mode`: 0 Hidden and 8 Resting draw nothing; 9 Starting draws
+/// a converging warmup shimmer; 2 Processing a high-contrast amber traveling wave; 4 Committed
+/// draws a procedural SDF checkmark with a green bloom driven by `pulse`; 5 Error a fast alert
+/// wave; 6 Sleeping a low idle breath; Listening / CommandListening / MeetingRecording draw live
+/// bands plus a ready-to-speak pop driven by `peak` when transitioning from Starting.
 fragment float4 owo_pill_fragment(
     VertexOut in [[stage_in]],
     constant OwoPillUniforms& u [[buffer(0)]]
@@ -93,6 +104,37 @@ fragment float4 owo_pill_fragment(
     float2 p = float2((in.uv.x - 0.5f) * aspect, in.uv.y - 0.5f);
     float aa = max(1.15f / safe_h, 0.004f);
 
+    if (u.mode == 4u) {
+        float progress = clamp(u.pulse, 0.0f, 1.0f);
+        float draw_t = clamp(progress / 0.45f, 0.0f, 1.0f);
+        float2 a = float2(-0.22f, 0.02f);
+        float2 b = float2(-0.05f, -0.18f);
+        float2 c = float2(0.25f, 0.22f);
+
+        float leg1_t = clamp(draw_t / 0.38f, 0.0f, 1.0f);
+        float d1 = sd_segment(p, a, mix(a, b, leg1_t));
+        float d = d1;
+        if (draw_t > 0.38f) {
+            float leg2_t = clamp((draw_t - 0.38f) / 0.62f, 0.0f, 1.0f);
+            float d2 = sd_segment(p, b, mix(b, c, leg2_t));
+            d = min(d, d2);
+        }
+
+        float stroke_r = 0.046f;
+        float check_d = d - stroke_r;
+        float check_fill = 1.0f - smoothstep(-aa, aa, check_d);
+        float bloom_env = 0.35f + 0.65f * sin(progress * 3.14159265f);
+        float check_glow = exp(-max(check_d, 0.0f) * 14.0f) * (0.28f + 0.40f * bloom_env);
+        float radial_bloom = exp(-dot(p, p) * 6.0f) * 0.22f * bloom_env;
+
+        float3 accent = u.tint_color.rgb;
+        float3 stroke_color = mix(accent, u.secondary_color.rgb, 0.42f);
+        float3 color = accent * (check_glow + radial_bloom) + stroke_color * check_fill;
+        float alpha = clamp(check_fill + check_glow * 0.65f + radial_bloom * 0.55f, 0.0f, 1.0f)
+            * u.tint_color.a;
+        return float4(color * alpha, alpha);
+    }
+
     float min_d = 1e6f;
     float energy_weight = 0.0f;
 
@@ -100,6 +142,8 @@ fragment float4 owo_pill_fragment(
     float span = min(aspect * 0.76f, 2.05f);
     float step_x = span / float(BAR_COUNT - 1u);
     float bar_radius = clamp(step_x * 0.16f, 0.024f, 0.044f);
+    float ready_pop = (u.mode == 1u || u.mode == 7u) ? clamp(u.peak, 0.0f, 1.0f) : 0.0f;
+    float ready_arc = sin(ready_pop * 3.14159265f);
 
     for (uint i = 0u; i < BAR_COUNT; ++i) {
         float fi = float(i);
@@ -110,12 +154,15 @@ fragment float4 owo_pill_fragment(
         float arch = 1.0f - 0.32f * (norm_i * norm_i);
 
         float h;
-        if (u.mode == 2u) {
-            float wave = 0.5f + 0.5f * sin(u.time_sec * 5.0f - fi * 0.85f);
-            h = mix(0.055f, 0.22f, wave * (0.45f + 0.55f * u.pulse)) * arch;
-        } else if (u.mode == 4u) {
-            float bloom = 0.5f + 0.5f * cos(norm_i * 2.2f);
-            h = mix(0.07f, 0.22f, bloom * u.pulse);
+        float bar_energy = b;
+        if (u.mode == 9u) {
+            float converge = 0.5f + 0.5f * sin(u.time_sec * 4.2f - abs(norm_i) * 3.2f);
+            h = mix(0.036f, 0.145f, converge * (0.55f + 0.45f * u.pulse)) * arch;
+            bar_energy = converge * 0.65f;
+        } else if (u.mode == 2u) {
+            float wave = pow(0.5f + 0.5f * sin(u.time_sec * 6.5f - fi * 0.90f), 1.6f);
+            h = mix(0.045f, 0.27f, wave * (0.55f + 0.45f * u.pulse)) * arch;
+            bar_energy = wave;
         } else if (u.mode == 5u) {
             float alert_wave = 0.5f + 0.5f * sin(u.time_sec * 8.0f + abs(norm_i) * 2.5f);
             h = mix(0.06f, 0.24f, alert_wave);
@@ -125,18 +172,21 @@ fragment float4 owo_pill_fragment(
         } else {
             float idle_micro = 0.020f * (0.5f + 0.5f * sin(u.time_sec * 3.0f + fi * 0.85f));
             float reactive = max(b, u.rms * 0.3f) * (0.68f + 0.32f * arch);
-            h = clamp(0.042f + idle_micro + reactive * 0.29f, 0.032f, 0.34f);
+            float burst = ready_arc * 0.15f * arch;
+            h = clamp(0.042f + idle_micro + reactive * 0.29f + burst, 0.032f, 0.36f);
+            bar_energy = max(b, ready_arc * 0.85f);
         }
 
         float d = sd_capsule_y(p - float2(cx, 0.0f), max(h - bar_radius, 0.0f), bar_radius);
         if (d < min_d) {
             min_d = d;
-            energy_weight = b;
+            energy_weight = bar_energy;
         }
     }
 
     float bar_fill = 1.0f - smoothstep(-aa, aa, min_d);
-    float bar_glow = exp(-max(min_d, 0.0f) * 22.0f) * (0.12f + 0.16f * clamp(u.rms + u.pulse * 0.3f, 0.0f, 1.0f));
+    float glow_boost = 0.12f + 0.16f * clamp(u.rms + u.pulse * 0.3f, 0.0f, 1.0f) + 0.24f * ready_arc;
+    float bar_glow = exp(-max(min_d, 0.0f) * 22.0f) * glow_boost;
 
     float3 accent = u.tint_color.rgb;
     float3 bar_color = mix(u.secondary_color.rgb, accent, 0.38f + 0.32f * energy_weight);

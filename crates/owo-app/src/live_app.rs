@@ -933,10 +933,29 @@ impl LiveDesktopCoordinator {
             WorkerEvent::MicrophoneActive { session_id } => {
                 if self.active_dictation_id == Some(session_id) {
                     self.daemon_status.permissions.microphone = MicrophoneTccStatus::Granted;
-                    self.feed.set_delivery(
-                        "Listening to microphone… pauses format live, release hotkey to paste."
-                            .to_owned(),
-                    );
+                    let is_command_mode =
+                        self.daemon_status.dictation == DictationDisplayState::CommandMode;
+                    if self.hud_sm.state() == HudState::Starting {
+                        let hud_event = if is_command_mode {
+                            HudEvent::StartCommandListening {
+                                timestamp_ns: now_ns,
+                            }
+                        } else {
+                            HudEvent::StartListening {
+                                timestamp_ns: now_ns,
+                            }
+                        };
+                        let _ = self.hud_sm.handle_event(hud_event);
+                    }
+                    if self.daemon_status.dictation != DictationDisplayState::Transcribing {
+                        let delivery = if is_command_mode {
+                            "Command Mode active — speak rewrite instruction…".to_owned()
+                        } else {
+                            "Listening to microphone… pauses format live, release hotkey to paste."
+                                .to_owned()
+                        };
+                        self.feed.set_delivery(delivery);
+                    }
                     self.refresh_feed_status();
                     out.push(DesktopCommand::SyncUi);
                 }
@@ -1189,8 +1208,9 @@ impl LiveDesktopCoordinator {
 
     /// Opens a dictation session.
     ///
-    /// If one is already active, `command_mode` upgrades it to Command Mode and nothing else changes.
-    /// Otherwise allocates a session id, moves status, feed and HUD to listening and emits
+    /// If one is already active and not yet transcribing, `command_mode` upgrades it to Command
+    /// Mode and nothing else changes. Otherwise allocates a session id, moves HUD into `Starting`
+    /// warmup (`HudEvent::StartWarmup`) until `WorkerEvent::MicrophoneActive` arrives, and emits
     /// `StartDictation` plus `SyncUi`.
     fn start_dictation_transition(
         &mut self,
@@ -1200,15 +1220,17 @@ impl LiveDesktopCoordinator {
     ) {
         self.pending_short_tap_hide_deadline_ns = None;
         if let Some(session_id) = self.active_dictation_id {
-            if command_mode {
+            if command_mode && self.daemon_status.dictation != DictationDisplayState::Transcribing {
                 self.feed.remove_entry(&format!("live-{session_id}"));
                 self.daemon_status.dictation = DictationDisplayState::CommandMode;
                 self.feed
                     .set_delivery("Command Mode active — speak rewrite instruction…".to_owned());
                 self.refresh_feed_status();
-                let _ = self.hud_sm.handle_event(HudEvent::StartCommandListening {
-                    timestamp_ns: now_ns,
-                });
+                if self.hud_sm.state() != HudState::Starting {
+                    let _ = self.hud_sm.handle_event(HudEvent::StartCommandListening {
+                        timestamp_ns: now_ns,
+                    });
+                }
                 out.push(DesktopCommand::UpgradeToCommandMode { session_id });
                 out.push(DesktopCommand::SyncUi);
             }
@@ -1225,16 +1247,9 @@ impl LiveDesktopCoordinator {
         self.refresh_trigger_notice();
         self.feed.set_delivery("Opening microphone…".to_owned());
         self.refresh_feed_status();
-        let hud_event = if command_mode {
-            HudEvent::StartCommandListening {
-                timestamp_ns: now_ns,
-            }
-        } else {
-            HudEvent::StartListening {
-                timestamp_ns: now_ns,
-            }
-        };
-        let _ = self.hud_sm.handle_event(hud_event);
+        let _ = self.hud_sm.handle_event(HudEvent::StartWarmup {
+            timestamp_ns: now_ns,
+        });
         out.push(DesktopCommand::StartDictation {
             session_id,
             command_mode,
@@ -1247,6 +1262,9 @@ impl LiveDesktopCoordinator {
         let Some(session_id) = self.active_dictation_id else {
             return;
         };
+        if self.daemon_status.dictation == DictationDisplayState::Transcribing {
+            return;
+        }
         self.daemon_status.dictation = DictationDisplayState::Transcribing;
         self.feed
             .set_delivery("Transcribing locally on Apple Silicon…".to_owned());
@@ -6408,11 +6426,17 @@ mod tests {
                 DesktopCommand::SyncUi,
             ]
         );
-        assert_eq!(coord.hud_state(), HudState::Listening);
+        assert_eq!(coord.hud_state(), HudState::Starting);
         assert_eq!(
             coord.daemon_status().dictation,
             DictationDisplayState::Listening
         );
+
+        let _ = coord.on_worker_event(
+            WorkerEvent::MicrophoneActive { session_id: 1 },
+            1_050_000_000,
+        );
+        assert_eq!(coord.hud_state(), HudState::Listening);
 
         assert!(
             coord
@@ -6587,6 +6611,11 @@ mod tests {
             keycode: owo_macos::KVK_FUNCTION,
             flags: owo_macos::ModifierFlags::SECONDARY_FN,
         });
+        assert_eq!(coord.hud_state(), HudState::Starting);
+        let _ = coord.on_worker_event(
+            WorkerEvent::MicrophoneActive { session_id: 1 },
+            1_050_000_000,
+        );
         assert_eq!(coord.hud_state(), HudState::Listening);
         let cancel_listening = coord.on_tap_event(esc_event(1_400_000_000));
         assert_eq!(
@@ -6668,6 +6697,70 @@ mod tests {
         assert_eq!(coord.daemon_status().dictation, DictationDisplayState::Idle);
 
         assert!(coord.on_tap_event(esc_event(3_700_000_000)).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn starting_state_handles_mic_active_upgrade_commit_and_cancel_races()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut coord = LiveDesktopCoordinator::new(
+            &UiHostConfig::default(),
+            true,
+            AccessibilityStatus::Trusted,
+        )?;
+
+        let _ = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 1_000_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::SECONDARY_FN,
+        });
+        assert_eq!(coord.hud_state(), HudState::Starting);
+
+        let upgrade = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 1_050_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::SECONDARY_FN.union(owo_macos::ModifierFlags::COMMAND),
+        });
+        assert!(upgrade.contains(&DesktopCommand::UpgradeToCommandMode { session_id: 1 }));
+        assert_eq!(coord.hud_state(), HudState::Starting);
+
+        let _ = coord.on_worker_event(
+            WorkerEvent::MicrophoneActive { session_id: 1 },
+            1_100_000_000,
+        );
+        assert_eq!(coord.hud_state(), HudState::CommandListening);
+
+        let _ = coord.on_hud_action(HudAction::Cancel, 1_200_000_000);
+        assert_eq!(coord.hud_state(), HudState::Resting);
+
+        let _ = coord.on_hud_action(HudAction::StartDictation, 2_000_000_000);
+        assert_eq!(coord.hud_state(), HudState::Starting);
+        let commit_early = coord.on_hud_action(HudAction::Commit, 2_050_000_000);
+        assert!(commit_early.contains(&DesktopCommand::CommitDictation { session_id: 2 }));
+        assert_eq!(coord.hud_state(), HudState::Processing);
+
+        let _ = coord.on_worker_event(
+            WorkerEvent::MicrophoneActive { session_id: 2 },
+            2_100_000_000,
+        );
+        assert_eq!(coord.hud_state(), HudState::Processing);
+        assert_eq!(
+            coord.feed_model().delivery_line(),
+            "Transcribing locally on Apple Silicon…"
+        );
+
+        let upgrade_while_processing = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 2_150_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::SECONDARY_FN.union(owo_macos::ModifierFlags::COMMAND),
+        });
+        assert!(upgrade_while_processing.is_empty());
+        assert_eq!(coord.hud_state(), HudState::Processing);
+        assert!(
+            coord
+                .on_hud_action(HudAction::Commit, 2_200_000_000)
+                .is_empty()
+        );
         Ok(())
     }
 
