@@ -2268,7 +2268,7 @@ mod tests {
             ("owo_speak_feedback_purge", json!({})),
             (
                 "owo_speak_security_config_set",
-                json!({ "mux_control_socket_enabled": true }),
+                json!({ "mux_control_socket_enabled": false }),
             ),
         ] {
             let (err, resp) = call_tool_json(&server, &mut fx.env, tool, args.clone())?;
@@ -2289,7 +2289,7 @@ mod tests {
         }
 
         assert_eq!(fb_store.list_traces()?.len(), 1);
-        assert!(!load_speak_config(&fx.env.paths.config_path)?.mux_control_socket_enabled);
+        assert!(load_speak_config(&fx.env.paths.config_path)?.mux_control_socket_enabled);
 
         let (err, listed) = call_tool_json(
             &server,
@@ -2316,13 +2316,13 @@ mod tests {
             &mut fx.env,
             "owo_speak_security_config_set",
             json!({
-                "mux_control_socket_enabled": true,
+                "mux_control_socket_enabled": false,
                 "approval_token": active_grant
             }),
         )?;
         assert!(!err);
-        assert_eq!(sec_ok["security"]["mux_control_socket_enabled"], true);
-        assert!(load_speak_config(&fx.env.paths.config_path)?.mux_control_socket_enabled);
+        assert_eq!(sec_ok["security"]["mux_control_socket_enabled"], false);
+        assert!(!load_speak_config(&fx.env.paths.config_path)?.mux_control_socket_enabled);
 
         let (err, purged) = call_tool_json(
             &server,

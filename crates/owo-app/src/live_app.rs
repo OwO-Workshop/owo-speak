@@ -14,7 +14,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -70,19 +70,25 @@ use owo_macos::{
     RepoContext, RepoSymbol, ScreenGeometry, SharedMeterBuffer, SystemSettingsPane,
     TccPermissionsState, TextInjector, ThemePaths, ThemeWatcher, ThreadSleeper, TransientMarkers,
     TriggerKey, accessibility_status, active_screen_geometry, check_fn_conflict,
-    configure_accessory_activation_policy, is_terminal_bundle, open_system_settings_pane,
-    request_accessibility_trust_prompt,
+    configure_accessory_activation_policy, is_terminal_bundle, microphone_authorization_status,
+    open_system_settings_pane, request_accessibility_trust_prompt,
+    request_microphone_access_prompt,
 };
 use owo_meeting::{
     CoreAudioProcessTap, MeetingConfig, MeetingError, MeetingEvent, MeetingResult, MeetingSession,
     MicAudioSource, TapMode,
 };
 use owo_store::{
-    ControlEvent, ControlLiveState, ControlPipeMessage, DICTIONARY_ENCRYPTED_FILENAME,
+    ControlErrorBody, ControlEvent, ControlLiveState, ControlPipeMessage, ControlPipeRpcRequest,
+    ControlResponse, DICTIONARY_ENCRYPTED_FILENAME, DictationActionResponse,
     FEEDBACK_AUDIO_SAMPLE_RATE_HZ, FEEDBACK_SCHEMA_VERSION, FeedbackSecurityContext, FeedbackStore,
-    FeedbackTrace, InjectionOutcomeKind, MAX_FEEDBACK_AUDIO_SAMPLES, PostPasteEditRecord,
+    FeedbackTrace, InjectionOutcomeKind, MAX_CONTROL_REQUEST_BYTES, MAX_FEEDBACK_AUDIO_SAMPLES,
+    MeetingActionResponse, PermissionOpenSettingsResponse, PermissionRequestAction,
+    PermissionRequestResponse, PermissionsStatusResponse, PostPasteEditRecord,
     PostPasteOutcomeKind, ProgressiveClauseTrace, SNIPPETS_ENCRYPTED_FILENAME, SaveTraceOutcome,
-    StageLatenciesMs, TranscriptStore, VocabLoadMode, load_dictionary,
+    ServicePermissionKind, ServiceRpcRequest, ServiceRpcResponse, ServiceSettingsPane,
+    StageLatenciesMs, TranscriptCopyResponse, TranscriptFlagResponse, TranscriptStore,
+    VocabLoadMode, load_dictionary,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -4522,14 +4528,398 @@ fn app_profile_label(profile: AppProfile) -> &'static str {
     }
 }
 
+/// Injectable TCC permission backend so Service RPC permission tools can be tested headlessly.
+trait PermissionBackend {
+    fn microphone_status(&self) -> MicrophoneTccStatus;
+    fn request_microphone(&self) -> MicrophoneTccStatus;
+    fn accessibility_status(&self) -> AccessibilityStatus;
+    fn request_accessibility(&self) -> AccessibilityStatus;
+    fn open_system_settings(&self, pane: SystemSettingsPane) -> Result<(), String>;
+}
+
+/// Real macOS TCC backend running in-process inside `OwO Speak.app` (`owo-ui`).
+struct RealPermissionBackend;
+
+impl PermissionBackend for RealPermissionBackend {
+    fn microphone_status(&self) -> MicrophoneTccStatus {
+        microphone_authorization_status()
+    }
+
+    fn request_microphone(&self) -> MicrophoneTccStatus {
+        request_microphone_access_prompt()
+    }
+
+    fn accessibility_status(&self) -> AccessibilityStatus {
+        accessibility_status()
+    }
+
+    fn request_accessibility(&self) -> AccessibilityStatus {
+        request_accessibility_trust_prompt()
+    }
+
+    fn open_system_settings(&self, pane: SystemSettingsPane) -> Result<(), String> {
+        open_system_settings_pane(pane).map_err(|err| err.to_string())
+    }
+}
+
+fn dictation_state_slug(state: DictationDisplayState) -> String {
+    match state {
+        DictationDisplayState::Idle => "idle",
+        DictationDisplayState::Listening => "listening",
+        DictationDisplayState::Transcribing => "transcribing",
+        DictationDisplayState::CommandMode => "command_mode",
+    }
+    .to_owned()
+}
+
+fn microphone_status_slug(status: MicrophoneTccStatus) -> String {
+    match status {
+        MicrophoneTccStatus::NotDetermined => "not_determined",
+        MicrophoneTccStatus::Granted => "granted",
+        MicrophoneTccStatus::Denied => "denied",
+    }
+    .to_owned()
+}
+
+fn accessibility_status_slug(status: AccessibilityStatus) -> String {
+    match status {
+        AccessibilityStatus::Trusted => "trusted",
+        AccessibilityStatus::NotTrusted => "not_trusted",
+        AccessibilityStatus::TapUnavailable => "tap_unavailable",
+    }
+    .to_owned()
+}
+
+fn audio_capture_status_slug(status: AudioCaptureTccStatus) -> String {
+    match status {
+        AudioCaptureTccStatus::UnverifiedUntilCapture => "unverified_until_capture",
+        AudioCaptureTccStatus::ActiveAudioDetected => "active_audio_detected",
+        AudioCaptureTccStatus::SilentZeroDetected => "silent_zero_detected",
+    }
+    .to_owned()
+}
+
+fn to_system_settings_pane(pane: ServiceSettingsPane) -> SystemSettingsPane {
+    match pane {
+        ServiceSettingsPane::Microphone => SystemSettingsPane::Microphone,
+        ServiceSettingsPane::Accessibility => SystemSettingsPane::Accessibility,
+        ServiceSettingsPane::AudioCapture => SystemSettingsPane::AudioCapture,
+        ServiceSettingsPane::Keyboard => SystemSettingsPane::Keyboard,
+    }
+}
+
+fn rpc_ok(data: ServiceRpcResponse) -> ControlResponse<ServiceRpcResponse> {
+    ControlResponse::Ok { ok: true, data }
+}
+
+fn rpc_err(code: &str, message: impl Into<String>) -> ControlResponse<ServiceRpcResponse> {
+    ControlResponse::Err {
+        ok: false,
+        error: ControlErrorBody {
+            code: code.to_owned(),
+            message: message.into(),
+        },
+    }
+}
+
+/// Preserves `TapUnavailable` when `AXIsProcessTrusted()` is true but the tap died.
+fn resolve_ax_status(
+    coordinator: &LiveDesktopCoordinator,
+    perms: &dyn PermissionBackend,
+) -> AccessibilityStatus {
+    let live_ax = perms.accessibility_status();
+    if live_ax == AccessibilityStatus::Trusted
+        && coordinator.menu_state.permissions.accessibility == AccessibilityStatus::TapUnavailable
+    {
+        AccessibilityStatus::TapUnavailable
+    } else {
+        live_ax
+    }
+}
+
+/// Opens `pane` as the `permissions.request` fallback when macOS cannot re-raise the TCC prompt.
+fn open_settings_fallback(
+    perms: &dyn PermissionBackend,
+    permission: ServicePermissionKind,
+    pane: SystemSettingsPane,
+    label: &str,
+    status: String,
+    sync_ui: bool,
+) -> (ControlResponse<ServiceRpcResponse>, Vec<DesktopCommand>) {
+    match perms.open_system_settings(pane) {
+        Ok(()) => (
+            rpc_ok(ServiceRpcResponse::PermissionRequest(
+                PermissionRequestResponse {
+                    permission,
+                    action: PermissionRequestAction::OpenedSettings,
+                    status,
+                },
+            )),
+            if sync_ui {
+                vec![DesktopCommand::SyncUi]
+            } else {
+                Vec::new()
+            },
+        ),
+        Err(err) => (
+            rpc_err(
+                "platform_error",
+                format!("failed to open {label} System Settings: {err}"),
+            ),
+            Vec::new(),
+        ),
+    }
+}
+
+/// Executes one Service RPC action in-process against `coordinator` and `perms`.
+fn handle_service_rpc_request(
+    coordinator: &mut LiveDesktopCoordinator,
+    request: ServiceRpcRequest,
+    now_ns: u64,
+    perms: &dyn PermissionBackend,
+) -> (ControlResponse<ServiceRpcResponse>, Vec<DesktopCommand>) {
+    match request {
+        ServiceRpcRequest::DictationStart => {
+            let cmds = coordinator.on_menu_action(MenuBarAction::StartDictation, now_ns);
+            let dictation = coordinator.menu_state().dictation;
+            (
+                rpc_ok(ServiceRpcResponse::Dictation(DictationActionResponse {
+                    active: dictation.is_active(),
+                    state: dictation_state_slug(dictation),
+                })),
+                cmds,
+            )
+        }
+        ServiceRpcRequest::DictationStop => {
+            let cmds = coordinator.on_menu_action(MenuBarAction::StopDictation, now_ns);
+            let dictation = coordinator.menu_state().dictation;
+            (
+                rpc_ok(ServiceRpcResponse::Dictation(DictationActionResponse {
+                    active: dictation.is_active(),
+                    state: dictation_state_slug(dictation),
+                })),
+                cmds,
+            )
+        }
+        ServiceRpcRequest::MeetingStart => {
+            let cmds = coordinator.on_menu_action(MenuBarAction::StartMeeting, now_ns);
+            let meeting = coordinator.menu_state().meeting;
+            (
+                rpc_ok(ServiceRpcResponse::Meeting(MeetingActionResponse {
+                    active: meeting.active,
+                    elapsed_secs: meeting.elapsed_secs,
+                })),
+                cmds,
+            )
+        }
+        ServiceRpcRequest::MeetingStop => {
+            let cmds = coordinator.on_menu_action(MenuBarAction::StopMeeting, now_ns);
+            let meeting = coordinator.menu_state().meeting;
+            (
+                rpc_ok(ServiceRpcResponse::Meeting(MeetingActionResponse {
+                    active: meeting.active,
+                    elapsed_secs: meeting.elapsed_secs,
+                })),
+                cmds,
+            )
+        }
+        ServiceRpcRequest::TranscriptCopyLast => {
+            if !coordinator.menu_state().has_last_transcript
+                && coordinator.feed.latest_text().is_none()
+            {
+                return (
+                    rpc_err("not_found", "no transcript available to copy"),
+                    Vec::new(),
+                );
+            }
+            let record_id = coordinator.last_transcript_id().map(ToOwned::to_owned);
+            let cmds = coordinator.on_menu_action(MenuBarAction::CopyLastTranscript, now_ns);
+            (
+                rpc_ok(ServiceRpcResponse::TranscriptCopy(TranscriptCopyResponse {
+                    copied: true,
+                    record_id,
+                })),
+                cmds,
+            )
+        }
+        ServiceRpcRequest::TranscriptFlagLast => {
+            if !coordinator.menu_state().feedback_enabled {
+                return (
+                    rpc_err("disabled", "feedback vault is disabled in speak.toml"),
+                    Vec::new(),
+                );
+            }
+            if !coordinator.menu_state().has_last_transcript {
+                return (
+                    rpc_err("not_found", "no dictation available to flag"),
+                    Vec::new(),
+                );
+            }
+            let trace_id = coordinator.last_transcript_id().map(ToOwned::to_owned);
+            let cmds = coordinator.on_menu_action(MenuBarAction::FlagLastDictation, now_ns);
+            (
+                rpc_ok(ServiceRpcResponse::TranscriptFlag(TranscriptFlagResponse {
+                    flagged: true,
+                    trace_id,
+                })),
+                cmds,
+            )
+        }
+        ServiceRpcRequest::PermissionsStatus => {
+            let mic = perms.microphone_status();
+            let ax = resolve_ax_status(coordinator, perms);
+            coordinator.menu_state.permissions.microphone = mic;
+            coordinator.menu_state.permissions.accessibility = ax;
+            let audio_capture = coordinator.menu_state.permissions.audio_capture;
+            (
+                rpc_ok(ServiceRpcResponse::PermissionsStatus(
+                    PermissionsStatusResponse {
+                        microphone: microphone_status_slug(mic),
+                        accessibility: accessibility_status_slug(ax),
+                        audio_capture: audio_capture_status_slug(audio_capture),
+                    },
+                )),
+                vec![DesktopCommand::SyncUi],
+            )
+        }
+        ServiceRpcRequest::PermissionsRequest { permission } => match permission {
+            ServicePermissionKind::Microphone => {
+                let current = perms.microphone_status();
+                coordinator.menu_state.permissions.microphone = current;
+                match current {
+                    MicrophoneTccStatus::Granted => (
+                        rpc_ok(ServiceRpcResponse::PermissionRequest(
+                            PermissionRequestResponse {
+                                permission,
+                                action: PermissionRequestAction::AlreadyGranted,
+                                status: microphone_status_slug(current),
+                            },
+                        )),
+                        vec![DesktopCommand::SyncUi],
+                    ),
+                    MicrophoneTccStatus::NotDetermined => {
+                        let after = perms.request_microphone();
+                        coordinator.menu_state.permissions.microphone = after;
+                        (
+                            rpc_ok(ServiceRpcResponse::PermissionRequest(
+                                PermissionRequestResponse {
+                                    permission,
+                                    action: PermissionRequestAction::Prompted,
+                                    status: microphone_status_slug(after),
+                                },
+                            )),
+                            vec![DesktopCommand::SyncUi],
+                        )
+                    }
+                    MicrophoneTccStatus::Denied => open_settings_fallback(
+                        perms,
+                        permission,
+                        SystemSettingsPane::Microphone,
+                        "Microphone",
+                        microphone_status_slug(current),
+                        true,
+                    ),
+                }
+            }
+            ServicePermissionKind::Accessibility => {
+                let current = resolve_ax_status(coordinator, perms);
+                coordinator.menu_state.permissions.accessibility = current;
+                match current {
+                    AccessibilityStatus::Trusted => (
+                        rpc_ok(ServiceRpcResponse::PermissionRequest(
+                            PermissionRequestResponse {
+                                permission,
+                                action: PermissionRequestAction::AlreadyGranted,
+                                status: accessibility_status_slug(current),
+                            },
+                        )),
+                        vec![DesktopCommand::SyncUi],
+                    ),
+                    AccessibilityStatus::NotTrusted => {
+                        let after = perms.request_accessibility();
+                        coordinator.menu_state.permissions.accessibility = after;
+                        (
+                            rpc_ok(ServiceRpcResponse::PermissionRequest(
+                                PermissionRequestResponse {
+                                    permission,
+                                    action: PermissionRequestAction::Prompted,
+                                    status: accessibility_status_slug(after),
+                                },
+                            )),
+                            vec![DesktopCommand::SyncUi],
+                        )
+                    }
+                    AccessibilityStatus::TapUnavailable => open_settings_fallback(
+                        perms,
+                        permission,
+                        SystemSettingsPane::Accessibility,
+                        "Accessibility",
+                        accessibility_status_slug(current),
+                        true,
+                    ),
+                }
+            }
+            ServicePermissionKind::AudioCapture => {
+                let current = coordinator.menu_state.permissions.audio_capture;
+                if current == AudioCaptureTccStatus::ActiveAudioDetected {
+                    (
+                        rpc_ok(ServiceRpcResponse::PermissionRequest(
+                            PermissionRequestResponse {
+                                permission,
+                                action: PermissionRequestAction::AlreadyGranted,
+                                status: audio_capture_status_slug(current),
+                            },
+                        )),
+                        Vec::new(),
+                    )
+                } else {
+                    open_settings_fallback(
+                        perms,
+                        permission,
+                        SystemSettingsPane::AudioCapture,
+                        "System Audio",
+                        audio_capture_status_slug(current),
+                        false,
+                    )
+                }
+            }
+        },
+        ServiceRpcRequest::PermissionsOpenSettings { permission } => {
+            let pane = to_system_settings_pane(permission);
+            match perms.open_system_settings(pane) {
+                Ok(()) => (
+                    rpc_ok(ServiceRpcResponse::PermissionOpenSettings(
+                        PermissionOpenSettingsResponse {
+                            permission,
+                            opened: true,
+                        },
+                    )),
+                    Vec::new(),
+                ),
+                Err(err) => (
+                    rpc_err(
+                        "platform_error",
+                        format!("failed to open System Settings pane: {err}"),
+                    ),
+                    Vec::new(),
+                ),
+            }
+        }
+    }
+}
+
 /// Manages the isolated sibling `owo-speak control-socket serve` helper process so `owo-ui`
 /// itself retains zero `_socket`/`_connect` symbols (`audit-zero-net.sh`) while serving the
-/// opt-in `0600` `control.sock` v2 whenever enabled in `~/.config/owo/speak.toml`.
+/// `0600` `control.sock` Service RPC & query socket whenever enabled in `~/.config/owo/speak.toml`.
 struct ControlSocketHelper {
     /// The running helper process; `None` when not started.
     child: Option<Child>,
     /// Last state sent, to skip duplicate updates.
     last_sent_state: Option<ControlLiveState>,
+    /// Incoming Service RPC requests read from helper stdout.
+    rpc_rx: Option<mpsc::Receiver<ControlPipeRpcRequest>>,
+    /// Background thread reading JSONL RPC requests from helper stdout.
+    stdout_reader: Option<JoinHandle<()>>,
 }
 
 impl ControlSocketHelper {
@@ -4538,6 +4928,8 @@ impl ControlSocketHelper {
         Self {
             child: None,
             last_sent_state: None,
+            rpc_rx: None,
+            stdout_reader: None,
         }
     }
 
@@ -4554,11 +4946,62 @@ impl ControlSocketHelper {
         match Command::new(&helper_bin)
             .args(["control-socket", "serve"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(child) => {
+            Ok(mut child) => {
+                if let Some(stdout) = child.stdout.take() {
+                    let (tx, rx) = mpsc::sync_channel::<ControlPipeRpcRequest>(32);
+                    match thread::Builder::new()
+                        .name("owo-ctrl-rpc-in".to_owned())
+                        .spawn(move || {
+                            let mut reader = BufReader::new(stdout);
+                            let mut buf = Vec::new();
+                            let max_line = MAX_CONTROL_REQUEST_BYTES.saturating_add(2);
+                            loop {
+                                buf.clear();
+                                match reader.by_ref().take(max_line as u64).read_until(b'\n', &mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {
+                                        if buf.len() <= MAX_CONTROL_REQUEST_BYTES
+                                            && let Ok(text) = std::str::from_utf8(&buf)
+                                        {
+                                            let trimmed = text.trim();
+                                            if !trimmed.is_empty() {
+                                                match serde_json::from_str::<ControlPipeRpcRequest>(trimmed) {
+                                                    Ok(req) => {
+                                                        if tx.try_send(req).is_err() {
+                                                            eprintln!("owo-ui: dropped incoming control.sock RPC request (queue full or closed)");
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        eprintln!("owo-ui: malformed control.sock RPC pipe line dropped: {err}");
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            while buf.last() != Some(&b'\n') {
+                                                buf.clear();
+                                                match reader.by_ref().take(4096).read_until(b'\n', &mut buf) {
+                                                    Ok(0) | Err(_) => break,
+                                                    Ok(_) => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }) {
+                        Ok(handle) => {
+                            self.rpc_rx = Some(rx);
+                            self.stdout_reader = Some(handle);
+                        }
+                        Err(err) => {
+                            eprintln!("owo-ui: failed to spawn control.sock RPC reader thread: {err}");
+                        }
+                    }
+                }
                 self.child = Some(child);
                 self.last_sent_state = None;
             }
@@ -4569,6 +5012,22 @@ impl ControlSocketHelper {
                 );
             }
         }
+    }
+
+    /// Drains any pending Service RPC requests received from `owo-speak control-socket serve`.
+    fn drain_rpc_requests(&mut self) -> Vec<ControlPipeRpcRequest> {
+        let mut out = Vec::new();
+        if let Some(rx) = self.rpc_rx.as_ref() {
+            while let Ok(req) = rx.try_recv() {
+                out.push(req);
+            }
+        }
+        out
+    }
+
+    /// Sends a Service RPC response back to `owo-speak control-socket serve` over stdin.
+    fn send_rpc_response(&mut self, id: u64, response: ControlResponse<ServiceRpcResponse>) {
+        let _ = self.send_pipe_message(&ControlPipeMessage::RpcResponse { id, response });
     }
 
     /// Sends `state` to the helper unless it equals the last one sent.
@@ -4609,24 +5068,33 @@ impl ControlSocketHelper {
     /// Stops the helper: closes its stdin so it exits, waits up to 500 ms, then kills it.
     fn stop(&mut self) {
         self.last_sent_state = None;
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
-        // Closing stdin is the EOF `owo-speak control-socket serve` waits for to drop its
-        // `ControlSocketHandle`, which unlinks `control.sock`.
-        drop(child.stdin.take());
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
+        self.rpc_rx = None;
+        if let Some(mut child) = self.child.take() {
+            // Closing stdin is the EOF `owo-speak control-socket serve` waits for to drop its
+            // `ControlSocketHandle`, which unlinks `control.sock`.
+            drop(child.stdin.take());
+            let mut exited = false;
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-            thread::sleep(Duration::from_millis(10));
+            if !exited {
+                if let Err(err) = child.kill() {
+                    eprintln!("owo-ui: killing the control.sock helper failed: {err}");
+                }
+                if let Err(err) = child.wait() {
+                    eprintln!("owo-ui: reaping the control.sock helper failed: {err}");
+                }
+            }
         }
-        if let Err(err) = child.kill() {
-            eprintln!("owo-ui: killing the control.sock helper failed: {err}");
-        }
-        if let Err(err) = child.wait() {
-            eprintln!("owo-ui: reaping the control.sock helper failed: {err}");
+        if let Some(handle) = self.stdout_reader.take()
+            && handle.join().is_err()
+        {
+            eprintln!("owo-ui: control.sock RPC reader thread panicked");
         }
     }
 }
@@ -4803,6 +5271,18 @@ define_class!(
             }
             while let Ok(menu_action) = state.menu_rx.try_recv() {
                 commands.extend(state.coordinator.on_menu_action(menu_action, now_ns));
+            }
+            for rpc_req in state.control_socket_helper.drain_rpc_requests() {
+                let (response, rpc_cmds) = handle_service_rpc_request(
+                    &mut state.coordinator,
+                    rpc_req.request,
+                    now_ns,
+                    &RealPermissionBackend,
+                );
+                commands.extend(rpc_cmds);
+                state
+                    .control_socket_helper
+                    .send_rpc_response(rpc_req.id, response);
             }
             while let Some(worker_ev) = state.worker.try_recv_event() {
                 match &worker_ev {
@@ -6242,6 +6722,353 @@ mod tests {
         )?;
         assert!(stop_called);
         assert_eq!(ticks, 2, "tail grace must abort as soon as Esc cancels");
+        Ok(())
+    }
+
+    struct MockPermissionBackend {
+        mic_status: std::cell::Cell<MicrophoneTccStatus>,
+        ax_status: std::cell::Cell<AccessibilityStatus>,
+        mic_prompts: std::cell::Cell<usize>,
+        ax_prompts: std::cell::Cell<usize>,
+        opened_panes: RefCell<Vec<SystemSettingsPane>>,
+        open_error: Option<String>,
+    }
+
+    impl MockPermissionBackend {
+        fn new(mic: MicrophoneTccStatus, ax: AccessibilityStatus) -> Self {
+            Self {
+                mic_status: std::cell::Cell::new(mic),
+                ax_status: std::cell::Cell::new(ax),
+                mic_prompts: std::cell::Cell::new(0),
+                ax_prompts: std::cell::Cell::new(0),
+                opened_panes: RefCell::new(Vec::new()),
+                open_error: None,
+            }
+        }
+    }
+
+    impl PermissionBackend for MockPermissionBackend {
+        fn microphone_status(&self) -> MicrophoneTccStatus {
+            self.mic_status.get()
+        }
+
+        fn request_microphone(&self) -> MicrophoneTccStatus {
+            self.mic_prompts.set(self.mic_prompts.get() + 1);
+            self.mic_status.get()
+        }
+
+        fn accessibility_status(&self) -> AccessibilityStatus {
+            self.ax_status.get()
+        }
+
+        fn request_accessibility(&self) -> AccessibilityStatus {
+            self.ax_prompts.set(self.ax_prompts.get() + 1);
+            self.ax_status.get()
+        }
+
+        fn open_system_settings(&self, pane: SystemSettingsPane) -> Result<(), String> {
+            if let Some(err) = &self.open_error {
+                return Err(err.clone());
+            }
+            self.opened_panes.borrow_mut().push(pane);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn service_rpc_dispatch_covers_dictation_meeting_transcript_and_permissions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut coord = LiveDesktopCoordinator::new(
+            &UiHostConfig::default(),
+            MenuBarPaths::from_home(Path::new("/nonexistent/home")),
+            false,
+            AccessibilityStatus::NotTrusted,
+        )?;
+        let perms = MockPermissionBackend::new(
+            MicrophoneTccStatus::NotDetermined,
+            AccessibilityStatus::NotTrusted,
+        );
+
+        let (resp, cmds) =
+            handle_service_rpc_request(&mut coord, ServiceRpcRequest::DictationStart, 100, &perms);
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::Dictation(DictationActionResponse { active: true, .. })
+            }
+        ));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, DesktopCommand::StartDictation { .. }))
+        );
+
+        let (resp, cmds) =
+            handle_service_rpc_request(&mut coord, ServiceRpcRequest::DictationStop, 200, &perms);
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::Dictation(DictationActionResponse { .. })
+            }
+        ));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, DesktopCommand::CommitDictation { .. }))
+        );
+
+        let (resp, cmds) =
+            handle_service_rpc_request(&mut coord, ServiceRpcRequest::MeetingStart, 300, &perms);
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::Meeting(MeetingActionResponse { active: true, .. })
+            }
+        ));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, DesktopCommand::StartMeeting))
+        );
+
+        let (resp, cmds) =
+            handle_service_rpc_request(&mut coord, ServiceRpcRequest::MeetingStop, 400, &perms);
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::Meeting(MeetingActionResponse { active: false, .. })
+            }
+        ));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, DesktopCommand::StopMeeting))
+        );
+
+        let (resp, cmds) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::TranscriptCopyLast,
+            500,
+            &perms,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Err { ok: false, ref error } if error.code == "not_found"
+        ));
+        assert!(cmds.is_empty());
+
+        let (resp, _) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::TranscriptFlagLast,
+            500,
+            &perms,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Err { ok: false, ref error } if error.code == "disabled"
+        ));
+
+        coord.set_feedback_enabled(true);
+        let _ = coord.on_worker_event(
+            WorkerEvent::DictationCommitted {
+                session_id: 1,
+                clean_text: "hello world".to_owned(),
+                record_id: Some("dict-42".to_owned()),
+                delivery: "Pasted".to_owned(),
+            },
+            600,
+        );
+        let (resp, cmds) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::TranscriptCopyLast,
+            650,
+            &perms,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::TranscriptCopy(TranscriptCopyResponse {
+                    copied: true,
+                    record_id: Some(ref id),
+                })
+            } if id == "dict-42"
+        ));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, DesktopCommand::CopyTextNow(_)))
+        );
+
+        let (resp, cmds) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::TranscriptFlagLast,
+            660,
+            &perms,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::TranscriptFlag(TranscriptFlagResponse {
+                    flagged: true,
+                    trace_id: Some(ref id),
+                })
+            } if id == "dict-42"
+        ));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, DesktopCommand::FlagLastDictation))
+        );
+
+        let (resp, _) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::PermissionsStatus,
+            700,
+            &perms,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::PermissionsStatus(PermissionsStatusResponse {
+                    ref microphone,
+                    ref accessibility,
+                    ref audio_capture,
+                })
+            } if microphone == "not_determined"
+                && accessibility == "not_trusted"
+                && audio_capture == "unverified_until_capture"
+        ));
+
+        let (resp, _) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::PermissionsRequest {
+                permission: ServicePermissionKind::Microphone,
+            },
+            710,
+            &perms,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::PermissionRequest(PermissionRequestResponse {
+                    permission: ServicePermissionKind::Microphone,
+                    action: PermissionRequestAction::Prompted,
+                    ..
+                })
+            }
+        ));
+        assert_eq!(perms.mic_prompts.get(), 1);
+
+        perms.mic_status.set(MicrophoneTccStatus::Denied);
+        let (resp, _) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::PermissionsRequest {
+                permission: ServicePermissionKind::Microphone,
+            },
+            720,
+            &perms,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::PermissionRequest(PermissionRequestResponse {
+                    permission: ServicePermissionKind::Microphone,
+                    action: PermissionRequestAction::OpenedSettings,
+                    ..
+                })
+            }
+        ));
+        assert_eq!(
+            perms.opened_panes.borrow().as_slice(),
+            &[SystemSettingsPane::Microphone]
+        );
+
+        let (resp, _) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::PermissionsRequest {
+                permission: ServicePermissionKind::Accessibility,
+            },
+            730,
+            &perms,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::PermissionRequest(PermissionRequestResponse {
+                    permission: ServicePermissionKind::Accessibility,
+                    action: PermissionRequestAction::Prompted,
+                    ..
+                })
+            }
+        ));
+        assert_eq!(perms.ax_prompts.get(), 1);
+
+        let (resp, _) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::PermissionsRequest {
+                permission: ServicePermissionKind::AudioCapture,
+            },
+            740,
+            &perms,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::PermissionRequest(PermissionRequestResponse {
+                    permission: ServicePermissionKind::AudioCapture,
+                    action: PermissionRequestAction::OpenedSettings,
+                    ..
+                })
+            }
+        ));
+
+        let (resp, _) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::PermissionsOpenSettings {
+                permission: ServiceSettingsPane::Keyboard,
+            },
+            750,
+            &perms,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::PermissionOpenSettings(PermissionOpenSettingsResponse {
+                    permission: ServiceSettingsPane::Keyboard,
+                    opened: true,
+                })
+            }
+        ));
+        assert_eq!(
+            perms.opened_panes.borrow().as_slice(),
+            &[
+                SystemSettingsPane::Microphone,
+                SystemSettingsPane::AudioCapture,
+                SystemSettingsPane::Keyboard,
+            ]
+        );
+
+        let mut failing_perms =
+            MockPermissionBackend::new(MicrophoneTccStatus::Denied, AccessibilityStatus::Trusted);
+        failing_perms.open_error = Some("NSWorkspace rejected URL".to_owned());
+        let (resp, _) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::PermissionsOpenSettings {
+                permission: ServiceSettingsPane::Microphone,
+            },
+            760,
+            &failing_perms,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Err { ok: false, ref error } if error.code == "platform_error"
+        ));
         Ok(())
     }
 }
