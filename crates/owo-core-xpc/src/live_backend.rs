@@ -7,9 +7,10 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 use owo_core::CleanupProvider;
+use owo_llm::deterministic::clean_transcript_pre_llm_with_candidates;
 use owo_llm::{
     CleanupBackend, CleanupRequest, CleanupResponse, DeterministicCleanupBackend, LlmResult,
-    PrefixHandle, RamState, clean_transcript_deterministic_with_candidates,
+    PrefixHandle, RamState,
 };
 use owo_qwen3_metal::{
     MetalRuntime, Qwen3BpeTokenizer, Qwen3Config, Qwen3MetalConfig, Qwen3MetalEngine,
@@ -115,9 +116,9 @@ pub struct LiveCleanupResolution {
     pub fallback_reason: Option<String>,
 }
 
-/// Runs the deterministic filler/self-repair/ITN pass on the dictated transcript before Qwen3
-/// sees it, so the model only polishes punctuation and formatting. Command Mode, a transcript
-/// the pass empties, and a turn without a `<TRANSCRIPT_*>` block pass through unchanged.
+/// Runs the deterministic filler/ITN pass (skipping naive self-repairs so Qwen3 resolves repairs
+/// with full semantic context) on the dictated transcript before Qwen3 sees it. Command Mode, a
+/// transcript the pass empties, and a turn without a `<TRANSCRIPT_*>` block pass through unchanged.
 fn deterministic_first(request: &CleanupRequest) -> CleanupRequest {
     let turn = request.user_turn();
     let raw = request.raw_asr_transcript();
@@ -127,7 +128,7 @@ fn deterministic_first(request: &CleanupRequest) -> CleanupRequest {
             .rfind(raw)
             .map(|start| start..start + raw.len())
     });
-    let pre = clean_transcript_deterministic_with_candidates(raw, request.phonetic_candidates());
+    let pre = clean_transcript_pre_llm_with_candidates(raw, request.phonetic_candidates());
     match span {
         Some(span)
             if !raw.is_empty() && !pre.trim().is_empty() && !turn.contains("<INSTRUCTION_") =>
@@ -483,7 +484,7 @@ mod tests {
         let turn =
             "STYLE: um a\nRECENT_STYLE: um a -> A\n<TRANSCRIPT_a1a1>\num a\n</TRANSCRIPT_a1a1>";
         let pre = deterministic_first(&CleanupRequest::new(turn, raw));
-        let expected = clean_transcript_deterministic_with_candidates(raw, &[]);
+        let expected = clean_transcript_pre_llm_with_candidates(raw, &[]);
         assert_eq!(
             pre.user_turn(),
             format!(
@@ -503,10 +504,18 @@ mod tests {
         let raw = "so um ship the uh fix today";
         let turn = format!("STYLE: x\n<TRANSCRIPT_ab12>\n{raw}\n</TRANSCRIPT_ab12>");
         let pre = deterministic_first(&CleanupRequest::new(turn.clone(), raw).with_max_tokens(40));
-        let expected = clean_transcript_deterministic_with_candidates(raw, &[]);
+        let expected = clean_transcript_pre_llm_with_candidates(raw, &[]);
         assert_eq!(pre.raw_asr_transcript(), expected.as_str());
         assert_eq!(pre.user_turn(), turn.replace(raw, &expected));
         assert_eq!(pre.max_tokens(), Some(40));
+
+        let repair_raw = "mm-hmm let's meet tuesday no wait wednesday";
+        let repair_turn = format!("STYLE: x\n<TRANSCRIPT_ef56>\n{repair_raw}\n</TRANSCRIPT_ef56>");
+        let repair_pre = deterministic_first(&CleanupRequest::new(repair_turn, repair_raw));
+        assert_eq!(
+            repair_pre.raw_asr_transcript(),
+            "Let's meet tuesday no wait wednesday."
+        );
 
         let command = "<SELECTED_TEXT_cd34>\nso um ship it\n</SELECTED_TEXT_cd34>\n<INSTRUCTION_ab12>\nmake it formal\n</INSTRUCTION_ab12>";
         let passed = deterministic_first(&CleanupRequest::new(command, "so um ship it"));

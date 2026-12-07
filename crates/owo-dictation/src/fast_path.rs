@@ -1,10 +1,13 @@
 //! Deterministic `<1 ms` clean-utterance fast-path classifier.
 
+use crate::itn::is_spoken_number_word;
 use crate::phonetic_rag::PhoneticRetrieval;
 use crate::profiles::AppProfile;
 
 /// Unambiguous filled-pause tokens that always require cleanup.
-const HARD_FILLERS: &[&str] = &["um", "uh", "er", "erm", "ah", "hmm", "uhh", "umm"];
+const HARD_FILLERS: &[&str] = &[
+    "um", "uh", "er", "erm", "ah", "hmm", "uhh", "umm", "mhm", "mm", "uhhuh",
+];
 
 /// Multi-word discourse fillers that require cleanup.
 const MULTIWORD_FILLERS: &[&str] = &["you know", "i mean"];
@@ -246,10 +249,12 @@ fn extract_lowercase_words(text: &str) -> Vec<String> {
 }
 
 fn has_filler(words: &[String], joined: &str) -> bool {
-    if words
-        .iter()
-        .any(|w| HARD_FILLERS.contains(&w.as_str()) || SOFT_DISCOURSE_FILLERS.contains(&w.as_str()))
-    {
+    if words.iter().enumerate().any(|(idx, w)| {
+        if w == "mm" && idx > 0 && is_spoken_number_word(&words[idx - 1]) {
+            return false;
+        }
+        HARD_FILLERS.contains(&w.as_str()) || SOFT_DISCOURSE_FILLERS.contains(&w.as_str())
+    }) {
         return true;
     }
     if contains_any_phrase(joined, MULTIWORD_FILLERS) {

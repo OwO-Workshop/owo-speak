@@ -18,7 +18,9 @@ use crate::backend::{
 use crate::error::{LlmError, LlmResult};
 
 /// Hard spoken filled-pause tokens removed unconditionally.
-const HARD_FILLERS: &[&str] = &["um", "uh", "er", "ah", "erm", "hmm", "uhh", "umm"];
+const HARD_FILLERS: &[&str] = &[
+    "um", "uh", "er", "ah", "erm", "hmm", "uhh", "umm", "mm-hmm", "mhm", "mm", "uh-huh", "uhhuh",
+];
 
 /// Soft single-word discourse fillers stripped when used as filler prose.
 const SOFT_DISCOURSE_FILLERS: &[&str] = &["basically", "honestly", "literally"];
@@ -558,6 +560,25 @@ pub fn clean_transcript_deterministic_with_candidates(
     raw: &str,
     phonetic_candidates: &[RetrievedCandidate],
 ) -> Zeroizing<String> {
+    clean_transcript_with_options(raw, phonetic_candidates, true)
+}
+
+/// Same as [`clean_transcript_deterministic_with_candidates`], but skips naive
+/// `apply_self_repairs` so a downstream LLM (Qwen3) resolves self-repairs with full context.
+#[must_use]
+pub fn clean_transcript_pre_llm_with_candidates(
+    raw: &str,
+    phonetic_candidates: &[RetrievedCandidate],
+) -> Zeroizing<String> {
+    clean_transcript_with_options(raw, phonetic_candidates, false)
+}
+
+/// Shared implementation for deterministic cleanup with optional mid-sentence self-repair removal.
+fn clean_transcript_with_options(
+    raw: &str,
+    phonetic_candidates: &[RetrievedCandidate],
+    apply_repairs: bool,
+) -> Zeroizing<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Zeroizing::new(String::new());
@@ -565,7 +586,7 @@ pub fn clean_transcript_deterministic_with_candidates(
 
     let cleaned_lines: Vec<String> = trimmed
         .split('\n')
-        .map(|line| clean_single_line_deterministic(line, phonetic_candidates))
+        .map(|line| clean_single_line_deterministic(line, phonetic_candidates, apply_repairs))
         .collect();
     let mut joined = cleaned_lines.join("\n");
     if joined.trim().is_empty() {
@@ -576,20 +597,25 @@ pub fn clean_transcript_deterministic_with_candidates(
     Zeroizing::new(joined)
 }
 
-/// Cleans one line: strips fillers, resolves self-repairs, applies high-confidence phonetic
-/// substitutions, collapses stutters, then applies basic number/contraction rewrites. Returns the
-/// tokens joined by single spaces (empty for a blank line).
+/// Cleans one line: strips fillers, optionally resolves self-repairs, applies high-confidence
+/// phonetic substitutions, collapses stutters, then applies basic number/contraction rewrites.
+/// Returns the tokens joined by single spaces (empty for a blank line).
 fn clean_single_line_deterministic(
     line: &str,
     phonetic_candidates: &[RetrievedCandidate],
+    apply_repairs: bool,
 ) -> String {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return String::new();
     }
     let raw_tokens: Vec<String> = trimmed.split_whitespace().map(str::to_owned).collect();
-    let without_fillers = strip_fillers(&raw_tokens);
-    let repaired = apply_self_repairs(&without_fillers);
+    let without_fillers = strip_fillers(&raw_tokens, !apply_repairs);
+    let repaired = if apply_repairs {
+        apply_self_repairs(&without_fillers)
+    } else {
+        without_fillers
+    };
     let after_phonetic: Vec<String> = if phonetic_candidates.is_empty() || repaired.is_empty() {
         repaired
     } else {
@@ -618,8 +644,10 @@ fn normalize_word_key(token: &str) -> String {
 }
 
 /// Drops filled pauses and discourse fillers (`um`, `you know`, `i mean`, `sort of`, filler
-/// `actually` and `like`) unless the neighbouring words make them literal. Sentinels are kept.
-fn strip_fillers(tokens: &[String]) -> Vec<String> {
+/// `actually` and `like`) unless the neighbouring words make them literal. When `preserve_repairs`
+/// is true, `"i mean"` and `"actually"` are preserved for downstream LLM self-repair resolution.
+/// `"mm"` preceded by a number (`"35 mm"`) is preserved as millimeters. Sentinels are kept.
+fn strip_fillers(tokens: &[String], preserve_repairs: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut i = 0usize;
     let mut prev_was_stripped_filler = false;
@@ -646,7 +674,7 @@ fn strip_fillers(tokens: &[String]) -> Vec<String> {
                 i += 2;
                 continue;
             }
-            if key == "i" && next_key == "mean" {
+            if !preserve_repairs && key == "i" && next_key == "mean" {
                 prev_was_stripped_filler = true;
                 i += 2;
                 continue;
@@ -663,7 +691,8 @@ fn strip_fillers(tokens: &[String]) -> Vec<String> {
             }
         }
 
-        if HARD_FILLERS.contains(&key.as_str()) {
+        let is_metric_mm = key == "mm" && prev_key.as_deref().is_some_and(is_spoken_number_word);
+        if !is_metric_mm && HARD_FILLERS.contains(&key.as_str()) {
             prev_was_stripped_filler = true;
             i += 1;
             continue;
@@ -677,7 +706,7 @@ fn strip_fillers(tokens: &[String]) -> Vec<String> {
             i += 1;
             continue;
         }
-        if key == "actually" {
+        if !preserve_repairs && key == "actually" {
             let next_key = tokens.get(i + 1).map(|next| normalize_word_key(next));
             let is_repair_cue = next_key
                 .as_deref()

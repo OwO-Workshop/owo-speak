@@ -49,7 +49,13 @@ pub const STATIC_SYSTEM_PROMPT: &str = concat!(
     "RAW: when we ship this. Later today, we should, check the metrics.\n",
     "OUT: <cleaned>When we ship this later today, we should check the metrics.</cleaned>\n",
     "RAW: yeah so. Basically, if the cache misses. It falls back to disk.\n",
-    "OUT: <cleaned>If the cache misses, it falls back to disk.</cleaned>"
+    "OUT: <cleaned>If the cache misses, it falls back to disk.</cleaned>\n",
+    "RAW: mm-hmm alright so let's see unless the let let's just keep the Old config okay\n",
+    "OUT: <cleaned>Let's just keep the old config.</cleaned>\n",
+    "RAW: first check the logs for errors then restart the worker lastly verify the queue is empty\n",
+    "OUT: <cleaned>- Check the logs for errors.\n- Restart the worker.\n- Verify the queue is empty.</cleaned>\n",
+    "RAW: one Q1 check the latency two Q2 check the throughput three update the runbook\n",
+    "OUT: <cleaned>1. Q1: Check the latency.\n2. Q2: Check the throughput.\n3. Update the runbook.</cleaned>"
 );
 
 /// Number of random bytes encoded into each per-request XML spotlighting tag (8 hex chars).
