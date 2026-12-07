@@ -407,3 +407,46 @@ fn auto_stop_false_keeps_active_state_until_manual_stop() {
     detector.notify_manual_stop(t0 + Duration::from_secs(61));
     assert_eq!(detector.state(), DetectorState::Idle);
 }
+
+#[test]
+fn review_edge_cases_helper_segment_zero_pid_and_prompt_end_without_snooze() {
+    assert_eq!(
+        normalize_meeting_bundle_id("com.helperapp.meeting", &[]),
+        Some("com.helperapp.meeting".to_owned())
+    );
+    assert_eq!(
+        normalize_meeting_bundle_id("com.example.helpers", &[]),
+        Some("com.example.helpers".to_owned())
+    );
+
+    let mut detector =
+        MeetingDetector::new(settings_with_mode(MeetingAutoDetectMode::Prompt)).with_self_pid(9999);
+    let t0 = Instant::now();
+    let zoom_with_zero_pid_sibling = vec![
+        proc_info(1, 0, Some("us.zoom.xos.helper"), true, false),
+        proc_info(2, 5555, Some("us.zoom.xos"), true, true),
+    ];
+    assert_eq!(detector.poll(&zoom_with_zero_pid_sibling, t0), None);
+    assert_eq!(
+        detector.poll(&zoom_with_zero_pid_sibling, t0 + Duration::from_secs(5)),
+        Some(DetectorEvent::PromptMeeting(DetectedMeetingApp {
+            bundle_id: "us.zoom.xos".to_owned(),
+            display_name: "Zoom".to_owned(),
+            pid: 5555,
+        }))
+    );
+
+    let t_gone_late = t0 + Duration::from_secs(60);
+    assert_eq!(
+        detector.poll(&[], t_gone_late),
+        Some(DetectorEvent::PromptExpired(DetectedMeetingApp {
+            bundle_id: "us.zoom.xos".to_owned(),
+            display_name: "Zoom".to_owned(),
+            pid: 5555,
+        }))
+    );
+
+    let t_rejoin = t_gone_late + Duration::from_secs(1);
+    assert_eq!(detector.poll(&zoom_with_zero_pid_sibling, t_rejoin), None);
+    assert_eq!(detector.state(), DetectorState::DebouncingStart);
+}

@@ -1134,7 +1134,10 @@ pub fn list_audio_processes() -> MeetingResult<Vec<AudioProcessInfo>> {
         if object_id == kAudioObjectUnknown {
             continue;
         }
-        let pid = query_u32_property(object_id, kAudioProcessPropertyPID).map_or(0, |v| v as i32);
+        let pid = query_u32_property(object_id, kAudioProcessPropertyPID)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(0);
         let bundle_id = query_cf_string_property(object_id, kAudioProcessPropertyBundleID);
         let is_running_input = query_u32_property(object_id, kAudioProcessPropertyIsRunningInput)
             .is_some_and(|v| v != 0);

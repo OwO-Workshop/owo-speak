@@ -175,7 +175,7 @@ pub fn normalize_meeting_bundle_id(
         return Some("org.mozilla.firefox".to_owned());
     }
 
-    let stripped = match lower.find(".helper") {
+    let stripped = match find_helper_segment_index(&lower) {
         Some(idx) if idx > 0 => &trimmed[..idx],
         _ => trimmed,
     };
@@ -189,6 +189,21 @@ pub fn normalize_meeting_bundle_id(
     }
 
     Some(stripped.to_owned())
+}
+
+/// Finds the byte index of a `.helper` dot-separated bundle segment (followed by `.` or end-of-string).
+fn find_helper_segment_index(lower: &str) -> Option<usize> {
+    let needle = ".helper";
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find(needle) {
+        let idx = offset + rel;
+        let after = idx + needle.len();
+        if after == lower.len() || lower.as_bytes()[after] == b'.' {
+            return Some(idx);
+        }
+        offset = after;
+    }
+    None
 }
 
 /// Pure, clock-injected CoreAudio process-based automatic meeting detector.
@@ -209,7 +224,7 @@ impl MeetingDetector {
     pub fn new(settings: MeetingDetectionSettings) -> Self {
         Self {
             settings,
-            self_pid: std::process::id() as i32,
+            self_pid: i32::try_from(std::process::id()).unwrap_or(0),
             phase: Phase::Idle,
             snoozed: HashMap::new(),
         }
@@ -231,32 +246,6 @@ impl MeetingDetector {
             Phase::Prompting { .. } => DetectorState::Prompting,
             Phase::Active { .. } => DetectorState::Active,
             Phase::GraceStopping { .. } => DetectorState::GraceStopping,
-        }
-    }
-
-    /// Returns the currently tracked meeting application, if any.
-    #[must_use]
-    pub fn active_app(&self) -> Option<&DetectedMeetingApp> {
-        match &self.phase {
-            Phase::Idle => None,
-            Phase::DebouncingStart { candidate, .. } => Some(candidate),
-            Phase::Prompting { app, .. }
-            | Phase::Active { app }
-            | Phase::GraceStopping { app, .. } => Some(app),
-        }
-    }
-
-    /// Returns the current [`MeetingDetectionSettings`].
-    #[must_use]
-    pub fn settings(&self) -> &MeetingDetectionSettings {
-        &self.settings
-    }
-
-    /// Updates runtime detection settings; resets to [`DetectorState::Idle`] when switched to `Off`.
-    pub fn update_settings(&mut self, settings: MeetingDetectionSettings) {
-        self.settings = settings;
-        if self.settings.mode == MeetingAutoDetectMode::Off {
-            self.phase = Phase::Idle;
         }
     }
 
@@ -283,10 +272,9 @@ impl MeetingDetector {
     /// for `dismiss_cooldown_secs` so the ongoing call does not immediately re-trigger.
     pub fn notify_manual_stop(&mut self, now: Instant) {
         match std::mem::replace(&mut self.phase, Phase::Idle) {
-            Phase::Active { app } | Phase::GraceStopping { app, .. } => {
-                self.snooze_app(&app, now);
-            }
-            Phase::Prompting { app, .. } => {
+            Phase::Active { app }
+            | Phase::GraceStopping { app, .. }
+            | Phase::Prompting { app, .. } => {
                 self.snooze_app(&app, now);
             }
             Phase::Idle | Phase::DebouncingStart { .. } => {}
@@ -305,7 +293,7 @@ impl MeetingDetector {
 
         let qualifying = self.collect_qualifying_apps(processes);
 
-        match self.phase.clone() {
+        match std::mem::replace(&mut self.phase, Phase::Idle) {
             Phase::Idle => {
                 if let Some(candidate) = self.first_unsnoozed(&qualifying) {
                     self.phase = Phase::DebouncingStart {
@@ -322,10 +310,7 @@ impl MeetingDetector {
                         Duration::from_secs(u64::from(self.settings.start_debounce_secs));
                     if now.saturating_duration_since(since) >= debounce {
                         match self.settings.mode {
-                            MeetingAutoDetectMode::Off => {
-                                self.phase = Phase::Idle;
-                                None
-                            }
+                            MeetingAutoDetectMode::Off => None,
                             MeetingAutoDetectMode::Prompt => {
                                 self.phase = Phase::Prompting {
                                     app: current.clone(),
@@ -354,24 +339,26 @@ impl MeetingDetector {
                     };
                     None
                 } else {
-                    self.phase = Phase::Idle;
                     None
                 }
             }
             Phase::Prompting { app, since } => {
+                let Some(current) = qualifying
+                    .iter()
+                    .find(|q| q.bundle_id.eq_ignore_ascii_case(&app.bundle_id))
+                    .cloned()
+                else {
+                    return Some(DetectorEvent::PromptExpired(app));
+                };
                 let timeout = Duration::from_secs(u64::from(self.settings.prompt_timeout_secs));
                 if now.saturating_duration_since(since) >= timeout {
-                    self.snooze_app(&app, now);
-                    self.phase = Phase::Idle;
-                    return Some(DetectorEvent::PromptExpired(app));
+                    self.snooze_app(&current, now);
+                    return Some(DetectorEvent::PromptExpired(current));
                 }
-                if !qualifying
-                    .iter()
-                    .any(|q| q.bundle_id.eq_ignore_ascii_case(&app.bundle_id))
-                {
-                    self.phase = Phase::Idle;
-                    return Some(DetectorEvent::PromptExpired(app));
-                }
+                self.phase = Phase::Prompting {
+                    app: current,
+                    since,
+                };
                 None
             }
             Phase::Active { app } => {
@@ -384,6 +371,8 @@ impl MeetingDetector {
                     };
                 } else if self.settings.auto_stop {
                     self.phase = Phase::GraceStopping { app, since: now };
+                } else {
+                    self.phase = Phase::Active { app };
                 }
                 None
             }
@@ -397,15 +386,11 @@ impl MeetingDetector {
                     };
                     return None;
                 }
-                if !self.settings.auto_stop {
-                    self.phase = Phase::Active { app };
-                    return None;
-                }
                 let grace = Duration::from_secs(u64::from(self.settings.stop_grace_secs));
                 if now.saturating_duration_since(since) >= grace {
-                    self.phase = Phase::Idle;
                     return Some(DetectorEvent::AutoStopMeeting(app));
                 }
+                self.phase = Phase::GraceStopping { app, since };
                 None
             }
         }
@@ -413,8 +398,11 @@ impl MeetingDetector {
 
     fn snooze_app(&mut self, app: &DetectedMeetingApp, now: Instant) {
         let key = (app.bundle_id.to_ascii_lowercase(), app.pid);
-        let until = now + Duration::from_secs(u64::from(self.settings.dismiss_cooldown_secs));
-        self.snoozed.insert(key, until);
+        if let Some(until) = now.checked_add(Duration::from_secs(u64::from(
+            self.settings.dismiss_cooldown_secs,
+        ))) {
+            self.snoozed.insert(key, until);
+        }
     }
 
     fn is_snoozed(&self, app: &DetectedMeetingApp) -> bool {
@@ -483,7 +471,7 @@ impl MeetingDetector {
         let mut by_app: HashMap<String, NormalizedAppActivity> = HashMap::new();
 
         for proc_info in processes {
-            if proc_info.pid == self.self_pid {
+            if self.self_pid > 0 && proc_info.pid == self.self_pid {
                 continue;
             }
             if !proc_info.is_running_input && !proc_info.is_running_output {
@@ -513,8 +501,11 @@ impl MeetingDetector {
 
             if proc_info.is_running_input {
                 entry.input_pid = Some(match entry.input_pid {
-                    Some(existing) => existing.min(proc_info.pid),
-                    None => proc_info.pid,
+                    Some(existing) if existing > 0 && proc_info.pid > 0 => {
+                        existing.min(proc_info.pid)
+                    }
+                    Some(existing) if existing > 0 => existing,
+                    _ => proc_info.pid,
                 });
             }
             if proc_info.is_running_output {
@@ -542,7 +533,6 @@ impl MeetingDetector {
             a.bundle_id
                 .to_ascii_lowercase()
                 .cmp(&b.bundle_id.to_ascii_lowercase())
-                .then_with(|| a.pid.cmp(&b.pid))
         });
         qualifying
     }
