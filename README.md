@@ -31,17 +31,17 @@ Releases are built, Developer ID signed, notarized, dual-stapled, and attested e
 
 ## Uninstall
 
-`scripts/uninstall.sh` (also bundled at `/Applications/OwO Speak.app/Contents/Resources/uninstall.sh`) provides one-command clean removal:
+`scripts/uninstall.sh` (also bundled inside the app at `"/Applications/OwO Speak.app/Contents/Resources/uninstall.sh"`) provides one-command clean removal:
 
 ```bash
 # Preview actions without modifying the system
-./scripts/uninstall.sh --dry-run
+"/Applications/OwO Speak.app/Contents/Resources/uninstall.sh" --dry-run
 
 # Tier-1 (default): stops processes, unloads LaunchAgent, removes app, CLI helpers, socket, and caches (keeps vaults & config)
-./scripts/uninstall.sh
+"/Applications/OwO Speak.app/Contents/Resources/uninstall.sh"
 
 # Tier-2 (--purge-data): crypto-shreds macOS Keychain vault keys FIRST, then removes vaults, models, config, and resets TCC grants
-./scripts/uninstall.sh --purge-data
+"/Applications/OwO Speak.app/Contents/Resources/uninstall.sh" --purge-data
 ```
 
 ## Quickstart & Verification (Apple Silicon macOS 15/26+)

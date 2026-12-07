@@ -1,6 +1,6 @@
 #!/bin/bash
 # Clean removal script for OwO Speak (Tier-1 default, Tier-2 --purge-data crypto-shred).
-# Conforms to .owo-spec/policies/release-and-versioning.md §6 and policies/security.md §2 & §4.
+# Conforms to OwO-Workshop/owo-spec policies/release-and-versioning.md §6 and policies/security.md §2 & §4.
 set -euo pipefail
 
 APP_BUNDLE_ID="dev.constdecimalserrno.owo-speak"
@@ -23,7 +23,7 @@ Options:
   --purge-data   Tier-2 crypto-shred: delete macOS Keychain vault keys FIRST,
                  then remove encrypted vaults, XPC models/container, config
                  (~/.config/owo/speak.toml and speak.local.toml), preferences,
-                 and reset TCC grants.
+                 saved state, and reset TCC grants.
   --dry-run      Print every action and path without modifying the system.
   --yes          Non-interactive confirmation (for scripted / owo uninstall use).
   -h, --help     Show this help message and exit.
@@ -52,6 +52,11 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+if [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -eq 0 ]; then
+  printf 'ERROR: do not run uninstall.sh as root/sudo; run as your normal macOS user.\n' >&2
+  exit 1
+fi
+
 validate_root_dir() {
   local label="$1"
   local dir="$2"
@@ -61,16 +66,16 @@ validate_root_dir() {
     exit 1
   fi
   case "$dir" in
+    *$'\n'*|*$'\r'*)
+      printf 'ERROR: %s contains newline characters\n' "$label" >&2
+      exit 1
+      ;;
     /*) ;;
     *)
       printf 'ERROR: %s must be an absolute path: %s\n' "$label" "$dir" >&2
       exit 1
       ;;
   esac
-  if [ "$dir" = "/" ]; then
-    printf 'ERROR: %s must not be /\n' "$label" >&2
-    exit 1
-  fi
   case "/$dir/" in
     */../*)
       printf 'ERROR: %s must not contain .. traversal: %s\n' "$label" "$dir" >&2
@@ -89,15 +94,18 @@ validate_root_dir() {
     printf 'ERROR: %s does not exist or is not a directory: %s\n' "$label" "$dir" >&2
     exit 1
   fi
+
+  local canon
+  canon="$(cd -- "$dir" && pwd -P)"
+  if [ -z "$canon" ] || [ "$canon" = "/" ]; then
+    printf 'ERROR: %s must not resolve to /\n' "$label" >&2
+    exit 1
+  fi
+  printf '%s' "$canon"
 }
 
-HOME_DIR="${HOME:-}"
-HOME_DIR="${HOME_DIR%/}"
-APPLICATIONS_DIR="${OWO_SPEAK_UNINSTALL_APPLICATIONS_DIR:-/Applications}"
-APPLICATIONS_DIR="${APPLICATIONS_DIR%/}"
-
-validate_root_dir "HOME" "$HOME_DIR"
-validate_root_dir "APPLICATIONS_DIR" "$APPLICATIONS_DIR"
+HOME_DIR="$(validate_root_dir "HOME" "${HOME:-}")"
+APPLICATIONS_DIR="$(validate_root_dir "APPLICATIONS_DIR" "${OWO_SPEAK_UNINSTALL_APPLICATIONS_DIR:-/Applications}")"
 
 check_no_symlink_chain() {
   local base="$1"
@@ -126,7 +134,7 @@ check_no_symlink_chain() {
   done
 }
 
-remove_path() {
+validate_target() {
   local base="$1"
   local rel="$2"
   local kind="$3"
@@ -137,6 +145,58 @@ remove_path() {
     allow_leaf="yes"
   fi
   check_no_symlink_chain "$base" "$rel" "$allow_leaf"
+
+  if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+    return 0
+  fi
+
+  case "$kind" in
+    dir)
+      if [ ! -d "$target" ]; then
+        printf 'ERROR: expected directory at %s\n' "$target" >&2
+        exit 1
+      fi
+      ;;
+    file|cli)
+      if [ -d "$target" ] && [ ! -L "$target" ]; then
+        printf 'ERROR: expected file at %s, found directory\n' "$target" >&2
+        exit 1
+      fi
+      ;;
+    *)
+      printf 'ERROR: invalid removal kind: %s\n' "$kind" >&2
+      exit 1
+      ;;
+  esac
+}
+
+preflight_validate_all() {
+  validate_target "$HOME_DIR" "Library/LaunchAgents/${APP_BUNDLE_ID}.plist" "file"
+  validate_target "$APPLICATIONS_DIR" "OwO Speak.app" "dir"
+  validate_target "$HOME_DIR" "Applications/OwO Speak.app" "dir"
+  validate_target "$HOME_DIR" ".local/bin/owo-speak" "cli"
+  validate_target "$HOME_DIR" ".local/bin/owo-fetch" "cli"
+  validate_target "$HOME_DIR" "Library/Application Support/owo/speak/control.sock" "file"
+  validate_target "$HOME_DIR" "Library/Caches/${APP_BUNDLE_ID}" "dir"
+  validate_target "$HOME_DIR" "Library/Caches/${XPC_BUNDLE_ID}" "dir"
+
+  if [ "$PURGE_DATA" -eq 1 ]; then
+    validate_target "$HOME_DIR" "Library/Application Support/owo/speak" "dir"
+    validate_target "$HOME_DIR" "Library/Containers/${XPC_BUNDLE_ID}" "dir"
+    validate_target "$HOME_DIR" ".config/owo/speak.toml" "file"
+    validate_target "$HOME_DIR" ".config/owo/speak.local.toml" "file"
+    validate_target "$HOME_DIR" "Library/Preferences/${APP_BUNDLE_ID}.plist" "file"
+    validate_target "$HOME_DIR" "Library/Saved Application State/${APP_BUNDLE_ID}.savedState" "dir"
+  fi
+}
+
+remove_path() {
+  local base="$1"
+  local rel="$2"
+  local kind="$3"
+  local target="$base/$rel"
+
+  validate_target "$base" "$rel" "$kind"
 
   if [ "$DRY_RUN" -eq 1 ]; then
     printf '[dry-run] remove %s: %s\n' "$kind" "$target"
@@ -149,28 +209,17 @@ remove_path() {
 
   case "$kind" in
     dir)
-      if [ ! -d "$target" ]; then
-        printf 'ERROR: expected directory at %s\n' "$target" >&2
-        exit 1
-      fi
       printf 'Removing directory: %s\n' "$target"
       rm -rf -- "$target"
       ;;
     file|cli)
-      if [ -d "$target" ] && [ ! -L "$target" ]; then
-        printf 'ERROR: expected file at %s, found directory\n' "$target" >&2
-        exit 1
-      fi
       printf 'Removing file: %s\n' "$target"
       rm -f -- "$target"
-      ;;
-    *)
-      printf 'ERROR: invalid removal kind: %s\n' "$kind" >&2
-      exit 1
       ;;
   esac
 }
 
+# shortcut: uses security delete-generic-password (Login Keychain); upgrade to an owo-speak SecItemDelete subcommand if keychain-access-groups / Data Protection Keychain is enabled in owo-ui.entitlements.
 delete_keychain_key() {
   local service="$1"
   local account="$2"
@@ -193,32 +242,66 @@ delete_keychain_key() {
 }
 
 stop_runtime() {
+  local uid
+  uid="$(id -u)"
   local agent_rel="Library/LaunchAgents/${APP_BUNDLE_ID}.plist"
   local agent_path="${HOME_DIR}/${agent_rel}"
-  check_no_symlink_chain "$HOME_DIR" "$agent_rel" "no"
 
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] launchctl bootout gui/%s %s\n' "$(id -u)" "$agent_path"
-    printf '[dry-run] stop processes: owo-ui, owo-core-xpc, owo-speak\n'
+    printf '[dry-run] launchctl bootout gui/%s %s\n' "$uid" "$agent_path"
+    printf '[dry-run] stop processes: owo-ui, owo-core-xpc, owo-speak, owo-fetch\n'
     return 0
   fi
 
   if [ -e "$agent_path" ]; then
     printf 'Unloading LaunchAgent: %s\n' "$agent_path"
-    launchctl bootout "gui/$(id -u)" "$agent_path" >/dev/null 2>&1 || true
+    launchctl bootout "gui/${uid}" "$agent_path" >/dev/null 2>&1 || true
   fi
 
-  if command -v osascript >/dev/null 2>&1; then
+  if pgrep -u "$uid" -x owo-ui >/dev/null 2>&1 && command -v osascript >/dev/null 2>&1; then
     osascript -e "tell application id \"${APP_BUNDLE_ID}\" to quit" >/dev/null 2>&1 || true
   fi
 
   local proc
-  for proc in owo-ui owo-core-xpc owo-speak; do
-    if pgrep -x "$proc" >/dev/null 2>&1; then
+  local signaled=0
+  for proc in owo-ui owo-core-xpc owo-speak owo-fetch; do
+    if pgrep -u "$uid" -x "$proc" >/dev/null 2>&1; then
       printf 'Stopping process: %s\n' "$proc"
-      pkill -TERM -x "$proc" >/dev/null 2>&1 || true
+      pkill -TERM -u "$uid" -x "$proc" >/dev/null 2>&1 || true
+      signaled=1
     fi
   done
+
+  if [ "$signaled" -eq 1 ]; then
+    local tries=0
+    while [ "$tries" -lt 10 ]; do
+      local still_running=0
+      for proc in owo-ui owo-core-xpc owo-speak owo-fetch; do
+        if pgrep -u "$uid" -x "$proc" >/dev/null 2>&1; then
+          still_running=1
+          break
+        fi
+      done
+      [ "$still_running" -eq 0 ] && break
+      sleep 0.2
+      tries=$((tries + 1))
+    done
+    for proc in owo-ui owo-core-xpc owo-speak owo-fetch; do
+      if pgrep -u "$uid" -x "$proc" >/dev/null 2>&1; then
+        pkill -KILL -u "$uid" -x "$proc" >/dev/null 2>&1 || true
+      fi
+    done
+  fi
+}
+
+flush_preferences() {
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '[dry-run] defaults delete %s\n' "$APP_BUNDLE_ID"
+    return 0
+  fi
+  if command -v defaults >/dev/null 2>&1; then
+    defaults delete "$APP_BUNDLE_ID" >/dev/null 2>&1 || true
+  fi
 }
 
 reset_tcc() {
@@ -261,6 +344,8 @@ confirm_uninstall() {
   esac
 }
 
+# Preflight all target paths BEFORE any confirmation prompt, Keychain deletion, or mutation.
+preflight_validate_all
 confirm_uninstall
 
 # Step 1: Stop app/daemon and unload LaunchAgent.
@@ -282,13 +367,15 @@ remove_path "$HOME_DIR" "Library/Application Support/owo/speak/control.sock" "fi
 remove_path "$HOME_DIR" "Library/Caches/${APP_BUNDLE_ID}" "dir"
 remove_path "$HOME_DIR" "Library/Caches/${XPC_BUNDLE_ID}" "dir"
 
-# Step 4 (Tier-2): Remove encrypted vaults, XPC container/models, config overlays, preferences, and TCC grants.
+# Step 4 (Tier-2): Remove encrypted vaults, XPC container/models, config overlays, preferences, saved state, and TCC grants.
 if [ "$PURGE_DATA" -eq 1 ]; then
   remove_path "$HOME_DIR" "Library/Application Support/owo/speak" "dir"
   remove_path "$HOME_DIR" "Library/Containers/${XPC_BUNDLE_ID}" "dir"
   remove_path "$HOME_DIR" ".config/owo/speak.toml" "file"
   remove_path "$HOME_DIR" ".config/owo/speak.local.toml" "file"
+  flush_preferences
   remove_path "$HOME_DIR" "Library/Preferences/${APP_BUNDLE_ID}.plist" "file"
+  remove_path "$HOME_DIR" "Library/Saved Application State/${APP_BUNDLE_ID}.savedState" "dir"
   reset_tcc "$APP_BUNDLE_ID"
   reset_tcc "$XPC_BUNDLE_ID"
 fi
