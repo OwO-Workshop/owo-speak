@@ -673,3 +673,213 @@ fn local_runtime_config_feedback_defaults_fail_closed_and_round_trip_toml()
     ));
     Ok(())
 }
+
+#[test]
+fn local_runtime_config_meeting_detection_defaults_fail_closed_and_validates_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_core::{
+        DEFAULT_MEETING_DISMISS_COOLDOWN_SECS, DEFAULT_MEETING_PROMPT_TIMEOUT_SECS,
+        DEFAULT_MEETING_START_DEBOUNCE_SECS, DEFAULT_MEETING_STOP_GRACE_SECS,
+        MAX_MEETING_DETECT_BUNDLES, MAX_MEETING_DISMISS_COOLDOWN_SECS,
+        MAX_MEETING_PROMPT_TIMEOUT_SECS, MAX_MEETING_START_DEBOUNCE_SECS,
+        MAX_MEETING_STOP_GRACE_SECS, MIN_MEETING_DISMISS_COOLDOWN_SECS,
+        MIN_MEETING_PROMPT_TIMEOUT_SECS, MIN_MEETING_START_DEBOUNCE_SECS,
+        MIN_MEETING_STOP_GRACE_SECS, MeetingAutoDetectMode, MeetingDetectionSettings,
+    };
+
+    let default_cfg = LocalRuntimeConfig::from_toml_str("")?;
+    assert_eq!(
+        default_cfg.meeting_detection,
+        MeetingDetectionSettings::default()
+    );
+    assert_eq!(
+        default_cfg.meeting_detection.mode,
+        MeetingAutoDetectMode::Off
+    );
+    assert!(default_cfg.meeting_detection.auto_stop);
+    assert_eq!(
+        default_cfg.meeting_detection.start_debounce_secs,
+        DEFAULT_MEETING_START_DEBOUNCE_SECS
+    );
+    assert_eq!(
+        default_cfg.meeting_detection.stop_grace_secs,
+        DEFAULT_MEETING_STOP_GRACE_SECS
+    );
+    assert_eq!(
+        default_cfg.meeting_detection.prompt_timeout_secs,
+        DEFAULT_MEETING_PROMPT_TIMEOUT_SECS
+    );
+    assert_eq!(
+        default_cfg.meeting_detection.dismiss_cooldown_secs,
+        DEFAULT_MEETING_DISMISS_COOLDOWN_SECS
+    );
+    assert!(default_cfg.meeting_detection.extra_bundle_ids.is_empty());
+    assert!(default_cfg.meeting_detection.excluded_bundle_ids.is_empty());
+
+    let custom_toml = r#"
+        [meeting_detection]
+        mode = "prompt"
+        auto_stop = false
+        start_debounce_secs = 8
+        stop_grace_secs = 30
+        prompt_timeout_secs = 45
+        dismiss_cooldown_secs = 240
+        extra_bundle_ids = ["com.example.customcall"]
+        excluded_bundle_ids = ["com.apple.FaceTime"]
+    "#;
+    let parsed = LocalRuntimeConfig::from_toml_str(custom_toml)?;
+    assert_eq!(parsed.meeting_detection.mode, MeetingAutoDetectMode::Prompt);
+    assert!(!parsed.meeting_detection.auto_stop);
+    assert_eq!(parsed.meeting_detection.start_debounce_secs, 8);
+    assert_eq!(parsed.meeting_detection.stop_grace_secs, 30);
+    assert_eq!(parsed.meeting_detection.prompt_timeout_secs, 45);
+    assert_eq!(parsed.meeting_detection.dismiss_cooldown_secs, 240);
+    assert_eq!(
+        parsed.meeting_detection.extra_bundle_ids,
+        vec!["com.example.customcall".to_owned()]
+    );
+    assert_eq!(
+        parsed.meeting_detection.excluded_bundle_ids,
+        vec!["com.apple.FaceTime".to_owned()]
+    );
+
+    let serialized = toml::to_string_pretty(&parsed)?;
+    let round_tripped = LocalRuntimeConfig::from_toml_str(&serialized)?;
+    assert_eq!(round_tripped, parsed);
+
+    let auto_record =
+        LocalRuntimeConfig::from_toml_str("[meeting_detection]\nmode = \"auto_record\"\n")?;
+    assert_eq!(
+        auto_record.meeting_detection.mode,
+        MeetingAutoDetectMode::AutoRecord
+    );
+
+    let at_min = format!(
+        "[meeting_detection]\n\
+         start_debounce_secs = {MIN_MEETING_START_DEBOUNCE_SECS}\n\
+         stop_grace_secs = {MIN_MEETING_STOP_GRACE_SECS}\n\
+         prompt_timeout_secs = {MIN_MEETING_PROMPT_TIMEOUT_SECS}\n\
+         dismiss_cooldown_secs = {MIN_MEETING_DISMISS_COOLDOWN_SECS}\n"
+    );
+    LocalRuntimeConfig::from_toml_str(&at_min)?;
+
+    let at_max = format!(
+        "[meeting_detection]\n\
+         start_debounce_secs = {MAX_MEETING_START_DEBOUNCE_SECS}\n\
+         stop_grace_secs = {MAX_MEETING_STOP_GRACE_SECS}\n\
+         prompt_timeout_secs = {MAX_MEETING_PROMPT_TIMEOUT_SECS}\n\
+         dismiss_cooldown_secs = {MAX_MEETING_DISMISS_COOLDOWN_SECS}\n"
+    );
+    LocalRuntimeConfig::from_toml_str(&at_max)?;
+
+    assert!(matches!(
+        LocalRuntimeConfig::from_toml_str("[meeting_detection]\nstart_debounce_secs = 0\n"),
+        Err(OwoError::ConfigValidation {
+            field: "meeting_detection.start_debounce_secs",
+            ..
+        })
+    ));
+    assert!(matches!(
+        LocalRuntimeConfig::from_toml_str(&format!(
+            "[meeting_detection]\nstart_debounce_secs = {}\n",
+            MAX_MEETING_START_DEBOUNCE_SECS + 1
+        )),
+        Err(OwoError::ConfigValidation {
+            field: "meeting_detection.start_debounce_secs",
+            ..
+        })
+    ));
+    assert!(matches!(
+        LocalRuntimeConfig::from_toml_str("[meeting_detection]\nstop_grace_secs = 4\n"),
+        Err(OwoError::ConfigValidation {
+            field: "meeting_detection.stop_grace_secs",
+            ..
+        })
+    ));
+    assert!(matches!(
+        LocalRuntimeConfig::from_toml_str(&format!(
+            "[meeting_detection]\nstop_grace_secs = {}\n",
+            MAX_MEETING_STOP_GRACE_SECS + 1
+        )),
+        Err(OwoError::ConfigValidation {
+            field: "meeting_detection.stop_grace_secs",
+            ..
+        })
+    ));
+    assert!(matches!(
+        LocalRuntimeConfig::from_toml_str("[meeting_detection]\nprompt_timeout_secs = 4\n"),
+        Err(OwoError::ConfigValidation {
+            field: "meeting_detection.prompt_timeout_secs",
+            ..
+        })
+    ));
+    assert!(matches!(
+        LocalRuntimeConfig::from_toml_str(&format!(
+            "[meeting_detection]\nprompt_timeout_secs = {}\n",
+            MAX_MEETING_PROMPT_TIMEOUT_SECS + 1
+        )),
+        Err(OwoError::ConfigValidation {
+            field: "meeting_detection.prompt_timeout_secs",
+            ..
+        })
+    ));
+    assert!(matches!(
+        LocalRuntimeConfig::from_toml_str("[meeting_detection]\ndismiss_cooldown_secs = 14\n"),
+        Err(OwoError::ConfigValidation {
+            field: "meeting_detection.dismiss_cooldown_secs",
+            ..
+        })
+    ));
+    assert!(matches!(
+        LocalRuntimeConfig::from_toml_str(&format!(
+            "[meeting_detection]\ndismiss_cooldown_secs = {}\n",
+            MAX_MEETING_DISMISS_COOLDOWN_SECS + 1
+        )),
+        Err(OwoError::ConfigValidation {
+            field: "meeting_detection.dismiss_cooldown_secs",
+            ..
+        })
+    ));
+    assert!(matches!(
+        LocalRuntimeConfig::from_toml_str(
+            "[meeting_detection]\nextra_bundle_ids = [\"bad bundle id\"]\n"
+        ),
+        Err(OwoError::ConfigValidation {
+            field: "meeting_detection.extra_bundle_ids",
+            ..
+        })
+    ));
+    assert!(matches!(
+        LocalRuntimeConfig::from_toml_str(
+            "[meeting_detection]\nexcluded_bundle_ids = [\"../escape\"]\n"
+        ),
+        Err(OwoError::ConfigValidation {
+            field: "meeting_detection.excluded_bundle_ids",
+            ..
+        })
+    ));
+
+    let too_many_extra = (0..=MAX_MEETING_DETECT_BUNDLES)
+        .map(|i| format!("\"com.example.app{i}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(matches!(
+        LocalRuntimeConfig::from_toml_str(&format!(
+            "[meeting_detection]\nextra_bundle_ids = [{too_many_extra}]\n"
+        )),
+        Err(OwoError::ConfigValidation {
+            field: "meeting_detection.extra_bundle_ids",
+            ..
+        })
+    ));
+
+    assert!(matches!(
+        LocalRuntimeConfig::from_toml_str("[meeting_detection]\nunknown_key = true\n"),
+        Err(OwoError::ConfigParse { .. })
+    ));
+
+    let speak_cfg = SpeakConfig::default();
+    let speak_toml = toml::to_string_pretty(&speak_cfg)?;
+    assert!(!speak_toml.contains("meeting_detection"));
+    Ok(())
+}

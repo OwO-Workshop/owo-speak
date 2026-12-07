@@ -83,6 +83,32 @@ pub const MIN_FEEDBACK_SAMPLE_DELAY_SECS: u16 = 1;
 pub const MAX_FEEDBACK_SAMPLE_DELAY_SECS: u16 = 60;
 /// Maximum number of user-excluded bundle identifiers permitted in `[feedback]` (`64`).
 pub const MAX_FEEDBACK_EXCLUDED_BUNDLES: usize = 64;
+/// Default meeting detection start debounce duration in seconds (`5`).
+pub const DEFAULT_MEETING_START_DEBOUNCE_SECS: u16 = 5;
+/// Minimum allowed meeting detection start debounce duration in seconds (`1`).
+pub const MIN_MEETING_START_DEBOUNCE_SECS: u16 = 1;
+/// Maximum allowed meeting detection start debounce duration in seconds (`60`).
+pub const MAX_MEETING_START_DEBOUNCE_SECS: u16 = 60;
+/// Default meeting detection stop grace period in seconds (`20`).
+pub const DEFAULT_MEETING_STOP_GRACE_SECS: u16 = 20;
+/// Minimum allowed meeting detection stop grace period in seconds (`5`).
+pub const MIN_MEETING_STOP_GRACE_SECS: u16 = 5;
+/// Maximum allowed meeting detection stop grace period in seconds (`300`).
+pub const MAX_MEETING_STOP_GRACE_SECS: u16 = 300;
+/// Default meeting detection prompt timeout in seconds (`30`).
+pub const DEFAULT_MEETING_PROMPT_TIMEOUT_SECS: u16 = 30;
+/// Minimum allowed meeting detection prompt timeout in seconds (`5`).
+pub const MIN_MEETING_PROMPT_TIMEOUT_SECS: u16 = 5;
+/// Maximum allowed meeting detection prompt timeout in seconds (`300`).
+pub const MAX_MEETING_PROMPT_TIMEOUT_SECS: u16 = 300;
+/// Default per-process dismiss / manual-stop snooze cooldown in seconds (`180`).
+pub const DEFAULT_MEETING_DISMISS_COOLDOWN_SECS: u16 = 180;
+/// Minimum allowed per-process dismiss / manual-stop snooze cooldown in seconds (`15`).
+pub const MIN_MEETING_DISMISS_COOLDOWN_SECS: u16 = 15;
+/// Maximum allowed per-process dismiss / manual-stop snooze cooldown in seconds (`3600`).
+pub const MAX_MEETING_DISMISS_COOLDOWN_SECS: u16 = 3_600;
+/// Maximum number of bundle identifiers permitted in `extra_bundle_ids` or `excluded_bundle_ids` (`64`).
+pub const MAX_MEETING_DETECT_BUNDLES: usize = 64;
 /// Canonical `speak.toml` configuration schema version (`schemas/v1/speak.schema.json`).
 pub const SPEAK_CONFIG_SCHEMA_VERSION: u32 = 1;
 /// Maximum allowed character count for `audio.input_device` (`256`).
@@ -715,6 +741,56 @@ impl Default for VaultConfig {
     }
 }
 
+/// Automatic meeting detection mode (`[meeting_detection].mode` in `speak.local.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingAutoDetectMode {
+    /// Automatic meeting detection disabled (default, fail-closed).
+    #[default]
+    Off,
+    /// Prompt the user to start Meeting Mode when a meeting is detected.
+    Prompt,
+    /// Automatically start Meeting Mode when a meeting is detected.
+    AutoRecord,
+}
+
+/// CoreAudio process-based automatic meeting detection settings (`[meeting_detection]` in `speak.local.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MeetingDetectionSettings {
+    /// Automatic meeting detection mode (`off` [default], `prompt`, `auto_record`).
+    pub mode: MeetingAutoDetectMode,
+    /// Automatically stop an active detected meeting after `stop_grace_secs` of inactivity (`true`).
+    pub auto_stop: bool,
+    /// Sustained activity duration in seconds before triggering detection (`5`, `1..=60`).
+    pub start_debounce_secs: u16,
+    /// Inactivity grace period in seconds before auto-stopping (`20`, `5..=300`).
+    pub stop_grace_secs: u16,
+    /// Prompt visibility timeout in seconds before expiring (`30`, `5..=300`).
+    pub prompt_timeout_secs: u16,
+    /// Per-`(bundle_id, pid)` snooze duration in seconds after dismiss or manual stop (`180`, `15..=3600`).
+    pub dismiss_cooldown_secs: u16,
+    /// Additional macOS bundle identifiers treated as dedicated conferencing apps (`<= 64`).
+    pub extra_bundle_ids: Vec<String>,
+    /// macOS bundle identifiers excluded from automatic meeting detection (`<= 64`).
+    pub excluded_bundle_ids: Vec<String>,
+}
+
+impl Default for MeetingDetectionSettings {
+    fn default() -> Self {
+        Self {
+            mode: MeetingAutoDetectMode::Off,
+            auto_stop: true,
+            start_debounce_secs: DEFAULT_MEETING_START_DEBOUNCE_SECS,
+            stop_grace_secs: DEFAULT_MEETING_STOP_GRACE_SECS,
+            prompt_timeout_secs: DEFAULT_MEETING_PROMPT_TIMEOUT_SECS,
+            dismiss_cooldown_secs: DEFAULT_MEETING_DISMISS_COOLDOWN_SECS,
+            extra_bundle_ids: Vec::new(),
+            excluded_bundle_ids: Vec::new(),
+        }
+    }
+}
+
 /// Non-schema local runtime overrides stored in sibling `speak.local.toml` (`0600`) when customized.
 ///
 /// Kept outside `SpeakConfig`'s serialized TOML/JSON so `~/.config/owo/speak.toml` remains 100%
@@ -732,6 +808,8 @@ pub struct LocalRuntimeConfig {
     pub style: StyleSettings,
     /// Opt-in, fail-closed local dogfood feedback vault settings.
     pub feedback: FeedbackSettings,
+    /// Opt-in, fail-closed automatic meeting detection settings.
+    pub meeting_detection: MeetingDetectionSettings,
     /// Optional path to a local LoRA adapter for Qwen3 cleanup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lora_adapter_path: Option<PathBuf>,
@@ -836,6 +914,90 @@ impl LocalRuntimeConfig {
         }
 
         self.validate_feedback()?;
+        self.validate_meeting_detection()?;
+        Ok(())
+    }
+
+    fn validate_meeting_detection(&self) -> OwoResult<()> {
+        let md = &self.meeting_detection;
+        if !(MIN_MEETING_START_DEBOUNCE_SECS..=MAX_MEETING_START_DEBOUNCE_SECS)
+            .contains(&md.start_debounce_secs)
+        {
+            return Err(OwoError::ConfigValidation {
+                field: "meeting_detection.start_debounce_secs",
+                reason: format!(
+                    "value {} must be in {MIN_MEETING_START_DEBOUNCE_SECS}..={MAX_MEETING_START_DEBOUNCE_SECS}",
+                    md.start_debounce_secs
+                ),
+            });
+        }
+        if !(MIN_MEETING_STOP_GRACE_SECS..=MAX_MEETING_STOP_GRACE_SECS)
+            .contains(&md.stop_grace_secs)
+        {
+            return Err(OwoError::ConfigValidation {
+                field: "meeting_detection.stop_grace_secs",
+                reason: format!(
+                    "value {} must be in {MIN_MEETING_STOP_GRACE_SECS}..={MAX_MEETING_STOP_GRACE_SECS}",
+                    md.stop_grace_secs
+                ),
+            });
+        }
+        if !(MIN_MEETING_PROMPT_TIMEOUT_SECS..=MAX_MEETING_PROMPT_TIMEOUT_SECS)
+            .contains(&md.prompt_timeout_secs)
+        {
+            return Err(OwoError::ConfigValidation {
+                field: "meeting_detection.prompt_timeout_secs",
+                reason: format!(
+                    "value {} must be in {MIN_MEETING_PROMPT_TIMEOUT_SECS}..={MAX_MEETING_PROMPT_TIMEOUT_SECS}",
+                    md.prompt_timeout_secs
+                ),
+            });
+        }
+        if !(MIN_MEETING_DISMISS_COOLDOWN_SECS..=MAX_MEETING_DISMISS_COOLDOWN_SECS)
+            .contains(&md.dismiss_cooldown_secs)
+        {
+            return Err(OwoError::ConfigValidation {
+                field: "meeting_detection.dismiss_cooldown_secs",
+                reason: format!(
+                    "value {} must be in {MIN_MEETING_DISMISS_COOLDOWN_SECS}..={MAX_MEETING_DISMISS_COOLDOWN_SECS}",
+                    md.dismiss_cooldown_secs
+                ),
+            });
+        }
+        if md.extra_bundle_ids.len() > MAX_MEETING_DETECT_BUNDLES {
+            return Err(OwoError::ConfigValidation {
+                field: "meeting_detection.extra_bundle_ids",
+                reason: format!(
+                    "bundle count {} exceeds maximum {MAX_MEETING_DETECT_BUNDLES}",
+                    md.extra_bundle_ids.len()
+                ),
+            });
+        }
+        for bundle_id in &md.extra_bundle_ids {
+            validate_config_ident(
+                "meeting_detection.extra_bundle_ids",
+                bundle_id,
+                MAX_APP_IDENTIFIER_CHARS,
+                true,
+            )?;
+        }
+        if md.excluded_bundle_ids.len() > MAX_MEETING_DETECT_BUNDLES {
+            return Err(OwoError::ConfigValidation {
+                field: "meeting_detection.excluded_bundle_ids",
+                reason: format!(
+                    "bundle count {} exceeds maximum {MAX_MEETING_DETECT_BUNDLES}",
+                    md.excluded_bundle_ids.len()
+                ),
+            });
+        }
+        for bundle_id in &md.excluded_bundle_ids {
+            validate_config_ident(
+                "meeting_detection.excluded_bundle_ids",
+                bundle_id,
+                MAX_APP_IDENTIFIER_CHARS,
+                true,
+            )?;
+        }
         Ok(())
     }
 
@@ -1081,6 +1243,7 @@ impl SpeakConfig {
             hotkeys: legacy.hotkeys,
             style: legacy.style,
             feedback: legacy.feedback,
+            meeting_detection: MeetingDetectionSettings::default(),
             lora_adapter_path: legacy.models.lora_adapter_path,
             transcript_store_dir: legacy.transcript_store_dir,
         };
