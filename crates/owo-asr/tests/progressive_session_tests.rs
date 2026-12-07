@@ -901,6 +901,12 @@ fn max_window_overlap_split_deduplicates_1_to_3_word_boundary_overlaps() -> AsrR
             "hello world today",
             1_usize,
         ),
+        (
+            "hello world today",
+            "world today ...",
+            "hello world today",
+            1_usize,
+        ),
     ];
 
     for (first, second, expected, expected_segments) in cases {
@@ -976,6 +982,48 @@ fn natural_vad_pause_split_preserves_intentional_boundary_word_repeats() -> AsrR
     assert_eq!(
         transcript.full_text().expose(),
         "the team said yes yes indeed"
+    );
+    assert_eq!(transcript.segments.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn overlap_dedup_skipped_when_preceding_clause_suppressed_post_asr() -> AsrResult<()> {
+    let backend = FixtureAsrBackend::new(vec![
+        FixtureResponse::Text {
+            text: "we should ship now".to_owned(),
+            confidence: 0.95,
+            delay: None,
+        },
+        FixtureResponse::Text {
+            text: "[BLANK_AUDIO]".to_owned(),
+            confidence: 0.95,
+            delay: None,
+        },
+        FixtureResponse::Text {
+            text: "now let us verify".to_owned(),
+            confidence: 0.95,
+            delay: None,
+        },
+    ]);
+    let mut session =
+        ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
+    let mut host_time = 0_u64;
+
+    push_speech_ms(&mut session, 9_000, 0.25, &mut host_time)?;
+    push_speech_ms(&mut session, 160, 0.015, &mut host_time)?;
+    push_speech_ms(&mut session, 1_000, 0.25, &mut host_time)?;
+    assert_eq!(session.progress().clauses_dispatched, 1);
+
+    push_speech_ms(&mut session, 8_000, 0.25, &mut host_time)?;
+    push_speech_ms(&mut session, 160, 0.015, &mut host_time)?;
+    push_speech_ms(&mut session, 1_000, 0.25, &mut host_time)?;
+    assert_eq!(session.progress().clauses_dispatched, 2);
+
+    let transcript = session.finalize()?;
+    assert_eq!(
+        transcript.full_text().expose(),
+        "we should ship now now let us verify"
     );
     assert_eq!(transcript.segments.len(), 2);
     Ok(())

@@ -929,6 +929,7 @@ impl ProgressiveAsrSession {
         let mut cursor_ms = 0_u64;
 
         let committed = std::mem::take(&mut self.committed);
+        let mut prev_clause_emitted = false;
         for (_, mut clause) in committed {
             total_audio_ms =
                 total_audio_ms.saturating_add(clause.transcript.metrics.audio_duration_ms);
@@ -942,7 +943,8 @@ impl ProgressiveAsrSession {
             }
 
             let base_offset = clause.offset_ms;
-            let mut check_overlap = clause.overlap_with_prev;
+            let mut check_overlap = clause.overlap_with_prev && prev_clause_emitted;
+            let mut clause_emitted = false;
             for mut seg in clause.transcript.segments.drain(..) {
                 if seg.text.expose().trim().is_empty() {
                     continue;
@@ -954,7 +956,11 @@ impl ProgressiveAsrSession {
                         if k > 0 {
                             let remaining: Vec<&str> =
                                 seg.text.expose().split_whitespace().skip(k).collect();
-                            if remaining.is_empty() {
+                            if remaining.is_empty()
+                                || !remaining
+                                    .iter()
+                                    .any(|w| w.chars().any(char::is_alphanumeric))
+                            {
                                 continue;
                             }
                             seg.text = SensitiveText::new(remaining.join(" "));
@@ -980,7 +986,9 @@ impl ProgressiveAsrSession {
                 seg.end_ms = shifted_end.max(word_cursor);
                 cursor_ms = seg.end_ms;
                 segments.push(seg);
+                clause_emitted = true;
             }
+            prev_clause_emitted = clause_emitted;
         }
 
         let metrics = AsrMetrics {
@@ -1117,28 +1125,45 @@ fn duration_ms_to_samples(ms: u64) -> usize {
     usize::try_from(samples).unwrap_or(MAX_SEGMENT_SAMPLES)
 }
 
-/// Normalizes a word for boundary overlap matching by trimming edge punctuation and lowercasing.
-fn normalize_boundary_word(word: &str) -> String {
-    word.trim_matches(|c: char| !c.is_alphanumeric())
-        .to_lowercase()
+/// Compares two whitespace-separated tokens after trimming edge punctuation, case-insensitively,
+/// rejecting empty trimmed tokens without heap allocation.
+fn boundary_words_match(a: &str, b: &str) -> bool {
+    let a = a.trim_matches(|c: char| !c.is_alphanumeric());
+    let b = b.trim_matches(|c: char| !c.is_alphanumeric());
+    !a.is_empty()
+        && !b.is_empty()
+        && a.chars()
+            .flat_map(char::to_lowercase)
+            .eq(b.chars().flat_map(char::to_lowercase))
 }
 
 /// Returns the largest `1..=3` word suffix/prefix overlap between `prev_text` and `next_text`
-/// using case-insensitive, edge-punctuation-trimmed word comparison, or `0` if none matches.
+/// using zero-allocation case-insensitive, edge-punctuation-trimmed word comparison, or `0`.
 fn overlap_word_count(prev_text: &str, next_text: &str) -> usize {
-    let prev_words: Vec<String> = prev_text
-        .split_whitespace()
-        .map(normalize_boundary_word)
-        .collect();
-    let next_words: Vec<String> = next_text
-        .split_whitespace()
-        .map(normalize_boundary_word)
-        .collect();
-    let max_k = 3.min(prev_words.len()).min(next_words.len());
+    let mut prev_tail = [""; 3];
+    let mut prev_len = 0_usize;
+    for tok in prev_text.split_whitespace().rev().take(3) {
+        prev_tail[prev_len] = tok;
+        prev_len += 1;
+    }
+    prev_tail[..prev_len].reverse();
+
+    let mut next_head = [""; 3];
+    let mut next_len = 0_usize;
+    for tok in next_text.split_whitespace().take(3) {
+        next_head[next_len] = tok;
+        next_len += 1;
+    }
+
+    let max_k = prev_len.min(next_len);
     for k in (1..=max_k).rev() {
-        let suffix = &prev_words[prev_words.len() - k..];
-        let prefix = &next_words[..k];
-        if suffix == prefix && suffix.iter().all(|w| !w.is_empty()) {
+        let suffix = &prev_tail[prev_len - k..prev_len];
+        let prefix = &next_head[..k];
+        if suffix
+            .iter()
+            .zip(prefix.iter())
+            .all(|(a, b)| boundary_words_match(a, b))
+        {
             return k;
         }
     }
