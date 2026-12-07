@@ -8,7 +8,7 @@ Foundational domain types, fail-closed filesystem primitives, in-memory hygiene 
 - `domain`: Canonical types from `GLOSSARY.md` (`SpeakConfig`, `DictionaryEntry`, `SnippetEntry`, `TranscriptRecord`, `TranscriptSegment`, `SpeakerLabel`, `SessionMode`, `AppContext`) with bounded validation, redacted `Debug`, and drop zeroization.
 - `fs`: Fail-closed `0700`/`0600` directory and file primitives (`ensure_private_dir`, `validate_safe_subpath`, `StagedPrivateFile`, `atomic_write_private`, `read_bounded_private`) using `O_NOFOLLOW`, `openat`, `O_NONBLOCK`, and RAII cleanup guards.
 - `memory`: Zeroizing redacted containers (`SensitiveText`, `SensitiveBytes`, `SensitivePcm`), non-reallocating `FixedBuffer<T>`, and `disable_core_dumps()` (`setrlimit(RLIMIT_CORE, 0)`).
-- `crypto`: `ChaCha20-Poly1305` AEAD envelope with OS CSPRNG 96-bit nonces and mandatory `(record_id, format_version)` AAD, plus the `KeyProvider` seam.
+- `crypto`: `owoe-v1` `AES-256-GCM` AEAD envelope (`OWOE` magic, version, alg ID, key ID, OS CSPRNG 96-bit nonce, and mandatory `(format_version, alg_id, key_id, record_id)` AAD), plus the `KeyProvider` seam.
 
 ## Seams
 

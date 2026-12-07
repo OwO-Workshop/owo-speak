@@ -47,9 +47,9 @@ use owo_meeting::{
 };
 use owo_store::{
     ControlErrorBody, ControlPipeRpcRequest, ControlResponse, ControlSocketHandle,
-    ControlSocketServer, FeedbackStore, MAX_CONTROL_REQUEST_BYTES, MAX_DICTIONARY_ENTRIES,
-    RpcResponseSink, ServiceRpcHandler, ServiceRpcRequest, ServiceRpcResponse, StoredTranscript,
-    TranscriptStore, default_app_support_dir, default_config_dir, default_control_socket_path,
+    ControlSocketServer, FeedbackStore, MAX_CONTROL_REQUEST_BYTES, RpcResponseSink,
+    ServiceRpcHandler, ServiceRpcRequest, ServiceRpcResponse, StoredTranscript, TranscriptStore,
+    default_app_support_dir, default_config_dir, default_control_socket_path,
     default_transcript_store_dir, default_vault_dir, load_dictionary, load_snippets,
     render_transcript_markdown, save_dictionary_encrypted, save_snippets_encrypted,
     validate_non_tmp_dir, validate_transcript_id,
@@ -139,7 +139,8 @@ impl AppPaths {
     pub fn config_dir(&self) -> PathBuf {
         self.config_path
             .parent()
-            .unwrap_or(&self.config_path)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
             .to_path_buf()
     }
 }
@@ -1204,9 +1205,7 @@ where
     };
     entry.validate()?;
 
-    validate_non_tmp_dir(&env.paths.vocab_dir)?;
-    let vocab_dir = ensure_private_dir(&env.paths.vocab_dir)?;
-    let mut entries = load_snippets(&vocab_dir, &env.key_provider)?;
+    let mut entries = load_snippets(&env.paths.vocab_dir, &env.key_provider)?;
     if let Some(existing) = entries
         .iter_mut()
         .find(|s| s.trigger.eq_ignore_ascii_case(&entry.trigger))
@@ -1215,16 +1214,8 @@ where
     } else {
         entries.push(entry.clone());
     }
-    if entries.len() > owo_store::MAX_SNIPPET_ENTRIES {
-        return Err(owo_store::StoreError::LimitExceeded {
-            field: "snippets",
-            actual: entries.len(),
-            max: owo_store::MAX_SNIPPET_ENTRIES,
-        }
-        .into());
-    }
 
-    let path = save_snippets_encrypted(&vocab_dir, &env.key_provider, &entries)?;
+    let path = save_snippets_encrypted(&env.paths.vocab_dir, &env.key_provider, &entries)?;
     Ok(format!(
         "Saved snippet `{}` to {} (0600)\n",
         entry.trigger,
@@ -1244,9 +1235,7 @@ pub fn add_dictionary_entry<K: KeyProvider>(
     entry: DictionaryEntry,
 ) -> AppResult<PathBuf> {
     entry.validate()?;
-    validate_non_tmp_dir(vocab_dir)?;
-    let canonical_dir = ensure_private_dir(vocab_dir)?;
-    let mut entries = load_dictionary(&canonical_dir, key_provider)?;
+    let mut entries = load_dictionary(vocab_dir, key_provider)?;
     if let Some(existing) = entries
         .iter_mut()
         .find(|e| e.canonical.eq_ignore_ascii_case(&entry.canonical))
@@ -1259,15 +1248,7 @@ pub fn add_dictionary_entry<K: KeyProvider>(
     } else {
         entries.push(entry);
     }
-    if entries.len() > MAX_DICTIONARY_ENTRIES {
-        return Err(owo_store::StoreError::LimitExceeded {
-            field: "dictionary.entries",
-            actual: entries.len(),
-            max: MAX_DICTIONARY_ENTRIES,
-        }
-        .into());
-    }
-    let path = save_dictionary_encrypted(&canonical_dir, key_provider, &entries)?;
+    let path = save_dictionary_encrypted(vocab_dir, key_provider, &entries)?;
     Ok(path)
 }
 
@@ -1287,7 +1268,6 @@ pub fn remove_dictionary_entry<K: KeyProvider>(
             message: "dictionary term must not be empty".to_owned(),
         });
     }
-    validate_non_tmp_dir(vocab_dir)?;
     let entries = load_dictionary(vocab_dir, key_provider)?;
     let before = entries.len();
     let remaining: Vec<DictionaryEntry> = entries
@@ -1297,8 +1277,7 @@ pub fn remove_dictionary_entry<K: KeyProvider>(
     if remaining.len() == before {
         return Ok(false);
     }
-    let canonical_dir = ensure_private_dir(vocab_dir)?;
-    let _ = save_dictionary_encrypted(&canonical_dir, key_provider, &remaining)?;
+    let _ = save_dictionary_encrypted(vocab_dir, key_provider, &remaining)?;
     Ok(true)
 }
 

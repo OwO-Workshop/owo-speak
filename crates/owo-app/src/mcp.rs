@@ -1182,7 +1182,8 @@ where
         entries.push(entry.clone());
     }
 
-    persist_dictionary(&env.paths.vocab_dir, &env.key_provider, &entries)?;
+    let _ = save_dictionary_encrypted(&env.paths.vocab_dir, &env.key_provider, &entries)
+        .map_err(|e| e.to_string())?;
     Ok(json!({
         "status": "saved",
         "entry": entry,
@@ -1210,7 +1211,8 @@ where
     entries.retain(|e| !e.canonical.eq_ignore_ascii_case(canonical));
     let removed = entries.len() < before;
     if removed {
-        persist_dictionary(&env.paths.vocab_dir, &env.key_provider, &entries)?;
+        let _ = save_dictionary_encrypted(&env.paths.vocab_dir, &env.key_provider, &entries)
+            .map_err(|e| e.to_string())?;
     }
 
     Ok(json!({
@@ -1272,7 +1274,8 @@ where
         entries.push(entry.clone());
     }
 
-    persist_snippets(&env.paths.vocab_dir, &env.key_provider, &entries)?;
+    let _ = save_snippets_encrypted(&env.paths.vocab_dir, &env.key_provider, &entries)
+        .map_err(|e| e.to_string())?;
     Ok(json!({
         "status": "saved",
         "trigger": entry.trigger,
@@ -1300,7 +1303,8 @@ where
     entries.retain(|s| !s.trigger.eq_ignore_ascii_case(trigger));
     let removed = entries.len() < before;
     if removed {
-        persist_snippets(&env.paths.vocab_dir, &env.key_provider, &entries)?;
+        let _ = save_snippets_encrypted(&env.paths.vocab_dir, &env.key_provider, &entries)
+            .map_err(|e| e.to_string())?;
     }
 
     Ok(json!({
@@ -1435,31 +1439,6 @@ where
         "crypto_shredded": true,
         "normal_transcripts_untouched": true
     }))
-}
-
-/// Saves the dictionary atomically to encrypted `dictionary.owoe` (`0600`).
-///
-/// Fails with the underlying error text.
-fn persist_dictionary<K: KeyProvider>(
-    vocab_dir: &Path,
-    key_provider: &K,
-    entries: &[DictionaryEntry],
-) -> Result<(), String> {
-    let _ =
-        save_dictionary_encrypted(vocab_dir, key_provider, entries).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// Saves the snippets atomically to encrypted `snippets.owoe` (`0600`).
-///
-/// Fails with the underlying error text.
-fn persist_snippets<K: KeyProvider>(
-    vocab_dir: &Path,
-    key_provider: &K,
-    entries: &[SnippetEntry],
-) -> Result<(), String> {
-    let _ = save_snippets_encrypted(vocab_dir, key_provider, entries).map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 /// Parses `verbatim|light|medium` (trimmed, case-insensitive).

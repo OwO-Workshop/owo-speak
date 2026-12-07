@@ -164,12 +164,20 @@ impl<K: KeyProvider> TranscriptStore<K> {
             Err(OwoError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
                 let legacy_name = format!("{id}.owot");
                 let legacy_path = validate_safe_subpath(&self.root_dir, Path::new(&legacy_name))?;
-                if fs::symlink_metadata(&legacy_path).is_ok() {
-                    return Err(StoreError::Core(OwoError::InvalidEnvelope {
-                        reason: "legacy .owot transcript is unsupported; migrate to owoe-v1 AES-256-GCM",
-                    }));
+                match fs::symlink_metadata(&legacy_path) {
+                    Ok(_) => {
+                        return Err(StoreError::Core(OwoError::InvalidEnvelope {
+                            reason: "legacy .owot transcript is unsupported; migrate to owoe-v1 AES-256-GCM",
+                        }));
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(source) => {
+                        return Err(StoreError::Io {
+                            context: "inspect legacy transcript file",
+                            source,
+                        });
+                    }
                 }
-                return Ok(None);
             }
             Err(err) => return Err(StoreError::Core(err)),
         };

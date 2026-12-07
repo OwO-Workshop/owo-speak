@@ -1290,6 +1290,7 @@ fn dispatch_service_rpc(
 /// Returns defaults when `speak.toml` is absent. Fails when `config_dir` is a temp dir,
 /// or the file is unreadable, not private, over [`MAX_CONFIG_BYTES`], or invalid.
 fn load_readonly_speak_config(config_dir: &Path) -> StoreResult<SpeakConfig> {
+    validate_non_tmp_dir(config_dir)?;
     let speak_toml = config_dir.join("speak.toml");
     match fs::symlink_metadata(&speak_toml) {
         Ok(_) => {}
@@ -1301,7 +1302,6 @@ fn load_readonly_speak_config(config_dir: &Path) -> StoreResult<SpeakConfig> {
             });
         }
     }
-    validate_non_tmp_dir(config_dir)?;
     let raw = read_bounded_private(config_dir, Path::new("speak.toml"), MAX_CONFIG_BYTES as u64)?;
     let cfg = SpeakConfig::from_toml_bytes(&raw)?;
     Ok(cfg)

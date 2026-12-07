@@ -97,10 +97,10 @@ pub fn load_dictionary_encrypted<K: KeyProvider>(
     let Some(envelope) = read_optional_private_file(
         vault_dir,
         DICTIONARY_ENCRYPTED_FILENAME,
+        LEGACY_DICTIONARY_FILENAME,
         MAX_DICTIONARY_FILE_BYTES,
     )?
     else {
-        reject_legacy_vocab_file(vault_dir, LEGACY_DICTIONARY_FILENAME)?;
         return Ok(None);
     };
     let key = key_provider
@@ -167,10 +167,10 @@ pub fn load_snippets_encrypted<K: KeyProvider>(
     let Some(envelope) = read_optional_private_file(
         vault_dir,
         SNIPPETS_ENCRYPTED_FILENAME,
+        LEGACY_SNIPPETS_FILENAME,
         MAX_SNIPPETS_FILE_BYTES,
     )?
     else {
-        reject_legacy_vocab_file(vault_dir, LEGACY_SNIPPETS_FILENAME)?;
         return Ok(None);
     };
     let key = key_provider
@@ -210,32 +210,13 @@ pub fn load_snippets<K: KeyProvider>(
     Ok(load_snippets_encrypted(vault_dir, key_provider)?.unwrap_or_default())
 }
 
-/// Fails closed when a legacy `.owoc` file exists inside `vault_dir`.
-fn reject_legacy_vocab_file(vault_dir: &Path, legacy_filename: &str) -> StoreResult<()> {
-    match fs::symlink_metadata(vault_dir) {
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(source) => {
-            return Err(StoreError::Io {
-                context: "inspect vault directory for legacy vocab",
-                source,
-            });
-        }
-    }
-    let legacy_path = validate_safe_subpath(vault_dir, Path::new(legacy_filename))?;
-    if fs::symlink_metadata(&legacy_path).is_ok() {
-        return Err(StoreError::Core(OwoError::InvalidEnvelope {
-            reason: "legacy .owoc vocabulary file is unsupported; migrate to owoe-v1 AES-256-GCM",
-        }));
-    }
-    Ok(())
-}
-
 /// Reads an optional private `0600` file inside `vault_dir` (`0700`, non-symlink, non-`/tmp`),
-/// returning `Ok(None)` only when either `vault_dir` or `filename` does not exist.
+/// returning `Ok(None)` only when either `vault_dir` or `filename` (and its legacy `.owoc` twin)
+/// does not exist.
 fn read_optional_private_file(
     vault_dir: &Path,
     filename: &str,
+    legacy_filename: &str,
     max_bytes: u64,
 ) -> StoreResult<Option<Zeroizing<Vec<u8>>>> {
     validate_non_tmp_dir(vault_dir)?;
@@ -252,7 +233,19 @@ fn read_optional_private_file(
 
     match read_bounded_private(vault_dir, Path::new(filename), max_bytes) {
         Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
-        Err(OwoError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Ok(None),
+        Err(OwoError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            let legacy_path = validate_safe_subpath(vault_dir, Path::new(legacy_filename))?;
+            match fs::symlink_metadata(&legacy_path) {
+                Ok(_) => Err(StoreError::Core(OwoError::InvalidEnvelope {
+                    reason: "legacy .owoc vocabulary file is unsupported; migrate to owoe-v1 AES-256-GCM",
+                })),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+                Err(source) => Err(StoreError::Io {
+                    context: "inspect legacy vocab file",
+                    source,
+                }),
+            }
+        }
         Err(err) => Err(StoreError::Core(err)),
     }
 }
