@@ -1,4 +1,4 @@
-//! TDD tests for `ProgressiveAsrSession`: VAD pause dispatch (default `500 ms`),
+//! TDD tests for `ProgressiveAsrSession`: VAD pause dispatch (default `1_400 ms`),
 //! `10 s` lowest-energy window split, `< 100 ms` tail-only `finalize()` timing on
 //! 20+ second utterances, strict chronological ordering, silence gating, and `cancel()`.
 
@@ -130,9 +130,9 @@ impl AsrBackend for ClauseRecorderBackend {
 fn progressive_config_validates_bounds_on_both_sides() {
     let mut cfg = ProgressiveConfig::default();
     assert!(cfg.validate().is_ok());
-    assert!(
-        (450..=600).contains(&cfg.pause_threshold_ms),
-        "default clause pause should be in 450..=600 ms, got {}",
+    assert_eq!(
+        cfg.pause_threshold_ms, 1_400,
+        "default clause pause should be 1_400 ms, got {}",
         cfg.pause_threshold_ms
     );
 
@@ -185,10 +185,10 @@ fn dispatches_clauses_on_vad_pause_and_stitches_monotonic_timestamps() -> AsrRes
     let mut host_time = 1_000_000_u64;
 
     push_speech_ms(&mut session, 1_200, 0.2, &mut host_time)?;
-    // 320 ms of silence stays under the default 500 ms clause pause, so nothing splits.
-    push_silence_ms(&mut session, 320, &mut host_time)?;
+    // 1_200 ms of silence stays under the default 1_400 ms clause pause, so nothing splits.
+    push_silence_ms(&mut session, 1_200, &mut host_time)?;
     assert_eq!(session.progress().clauses_dispatched, 0);
-    // 224 ms more takes the pause to 544 ms, past 500 ms, so clause 0 dispatches.
+    // 224 ms more takes the pause to 1_424 ms, past 1_400 ms, so clause 0 dispatches.
     push_silence_ms(&mut session, 224, &mut host_time)?;
     assert_eq!(session.progress().clauses_dispatched, 1);
 
@@ -276,7 +276,7 @@ fn twenty_second_multi_clause_finalize_sends_only_tail_within_100ms_modeled_budg
 
     for clause_idx in 0..4 {
         push_speech_ms(&mut session, 5_000, 0.2, &mut host_time)?;
-        push_silence_ms(&mut session, 512, &mut host_time)?;
+        push_silence_ms(&mut session, 1_408, &mut host_time)?;
         assert_eq!(session.progress().clauses_dispatched, clause_idx + 1);
     }
     // Hang guard only: the backend returns at once, so 10 s means the worker deadlocked.
@@ -354,10 +354,10 @@ fn twenty_second_multi_clause_finalize_completes_under_100ms_tail_budget() -> As
         ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
     let mut host_time = 0_u64;
 
-    // 4 clauses * 5 s = 20 s of speech, each closed by a 512 ms pause (>= 500 ms default).
+    // 4 clauses * 5 s = 20 s of speech, each closed by a 1_408 ms pause (>= 1_400 ms default).
     for clause_idx in 0..4 {
         push_speech_ms(&mut session, 5_000, 0.2, &mut host_time)?;
-        push_silence_ms(&mut session, 512, &mut host_time)?;
+        push_silence_ms(&mut session, 1_408, &mut host_time)?;
         assert_eq!(session.progress().clauses_dispatched, clause_idx + 1);
     }
 
@@ -458,7 +458,7 @@ fn cancel_aborts_queued_clauses_cleanly_without_hanging() -> AsrResult<()> {
     let mut host_time = 0_u64;
     for _ in 0..5 {
         push_speech_ms(&mut session, 600, 0.2, &mut host_time)?;
-        push_silence_ms(&mut session, 512, &mut host_time)?;
+        push_silence_ms(&mut session, 1_408, &mut host_time)?;
     }
     let start = Instant::now();
     session.cancel();
@@ -491,7 +491,7 @@ fn finalize_returns_error_when_worker_thread_panics() -> AsrResult<()> {
         ProgressiveAsrSession::start(Box::new(PanickingBackend), ProgressiveConfig::default())?;
     let mut host_time = 0_u64;
     push_speech_ms(&mut session, 600, 0.2, &mut host_time)?;
-    push_silence_ms(&mut session, 512, &mut host_time)?;
+    push_silence_ms(&mut session, 1_408, &mut host_time)?;
     let result = session.finalize();
     assert!(
         matches!(&result, Err(AsrError::InferenceFailed { detail, .. }) if detail.contains("panicked")),
@@ -526,7 +526,7 @@ fn variable_clause_latencies_preserve_strict_chronological_order_and_propagate_e
     let mut host_time = 0_u64;
     for _ in 0..2 {
         push_speech_ms(&mut session, 800, 0.2, &mut host_time)?;
-        push_silence_ms(&mut session, 512, &mut host_time)?;
+        push_silence_ms(&mut session, 1_408, &mut host_time)?;
     }
     push_speech_ms(&mut session, 800, 0.2, &mut host_time)?;
 
@@ -621,9 +621,9 @@ fn pre_speech_lookback_ring_prepends_200ms_and_retains_160ms_trailing_pad() -> A
         host_time += FRAME_DURATION_MS * 1_000_000;
     }
 
-    // 160 ms (10 frames) of speech, then a 512 ms pause (32 frames, >= 500 ms default).
+    // 160 ms (10 frames) of speech, then a 1_408 ms pause (88 frames, >= 1_400 ms default).
     push_speech_ms(&mut session, 160, 0.20, &mut host_time)?;
-    push_silence_ms(&mut session, 512, &mut host_time)?;
+    push_silence_ms(&mut session, 1_408, &mut host_time)?;
     assert_eq!(session.progress().clauses_dispatched, 1);
 
     let transcript = session.finalize()?;
@@ -720,7 +720,7 @@ fn asymmetric_vad_hysteresis_applies_start_continue_and_180ms_hangover() -> AsrR
     );
 
     // 4. 12 silent frames (192 ms) outlast the hangover, so 0.33 (< 0.42) no longer resets the
-    //    pause; 20 more frames reach 512 ms >= 500 ms default and dispatch the clause.
+    //    pause; 76 more frames reach 1_408 ms >= 1_400 ms default and dispatch the clause.
     for _ in 0..12 {
         session.push_frame(
             &silent,
@@ -732,7 +732,7 @@ fn asymmetric_vad_hysteresis_applies_start_continue_and_180ms_hangover() -> AsrR
         )?;
         host_time += FRAME_DURATION_MS * 1_000_000;
     }
-    for _ in 0..20 {
+    for _ in 0..76 {
         session.push_frame(
             &silent,
             VadDecision {
@@ -830,7 +830,7 @@ fn progressive_session_marks_dispatched_requests_as_progressive_chunks() -> AsrR
     )?;
     let mut host_time = 0_u64;
     push_speech_ms(&mut session, 800, 0.2, &mut host_time)?;
-    push_silence_ms(&mut session, 512, &mut host_time)?;
+    push_silence_ms(&mut session, 1_408, &mut host_time)?;
     push_speech_ms(&mut session, 800, 0.2, &mut host_time)?;
     let _ = session.finalize()?;
 
@@ -838,5 +838,193 @@ fn progressive_session_marks_dispatched_requests_as_progressive_chunks() -> AsrR
         .lock()
         .map_err(|_| AsrError::WorkerDisconnected)?;
     assert_eq!(*flags, vec![true, true]);
+    Ok(())
+}
+
+#[test]
+fn natural_mid_sentence_pause_under_1400ms_does_not_split_utterance() -> AsrResult<()> {
+    assert_eq!(owo_asr::DEFAULT_CLAUSE_PAUSE_MS, 1_400);
+    let backend = FixtureAsrBackend::new(vec![FixtureResponse::Text {
+        text: "continuous thought after thinking pause".to_owned(),
+        confidence: 0.95,
+        delay: None,
+    }]);
+    let mut session =
+        ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
+    let mut host_time = 0_u64;
+
+    push_speech_ms(&mut session, 1_200, 0.2, &mut host_time)?;
+    push_silence_ms(&mut session, 512, &mut host_time)?;
+    assert_eq!(session.progress().clauses_dispatched, 0);
+    push_silence_ms(&mut session, 784, &mut host_time)?;
+    assert_eq!(session.progress().clauses_dispatched, 0);
+
+    push_speech_ms(&mut session, 1_200, 0.2, &mut host_time)?;
+    assert_eq!(session.progress().clauses_dispatched, 0);
+
+    push_silence_ms(&mut session, 1_408, &mut host_time)?;
+    assert_eq!(session.progress().clauses_dispatched, 1);
+
+    let transcript = session.finalize()?;
+    assert_eq!(
+        transcript.full_text().expose(),
+        "continuous thought after thinking pause"
+    );
+    assert_eq!(transcript.metrics.clauses_dispatched, 1);
+    Ok(())
+}
+
+#[test]
+fn max_window_overlap_split_deduplicates_1_to_3_word_boundary_overlaps() -> AsrResult<()> {
+    let cases = [
+        (
+            "we should deploy the release",
+            "release tomorrow morning",
+            "we should deploy the release tomorrow morning",
+            2_usize,
+        ),
+        (
+            "we should deploy, the release.",
+            "The release! tomorrow morning",
+            "we should deploy, the release. tomorrow morning",
+            2_usize,
+        ),
+        (
+            "alpha beta gamma delta epsilon",
+            "gamma delta epsilon zeta eta",
+            "alpha beta gamma delta epsilon zeta eta",
+            2_usize,
+        ),
+        (
+            "hello world today",
+            "World, today.",
+            "hello world today",
+            1_usize,
+        ),
+        (
+            "hello world today",
+            "world today ...",
+            "hello world today",
+            1_usize,
+        ),
+    ];
+
+    for (first, second, expected, expected_segments) in cases {
+        let backend = FixtureAsrBackend::new(vec![
+            FixtureResponse::Text {
+                text: first.to_owned(),
+                confidence: 0.95,
+                delay: None,
+            },
+            FixtureResponse::Text {
+                text: second.to_owned(),
+                confidence: 0.95,
+                delay: None,
+            },
+        ]);
+        let mut session =
+            ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
+        let mut host_time = 0_u64;
+        push_speech_ms(&mut session, 9_000, 0.25, &mut host_time)?;
+        push_speech_ms(&mut session, 160, 0.015, &mut host_time)?;
+        push_speech_ms(&mut session, 1_000, 0.25, &mut host_time)?;
+        assert_eq!(session.progress().clauses_dispatched, 1);
+
+        let transcript = session.finalize()?;
+        assert_eq!(
+            transcript.full_text().expose(),
+            expected,
+            "failed overlap dedup for ({first:?}, {second:?})"
+        );
+        assert_eq!(transcript.segments.len(), expected_segments);
+
+        let mut prev_word_end = 0_u64;
+        for seg in &transcript.segments {
+            assert_eq!(
+                seg.words.len(),
+                seg.text.expose().split_whitespace().count()
+            );
+            assert!(seg.end_ms >= seg.start_ms);
+            for word in &seg.words {
+                assert!(word.start_ms >= prev_word_end);
+                assert!(word.end_ms >= word.start_ms);
+                prev_word_end = word.end_ms;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn natural_vad_pause_split_preserves_intentional_boundary_word_repeats() -> AsrResult<()> {
+    let backend = FixtureAsrBackend::new(vec![
+        FixtureResponse::Text {
+            text: "the team said yes".to_owned(),
+            confidence: 0.95,
+            delay: None,
+        },
+        FixtureResponse::Text {
+            text: "yes indeed".to_owned(),
+            confidence: 0.95,
+            delay: None,
+        },
+    ]);
+    let mut session =
+        ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
+    let mut host_time = 0_u64;
+
+    push_speech_ms(&mut session, 1_200, 0.2, &mut host_time)?;
+    push_silence_ms(&mut session, 1_408, &mut host_time)?;
+    assert_eq!(session.progress().clauses_dispatched, 1);
+    push_speech_ms(&mut session, 1_200, 0.2, &mut host_time)?;
+
+    let transcript = session.finalize()?;
+    assert_eq!(
+        transcript.full_text().expose(),
+        "the team said yes yes indeed"
+    );
+    assert_eq!(transcript.segments.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn overlap_dedup_skipped_when_preceding_clause_suppressed_post_asr() -> AsrResult<()> {
+    let backend = FixtureAsrBackend::new(vec![
+        FixtureResponse::Text {
+            text: "we should ship now".to_owned(),
+            confidence: 0.95,
+            delay: None,
+        },
+        FixtureResponse::Text {
+            text: "[BLANK_AUDIO]".to_owned(),
+            confidence: 0.95,
+            delay: None,
+        },
+        FixtureResponse::Text {
+            text: "now let us verify".to_owned(),
+            confidence: 0.95,
+            delay: None,
+        },
+    ]);
+    let mut session =
+        ProgressiveAsrSession::start(Box::new(backend), ProgressiveConfig::default())?;
+    let mut host_time = 0_u64;
+
+    push_speech_ms(&mut session, 9_000, 0.25, &mut host_time)?;
+    push_speech_ms(&mut session, 160, 0.015, &mut host_time)?;
+    push_speech_ms(&mut session, 1_000, 0.25, &mut host_time)?;
+    assert_eq!(session.progress().clauses_dispatched, 1);
+
+    push_speech_ms(&mut session, 8_000, 0.25, &mut host_time)?;
+    push_speech_ms(&mut session, 160, 0.015, &mut host_time)?;
+    push_speech_ms(&mut session, 1_000, 0.25, &mut host_time)?;
+    assert_eq!(session.progress().clauses_dispatched, 2);
+
+    let transcript = session.finalize()?;
+    assert_eq!(
+        transcript.full_text().expose(),
+        "we should ship now now let us verify"
+    );
+    assert_eq!(transcript.segments.len(), 2);
     Ok(())
 }

@@ -69,7 +69,7 @@ const STANDALONE_OUTRO_BOH: &[&str] = &[
     "copyright",
 ];
 
-/// Ambiguous short phrases Whisper frequently hallucinates on silence/non-speech audio.
+/// Ambiguous short phrases Parakeet/Whisper frequently hallucinate on silence/non-speech audio.
 /// Gated on short/low-speech or low-confidence acoustic signals to avoid false drops in speech.
 const ACOUSTIC_GATED_BOH: &[&str] = &[
     "thank you",
@@ -78,6 +78,11 @@ const ACOUSTIC_GATED_BOH: &[&str] = &[
     "you",
     "goodbye",
     "thank you so much",
+    "mm-hmm",
+    "mm hmm",
+    "mhm",
+    "uh-huh",
+    "uh huh",
 ];
 
 /// Non-speech bracketed or symbolic phantom tokens emitted by ASR models on noise.
