@@ -14,6 +14,8 @@ compile_error!("owo-meeting targets Apple Silicon macOS (aarch64-apple-darwin) e
 pub mod bleed;
 /// Validated Meeting Mode configuration (`TapMode`, permission monitor, bleed guard, VAD).
 pub mod config;
+/// Pure, clock-injected CoreAudio process-based automatic meeting detector (`MeetingDetector`).
+pub mod detector;
 /// Local Apple Silicon multi-speaker diarization (`SpeakerDiarizer`, online cosine clustering, bundle probe).
 pub mod diarizer;
 /// Typed fail-closed errors and System Settings permission guidance for `owo-meeting`.
@@ -42,6 +44,9 @@ pub use config::{
     MAX_PERMISSION_ZERO_WINDOW_MS, MAX_TAP_BUNDLE_IDS, MAX_TRANSCRIPT_DEDUP_WINDOW_MS,
     MIN_MEETING_CLAUSE_PAUSE_MS, MIN_PERMISSION_ZERO_WINDOW_MS, MeetingConfig,
     PermissionMonitorConfig, TapMode,
+};
+pub use detector::{
+    DetectedMeetingApp, DetectorEvent, DetectorState, MeetingDetector, normalize_meeting_bundle_id,
 };
 pub use diarizer::{
     AcousticSpeakerDiarizer, AcousticSpeakerEmbedder, DEFAULT_CENTROID_UPDATE_WEIGHT,

@@ -35,7 +35,8 @@ use objc2_core_audio::{
     kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyProcessObjectList,
     kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyElementMain,
     kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject, kAudioObjectUnknown,
-    kAudioProcessPropertyBundleID, kAudioProcessPropertyIsRunningOutput,
+    kAudioProcessPropertyBundleID, kAudioProcessPropertyIsRunningInput,
+    kAudioProcessPropertyIsRunningOutput, kAudioProcessPropertyPID,
     kAudioSubTapDriftCompensationKey, kAudioSubTapDriftCompensationQualityKey, kAudioSubTapUIDKey,
     kAudioTapPropertyFormat, kAudioTapPropertyUID,
 };
@@ -146,8 +147,12 @@ pub trait MicAudioSource: Send {
 pub struct AudioProcessInfo {
     /// CoreAudio process `AudioObjectID`.
     pub object_id: AudioObjectID,
+    /// POSIX process identifier (`kAudioProcessPropertyPID`), or `0` if unavailable.
+    pub pid: i32,
     /// macOS bundle identifier (`kAudioProcessPropertyBundleID`), if present.
     pub bundle_id: Option<String>,
+    /// Whether `kAudioProcessPropertyIsRunningInput` currently reports non-zero.
+    pub is_running_input: bool,
     /// Whether `kAudioProcessPropertyIsRunningOutput` currently reports non-zero.
     pub is_running_output: bool,
 }
@@ -1060,11 +1065,12 @@ pub fn translate_pid_to_process_object(pid: i32) -> MeetingResult<AudioObjectID>
 }
 
 /// Enumerates CoreAudio audio-client processes (`kAudioHardwarePropertyProcessObjectList`),
-/// reading each process's bundle ID (`kAudioProcessPropertyBundleID`) and active output flag
-/// (`kAudioProcessPropertyIsRunningOutput`).
+/// reading each process's PID (`kAudioProcessPropertyPID`), bundle ID
+/// (`kAudioProcessPropertyBundleID`), active input flag (`kAudioProcessPropertyIsRunningInput`),
+/// and active output flag (`kAudioProcessPropertyIsRunningOutput`).
 ///
-/// A process whose bundle id or output flag cannot be read gets `None` / `false`. Fails with
-/// [`MeetingError::CoreAudio`] when the list itself cannot be read.
+/// A process whose PID, bundle id, input flag, or output flag cannot be read gets `0` / `None` /
+/// `false`. Fails with [`MeetingError::CoreAudio`] when the list itself cannot be read.
 pub fn list_audio_processes() -> MeetingResult<Vec<AudioProcessInfo>> {
     let address = AudioObjectPropertyAddress {
         mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -1128,12 +1134,20 @@ pub fn list_audio_processes() -> MeetingResult<Vec<AudioProcessInfo>> {
         if object_id == kAudioObjectUnknown {
             continue;
         }
+        let pid = query_u32_property(object_id, kAudioProcessPropertyPID)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(0);
         let bundle_id = query_cf_string_property(object_id, kAudioProcessPropertyBundleID);
+        let is_running_input = query_u32_property(object_id, kAudioProcessPropertyIsRunningInput)
+            .is_some_and(|v| v != 0);
         let is_running_output = query_u32_property(object_id, kAudioProcessPropertyIsRunningOutput)
             .is_some_and(|v| v != 0);
         out.push(AudioProcessInfo {
             object_id,
+            pid,
             bundle_id,
+            is_running_input,
             is_running_output,
         });
     }
@@ -2253,17 +2267,23 @@ mod tests {
         let procs = vec![
             AudioProcessInfo {
                 object_id: 100,
+                pid: 1001,
                 bundle_id: Some("dev.constdecimalserrno.owo-speak".to_owned()),
+                is_running_input: true,
                 is_running_output: true,
             },
             AudioProcessInfo {
                 object_id: 200,
+                pid: 1002,
                 bundle_id: Some("com.spotify.client".to_owned()),
+                is_running_input: false,
                 is_running_output: true,
             },
             AudioProcessInfo {
                 object_id: 300,
+                pid: 1003,
                 bundle_id: Some("us.zoom.xos".to_owned()),
+                is_running_input: false,
                 is_running_output: false,
             },
         ];
