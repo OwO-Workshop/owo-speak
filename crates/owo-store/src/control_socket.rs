@@ -1,4 +1,4 @@
-//! Opt-in, `getpeereid()`-authenticated read-only Unix domain control socket for OwO Mux.
+//! Opt-in, `getpeereid()` + `LOCAL_PEERTOKEN`-authenticated read-only Unix domain control socket for OwO Mux.
 
 use std::fmt;
 use std::fs::{self, Permissions};
@@ -32,7 +32,7 @@ use crate::vocab::{VocabLoadMode, load_dictionary, load_snippets};
 
 /// Protocol schema version advertised by the `status` operation (`v2` backwards-compatible).
 pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
-/// Maximum concurrent `getpeereid()`-authenticated `watch_events` NDJSON streaming clients.
+/// Maximum concurrent `getpeereid()` + `LOCAL_PEERTOKEN`-authenticated `watch_events` NDJSON streaming clients.
 pub const MAX_WATCH_EVENT_CLIENTS: usize = 4;
 /// Bounded per-client event queue depth for `watch_events` subscribers.
 pub const MAX_WATCH_EVENT_QUEUE: usize = 64;
@@ -51,8 +51,49 @@ const READ_CHUNK_BYTES: usize = 1024;
 const POSIX_MODE_MASK: u32 = 0o7777;
 /// Pause after a failed `accept()` so a persistent error (e.g. `EMFILE`) cannot spin the thread.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+/// macOS Unix-domain socket option level (`SOL_LOCAL` from `<sys/un.h>`).
+const SOL_LOCAL: libc::c_int = 0;
+/// macOS socket option retrieving the peer's kernel `audit_token_t` (`LOCAL_PEERTOKEN` from `<sys/un.h>`).
+const LOCAL_PEERTOKEN: libc::c_int = 0x006;
+/// Kernel sentinel for an unset `audit_token_t` (`INVALID_AUDIT_TOKEN_VALUE` from `<mach/message.h>`).
+const INVALID_AUDIT_TOKEN: [u32; 8] = [u32::MAX; 8];
 /// Process-wide umask mutex serializing temporary `umask(0o077)` transitions around `bind()`.
 static UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+/// C ABI layout of macOS `audit_token_t` (`unsigned int val[8]` from `<mach/message.h>`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawAuditToken {
+    /// Eight 32-bit audit token words populated by the kernel.
+    val: [u32; 8],
+}
+
+#[link(name = "bsm")]
+unsafe extern "C" {
+    fn audit_token_to_euid(atoken: RawAuditToken) -> libc::uid_t;
+    fn audit_token_to_egid(atoken: RawAuditToken) -> libc::gid_t;
+    fn audit_token_to_pid(atoken: RawAuditToken) -> libc::pid_t;
+    fn audit_token_to_pidversion(atoken: RawAuditToken) -> libc::c_int;
+}
+
+/// Verified peer identity extracted from `getpeereid(2)` and macOS `LOCAL_PEERTOKEN`.
+///
+/// `audit_token` preserves the kernel's 32-byte `audit_token_t` words so callers can pass it
+/// directly to Security.framework (`SecCodeCopyGuestWithAttributes` / `kSecGuestAttributeAudit`)
+/// or policy/audit logging without PID-reuse races.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCredentials {
+    /// Verified peer effective UID (matches `geteuid()`, `getpeereid(2)`, and `LOCAL_PEERTOKEN`).
+    pub euid: u32,
+    /// Verified peer effective GID (matches both `getpeereid(2)` and `LOCAL_PEERTOKEN`).
+    pub egid: u32,
+    /// Peer process ID extracted from `LOCAL_PEERTOKEN`.
+    pub pid: i32,
+    /// Peer process ID version extracted from `LOCAL_PEERTOKEN` (prevents PID-reuse races).
+    pub pidversion: i32,
+    /// Raw kernel `audit_token_t` words (`val[8]`) for code-signing and policy checks.
+    pub audit_token: [u32; 8],
+}
 
 /// Serde default for `list_transcripts.limit`: [`DEFAULT_PAGE_LIMIT`].
 fn default_page_limit() -> usize {
@@ -281,7 +322,7 @@ pub enum ControlRequest {
     GetSettings,
     /// Returns local feedback vault counts & metrics ONLY (zero raw transcript text).
     GetFeedbackSummary,
-    /// Subscribes to a bounded real-time NDJSON event stream (max 4 `getpeereid()` clients).
+    /// Subscribes to a bounded real-time NDJSON event stream (max 4 `getpeereid()` + `LOCAL_PEERTOKEN` clients).
     WatchEvents,
     /// Service RPC: start dictation capture.
     #[serde(rename = "dictation.start")]
@@ -634,16 +675,91 @@ pub fn check_peer_euid(peer_euid: u32, expected_euid: u32) -> StoreResult<()> {
     Ok(())
 }
 
-/// Verifies via macOS `getpeereid(2)` that the connected Unix socket peer matches `geteuid()`.
+/// Validates a raw macOS `audit_token_t` against `expected_euid` using `libbsm`.
 ///
-/// Returns the peer's effective UID. Fails with [`StoreError::PeerAuthFailed`] when
-/// `getpeereid` fails, or [`StoreError::PeerUidMismatch`] for another user's process.
-pub fn verify_peer_credentials(stream: &UnixStream) -> StoreResult<u32> {
+/// Fails closed with [`StoreError::PeerAuthFailed`] on an unset (`[u32::MAX; 8]`), all-zero,
+/// or non-positive-PID token, and with [`StoreError::PeerUidMismatch`] when the token's EUID
+/// does not match `expected_euid`.
+pub fn check_peer_audit_token(
+    audit_token: [u32; 8],
+    expected_euid: u32,
+) -> StoreResult<PeerCredentials> {
+    if audit_token == INVALID_AUDIT_TOKEN || audit_token == [0; 8] {
+        return Err(StoreError::PeerAuthFailed {
+            reason: "LOCAL_PEERTOKEN returned an unset audit token".to_owned(),
+        });
+    }
+    let raw = RawAuditToken { val: audit_token };
+    // SAFETY: `RawAuditToken` matches `audit_token_t` (`unsigned int val[8]`); `libbsm` accessors are pure.
+    let (euid, egid, pid, pidversion) = unsafe {
+        (
+            audit_token_to_euid(raw),
+            audit_token_to_egid(raw),
+            audit_token_to_pid(raw),
+            audit_token_to_pidversion(raw),
+        )
+    };
+    check_peer_euid(euid, expected_euid)?;
+    if pid <= 0 {
+        return Err(StoreError::PeerAuthFailed {
+            reason: format!("LOCAL_PEERTOKEN returned non-positive peer pid {pid}"),
+        });
+    }
+    Ok(PeerCredentials {
+        euid,
+        egid,
+        pid,
+        pidversion,
+        audit_token,
+    })
+}
+
+/// Reads the kernel `audit_token_t` for `fd` via `getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, ...)`.
+///
+/// Fails closed with [`StoreError::PeerAuthFailed`] if the syscall fails or returns fewer/more
+/// bytes than `size_of::<RawAuditToken>()`.
+fn read_peer_audit_token_fd(fd: libc::c_int) -> StoreResult<[u32; 8]> {
+    let mut raw = RawAuditToken {
+        val: INVALID_AUDIT_TOKEN,
+    };
+    let expected_len = std::mem::size_of::<RawAuditToken>() as libc::socklen_t;
+    let mut len = expected_len;
+    // SAFETY: `raw` is a writable `expected_len`-byte `audit_token_t` and `len` is initialized to `expected_len`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_LOCAL,
+            LOCAL_PEERTOKEN,
+            (&raw mut raw).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        let os_err = std::io::Error::last_os_error();
+        return Err(StoreError::PeerAuthFailed {
+            reason: format!("getsockopt(LOCAL_PEERTOKEN) failed: {os_err}"),
+        });
+    }
+    if len != expected_len {
+        return Err(StoreError::PeerAuthFailed {
+            reason: format!(
+                "getsockopt(LOCAL_PEERTOKEN) returned {len} bytes, expected {expected_len}"
+            ),
+        });
+    }
+    Ok(raw.val)
+}
+
+/// Verifies via macOS `getpeereid(2)` and `LOCAL_PEERTOKEN` (`getsockopt`) that the connected
+/// Unix socket peer matches `geteuid()`, returning its verified [`PeerCredentials`].
+///
+/// Fails closed with [`StoreError::PeerAuthFailed`] when `getpeereid`, `LOCAL_PEERTOKEN`, or
+/// cross-checks fail, or [`StoreError::PeerUidMismatch`] for another user's process.
+pub fn verify_peer_credentials(stream: &UnixStream) -> StoreResult<PeerCredentials> {
     let mut peer_euid: libc::uid_t = 0;
     let mut peer_egid: libc::gid_t = 0;
     let fd = stream.as_raw_fd();
-    // SAFETY: `fd` is a valid open Unix domain socket owned by `stream`; `peer_euid` and
-    // `peer_egid` are valid writable stack pointers for `getpeereid(2)`.
+    // SAFETY: `fd` is a valid open Unix socket owned by `stream`; `peer_euid`/`peer_egid` are writable stack pointers.
     let rc = unsafe { libc::getpeereid(fd, &raw mut peer_euid, &raw mut peer_egid) };
     if rc != 0 {
         let os_err = std::io::Error::last_os_error();
@@ -653,7 +769,18 @@ pub fn verify_peer_credentials(stream: &UnixStream) -> StoreResult<u32> {
     }
     let expected_euid = current_euid();
     check_peer_euid(peer_euid, expected_euid)?;
-    Ok(peer_euid)
+
+    let raw_token = read_peer_audit_token_fd(fd)?;
+    let creds = check_peer_audit_token(raw_token, expected_euid)?;
+    if creds.egid != peer_egid {
+        return Err(StoreError::PeerAuthFailed {
+            reason: format!(
+                "LOCAL_PEERTOKEN egid {} does not match getpeereid egid {peer_egid}",
+                creds.egid
+            ),
+        });
+    }
+    Ok(creds)
 }
 
 /// Dispatches a single raw JSON request frame against `store` and `config_dir`, returning
@@ -1175,7 +1302,7 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
         &self.socket_path
     }
 
-    /// Accepts, authenticates (`getpeereid()`), and serves one connection synchronously.
+    /// Accepts, authenticates (`getpeereid()` + `LOCAL_PEERTOKEN`), and serves one connection synchronously.
     ///
     /// Uses a fresh empty live state. Fails when the listener was already spawned, or on an
     /// accept, auth, or I/O error.
@@ -1732,9 +1859,9 @@ fn run_accept_loop(
     }
 }
 
-/// Authenticates an accepted peer via `getpeereid()` BEFORE reading payload bytes,
-/// reads one bounded request frame, and either writes a structured JSON response or
-/// upgrades the connection into a bounded `watch_events` NDJSON stream (max 4 clients).
+/// Authenticates an accepted peer via `getpeereid()` and `LOCAL_PEERTOKEN` BEFORE reading
+/// payload bytes, reads one bounded request frame, and either writes a structured JSON response
+/// or upgrades the connection into a bounded `watch_events` NDJSON stream (max 4 clients).
 ///
 /// An oversized frame gets a `request_too_large` reply, not an error. Fails on a timeout setup,
 /// auth, read, or write error.
@@ -1759,7 +1886,6 @@ fn serve_connection<K: KeyProvider>(
             source,
         })?;
 
-    // Auth before the first read: another user's process never gets a byte parsed.
     verify_peer_credentials(&stream)?;
 
     let frame = match read_bounded_request_frame(&mut stream) {
@@ -2176,6 +2302,15 @@ mod tests {
                 .is_empty()
         );
         Ok(())
+    }
+
+    #[test]
+    fn read_peer_audit_token_fails_closed_on_invalid_fd() {
+        let err = read_peer_audit_token_fd(-1);
+        assert!(
+            matches!(err, Err(StoreError::PeerAuthFailed { ref reason }) if reason.contains("LOCAL_PEERTOKEN")),
+            "expected PeerAuthFailed for invalid fd, got {err:?}"
+        );
     }
 
     #[test]

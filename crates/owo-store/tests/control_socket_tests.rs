@@ -1,4 +1,4 @@
-//! TDD tests for `owo_store::control_socket` opt-in, `getpeereid()`-authenticated read-only IPC.
+//! TDD tests for `owo_store::control_socket` `getpeereid()` + `LOCAL_PEERTOKEN`-authenticated IPC.
 
 use std::fs::{self, Permissions};
 use std::io::ErrorKind;
@@ -16,13 +16,13 @@ use owo_core::{
 use owo_store::{
     CONTROL_PROTOCOL_VERSION, ControlErrorBody, ControlPipeMessage, ControlRequest,
     ControlResponse, ControlSocketClient, ControlSocketServer, DictationActionResponse,
-    DictionaryResponse, MAX_CONTROL_REQUEST_BYTES, MeetingActionResponse,
+    DictionaryResponse, MAX_CONTROL_REQUEST_BYTES, MeetingActionResponse, PeerCredentials,
     PermissionOpenSettingsResponse, PermissionRequestAction, PermissionRequestResponse,
     PermissionsStatusResponse, ServicePermissionKind, ServiceRpcRequest, ServiceRpcResponse,
     ServiceSettingsPane, SettingsResponse, SnippetsResponse, StatusResponse, StoreError,
     StoredTranscript, TranscriptAppContext, TranscriptCopyResponse, TranscriptFlagResponse,
-    TranscriptPage, TranscriptStore, TranscriptViewResponse, VocabLoadMode, check_peer_euid,
-    save_dictionary_encrypted, save_snippets_encrypted, verify_peer_credentials,
+    TranscriptPage, TranscriptStore, TranscriptViewResponse, VocabLoadMode, check_peer_audit_token,
+    check_peer_euid, save_dictionary_encrypted, save_snippets_encrypted, verify_peer_credentials,
 };
 use zeroize::Zeroizing;
 
@@ -206,10 +206,48 @@ fn peer_euid_verification_and_socket_hardening() -> Result<(), Box<dyn std::erro
     ));
 
     let (a, _b) = UnixStream::pair()?;
-    let peer_uid = verify_peer_credentials(&a)?;
+    let peer: PeerCredentials = verify_peer_credentials(&a)?;
     // SAFETY: `geteuid` takes no arguments and never fails.
     let expected_uid = unsafe { libc::geteuid() };
-    assert_eq!(peer_uid, expected_uid);
+    assert_eq!(peer.euid, expected_uid);
+    assert_eq!(peer.pid, i32::try_from(std::process::id())?);
+    assert_ne!(peer.audit_token, [u32::MAX; 8]);
+    assert_ne!(peer.audit_token, [0; 8]);
+
+    let verified = check_peer_audit_token(peer.audit_token, expected_uid)?;
+    assert_eq!(verified, peer);
+
+    let other_uid = expected_uid.wrapping_add(1);
+    assert!(matches!(
+        check_peer_audit_token(peer.audit_token, other_uid),
+        Err(StoreError::PeerUidMismatch {
+            peer_euid,
+            expected_euid,
+        }) if peer_euid == expected_uid && expected_euid == other_uid
+    ));
+
+    assert!(matches!(
+        check_peer_audit_token([u32::MAX; 8], expected_uid),
+        Err(StoreError::PeerAuthFailed { .. })
+    ));
+    assert!(matches!(
+        check_peer_audit_token([0; 8], expected_uid),
+        Err(StoreError::PeerAuthFailed { .. })
+    ));
+
+    /// Word index of the peer PID in XNU's `audit_token_t` (`val[5]`).
+    const AUDIT_TOKEN_PID_WORD_INDEX: usize = 5;
+    let mut bad_pid_token = peer.audit_token;
+    bad_pid_token[AUDIT_TOKEN_PID_WORD_INDEX] = 0;
+    assert!(matches!(
+        check_peer_audit_token(bad_pid_token, expected_uid),
+        Err(StoreError::PeerAuthFailed { .. })
+    ));
+    bad_pid_token[AUDIT_TOKEN_PID_WORD_INDEX] = (-1_i32) as u32;
+    assert!(matches!(
+        check_peer_audit_token(bad_pid_token, expected_uid),
+        Err(StoreError::PeerAuthFailed { .. })
+    ));
 
     let fixture = ShortTestDir::new("hard")?;
     let store = Arc::new(TranscriptStore::open(
