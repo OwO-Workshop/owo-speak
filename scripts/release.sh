@@ -30,7 +30,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-cp -R -- "$APP" "$STAGING_DIR/OwO Speak.app"
+ditto "$APP" "$STAGING_DIR/OwO Speak.app"
 ln -s /Applications "$STAGING_DIR/Applications"
 
 rm -f -- "$OUT_DIR/$DMG_NAME" "$OUT_DIR/SHA256SUMS.txt"

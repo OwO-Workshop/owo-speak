@@ -35,14 +35,14 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          if ! printf '%s\n' "$TAG_NAME" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            printf 'ERROR: tag %s is not valid SemVer vX.Y.Z.\n' "$TAG_NAME" >&2
+            exit 1
+          fi
           git fetch --force origin "refs/tags/${TAG_NAME}:refs/tags/${TAG_NAME}"
           OBJ_TYPE="$(git cat-file -t "refs/tags/${TAG_NAME}")"
           if [ "$OBJ_TYPE" != "tag" ]; then
             printf 'ERROR: %s is a lightweight tag (%s); annotated tags are required.\n' "$TAG_NAME" "$OBJ_TYPE" >&2
-            exit 1
-          fi
-          if ! printf '%s\n' "$TAG_NAME" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            printf 'ERROR: tag %s is not valid SemVer vX.Y.Z.\n' "$TAG_NAME" >&2
             exit 1
           fi
 
@@ -94,8 +94,6 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: rustfmt, clippy
 
       - name: Import Apple Developer ID certificate and notary key
         env:
@@ -146,16 +144,7 @@ jobs:
 
           rm -f -- "$CERT_P12_PATH"
 
-          identities="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
-          identity_matched=0
-          if printf '%s' "$MACOS_SIGN_IDENTITY" | grep -qE '^[0-9A-Fa-f]{40}$'; then
-            if printf '%s\n' "$identities" | grep -Eiq -- "^[[:space:]]*[0-9]+\\)[[:space:]]+${MACOS_SIGN_IDENTITY}[[:space:]]"; then
-              identity_matched=1
-            fi
-          elif printf '%s\n' "$identities" | grep -Fq -- "\"${MACOS_SIGN_IDENTITY}\""; then
-            identity_matched=1
-          fi
-          if [ "$identity_matched" -ne 1 ]; then
+          if ! security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -Fq "$MACOS_SIGN_IDENTITY"; then
             printf 'ERROR: imported certificate keychain does not contain configured MACOS_SIGN_IDENTITY\n' >&2
             exit 1
           fi
@@ -203,7 +192,7 @@ jobs:
 
           DMG_STAGE="${WORK_DIR}/dmg-stage"
           mkdir -p -- "$DMG_STAGE"
-          cp -R -- "$APP_PATH" "${DMG_STAGE}/OwO Speak.app"
+          ditto "$APP_PATH" "${DMG_STAGE}/OwO Speak.app"
           ln -s /Applications "${DMG_STAGE}/Applications"
 
           rm -f -- "$DMG_PATH"
@@ -298,9 +287,10 @@ jobs:
   stage-models-release:
     name: Verify & Stage Independent models-v* Release Assets
     if: startsWith(github.ref, 'refs/tags/models-v') || (github.event_name == 'workflow_dispatch' && inputs.models_tag != '')
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.stage.outputs.tag }}
+      prerelease: ${{ steps.stage.outputs.prerelease }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -331,17 +321,23 @@ jobs:
           chmod 0700 "$STAGE_DIR"
 
           if ! gh release download "$RAW_TAG" --repo "$GITHUB_REPOSITORY" --dir "$STAGE_DIR"; then
-            printf 'ERROR: attach model bundle assets to draft/existing release %s before attesting.\n' "$RAW_TAG" >&2
+            printf 'ERROR: attach model bundle assets to existing release %s before attesting.\n' "$RAW_TAG" >&2
             exit 1
           fi
-          rm -f -- "${STAGE_DIR}/SHA256SUMS.txt" "${STAGE_DIR}/"*.sigstore.json
+          rm -f -- "${STAGE_DIR}/SHA256SUMS" "${STAGE_DIR}/SHA256SUMS.txt" "${STAGE_DIR}/"*.sigstore.json
 
           ASSET_COUNT="$(find "$STAGE_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')"
           if [ "$ASSET_COUNT" -eq 0 ]; then
             printf 'ERROR: no model assets found on release %s.\n' "$RAW_TAG" >&2
             exit 1
           fi
+
+          IS_PRERELEASE="false"
+          if printf '%s\n' "$RAW_TAG" | grep -qE '^models-v[0-9]+\.[0-9]+\.[0-9]+-'; then
+            IS_PRERELEASE="true"
+          fi
           printf 'tag=%s\n' "$RAW_TAG" >> "$GITHUB_OUTPUT"
+          printf 'prerelease=%s\n' "$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Upload staged models assets for attestation
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -365,4 +361,4 @@ jobs:
       artifact_name: owo-speak-models-${{ needs.stage-models-release.outputs.tag }}
       verify_macos: false
       create_release: true
-      prerelease: ${{ contains(needs.stage-models-release.outputs.tag, '-') }}
+      prerelease: ${{ needs.stage-models-release.outputs.prerelease == 'true' }}
