@@ -12,9 +12,9 @@ pub mod error;
 pub mod feedback;
 /// Pure data models, validation rules, pagination helpers, and Markdown rendering.
 pub mod model;
-/// Encrypted-at-rest local Transcript Store (`*.owot` + `index.enc`) and explicit manual export.
+/// Encrypted-at-rest local Transcript Store (`*.owoe` + `index.enc`) and explicit manual export.
 pub mod store;
-/// Validated bounded loaders for `dictionary.toml` / `snippets.toml` and encrypted `*.owoc` files.
+/// Validated bounded loaders and writers for AEAD-encrypted `dictionary.owoe` / `snippets.owoe`.
 pub mod vocab;
 
 pub use control_socket::{
@@ -55,14 +55,13 @@ pub use model::{
     validate_non_tmp_dir, validate_transcript_id,
 };
 pub use store::{
-    TranscriptStore, default_app_support_dir, default_control_socket_path,
-    default_transcript_store_dir, default_vocab_config_dir,
+    TranscriptStore, default_app_support_dir, default_config_dir, default_control_socket_path,
+    default_transcript_store_dir, default_vault_dir,
 };
 pub use vocab::{
-    DICTIONARY_AAD_ID, DICTIONARY_ENCRYPTED_FILENAME, DICTIONARY_TOML_FILENAME,
-    MAX_DICTIONARY_ENTRIES, MAX_DICTIONARY_FILE_BYTES, MAX_SNIPPET_ENTRIES,
-    MAX_SNIPPETS_FILE_BYTES, SNIPPETS_AAD_ID, SNIPPETS_ENCRYPTED_FILENAME, SNIPPETS_TOML_FILENAME,
-    VOCAB_ENCRYPTED_SCHEMA_VERSION, VocabLoadMode, load_dictionary, load_dictionary_encrypted,
-    load_dictionary_toml, load_snippets, load_snippets_encrypted, load_snippets_toml,
-    save_dictionary_encrypted, save_snippets_encrypted,
+    DICTIONARY_AAD_ID, DICTIONARY_ENCRYPTED_FILENAME, MAX_DICTIONARY_ENTRIES,
+    MAX_DICTIONARY_FILE_BYTES, MAX_SNIPPET_ENTRIES, MAX_SNIPPETS_FILE_BYTES, SNIPPETS_AAD_ID,
+    SNIPPETS_ENCRYPTED_FILENAME, VOCAB_ENCRYPTED_SCHEMA_VERSION, load_dictionary,
+    load_dictionary_encrypted, load_snippets, load_snippets_encrypted, save_dictionary_encrypted,
+    save_snippets_encrypted,
 };

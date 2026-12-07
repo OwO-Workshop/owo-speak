@@ -31,9 +31,8 @@ use owo_eval::schema::{
 use owo_llm::CleanupBackend;
 use owo_store::{
     EvalHistoryEntry, FeedbackStore, FeedbackTrace, FeedbackTraceSummary, InjectionOutcomeKind,
-    PostPasteEditRecord, PostPasteOutcomeKind, ProgressiveClauseTrace, VocabLoadMode,
-    build_feedback_summary, load_dictionary, save_dictionary_encrypted, validate_non_tmp_dir,
-    validate_transcript_id,
+    PostPasteEditRecord, PostPasteOutcomeKind, ProgressiveClauseTrace, build_feedback_summary,
+    load_dictionary, save_dictionary_encrypted, validate_non_tmp_dir, validate_transcript_id,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -1648,11 +1647,7 @@ where
             cand.promoted = true;
             store.save_dict_candidates(&ledger)?;
 
-            let mut existing = load_dictionary(
-                &env.paths.vocab_dir,
-                Some(&env.key_provider),
-                VocabLoadMode::EncryptedPreferred,
-            )?;
+            let mut existing = load_dictionary(&env.paths.vocab_dir, &env.key_provider)?;
             let _ = merge_into_dictionary(&mut existing, &[entry]);
             let _ = save_dictionary_encrypted(&env.paths.vocab_dir, &env.key_provider, &existing)?;
             Ok(format!(

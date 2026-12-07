@@ -1,4 +1,5 @@
-//! Validated bounded loaders for `dictionary.toml` / `snippets.toml` and encrypted `*.owoc`.
+//! Validated bounded loaders and writers for AEAD-encrypted `dictionary.owoe` and `snippets.owoe`
+//! under `~/Library/Application Support/owo/speak/vault/`.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -6,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use owo_core::{
     DictionaryEntry, KeyProvider, OwoError, SnippetEntry, atomic_write_private, decrypt_record,
-    encrypt_record, ensure_private_dir, read_bounded_private,
+    encrypt_record, ensure_private_dir, read_bounded_private, validate_safe_subpath,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -14,19 +15,19 @@ use zeroize::Zeroizing;
 use crate::error::{StoreError, StoreResult};
 use crate::model::validate_non_tmp_dir;
 
-/// Plaintext personal dictionary filename inside `~/.config/owo/speak/`.
-pub const DICTIONARY_TOML_FILENAME: &str = "dictionary.toml";
-/// Plaintext Sentinel Snippets filename inside `~/.config/owo/speak/`.
-pub const SNIPPETS_TOML_FILENAME: &str = "snippets.toml";
-/// Encrypted-at-rest personal dictionary filename inside `~/.config/owo/speak/`.
-pub const DICTIONARY_ENCRYPTED_FILENAME: &str = "dictionary.owoc";
-/// Encrypted-at-rest Sentinel Snippets filename inside `~/.config/owo/speak/`.
-pub const SNIPPETS_ENCRYPTED_FILENAME: &str = "snippets.owoc";
+/// Encrypted-at-rest personal dictionary filename inside `~/Library/Application Support/owo/speak/vault/`.
+pub const DICTIONARY_ENCRYPTED_FILENAME: &str = "dictionary.owoe";
+/// Encrypted-at-rest Sentinel Snippets filename inside `~/Library/Application Support/owo/speak/vault/`.
+pub const SNIPPETS_ENCRYPTED_FILENAME: &str = "snippets.owoe";
+/// Legacy encrypted dictionary filename rejected fail-closed.
+const LEGACY_DICTIONARY_FILENAME: &str = "dictionary.owoc";
+/// Legacy encrypted snippets filename rejected fail-closed.
+const LEGACY_SNIPPETS_FILENAME: &str = "snippets.owoc";
 /// AEAD AAD identifier for encrypted personal dictionary files.
-pub const DICTIONARY_AAD_ID: &str = "config:dictionary";
+pub const DICTIONARY_AAD_ID: &str = "vault:dictionary";
 /// AEAD AAD identifier for encrypted Sentinel Snippets files.
-pub const SNIPPETS_AAD_ID: &str = "config:snippets";
-/// Schema version for encrypted `*.owoc` configuration payloads.
+pub const SNIPPETS_AAD_ID: &str = "vault:snippets";
+/// Schema version for encrypted `*.owoe` vocabulary payloads.
 pub const VOCAB_ENCRYPTED_SCHEMA_VERSION: u16 = 1;
 /// Maximum accepted file size for dictionary files (512 KiB).
 pub const MAX_DICTIONARY_FILE_BYTES: u64 = 512 * 1024;
@@ -36,32 +37,6 @@ pub const MAX_SNIPPETS_FILE_BYTES: u64 = 512 * 1024;
 pub const MAX_DICTIONARY_ENTRIES: usize = 2_000;
 /// Maximum number of snippet entries permitted (1,000 entries).
 pub const MAX_SNIPPET_ENTRIES: usize = 1_000;
-
-/// Selection strategy when both encrypted `*.owoc` and plaintext `*.toml` vocab files may exist.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum VocabLoadMode {
-    /// Load only plaintext `dictionary.toml` / `snippets.toml`.
-    PlaintextOnly,
-    /// Prefer encrypted `*.owoc` when present; fall back to `*.toml` otherwise.
-    #[default]
-    EncryptedPreferred,
-    /// Load only encrypted `*.owoc` files (ignore plaintext `*.toml`).
-    EncryptedOnly,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DictionaryTomlFile {
-    #[serde(default)]
-    entries: Vec<DictionaryEntry>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SnippetsTomlFile {
-    #[serde(default)]
-    snippets: Vec<SnippetEntry>,
-}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,62 +52,15 @@ struct EncryptedSnippetsPayload {
     snippets: Vec<SnippetEntry>,
 }
 
-/// Loads and validates `dictionary.toml` (`[[entries]]`) from `config_dir`.
-///
-/// Returns an empty `Vec` when `config_dir` or `dictionary.toml` does not exist yet.
-pub fn load_dictionary_toml(config_dir: &Path) -> StoreResult<Vec<DictionaryEntry>> {
-    let Some(raw) = read_optional_private_file(
-        config_dir,
-        DICTIONARY_TOML_FILENAME,
-        MAX_DICTIONARY_FILE_BYTES,
-    )?
-    else {
-        return Ok(Vec::new());
-    };
-    let text = std::str::from_utf8(&raw).map_err(|err| StoreError::Deserialization {
-        context: DICTIONARY_TOML_FILENAME,
-        message: format!("invalid UTF-8: {err}"),
-    })?;
-    let parsed: DictionaryTomlFile =
-        toml::from_str(text).map_err(|err| StoreError::Deserialization {
-            context: DICTIONARY_TOML_FILENAME,
-            message: err.to_string(),
-        })?;
-    validate_dictionary_entries(&parsed.entries)?;
-    Ok(parsed.entries)
-}
-
-/// Loads and validates `snippets.toml` (`[[snippets]]`) from `config_dir`.
-///
-/// Returns an empty `Vec` when `config_dir` or `snippets.toml` does not exist yet.
-pub fn load_snippets_toml(config_dir: &Path) -> StoreResult<Vec<SnippetEntry>> {
-    let Some(raw) =
-        read_optional_private_file(config_dir, SNIPPETS_TOML_FILENAME, MAX_SNIPPETS_FILE_BYTES)?
-    else {
-        return Ok(Vec::new());
-    };
-    let text = std::str::from_utf8(&raw).map_err(|err| StoreError::Deserialization {
-        context: SNIPPETS_TOML_FILENAME,
-        message: format!("invalid UTF-8: {err}"),
-    })?;
-    let parsed: SnippetsTomlFile =
-        toml::from_str(text).map_err(|err| StoreError::Deserialization {
-            context: SNIPPETS_TOML_FILENAME,
-            message: err.to_string(),
-        })?;
-    validate_snippet_entries(&parsed.snippets)?;
-    Ok(parsed.snippets)
-}
-
-/// Encrypts and atomically saves personal dictionary entries to `dictionary.owoc` (`0600`).
+/// Encrypts and atomically saves personal dictionary entries to `dictionary.owoe` (`0600`).
 pub fn save_dictionary_encrypted<K: KeyProvider>(
-    config_dir: &Path,
+    vault_dir: &Path,
     key_provider: &K,
     entries: &[DictionaryEntry],
 ) -> StoreResult<PathBuf> {
     validate_dictionary_entries(entries)?;
-    validate_non_tmp_dir(config_dir)?;
-    let canonical_dir = ensure_private_dir(config_dir)?;
+    validate_non_tmp_dir(vault_dir)?;
+    let canonical_dir = ensure_private_dir(vault_dir)?;
     validate_non_tmp_dir(&canonical_dir)?;
 
     let payload = EncryptedDictionaryPayload {
@@ -159,14 +87,17 @@ pub fn save_dictionary_encrypted<K: KeyProvider>(
     Ok(written)
 }
 
-/// Loads and decrypts `dictionary.owoc` if present, returning `Ok(None)` when absent.
+/// Loads and decrypts `dictionary.owoe` if present, returning `Ok(None)` when absent.
+///
+/// Fails closed if a legacy `dictionary.owoc` file exists in `vault_dir`.
 pub fn load_dictionary_encrypted<K: KeyProvider>(
-    config_dir: &Path,
+    vault_dir: &Path,
     key_provider: &K,
 ) -> StoreResult<Option<Vec<DictionaryEntry>>> {
     let Some(envelope) = read_optional_private_file(
-        config_dir,
+        vault_dir,
         DICTIONARY_ENCRYPTED_FILENAME,
+        LEGACY_DICTIONARY_FILENAME,
         MAX_DICTIONARY_FILE_BYTES,
     )?
     else {
@@ -191,15 +122,15 @@ pub fn load_dictionary_encrypted<K: KeyProvider>(
     Ok(Some(parsed.entries))
 }
 
-/// Encrypts and atomically saves Sentinel Snippet entries to `snippets.owoc` (`0600`).
+/// Encrypts and atomically saves Sentinel Snippet entries to `snippets.owoe` (`0600`).
 pub fn save_snippets_encrypted<K: KeyProvider>(
-    config_dir: &Path,
+    vault_dir: &Path,
     key_provider: &K,
     entries: &[SnippetEntry],
 ) -> StoreResult<PathBuf> {
     validate_snippet_entries(entries)?;
-    validate_non_tmp_dir(config_dir)?;
-    let canonical_dir = ensure_private_dir(config_dir)?;
+    validate_non_tmp_dir(vault_dir)?;
+    let canonical_dir = ensure_private_dir(vault_dir)?;
     validate_non_tmp_dir(&canonical_dir)?;
 
     let payload = EncryptedSnippetsPayload {
@@ -226,14 +157,17 @@ pub fn save_snippets_encrypted<K: KeyProvider>(
     Ok(written)
 }
 
-/// Loads and decrypts `snippets.owoc` if present, returning `Ok(None)` when absent.
+/// Loads and decrypts `snippets.owoe` if present, returning `Ok(None)` when absent.
+///
+/// Fails closed if a legacy `snippets.owoc` file exists in `vault_dir`.
 pub fn load_snippets_encrypted<K: KeyProvider>(
-    config_dir: &Path,
+    vault_dir: &Path,
     key_provider: &K,
 ) -> StoreResult<Option<Vec<SnippetEntry>>> {
     let Some(envelope) = read_optional_private_file(
-        config_dir,
+        vault_dir,
         SNIPPETS_ENCRYPTED_FILENAME,
+        LEGACY_SNIPPETS_FILENAME,
         MAX_SNIPPETS_FILE_BYTES,
     )?
     else {
@@ -258,90 +192,60 @@ pub fn load_snippets_encrypted<K: KeyProvider>(
     Ok(Some(parsed.snippets))
 }
 
-/// Loads personal dictionary entries according to `mode`.
+/// Loads personal dictionary entries from encrypted `dictionary.owoe`, returning an empty `Vec`
+/// when absent. Fails closed if `dictionary.owoe` exists without a key or if legacy `.owoc` exists.
 pub fn load_dictionary<K: KeyProvider>(
-    config_dir: &Path,
-    key_provider: Option<&K>,
-    mode: VocabLoadMode,
+    vault_dir: &Path,
+    key_provider: &K,
 ) -> StoreResult<Vec<DictionaryEntry>> {
-    match mode {
-        VocabLoadMode::PlaintextOnly => load_dictionary_toml(config_dir),
-        VocabLoadMode::EncryptedPreferred => {
-            if let Some(kp) = key_provider {
-                if let Some(entries) = load_dictionary_encrypted(config_dir, kp)? {
-                    return Ok(entries);
-                }
-            } else if read_optional_private_file(
-                config_dir,
-                DICTIONARY_ENCRYPTED_FILENAME,
-                MAX_DICTIONARY_FILE_BYTES,
-            )?
-            .is_some()
-            {
-                return Err(StoreError::MissingMasterKey);
-            }
-            load_dictionary_toml(config_dir)
-        }
-        VocabLoadMode::EncryptedOnly => {
-            let kp = key_provider.ok_or(StoreError::MissingMasterKey)?;
-            Ok(load_dictionary_encrypted(config_dir, kp)?.unwrap_or_default())
-        }
-    }
+    Ok(load_dictionary_encrypted(vault_dir, key_provider)?.unwrap_or_default())
 }
 
-/// Loads Sentinel Snippet entries according to `mode`.
+/// Loads Sentinel Snippet entries from encrypted `snippets.owoe`, returning an empty `Vec`
+/// when absent. Fails closed if `snippets.owoe` exists without a key or if legacy `.owoc` exists.
 pub fn load_snippets<K: KeyProvider>(
-    config_dir: &Path,
-    key_provider: Option<&K>,
-    mode: VocabLoadMode,
+    vault_dir: &Path,
+    key_provider: &K,
 ) -> StoreResult<Vec<SnippetEntry>> {
-    match mode {
-        VocabLoadMode::PlaintextOnly => load_snippets_toml(config_dir),
-        VocabLoadMode::EncryptedPreferred => {
-            if let Some(kp) = key_provider {
-                if let Some(entries) = load_snippets_encrypted(config_dir, kp)? {
-                    return Ok(entries);
-                }
-            } else if read_optional_private_file(
-                config_dir,
-                SNIPPETS_ENCRYPTED_FILENAME,
-                MAX_SNIPPETS_FILE_BYTES,
-            )?
-            .is_some()
-            {
-                return Err(StoreError::MissingMasterKey);
-            }
-            load_snippets_toml(config_dir)
-        }
-        VocabLoadMode::EncryptedOnly => {
-            let kp = key_provider.ok_or(StoreError::MissingMasterKey)?;
-            Ok(load_snippets_encrypted(config_dir, kp)?.unwrap_or_default())
-        }
-    }
+    Ok(load_snippets_encrypted(vault_dir, key_provider)?.unwrap_or_default())
 }
 
-/// Reads an optional private `0600` file inside `config_dir` (`0700`, non-symlink, non-`/tmp`),
-/// returning `Ok(None)` only when either `config_dir` or `filename` does not exist.
+/// Reads an optional private `0600` file inside `vault_dir` (`0700`, non-symlink, non-`/tmp`),
+/// returning `Ok(None)` only when either `vault_dir` or `filename` (and its legacy `.owoc` twin)
+/// does not exist.
 fn read_optional_private_file(
-    config_dir: &Path,
+    vault_dir: &Path,
     filename: &str,
+    legacy_filename: &str,
     max_bytes: u64,
 ) -> StoreResult<Option<Zeroizing<Vec<u8>>>> {
-    validate_non_tmp_dir(config_dir)?;
-    match fs::symlink_metadata(config_dir) {
+    validate_non_tmp_dir(vault_dir)?;
+    match fs::symlink_metadata(vault_dir) {
         Ok(_) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(StoreError::Io {
-                context: "inspect vocab config directory",
+                context: "inspect vault directory",
                 source,
             });
         }
     }
 
-    match read_bounded_private(config_dir, Path::new(filename), max_bytes) {
+    match read_bounded_private(vault_dir, Path::new(filename), max_bytes) {
         Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
-        Err(OwoError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Ok(None),
+        Err(OwoError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            let legacy_path = validate_safe_subpath(vault_dir, Path::new(legacy_filename))?;
+            match fs::symlink_metadata(&legacy_path) {
+                Ok(_) => Err(StoreError::Core(OwoError::InvalidEnvelope {
+                    reason: "legacy .owoc vocabulary file is unsupported; migrate to owoe-v1 AES-256-GCM",
+                })),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+                Err(source) => Err(StoreError::Io {
+                    context: "inspect legacy vocab file",
+                    source,
+                }),
+            }
+        }
         Err(err) => Err(StoreError::Core(err)),
     }
 }

@@ -27,16 +27,15 @@ All private paths are created and verified via `owo_core::fs`:
 
 | Path | Mode | Contents |
 |---|---|---|
-| `~/Library/Application Support/owo-speak/` | `0700` | Application support root |
-| `~/Library/Application Support/owo-speak/transcripts/` | `0700` | Encrypted Transcript Store root |
-| `~/Library/Application Support/owo-speak/transcripts/<id>.owot` | `0600` | AEAD-encrypted `StoredTranscript` JSON payload |
-| `~/Library/Application Support/owo-speak/transcripts/index.enc` | `0600` | AEAD-encrypted `StoreIndex` metadata JSON payload |
-| `~/Library/Application Support/owo-speak/control.sock` | `0600` | Opt-in read-only Unix domain socket (absent by default) |
-| `~/.config/owo/speak/` | `0700` | Personal dictionary & snippets config directory |
-| `~/.config/owo/speak/dictionary.toml` | `0600` | Optional plaintext TOML personal dictionary (`[[entries]]`) |
-| `~/.config/owo/speak/snippets.toml` | `0600` | Optional plaintext TOML Sentinel Snippets (`[[snippets]]`) |
-| `~/.config/owo/speak/dictionary.owoc` | `0600` | Optional AEAD-encrypted personal dictionary |
-| `~/.config/owo/speak/snippets.owoc` | `0600` | Optional AEAD-encrypted Sentinel Snippets |
+| `~/Library/Application Support/owo/speak/` | `0700` | Application support root |
+| `~/Library/Application Support/owo/speak/vault/` | `0700` | Encrypted `.owoe` vault root |
+| `~/Library/Application Support/owo/speak/vault/transcripts/` | `0700` | Encrypted Transcript Store root |
+| `~/Library/Application Support/owo/speak/vault/transcripts/<id>.owoe` | `0600` | `owoe-v1` AEAD-encrypted `StoredTranscript` JSON payload |
+| `~/Library/Application Support/owo/speak/vault/transcripts/index.enc` | `0600` | `owoe-v1` AEAD-encrypted `StoreIndex` metadata JSON payload |
+| `~/Library/Application Support/owo/speak/vault/dictionary.owoe` | `0600` | `owoe-v1` AEAD-encrypted personal dictionary |
+| `~/Library/Application Support/owo/speak/vault/snippets.owoe` | `0600` | `owoe-v1` AEAD-encrypted Sentinel Snippets |
+| `~/Library/Application Support/owo/speak/control.sock` | `0600` | `getpeereid()`-authenticated Unix domain socket |
+| `~/.config/owo/speak.toml` | `0600` | Non-secret declarative configuration (never personal dictionary or snippets) |
 
 ### Filesystem Fail-Closed Invariants
 
@@ -56,44 +55,44 @@ All private paths are created and verified via `owo_core::fs`:
 
 ## 3. AEAD Envelope & AAD Binding Rules
 
-Every `.owot`, `index.enc`, and `.owoc` file uses `owo_core::crypto`'s binary AEAD envelope:
+Every `.owoe` and `index.enc` file uses `owo_core::crypto`'s canonical `owoe-v1` binary AEAD envelope:
 
 ```text
-+------------------+------------------------+-------------------+---------------------------+
-| Magic (4 bytes)  | Format Version (2 B)   | Nonce (12 bytes)  | Ciphertext + Tag (16 B+)  |
-| "OWOT"           | Big-endian u16 (= 1)   | OS CSPRNG 96-bit  | ChaCha20-Poly1305         |
-+------------------+------------------------+-------------------+---------------------------+
++------------------+------------------------+-------------+-------------+-------------------+---------------------------+
+| Magic (4 bytes)  | Format Version (2 B)   | Alg ID (1B) | Key ID (1B) | Nonce (12 bytes)  | Ciphertext + Tag (16 B+)  |
+| "OWOE"           | Big-endian u16 (= 1)   | u8 (= 1)    | u8 (= 1)    | OS CSPRNG 96-bit  | AES-256-GCM               |
++------------------+------------------------+-------------+-------------+-------------------+---------------------------+
 ```
 
 - **Key management:** 256-bit symmetric master key supplied via `owo_core::KeyProvider`
   (production: macOS Data Protection Keychain `WhenUnlockedThisDeviceOnly`,
   `kSecAttrSynchronizable = false`; headless CI: `InMemoryKeyProvider`).
 - **Domain-separated AAD:**
-  `b"OWOT-AAD" || format_version_be16 || record_id_len_be32 || record_id_utf8`
-  - Transcript record `<id>.owot`: `record_id = <id>` (also cross-checked against the decrypted
+  `b"OWOE-AAD" || format_version_be16 || alg_id || key_id || record_id_len_be32 || record_id_utf8`
+  - Transcript record `<id>.owoe`: `record_id = <id>` (also cross-checked against the decrypted
     `record.record_id` after decryption).
   - Store index `index.enc`: `record_id = "index"`.
-  - Encrypted dictionary `dictionary.owoc`: `record_id = "config:dictionary"`.
-  - Encrypted snippets `snippets.owoc`: `record_id = "config:snippets"`.
-- **Tamper / swap guarantee:** Flipping any header, ciphertext, or Poly1305 tag byte, truncating
-  a file, using the wrong key, or renaming `<id-a>.owot` to `<id-b>.owot` (or swapping
-  `dictionary.owoc` with `snippets.owoc`) fails closed with a typed crypto error.
+  - Encrypted dictionary `dictionary.owoe`: `record_id = "vault:dictionary"`.
+  - Encrypted snippets `snippets.owoe`: `record_id = "vault:snippets"`.
+- **Tamper / swap / legacy guarantee:** Flipping any header, ciphertext, or GCM tag byte, truncating
+  a file, using the wrong key, renaming `<id-a>.owoe` to `<id-b>.owoe`, swapping
+  `dictionary.owoe` with `snippets.owoe`, or encountering legacy `OWOT`/`.owot`/`.owoc` files fails
+  closed with a typed crypto error.
 
 ### Decrypted JSON Payloads & Bounds
 
-- **`StoredTranscript` (`<id>.owot`, max `16 MiB` encrypted file):**
+- **`StoredTranscript` (`<id>.owoe`, max `16 MiB` encrypted file):**
   `payload_version = 1`, `record` (`TranscriptRecord` with monotonic `start_ms` and
   `host_time_ns`, max `50,000` segments), `updated_at_unix_ms`, optional `title` (`<= 256` chars),
   optional `app_context` (`bundle_id`, `app_name`, `tone`), and `clean_text` (`<= 8 MiB`).
 - **`StoreIndex` (`index.enc`, max `4 MiB` encrypted file):**
   `schema_version = 1`, `entries: Vec<TranscriptSummary>` (max `50,000` entries, sorted newest
   `updated_at_unix_ms` descending, tie-broken by `id` ascending).
-- **Vocabulary (`dictionary.toml`/`dictionary.owoc`, `snippets.toml`/`snippets.owoc`, max `512 KiB`):**
-  - `dictionary.toml`: `[[entries]]` (`canonical`, `phonetic_aliases`, `case_sensitive`), max `2,000` entries.
-  - `snippets.toml`: `[[snippets]]` (`trigger`, `payload`), max `1,000` entries.
-  - `VocabLoadMode`: `EncryptedPreferred` (default; fails closed with `MissingMasterKey` if
-    `*.owoc` exists and no key provider is available, never silently downgrading),
-    `PlaintextOnly`, or `EncryptedOnly`.
+- **Encrypted Vault Vocabulary (`dictionary.owoe`, `snippets.owoe`, max `512 KiB`):**
+  - `dictionary.owoe`: `entries` (`canonical`, `phonetic_aliases`, `case_sensitive`), max `2,000` entries.
+  - `snippets.owoe`: `snippets` (`trigger`, `payload`), max `1,000` entries.
+  - Fails closed with `MissingMasterKey` if `*.owoe` exists and no key is available; plaintext
+    `dictionary.toml`/`snippets.toml` storage under `~/.config/owo/speak/` is removed.
 
 ---
 
@@ -102,7 +101,7 @@ Every `.owot`, `index.enc`, and `.owoc` file uses `owo_core::crypto`'s binary AE
 `TranscriptStore::export_markdown(id, dest_dir, filename)`:
 
 1. Validates `id` and rejects `/tmp` or `/private/tmp` destinations.
-2. Loads and authenticates `<id>.owot` (fails with `StoreError::TranscriptNotFound` without
+2. Loads and authenticates `<id>.owoe` (fails with `StoreError::TranscriptNotFound` without
    creating `dest_dir` if absent).
 3. Renders deterministic timestamped Markdown into a `Zeroizing<String>` buffer:
    - `[MM:SS.s] Me: ...`

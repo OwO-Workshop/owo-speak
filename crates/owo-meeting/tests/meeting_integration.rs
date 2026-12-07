@@ -7,7 +7,7 @@
 //! - Built-in speaker bleed acoustic gate (15–60 ms delayed `Ch1` leakage into `Ch0`) and
 //!   `±500 ms` transcript bleed deduplication, plus zero-overhead bypass on AirPods/headphones.
 //! - Silent-zero `kTCCServiceAudioCapture` permission detection (`IsRunningOutput == 1` vs `0`).
-//! - Incremental AEAD-encrypted live persistence into `owo-store` (`*.owot` + `index.enc`) with
+//! - Incremental AEAD-encrypted live persistence into `owo-store` (`*.owoe` + `index.enc`) with
 //!   zero plaintext `.md`/`.json` files and zero raw audio files anywhere on disk.
 
 use std::collections::VecDeque;
@@ -307,7 +307,7 @@ fn end_to_end_dual_channel_meeting_streams_encrypted_segments_with_zero_plaintex
     assert_eq!(
         files.len(),
         2,
-        "expected only <id>.owot and index.enc on disk"
+        "expected only <id>.owoe and index.enc on disk"
     );
     for path in &files {
         let name = path
@@ -315,7 +315,7 @@ fn end_to_end_dual_channel_meeting_streams_encrypted_segments_with_zero_plaintex
             .and_then(|n| n.to_str())
             .unwrap_or_default();
         assert!(
-            name == "meeting-e2e-001.owot" || name == INDEX_FILENAME,
+            name == "meeting-e2e-001.owoe" || name == INDEX_FILENAME,
             "unexpected file written to disk: {name}"
         );
         let raw_bytes = fs::read(path)?;

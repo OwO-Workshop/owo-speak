@@ -980,7 +980,7 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
         true, true, 3, &long_151
     ));
 
-    let vocab_root = fresh_test_root("vocab-owoc-watch")?;
+    let vocab_root = fresh_test_root("vocab-owoe-watch")?;
     let (vocab_env, _) = test_env(&vocab_root);
     let vocab_paths = vocab_env.paths;
     fs::create_dir_all(&vocab_paths.vocab_dir)?;
@@ -988,17 +988,17 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
     fs::write(vocab_paths.vocab_dir.join("dictionary.enc"), b"legacy")?;
     assert_eq!(VocabMtimeStamp::capture(&vocab_paths), before_stamp);
     fs::write(
-        vocab_paths.vocab_dir.join("dictionary.owoc"),
+        vocab_paths.vocab_dir.join("dictionary.owoe"),
         b"encrypted-v1",
     )?;
-    let after_dict_owoc = VocabMtimeStamp::capture(&vocab_paths);
-    assert_ne!(after_dict_owoc, before_stamp);
+    let after_dict_owoe = VocabMtimeStamp::capture(&vocab_paths);
+    assert_ne!(after_dict_owoe, before_stamp);
     fs::write(
-        vocab_paths.vocab_dir.join("snippets.owoc"),
+        vocab_paths.vocab_dir.join("snippets.owoe"),
         b"encrypted-snip",
     )?;
-    let after_snip_owoc = VocabMtimeStamp::capture(&vocab_paths);
-    assert_ne!(after_snip_owoc, after_dict_owoc);
+    let after_snip_owoe = VocabMtimeStamp::capture(&vocab_paths);
+    assert_ne!(after_snip_owoe, after_dict_owoe);
     fs::remove_dir_all(&vocab_root)?;
 
     let cfg = UiHostConfig {
@@ -1916,11 +1916,18 @@ fn issue_57_cli_dictionary_crud_last_injection_and_no_selection_command_mode() -
     )?;
     assert!(added.contains("Saved dictionary term `Parakeet`"));
 
-    let dict_path = env.paths.vocab_dir.join("dictionary.toml");
+    let dict_path = env.paths.vocab_dir.join("dictionary.owoe");
     let dir_mode = fs::metadata(&env.paths.vocab_dir)?.mode() & 0o777;
     let file_mode = fs::metadata(&dict_path)?.mode() & 0o777;
     assert_eq!(dir_mode, PRIVATE_DIR_MODE);
     assert_eq!(file_mode, PRIVATE_FILE_MODE);
+    let raw_dict = fs::read(&dict_path)?;
+    assert!(
+        !raw_dict
+            .windows(b"Parakeet".len())
+            .any(|w| w == b"Parakeet"),
+        "dictionary.owoe must never contain plaintext terms"
+    );
 
     let listed = dispatch_command(CliCommand::DictionaryList, &mut env)?;
     assert!(listed.contains("Parakeet (aliases: para keet)"));
@@ -2003,7 +2010,7 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
     use owo_store::{
         FEEDBACK_SCHEMA_VERSION, FeedbackSecurityContext, FeedbackStore, FeedbackTrace,
         InjectionOutcomeKind, PostPasteEditRecord, PostPasteOutcomeKind, StageLatenciesMs,
-        VocabLoadMode, load_dictionary,
+        load_dictionary,
     };
 
     let root = fresh_test_root("fb-cli")?;
@@ -2210,11 +2217,7 @@ fn e2e_feedback_cli_all_subcommands_redaction_promote_gate_and_tier2_purge() -> 
         &mut env,
     )?;
     assert!(approve_out.contains("Parakeet"));
-    let loaded_dict = load_dictionary(
-        &env.paths.vocab_dir,
-        Some(&env.key_provider),
-        VocabLoadMode::EncryptedPreferred,
-    )?;
+    let loaded_dict = load_dictionary(&env.paths.vocab_dir, &env.key_provider)?;
     assert!(loaded_dict.iter().any(|d| d.canonical == "Parakeet"));
 
     let reject_out = dispatch_command(

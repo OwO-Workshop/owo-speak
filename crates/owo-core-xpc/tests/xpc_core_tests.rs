@@ -201,9 +201,9 @@ fn core_engine_wipes_kv_cache_and_persists_encrypted_dictation() -> TestResult {
     assert!(reply.cleanup_input.is_none());
     assert!(reply.cleanup_output.is_none());
 
-    let raw_owot = std::fs::read(store_dir.join("dict-001.owot"))?;
+    let raw_owoe = std::fs::read(store_dir.join("dict-001.owoe"))?;
     assert!(
-        !raw_owot
+        !raw_owoe
             .windows("https://meet.example.invalid/standup".len())
             .any(|w| w == b"https://meet.example.invalid/standup"),
         "ciphertext must not leak plaintext snippet payload"

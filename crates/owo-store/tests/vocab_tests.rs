@@ -1,4 +1,4 @@
-//! TDD tests for `owo_store::vocab` validated plaintext TOML and encrypted `.owoc` loaders.
+//! TDD tests for `owo_store::vocab` encrypted `dictionary.owoe` and `snippets.owoe` vault files.
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -6,15 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use owo_core::{
-    DictionaryEntry, InMemoryKeyProvider, OwoError, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE,
-    SnippetEntry,
+    DictionaryEntry, ENVELOPE_MAGIC, InMemoryKeyProvider, OwoError, PRIVATE_DIR_MODE,
+    PRIVATE_FILE_MODE, SnippetEntry,
 };
 use owo_store::{
-    DICTIONARY_ENCRYPTED_FILENAME, DICTIONARY_TOML_FILENAME, MAX_DICTIONARY_FILE_BYTES,
-    SNIPPETS_ENCRYPTED_FILENAME, SNIPPETS_TOML_FILENAME, StoreError, VocabLoadMode,
-    load_dictionary, load_dictionary_encrypted, load_dictionary_toml, load_snippets,
-    load_snippets_encrypted, load_snippets_toml, save_dictionary_encrypted,
-    save_snippets_encrypted,
+    DICTIONARY_ENCRYPTED_FILENAME, MAX_DICTIONARY_FILE_BYTES, SNIPPETS_ENCRYPTED_FILENAME,
+    StoreError, load_dictionary, load_dictionary_encrypted, load_snippets, load_snippets_encrypted,
+    save_dictionary_encrypted, save_snippets_encrypted,
 };
 
 /// Per-process counter that keeps every [`TestDir`] path unique across parallel tests.
@@ -77,114 +75,77 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::erro
 }
 
 #[test]
-fn plaintext_dictionary_and_snippets_toml_load_and_validate()
--> Result<(), Box<dyn std::error::Error>> {
-    let fixture = TestDir::new("toml")?;
-    let cfg = fixture.path().join("speak");
-
-    assert!(load_dictionary_toml(&cfg)?.is_empty());
-    assert!(load_snippets_toml(&cfg)?.is_empty());
-
-    fs::create_dir(&cfg)?;
-    fs::set_permissions(&cfg, Permissions::from_mode(PRIVATE_DIR_MODE))?;
-
-    write_private_file(
-        &cfg.join(DICTIONARY_TOML_FILENAME),
-        br#"
-[[entries]]
-canonical = "CoreML"
-phonetic_aliases = ["core ml", "core em ell"]
-case_sensitive = true
-
-[[entries]]
-canonical = "Parakeet"
-"#,
-    )?;
-
-    write_private_file(
-        &cfg.join(SNIPPETS_TOML_FILENAME),
-        br#"
-[[snippets]]
-trigger = "my work email"
-payload = "ops@example.com"
-
-[[snippets]]
-trigger = "sig block"
-payload = "Best,\nOwO Team"
-"#,
-    )?;
-
-    let dict = load_dictionary_toml(&cfg)?;
-    assert_eq!(dict.len(), 2);
-    assert_eq!(dict[0].canonical, "CoreML");
-    assert_eq!(dict[0].phonetic_aliases, vec!["core ml", "core em ell"]);
-    assert!(dict[0].case_sensitive);
-    assert_eq!(dict[1].canonical, "Parakeet");
-
-    let snippets = load_snippets_toml(&cfg)?;
-    assert_eq!(snippets.len(), 2);
-    assert_eq!(snippets[0].trigger, "my work email");
-    assert_eq!(snippets[0].payload, "ops@example.com");
-    assert_eq!(snippets[1].trigger, "sig block");
-
-    Ok(())
-}
-
-#[test]
-fn vocab_rejects_oversized_malformed_insecure_symlink_and_tmp_inputs()
+fn vocab_rejects_oversized_insecure_symlink_legacy_and_tmp_inputs()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = TestDir::new("sec")?;
-    let cfg = fixture.path().join("speak");
-    fs::create_dir(&cfg)?;
-    fs::set_permissions(&cfg, Permissions::from_mode(PRIVATE_DIR_MODE))?;
+    let vault = fixture.path().join("vault");
+    let kp = InMemoryKeyProvider::new();
+
+    assert!(load_dictionary(&vault, &kp)?.is_empty());
+    assert!(load_snippets(&vault, &kp)?.is_empty());
+
+    fs::create_dir(&vault)?;
+    fs::set_permissions(&vault, Permissions::from_mode(PRIVATE_DIR_MODE))?;
 
     assert!(matches!(
-        load_dictionary_toml(Path::new("/tmp/owo-vocab-bad")),
+        load_dictionary(Path::new("/tmp/owo-vocab-bad"), &kp),
         Err(StoreError::Core(OwoError::UnsafePath { .. }))
     ));
 
-    write_private_file(&cfg.join(DICTIONARY_TOML_FILENAME), b"unknown_key = true\n")?;
-    assert!(matches!(
-        load_dictionary_toml(&cfg),
-        Err(StoreError::Deserialization { .. })
-    ));
-
     let oversized = vec![b' '; usize::try_from(MAX_DICTIONARY_FILE_BYTES)? + 1];
-    write_private_file(&cfg.join(DICTIONARY_TOML_FILENAME), &oversized)?;
+    write_private_file(&vault.join(DICTIONARY_ENCRYPTED_FILENAME), &oversized)?;
     assert!(matches!(
-        load_dictionary_toml(&cfg),
+        load_dictionary(&vault, &kp),
         Err(StoreError::Core(OwoError::PayloadTooLarge { .. }))
     ));
+    fs::remove_file(vault.join(DICTIONARY_ENCRYPTED_FILENAME))?;
 
-    write_private_file(&cfg.join(DICTIONARY_TOML_FILENAME), b"entries = []\n")?;
+    write_private_file(
+        &vault.join(DICTIONARY_ENCRYPTED_FILENAME),
+        b"not-a-valid-env",
+    )?;
     fs::set_permissions(
-        cfg.join(DICTIONARY_TOML_FILENAME),
+        vault.join(DICTIONARY_ENCRYPTED_FILENAME),
         Permissions::from_mode(0o644),
     )?;
     assert!(matches!(
-        load_dictionary_toml(&cfg),
+        load_dictionary(&vault, &kp),
         Err(StoreError::Core(OwoError::InsecurePermissions {
             mode: 0o644,
             ..
         }))
     ));
-    fs::remove_file(cfg.join(DICTIONARY_TOML_FILENAME))?;
+    fs::remove_file(vault.join(DICTIONARY_ENCRYPTED_FILENAME))?;
 
-    let target = fixture.path().join("target.toml");
-    write_private_file(&target, b"entries = []\n")?;
-    symlink(&target, cfg.join(DICTIONARY_TOML_FILENAME))?;
+    let target = fixture.path().join("target.owoe");
+    write_private_file(&target, b"dummy")?;
+    symlink(&target, vault.join(DICTIONARY_ENCRYPTED_FILENAME))?;
     assert!(matches!(
-        load_dictionary_toml(&cfg),
+        load_dictionary(&vault, &kp),
         Err(StoreError::Core(OwoError::SymlinkRejected { .. }))
     ));
-    fs::remove_file(cfg.join(DICTIONARY_TOML_FILENAME))?;
+    fs::remove_file(vault.join(DICTIONARY_ENCRYPTED_FILENAME))?;
+
+    write_private_file(&vault.join("dictionary.owoc"), b"OWOTlegacy")?;
+    assert!(matches!(
+        load_dictionary(&vault, &kp),
+        Err(StoreError::Core(OwoError::InvalidEnvelope { reason })) if reason.contains(".owoc")
+    ));
+    fs::remove_file(vault.join("dictionary.owoc"))?;
+
+    write_private_file(&vault.join("snippets.owoc"), b"OWOTlegacy")?;
+    assert!(matches!(
+        load_snippets(&vault, &kp),
+        Err(StoreError::Core(OwoError::InvalidEnvelope { reason })) if reason.contains(".owoc")
+    ));
+    fs::remove_file(vault.join("snippets.owoc"))?;
 
     // The dir's mode is checked even with no vocab files in it.
     let bad_dir = fixture.path().join("bad-dir");
     fs::create_dir(&bad_dir)?;
     fs::set_permissions(&bad_dir, Permissions::from_mode(0o720))?;
     assert!(matches!(
-        load_snippets_toml(&bad_dir),
+        load_snippets(&bad_dir, &kp),
         Err(StoreError::Core(OwoError::InsecurePermissions {
             mode: 0o720,
             ..
@@ -195,10 +156,10 @@ fn vocab_rejects_oversized_malformed_insecure_symlink_and_tmp_inputs()
 }
 
 #[test]
-fn encrypted_owoc_round_trip_zero_plaintext_tamper_aad_swap_and_modes()
+fn encrypted_owoe_round_trip_zero_plaintext_tamper_aad_swap_and_missing_key()
 -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = TestDir::new("owoc")?;
-    let cfg = fixture.path().join("speak");
+    let fixture = TestDir::new("owoe")?;
+    let vault = fixture.path().join("vault");
     let kp = InMemoryKeyProvider::new();
 
     let dict_entries = vec![DictionaryEntry::new(
@@ -211,9 +172,21 @@ fn encrypted_owoc_round_trip_zero_plaintext_tamper_aad_swap_and_modes()
         "SENTINEL_SNIPPET_PAYLOAD_7382",
     )?];
 
-    let dict_path = save_dictionary_encrypted(&cfg, &kp, &dict_entries)?;
-    let snip_path = save_snippets_encrypted(&cfg, &kp, &snippet_entries)?;
+    let dict_path = save_dictionary_encrypted(&vault, &kp, &dict_entries)?;
+    let snip_path = save_snippets_encrypted(&vault, &kp, &snippet_entries)?;
 
+    assert_eq!(
+        dict_path.file_name().and_then(|n| n.to_str()),
+        Some("dictionary.owoe")
+    );
+    assert_eq!(
+        snip_path.file_name().and_then(|n| n.to_str()),
+        Some("snippets.owoe")
+    );
+    assert_eq!(
+        fs::symlink_metadata(&vault)?.permissions().mode() & 0o777,
+        PRIVATE_DIR_MODE
+    );
     assert_eq!(
         fs::symlink_metadata(&dict_path)?.permissions().mode() & 0o777,
         PRIVATE_FILE_MODE
@@ -222,8 +195,11 @@ fn encrypted_owoc_round_trip_zero_plaintext_tamper_aad_swap_and_modes()
         fs::symlink_metadata(&snip_path)?.permissions().mode() & 0o777,
         PRIVATE_FILE_MODE
     );
+
     let dict_raw = fs::read(&dict_path)?;
     let snip_raw = fs::read(&snip_path)?;
+    assert_eq!(&dict_raw[0..4], &ENVELOPE_MAGIC);
+    assert_eq!(&snip_raw[0..4], &ENVELOPE_MAGIC);
     assert!(
         !dict_raw
             .windows(b"SENTINEL_TERM_CYPRESS_91".len())
@@ -236,35 +212,23 @@ fn encrypted_owoc_round_trip_zero_plaintext_tamper_aad_swap_and_modes()
     );
 
     assert_eq!(
-        load_dictionary_encrypted(&cfg, &kp)?,
+        load_dictionary_encrypted(&vault, &kp)?,
         Some(dict_entries.clone())
     );
     assert_eq!(
-        load_snippets_encrypted(&cfg, &kp)?,
+        load_snippets_encrypted(&vault, &kp)?,
         Some(snippet_entries.clone())
     );
+    assert_eq!(load_dictionary(&vault, &kp)?, dict_entries);
+    assert_eq!(load_snippets(&vault, &kp)?, snippet_entries);
 
-    write_private_file(
-        &cfg.join(DICTIONARY_TOML_FILENAME),
-        b"[[entries]]\ncanonical = \"PlaintextFallback\"\n",
-    )?;
-    let preferred = load_dictionary(&cfg, Some(&kp), VocabLoadMode::EncryptedPreferred)?;
-    assert_eq!(preferred, dict_entries);
-
-    let plaintext = load_dictionary(&cfg, Some(&kp), VocabLoadMode::PlaintextOnly)?;
-    assert_eq!(plaintext.len(), 1);
-    assert_eq!(plaintext[0].canonical, "PlaintextFallback");
-
-    let enc_only = load_dictionary(&cfg, Some(&kp), VocabLoadMode::EncryptedOnly)?;
-    assert_eq!(enc_only, dict_entries);
-
-    // An `.owoc` with no key must fail, never silently fall back to the plaintext TOML.
+    let empty_kp = InMemoryKeyProvider::new();
     assert!(matches!(
-        load_dictionary::<InMemoryKeyProvider>(&cfg, None, VocabLoadMode::EncryptedPreferred),
+        load_dictionary(&vault, &empty_kp),
         Err(StoreError::MissingMasterKey)
     ));
     assert!(matches!(
-        load_snippets::<InMemoryKeyProvider>(&cfg, None, VocabLoadMode::EncryptedOnly),
+        load_snippets(&vault, &empty_kp),
         Err(StoreError::MissingMasterKey)
     ));
 
@@ -286,20 +250,6 @@ fn encrypted_owoc_round_trip_zero_plaintext_tamper_aad_swap_and_modes()
         load_dictionary_encrypted(&swapped_dir, &kp),
         Err(StoreError::Core(OwoError::DecryptionFailed))
     ));
-
-    let fallback_dir = fixture.path().join("fallback");
-    fs::create_dir(&fallback_dir)?;
-    fs::set_permissions(&fallback_dir, Permissions::from_mode(PRIVATE_DIR_MODE))?;
-    write_private_file(
-        &fallback_dir.join(SNIPPETS_TOML_FILENAME),
-        b"[[snippets]]\ntrigger = \"fallback\"\npayload = \"plain-ok\"\n",
-    )?;
-    let loaded = load_snippets(&fallback_dir, Some(&kp), VocabLoadMode::EncryptedPreferred)?;
-    assert_eq!(loaded.len(), 1);
-    assert_eq!(loaded[0].payload, "plain-ok");
-
-    let enc_only_empty = load_snippets(&fallback_dir, Some(&kp), VocabLoadMode::EncryptedOnly)?;
-    assert!(enc_only_empty.is_empty());
 
     Ok(())
 }

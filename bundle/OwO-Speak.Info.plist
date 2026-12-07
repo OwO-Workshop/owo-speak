@@ -39,7 +39,7 @@
 		<key>SchemaVersion</key>
 		<integer>1</integer>
 		<key>ControlSocketPath</key>
-		<string>~/Library/Application Support/owo-speak/control.sock</string>
+		<string>~/Library/Application Support/owo/speak/control.sock</string>
 		<key>Capabilities</key>
 		<array>
 			<string>dictation</string>

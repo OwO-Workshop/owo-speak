@@ -12,8 +12,9 @@ use owo_core::{
 };
 use owo_store::{
     INDEX_FILENAME, INDEX_SCHEMA_VERSION, StoreError, StoreIndex, StoredTranscript,
-    TranscriptAppContext, TranscriptStore, default_app_support_dir, default_control_socket_path,
-    default_transcript_store_dir, default_vocab_config_dir, validate_transcript_id,
+    TranscriptAppContext, TranscriptStore, default_app_support_dir, default_config_dir,
+    default_control_socket_path, default_transcript_store_dir, default_vault_dir,
+    validate_transcript_id,
 };
 
 /// Per-process counter that keeps every [`TestDir`] path unique across parallel tests.
@@ -177,8 +178,8 @@ fn zero_plaintext_on_disk_and_permissions_enforced() -> Result<(), Box<dyn std::
     filenames.sort();
     assert_eq!(
         filenames,
-        vec![INDEX_FILENAME.to_owned(), "meeting-2026-01.owot".to_owned()],
-        "store must contain ONLY encrypted .owot and index.enc files (no .md or index.json)"
+        vec![INDEX_FILENAME.to_owned(), "meeting-2026-01.owoe".to_owned()],
+        "store must contain ONLY encrypted .owoe and index.enc files (no .md or index.json)"
     );
 
     let loaded = store.load("meeting-2026-01")?;
@@ -236,7 +237,7 @@ fn save_update_list_pagination_and_delete_round_trip() -> Result<(), Box<dyn std
     assert!(!store.delete("rec-c")?);
     assert_eq!(store.transcript_count()?, 2);
     assert_eq!(store.load("rec-c")?, None);
-    assert!(!store.root_dir().join("rec-c.owot").exists());
+    assert!(!store.root_dir().join("rec-c.owoe").exists());
 
     assert!(matches!(
         store.list(0, 0),
@@ -262,8 +263,8 @@ fn tamper_truncation_wrong_key_and_aad_swap_fail_closed() -> Result<(), Box<dyn 
     store.save(&t_a)?;
     store.save(&t_b)?;
 
-    let path_a = store.root_dir().join("alpha-id.owot");
-    let path_b = store.root_dir().join("beta-id.owot");
+    let path_a = store.root_dir().join("alpha-id.owoe");
+    let path_b = store.root_dir().join("beta-id.owoe");
     let orig_a = fs::read(&path_a)?;
     let orig_b = fs::read(&path_b)?;
 
@@ -463,8 +464,8 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
     let store = TranscriptStore::open(&real_dir, InMemoryKeyProvider::new())?;
     let decoy = fixture.path().join("decoy.txt");
     fs::write(&decoy, b"decoy")?;
-    let evil_owot = store.root_dir().join("evil-link.owot");
-    symlink(&decoy, &evil_owot)?;
+    let evil_owoe = store.root_dir().join("evil-link.owoe");
+    symlink(&decoy, &evil_owoe)?;
     assert!(matches!(
         store.load("evil-link"),
         Err(StoreError::Core(OwoError::SymlinkRejected { .. }))
@@ -481,7 +482,7 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
 
     let ok_rec = sample_meeting_transcript("perm-check", 1000, 1000, "T", "x", "y")?;
     store.save(&ok_rec)?;
-    let ok_path = store.root_dir().join("perm-check.owot");
+    let ok_path = store.root_dir().join("perm-check.owoe");
     fs::set_permissions(&ok_path, Permissions::from_mode(0o644))?;
     assert!(matches!(
         store.load("perm-check"),
@@ -528,13 +529,19 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
     let key = mismatched_store.key_provider().get_or_create_key()?;
     let json = serde_json::to_vec(&inner)?;
     let forged = owo_core::encrypt_record(&key, "outer-id", &json)?;
-    owo_core::atomic_write_private(mismatched_store.root_dir(), "outer-id.owot", &forged)?;
+    owo_core::atomic_write_private(mismatched_store.root_dir(), "outer-id.owoe", &forged)?;
     assert!(matches!(
         mismatched_store.load("outer-id"),
         Err(StoreError::RecordIdMismatch {
             ref expected,
             ref actual,
         }) if expected == "outer-id" && actual == "inner-id"
+    ));
+
+    owo_core::atomic_write_private(mismatched_store.root_dir(), "legacy-id.owot", b"OWOTlegacy")?;
+    assert!(matches!(
+        mismatched_store.load("legacy-id"),
+        Err(StoreError::Core(OwoError::InvalidEnvelope { reason })) if reason.contains(".owot")
     ));
 
     let dup_summary = inner.summary();
@@ -550,16 +557,17 @@ fn security_rejects_traversal_reserved_ids_symlinks_tmp_and_insecure_perms()
         }))
     ));
 
-    assert!(default_app_support_dir()?.ends_with("Library/Application Support/owo-speak"));
+    assert!(default_app_support_dir()?.ends_with("Library/Application Support/owo/speak"));
+    assert!(default_vault_dir()?.ends_with("Library/Application Support/owo/speak/vault"));
     assert!(
         default_transcript_store_dir()?
-            .ends_with("Library/Application Support/owo-speak/transcripts")
+            .ends_with("Library/Application Support/owo/speak/vault/transcripts")
     );
     assert!(
         default_control_socket_path()?
-            .ends_with("Library/Application Support/owo-speak/control.sock")
+            .ends_with("Library/Application Support/owo/speak/control.sock")
     );
-    assert!(default_vocab_config_dir()?.ends_with(".config/owo/speak"));
+    assert!(default_config_dir()?.ends_with(".config/owo"));
 
     Ok(())
 }

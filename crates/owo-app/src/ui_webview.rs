@@ -14,8 +14,8 @@ use owo_macos::{
     check_fn_conflict, load_unified_theme,
 };
 use owo_store::{
-    FeedbackStore, FeedbackTelemetry, TranscriptStore, TranscriptSummary, VocabLoadMode,
-    load_dictionary, load_snippets,
+    FeedbackStore, FeedbackTelemetry, TranscriptStore, TranscriptSummary, load_dictionary,
+    load_snippets,
 };
 use sha2::{Digest, Sha256};
 
@@ -81,16 +81,8 @@ impl SpeakWebViewSnapshot {
     {
         let config = load_speak_config(&env.paths.config_path)?;
         let doctor = build_doctor_report(env, None, live)?;
-        let dictionary = load_dictionary(
-            &env.paths.vocab_dir,
-            Some(&env.key_provider),
-            VocabLoadMode::EncryptedPreferred,
-        )?;
-        let snippets: Vec<SnippetEntry> = load_snippets(
-            &env.paths.vocab_dir,
-            Some(&env.key_provider),
-            VocabLoadMode::EncryptedPreferred,
-        )?;
+        let dictionary = load_dictionary(&env.paths.vocab_dir, &env.key_provider)?;
+        let snippets: Vec<SnippetEntry> = load_snippets(&env.paths.vocab_dir, &env.key_provider)?;
         let snippet_triggers = snippets.iter().map(|s| s.trigger.clone()).collect();
 
         let (transcript_total, transcripts) = if env.paths.store_dir.exists() {
