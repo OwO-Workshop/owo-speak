@@ -2762,7 +2762,7 @@ mod tests {
             pipe_dbg.contains(REDACTED) && !pipe_dbg.contains("secret-phrase"),
             "{pipe_dbg}"
         );
-        assert!(MAX_LIVE_ENTRY_TEXT_BYTES * 6 < MAX_CONTROL_REQUEST_BYTES);
+        const { assert!(MAX_LIVE_ENTRY_TEXT_BYTES * 6 < MAX_CONTROL_REQUEST_BYTES) };
 
         let delta = buf.snapshot(3);
         assert_eq!(delta.entries.len(), 1);
