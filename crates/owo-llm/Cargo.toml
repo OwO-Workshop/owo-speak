@@ -16,8 +16,8 @@ llama-metal = []
 
 [dependencies]
 libc.workspace = true
-owo-core = { path = "../owo-core", version = "=0.2.0" }
-owo-dictation = { path = "../owo-dictation", version = "=0.2.0" }
+owo-core = { path = "../owo-core", version = "=0.3.2" }
+owo-dictation = { path = "../owo-dictation", version = "=0.3.2" }
 secrecy.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

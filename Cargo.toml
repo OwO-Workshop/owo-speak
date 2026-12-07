@@ -19,7 +19,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.2"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/OwO-Workshop/owo-speak"
@@ -56,9 +56,9 @@ objc2-core-audio-types = { version = "=0.3.2", default-features = false, feature
 objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFBase", "CFDictionary", "CFMachPort", "CFNumber", "CFPreferences", "CFRunLoop", "CFString", "CFArray", "CFData", "CFURL"] }
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSString", "NSObject"] }
-owo-core = { version = "=0.2.0", path = "crates/owo-core" }
-owo-dictation = { version = "=0.2.0", path = "crates/owo-dictation" }
-owo-llm = { version = "=0.2.0", path = "crates/owo-llm" }
+owo-core = { version = "=0.3.2", path = "crates/owo-core" }
+owo-dictation = { version = "=0.3.2", path = "crates/owo-dictation" }
+owo-llm = { version = "=0.3.2", path = "crates/owo-llm" }
 regex = "=1.13.2"
 rtrb = "=0.4.1"
 safetensors = "=0.8.0"
