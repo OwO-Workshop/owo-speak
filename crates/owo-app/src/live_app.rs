@@ -92,7 +92,6 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::commands::{
     AppPaths, add_dictionary_entry, build_dictation_pipeline_with_config, load_speak_config,
-    save_speak_config,
 };
 use crate::error::{AppError, AppResult};
 use crate::settings_launcher::{
@@ -306,21 +305,12 @@ pub enum DesktopCommand {
     SyncUi,
     /// Attempt to re-arm `CGEventTap` after Accessibility permission is granted.
     RetryEventTap,
-    /// Open the requested macOS System Settings privacy/keyboard pane.
-    OpenSystemSettings(SystemSettingsPane),
-    /// Open settings through `owo ui speak --detach` (or post the missing-`owo` notification).
-    OpenSettings,
     /// Copy plain text directly to the macOS clipboard on the main thread.
     CopyTextNow(String),
     /// Copy the most recent encrypted transcript to the clipboard.
     CopyLastTranscript,
     /// Flag the most recent dictation trace in the opt-in encrypted feedback vault (`Cmd+Shift+B`).
     FlagLastDictation,
-    /// Enable or disable the local query socket (`control.sock`) in `speak.toml`
-    /// and start/stop the isolated sibling `owo-speak control-socket serve` helper process.
-    SetControlSocketEnabled(bool),
-    /// Cleanly terminate the `NSApplication` runloop.
-    Quit,
 }
 
 /// Asynchronous events posted from the background pipeline worker back to the main-thread coordinator.
@@ -555,7 +545,7 @@ impl LiveDesktopCoordinator {
         self.desired_trigger
     }
 
-    /// Switches the active [`HotkeyStateMachine`], Menu Bar summary, and feed copy to `trigger`
+    /// Switches the active [`HotkeyStateMachine`], daemon status summary, and feed copy to `trigger`
     /// (used for temporary Carbon `Cmd+O` fallback and promotion back to `Fn`).
     pub fn set_active_trigger(&mut self, trigger: TriggerKey) -> AppResult<bool> {
         if self.hotkey_sm.config().trigger == trigger {
@@ -5105,6 +5095,28 @@ fn spawn_open_settings_surface() {
     }
 }
 
+/// Cleanly tears down all live-loop handles (`control.sock` helper, hotkeys, event tap, worker,
+/// and Metal display link) when `OwO Speak.app` terminates.
+fn teardown_live_loop(state: &mut LiveLoopState) {
+    if state.shutting_down.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    state.control_socket_helper.stop();
+    if let Some(hotkey) = state.carbon_hotkey.as_mut() {
+        hotkey.stop();
+    }
+    if let Some(flag_hk) = state.flag_hotkey.as_mut() {
+        flag_hk.stop();
+    }
+    if let Some(tap) = state.event_tap.as_mut() {
+        tap.stop();
+    }
+    state.worker.shutdown();
+    if let Some(wf) = state.waveform.as_ref() {
+        wf.invalidate();
+    }
+}
+
 define_class!(
     /// Main-thread `NSObject` acting as the UI tick timer target and `NSApplication` delegate.
     ///
@@ -5127,6 +5139,17 @@ define_class!(
         ) -> bool {
             spawn_open_settings_surface();
             false
+        }
+
+        /// `NSApplicationDelegate` termination hook: cleanly stops hotkeys, event tap, control
+        /// socket helper, worker thread, and Metal display link before exit.
+        #[unsafe(method(applicationWillTerminate:))]
+        fn application_will_terminate(&self, _notification: &AnyObject) {
+            if let Ok(mut guard) = self.ivars().state.try_borrow_mut()
+                && let Some(state) = guard.as_mut()
+            {
+                teardown_live_loop(state);
+            }
         }
 
         /// One UI tick (`UI_TICK_INTERVAL_SECS`): drains hotkey, HUD, Service RPC, and worker
@@ -5258,7 +5281,6 @@ define_class!(
             }
 
             let mut need_sync = false;
-            let mut should_quit = false;
 
             for cmd in commands {
                 match cmd {
@@ -5352,14 +5374,6 @@ define_class!(
                             need_sync = true;
                         }
                     }
-                    DesktopCommand::OpenSystemSettings(pane) => {
-                        if let Err(err) = open_system_settings_pane(pane) {
-                            eprintln!("owo-ui: opening System Settings failed: {err}");
-                        }
-                    }
-                    DesktopCommand::OpenSettings => {
-                        spawn_open_settings_surface();
-                    }
                     DesktopCommand::CopyTextNow(text) => {
                         let mut pb = RealPasteboardBackend;
                         if let Err(err) = pb.write_transient_string(&text, USER_COPY_MARKERS) {
@@ -5377,34 +5391,6 @@ define_class!(
                         state
                             .worker
                             .send(WorkerCommand::FlagLastDictation { record_id });
-                    }
-                    DesktopCommand::SetControlSocketEnabled(enabled) => {
-                        // Never overwrite an unreadable speak.toml with defaults (the reload poll
-                        // would then switch the live trigger back to Fn).
-                        match load_speak_config(&state.config_path) {
-                            Ok(mut cfg) => {
-                                cfg.mux_control_socket_enabled = enabled;
-                                if let Err(err) = save_speak_config(&state.config_path, &cfg) {
-                                    eprintln!(
-                                        "owo-ui: failed to save speak.toml control.sock toggle: {err}"
-                                    );
-                                }
-                            }
-                            Err(err) => eprintln!(
-                                "owo-ui: not saving control.sock toggle over unreadable speak.toml: {err}"
-                            ),
-                        }
-                        if enabled {
-                            state.control_socket_helper.start();
-                            state
-                                .control_socket_helper
-                                .sync_state(state.coordinator.control_live_state());
-                        } else {
-                            state.control_socket_helper.stop();
-                        }
-                    }
-                    DesktopCommand::Quit => {
-                        should_quit = true;
                     }
                 }
             }
@@ -5433,25 +5419,6 @@ define_class!(
                 state
                     .control_socket_helper
                     .sync_state(state.coordinator.control_live_state());
-            }
-
-            if should_quit {
-                state.shutting_down.store(true, Ordering::Relaxed);
-                state.control_socket_helper.stop();
-                if let Some(hotkey) = state.carbon_hotkey.as_mut() {
-                    hotkey.stop();
-                }
-                if let Some(flag_hk) = state.flag_hotkey.as_mut() {
-                    flag_hk.stop();
-                }
-                if let Some(tap) = state.event_tap.as_mut() {
-                    tap.stop();
-                }
-                state.worker.shutdown();
-                if let Some(wf) = state.waveform.as_ref() {
-                    wf.invalidate();
-                }
-                NSApplication::sharedApplication(mtm).terminate(None);
             }
         }
     }
@@ -5615,6 +5582,15 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
 
     app.run();
     timer.invalidate();
+    // SAFETY: Detach the delegate before `tick_target` drops so `NSApp` holds no dangling pointer.
+    unsafe {
+        let () = msg_send![&*app, setDelegate: std::ptr::null::<AnyObject>()];
+    }
+    if let Ok(mut guard) = tick_target.ivars().state.try_borrow_mut()
+        && let Some(state) = guard.as_mut()
+    {
+        teardown_live_loop(state);
+    }
     Ok(())
 }
 
@@ -5723,8 +5699,8 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Re-arms the hotkey when `speak.toml`'s effective dictation trigger changed on disk (web app,
-/// `owo_speak_config_set`, `owo` CLI). Returns `true` when the menu bar needs a sync.
+/// Re-arms the hotkey when `speak.toml`'s effective dictation trigger changed on disk (`owo ui speak`,
+/// `owo_speak_config_set`, `owo` CLI). Returns `true` when daemon state needs a sync.
 fn reload_trigger_if_config_changed(state: &mut LiveLoopState, mtm: MainThreadMarker) -> bool {
     let mtime = file_mtime(&state.config_path);
     // Keep the old mtime while a session runs so the change applies once it ends.

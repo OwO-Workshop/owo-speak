@@ -3,8 +3,9 @@
 //! Opens settings strictly through `owo ui speak --detach`. When `owo` is absent, posts a macOS
 //! notification with the Homebrew install command and falls back to no UI or private transport.
 
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -31,9 +32,20 @@ pub enum SettingsLaunchOutcome {
     NotifiedMissingOwo,
 }
 
-/// Returns `true` when `path` is an existing regular file with at least one execute bit set.
+/// Returns `true` when `path` is an existing regular file, not world-writable, and executable
+/// by the effective UID (`X_OK`).
 fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || (meta.permissions().mode() & 0o002) != 0 {
+        return false;
+    }
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `cpath` is a NUL-terminated path passed to POSIX `access(2)` with `X_OK`.
+    unsafe { libc::access(cpath.as_ptr(), libc::X_OK) == 0 }
 }
 
 /// Standard macOS install directories checked after `PATH` (Finder/Spotlight launches `.app`
@@ -51,14 +63,18 @@ pub fn default_owo_fallback_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-/// Locates the `owo` executable by searching `path_env` entries first, then `fallback_dirs`.
+/// Locates the `owo` executable by searching absolute `path_env` entries first, then `fallback_dirs`.
 #[must_use]
 pub fn resolve_owo_bin(path_env: Option<&OsStr>, fallback_dirs: &[PathBuf]) -> Option<PathBuf> {
     let path_candidates = path_env
         .into_iter()
         .flat_map(std::env::split_paths)
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("owo"));
-    let fallback_candidates = fallback_dirs.iter().map(|dir| dir.join("owo"));
+    let fallback_candidates = fallback_dirs
+        .iter()
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("owo"));
     path_candidates
         .chain(fallback_candidates)
         .find(|candidate| is_executable_file(candidate))
@@ -250,6 +266,23 @@ mod tests {
             Some(fallback_dir.join("owo"))
         );
         assert_eq!(resolve_owo_bin(Some(non_exec_dir.as_os_str()), &[]), None);
+
+        // Relative PATH entries and world-writable binaries are rejected fail-closed.
+        let world_writable_dir = root.join("world-writable");
+        write_executable(&world_writable_dir.join("owo"))?;
+        fs::set_permissions(
+            world_writable_dir.join("owo"),
+            fs::Permissions::from_mode(0o777),
+        )
+        .map_err(io)?;
+        assert_eq!(
+            resolve_owo_bin(Some(world_writable_dir.as_os_str()), &[]),
+            None
+        );
+        assert_eq!(
+            resolve_owo_bin(Some(OsStr::new(".:relative/bin")), &[]),
+            None
+        );
 
         fs::remove_dir_all(&root).map_err(io)?;
         Ok(())

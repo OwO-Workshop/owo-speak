@@ -7,11 +7,7 @@
 
 use owo_core::{SpeakConfig, disable_core_dumps};
 use owo_core_xpc::DualChannelShmemRing;
-use owo_macos::{
-    AudioCaptureTccStatus, DaemonStatus, DictationDisplayState, HotkeyConfig, HotkeyStateMachine,
-    HotkeySummary, HudConfig, HudStateMachine, MicrophoneTccStatus, TccPermissionsState,
-    TriggerKey, accessibility_status, check_fn_conflict,
-};
+use owo_macos::{HotkeyConfig, HotkeyStateMachine, HudConfig, HudStateMachine, TriggerKey};
 
 use crate::error::AppResult;
 
@@ -116,15 +112,13 @@ pub struct UiSmokeReport {
     pub hud_initial_state: String,
 }
 
-/// Thin zero-network UI host state machine bundling HUD, Hotkeys, daemon status, and the 256 KiB
+/// Thin zero-network UI host state machine bundling HUD, Hotkeys, and the 256 KiB
 /// `mmap` `xpc_shmem` dual-channel PCM ring.
 pub struct UiHostController {
     /// Hotkey state machine built from the config's trigger.
     hotkey_sm: HotkeyStateMachine,
     /// `OwO Pill` HUD state machine.
     hud_sm: HudStateMachine,
-    /// Headless daemon status at startup: idle, the trigger, its `Fn` conflict and TCC status.
-    daemon_status: DaemonStatus,
     /// The 256 KiB dual-channel PCM ring; zeroized by `stop_audio_session`.
     shmem_ring: DualChannelShmemRing,
     /// Whether `setrlimit(RLIMIT_CORE, 0)` succeeded at `initialize`.
@@ -139,22 +133,10 @@ impl UiHostController {
         let shmem_ring = DualChannelShmemRing::allocate_default()?;
         let hotkey_sm = HotkeyStateMachine::new(config.hotkey)?;
         let hud_sm = HudStateMachine::new(config.hud)?;
-        let daemon_status = DaemonStatus {
-            dictation: DictationDisplayState::Idle,
-            hotkey: HotkeySummary::from_trigger(config.hotkey.trigger, false),
-            fn_conflict: check_fn_conflict(config.hotkey.trigger),
-            permissions: TccPermissionsState {
-                accessibility: accessibility_status(),
-                microphone: MicrophoneTccStatus::NotDetermined,
-                audio_capture: AudioCaptureTccStatus::UnverifiedUntilCapture,
-            },
-            ..DaemonStatus::default()
-        };
 
         Ok(Self {
             hotkey_sm,
             hud_sm,
-            daemon_status,
             shmem_ring,
             core_dumps_disabled,
         })
@@ -168,12 +150,6 @@ impl UiHostController {
             shmem_ring_bytes: self.shmem_ring.mapped_len(),
             hud_initial_state: format!("{:?}", self.hud_sm.state()),
         }
-    }
-
-    /// Returns the startup daemon status snapshot.
-    #[must_use]
-    pub const fn daemon_status(&self) -> &DaemonStatus {
-        &self.daemon_status
     }
 
     /// Returns a reference to the allocated `mmap` dual-channel PCM ring.
