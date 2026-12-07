@@ -21,7 +21,7 @@ use owo_store::{
     PermissionsStatusResponse, ServicePermissionKind, ServiceRpcRequest, ServiceRpcResponse,
     ServiceSettingsPane, SettingsResponse, SnippetsResponse, StatusResponse, StoreError,
     StoredTranscript, TranscriptAppContext, TranscriptCopyResponse, TranscriptFlagResponse,
-    TranscriptPage, TranscriptStore, TranscriptViewResponse, VocabLoadMode, check_peer_audit_token,
+    TranscriptPage, TranscriptStore, TranscriptViewResponse, check_peer_audit_token,
     check_peer_euid, save_dictionary_encrypted, save_snippets_encrypted, verify_peer_credentials,
 };
 use zeroize::Zeroizing;
@@ -183,8 +183,8 @@ fn control_socket_opt_out_binds_nothing() -> Result<(), Box<dyn std::error::Erro
         &cfg,
         &socket_path,
         store,
+        fixture.path().join("vault"),
         fixture.path().join("cfg"),
-        VocabLoadMode::EncryptedPreferred,
     )?;
     assert!(bound.is_none());
     assert!(!socket_path.exists());
@@ -264,8 +264,8 @@ fn peer_euid_verification_and_socket_hardening() -> Result<(), Box<dyn std::erro
             &enabled,
             Path::new("/tmp/owo-bad.sock"),
             Arc::clone(&store),
+            fixture.path().join("vault"),
             fixture.path().join("cfg"),
-            VocabLoadMode::EncryptedPreferred,
         ),
         Err(StoreError::Core(OwoError::UnsafePath { .. }))
     ));
@@ -279,8 +279,8 @@ fn peer_euid_verification_and_socket_hardening() -> Result<(), Box<dyn std::erro
             &enabled,
             bad_parent.join("c.sock"),
             Arc::clone(&store),
+            fixture.path().join("vault"),
             fixture.path().join("cfg"),
-            VocabLoadMode::EncryptedPreferred,
         ),
         Err(StoreError::Core(OwoError::InsecurePermissions {
             mode: 0o720,
@@ -297,8 +297,8 @@ fn peer_euid_verification_and_socket_hardening() -> Result<(), Box<dyn std::erro
             &enabled,
             &sym_sock,
             Arc::clone(&store),
+            fixture.path().join("vault"),
             fixture.path().join("cfg"),
-            VocabLoadMode::EncryptedPreferred,
         ),
         Err(StoreError::Core(OwoError::SymlinkRejected { .. }))
     ));
@@ -311,8 +311,8 @@ fn peer_euid_verification_and_socket_hardening() -> Result<(), Box<dyn std::erro
             &enabled,
             &reg_sock,
             Arc::clone(&store),
+            fixture.path().join("vault"),
             fixture.path().join("cfg"),
-            VocabLoadMode::EncryptedPreferred,
         ),
         Err(StoreError::Core(OwoError::UnsafePath { .. }))
     ));
@@ -375,7 +375,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         &sock_path,
         Arc::clone(&store),
         cfg_dir,
-        VocabLoadMode::EncryptedPreferred,
+        fixture.path().to_path_buf(),
     )?
     .ok_or("expected enabled control socket server")?;
 
@@ -584,7 +584,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         &sync_sock,
         Arc::clone(&store),
         fixture.path().join("c"),
-        VocabLoadMode::EncryptedPreferred,
+        fixture.path().to_path_buf(),
     )?
     .ok_or("expected sync control socket server")?;
     let sync_bound = sync_server.socket_path().to_path_buf();
@@ -719,7 +719,7 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         &sock_path,
         Arc::clone(&store),
         cfg_dir,
-        VocabLoadMode::EncryptedPreferred,
+        fixture.path().to_path_buf(),
     )?
     .ok_or("expected enabled server")?
     .with_feedback_store(Arc::clone(&fb_store), true);
@@ -897,8 +897,8 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
         &cfg,
         &unattached_path,
         Arc::clone(&store),
+        fixture.path().join("vault"),
         fixture.path().join("cfg"),
-        VocabLoadMode::EncryptedPreferred,
     )?
     .ok_or("expected control.sock bound by default")?
     .spawn()?;
@@ -923,8 +923,8 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
         &cfg,
         &socket_path,
         store,
+        fixture.path().join("vault"),
         fixture.path().join("cfg"),
-        VocabLoadMode::EncryptedPreferred,
     )?
     .ok_or("expected control.sock bound")?
     .with_service_rpc_handler(Arc::new(move |req| {
@@ -1206,7 +1206,7 @@ fn control_socket_live_snapshot_cursor_polling_and_bounded_ring()
         &socket_path,
         Arc::clone(&store),
         vocab_dir,
-        VocabLoadMode::default(),
+        root.path().join("config"),
     )?
     .ok_or("expected control socket to bind")?;
     let handle = server.spawn()?;

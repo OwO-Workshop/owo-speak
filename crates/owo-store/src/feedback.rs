@@ -1,6 +1,6 @@
 //! AEAD-encrypted local dogfood Feedback Vault (`FeedbackStore<K>`).
 //!
-//! Rooted at `~/Library/Application Support/owo-speak/feedback/` (`0700` dirs, `0600` files):
+//! Rooted at `~/Library/Application Support/owo/speak/feedback/` (`0700` dirs, `0600` files):
 //! - `index.enc` — encrypted metadata index of stored feedback traces
 //! - `dict-candidates.enc` — encrypted auto-dictionary candidate ledger
 //! - `traces/<id>.owof` — encrypted per-dictation trace record (zero surrounding text, zero hydrated snippets)
@@ -36,7 +36,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::error::{StoreError, StoreResult};
 use crate::model::{validate_non_tmp_dir, validate_transcript_id};
 use crate::store::default_app_support_dir;
-use crate::vocab::{VocabLoadMode, load_dictionary, save_dictionary_encrypted};
+use crate::vocab::{load_dictionary, save_dictionary_encrypted};
 
 /// Encrypted feedback index filename (`index.enc`).
 pub const FEEDBACK_INDEX_FILENAME: &str = "index.enc";
@@ -84,7 +84,7 @@ const AAD_DICT_CANDIDATES: &str = "feedback:dict-candidates";
 const AAD_FEEDBACK_TELEMETRY: &str = "feedback:telemetry";
 const AAD_EVAL_HISTORY: &str = "feedback:eval-history";
 
-/// Resolves `~/Library/Application Support/owo-speak/feedback`.
+/// Resolves `~/Library/Application Support/owo/speak/feedback`.
 pub fn default_feedback_store_dir() -> StoreResult<PathBuf> {
     Ok(default_app_support_dir()?.join("feedback"))
 }
@@ -1134,7 +1134,7 @@ impl<K: KeyProvider> FeedbackStore<K> {
 
     /// Records learned post-paste corrections into `dict-candidates.enc` and, when
     /// `settings.dict_learning == Auto` and `dict_promote_threshold` is met, promotes new terms
-    /// into encrypted `dictionary.owoc` using `vocab_key_provider`.
+    /// into encrypted `dictionary.owoe` using `vocab_key_provider`.
     pub fn record_learned_corrections<VK: KeyProvider>(
         &self,
         corrections: &[LearnedCorrection],
@@ -1164,11 +1164,7 @@ impl<K: KeyProvider> FeedbackStore<K> {
         };
 
         if !outcome.promoted.is_empty() {
-            let mut existing = load_dictionary(
-                vocab_dir,
-                Some(vocab_key_provider),
-                VocabLoadMode::EncryptedPreferred,
-            )?;
+            let mut existing = load_dictionary(vocab_dir, vocab_key_provider)?;
             let changed = merge_into_dictionary(&mut existing, &outcome.promoted);
             if changed > 0 {
                 let _ = save_dictionary_encrypted(vocab_dir, vocab_key_provider, &existing)?;

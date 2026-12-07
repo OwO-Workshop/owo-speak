@@ -11,7 +11,7 @@ Part of [**The OwO Line**](https://github.com/OwO-Workshop/owo-spec) by [`constd
 - **Raw Meeting Transcription (No Summaries):** Start/stop a meeting to capture both local microphone (`Me`) and remote system audio (`Others`) via native macOS **Core Audio Process Taps** (zero Screen Recording permission, zero virtual audio drivers) into clean, timestamped local transcripts.
 - **Three-Fabric Apple Silicon Architecture:** CPU (`objc2-core-audio` AUHAL + `vDSP` + `earshot` VAD) + Apple Neural Engine (CoreML Parakeet TDT 0.6B + 110M CTC spotter) + Metal GPU (`Qwen3` cleanup + Prompt Lookup Decoding).
 - **Provably Zero-Network Core:** ASR and LLM cleanup run inside an App-Sandboxed XPC service (`owo-core.xpc`) with **no network entitlements** — verified by XNU Seatbelt, `cargo-deny`, `cargo-auditable`, and `codesign`.
-- **Standalone First, OwO Mux Ready:** Works completely standalone; persists AEAD-encrypted transcripts (`*.owot` + `index.enc`, Keychain-backed key, zero plaintext on disk) and exposes an opt-in, `getpeereid()`-authenticated local query socket (`control.sock`) so [**OwO Mux**](https://github.com/OwO-Workshop/owo-mux) can optionally display a `Transcripts` tab and copy snippets.
+- **Standalone First, OwO Mux Ready:** Works completely standalone; persists `owoe-v1` `AES-256-GCM` AEAD-encrypted vault records (`*.owoe` + `index.enc` under `~/Library/Application Support/owo/speak/vault/`, Keychain-backed key, zero plaintext on disk) and exposes a `getpeereid()`-authenticated local query socket (`~/Library/Application Support/owo/speak/control.sock`) so [**OwO Mux**](https://github.com/OwO-Workshop/owo-mux) can optionally display a `Transcripts` tab and copy snippets.
 
 ## Install (Apple Silicon macOS 15/26+)
 

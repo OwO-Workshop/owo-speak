@@ -13,15 +13,15 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{StoreError, StoreResult};
 
-/// File extension for AEAD-encrypted transcript records (`<id>.owot`).
-pub const TRANSCRIPT_FILE_EXTENSION: &str = "owot";
+/// File extension for AEAD-encrypted transcript records (`<id>.owoe`).
+pub const TRANSCRIPT_FILE_EXTENSION: &str = "owoe";
 /// Encrypted store metadata index filename (`index.enc`).
 pub const INDEX_FILENAME: &str = "index.enc";
 /// Canonical AEAD AAD record identifier for `index.enc`.
 pub const INDEX_AAD_ID: &str = "index";
 /// Current schema version for encrypted `index.enc` payloads.
 pub const INDEX_SCHEMA_VERSION: u16 = 1;
-/// Current schema version for encrypted `<id>.owot` transcript payloads.
+/// Current schema version for encrypted `<id>.owoe` transcript payloads.
 pub const TRANSCRIPT_PAYLOAD_VERSION: u16 = 1;
 /// Maximum encrypted transcript file size accepted on read (16 MiB).
 pub const MAX_TRANSCRIPT_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -87,7 +87,7 @@ impl From<&AppContext> for TranscriptAppContext {
     }
 }
 
-/// Complete decrypted transcript record persisted inside `<id>.owot`.
+/// Complete decrypted transcript record persisted inside `<id>.owoe`.
 ///
 /// Redacts `title` and `clean_text` in `Debug` output and zeroizes both fields on drop
 /// alongside `TranscriptRecord`'s segment text zeroization.
@@ -497,7 +497,7 @@ pub fn validate_transcript_id(id: &str) -> StoreResult<()> {
     Ok(())
 }
 
-/// Returns the canonical encrypted filename `<id>.owot` after validating `id`.
+/// Returns the canonical encrypted filename `<id>.owoe` after validating `id`.
 ///
 /// Fails as [`validate_transcript_id`] does.
 pub fn transcript_filename(id: &str) -> StoreResult<String> {

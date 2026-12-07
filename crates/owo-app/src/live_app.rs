@@ -86,7 +86,7 @@ use owo_store::{
     PermissionsStatusResponse, PostPasteEditRecord, PostPasteOutcomeKind, ProgressiveClauseTrace,
     SNIPPETS_ENCRYPTED_FILENAME, SaveTraceOutcome, ServicePermissionKind, ServiceRpcRequest,
     ServiceRpcResponse, ServiceSettingsPane, StageLatenciesMs, TranscriptCopyResponse,
-    TranscriptFlagResponse, TranscriptStore, VocabLoadMode, load_dictionary, truncate_live_text,
+    TranscriptFlagResponse, TranscriptStore, load_dictionary, truncate_live_text,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -302,7 +302,7 @@ pub enum DesktopCommand {
     StartMeeting,
     /// Open `owo ui speak/meeting --detach` off the main thread (Meeting Mode only).
     OpenMeetingSurface,
-    /// Stop live Meeting Mode and finalize encrypted `*.owot` transcript.
+    /// Stop live Meeting Mode and finalize encrypted `*.owoe` transcript.
     StopMeeting,
     /// Synchronize native `OwOPillWindow`, `MetalWaveformRenderer`, and `control.sock` live state.
     SyncUi,
@@ -2237,32 +2237,26 @@ impl Drop for LivePipelineWorker {
 type PersistentCoreEngine =
     CoreEngine<FixtureAsrBackend, RemoteCleanupBackend<XpcCoreClient>, KeychainKeyProvider>;
 
-/// Snapshot of config and vocabulary file mtimes used to detect live reloads.
+/// Snapshot of config and encrypted vault vocabulary file mtimes used to detect live reloads.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VocabMtimeStamp {
     /// `speak.toml` modification time.
     config_mtime: Option<SystemTime>,
-    /// Plaintext `dictionary.toml` modification time.
-    dict_toml_mtime: Option<SystemTime>,
-    /// Encrypted dictionary modification time.
-    dict_owoc_mtime: Option<SystemTime>,
-    /// Plaintext `snippets.toml` modification time.
-    snip_toml_mtime: Option<SystemTime>,
-    /// Encrypted snippets modification time.
-    snip_owoc_mtime: Option<SystemTime>,
+    /// Encrypted `dictionary.owoe` modification time.
+    dict_owoe_mtime: Option<SystemTime>,
+    /// Encrypted `snippets.owoe` modification time.
+    snip_owoe_mtime: Option<SystemTime>,
 }
 
 impl VocabMtimeStamp {
-    /// Captures current modification times for `speak.toml`, `dictionary.{toml,owoc}`, and `snippets.{toml,owoc}`.
+    /// Captures current modification times for `speak.toml`, `dictionary.owoe`, and `snippets.owoe`.
     #[must_use]
     pub fn capture(paths: &AppPaths) -> Self {
         let mtime = |p: PathBuf| std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
         Self {
             config_mtime: mtime(paths.config_path.clone()),
-            dict_toml_mtime: mtime(paths.vocab_dir.join("dictionary.toml")),
-            dict_owoc_mtime: mtime(paths.vocab_dir.join(DICTIONARY_ENCRYPTED_FILENAME)),
-            snip_toml_mtime: mtime(paths.vocab_dir.join("snippets.toml")),
-            snip_owoc_mtime: mtime(paths.vocab_dir.join(SNIPPETS_ENCRYPTED_FILENAME)),
+            dict_owoe_mtime: mtime(paths.vocab_dir.join(DICTIONARY_ENCRYPTED_FILENAME)),
+            snip_owoe_mtime: mtime(paths.vocab_dir.join(SNIPPETS_ENCRYPTED_FILENAME)),
         }
     }
 }
@@ -2578,17 +2572,12 @@ pub fn bench_dictation_wav(wav_path: &Path, runs: usize) -> AppResult<String> {
     .to_string())
 }
 
-/// Loads the personal dictionary, preferring the encrypted copy; empty when it cannot load.
+/// Loads the personal dictionary from encrypted `dictionary.owoe`; empty when it cannot load.
 fn load_dictionary_entries(
     paths: &AppPaths,
     key_provider: &KeychainKeyProvider,
 ) -> Vec<DictionaryEntry> {
-    load_dictionary(
-        &paths.vocab_dir,
-        Some(key_provider),
-        VocabLoadMode::EncryptedPreferred,
-    )
-    .unwrap_or_default()
+    load_dictionary(&paths.vocab_dir, key_provider).unwrap_or_default()
 }
 
 /// Prefixes an `owo-core.xpc` connect/configure error the way dictation failures report it.
@@ -4365,7 +4354,7 @@ fn handle_voice_teach_word(
             };
         }
     };
-    match add_dictionary_entry(&paths.vocab_dir, entry.clone()) {
+    match add_dictionary_entry(&paths.vocab_dir, &worker_state.key_provider, entry.clone()) {
         Ok(_) => {
             worker_state.vocab_stamp = VocabMtimeStamp::default();
             worker_state.refresh_if_changed(paths);

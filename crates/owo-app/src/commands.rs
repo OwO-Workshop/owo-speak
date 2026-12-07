@@ -47,12 +47,12 @@ use owo_meeting::{
 };
 use owo_store::{
     ControlErrorBody, ControlPipeRpcRequest, ControlResponse, ControlSocketHandle,
-    ControlSocketServer, DICTIONARY_TOML_FILENAME, FeedbackStore, MAX_CONTROL_REQUEST_BYTES,
-    MAX_DICTIONARY_ENTRIES, RpcResponseSink, SNIPPETS_TOML_FILENAME, ServiceRpcHandler,
-    ServiceRpcRequest, ServiceRpcResponse, StoredTranscript, TranscriptStore, VocabLoadMode,
-    default_app_support_dir, default_control_socket_path, default_transcript_store_dir,
-    default_vocab_config_dir, load_dictionary, load_dictionary_toml, load_snippets,
-    load_snippets_toml, render_transcript_markdown, validate_non_tmp_dir, validate_transcript_id,
+    ControlSocketServer, FeedbackStore, MAX_CONTROL_REQUEST_BYTES, MAX_DICTIONARY_ENTRIES,
+    RpcResponseSink, ServiceRpcHandler, ServiceRpcRequest, ServiceRpcResponse, StoredTranscript,
+    TranscriptStore, default_app_support_dir, default_config_dir, default_control_socket_path,
+    default_transcript_store_dir, default_vault_dir, load_dictionary, load_snippets,
+    render_transcript_markdown, save_dictionary_encrypted, save_snippets_encrypted,
+    validate_non_tmp_dir, validate_transcript_id,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -88,15 +88,16 @@ impl ClipboardCopier for MacOsClipboardCopier {
 /// Configurable filesystem paths for an `owo-speak` CLI invocation.
 #[derive(Debug, Clone)]
 pub struct AppPaths {
-    /// Encrypted transcript store directory (`~/Library/Application Support/owo-speak/transcripts`).
+    /// Encrypted transcript store directory (`~/Library/Application Support/owo/speak/vault/transcripts`).
     pub store_dir: PathBuf,
-    /// Personal dictionary & snippets config directory (`~/.config/owo/speak`).
+    /// Encrypted vault directory holding `dictionary.owoe` and `snippets.owoe`
+    /// (`~/Library/Application Support/owo/speak/vault`).
     pub vocab_dir: PathBuf,
     /// Main non-secret `speak.toml` configuration path (`~/.config/owo/speak.toml`).
     pub config_path: PathBuf,
-    /// Opt-in `control.sock` path (`~/Library/Application Support/owo-speak/control.sock`).
+    /// Opt-in `control.sock` path (`~/Library/Application Support/owo/speak/control.sock`).
     pub control_socket_path: PathBuf,
-    /// Application support root directory (`~/Library/Application Support/owo-speak`).
+    /// Application support root directory (`~/Library/Application Support/owo/speak`).
     pub app_support_dir: PathBuf,
     /// Sandbox-readable models dir inside the `owo-core.xpc` container (`owo-fetch` default).
     pub models_dir: PathBuf,
@@ -110,8 +111,8 @@ impl AppPaths {
     pub fn from_default_env() -> AppResult<Self> {
         let app_support_dir = default_app_support_dir()?;
         let store_dir = default_transcript_store_dir()?;
-        let vocab_dir = default_vocab_config_dir()?;
-        let config_path = vocab_dir.parent().unwrap_or(&vocab_dir).join("speak.toml");
+        let vocab_dir = default_vault_dir()?;
+        let config_path = default_config_dir()?.join("speak.toml");
         let control_socket_path = default_control_socket_path()?;
         let models_dir = owo_core_xpc::default_models_dir().ok_or_else(|| AppError::Config {
             context: "models dir",
@@ -127,10 +128,19 @@ impl AppPaths {
         })
     }
 
-    /// Resolves the isolated encrypted feedback vault directory (`.../owo-speak/feedback`).
+    /// Resolves the isolated encrypted feedback vault directory (`.../owo/speak/feedback`).
     #[must_use]
     pub fn feedback_dir(&self) -> PathBuf {
         self.app_support_dir.join("feedback")
+    }
+
+    /// Resolves the parent directory containing `speak.toml` (`~/.config/owo`).
+    #[must_use]
+    pub fn config_dir(&self) -> PathBuf {
+        self.config_path
+            .parent()
+            .unwrap_or(&self.config_path)
+            .to_path_buf()
     }
 }
 
@@ -214,24 +224,6 @@ struct ActiveMeetingMarker {
     started_at_unix_ms: u64,
     /// Bundle ids for a per-app tap; empty means a global tap that excludes OwO Speak.
     per_app_bundle_ids: Vec<String>,
-}
-
-/// On-disk shape of `snippets.toml` that `snippets add` rewrites.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SnippetsTomlFile {
-    /// Every snippet, in file order; a missing table reads as empty.
-    #[serde(default)]
-    snippets: Vec<SnippetEntry>,
-}
-
-/// On-disk shape of `dictionary.toml` that the dictionary commands rewrite.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DictionaryTomlFile {
-    /// Every dictionary term, in file order; a missing table reads as empty.
-    #[serde(default)]
-    entries: Vec<DictionaryEntry>,
 }
 
 /// Dispatches any parsed [`CliCommand`] and returns stdout text to display to the user.
@@ -674,7 +666,7 @@ pub fn start_opt_in_control_socket<K: KeyProvider + Send + Sync + 'static>(
         &paths.control_socket_path,
         store,
         paths.vocab_dir.clone(),
-        VocabLoadMode::EncryptedPreferred,
+        paths.config_dir(),
     )?;
     Ok(server.map(ControlSocketServer::spawn).transpose()?)
 }
@@ -722,7 +714,7 @@ fn start_control_socket_with_feedback_and_rpc<
         &paths.control_socket_path,
         store,
         paths.vocab_dir.clone(),
-        VocabLoadMode::EncryptedPreferred,
+        paths.config_dir(),
     )?
     else {
         return Ok(None);
@@ -753,16 +745,8 @@ pub(crate) fn build_dictation_pipeline_with_config<K: KeyProvider>(
     key_provider: &K,
     speak_config: &SpeakConfig,
 ) -> AppResult<DictationPipeline> {
-    let snippets = load_snippets(
-        &paths.vocab_dir,
-        Some(key_provider),
-        VocabLoadMode::EncryptedPreferred,
-    )?;
-    let dictionary = load_dictionary(
-        &paths.vocab_dir,
-        Some(key_provider),
-        VocabLoadMode::EncryptedPreferred,
-    )?;
+    let snippets = load_snippets(&paths.vocab_dir, key_provider)?;
+    let dictionary = load_dictionary(&paths.vocab_dir, key_provider)?;
     let snippet_engine = SnippetEngine::compile(snippets)?;
     let phonetic_entries: Vec<PhoneticEntry> = dictionary
         .iter()
@@ -1186,14 +1170,14 @@ fn render_export_payload(
     }
 }
 
-/// `owo-speak snippets list`: one `trigger => expansion` line per snippet in `snippets.toml`,
-/// or a notice when there are none. Fails when the file cannot be read or parsed.
+/// `owo-speak snippets list`: one `trigger => expansion` line per snippet in encrypted
+/// `snippets.owoe`, or a notice when there are none. Fails when the file cannot be read or decrypted.
 fn run_snippets_list<K, C>(env: &AppEnv<K, C>) -> AppResult<String>
 where
     K: KeyProvider + Clone,
     C: ClipboardCopier,
 {
-    let snippets = load_snippets_toml(&env.paths.vocab_dir)?;
+    let snippets = load_snippets(&env.paths.vocab_dir, &env.key_provider)?;
     if snippets.is_empty() {
         return Ok("No snippets configured.\n".to_owned());
     }
@@ -1204,10 +1188,10 @@ where
     Ok(out)
 }
 
-/// `owo-speak snippets add`: upserts a snippet into `snippets.toml` (`0700` dir, `0600` file).
+/// `owo-speak snippets add`: upserts a snippet into encrypted `snippets.owoe` (`0700` dir, `0600` file).
 ///
 /// The trigger is trimmed and matched case-insensitively; a match gets the new expansion.
-/// Fails on an invalid entry, a vocab dir under a temp dir, more than `MAX_SNIPPET_ENTRIES`
+/// Fails on an invalid entry, a vault dir under a temp dir, more than `MAX_SNIPPET_ENTRIES`
 /// snippets, or a read or write error.
 fn run_snippets_add<K, C>(env: &AppEnv<K, C>, trigger: &str, expansion: &str) -> AppResult<String>
 where
@@ -1222,7 +1206,7 @@ where
 
     validate_non_tmp_dir(&env.paths.vocab_dir)?;
     let vocab_dir = ensure_private_dir(&env.paths.vocab_dir)?;
-    let mut entries = load_snippets_toml(&vocab_dir)?;
+    let mut entries = load_snippets(&vocab_dir, &env.key_provider)?;
     if let Some(existing) = entries
         .iter_mut()
         .find(|s| s.trigger.eq_ignore_ascii_case(&entry.trigger))
@@ -1240,15 +1224,7 @@ where
         .into());
     }
 
-    let doc = SnippetsTomlFile { snippets: entries };
-    let serialized =
-        Zeroizing::new(
-            toml::to_string_pretty(&doc).map_err(|err| AppError::Config {
-                context: SNIPPETS_TOML_FILENAME,
-                message: err.to_string(),
-            })?,
-        );
-    let path = atomic_write_private(&vocab_dir, SNIPPETS_TOML_FILENAME, serialized.as_bytes())?;
+    let path = save_snippets_encrypted(&vocab_dir, &env.key_provider, &entries)?;
     Ok(format!(
         "Saved snippet `{}` to {} (0600)\n",
         entry.trigger,
@@ -1256,16 +1232,21 @@ where
     ))
 }
 
-/// Atomically upserts a validated [`DictionaryEntry`] into `dictionary.toml` (`0700` dir, `0600` file).
+/// Atomically upserts a validated [`DictionaryEntry`] into encrypted `dictionary.owoe`
+/// (`0700` dir, `0600` file).
 ///
 /// A term matching an existing one case-insensitively replaces it. Returns the written path.
-/// Fails on an invalid entry, a vocab dir under a temp dir, more than `MAX_DICTIONARY_ENTRIES`
+/// Fails on an invalid entry, a vault dir under a temp dir, more than `MAX_DICTIONARY_ENTRIES`
 /// terms, or a read or write error.
-pub fn add_dictionary_entry(vocab_dir: &Path, entry: DictionaryEntry) -> AppResult<PathBuf> {
+pub fn add_dictionary_entry<K: KeyProvider>(
+    vocab_dir: &Path,
+    key_provider: &K,
+    entry: DictionaryEntry,
+) -> AppResult<PathBuf> {
     entry.validate()?;
     validate_non_tmp_dir(vocab_dir)?;
     let canonical_dir = ensure_private_dir(vocab_dir)?;
-    let mut entries = load_dictionary_toml(&canonical_dir)?;
+    let mut entries = load_dictionary(&canonical_dir, key_provider)?;
     if let Some(existing) = entries
         .iter_mut()
         .find(|e| e.canonical.eq_ignore_ascii_case(&entry.canonical))
@@ -1286,28 +1267,20 @@ pub fn add_dictionary_entry(vocab_dir: &Path, entry: DictionaryEntry) -> AppResu
         }
         .into());
     }
-    let doc = DictionaryTomlFile { entries };
-    let serialized =
-        Zeroizing::new(
-            toml::to_string_pretty(&doc).map_err(|err| AppError::Config {
-                context: DICTIONARY_TOML_FILENAME,
-                message: err.to_string(),
-            })?,
-        );
-    let path = atomic_write_private(
-        &canonical_dir,
-        DICTIONARY_TOML_FILENAME,
-        serialized.as_bytes(),
-    )?;
+    let path = save_dictionary_encrypted(&canonical_dir, key_provider, &entries)?;
     Ok(path)
 }
 
-/// Atomically removes a term (case-insensitive match) from `dictionary.toml` (`0600`),
+/// Atomically removes a term (case-insensitive match) from encrypted `dictionary.owoe` (`0600`),
 /// returning `true` when an entry was removed.
 ///
-/// Leaves the file untouched when nothing matches. Fails on an empty term, a vocab dir under a
+/// Leaves the file untouched when nothing matches. Fails on an empty term, a vault dir under a
 /// temp dir, or a read or write error.
-pub fn remove_dictionary_entry(vocab_dir: &Path, term: &str) -> AppResult<bool> {
+pub fn remove_dictionary_entry<K: KeyProvider>(
+    vocab_dir: &Path,
+    key_provider: &K,
+    term: &str,
+) -> AppResult<bool> {
     let target = term.trim();
     if target.is_empty() {
         return Err(AppError::CliUsage {
@@ -1315,7 +1288,7 @@ pub fn remove_dictionary_entry(vocab_dir: &Path, term: &str) -> AppResult<bool> 
         });
     }
     validate_non_tmp_dir(vocab_dir)?;
-    let entries = load_dictionary_toml(vocab_dir)?;
+    let entries = load_dictionary(vocab_dir, key_provider)?;
     let before = entries.len();
     let remaining: Vec<DictionaryEntry> = entries
         .into_iter()
@@ -1325,30 +1298,18 @@ pub fn remove_dictionary_entry(vocab_dir: &Path, term: &str) -> AppResult<bool> 
         return Ok(false);
     }
     let canonical_dir = ensure_private_dir(vocab_dir)?;
-    let doc = DictionaryTomlFile { entries: remaining };
-    let serialized =
-        Zeroizing::new(
-            toml::to_string_pretty(&doc).map_err(|err| AppError::Config {
-                context: DICTIONARY_TOML_FILENAME,
-                message: err.to_string(),
-            })?,
-        );
-    let _ = atomic_write_private(
-        &canonical_dir,
-        DICTIONARY_TOML_FILENAME,
-        serialized.as_bytes(),
-    )?;
+    let _ = save_dictionary_encrypted(&canonical_dir, key_provider, &remaining)?;
     Ok(true)
 }
 
-/// `owo-speak dictionary list`: one line per term in `dictionary.toml`, with its aliases when
-/// it has any, or a notice when there are none. Fails when the file cannot be read or parsed.
+/// `owo-speak dictionary list`: one line per term in encrypted `dictionary.owoe`, with its aliases
+/// when it has any, or a notice when there are none. Fails when the file cannot be read or decrypted.
 fn run_dictionary_list<K, C>(env: &AppEnv<K, C>) -> AppResult<String>
 where
     K: KeyProvider + Clone,
     C: ClipboardCopier,
 {
-    let entries = load_dictionary_toml(&env.paths.vocab_dir)?;
+    let entries = load_dictionary(&env.paths.vocab_dir, &env.key_provider)?;
     if entries.is_empty() {
         return Ok("No personal dictionary entries configured.\n".to_owned());
     }
@@ -1385,7 +1346,7 @@ where
         .filter(|a| !a.is_empty())
         .collect();
     let entry = DictionaryEntry::new(term.trim().to_owned(), cleaned_aliases, case_sensitive)?;
-    let path = add_dictionary_entry(&env.paths.vocab_dir, entry.clone())?;
+    let path = add_dictionary_entry(&env.paths.vocab_dir, &env.key_provider, entry.clone())?;
     Ok(format!(
         "Saved dictionary term `{}` to {} (0600)\n",
         entry.canonical,
@@ -1400,10 +1361,10 @@ where
     K: KeyProvider + Clone,
     C: ClipboardCopier,
 {
-    let removed = remove_dictionary_entry(&env.paths.vocab_dir, term)?;
+    let removed = remove_dictionary_entry(&env.paths.vocab_dir, &env.key_provider, term)?;
     if removed {
         Ok(format!(
-            "Removed dictionary term `{}` from dictionary.toml (0600)\n",
+            "Removed dictionary term `{}` from dictionary.owoe (0600)\n",
             term.trim()
         ))
     } else {

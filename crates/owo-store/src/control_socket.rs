@@ -29,7 +29,7 @@ use crate::model::{
     validate_non_tmp_dir, validate_transcript_id,
 };
 use crate::store::TranscriptStore;
-use crate::vocab::{VocabLoadMode, load_dictionary, load_snippets};
+use crate::vocab::{load_dictionary, load_snippets};
 
 /// Protocol schema version advertised by the `status` operation (`v2` backwards-compatible).
 pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
@@ -1061,14 +1061,14 @@ pub fn verify_peer_credentials(stream: &UnixStream) -> StoreResult<PeerCredentia
 /// malformed or oversized frame, comes back as an `{"ok":false,...}` line.
 pub fn handle_raw_request<K: KeyProvider>(
     store: &TranscriptStore<K>,
+    vault_dir: &Path,
     config_dir: &Path,
-    vocab_mode: VocabLoadMode,
     raw: &[u8],
 ) -> Zeroizing<Vec<u8>> {
     handle_raw_request_with_context(
         store,
+        vault_dir,
         config_dir,
-        vocab_mode,
         raw,
         &ControlLiveState::default(),
         None,
@@ -1081,16 +1081,16 @@ pub fn handle_raw_request<K: KeyProvider>(
 /// frames answer `invalid_request`. Trailing `\r`/`\n` are ignored. Never fails.
 pub fn handle_raw_request_with_context<K: KeyProvider>(
     store: &TranscriptStore<K>,
+    vault_dir: &Path,
     config_dir: &Path,
-    vocab_mode: VocabLoadMode,
     raw: &[u8],
     live_state: &ControlLiveState,
     feedback_provider: Option<&FeedbackSummaryProvider>,
 ) -> Zeroizing<Vec<u8>> {
     handle_raw_request_with_service_rpc(
         store,
+        vault_dir,
         config_dir,
-        vocab_mode,
         raw,
         live_state,
         feedback_provider,
@@ -1104,8 +1104,8 @@ pub fn handle_raw_request_with_context<K: KeyProvider>(
 #[allow(clippy::too_many_arguments)]
 fn handle_raw_request_with_service_rpc<K: KeyProvider>(
     store: &TranscriptStore<K>,
+    vault_dir: &Path,
     config_dir: &Path,
-    vocab_mode: VocabLoadMode,
     raw: &[u8],
     live_state: &ControlLiveState,
     feedback_provider: Option<&FeedbackSummaryProvider>,
@@ -1137,8 +1137,8 @@ fn handle_raw_request_with_service_rpc<K: KeyProvider>(
 
     dispatch_parsed_request(
         store,
+        vault_dir,
         config_dir,
-        vocab_mode,
         request,
         live_state,
         feedback_provider,
@@ -1156,8 +1156,8 @@ fn handle_raw_request_with_service_rpc<K: KeyProvider>(
 #[allow(clippy::too_many_arguments)]
 fn dispatch_parsed_request<K: KeyProvider>(
     store: &TranscriptStore<K>,
+    vault_dir: &Path,
     config_dir: &Path,
-    vocab_mode: VocabLoadMode,
     request: ControlRequest,
     live_state: &ControlLiveState,
     feedback_provider: Option<&FeedbackSummaryProvider>,
@@ -1195,22 +1195,18 @@ fn dispatch_parsed_request<K: KeyProvider>(
                 Err(err) => encode_store_error_line(&err),
             }
         }
-        ControlRequest::ListSnippets => {
-            match load_snippets(config_dir, Some(store.key_provider()), vocab_mode) {
-                Ok(snippets) => encode_ok_line(&SnippetsResponse { snippets }),
-                Err(err) => encode_store_error_line(&err),
-            }
-        }
+        ControlRequest::ListSnippets => match load_snippets(vault_dir, store.key_provider()) {
+            Ok(snippets) => encode_ok_line(&SnippetsResponse { snippets }),
+            Err(err) => encode_store_error_line(&err),
+        },
         ControlRequest::GetLatestDictation => match find_latest_dictation(store) {
             Ok(dictation) => encode_ok_line(&LatestDictationResponse { dictation }),
             Err(err) => encode_store_error_line(&err),
         },
-        ControlRequest::ListDictionary => {
-            match load_dictionary(config_dir, Some(store.key_provider()), vocab_mode) {
-                Ok(entries) => encode_ok_line(&DictionaryResponse { entries }),
-                Err(err) => encode_store_error_line(&err),
-            }
-        }
+        ControlRequest::ListDictionary => match load_dictionary(vault_dir, store.key_provider()) {
+            Ok(entries) => encode_ok_line(&DictionaryResponse { entries }),
+            Err(err) => encode_store_error_line(&err),
+        },
         ControlRequest::GetSettings => match load_readonly_speak_config(config_dir) {
             Ok(config) => encode_ok_line(&SettingsResponse { config }),
             Err(err) => encode_store_error_line(&err),
@@ -1289,15 +1285,12 @@ fn dispatch_service_rpc(
     }
 }
 
-/// Reads `speak.toml` from the parent of `vocab_dir` for `get_settings`.
+/// Reads `speak.toml` from `config_dir` (`~/.config/owo`) for `get_settings`.
 ///
-/// Returns defaults when `vocab_dir` has no parent or the file is absent. Fails when the parent
-/// is a temp dir, or the file is unreadable, not private, over [`MAX_CONFIG_BYTES`], or invalid.
-fn load_readonly_speak_config(vocab_dir: &Path) -> StoreResult<SpeakConfig> {
-    let Some(parent) = vocab_dir.parent() else {
-        return Ok(SpeakConfig::default());
-    };
-    let speak_toml = parent.join("speak.toml");
+/// Returns defaults when `speak.toml` is absent. Fails when `config_dir` is a temp dir,
+/// or the file is unreadable, not private, over [`MAX_CONFIG_BYTES`], or invalid.
+fn load_readonly_speak_config(config_dir: &Path) -> StoreResult<SpeakConfig> {
+    let speak_toml = config_dir.join("speak.toml");
     match fs::symlink_metadata(&speak_toml) {
         Ok(_) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(SpeakConfig::default()),
@@ -1308,8 +1301,8 @@ fn load_readonly_speak_config(vocab_dir: &Path) -> StoreResult<SpeakConfig> {
             });
         }
     }
-    validate_non_tmp_dir(parent)?;
-    let raw = read_bounded_private(parent, Path::new("speak.toml"), MAX_CONFIG_BYTES as u64)?;
+    validate_non_tmp_dir(config_dir)?;
+    let raw = read_bounded_private(config_dir, Path::new("speak.toml"), MAX_CONFIG_BYTES as u64)?;
     let cfg = SpeakConfig::from_toml_bytes(&raw)?;
     Ok(cfg)
 }
@@ -1518,11 +1511,11 @@ pub struct ControlSocketServer<K: KeyProvider> {
     socket_path: PathBuf,
     /// Encrypted transcript store the read-only queries serve.
     store: Arc<TranscriptStore<K>>,
-    /// Vocab dir (`~/.config/owo/speak`) for snippets and the dictionary; its parent holds
-    /// `speak.toml`.
+    /// Encrypted vault directory (`~/Library/Application Support/owo/speak/vault`) holding
+    /// `dictionary.owoe` and `snippets.owoe`.
+    vault_dir: PathBuf,
+    /// Non-secret configuration directory (`~/.config/owo`) holding `speak.toml`.
     config_dir: PathBuf,
-    /// Whether vocab loads may fall back to plaintext files.
-    vocab_mode: VocabLoadMode,
     /// Source of `get_feedback_summary` metrics; `None` answers an all-zero summary.
     feedback_provider: Option<FeedbackSummaryProvider>,
     /// Live Service RPC handler bridged to `owo-ui`; `None` answers `service_unavailable`.
@@ -1545,8 +1538,8 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
         config: &SpeakConfig,
         socket_path: impl AsRef<Path>,
         store: Arc<TranscriptStore<K>>,
+        vault_dir: PathBuf,
         config_dir: PathBuf,
-        vocab_mode: VocabLoadMode,
     ) -> StoreResult<Option<Self>> {
         if !config.mux_control_socket_enabled {
             return Ok(None);
@@ -1579,8 +1572,8 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
             listener: Some(listener),
             socket_path: canonical_socket_path,
             store,
+            vault_dir,
             config_dir,
-            vocab_mode,
             feedback_provider: None,
             service_rpc_handler: None,
             rpc_response_sink: None,
@@ -1648,8 +1641,8 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
         serve_connection(
             stream,
             &self.store,
+            &self.vault_dir,
             &self.config_dir,
-            self.vocab_mode,
             &runtime,
             &stop_flag,
         )
@@ -1670,8 +1663,8 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
 
         let socket_path = self.socket_path.clone();
         let store = Arc::clone(&self.store);
+        let vault_dir = self.vault_dir.clone();
         let config_dir = self.config_dir.clone();
-        let vocab_mode = self.vocab_mode;
         let runtime = Arc::new(ControlRuntimeState::new(
             self.feedback_provider.take(),
             self.service_rpc_handler.take(),
@@ -1691,8 +1684,8 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
                         serve_connection(
                             stream,
                             &store,
+                            &vault_dir,
                             &config_dir,
-                            vocab_mode,
                             &worker_runtime,
                             &worker_stop,
                         )
@@ -2230,8 +2223,8 @@ fn run_accept_loop(
 fn serve_connection<K: KeyProvider>(
     mut stream: UnixStream,
     store: &TranscriptStore<K>,
+    vault_dir: &Path,
     config_dir: &Path,
-    vocab_mode: VocabLoadMode,
     runtime: &Arc<ControlRuntimeState>,
     stop_flag: &Arc<AtomicBool>,
 ) -> StoreResult<()> {
@@ -2276,8 +2269,8 @@ fn serve_connection<K: KeyProvider>(
     let response = match runtime.snapshot_live_state() {
         Ok(live_snapshot) => handle_raw_request_with_service_rpc(
             store,
+            vault_dir,
             config_dir,
-            vocab_mode,
             &frame,
             &live_snapshot,
             runtime.feedback_provider.as_ref(),
@@ -2596,8 +2589,8 @@ mod tests {
         let served = serve_connection(
             server,
             &store,
-            &root.join("vocab"),
-            VocabLoadMode::default(),
+            &root.join("vault"),
+            &root.join("config"),
             runtime,
             &Arc::new(AtomicBool::new(false)),
         );

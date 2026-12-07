@@ -11,15 +11,13 @@ use std::path::{Path, PathBuf};
 
 use owo_core::{
     CleanupLevel, CleanupProvider, DictionaryEntry, KeyProvider, MAX_CONFIG_BYTES, SnippetEntry,
-    StylePreset, atomic_write_private, ensure_private_dir,
+    StylePreset,
 };
 use owo_macos::{ThemePaths, load_unified_theme};
 use owo_store::{
-    DEFAULT_PAGE_LIMIT, DICTIONARY_ENCRYPTED_FILENAME, DICTIONARY_TOML_FILENAME, FeedbackStore,
-    MAX_DICTIONARY_ENTRIES, MAX_SNIPPET_ENTRIES, SNIPPETS_ENCRYPTED_FILENAME,
-    SNIPPETS_TOML_FILENAME, TranscriptStore, VocabLoadMode, load_dictionary, load_snippets,
-    render_transcript_markdown, save_dictionary_encrypted, save_snippets_encrypted,
-    validate_non_tmp_dir, validate_transcript_id,
+    DEFAULT_PAGE_LIMIT, FeedbackStore, MAX_DICTIONARY_ENTRIES, MAX_SNIPPET_ENTRIES,
+    TranscriptStore, load_dictionary, load_snippets, render_transcript_markdown,
+    save_dictionary_encrypted, save_snippets_encrypted, validate_transcript_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -737,20 +735,12 @@ impl McpServer {
         } else {
             (0, 0)
         };
-        let dictionary_count = load_dictionary(
-            &env.paths.vocab_dir,
-            Some(&env.key_provider),
-            VocabLoadMode::EncryptedPreferred,
-        )
-        .map_err(|e| e.to_string())?
-        .len();
-        let snippet_count = load_snippets(
-            &env.paths.vocab_dir,
-            Some(&env.key_provider),
-            VocabLoadMode::EncryptedPreferred,
-        )
-        .map_err(|e| e.to_string())?
-        .len();
+        let dictionary_count = load_dictionary(&env.paths.vocab_dir, &env.key_provider)
+            .map_err(|e| e.to_string())?
+            .len();
+        let snippet_count = load_snippets(&env.paths.vocab_dir, &env.key_provider)
+            .map_err(|e| e.to_string())?
+            .len();
         let active_theme = self
             .config
             .theme_paths
@@ -1134,12 +1124,8 @@ where
     K: KeyProvider,
     C: ClipboardCopier,
 {
-    let entries = load_dictionary(
-        &env.paths.vocab_dir,
-        Some(&env.key_provider),
-        VocabLoadMode::EncryptedPreferred,
-    )
-    .map_err(|e| e.to_string())?;
+    let entries =
+        load_dictionary(&env.paths.vocab_dir, &env.key_provider).map_err(|e| e.to_string())?;
     Ok(json!({
         "count": entries.len(),
         "entries": entries
@@ -1179,12 +1165,8 @@ where
 
     let entry =
         DictionaryEntry::new(canonical, aliases, case_sensitive).map_err(|e| e.to_string())?;
-    let mut entries = load_dictionary(
-        &env.paths.vocab_dir,
-        Some(&env.key_provider),
-        VocabLoadMode::EncryptedPreferred,
-    )
-    .map_err(|e| e.to_string())?;
+    let mut entries =
+        load_dictionary(&env.paths.vocab_dir, &env.key_provider).map_err(|e| e.to_string())?;
 
     if let Some(existing) = entries
         .iter_mut()
@@ -1221,12 +1203,8 @@ where
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "`canonical` string is required".to_owned())?;
-    let mut entries = load_dictionary(
-        &env.paths.vocab_dir,
-        Some(&env.key_provider),
-        VocabLoadMode::EncryptedPreferred,
-    )
-    .map_err(|e| e.to_string())?;
+    let mut entries =
+        load_dictionary(&env.paths.vocab_dir, &env.key_provider).map_err(|e| e.to_string())?;
 
     let before = entries.len();
     entries.retain(|e| !e.canonical.eq_ignore_ascii_case(canonical));
@@ -1249,12 +1227,8 @@ where
     K: KeyProvider,
     C: ClipboardCopier,
 {
-    let snippets = load_snippets(
-        &env.paths.vocab_dir,
-        Some(&env.key_provider),
-        VocabLoadMode::EncryptedPreferred,
-    )
-    .map_err(|e| e.to_string())?;
+    let snippets =
+        load_snippets(&env.paths.vocab_dir, &env.key_provider).map_err(|e| e.to_string())?;
     Ok(json!({
         "count": snippets.len(),
         "snippets": snippets
@@ -1283,12 +1257,8 @@ where
         .ok_or_else(|| "`payload` (or `expansion`) string is required".to_owned())?;
 
     let entry = SnippetEntry::new(trigger, payload).map_err(|e| e.to_string())?;
-    let mut entries = load_snippets(
-        &env.paths.vocab_dir,
-        Some(&env.key_provider),
-        VocabLoadMode::EncryptedPreferred,
-    )
-    .map_err(|e| e.to_string())?;
+    let mut entries =
+        load_snippets(&env.paths.vocab_dir, &env.key_provider).map_err(|e| e.to_string())?;
 
     if let Some(existing) = entries
         .iter_mut()
@@ -1323,12 +1293,8 @@ where
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "`trigger` string is required".to_owned())?;
-    let mut entries = load_snippets(
-        &env.paths.vocab_dir,
-        Some(&env.key_provider),
-        VocabLoadMode::EncryptedPreferred,
-    )
-    .map_err(|e| e.to_string())?;
+    let mut entries =
+        load_snippets(&env.paths.vocab_dir, &env.key_provider).map_err(|e| e.to_string())?;
 
     let before = entries.len();
     entries.retain(|s| !s.trigger.eq_ignore_ascii_case(trigger));
@@ -1471,22 +1437,7 @@ where
     }))
 }
 
-/// Serialisation shape for rewriting `dictionary.toml`.
-#[derive(Serialize)]
-struct DictionaryTomlDoc<'a> {
-    /// Entries to write, in order.
-    entries: &'a [DictionaryEntry],
-}
-
-/// Serialisation shape for rewriting `snippets.toml`.
-#[derive(Serialize)]
-struct SnippetsTomlDoc<'a> {
-    /// Snippets to write, in order.
-    snippets: &'a [SnippetEntry],
-}
-
-/// Saves the dictionary: re-encrypted when the encrypted file exists, otherwise atomically written
-/// as a private `dictionary.toml` (never under a temp dir).
+/// Saves the dictionary atomically to encrypted `dictionary.owoe` (`0600`).
 ///
 /// Fails with the underlying error text.
 fn persist_dictionary<K: KeyProvider>(
@@ -1494,27 +1445,12 @@ fn persist_dictionary<K: KeyProvider>(
     key_provider: &K,
     entries: &[DictionaryEntry],
 ) -> Result<(), String> {
-    if vocab_dir.join(DICTIONARY_ENCRYPTED_FILENAME).exists() {
-        let _ = save_dictionary_encrypted(vocab_dir, key_provider, entries)
-            .map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    validate_non_tmp_dir(vocab_dir).map_err(|e| e.to_string())?;
-    let canonical_dir = ensure_private_dir(vocab_dir).map_err(|e| e.to_string())?;
-    let serialized = Zeroizing::new(
-        toml::to_string_pretty(&DictionaryTomlDoc { entries }).map_err(|e| e.to_string())?,
-    );
-    let _ = atomic_write_private(
-        &canonical_dir,
-        Path::new(DICTIONARY_TOML_FILENAME),
-        serialized.as_bytes(),
-    )
-    .map_err(|e| e.to_string())?;
+    let _ =
+        save_dictionary_encrypted(vocab_dir, key_provider, entries).map_err(|e| e.to_string())?;
     Ok(())
 }
 
-/// Saves the snippets: re-encrypted when the encrypted file exists, otherwise atomically written
-/// as a private `snippets.toml` (never under a temp dir).
+/// Saves the snippets atomically to encrypted `snippets.owoe` (`0600`).
 ///
 /// Fails with the underlying error text.
 fn persist_snippets<K: KeyProvider>(
@@ -1522,23 +1458,7 @@ fn persist_snippets<K: KeyProvider>(
     key_provider: &K,
     entries: &[SnippetEntry],
 ) -> Result<(), String> {
-    if vocab_dir.join(SNIPPETS_ENCRYPTED_FILENAME).exists() {
-        let _ =
-            save_snippets_encrypted(vocab_dir, key_provider, entries).map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    validate_non_tmp_dir(vocab_dir).map_err(|e| e.to_string())?;
-    let canonical_dir = ensure_private_dir(vocab_dir).map_err(|e| e.to_string())?;
-    let serialized = Zeroizing::new(
-        toml::to_string_pretty(&SnippetsTomlDoc { snippets: entries })
-            .map_err(|e| e.to_string())?,
-    );
-    let _ = atomic_write_private(
-        &canonical_dir,
-        Path::new(SNIPPETS_TOML_FILENAME),
-        serialized.as_bytes(),
-    )
-    .map_err(|e| e.to_string())?;
+    let _ = save_snippets_encrypted(vocab_dir, key_provider, entries).map_err(|e| e.to_string())?;
     Ok(())
 }
 

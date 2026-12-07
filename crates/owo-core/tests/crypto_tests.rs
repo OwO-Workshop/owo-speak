@@ -1,10 +1,10 @@
 //! TDD tests for `owo_core::crypto` AEAD envelope, AAD binding, and key providers.
 
-use chacha20poly1305::ChaCha20Poly1305;
+use aes_gcm::Aes256Gcm;
 use owo_core::{
-    ENVELOPE_FORMAT_VERSION, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, InMemoryKeyProvider, KeyProvider,
-    KeychainKeyProvider, MASTER_KEY_LEN, MIN_ENVELOPE_LEN, MasterKey, OwoError, decrypt_record,
-    encrypt_record,
+    ENVELOPE_ALG_AES_256_GCM, ENVELOPE_FORMAT_VERSION, ENVELOPE_HEADER_LEN,
+    ENVELOPE_KEY_ID_DEFAULT, ENVELOPE_MAGIC, InMemoryKeyProvider, KeyProvider, KeychainKeyProvider,
+    MASTER_KEY_LEN, MIN_ENVELOPE_LEN, MasterKey, OwoError, decrypt_record, encrypt_record,
 };
 use zeroize::ZeroizeOnDrop;
 
@@ -13,7 +13,7 @@ fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
 #[test]
 fn cipher_and_master_key_zeroize_on_drop_and_pin_key_on_heap()
 -> Result<(), Box<dyn std::error::Error>> {
-    assert_zeroize_on_drop::<ChaCha20Poly1305>();
+    assert_zeroize_on_drop::<Aes256Gcm>();
     assert_zeroize_on_drop::<MasterKey>();
 
     let key = MasterKey::generate()?;
@@ -33,12 +33,15 @@ fn aead_encrypt_uses_unique_nonces_and_roundtrips_cleanly() -> Result<(), Box<dy
     let env1 = encrypt_record(&key, "rec-001", plaintext)?;
     let env2 = encrypt_record(&key, "rec-001", plaintext)?;
 
+    assert_eq!(&env1[0..4], b"OWOE");
     assert_eq!(&env1[0..4], &ENVELOPE_MAGIC);
     assert_eq!(
         u16::from_be_bytes([env1[4], env1[5]]),
         ENVELOPE_FORMAT_VERSION
     );
-    assert_ne!(&env1[6..ENVELOPE_HEADER_LEN], &env2[6..ENVELOPE_HEADER_LEN]);
+    assert_eq!(env1[6], ENVELOPE_ALG_AES_256_GCM);
+    assert_eq!(env1[7], ENVELOPE_KEY_ID_DEFAULT);
+    assert_ne!(&env1[8..ENVELOPE_HEADER_LEN], &env2[8..ENVELOPE_HEADER_LEN]);
     assert_ne!(env1, env2);
 
     let dec1 = decrypt_record(&key, "rec-001", &env1)?;
@@ -108,6 +111,30 @@ fn aead_fails_closed_on_tampered_ciphertext_tag_version_truncation_and_swapped_a
         decrypt_record(&key, "rec-alpha", &wrong_version),
         Err(OwoError::UnsupportedFormatVersion { found, expected })
             if found == ENVELOPE_FORMAT_VERSION + 1 && expected == ENVELOPE_FORMAT_VERSION
+    ));
+
+    // 6b. Unsupported cipher algorithm ID in header.
+    let mut wrong_alg = envelope.clone();
+    wrong_alg[6] = ENVELOPE_ALG_AES_256_GCM.wrapping_add(1);
+    assert!(matches!(
+        decrypt_record(&key, "rec-alpha", &wrong_alg),
+        Err(OwoError::InvalidEnvelope { .. })
+    ));
+
+    // 6c. Unsupported key ID in header.
+    let mut wrong_key_id = envelope.clone();
+    wrong_key_id[7] = ENVELOPE_KEY_ID_DEFAULT.wrapping_add(1);
+    assert!(matches!(
+        decrypt_record(&key, "rec-alpha", &wrong_key_id),
+        Err(OwoError::InvalidEnvelope { .. })
+    ));
+
+    // 6d. Legacy OWOT (ChaCha20-Poly1305) magic fails closed with a clear migration diagnostic.
+    let mut legacy_owot = envelope.clone();
+    legacy_owot[0..4].copy_from_slice(b"OWOT");
+    assert!(matches!(
+        decrypt_record(&key, "rec-alpha", &legacy_owot),
+        Err(OwoError::InvalidEnvelope { reason }) if reason.contains("OWOT")
     ));
 
     // 7. Swapped record_id AAD (cross-record replay/swap attack).

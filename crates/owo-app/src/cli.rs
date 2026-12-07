@@ -67,7 +67,7 @@ pub enum DictSuggestionsCommand {
         /// Emit machine-readable JSON.
         json: bool,
     },
-    /// Approve a candidate term and merge it into encrypted `dictionary.owoc`.
+    /// Approve a candidate term and merge it into encrypted `dictionary.owoe`.
     Approve {
         /// Canonical term to approve.
         term: String,
@@ -273,16 +273,16 @@ pub enum CliCommand {
     },
     /// List configured Sentinel Snippets.
     SnippetsList,
-    /// Atomically add or update a Sentinel Snippet in `snippets.toml` (`0600`).
+    /// Atomically add or update a Sentinel Snippet in encrypted `snippets.owoe` (`0600`).
     SnippetsAdd {
         /// Spoken trigger phrase.
         trigger: String,
         /// Expanded payload text.
         expansion: String,
     },
-    /// List configured personal dictionary entries from `dictionary.toml`.
+    /// List configured personal dictionary entries from encrypted `dictionary.owoe`.
     DictionaryList,
-    /// Atomically add or update a personal dictionary entry in `dictionary.toml` (`0600`).
+    /// Atomically add or update a personal dictionary entry in encrypted `dictionary.owoe` (`0600`).
     DictionaryAdd {
         /// Canonical term spelling.
         term: String,
@@ -291,7 +291,7 @@ pub enum CliCommand {
         /// Preserve exact casing when matching.
         case_sensitive: bool,
     },
-    /// Atomically remove a personal dictionary entry from `dictionary.toml` (`0600`).
+    /// Atomically remove a personal dictionary entry from encrypted `dictionary.owoe` (`0600`).
     DictionaryRemove {
         /// Canonical term spelling to remove (case-insensitive match).
         term: String,

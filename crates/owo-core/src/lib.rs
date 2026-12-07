@@ -17,9 +17,10 @@ pub mod memory;
 
 pub use crypto::{
     DEFAULT_FEEDBACK_KEYCHAIN_ACCOUNT, DEFAULT_KEYCHAIN_ACCOUNT, DEFAULT_KEYCHAIN_SERVICE,
-    ENVELOPE_FORMAT_VERSION, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, InMemoryKeyProvider, KeyProvider,
-    KeychainKeyProvider, MASTER_KEY_LEN, MIN_ENVELOPE_LEN, MasterKey, NONCE_LEN, TAG_LEN,
-    decrypt_record, encrypt_record,
+    ENVELOPE_ALG_AES_256_GCM, ENVELOPE_FORMAT_VERSION, ENVELOPE_HEADER_LEN,
+    ENVELOPE_KEY_ID_DEFAULT, ENVELOPE_MAGIC, InMemoryKeyProvider, KeyProvider, KeychainKeyProvider,
+    MASTER_KEY_LEN, MIN_ENVELOPE_LEN, MasterKey, NONCE_LEN, TAG_LEN, decrypt_record,
+    encrypt_record,
 };
 pub use domain::{
     AppContext, CleanupLevel, CleanupProvider, CommandSettings,

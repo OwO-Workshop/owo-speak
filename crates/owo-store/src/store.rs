@@ -1,4 +1,4 @@
-//! Encrypted-at-rest local Transcript Store (`*.owot` + `index.enc`) and explicit manual export.
+//! Encrypted-at-rest local Transcript Store (`*.owoe` + `index.enc`) and explicit manual export.
 
 use std::env;
 use std::fs;
@@ -42,30 +42,33 @@ fn validated_home_dir() -> StoreResult<PathBuf> {
     Ok(path)
 }
 
-/// Resolves `~/Library/Application Support/owo-speak`.
+/// Resolves `~/Library/Application Support/owo/speak`.
 pub fn default_app_support_dir() -> StoreResult<PathBuf> {
     Ok(validated_home_dir()?
         .join("Library")
         .join("Application Support")
-        .join("owo-speak"))
+        .join("owo")
+        .join("speak"))
 }
 
-/// Resolves `~/Library/Application Support/owo-speak/transcripts`.
+/// Resolves `~/Library/Application Support/owo/speak/vault`.
+pub fn default_vault_dir() -> StoreResult<PathBuf> {
+    Ok(default_app_support_dir()?.join("vault"))
+}
+
+/// Resolves `~/Library/Application Support/owo/speak/vault/transcripts`.
 pub fn default_transcript_store_dir() -> StoreResult<PathBuf> {
-    Ok(default_app_support_dir()?.join("transcripts"))
+    Ok(default_vault_dir()?.join("transcripts"))
 }
 
-/// Resolves `~/Library/Application Support/owo-speak/control.sock`.
+/// Resolves `~/Library/Application Support/owo/speak/control.sock`.
 pub fn default_control_socket_path() -> StoreResult<PathBuf> {
     Ok(default_app_support_dir()?.join("control.sock"))
 }
 
-/// Resolves `~/.config/owo/speak`.
-pub fn default_vocab_config_dir() -> StoreResult<PathBuf> {
-    Ok(validated_home_dir()?
-        .join(".config")
-        .join("owo")
-        .join("speak"))
+/// Resolves `~/.config/owo` (non-secret declarative configuration directory for `speak.toml`).
+pub fn default_config_dir() -> StoreResult<PathBuf> {
+    Ok(validated_home_dir()?.join(".config").join("owo"))
 }
 
 /// Standalone encrypted-at-rest Transcript Store backed by `owo-core` AEAD and `KeyProvider`.
@@ -99,7 +102,7 @@ impl<K: KeyProvider> TranscriptStore<K> {
         &self.key_provider
     }
 
-    /// Validates, encrypts, and atomically persists `<id>.owot` and `index.enc`.
+    /// Validates, encrypts, and atomically persists `<id>.owoe` and `index.enc`.
     pub fn save(&self, transcript: &StoredTranscript) -> StoreResult<TranscriptSummary> {
         transcript.validate()?;
 
@@ -141,7 +144,9 @@ impl<K: KeyProvider> TranscriptStore<K> {
         Ok(summary)
     }
 
-    /// Loads and authenticates `<id>.owot`, returning `Ok(None)` when absent.
+    /// Loads and authenticates `<id>.owoe`, returning `Ok(None)` when absent.
+    ///
+    /// Fails closed if a legacy `<id>.owot` record exists in the store directory.
     pub fn load(&self, id: &str) -> StoreResult<Option<StoredTranscript>> {
         validate_transcript_id(id)?;
 
@@ -157,6 +162,13 @@ impl<K: KeyProvider> TranscriptStore<K> {
         ) {
             Ok(bytes) => bytes,
             Err(OwoError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                let legacy_name = format!("{id}.owot");
+                let legacy_path = validate_safe_subpath(&self.root_dir, Path::new(&legacy_name))?;
+                if fs::symlink_metadata(&legacy_path).is_ok() {
+                    return Err(StoreError::Core(OwoError::InvalidEnvelope {
+                        reason: "legacy .owot transcript is unsupported; migrate to owoe-v1 AES-256-GCM",
+                    }));
+                }
                 return Ok(None);
             }
             Err(err) => return Err(StoreError::Core(err)),
@@ -186,7 +198,7 @@ impl<K: KeyProvider> TranscriptStore<K> {
         Ok(Some(transcript))
     }
 
-    /// Removes `<id>.owot` and updates encrypted `index.enc`, returning `true` if it existed.
+    /// Removes `<id>.owoe` and updates encrypted `index.enc`, returning `true` if it existed.
     pub fn delete(&self, id: &str) -> StoreResult<bool> {
         validate_transcript_id(id)?;
 

@@ -1,7 +1,7 @@
 //! TDD integration tests for `owo_store::feedback` (`FeedbackStore<K>`):
 //! `0700`/`0600` permissions, zero-plaintext AEAD storage, hard security exclusions,
 //! `<= 60 s` compressed `.owoa` audio cap, deterministic age/count/disk-quota pruning,
-//! isolated Tier-2 crypto-shredding (`purge`), and `dict-candidates.enc` -> `dictionary.owoc`.
+//! isolated Tier-2 crypto-shredding (`purge`), and `dict-candidates.enc` -> `dictionary.owoe`.
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
@@ -19,7 +19,7 @@ use owo_store::{
     FEEDBACK_TRACES_DIR, FeedbackExclusionReason, FeedbackSecurityContext, FeedbackStore,
     FeedbackTrace, InjectionOutcomeKind, MAX_FEEDBACK_AUDIO_SECS, PostPasteEditRecord,
     PostPasteOutcomeKind, ProgressiveClauseTrace, SaveTraceOutcome, StageLatenciesMs,
-    StoredTranscript, TranscriptStore, VocabLoadMode, load_dictionary,
+    StoredTranscript, TranscriptStore, load_dictionary,
 };
 
 /// Per-process counter that keeps every [`TestDir`] path unique across parallel tests.
@@ -459,7 +459,7 @@ fn feedback_flagging_post_paste_and_dict_promotion_persist_encrypted()
         PRIVATE_FILE_MODE
     );
 
-    let dict = load_dictionary(&vocab_dir, Some(&vocab_kp), VocabLoadMode::EncryptedOnly)?;
+    let dict = load_dictionary(&vocab_dir, &vocab_kp)?;
     assert_eq!(dict.len(), 1);
     assert_eq!(dict[0].canonical, "serde");
     assert_eq!(dict[0].phonetic_aliases, vec!["surd".to_owned()]);

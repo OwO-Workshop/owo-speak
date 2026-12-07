@@ -1,4 +1,4 @@
-//! AEAD encryption-at-rest (`ChaCha20-Poly1305`) and macOS Data Protection Keychain provider.
+//! AEAD encryption-at-rest (`owoe-v1` `AES-256-GCM`) and macOS Data Protection Keychain provider.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -6,8 +6,8 @@ use std::fmt;
 use std::ptr::NonNull;
 use std::sync::{Mutex, OnceLock};
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use secrecy::{ExposeSecret, SecretBox};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -15,21 +15,31 @@ use crate::domain::validate_single_line_text;
 use crate::error::{OwoError, OwoResult};
 use crate::memory::SensitiveBytes;
 
-/// 4-byte envelope magic identifying OwO Speak encrypted transcript records.
-pub const ENVELOPE_MAGIC: [u8; 4] = *b"OWOT";
-/// Current binary envelope schema version (v1: ChaCha20-Poly1305 + `(record_id, version)` AAD).
+/// 4-byte envelope magic identifying canonical OwO encrypted records (`owoe-v1`).
+pub const ENVELOPE_MAGIC: [u8; 4] = *b"OWOE";
+/// Legacy 4-byte magic rejected fail-closed so pre-migration `OWOT` files cannot be misparsed.
+const LEGACY_OWOT_MAGIC: [u8; 4] = *b"OWOT";
+/// Current binary envelope schema version (v1: `AES-256-GCM` + version/alg/key_id/record_id AAD).
 pub const ENVELOPE_FORMAT_VERSION: u16 = 1;
-/// ChaCha20-Poly1305 nonce length in bytes (96 bits per RFC 8439).
+/// Algorithm identifier byte for `AES-256-GCM` inside the `owoe-v1` header.
+pub const ENVELOPE_ALG_AES_256_GCM: u8 = 1;
+/// Default key identifier byte for `owoe-v1` envelopes (reserved for future key rotation).
+pub const ENVELOPE_KEY_ID_DEFAULT: u8 = 1;
+/// AES-256-GCM nonce length in bytes (96 bits per NIST SP 800-38D).
 pub const NONCE_LEN: usize = 12;
-/// Poly1305 authentication tag length in bytes (128 bits per RFC 8439).
+/// AES-256-GCM authentication tag length in bytes (128 bits per NIST SP 800-38D).
 pub const TAG_LEN: usize = 16;
-/// Master symmetric key length in bytes (256 bits for ChaCha20-Poly1305).
+/// Master symmetric key length in bytes (256 bits for `AES-256-GCM`).
 pub const MASTER_KEY_LEN: usize = 32;
 /// Byte offset of the 2-byte big-endian `format_version` field (immediately after 4-byte magic).
 const ENVELOPE_VERSION_OFFSET: usize = 4;
-/// Byte offset of the 12-byte CSPRNG nonce (after 4-byte magic + 2-byte `format_version`).
-const ENVELOPE_NONCE_OFFSET: usize = 6;
-/// Fixed envelope header byte length (`magic` + `format_version` + `nonce`).
+/// Byte offset of the 1-byte cipher algorithm ID field.
+const ENVELOPE_ALG_OFFSET: usize = 6;
+/// Byte offset of the 1-byte key ID field.
+const ENVELOPE_KEY_ID_OFFSET: usize = 7;
+/// Byte offset of the 12-byte CSPRNG nonce (`magic` + `format_version` + `alg_id` + `key_id`).
+const ENVELOPE_NONCE_OFFSET: usize = 8;
+/// Fixed envelope header byte length (`magic` + `format_version` + `alg_id` + `key_id` + `nonce`).
 pub const ENVELOPE_HEADER_LEN: usize = ENVELOPE_NONCE_OFFSET + NONCE_LEN;
 /// Minimum valid envelope byte length (header + 16-byte tag for empty plaintext).
 pub const MIN_ENVELOPE_LEN: usize = ENVELOPE_HEADER_LEN + TAG_LEN;
@@ -46,8 +56,8 @@ const MAX_AAD_RECORD_ID_BYTES: usize = 256;
 /// Maximum allowed character length for Keychain service and account names (128 chars covers
 /// reverse-DNS bundle/service identifiers cleanly).
 const MAX_KEYCHAIN_IDENT_CHARS: usize = 128;
-/// Domain-separation prefix for AEAD Associated Authenticated Data.
-const AAD_DOMAIN_PREFIX: &[u8; 8] = b"OWOT-AAD";
+/// Domain-separation prefix for `owoe-v1` AEAD Associated Authenticated Data.
+const AAD_DOMAIN_PREFIX: &[u8; 8] = b"OWOE-AAD";
 /// Redaction sentinel emitted by `Debug` and `Display`.
 const REDACTED: &str = "[REDACTED]";
 
@@ -137,14 +147,19 @@ impl fmt::Display for MasterKey {
     }
 }
 
-/// Encrypts `plaintext` with `ChaCha20-Poly1305`, a fresh CSPRNG 96-bit nonce,
-/// and mandatory AAD binding `(record_id, ENVELOPE_FORMAT_VERSION)`.
+/// Encrypts `plaintext` with `owoe-v1` `AES-256-GCM`, a fresh CSPRNG 96-bit nonce,
+/// and mandatory AAD binding `(format_version, alg_id, key_id, record_id)`.
 pub fn encrypt_record(key: &MasterKey, record_id: &str, plaintext: &[u8]) -> OwoResult<Vec<u8>> {
-    let aad = build_aad(record_id, ENVELOPE_FORMAT_VERSION)?;
+    let aad = build_aad(
+        record_id,
+        ENVELOPE_FORMAT_VERSION,
+        ENVELOPE_ALG_AES_256_GCM,
+        ENVELOPE_KEY_ID_DEFAULT,
+    )?;
     let mut nonce_bytes = [0_u8; NONCE_LEN];
     fill_random(&mut nonce_bytes)?;
 
-    let cipher = ChaCha20Poly1305::new(key.expose_bytes().into());
+    let cipher = Aes256Gcm::new(key.expose_bytes().into());
     let nonce = Nonce::from(nonce_bytes);
     let ciphertext = cipher
         .encrypt(
@@ -165,34 +180,60 @@ pub fn encrypt_record(key: &MasterKey, record_id: &str, plaintext: &[u8]) -> Owo
     let mut envelope = Vec::with_capacity(total_len);
     envelope.extend_from_slice(&ENVELOPE_MAGIC);
     envelope.extend_from_slice(&ENVELOPE_FORMAT_VERSION.to_be_bytes());
+    envelope.push(ENVELOPE_ALG_AES_256_GCM);
+    envelope.push(ENVELOPE_KEY_ID_DEFAULT);
     envelope.extend_from_slice(&nonce_bytes);
     envelope.extend_from_slice(&ciphertext);
     Ok(envelope)
 }
 
-/// Decrypts and authenticates an OwO encrypted envelope, verifying magic,
-/// format version, Poly1305 tag, and `(record_id, format_version)` AAD.
+/// Parsed fields of a structurally validated `owoe-v1` envelope header.
+struct ParsedEnvelope<'a> {
+    format_version: u16,
+    alg_id: u8,
+    key_id: u8,
+    nonce: [u8; NONCE_LEN],
+    ciphertext: &'a [u8],
+}
+
+/// Decrypts and authenticates an `owoe-v1` encrypted envelope, verifying magic,
+/// format version, algorithm ID, key ID, GCM tag, and header+`record_id` AAD.
 pub fn decrypt_record(
     key: &MasterKey,
     record_id: &str,
     envelope: &[u8],
 ) -> OwoResult<SensitiveBytes> {
-    let (format_version, nonce_bytes, ciphertext) = parse_envelope(envelope)?;
-    if format_version != ENVELOPE_FORMAT_VERSION {
+    let parsed = parse_envelope(envelope)?;
+    if parsed.format_version != ENVELOPE_FORMAT_VERSION {
         return Err(OwoError::UnsupportedFormatVersion {
-            found: format_version,
+            found: parsed.format_version,
             expected: ENVELOPE_FORMAT_VERSION,
         });
     }
+    if parsed.alg_id != ENVELOPE_ALG_AES_256_GCM {
+        return Err(OwoError::InvalidEnvelope {
+            reason: "unsupported envelope cipher algorithm",
+        });
+    }
+    if parsed.key_id != ENVELOPE_KEY_ID_DEFAULT {
+        return Err(OwoError::InvalidEnvelope {
+            reason: "unsupported envelope key id",
+        });
+    }
 
-    let aad = build_aad(record_id, format_version)?;
-    let cipher = ChaCha20Poly1305::new(key.expose_bytes().into());
-    let nonce = Nonce::from(nonce_bytes);
+    let aad = build_aad(
+        record_id,
+        parsed.format_version,
+        parsed.alg_id,
+        parsed.key_id,
+    )?;
+    let cipher = Aes256Gcm::new(key.expose_bytes().into());
+    let nonce = Nonce::from(parsed.nonce);
     let plaintext = cipher
         .decrypt(
             &nonce,
             Payload {
-                msg: ciphertext,
+                msg: parsed.ciphertext,
                 aad: &aad,
             },
         )
@@ -201,8 +242,15 @@ pub fn decrypt_record(
     Ok(SensitiveBytes::new(plaintext))
 }
 
-/// Parses and structurally validates the fixed binary envelope header.
-fn parse_envelope(envelope: &[u8]) -> OwoResult<(u16, [u8; NONCE_LEN], &[u8])> {
+/// Parses and structurally validates the fixed `owoe-v1` binary envelope header.
+fn parse_envelope(envelope: &[u8]) -> OwoResult<ParsedEnvelope<'_>> {
+    if envelope.len() >= ENVELOPE_VERSION_OFFSET
+        && envelope[..ENVELOPE_VERSION_OFFSET] == LEGACY_OWOT_MAGIC
+    {
+        return Err(OwoError::InvalidEnvelope {
+            reason: "legacy OWOT (ChaCha20-Poly1305) envelope is unsupported; migrate to owoe-v1 AES-256-GCM",
+        });
+    }
     if envelope.len() < MIN_ENVELOPE_LEN {
         return Err(OwoError::InvalidEnvelope {
             reason: "envelope shorter than minimum header plus authentication tag",
@@ -217,14 +265,22 @@ fn parse_envelope(envelope: &[u8]) -> OwoResult<(u16, [u8; NONCE_LEN], &[u8])> {
         envelope[ENVELOPE_VERSION_OFFSET],
         envelope[ENVELOPE_VERSION_OFFSET + 1],
     ]);
+    let alg_id = envelope[ENVELOPE_ALG_OFFSET];
+    let key_id = envelope[ENVELOPE_KEY_ID_OFFSET];
     let mut nonce = [0_u8; NONCE_LEN];
     nonce.copy_from_slice(&envelope[ENVELOPE_NONCE_OFFSET..ENVELOPE_HEADER_LEN]);
     let ciphertext = &envelope[ENVELOPE_HEADER_LEN..];
-    Ok((format_version, nonce, ciphertext))
+    Ok(ParsedEnvelope {
+        format_version,
+        alg_id,
+        key_id,
+        nonce,
+        ciphertext,
+    })
 }
 
-/// Constructs canonical domain-separated AAD binding `(record_id, format_version)`.
-fn build_aad(record_id: &str, format_version: u16) -> OwoResult<Vec<u8>> {
+/// Constructs canonical domain-separated AAD binding `(format_version, alg_id, key_id, record_id)`.
+fn build_aad(record_id: &str, format_version: u16, alg_id: u8, key_id: u8) -> OwoResult<Vec<u8>> {
     if record_id.is_empty() || record_id.len() > MAX_AAD_RECORD_ID_BYTES {
         return Err(OwoError::InvalidDomainValue {
             field: "record_id",
@@ -240,9 +296,11 @@ fn build_aad(record_id: &str, format_version: u16) -> OwoResult<Vec<u8>> {
     let id_len = u32::try_from(record_id.len()).map_err(|_| OwoError::ArithmeticOverflow {
         context: "AAD record_id length",
     })?;
-    let mut aad = Vec::with_capacity(AAD_DOMAIN_PREFIX.len() + 2 + 4 + record_id.len());
+    let mut aad = Vec::with_capacity(AAD_DOMAIN_PREFIX.len() + 2 + 1 + 1 + 4 + record_id.len());
     aad.extend_from_slice(AAD_DOMAIN_PREFIX);
     aad.extend_from_slice(&format_version.to_be_bytes());
+    aad.push(alg_id);
+    aad.push(key_id);
     aad.extend_from_slice(&id_len.to_be_bytes());
     aad.extend_from_slice(record_id.as_bytes());
     Ok(aad)
