@@ -2242,6 +2242,8 @@ type PersistentCoreEngine =
 pub struct VocabMtimeStamp {
     /// `speak.toml` modification time.
     config_mtime: Option<SystemTime>,
+    /// Sibling `speak.local.toml` modification time.
+    local_config_mtime: Option<SystemTime>,
     /// Encrypted `dictionary.owoe` modification time.
     dict_owoe_mtime: Option<SystemTime>,
     /// Encrypted `snippets.owoe` modification time.
@@ -2249,12 +2251,18 @@ pub struct VocabMtimeStamp {
 }
 
 impl VocabMtimeStamp {
-    /// Captures current modification times for `speak.toml`, `dictionary.owoe`, and `snippets.owoe`.
+    /// Captures current modification times for `speak.toml`, `speak.local.toml`,
+    /// `dictionary.owoe`, and `snippets.owoe`.
     #[must_use]
     pub fn capture(paths: &AppPaths) -> Self {
         let mtime = |p: PathBuf| std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
         Self {
             config_mtime: mtime(paths.config_path.clone()),
+            local_config_mtime: mtime(
+                paths
+                    .config_path
+                    .with_file_name(crate::commands::LOCAL_RUNTIME_CONFIG_FILE),
+            ),
             dict_owoe_mtime: mtime(paths.vocab_dir.join(DICTIONARY_ENCRYPTED_FILENAME)),
             snip_owoe_mtime: mtime(paths.vocab_dir.join(SNIPPETS_ENCRYPTED_FILENAME)),
         }
@@ -5178,6 +5186,8 @@ struct LiveLoopState {
     last_theme_poll_ns: u64,
     /// `speak.toml` modification time at the last trigger check.
     speak_config_mtime: Option<SystemTime>,
+    /// Sibling `speak.local.toml` modification time at the last trigger check.
+    local_config_mtime: Option<SystemTime>,
     /// Monotonic ns of the last tap health check.
     last_health_check_ns: u64,
     /// The live-pipeline worker.
@@ -5740,6 +5750,8 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         Err(err) => eprintln!("owo-ui: first-run marker check failed: {err}"),
     }
     let speak_config_mtime = file_mtime(&config_path);
+    let local_config_mtime =
+        file_mtime(&config_path.with_file_name(crate::commands::LOCAL_RUNTIME_CONFIG_FILE));
     let worker = LivePipelineWorker::spawn(paths, shared_meter)?;
     let shutting_down = Arc::new(AtomicBool::new(false));
     let last_theme_poll_ns = monotonic_uptime_ns();
@@ -5758,6 +5770,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
             theme_watcher,
             last_theme_poll_ns,
             speak_config_mtime,
+            local_config_mtime,
             last_health_check_ns: last_theme_poll_ns,
             worker,
             shutting_down,
@@ -5913,11 +5926,19 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 /// `owo_speak_config_set`, `owo` CLI). Returns `true` when daemon state needs a sync.
 fn reload_trigger_if_config_changed(state: &mut LiveLoopState, mtm: MainThreadMarker) -> bool {
     let mtime = file_mtime(&state.config_path);
+    let local_mtime = file_mtime(
+        &state
+            .config_path
+            .with_file_name(crate::commands::LOCAL_RUNTIME_CONFIG_FILE),
+    );
     // Keep the old mtime while a session runs so the change applies once it ends.
-    if mtime == state.speak_config_mtime || state.coordinator.is_session_active() {
+    if (mtime == state.speak_config_mtime && local_mtime == state.local_config_mtime)
+        || state.coordinator.is_session_active()
+    {
         return false;
     }
     state.speak_config_mtime = mtime;
+    state.local_config_mtime = local_mtime;
     let cfg = match load_speak_config(&state.config_path) {
         Ok(cfg) => cfg,
         Err(err) => {

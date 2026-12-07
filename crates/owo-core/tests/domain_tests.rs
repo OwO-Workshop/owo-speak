@@ -559,7 +559,7 @@ fn local_runtime_config_validates_optional_lora_adapter_path()
             matches!(
                 LocalRuntimeConfig::from_toml_str(bad_toml),
                 Err(OwoError::ConfigValidation {
-                    field: "models.lora_adapter_path",
+                    field: "lora_adapter_path",
                     ..
                 })
             ),

@@ -39,7 +39,7 @@ pub fn resolve_trigger_from_env() -> TriggerKey {
 }
 
 /// Resolves the active dictation trigger enforcing precedence:
-/// `OWO_SPEAK_TRIGGER` > `speak.toml [hotkeys].dictation_shortcut` > [`TriggerKey::Fn`].
+/// `OWO_SPEAK_TRIGGER` > `speak.local.toml [hotkeys].dictation_shortcut` > [`TriggerKey::Fn`].
 #[must_use]
 pub fn resolve_trigger_with_override(
     env_override: Option<&str>,
@@ -62,8 +62,8 @@ pub struct UiHostConfig {
 
 impl UiHostConfig {
     /// Constructs a [`UiHostConfig`] from `speak_cfg`, enforcing trigger precedence
-    /// (`OWO_SPEAK_TRIGGER` > `speak.toml [hotkeys].dictation_shortcut` > `TriggerKey::Fn`),
-    /// wiring `enable_command_mode = speak_cfg.command.enabled`, and applying HUD settings.
+    /// (`OWO_SPEAK_TRIGGER` > `speak.local.toml [hotkeys].dictation_shortcut` > `TriggerKey::Fn`),
+    /// wiring `enable_command_mode = speak_cfg.runtime.command.enabled`, and applying `[pill]` settings.
     #[must_use]
     pub fn from_speak_config(speak_cfg: &SpeakConfig) -> Self {
         let env_override = std::env::var("OWO_SPEAK_TRIGGER").ok();

@@ -230,7 +230,7 @@ pub enum StylePreset {
     Excited,
 }
 
-/// Context-aware style presets and per-application overrides (`[style]` in `speak.toml`).
+/// Context-aware style presets and per-application overrides (`[style]` in `speak.local.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StyleSettings {
@@ -365,7 +365,7 @@ impl Default for ModelSelection {
     }
 }
 
-/// Floating OwO Pill HUD preferences (`[hud]` in `speak.toml`).
+/// Legacy floating OwO Pill HUD preferences (migrated into `[pill].enabled`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HudSettings {
@@ -497,17 +497,6 @@ pub enum SpotterModel {
     None,
 }
 
-impl SpotterModel {
-    /// Returns the canonical schema string for this spotter model.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Parakeet110mCtcAne => "parakeet-110m-ctc-ane",
-            Self::None => "none",
-        }
-    }
-}
-
 /// CoreML compute fabric preference (`[asr].compute_units`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ComputeUnits {
@@ -518,17 +507,6 @@ pub enum ComputeUnits {
     /// Run acoustic inference on CPU + Metal GPU (`"cpuAndGPU"`).
     #[serde(rename = "cpuAndGPU")]
     CpuAndGpu,
-}
-
-impl ComputeUnits {
-    /// Returns the canonical schema string for this compute fabric preference.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::CpuAndNeuralEngine => "cpuAndNeuralEngine",
-            Self::CpuAndGpu => "cpuAndGPU",
-        }
-    }
 }
 
 /// On-device ASR configuration (`[asr]` in `schemas/v1/speak.schema.json`).
@@ -569,17 +547,6 @@ pub enum CleanupBackendKind {
     /// Pure-Rust custom MSL backend (`"owo-qwen3-metal"`).
     #[serde(rename = "owo-qwen3-metal")]
     OwoQwen3Metal,
-}
-
-impl CleanupBackendKind {
-    /// Returns the canonical schema string for this cleanup backend.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::LlamaCpp2 => "llama-cpp-2",
-            Self::OwoQwen3Metal => "owo-qwen3-metal",
-        }
-    }
 }
 
 /// Local Qwen3 cleanup model identifier (`[cleanup].model`).
@@ -651,18 +618,6 @@ pub enum PillPosition {
     Cursor,
 }
 
-impl PillPosition {
-    /// Returns the canonical schema string for this pill position.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::TopCenter => "top-center",
-            Self::BottomCenter => "bottom-center",
-            Self::Cursor => "cursor",
-        }
-    }
-}
-
 /// Dictation trigger mechanism (`[pill].trigger_mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum TriggerMode {
@@ -676,18 +631,6 @@ pub enum TriggerMode {
     /// Custom hotkey binding (`"custom"`).
     #[serde(rename = "custom")]
     Custom,
-}
-
-impl TriggerMode {
-    /// Returns the canonical schema string for this trigger mode.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::FnHoldOrDoubleTap => "fn-hold-or-double-tap",
-            Self::PadTalkKey => "pad-talk-key",
-            Self::Custom => "custom",
-        }
-    }
 }
 
 /// Floating OwO Pill overlay configuration (`[pill]` in `schemas/v1/speak.schema.json`).
@@ -868,7 +811,7 @@ impl LocalRuntimeConfig {
         )?;
 
         if let Some(adapter_path) = &self.lora_adapter_path {
-            validate_config_path_override("models.lora_adapter_path", adapter_path, false)?;
+            validate_config_path_override("lora_adapter_path", adapter_path, false)?;
         }
         if let Some(dir) = &self.transcript_store_dir {
             validate_config_path_override("transcript_store_dir", dir, true)?;

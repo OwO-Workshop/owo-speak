@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use zeroize::Zeroizing;
 
 use owo_asr::{AsrBackend, AsrError, AsrRequest, AsrResult, AsrTranscript};
-use owo_core::{CleanupProvider, KeychainKeyProvider, ModelSelection, disable_core_dumps};
+use owo_core::{CleanupProvider, KeychainKeyProvider, SpeakConfig, disable_core_dumps};
 use owo_dictation::{DictationPipeline, PhoneticIndex, PipelineConfig, SnippetEngine};
 use owo_store::{TranscriptStore, default_transcript_store_dir};
 
@@ -136,11 +136,11 @@ fn init_engine(core_dumps_disabled: bool) -> Result<(), String> {
     let snippets = SnippetEngine::compile(Vec::new()).map_err(|e| e.to_string())?;
     let phonetic = PhoneticIndex::build(Vec::new()).map_err(|e| e.to_string())?;
     let dictation = DictationPipeline::new(snippets, phonetic, PipelineConfig::default());
-    let defaults = ModelSelection::default();
+    let defaults = SpeakConfig::default();
     let config = BackendConfig {
-        asr_model_id: defaults.asr_model_id,
+        asr_model_id: defaults.asr.model.as_str().to_owned(),
         cleanup_provider: CleanupProvider::Auto,
-        cleanup_model_id: defaults.cleanup_model_id,
+        cleanup_model_id: defaults.cleanup.model.as_str().to_owned(),
         lora_adapter_path: None,
     };
     let engine = CoreEngine::reconfigurable(

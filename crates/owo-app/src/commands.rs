@@ -314,7 +314,7 @@ where
 }
 
 /// Sibling filename for non-schema local runtime overrides alongside `speak.toml`.
-const LOCAL_RUNTIME_CONFIG_FILE: &str = "speak.local.toml";
+pub const LOCAL_RUNTIME_CONFIG_FILE: &str = "speak.local.toml";
 
 /// Atomically writes `~/.config/owo/speak.toml` (`0700` dir, `0600` file) after validation,
 /// and persists non-default local runtime overrides in sibling `speak.local.toml` (`0600`).
@@ -330,6 +330,26 @@ pub fn save_speak_config(config_path: &Path, config: &SpeakConfig) -> AppResult<
     })?;
     validate_non_tmp_dir(parent)?;
     let canonical_parent = ensure_private_dir(parent)?;
+
+    let local_path = canonical_parent.join(LOCAL_RUNTIME_CONFIG_FILE);
+    let local_meta = match fs::symlink_metadata(&local_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AppError::Core(owo_core::OwoError::SymlinkRejected {
+                    path: local_path,
+                }));
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(AppError::Io {
+                context: "inspect speak.local.toml",
+                source,
+            });
+        }
+    };
+
     let serialized =
         Zeroizing::new(
             toml::to_string_pretty(config).map_err(|err| AppError::Config {
@@ -342,7 +362,6 @@ pub fn save_speak_config(config_path: &Path, config: &SpeakConfig) -> AppResult<
         Path::new(file_name),
         serialized.as_bytes(),
     )?;
-    let local_path = canonical_parent.join(LOCAL_RUNTIME_CONFIG_FILE);
     if config.runtime != LocalRuntimeConfig::default() {
         let local_serialized =
             Zeroizing::new(toml::to_string_pretty(&config.runtime).map_err(|err| {
@@ -356,7 +375,7 @@ pub fn save_speak_config(config_path: &Path, config: &SpeakConfig) -> AppResult<
             Path::new(LOCAL_RUNTIME_CONFIG_FILE),
             local_serialized.as_bytes(),
         )?;
-    } else if local_path.exists() {
+    } else if local_meta.is_some() {
         match fs::remove_file(&local_path) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -658,6 +677,9 @@ where
 /// Loads `~/.config/owo/speak.toml` (canonical `schemas/v1/speak.schema.json`) if present,
 /// plus optional sibling `speak.local.toml` runtime overrides, otherwise returns defaults
 /// (`meetings.control_socket_enabled = true` for headless OwO Speak per ADR-0003).
+///
+/// If an existing pre-v1 `speak.toml` (missing `schema_version`) is encountered, migrates it
+/// in-memory via [`SpeakConfig::migrate_legacy_toml`] with a deprecation notice on stderr.
 pub fn load_speak_config(config_path: &Path) -> AppResult<SpeakConfig> {
     let Some(parent) = config_path.parent() else {
         return Ok(SpeakConfig::default());
@@ -665,22 +687,60 @@ pub fn load_speak_config(config_path: &Path) -> AppResult<SpeakConfig> {
     let Some(file_name) = config_path.file_name() else {
         return Ok(SpeakConfig::default());
     };
-    let mut cfg = if config_path.exists() {
+    validate_non_tmp_dir(parent)?;
+    let main_present = match fs::symlink_metadata(config_path) {
+        Ok(_) => true,
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(source) => {
+            return Err(AppError::Io {
+                context: "inspect speak.toml",
+                source,
+            });
+        }
+    };
+    let mut cfg = if main_present {
         let raw = read_bounded_private(
             parent,
             Path::new(file_name),
             owo_core::MAX_CONFIG_BYTES as u64,
         )?;
-        SpeakConfig::from_toml_bytes(&raw).map_err(|err| AppError::Config {
-            context: "speak.toml",
-            message: err.to_string(),
-        })?
+        match SpeakConfig::from_toml_bytes(&raw) {
+            Ok(cfg) => cfg,
+            Err(primary_err) => {
+                if let Ok(text) = std::str::from_utf8(&raw)
+                    && !text.trim().is_empty()
+                    && !text.contains("schema_version")
+                    && let Ok(migrated) = SpeakConfig::migrate_legacy_toml(text)
+                {
+                    eprintln!(
+                        "owo-speak: deprecated pre-v1 speak.toml at {}; migrated in-memory to schema_version = 1 (re-save to persist canonical format)",
+                        config_path.display()
+                    );
+                    migrated
+                } else {
+                    return Err(AppError::Config {
+                        context: "speak.toml",
+                        message: primary_err.to_string(),
+                    });
+                }
+            }
+        }
     } else {
         SpeakConfig::default()
     };
 
     let local_path = parent.join(LOCAL_RUNTIME_CONFIG_FILE);
-    if local_path.exists() {
+    let local_present = match fs::symlink_metadata(&local_path) {
+        Ok(_) => true,
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(source) => {
+            return Err(AppError::Io {
+                context: "inspect speak.local.toml",
+                source,
+            });
+        }
+    };
+    if local_present {
         let local_raw = read_bounded_private(
             parent,
             Path::new(LOCAL_RUNTIME_CONFIG_FILE),
@@ -696,9 +756,9 @@ pub fn load_speak_config(config_path: &Path) -> AppResult<SpeakConfig> {
     Ok(cfg)
 }
 
-/// Starts the opt-in read-only `control.sock` server strictly honoring `speak.toml`
-/// (`mux_control_socket_enabled = false` by default). Returns `Ok(None)` when disabled
-/// without creating or binding any socket.
+/// Starts the `control.sock` server strictly honoring `speak.toml`
+/// (`meetings.control_socket_enabled = true` by default per ADR-0003; `false` opts out).
+/// Returns `Ok(None)` when disabled without creating or binding any socket.
 pub fn start_opt_in_control_socket<K: KeyProvider + Send + Sync + 'static>(
     paths: &AppPaths,
     config: &SpeakConfig,

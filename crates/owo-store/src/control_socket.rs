@@ -1303,7 +1303,24 @@ fn load_readonly_speak_config(config_dir: &Path) -> StoreResult<SpeakConfig> {
         }
     }
     let raw = read_bounded_private(config_dir, Path::new("speak.toml"), MAX_CONFIG_BYTES as u64)?;
-    let cfg = SpeakConfig::from_toml_bytes(&raw)?;
+    let cfg = match SpeakConfig::from_toml_bytes(&raw) {
+        Ok(cfg) => cfg,
+        Err(primary_err) => {
+            if let Ok(text) = std::str::from_utf8(&raw)
+                && !text.trim().is_empty()
+                && !text.contains("schema_version")
+                && let Ok(migrated) = SpeakConfig::migrate_legacy_toml(text)
+            {
+                eprintln!(
+                    "owo-speak: deprecated pre-v1 speak.toml at {}; migrated in-memory to schema_version = 1",
+                    speak_toml.display()
+                );
+                migrated
+            } else {
+                return Err(primary_err.into());
+            }
+        }
+    };
     Ok(cfg)
 }
 
