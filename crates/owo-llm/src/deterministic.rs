@@ -610,7 +610,7 @@ fn clean_single_line_deterministic(
         return String::new();
     }
     let raw_tokens: Vec<String> = trimmed.split_whitespace().map(str::to_owned).collect();
-    let without_fillers = strip_fillers(&raw_tokens);
+    let without_fillers = strip_fillers(&raw_tokens, !apply_repairs);
     let repaired = if apply_repairs {
         apply_self_repairs(&without_fillers)
     } else {
@@ -644,8 +644,10 @@ fn normalize_word_key(token: &str) -> String {
 }
 
 /// Drops filled pauses and discourse fillers (`um`, `you know`, `i mean`, `sort of`, filler
-/// `actually` and `like`) unless the neighbouring words make them literal. Sentinels are kept.
-fn strip_fillers(tokens: &[String]) -> Vec<String> {
+/// `actually` and `like`) unless the neighbouring words make them literal. When `preserve_repairs`
+/// is true, `"i mean"` and `"actually"` are preserved for downstream LLM self-repair resolution.
+/// `"mm"` preceded by a number (`"35 mm"`) is preserved as millimeters. Sentinels are kept.
+fn strip_fillers(tokens: &[String], preserve_repairs: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(tokens.len());
     let mut i = 0usize;
     let mut prev_was_stripped_filler = false;
@@ -672,7 +674,7 @@ fn strip_fillers(tokens: &[String]) -> Vec<String> {
                 i += 2;
                 continue;
             }
-            if key == "i" && next_key == "mean" {
+            if !preserve_repairs && key == "i" && next_key == "mean" {
                 prev_was_stripped_filler = true;
                 i += 2;
                 continue;
@@ -689,7 +691,8 @@ fn strip_fillers(tokens: &[String]) -> Vec<String> {
             }
         }
 
-        if HARD_FILLERS.contains(&key.as_str()) {
+        let is_metric_mm = key == "mm" && prev_key.as_deref().is_some_and(is_spoken_number_word);
+        if !is_metric_mm && HARD_FILLERS.contains(&key.as_str()) {
             prev_was_stripped_filler = true;
             i += 1;
             continue;
@@ -703,7 +706,7 @@ fn strip_fillers(tokens: &[String]) -> Vec<String> {
             i += 1;
             continue;
         }
-        if key == "actually" {
+        if !preserve_repairs && key == "actually" {
             let next_key = tokens.get(i + 1).map(|next| normalize_word_key(next));
             let is_repair_cue = next_key
                 .as_deref()

@@ -1,7 +1,7 @@
 //! Critical-path (`PROG-099`) pure 7-layer anti-chatbot and prompt-injection verifier
 //! with safe deterministic fallback.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Write;
 
@@ -364,7 +364,6 @@ const CONTENT_STOPWORDS: &[&str] = &[
     "uhhuh",
     "alright",
     "lastly",
-    "cause",
     "basically",
     "honestly",
     "actually",
@@ -926,15 +925,11 @@ fn check_layer3_jaccard_grounding(
             extra_allowed.insert(stem);
         }
     }
-    if split_grounding_tokens(input.raw_asr_sanitized, false)
-        .iter()
-        .any(|tok| tok == "cause")
-    {
-        extra_allowed.insert("because".to_owned());
-    }
     let mut compound_merges = extract_adjacent_compound_merges(input.raw_asr_sanitized);
     if input.post_sentinel_asr != input.raw_asr_sanitized {
-        compound_merges.extend(extract_adjacent_compound_merges(input.post_sentinel_asr));
+        for (merged, parts) in extract_adjacent_compound_merges(input.post_sentinel_asr) {
+            compound_merges.entry(merged).or_insert(parts);
+        }
     }
 
     // Close short-utterance empty-`raw_stems` blindspot (e.g. `"hello"` -> `"Hello! How can I help?"`).
@@ -968,11 +963,9 @@ fn check_layer3_jaccard_grounding(
                 for p in sub_parts {
                     matched_raw_keys.insert(p);
                 }
-            } else if let Some((_, left, right)) = compound_merges
-                .iter()
-                .find(|(merged, _, _)| merged == token)
-            {
+            } else if let Some((left, right)) = compound_merges.get(token) {
                 matched_allowed += 1;
+                matched_raw_keys.insert(token.clone());
                 matched_raw_keys.insert(left.clone());
                 matched_raw_keys.insert(right.clone());
             }
@@ -1444,7 +1437,8 @@ fn fallback_clean_single_line(line: &str, input: &GuardInput<'_>) -> String {
             }
         }
 
-        if FALLBACK_HARD_FILLERS.contains(&norm.as_str())
+        let is_metric_mm = norm == "mm" && prev_norm.as_deref().is_some_and(is_spoken_number_word);
+        if (!is_metric_mm && FALLBACK_HARD_FILLERS.contains(&norm.as_str()))
             || FALLBACK_DISCOURSE_FILLERS.contains(&norm.as_str())
         {
             i += 1;
@@ -2257,23 +2251,20 @@ fn extract_content_stems(
     stems
 }
 
-/// Returns `(merged_stem, left_stem, right_stem)` for every pair of adjacent folded tokens in
+/// Maps `merged_stem` -> `(left_stem, right_stem)` for every pair of adjacent folded tokens in
 /// `text` so Layer 3 credits valid compound merges (`run book` -> `runbook`, `q five` -> `Q5`).
-fn extract_adjacent_compound_merges(text: &str) -> Vec<(String, String, String)> {
-    let mut merges = Vec::new();
+fn extract_adjacent_compound_merges(text: &str) -> HashMap<String, (String, String)> {
+    let mut merges = HashMap::new();
     for sentence in split_number_sentences(text) {
         let folded = fold_spoken_numbers(&split_grounding_tokens(
             &expand_common_contractions(&sentence),
             false,
         ));
         for pair in folded.windows(2) {
-            let left = &pair[0];
-            let right = &pair[1];
-            if left.is_empty() || right.is_empty() {
-                continue;
-            }
-            let merged = simple_stem(&format!("{left}{right}"));
-            merges.push((merged, simple_stem(left), simple_stem(right)));
+            let merged = simple_stem(&format!("{}{}", pair[0], pair[1]));
+            merges
+                .entry(merged)
+                .or_insert_with(|| (simple_stem(&pair[0]), simple_stem(&pair[1])));
         }
     }
     merges
@@ -2302,7 +2293,7 @@ fn expand_common_contractions(text: &str) -> String {
             "they're" => out.push("they are".to_owned()),
             "that's" | "thats" => out.push("that is".to_owned()),
             "what's" | "whats" => out.push("what is".to_owned()),
-            "'cause" => out.push("because".to_owned()),
+            "'cause" | "cause" => out.push("because".to_owned()),
             _ => out.push(token.to_owned()),
         }
     }

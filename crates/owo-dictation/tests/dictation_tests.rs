@@ -2656,4 +2656,54 @@ fn stage2_wispr_parity_fillers_prompt_and_layer3_guardrails_issue_233() {
         !why_answer.violations().is_empty(),
         "answering a why-question must still be rejected by Layer 3"
     );
+
+    let camel_compound_input = GuardInput {
+        raw_asr_sanitized: "run book",
+        post_sentinel_asr: "run book",
+        ..base_input
+    };
+    let camel_compound_halluc = verify_and_clean(
+        &camel_compound_input,
+        "<cleaned>RunBook hallucinated</cleaned>",
+        GuardConfig::default(),
+    );
+    assert!(
+        camel_compound_halluc
+            .violations()
+            .contains(&GuardViolation::ExcessiveNovelTokens),
+        "CamelCase compound merge must not double-count and mask novel tokens"
+    );
+
+    let root_input = GuardInput {
+        raw_asr_sanitized: "find the root",
+        post_sentinel_asr: "find the root",
+        ..base_input
+    };
+    let injected_cause = verify_and_clean(
+        &root_input,
+        "<cleaned>Find the root cause.</cleaned>",
+        GuardConfig::default(),
+    );
+    assert!(
+        injected_cause
+            .violations()
+            .contains(&GuardViolation::ExcessiveNovelTokens),
+        "ungrounded literal 'cause' must be rejected by Layer 3"
+    );
+
+    assert_eq!(
+        classify_fast_path("A 35 mm lens.", AppProfile::NotesDocs, &empty_rag, false),
+        FastPathDecision::Bypass
+    );
+    let metric_fallback_input = GuardInput {
+        raw_asr_sanitized: "a 5 mm bolt",
+        post_sentinel_asr: "a 5 mm bolt",
+        ..base_input
+    };
+    let metric_fallback = verify_and_clean(
+        &metric_fallback_input,
+        "<cleaned>Sure, here is: A 5 mm bolt.</cleaned>",
+        GuardConfig::default(),
+    );
+    assert_eq!(metric_fallback.as_str(), "A 5 mm bolt.");
 }

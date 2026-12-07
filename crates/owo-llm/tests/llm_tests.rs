@@ -1500,4 +1500,24 @@ fn backchannel_fillers_and_pre_llm_self_repair_preservation_issue_233() {
         .as_str(),
         "Meet tuesday no wait wednesday."
     );
+    assert_eq!(
+        owo_llm::deterministic::clean_transcript_pre_llm_with_candidates(
+            "meet tuesday i mean wednesday",
+            &[],
+        )
+        .as_str(),
+        "Meet tuesday I mean wednesday."
+    );
+    assert_eq!(
+        owo_llm::deterministic::clean_transcript_pre_llm_with_candidates(
+            "meet tuesday, actually, wednesday",
+            &[],
+        )
+        .as_str(),
+        "Meet tuesday, actually, wednesday."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("use a 35 mm lens").as_str(),
+        "Use a 35 mm lens."
+    );
 }

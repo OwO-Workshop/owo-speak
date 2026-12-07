@@ -842,12 +842,35 @@ fn try_parse_issue_ref(tokens: &[&str]) -> Option<(String, usize)> {
 
 /// Parses spoken Q-label pairs (`"Q one"` .. `"Q twenty"` or `"Q 1"` .. `"Q 20"` -> `"Q1"` ..
 /// `"Q20"`), preserving trailing sentence punctuation on the number token. Skips `"q"` with
-/// trailing punctuation (`"Q. one"`) and split trailing numbers (`"Q four fifty"`).
+/// trailing punctuation (`"Q. one"`), delimited numbers (`"Q (one)"`), split trailing numbers
+/// (`"Q four fifty."`), and number phrases followed by decimal/currency/percent cues.
 fn try_parse_q_label(tokens: &[&str]) -> Option<(String, usize)> {
     if tokens.len() < 2 || !tokens[0].eq_ignore_ascii_case("q") {
         return None;
     }
     let second = tokens[1];
+    if !second
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    let blocks_q_label = |next_tok: &str| {
+        let key = clean_alnum_key(next_tok);
+        is_spoken_number_word(&key)
+            || matches!(
+                key.as_str(),
+                "hundred"
+                    | "thousand"
+                    | "point"
+                    | "percent"
+                    | "dollar"
+                    | "dollars"
+                    | "cent"
+                    | "cents"
+            )
+    };
     let second_punct = trailing_sentence_punct(second);
     let second_core = &second[..second.len() - second_punct.len()];
     if !second_core.is_empty()
@@ -855,18 +878,17 @@ fn try_parse_q_label(tokens: &[&str]) -> Option<(String, usize)> {
         && second_core.bytes().all(|b| b.is_ascii_digit())
         && let Ok(num) = second_core.parse::<u64>()
         && (1..=20).contains(&num)
-        && !tokens.get(2).is_some_and(|t| is_loose_number_word(t))
+        && (!second_punct.is_empty() || !tokens.get(2).is_some_and(|t| blocks_q_label(t)))
     {
         return Some((format!("Q{num}{second_punct}"), 2));
     }
     if let Some((num, consumed)) = parse_cardinal_number(&tokens[1..])
         && (1..=20).contains(&num)
-        && !tokens
-            .get(1 + consumed)
-            .is_some_and(|t| is_loose_number_word(t))
     {
         let punct = trailing_sentence_punct(tokens[consumed]);
-        return Some((format!("Q{num}{punct}"), 1 + consumed));
+        if !punct.is_empty() || !tokens.get(1 + consumed).is_some_and(|t| blocks_q_label(t)) {
+            return Some((format!("Q{num}{punct}"), 1 + consumed));
+        }
     }
     None
 }
@@ -1423,6 +1445,17 @@ mod tests {
             normalize_itn_pre_llm("Q four fifty stays"),
             "Q four fifty stays"
         );
+        assert_eq!(normalize_itn_pre_llm("Q four fifty."), "Q four fifty.");
+        assert_eq!(
+            normalize_itn_pre_llm("one Q one, two Q two"),
+            "one Q1, two Q2"
+        );
+        assert_eq!(normalize_itn_pre_llm("Q one point five"), "Q 1.5");
+        assert_eq!(
+            normalize_itn_pre_llm("Q five dollars and Q five percent"),
+            "Q $5 and Q 5%"
+        );
+        assert_eq!(normalize_itn_pre_llm("Q (one) stays"), "Q (one) stays");
         assert_eq!(normalize_itn_pre_llm("cue five stays"), "cue five stays");
     }
 }
