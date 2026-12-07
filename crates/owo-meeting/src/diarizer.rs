@@ -506,6 +506,8 @@ pub fn probe_diarizer_bundle(models_dir: Option<&Path>, model_id: &str) -> Diari
     }
 }
 
+/// L2-normalizes `vec` into a zeroizing unit vector, returning `Ok(None)` for near-zero vectors
+/// and `MeetingError::NonFiniteSample` if any element is NaN or infinite.
 fn l2_normalize(vec: &[f32]) -> MeetingResult<Option<Zeroizing<Vec<f32>>>> {
     let mut sum_sq = 0.0_f64;
     for &v in vec {
@@ -524,10 +526,13 @@ fn l2_normalize(vec: &[f32]) -> MeetingResult<Option<Zeroizing<Vec<f32>>>> {
     Ok(Some(Zeroizing::new(normed)))
 }
 
+/// Computes the dot product of two equal-length unit embeddings (cosine similarity).
 fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum::<f32>()
 }
 
+/// Blends `sample` into `centroid` with EMA weight `alpha` and re-normalizes in place; leaves
+/// `centroid` unchanged if the blended vector collapses near zero.
 fn update_centroid_ema(centroid: &mut [f32], sample: &[f32], alpha: f32) {
     let keep = f64::from(1.0 - alpha);
     let alpha_f64 = f64::from(alpha);
@@ -546,6 +551,7 @@ fn update_centroid_ema(centroid: &mut [f32], sample: &[f32], alpha: f32) {
     }
 }
 
+/// Returns the root-mean-square amplitude of `frame` (or `0.0` when empty).
 fn frame_rms(frame: &[f32]) -> f32 {
     if frame.is_empty() {
         return 0.0;
@@ -554,6 +560,7 @@ fn frame_rms(frame: &[f32]) -> f32 {
     (sum_sq / (frame.len() as f64)).sqrt() as f32
 }
 
+/// Returns the fraction of adjacent sample pairs in `frame` that cross zero.
 fn zero_crossing_rate(frame: &[f32]) -> f32 {
     if frame.len() < 2 {
         return 0.0;
@@ -565,6 +572,7 @@ fn zero_crossing_rate(frame: &[f32]) -> f32 {
     (crossings as f32) / ((frame.len() - 1) as f32)
 }
 
+/// Computes the Hann-windowed Goertzel spectral magnitude at `freq_hz` for `frame`.
 fn goertzel_magnitude(frame: &[f32], freq_hz: f32, sample_rate_hz: f32) -> f32 {
     let omega = 2.0 * PI * freq_hz / sample_rate_hz;
     let coeff = 2.0 * omega.cos();
@@ -580,6 +588,8 @@ fn goertzel_magnitude(frame: &[f32], freq_hz: f32, sample_rate_hz: f32) -> f32 {
     power.sqrt()
 }
 
+/// Estimates fundamental pitch (Hz, bounded to 70–420 Hz) and normalized autocorrelation
+/// periodicity (`0.0..=1.0`) for `frame`; returns `(150.0, 0.0)` for silent frames.
 fn estimate_pitch_autocorr(frame: &[f32], sample_rate_hz: f32) -> (f32, f32) {
     let min_lag = ((sample_rate_hz / 420.0).floor() as usize).max(1);
     let max_lag = ((sample_rate_hz / 70.0).ceil() as usize).min(frame.len() / 2);
