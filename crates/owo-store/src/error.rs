@@ -80,7 +80,7 @@ pub enum StoreError {
         context: &'static str,
     },
 
-    /// OS peer-credential lookup (`getpeereid`) failed on a Unix domain socket connection.
+    /// OS peer-credential lookup (`getpeereid` / `LOCAL_PEERTOKEN`) failed on a Unix domain socket connection.
     #[error("peer credential verification failed: {reason}")]
     PeerAuthFailed {
         /// Reason peer verification failed.
@@ -90,7 +90,7 @@ pub enum StoreError {
     /// Connecting Unix socket peer effective UID did not match this process's `geteuid()`.
     #[error("peer effective UID {peer_euid} does not match expected UID {expected_euid}")]
     PeerUidMismatch {
-        /// Effective UID reported by `getpeereid()`.
+        /// Effective UID reported by `getpeereid()` or `LOCAL_PEERTOKEN`.
         peer_euid: u32,
         /// Expected effective UID of the server process.
         expected_euid: u32,

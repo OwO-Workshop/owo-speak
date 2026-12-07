@@ -1,10 +1,10 @@
 //! Encrypted local Transcript Store, validated personal dictionary/snippets loaders,
-//! and opt-in `getpeereid()`-authenticated read-only `control.sock` server for OwO Speak.
+//! and opt-in `getpeereid()` + `LOCAL_PEERTOKEN`-authenticated read-only `control.sock` server for OwO Speak.
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
 
-/// Opt-in, `getpeereid()`-authenticated read-only Unix domain control socket for OwO Mux.
+/// Opt-in, `getpeereid()` + `LOCAL_PEERTOKEN`-authenticated read-only Unix domain control socket for OwO Mux.
 pub mod control_socket;
 /// Typed domain and security errors for `owo-store`.
 pub mod error;
@@ -23,12 +23,13 @@ pub use control_socket::{
     ControlSocketClient, ControlSocketHandle, ControlSocketServer, DictationActionResponse,
     DictionaryResponse, FeedbackSummaryProvider, FeedbackSummaryResponse, LatestDictationResponse,
     MAX_CONTROL_REQUEST_BYTES, MAX_CONTROL_RESPONSE_BYTES, MAX_WATCH_EVENT_CLIENTS,
-    MAX_WATCH_EVENT_QUEUE, MeetingActionResponse, PermissionOpenSettingsResponse,
+    MAX_WATCH_EVENT_QUEUE, MeetingActionResponse, PeerCredentials, PermissionOpenSettingsResponse,
     PermissionRequestAction, PermissionRequestResponse, PermissionsStatusResponse, RpcResponseSink,
     ServicePermissionKind, ServiceRpcHandler, ServiceRpcRequest, ServiceRpcResponse,
     ServiceSettingsPane, SettingsResponse, SnippetsResponse, StatusResponse,
     TranscriptCopyResponse, TranscriptFlagResponse, TranscriptViewResponse, build_feedback_summary,
-    check_peer_euid, handle_raw_request, handle_raw_request_with_context, verify_peer_credentials,
+    check_peer_audit_token, check_peer_euid, handle_raw_request, handle_raw_request_with_context,
+    verify_peer_credentials,
 };
 pub use error::{StoreError, StoreResult};
 pub use feedback::{
