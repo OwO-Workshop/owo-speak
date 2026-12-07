@@ -11,10 +11,14 @@ XPC_NAME="dev.constdecimalserrno.owo-speak.core.xpc"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 CODESIGN_EXTRA_ARGS=()
 if [ "$SIGN_IDENTITY" != "-" ]; then
-  case "$SIGN_IDENTITY" in
-    "Developer ID"*) ;;
-    *) CODESIGN_EXTRA_ARGS+=(--timestamp=none) ;;
-  esac
+  if [ "${OWO_CODESIGN_TIMESTAMP:-}" = "1" ]; then
+    CODESIGN_EXTRA_ARGS+=(--timestamp)
+  else
+    case "$SIGN_IDENTITY" in
+      "Developer ID"*) CODESIGN_EXTRA_ARGS+=(--timestamp) ;;
+      *) CODESIGN_EXTRA_ARGS+=(--timestamp=none) ;;
+    esac
+  fi
 fi
 
 echo "==> Validating Info.plist and entitlement plists with plutil -lint"

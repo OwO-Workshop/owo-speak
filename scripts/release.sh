@@ -1,60 +1,53 @@
 #!/bin/bash
-# Builds, audits, zips and publishes OwO Speak.app as GitHub release v<CFBundleShortVersionString>.
-# Signing identity comes only from CODESIGN_IDENTITY (default "-" ad-hoc). A stable identity keeps
-# macOS privacy grants (Accessibility, Microphone) valid across versions; ad-hoc ones reset per build.
-# Usage: CODESIGN_IDENTITY=<sha1> ./scripts/release.sh   (from a clean checkout of origin/main)
+# Local dry-run packager for OwO Speak.app: builds, audits zero-network invariants, and creates
+# OwO-Speak-<CFBundleShortVersionString>-arm64.dmg + SHA256SUMS.txt under target/release-assets/.
+# GitHub Releases are published exclusively by CI (.github/workflows/release.yml) on annotated v* tags.
+# Usage: [CODESIGN_IDENTITY=<identity>] ./scripts/release.sh
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' bundle/OwO-Speak.Info.plist)"
-TAG="v$VERSION"
+XPC_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' bundle/owo-core-xpc.Info.plist)"
+if [ "$VERSION" != "$XPC_VERSION" ]; then
+  echo "ERROR: Info.plist version mismatch ($VERSION != $XPC_VERSION)" >&2
+  exit 1
+fi
+
 APP="${OWO_BUNDLE_OUT_DIR:-$ROOT_DIR/target/bundle}/OwO Speak.app"
-OUT_DIR="$ROOT_DIR/target/release-assets"
-ZIP_NAME="OwO-Speak-$VERSION-arm64.zip"
+OUT_DIR="${OWO_RELEASE_OUT_DIR:-$ROOT_DIR/target/release-assets}"
+DMG_NAME="OwO-Speak-${VERSION}-arm64.dmg"
 
-if [ -n "$(git status --porcelain)" ]; then
-  echo "ERROR: working tree is dirty; release only from a clean checkout" >&2
-  exit 1
-fi
-git fetch -q origin
-if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
-  echo "ERROR: HEAD is not origin/main; release only what is merged" >&2
-  exit 1
-fi
-if [ -n "$(git ls-remote --tags origin "refs/tags/$TAG")" ]; then
-  echo "ERROR: tag $TAG already exists; bump CFBundleShortVersionString first" >&2
-  exit 1
-fi
-
-# bundle-app.sh fails closed on a missing icon and ends with audit-zero-net.sh.
 ./scripts/bundle-app.sh
 
-mkdir -p "$OUT_DIR"
+mkdir -p -- "$OUT_DIR"
 chmod 0700 "$OUT_DIR"
-rm -f "$OUT_DIR/$ZIP_NAME" "$OUT_DIR/$ZIP_NAME.sha256"
-ditto -c -k --keepParent "$APP" "$OUT_DIR/$ZIP_NAME"
-(cd "$OUT_DIR" && shasum -a 256 "$ZIP_NAME" > "$ZIP_NAME.sha256")
-cat "$OUT_DIR/$ZIP_NAME.sha256"
 
-if [ "${CODESIGN_IDENTITY:--}" = "-" ]; then
-  SIGNING_NOTE="Ad-hoc signed: macOS privacy grants must be re-approved after each update."
-else
-  SIGNING_NOTE="Signed with a stable development identity so privacy grants survive updates."
-fi
+STAGING_DIR="$(mktemp -d "$OUT_DIR/.dmg-stage-XXXXXX")"
+cleanup() {
+  rm -rf -- "$STAGING_DIR"
+}
+trap cleanup EXIT INT TERM
 
-NOTES="$(cat <<NOTES_EOF
-OwO Speak $VERSION for Apple Silicon Macs (macOS 15+).
+cp -R -- "$APP" "$STAGING_DIR/OwO Speak.app"
+ln -s /Applications "$STAGING_DIR/Applications"
 
-$SIGNING_NOTE Not notarized: install with the README command (command-line downloads carry no quarantine flag).
+rm -f -- "$OUT_DIR/$DMG_NAME" "$OUT_DIR/SHA256SUMS.txt"
+hdiutil create \
+  -volname "OwO Speak" \
+  -srcfolder "$STAGING_DIR" \
+  -ov \
+  -format UDZO \
+  "$OUT_DIR/$DMG_NAME" >/dev/null
 
-Install: see the README "Install" section. Verify with \`shasum -a 256 -c $ZIP_NAME.sha256\`.
-NOTES_EOF
-)"
+(cd "$OUT_DIR" && shasum -a 256 -- "$DMG_NAME" > SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS.txt)
+cat "$OUT_DIR/SHA256SUMS.txt"
 
-gh release create "$TAG" \
-  --target "$(git rev-parse HEAD)" \
-  --title "OwO Speak $VERSION" \
-  --notes "$NOTES" \
-  "$OUT_DIR/$ZIP_NAME" "$OUT_DIR/$ZIP_NAME.sha256"
+cat <<EOF
+
+Local dry-run DMG packaged at: $OUT_DIR/$DMG_NAME
+GitHub Releases are published exclusively by CI (.github/workflows/release.yml).
+To publish v$VERSION, push an annotated tag from origin/main:
+  git tag -a "v$VERSION" -m "v$VERSION" && git push origin "v$VERSION"
+EOF

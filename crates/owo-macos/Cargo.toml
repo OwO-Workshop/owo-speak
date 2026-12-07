@@ -79,7 +79,7 @@ objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [
     "objc2-core-graphics",
     "objc2-metal",
 ] }
-owo-audio = { version = "=0.2.0", path = "../owo-audio" }
+owo-audio = { version = "=0.3.2", path = "../owo-audio" }
 owo-core.workspace = true
 owo-dictation.workspace = true
 rtrb.workspace = true

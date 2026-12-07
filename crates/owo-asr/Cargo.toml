@@ -18,7 +18,7 @@ apple-speech-macos26 = []
 [dependencies]
 flate2.workspace = true
 libc.workspace = true
-owo-audio = { path = "../owo-audio", version = "=0.2.0" }
+owo-audio = { path = "../owo-audio", version = "=0.3.2" }
 owo-core.workspace = true
 serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
