@@ -480,9 +480,135 @@ pub fn match_coding_agent_process_name(raw_name_or_path: &str) -> Option<&'stati
         .find(|known| known.eq_ignore_ascii_case(basename))
 }
 
-/// Walks descendant processes of `terminal_pid` via Darwin `libproc` (zero subprocess spawning)
-/// and returns the canonical name of any active coding-agent child process (`claude`, `codex`,
-/// `opencode`, `aider`, `gemini`, `goose`, `amp`, `antigravity-cli`).
+/// Maximum byte size queried from `KERN_PROCARGS2` when inspecting a descendant process's `argv`.
+const MAX_PROCARGS_BYTES: usize = 65_536;
+/// Maximum number of `argv` tokens parsed per child process.
+const MAX_ARGV_SCAN: usize = 32;
+/// Wrapper/runtime executables whose `argv[1..]` may host a coding-agent CLI script or module.
+const AGENT_HOST_RUNTIMES: &[&str] = &[
+    "node", "bun", "deno", "python", "python3", "uv", "npx", "pnpm", "yarn", "tmux", "screen",
+    "env", "ssh", "sh", "zsh", "bash",
+];
+
+/// Parses the `argv` vector from a Darwin `KERN_PROCARGS2` byte buffer, stopping strictly before
+/// `envp` so environment variables are never inspected.
+#[must_use]
+pub fn parse_procargs2_argv(buf: &[u8]) -> Vec<String> {
+    if buf.len() < 4 {
+        return Vec::new();
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc <= 0 {
+        return Vec::new();
+    }
+    let target_argc = usize::try_from(argc).unwrap_or(0).min(MAX_ARGV_SCAN);
+    let mut idx = 4usize;
+    while idx < buf.len() && buf[idx] != 0 {
+        idx += 1;
+    }
+    while idx < buf.len() && buf[idx] == 0 {
+        idx += 1;
+    }
+    let mut argv = Vec::with_capacity(target_argc);
+    for _ in 0..target_argc {
+        if idx >= buf.len() {
+            break;
+        }
+        let start = idx;
+        while idx < buf.len() && buf[idx] != 0 {
+            idx += 1;
+        }
+        argv.push(String::from_utf8_lossy(&buf[start..idx]).into_owned());
+        idx = idx.saturating_add(1);
+    }
+    argv
+}
+
+/// Matches a child process `argv` slice against known coding agents, including scripts/modules
+/// hosted under `node`, `bun`, `python`, `tmux`, or `ssh`.
+#[must_use]
+pub fn match_coding_agent_in_argv(argv: &[String]) -> Option<&'static str> {
+    let first = argv.first()?;
+    if let Some(matched) = match_coding_agent_process_name(first) {
+        return Some(matched);
+    }
+    let first_base = first
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first)
+        .trim_start_matches('-');
+    let is_host_runtime = AGENT_HOST_RUNTIMES
+        .iter()
+        .any(|rt| first_base.eq_ignore_ascii_case(rt))
+        || first_base.to_ascii_lowercase().starts_with("python3.");
+    if !is_host_runtime {
+        return None;
+    }
+    for arg in argv.iter().skip(1).take(MAX_ARGV_SCAN) {
+        if let Some(matched) = match_coding_agent_arg_token(arg) {
+            return Some(matched);
+        }
+    }
+    None
+}
+
+fn match_coding_agent_arg_token(arg: &str) -> Option<&'static str> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    for ext in [".js", ".mjs", ".cjs", ".ts", ".py"] {
+        if let Some(stem) = basename.strip_suffix(ext)
+            && let Some(matched) = match_coding_agent_process_name(stem)
+        {
+            return Some(matched);
+        }
+    }
+    for segment in trimmed.split(['/', '\\']) {
+        if let Some(matched) = match_coding_agent_process_name(segment) {
+            return Some(matched);
+        }
+        let seg_lower = segment.to_ascii_lowercase();
+        if let Some(matched) = seg_lower
+            .strip_suffix("-cli")
+            .or_else(|| seg_lower.strip_suffix("-code"))
+            .and_then(match_coding_agent_process_name)
+        {
+            return Some(matched);
+        }
+    }
+    None
+}
+
+/// Matches a terminal window title against known coding-agent names on whole-word boundaries
+/// so substrings inside unrelated words (e.g. `amp` inside `example`) never false-positive.
+#[must_use]
+pub fn match_coding_agent_in_window_title(title: &str) -> Option<&'static str> {
+    for raw_token in title.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        let token = raw_token.trim_matches('-');
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(matched) = match_coding_agent_process_name(token) {
+            return Some(matched);
+        }
+        let token_lower = token.to_ascii_lowercase();
+        if let Some(matched) = token_lower
+            .strip_suffix("-cli")
+            .or_else(|| token_lower.strip_suffix("-code"))
+            .and_then(match_coding_agent_process_name)
+        {
+            return Some(matched);
+        }
+    }
+    None
+}
+
+/// Walks descendant processes of `terminal_pid` via Darwin `libproc` and `KERN_PROCARGS2`
+/// (zero subprocess spawning) and returns the canonical name of any active coding-agent child
+/// process (`claude`, `codex`, `opencode`, `aider`, `gemini`, `goose`, `amp`, `antigravity-cli`).
 pub fn detect_terminal_coding_agent(terminal_pid: i32) -> MacOsResult<Option<String>> {
     if terminal_pid <= 0 {
         return Ok(None);
@@ -505,6 +631,11 @@ pub fn detect_terminal_coding_agent(terminal_pid: i32) -> MacOsResult<Option<Str
             {
                 return Ok(Some(matched.to_owned()));
             }
+            if let Some(argv) = read_pid_argv(pid)
+                && let Some(matched) = match_coding_agent_in_argv(&argv)
+            {
+                return Ok(Some(matched.to_owned()));
+            }
         }
         if depth >= MAX_CHILD_WALK_DEPTH || visited.len() >= MAX_CHILD_PIDS {
             continue;
@@ -517,6 +648,44 @@ pub fn detect_terminal_coding_agent(terminal_pid: i32) -> MacOsResult<Option<Str
     }
 
     Ok(None)
+}
+
+fn read_pid_argv(pid: i32) -> Option<Vec<String>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: libc::size_t = 0;
+    // SAFETY: `mib` is a valid 3-element `sysctl` MIB and `size` is a valid out-pointer;
+    // passing a null output buffer queries the required byte length without writing memory.
+    let probe_rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if probe_rc != 0 || !(4..=MAX_PROCARGS_BYTES).contains(&size) {
+        return None;
+    }
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; size]);
+    // SAFETY: `buf` has capacity and length `size` bytes; `sysctl` writes at most `size` bytes
+    // into `buf` and updates `size` with the actual bytes written.
+    let read_rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read_rc != 0 || size < 4 {
+        return None;
+    }
+    buf.truncate(size);
+    Some(parse_procargs2_argv(&buf))
 }
 
 fn read_pid_name(pid: i32) -> Option<String> {

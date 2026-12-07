@@ -181,7 +181,7 @@ impl AppProfile {
             ),
             Self::Terminal => Some("STYLE: raw CLI shell text, no prose polish or capitalization."),
             Self::AgentPrompt => Some(
-                "STYLE: concise coding-agent prompt, preserve identifiers, @file paths, /slash commands, and #issue refs.",
+                "STYLE: clear coding-agent prompt, clean punctuation, bullets/numbered steps, preserve identifiers, @file, /slash, #issue.",
             ),
             Self::NotesDocs => Some("STYLE: structured markdown notes, use bullets for lists."),
             Self::AiPrompt => {
@@ -826,6 +826,13 @@ fn strip_trailing_period(text: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+/// Returns `true` when `token` matches a known CLI command binary (case-insensitive).
+#[must_use]
+pub(crate) fn is_cli_command(token: &str) -> bool {
+    let lower = token.trim().to_ascii_lowercase();
+    CLI_COMMANDS.contains(&lower.as_str())
 }
 
 fn lowercase_leading_cli_command(text: &str) -> String {

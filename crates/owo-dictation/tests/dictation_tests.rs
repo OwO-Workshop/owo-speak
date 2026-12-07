@@ -2707,3 +2707,104 @@ fn stage2_wispr_parity_fillers_prompt_and_layer3_guardrails_issue_233() {
     );
     assert_eq!(metric_fallback.as_str(), "A 5 mm bolt.");
 }
+
+/// Issue #231: prose dictated into a terminal routes through `AgentPrompt` LLM cleanup while
+/// short shell commands still bypass; `AgentPrompt::style_header()` allows lists/punctuation;
+/// and `CleanupLevel::Light` strips backchannel fillers without stripping metric `mm`.
+#[test]
+fn terminal_prose_routes_to_agent_prompt_and_backchannels_strip_in_light_mode() -> TestResult {
+    let pipeline = DictationPipeline::new(
+        SnippetEngine::compile(Vec::new())?,
+        PhoneticIndex::build(Vec::new())?,
+        PipelineConfig::default(),
+    );
+    let term_ctx = app_context("com.mitchellh.ghostty", "Ghostty", ToneProfile::Technical);
+    let no_signals = owo_dictation::ProfileSignals::default();
+
+    let prose_turn = pipeline.prepare_turn_with_signals(
+        "um please fix the pipeline bug. One, check terminal prose. Two, keep numbered lists.",
+        &term_ctx,
+        &no_signals,
+        &[],
+        false,
+    )?;
+    match &prose_turn {
+        PreparedTurn::NeedsLlm(turn) => {
+            assert_eq!(turn.profile, AppProfile::AgentPrompt);
+        }
+        PreparedTurn::Bypassed(u) => {
+            return Err(format!("expected NeedsLlm for terminal prose, got {:?}", u.path).into());
+        }
+    }
+    let finalized = pipeline.finalize_turn(
+        prose_turn,
+        "<cleaned>Please fix the pipeline bug.\n\n1. Check terminal prose.\n2. Keep numbered lists.</cleaned>",
+    )?;
+    assert_eq!(finalized.path, ExecutionPath::LlmAccepted);
+    assert_eq!(finalized.profile, AppProfile::AgentPrompt);
+    assert_eq!(
+        finalized.expose_text(),
+        "Please fix the pipeline bug.\n\n1. Check terminal prose.\n2. Keep numbered lists."
+    );
+
+    let long_make_prose = pipeline.prepare_turn_with_signals(
+        "make sure that we update every single test file across the entire workspace before merging this pull request",
+        &term_ctx,
+        &no_signals,
+        &[],
+        false,
+    )?;
+    assert!(matches!(
+        long_make_prose,
+        PreparedTurn::NeedsLlm(ref turn) if turn.profile == AppProfile::AgentPrompt
+    ));
+
+    for cmd in [
+        "git status",
+        "cargo test --workspace",
+        "./scripts/ci.sh",
+        "--all-targets",
+        "RUST_LOG=debug cargo test",
+    ] {
+        let cmd_turn =
+            pipeline.prepare_turn_with_signals(cmd, &term_ctx, &no_signals, &[], false)?;
+        assert!(
+            matches!(
+                cmd_turn,
+                PreparedTurn::Bypassed(ref u)
+                    if u.profile == AppProfile::Terminal && u.path == ExecutionPath::ProfileBypass
+            ),
+            "expected shell command `{cmd}` to bypass LLM as Terminal"
+        );
+    }
+
+    let style = AppProfile::AgentPrompt
+        .style_header()
+        .ok_or("AgentPrompt must have a style header")?;
+    let style_lower = style.to_ascii_lowercase();
+    assert!(style_lower.contains("punctuation"));
+    assert!(style_lower.contains("bullet") || style_lower.contains("list"));
+    assert!(style_lower.contains("numbered"));
+
+    let light_pipeline = DictationPipeline::new(
+        SnippetEngine::compile(Vec::new())?,
+        PhoneticIndex::build(Vec::new())?,
+        PipelineConfig {
+            cleanup_level: owo_core::CleanupLevel::Light,
+            ..PipelineConfig::default()
+        },
+    );
+    let notes_ctx = app_context("md.obsidian", "Obsidian", ToneProfile::Structured);
+    let light_turn = light_pipeline.prepare_turn(
+        "mm-hmm mhm mm uh-huh uhhuh use a 35 mm lens and five mm bolt",
+        &notes_ctx,
+    )?;
+    match light_turn {
+        PreparedTurn::Bypassed(u) => {
+            assert_eq!(u.expose_text(), "Use a 35 mm lens and five mm bolt.");
+        }
+        PreparedTurn::NeedsLlm(_) => return Err("Light mode must bypass LLM".into()),
+    }
+
+    Ok(())
+}
