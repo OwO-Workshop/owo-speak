@@ -164,6 +164,9 @@ pub enum ServiceRpcRequest {
     /// Stop active Meeting Mode capture.
     #[serde(rename = "meeting.stop")]
     MeetingStop,
+    /// Dismiss and snooze an active automatic meeting detection prompt.
+    #[serde(rename = "meeting.dismiss_prompt")]
+    MeetingDismissPrompt,
     /// Copy the most recent transcript to the macOS pasteboard.
     #[serde(rename = "transcript.copy_last")]
     TranscriptCopyLast,
@@ -351,6 +354,9 @@ pub enum ControlRequest {
     /// Service RPC: stop active Meeting Mode capture.
     #[serde(rename = "meeting.stop")]
     MeetingStop,
+    /// Service RPC: dismiss and snooze an active automatic meeting detection prompt.
+    #[serde(rename = "meeting.dismiss_prompt")]
+    MeetingDismissPrompt,
     /// Service RPC: copy the last transcript to the macOS pasteboard.
     #[serde(rename = "transcript.copy_last")]
     TranscriptCopyLast,
@@ -428,6 +434,17 @@ pub enum ControlEvent {
         /// Associated encrypted transcript record ID, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         record_id: Option<String>,
+    },
+    /// Automatic meeting detection prompt shown or cleared (non-PII metadata only).
+    MeetingDetected {
+        /// Wall-clock timestamp in Unix epoch milliseconds.
+        timestamp_unix_ms: u64,
+        /// Normalized macOS bundle identifier of the detected conferencing/browser app.
+        bundle_id: String,
+        /// Human-readable application display name (never window titles or calendar data).
+        app_name: String,
+        /// `true` when the prompt is active; `false` when dismissed, expired, or accepted.
+        active: bool,
     },
     /// User flagged the latest dictation in the local encrypted feedback vault.
     FeedbackFlagged {
@@ -1247,6 +1264,9 @@ fn dispatch_parsed_request<K: KeyProvider>(
         }
         ControlRequest::MeetingStop => {
             dispatch_service_rpc(ServiceRpcRequest::MeetingStop, service_rpc_handler)
+        }
+        ControlRequest::MeetingDismissPrompt => {
+            dispatch_service_rpc(ServiceRpcRequest::MeetingDismissPrompt, service_rpc_handler)
         }
         ControlRequest::TranscriptCopyLast => {
             dispatch_service_rpc(ServiceRpcRequest::TranscriptCopyLast, service_rpc_handler)

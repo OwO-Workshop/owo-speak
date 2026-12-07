@@ -34,12 +34,13 @@ use owo_asr::{
 use owo_audio::{
     AudioConfig, AudioSupervisor, AudioTransferConsumer, AuhalCaptureFactory, CaptureMode,
     CoreAudioHardware, DspWorker, EarshotVad, HostTimeBase, PRE_ROLL_MAX_MS, PRE_ROLL_MIN_MS,
-    PreRollSnapshot, RouteHandlingOutcome, TARGET_SAMPLE_RATE_HZ, TransferStats, VadAudioFrame,
-    VadEngine,
+    PreRollSnapshot, RouteHandlingOutcome, TARGET_SAMPLE_RATE_HZ, TransferStats, TransportType,
+    VadAudioFrame, VadEngine,
 };
 use owo_core::{
     AppContext, DictionaryEntry, FeedbackSettings, KeyProvider, KeychainKeyProvider,
-    MAX_CONTEXT_CHARS, SpeakConfig, SpeakerLabel, ToneProfile, disable_core_dumps,
+    MAX_CONTEXT_CHARS, MeetingAutoDetectMode, MeetingDetectionSettings, SpeakConfig, SpeakerLabel,
+    ToneProfile, disable_core_dumps,
 };
 use owo_core_xpc::{
     BackendConfig, CoreBackends, CoreEngine, OWO_CORE_XPC_SERVICE_ID, RemoteAsrBackend,
@@ -73,8 +74,9 @@ use owo_macos::{
     request_microphone_access_prompt,
 };
 use owo_meeting::{
-    CoreAudioProcessTap, MeetingConfig, MeetingError, MeetingEvent, MeetingResult, MeetingSession,
-    MicAudioSource, TapMode,
+    AudioProcessInfo, AudioTapSource, CoreAudioProcessTap, DetectedMeetingApp, DetectorEvent,
+    DetectorState, MeetingConfig, MeetingDetector, MeetingError, MeetingEvent, MeetingResult,
+    MeetingSession, MicAudioSource, TapMode, list_audio_processes,
 };
 use owo_store::{
     ControlErrorBody, ControlEvent, ControlLiveState, ControlPipeMessage, ControlPipeRpcRequest,
@@ -111,6 +113,8 @@ const ACCESSIBILITY_RETRY_INTERVAL_NS: u64 = 2_000_000_000;
 const TAP_HEALTH_CHECK_INTERVAL_NS: u64 = 2_000_000_000;
 /// Hot-reload poll cadence for `owo.toml` theme and `speak.toml` trigger changes (`500 ms`).
 const THEME_POLL_INTERVAL_NS: u64 = 500_000_000;
+/// CoreAudio process poll cadence for automatic meeting detection (`2 s`; `0 Hz` when `Off`).
+const MEETING_DETECT_POLL_INTERVAL_NS: u64 = 2_000_000_000;
 /// Audio/DSP worker sleep between empty SPSC polls while dictating (`8 ms`).
 const AUDIO_POLL_SLEEP: Duration = Duration::from_millis(8);
 /// Idle poll interval keeping the `AlwaysWarm` 500 ms `PreRollRing` fresh (`24 ms` ≈ 42 Hz).
@@ -304,6 +308,15 @@ pub enum DesktopCommand {
     OpenMeetingSurface,
     /// Stop live Meeting Mode and finalize encrypted `*.owoe` transcript.
     StopMeeting,
+    /// Broadcast a non-PII `ControlEvent::MeetingDetected` notification over `control.sock`.
+    NotifyMeetingDetected {
+        /// Normalized macOS bundle identifier of the detected conferencing/browser app.
+        bundle_id: String,
+        /// Human-readable application display name.
+        app_name: String,
+        /// `true` when the prompt is active; `false` when dismissed, expired, or accepted.
+        active: bool,
+    },
     /// Synchronize native `OwOPillWindow`, `MetalWaveformRenderer`, and `control.sock` live state.
     SyncUi,
     /// Attempt to re-arm `CGEventTap` after Accessibility permission is granted.
@@ -466,6 +479,14 @@ pub struct LiveDesktopCoordinator {
     next_dictation_id: u64,
     /// Monotonic ns at which the HUD returns to idle after a short tap, or `None` when no hide is pending.
     pending_short_tap_hide_deadline_ns: Option<u64>,
+    /// Automatic CoreAudio process-based meeting detection settings (`Off` by default).
+    meeting_detection_settings: MeetingDetectionSettings,
+    /// Pure, clock-injected automatic meeting detector state machine.
+    meeting_detector: MeetingDetector,
+    /// Currently surfaced meeting detection prompt awaiting user accept/dismiss/timeout.
+    pending_meeting_prompt: Option<DetectedMeetingApp>,
+    /// Whether the currently active meeting was initiated via automatic meeting detection.
+    auto_started_meeting: bool,
 }
 
 impl LiveDesktopCoordinator {
@@ -507,6 +528,10 @@ impl LiveDesktopCoordinator {
             active_dictation_id: None,
             next_dictation_id: 1,
             pending_short_tap_hide_deadline_ns: None,
+            meeting_detection_settings: MeetingDetectionSettings::default(),
+            meeting_detector: MeetingDetector::new(MeetingDetectionSettings::default()),
+            pending_meeting_prompt: None,
+            auto_started_meeting: false,
         })
     }
 
@@ -684,7 +709,7 @@ impl LiveDesktopCoordinator {
         out
     }
 
-    /// Current HUD state (`Hidden`, `Listening`, `Processing`, `MeetingRecording`, `Committed`, `Error`).
+    /// Current HUD state (`Hidden`, `Resting`, `Starting`, `Listening`, `Processing`, `MeetingDetected`, `MeetingRecording`, `Committed`, `Error`).
     #[must_use]
     pub const fn hud_state(&self) -> HudState {
         self.hud_sm.state()
@@ -729,6 +754,117 @@ impl LiveDesktopCoordinator {
     /// Synchronizes the opt-in feedback vault flag (loaded from `speak.toml` at startup).
     pub fn set_feedback_enabled(&mut self, enabled: bool) {
         self.daemon_status.feedback_enabled = enabled;
+    }
+
+    /// Returns `true` when automatic meeting detection is enabled (`mode != Off`).
+    #[must_use]
+    pub const fn meeting_detection_enabled(&self) -> bool {
+        !matches!(
+            self.meeting_detection_settings.mode,
+            MeetingAutoDetectMode::Off
+        )
+    }
+
+    /// Updates automatic meeting detection settings, resetting the detector and clearing any
+    /// active meeting prompt when settings change.
+    pub fn set_meeting_detection_settings(
+        &mut self,
+        settings: MeetingDetectionSettings,
+    ) -> Vec<DesktopCommand> {
+        if self.meeting_detection_settings == settings {
+            return Vec::new();
+        }
+        self.meeting_detection_settings = settings.clone();
+        self.meeting_detector = MeetingDetector::new(settings);
+        let mut out = Vec::new();
+        self.clear_meeting_prompt(&mut out);
+        out
+    }
+
+    /// Feeds one CoreAudio process snapshot into [`MeetingDetector`], deferring prompts and
+    /// auto-starts whenever dictation, command mode, or a manually-started meeting is active.
+    pub fn on_audio_processes(
+        &mut self,
+        processes: &[AudioProcessInfo],
+        now: Instant,
+        now_ns: u64,
+    ) -> Vec<DesktopCommand> {
+        if !self.meeting_detection_enabled() {
+            return Vec::new();
+        }
+        if self.daemon_status.dictation.is_active()
+            || self.active_dictation_id.is_some()
+            || (self.daemon_status.meeting.active && !self.auto_started_meeting)
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let Some(event) = self.meeting_detector.poll(processes, now) else {
+            return out;
+        };
+        match event {
+            DetectorEvent::PromptMeeting(app) => {
+                if !self.daemon_status.meeting.active {
+                    self.pending_short_tap_hide_deadline_ns = None;
+                    self.pending_meeting_prompt = Some(app.clone());
+                    let _ = self.hud_sm.handle_event(HudEvent::ShowMeetingDetected {
+                        timestamp_ns: now_ns,
+                    });
+                    out.push(DesktopCommand::NotifyMeetingDetected {
+                        bundle_id: app.bundle_id,
+                        app_name: app.display_name,
+                        active: true,
+                    });
+                    out.push(DesktopCommand::SyncUi);
+                }
+            }
+            DetectorEvent::PromptExpired(_app) => {
+                self.clear_meeting_prompt(&mut out);
+            }
+            DetectorEvent::AutoStartMeeting(_app) => {
+                if !self.daemon_status.meeting.active {
+                    self.auto_started_meeting = true;
+                    out.extend(self.start_meeting(now_ns));
+                }
+            }
+            DetectorEvent::AutoStopMeeting(_app) => {
+                if self.daemon_status.meeting.active && self.auto_started_meeting {
+                    self.auto_started_meeting = false;
+                    out.extend(self.stop_meeting_inner());
+                }
+            }
+        }
+        out
+    }
+
+    /// Dismisses and snoozes an active automatic meeting detection prompt (pill `×` or
+    /// `meeting.dismiss_prompt` Service RPC).
+    pub fn dismiss_meeting_prompt(&mut self, now: Instant) -> Vec<DesktopCommand> {
+        self.meeting_detector.dismiss_prompt(now);
+        let mut out = Vec::new();
+        self.clear_meeting_prompt(&mut out);
+        out
+    }
+
+    /// Clears any active meeting prompt, collapses `HudState::MeetingDetected` to idle, and
+    /// emits `NotifyMeetingDetected { active: false }` plus a single `SyncUi` when state changed.
+    fn clear_meeting_prompt(&mut self, out: &mut Vec<DesktopCommand>) {
+        let mut changed = false;
+        if let Some(app) = self.pending_meeting_prompt.take() {
+            out.push(DesktopCommand::NotifyMeetingDetected {
+                bundle_id: app.bundle_id,
+                app_name: app.display_name,
+                active: false,
+            });
+            changed = true;
+        }
+        if self.hud_sm.state() == HudState::MeetingDetected {
+            let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
+            changed = true;
+        }
+        if changed {
+            out.push(DesktopCommand::SyncUi);
+        }
     }
 
     /// Handles the optional global Carbon `Cmd+Shift+B` hotkey press when `feedback.enabled == true`.
@@ -806,12 +942,34 @@ impl LiveDesktopCoordinator {
 
     /// Handles a click on the floating OwO Pill (resting capsule or active `×`/`✓` buttons).
     pub fn on_hud_action(&mut self, action: HudAction, now_ns: u64) -> Vec<DesktopCommand> {
+        self.on_hud_action_at(action, now_ns, Instant::now())
+    }
+
+    /// Clock-injected variant of [`Self::on_hud_action`] for deterministic meeting prompt tests.
+    pub fn on_hud_action_at(
+        &mut self,
+        action: HudAction,
+        now_ns: u64,
+        now: Instant,
+    ) -> Vec<DesktopCommand> {
         let mut out = Vec::new();
         if action == HudAction::StartDictation
             && (self.is_session_active()
                 || self.active_dictation_id.is_some()
                 || self.hud_sm.state() != HudState::Resting)
         {
+            return out;
+        }
+        if self.hud_sm.state() == HudState::MeetingDetected {
+            match action {
+                HudAction::Commit => {
+                    out.extend(self.start_meeting(now_ns));
+                }
+                HudAction::Cancel => {
+                    out.extend(self.dismiss_meeting_prompt(now));
+                }
+                HudAction::StartDictation => {}
+            }
             return out;
         }
         let _ = self.hud_sm.handle_event(HudEvent::ButtonClicked {
@@ -852,6 +1010,16 @@ impl LiveDesktopCoordinator {
     /// Starts dual-channel Meeting Mode recording (called by Service RPC `meeting.start`).
     pub fn start_meeting(&mut self, now_ns: u64) -> Vec<DesktopCommand> {
         let mut out = Vec::new();
+        self.pending_short_tap_hide_deadline_ns = None;
+        if let Some(app) = self.pending_meeting_prompt.take() {
+            let _ = self.meeting_detector.accept_prompt();
+            self.auto_started_meeting = true;
+            out.push(DesktopCommand::NotifyMeetingDetected {
+                bundle_id: app.bundle_id,
+                app_name: app.display_name,
+                active: false,
+            });
+        }
         if !self.daemon_status.meeting.active {
             self.daemon_status.meeting.active = true;
             self.daemon_status.meeting.elapsed_secs = 0;
@@ -866,8 +1034,21 @@ impl LiveDesktopCoordinator {
         out
     }
 
-    /// Stops dual-channel Meeting Mode recording (called by Service RPC `meeting.stop`).
+    /// Stops dual-channel Meeting Mode recording (called by Service RPC `meeting.stop`) and
+    /// snoozes any active detected call so it does not immediately re-trigger.
     pub fn stop_meeting(&mut self) -> Vec<DesktopCommand> {
+        self.stop_meeting_at(Instant::now())
+    }
+
+    /// Clock-injected variant of [`Self::stop_meeting`] for deterministic snooze tests.
+    pub fn stop_meeting_at(&mut self, now: Instant) -> Vec<DesktopCommand> {
+        self.meeting_detector.notify_manual_stop(now);
+        self.auto_started_meeting = false;
+        self.stop_meeting_inner()
+    }
+
+    /// Stops the active meeting session without modifying detector snooze state.
+    fn stop_meeting_inner(&mut self) -> Vec<DesktopCommand> {
         let mut out = Vec::new();
         if self.daemon_status.meeting.active {
             self.daemon_status.meeting.active = false;
@@ -1078,6 +1259,7 @@ impl LiveDesktopCoordinator {
             } => {
                 self.daemon_status.meeting.active = false;
                 self.meeting_started_ns = None;
+                self.auto_started_meeting = false;
                 self.last_transcript_id = Some(record_id);
                 self.daemon_status.has_last_transcript = true;
                 if dropped_samples > 0 {
@@ -1097,6 +1279,8 @@ impl LiveDesktopCoordinator {
             WorkerEvent::MeetingFailed { reason } => {
                 self.daemon_status.meeting.active = false;
                 self.meeting_started_ns = None;
+                self.auto_started_meeting = false;
+                self.meeting_detector.notify_manual_stop(Instant::now());
                 self.show_last_error(&reason);
                 let _ = self.hud_sm.handle_event(HudEvent::ShowError {
                     timestamp_ns: now_ns,
@@ -1143,7 +1327,10 @@ impl LiveDesktopCoordinator {
             && now_ns >= deadline_ns
         {
             self.pending_short_tap_hide_deadline_ns = None;
-            if self.active_dictation_id.is_none() && !self.daemon_status.meeting.active {
+            if self.active_dictation_id.is_none()
+                && !self.daemon_status.meeting.active
+                && self.pending_meeting_prompt.is_none()
+            {
                 let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
             }
         }
@@ -1219,6 +1406,17 @@ impl LiveDesktopCoordinator {
         out: &mut Vec<DesktopCommand>,
     ) {
         self.pending_short_tap_hide_deadline_ns = None;
+        if self.meeting_detector.state() == DetectorState::DebouncingStart {
+            let _ = self.meeting_detector.poll(&[], Instant::now());
+        }
+        if let Some(app) = self.pending_meeting_prompt.take() {
+            self.meeting_detector.dismiss_prompt(Instant::now());
+            out.push(DesktopCommand::NotifyMeetingDetected {
+                bundle_id: app.bundle_id,
+                app_name: app.display_name,
+                active: false,
+            });
+        }
         if let Some(session_id) = self.active_dictation_id {
             if command_mode && self.daemon_status.dictation != DictationDisplayState::Transcribing {
                 self.feed.remove_entry(&format!("live-{session_id}"));
@@ -2121,9 +2319,61 @@ impl MicAudioSource for LiveAuhalMicSource {
     }
 }
 
+/// Live `Ch1 (Others)` tap source honoring `meetings.capture_others_via_process_tap`.
+enum LiveMeetingTap {
+    /// Active CoreAudio process tap capturing system/call audio.
+    ProcessTap(CoreAudioProcessTap),
+    /// Mic-only fallback when `meetings.capture_others_via_process_tap == false`.
+    Disabled,
+}
+
+impl AudioTapSource for LiveMeetingTap {
+    fn sample_rate_hz(&self) -> u32 {
+        match self {
+            Self::ProcessTap(tap) => tap.sample_rate_hz(),
+            Self::Disabled => TARGET_SAMPLE_RATE_HZ,
+        }
+    }
+
+    fn drain_chunk(&mut self, dst: &mut [f32]) -> MeetingResult<Option<(usize, u64)>> {
+        match self {
+            Self::ProcessTap(tap) => tap.drain_chunk(dst),
+            Self::Disabled => Ok(None),
+        }
+    }
+
+    fn any_tapped_process_running_output(&self) -> MeetingResult<bool> {
+        match self {
+            Self::ProcessTap(tap) => tap.any_tapped_process_running_output(),
+            Self::Disabled => Ok(false),
+        }
+    }
+
+    fn active_output_transport(&self) -> MeetingResult<TransportType> {
+        match self {
+            Self::ProcessTap(tap) => tap.active_output_transport(),
+            Self::Disabled => Ok(TransportType::Other(0)),
+        }
+    }
+
+    fn dropped_samples(&self) -> u64 {
+        match self {
+            Self::ProcessTap(tap) => tap.dropped_samples(),
+            Self::Disabled => 0,
+        }
+    }
+
+    fn stop(&mut self) -> MeetingResult<()> {
+        match self {
+            Self::ProcessTap(tap) => tap.stop(),
+            Self::Disabled => Ok(()),
+        }
+    }
+}
+
 /// The meeting session type driven by the live worker.
 type LiveMeetingSession =
-    MeetingSession<LiveAuhalMicSource, CoreAudioProcessTap, LiveAsrBox, KeychainKeyProvider>;
+    MeetingSession<LiveAuhalMicSource, LiveMeetingTap, LiveAsrBox, KeychainKeyProvider>;
 
 /// Lock-free cancellation watermark shared between the UI thread and the live pipeline worker.
 ///
@@ -3210,6 +3460,7 @@ fn run_pipeline_worker_loop(
                 }
                 WorkerCommand::StartMeeting => {
                     if active_meeting.is_none() {
+                        worker_state.refresh_if_changed(&paths);
                         if let Some(mut warm) = worker_state.warm_audio.take() {
                             warm.stop();
                         }
@@ -4449,10 +4700,16 @@ fn begin_live_meeting(
     let record_id = format!("meeting-{now_ms}");
     let (asr, _) = open_remote_asr(speak_config)?;
     let mic = LiveAuhalMicSource::open().map_err(|err| err.to_string())?;
-    let tap = CoreAudioProcessTap::open(TapMode::GlobalExcludeSelf {
-        exclude_bundle_ids: Vec::new(),
-    })
-    .map_err(|err| err.to_string())?;
+    let tap = if speak_config.meetings.capture_others_via_process_tap {
+        LiveMeetingTap::ProcessTap(
+            CoreAudioProcessTap::open(TapMode::GlobalExcludeSelf {
+                exclude_bundle_ids: Vec::new(),
+            })
+            .map_err(|err| err.to_string())?,
+        )
+    } else {
+        LiveMeetingTap::Disabled
+    };
     let ch0_vad = EarshotVad::new();
     let ch1_vad = EarshotVad::new();
     let store = TranscriptStore::open(&paths.store_dir, KeychainKeyProvider::default_speak())
@@ -4702,6 +4959,17 @@ fn handle_service_rpc_request(
         }
         ServiceRpcRequest::MeetingStop => {
             let cmds = coordinator.stop_meeting();
+            let meeting = coordinator.daemon_status().meeting;
+            (
+                rpc_ok(ServiceRpcResponse::Meeting(MeetingActionResponse {
+                    active: meeting.active,
+                    elapsed_secs: meeting.elapsed_secs,
+                })),
+                cmds,
+            )
+        }
+        ServiceRpcRequest::MeetingDismissPrompt => {
+            let cmds = coordinator.dismiss_meeting_prompt(Instant::now());
             let meeting = coordinator.daemon_status().meeting;
             (
                 rpc_ok(ServiceRpcResponse::Meeting(MeetingActionResponse {
@@ -5208,6 +5476,8 @@ struct LiveLoopState {
     local_config_mtime: Option<SystemTime>,
     /// Monotonic ns of the last tap health check.
     last_health_check_ns: u64,
+    /// Monotonic ns of the last CoreAudio process poll for automatic meeting detection.
+    last_meeting_detect_poll_ns: u64,
     /// The live-pipeline worker.
     worker: LivePipelineWorker,
     /// Set once Quit begins, so later ticks do nothing.
@@ -5506,6 +5776,25 @@ define_class!(
                 ));
             }
 
+            if state.coordinator.meeting_detection_enabled()
+                && now_ns.saturating_sub(state.last_meeting_detect_poll_ns)
+                    >= MEETING_DETECT_POLL_INTERVAL_NS
+            {
+                state.last_meeting_detect_poll_ns = now_ns;
+                match list_audio_processes() {
+                    Ok(processes) => {
+                        commands.extend(state.coordinator.on_audio_processes(
+                            &processes,
+                            Instant::now(),
+                            now_ns,
+                        ));
+                    }
+                    Err(err) => {
+                        eprintln!("owo-ui: CoreAudio process poll failed: {err}");
+                    }
+                }
+            }
+
             let mut need_sync = false;
 
             for cmd in commands {
@@ -5561,6 +5850,26 @@ define_class!(
                     }
                     DesktopCommand::StopMeeting => {
                         state.worker.send(WorkerCommand::StopMeeting);
+                    }
+                    DesktopCommand::NotifyMeetingDetected {
+                        bundle_id,
+                        app_name,
+                        active,
+                    } => {
+                        if active
+                            && let Some(screen) = active_screen_geometry(mtm)
+                            && let Err(err) = state.pill.reanchor_to_screen(screen)
+                        {
+                            eprintln!("owo-ui: moving the pill to the active screen failed: {err}");
+                        }
+                        state
+                            .control_socket_helper
+                            .send_event(ControlEvent::MeetingDetected {
+                                timestamp_unix_ms: now_unix_ms(),
+                                bundle_id,
+                                app_name,
+                                active,
+                            });
                     }
                     DesktopCommand::SyncUi => {
                         need_sync = true;
@@ -5714,6 +6023,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     )?;
     coordinator.set_control_socket_enabled(speak_cfg.meetings.control_socket_enabled);
     coordinator.set_feedback_enabled(speak_cfg.runtime.feedback.enabled);
+    let _ = coordinator.set_meeting_detection_settings(speak_cfg.runtime.meeting_detection.clone());
     let mut control_socket_helper = ControlSocketHelper::new();
     if speak_cfg.meetings.control_socket_enabled {
         control_socket_helper.start();
@@ -5790,6 +6100,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
             speak_config_mtime,
             local_config_mtime,
             last_health_check_ns: last_theme_poll_ns,
+            last_meeting_detect_poll_ns: last_theme_poll_ns,
             worker,
             shutting_down,
         },
@@ -5964,10 +6275,36 @@ fn reload_trigger_if_config_changed(state: &mut LiveLoopState, mtm: MainThreadMa
             return false;
         }
     };
+    let mut changed = false;
+    for cmd in state
+        .coordinator
+        .set_meeting_detection_settings(cfg.runtime.meeting_detection.clone())
+    {
+        match cmd {
+            DesktopCommand::NotifyMeetingDetected {
+                bundle_id,
+                app_name,
+                active,
+            } => {
+                state
+                    .control_socket_helper
+                    .send_event(ControlEvent::MeetingDetected {
+                        timestamp_unix_ms: now_unix_ms(),
+                        bundle_id,
+                        app_name,
+                        active,
+                    });
+            }
+            DesktopCommand::SyncUi => {
+                changed = true;
+            }
+            _ => {}
+        }
+    }
     let env_override = std::env::var("OWO_SPEAK_TRIGGER").ok();
     let desired = resolve_trigger_with_override(env_override.as_deref(), &cfg);
     if desired == state.coordinator.desired_trigger() {
-        return false;
+        return changed;
     }
     if let Some(mut carbon) = state.carbon_hotkey.take() {
         carbon.stop();
@@ -7180,6 +7517,326 @@ mod tests {
             resp,
             ControlResponse::Err { ok: false, ref error } if error.code == "platform_error"
         ));
+        Ok(())
+    }
+
+    fn zoom_audio_process(pid: i32) -> AudioProcessInfo {
+        AudioProcessInfo {
+            object_id: 100,
+            pid,
+            bundle_id: Some("us.zoom.xos".to_owned()),
+            is_running_input: true,
+            is_running_output: true,
+        }
+    }
+
+    #[test]
+    fn meeting_detection_off_mode_never_prompts_or_auto_starts() -> AppResult<()> {
+        let mut coord = LiveDesktopCoordinator::new(
+            &UiHostConfig::default(),
+            true,
+            AccessibilityStatus::Trusted,
+        )?;
+        assert!(!coord.meeting_detection_enabled());
+
+        let t0 = Instant::now();
+        let zoom = [zoom_audio_process(4242)];
+        assert!(coord.on_audio_processes(&zoom, t0, 1_000).is_empty());
+        assert!(
+            coord
+                .on_audio_processes(&zoom, t0 + Duration::from_secs(30), 31_000)
+                .is_empty()
+        );
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert!(!coord.daemon_status().meeting.active);
+        Ok(())
+    }
+
+    #[test]
+    fn meeting_detection_prompt_accept_dismiss_rpc_and_timeout_lifecycle() -> AppResult<()> {
+        let mut coord = LiveDesktopCoordinator::new(
+            &UiHostConfig::default(),
+            true,
+            AccessibilityStatus::Trusted,
+        )?;
+        let settings = MeetingDetectionSettings {
+            mode: MeetingAutoDetectMode::Prompt,
+            auto_stop: true,
+            start_debounce_secs: 5,
+            stop_grace_secs: 10,
+            prompt_timeout_secs: 15,
+            dismiss_cooldown_secs: 180,
+            ..MeetingDetectionSettings::default()
+        };
+        assert!(coord.set_meeting_detection_settings(settings).is_empty());
+        assert!(coord.meeting_detection_enabled());
+
+        let t0 = Instant::now();
+        let zoom = [zoom_audio_process(5001)];
+        assert!(coord.on_audio_processes(&zoom, t0, 1_000).is_empty());
+
+        let cmds = coord.on_audio_processes(&zoom, t0 + Duration::from_secs(5), 6_000);
+        assert_eq!(coord.hud_state(), HudState::MeetingDetected);
+        assert!(cmds.contains(&DesktopCommand::NotifyMeetingDetected {
+            bundle_id: "us.zoom.xos".to_owned(),
+            app_name: "Zoom".to_owned(),
+            active: true,
+        }));
+
+        let dismiss_cmds =
+            coord.on_hud_action_at(HudAction::Cancel, 7_000, t0 + Duration::from_secs(6));
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert!(
+            dismiss_cmds.contains(&DesktopCommand::NotifyMeetingDetected {
+                bundle_id: "us.zoom.xos".to_owned(),
+                app_name: "Zoom".to_owned(),
+                active: false,
+            })
+        );
+        assert!(
+            coord
+                .on_audio_processes(&zoom, t0 + Duration::from_secs(30), 31_000)
+                .is_empty()
+        );
+
+        let zoom_next = [zoom_audio_process(5002)];
+        assert!(
+            coord
+                .on_audio_processes(&zoom_next, t0 + Duration::from_secs(32), 33_000)
+                .is_empty()
+        );
+        let cmds = coord.on_audio_processes(&zoom_next, t0 + Duration::from_secs(37), 38_000);
+        assert_eq!(coord.hud_state(), HudState::MeetingDetected);
+        assert!(cmds.contains(&DesktopCommand::NotifyMeetingDetected {
+            bundle_id: "us.zoom.xos".to_owned(),
+            app_name: "Zoom".to_owned(),
+            active: true,
+        }));
+
+        let perms =
+            MockPermissionBackend::new(MicrophoneTccStatus::Granted, AccessibilityStatus::Trusted);
+        let (rpc_resp, rpc_cmds) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::MeetingDismissPrompt,
+            39_000,
+            &perms,
+        );
+        assert!(matches!(
+            rpc_resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::Meeting(MeetingActionResponse { active: false, .. })
+            }
+        ));
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert!(rpc_cmds.contains(&DesktopCommand::NotifyMeetingDetected {
+            bundle_id: "us.zoom.xos".to_owned(),
+            app_name: "Zoom".to_owned(),
+            active: false,
+        }));
+
+        let zoom_timeout = [zoom_audio_process(5003)];
+        let t_to = t0 + Duration::from_secs(40);
+        assert!(
+            coord
+                .on_audio_processes(&zoom_timeout, t_to, 41_000)
+                .is_empty()
+        );
+        let _ = coord.on_audio_processes(&zoom_timeout, t_to + Duration::from_secs(5), 46_000);
+        assert_eq!(coord.hud_state(), HudState::MeetingDetected);
+
+        let expired_cmds =
+            coord.on_audio_processes(&zoom_timeout, t_to + Duration::from_secs(21), 62_000);
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert!(
+            expired_cmds.contains(&DesktopCommand::NotifyMeetingDetected {
+                bundle_id: "us.zoom.xos".to_owned(),
+                app_name: "Zoom".to_owned(),
+                active: false,
+            })
+        );
+
+        let zoom_accept = [zoom_audio_process(5004)];
+        let t_acc = t_to + Duration::from_secs(25);
+        assert!(
+            coord
+                .on_audio_processes(&zoom_accept, t_acc, 66_000)
+                .is_empty()
+        );
+        let _ = coord.on_audio_processes(&zoom_accept, t_acc + Duration::from_secs(5), 71_000);
+        assert_eq!(coord.hud_state(), HudState::MeetingDetected);
+
+        let accept_cmds =
+            coord.on_hud_action_at(HudAction::Commit, 72_000, t_acc + Duration::from_secs(6));
+        assert_eq!(coord.hud_state(), HudState::MeetingRecording);
+        assert!(coord.daemon_status().meeting.active);
+        assert!(accept_cmds.contains(&DesktopCommand::StartMeeting));
+        assert!(accept_cmds.contains(&DesktopCommand::OpenMeetingSurface));
+        assert!(
+            accept_cmds.contains(&DesktopCommand::NotifyMeetingDetected {
+                bundle_id: "us.zoom.xos".to_owned(),
+                app_name: "Zoom".to_owned(),
+                active: false,
+            })
+        );
+
+        assert!(
+            coord
+                .on_audio_processes(&[], t_acc + Duration::from_secs(10), 76_000)
+                .is_empty()
+        );
+        let stop_cmds = coord.on_audio_processes(&[], t_acc + Duration::from_secs(21), 87_000);
+        assert!(!coord.daemon_status().meeting.active);
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert!(stop_cmds.contains(&DesktopCommand::StopMeeting));
+        Ok(())
+    }
+
+    #[test]
+    fn meeting_detection_auto_record_and_dictation_non_interference() -> AppResult<()> {
+        let mut coord = LiveDesktopCoordinator::new(
+            &UiHostConfig::default(),
+            true,
+            AccessibilityStatus::Trusted,
+        )?;
+        let settings = MeetingDetectionSettings {
+            mode: MeetingAutoDetectMode::AutoRecord,
+            auto_stop: true,
+            start_debounce_secs: 5,
+            stop_grace_secs: 10,
+            dismiss_cooldown_secs: 180,
+            ..MeetingDetectionSettings::default()
+        };
+        let _ = coord.set_meeting_detection_settings(settings);
+
+        let _ = coord.start_dictation(1_000);
+        assert_eq!(coord.hud_state(), HudState::Starting);
+        let t0 = Instant::now();
+        let zoom = [zoom_audio_process(6001)];
+        assert!(coord.on_audio_processes(&zoom, t0, 2_000).is_empty());
+        assert!(
+            coord
+                .on_audio_processes(&zoom, t0 + Duration::from_secs(10), 12_000)
+                .is_empty()
+        );
+        assert!(!coord.daemon_status().meeting.active);
+        assert_eq!(coord.hud_state(), HudState::Starting);
+
+        let active_id = coord.active_dictation_id().unwrap_or(0);
+        let _ = coord.on_worker_event(
+            WorkerEvent::DictationEmpty {
+                session_id: active_id,
+            },
+            13_000,
+        );
+        assert_eq!(coord.hud_state(), HudState::Resting);
+
+        let t1 = t0 + Duration::from_secs(15);
+        assert!(coord.on_audio_processes(&zoom, t1, 16_000).is_empty());
+        let start_cmds = coord.on_audio_processes(&zoom, t1 + Duration::from_secs(5), 21_000);
+        assert!(coord.daemon_status().meeting.active);
+        assert_eq!(coord.hud_state(), HudState::MeetingRecording);
+        assert!(start_cmds.contains(&DesktopCommand::StartMeeting));
+        assert!(start_cmds.contains(&DesktopCommand::OpenMeetingSurface));
+
+        assert!(
+            coord
+                .on_audio_processes(&[], t1 + Duration::from_secs(8), 24_000)
+                .is_empty()
+        );
+        let stop_cmds = coord.on_audio_processes(&[], t1 + Duration::from_secs(19), 35_000);
+        assert!(!coord.daemon_status().meeting.active);
+        assert_eq!(coord.hud_state(), HudState::Resting);
+        assert!(stop_cmds.contains(&DesktopCommand::StopMeeting));
+        Ok(())
+    }
+
+    #[test]
+    fn manual_meeting_and_manual_stop_snooze_do_not_misbehave() -> AppResult<()> {
+        let mut coord = LiveDesktopCoordinator::new(
+            &UiHostConfig::default(),
+            true,
+            AccessibilityStatus::Trusted,
+        )?;
+        let settings = MeetingDetectionSettings {
+            mode: MeetingAutoDetectMode::AutoRecord,
+            auto_stop: true,
+            start_debounce_secs: 5,
+            stop_grace_secs: 10,
+            dismiss_cooldown_secs: 180,
+            ..MeetingDetectionSettings::default()
+        };
+        let _ = coord.set_meeting_detection_settings(settings);
+
+        let _ = coord.start_meeting(1_000);
+        assert!(coord.daemon_status().meeting.active);
+        let t0 = Instant::now();
+        let zoom = [zoom_audio_process(7001)];
+        assert!(coord.on_audio_processes(&zoom, t0, 2_000).is_empty());
+        assert!(
+            coord
+                .on_audio_processes(&zoom, t0 + Duration::from_secs(6), 8_000)
+                .is_empty()
+        );
+        assert!(
+            coord
+                .on_audio_processes(&[], t0 + Duration::from_secs(20), 22_000)
+                .is_empty()
+        );
+        assert!(coord.daemon_status().meeting.active);
+
+        let _ = coord.stop_meeting_at(t0 + Duration::from_secs(21));
+        assert!(!coord.daemon_status().meeting.active);
+
+        let t1 = t0 + Duration::from_secs(25);
+        assert!(coord.on_audio_processes(&zoom, t1, 26_000).is_empty());
+        let start_cmds = coord.on_audio_processes(&zoom, t1 + Duration::from_secs(5), 31_000);
+        assert!(coord.daemon_status().meeting.active);
+        assert!(start_cmds.contains(&DesktopCommand::StartMeeting));
+
+        let _ = coord.stop_meeting_at(t1 + Duration::from_secs(6));
+        assert!(!coord.daemon_status().meeting.active);
+        assert!(
+            coord
+                .on_audio_processes(&zoom, t1 + Duration::from_secs(20), 46_000)
+                .is_empty()
+        );
+        assert!(!coord.daemon_status().meeting.active);
+
+        let zoom_debounced = [zoom_audio_process(7002)];
+        let t2 = t1 + Duration::from_secs(30);
+        assert!(
+            coord
+                .on_audio_processes(&zoom_debounced, t2, 56_000)
+                .is_empty()
+        );
+        let _ = coord.start_dictation(57_000);
+        let active_id = coord.active_dictation_id().unwrap_or(0);
+        let _ = coord.on_worker_event(
+            WorkerEvent::DictationEmpty {
+                session_id: active_id,
+            },
+            58_000,
+        );
+        assert!(
+            coord
+                .on_audio_processes(&zoom_debounced, t2 + Duration::from_secs(10), 66_000)
+                .is_empty()
+        );
+        assert!(!coord.daemon_status().meeting.active);
+        Ok(())
+    }
+
+    #[test]
+    fn live_meeting_tap_disabled_is_mic_only_fallback() -> MeetingResult<()> {
+        let mut tap = LiveMeetingTap::Disabled;
+        let mut buf = [0.0f32; 64];
+        assert_eq!(tap.sample_rate_hz(), TARGET_SAMPLE_RATE_HZ);
+        assert_eq!(tap.drain_chunk(&mut buf)?, None);
+        assert!(!tap.any_tapped_process_running_output()?);
+        assert_eq!(tap.active_output_transport()?, TransportType::Other(0));
+        assert_eq!(tap.dropped_samples(), 0);
+        tap.stop()?;
         Ok(())
     }
 }

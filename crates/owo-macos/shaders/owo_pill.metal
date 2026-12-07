@@ -85,10 +85,11 @@ vertex VertexOut owo_pill_vertex(uint vid [[vertex_id]]) {
 /// as premultiplied RGBA.
 ///
 /// Modes follow `HudState::shader_mode`: 0 Hidden and 8 Resting draw nothing; 9 Starting draws
-/// a converging warmup shimmer; 2 Processing a high-contrast amber traveling wave; 4 Committed
-/// draws a procedural SDF checkmark with a green bloom driven by `pulse`; 5 Error a fast alert
-/// wave; 6 Sleeping a low idle breath; Listening / CommandListening / MeetingRecording draw live
-/// bands plus a ready-to-speak pop driven by `peak` when transitioning from Starting.
+/// a converging warmup shimmer; 10 MeetingDetected draws a calm breathing indicator; 2 Processing
+/// a high-contrast amber traveling wave; 4 Committed draws a procedural SDF checkmark with a green
+/// bloom driven by `pulse`; 5 Error a fast alert wave; 6 Sleeping a low idle breath; Listening /
+/// CommandListening / MeetingRecording draw live bands plus a ready-to-speak pop driven by `peak`
+/// when transitioning from Starting.
 fragment float4 owo_pill_fragment(
     VertexOut in [[stage_in]],
     constant OwoPillUniforms& u [[buffer(0)]]
@@ -159,6 +160,10 @@ fragment float4 owo_pill_fragment(
             float converge = 0.5f + 0.5f * sin(u.time_sec * 4.2f - abs(norm_i) * 3.2f);
             h = mix(0.036f, 0.145f, converge * (0.55f + 0.45f * u.pulse)) * arch;
             bar_energy = converge * 0.65f;
+        } else if (u.mode == 10u) {
+            float calm = 0.5f + 0.5f * sin(u.time_sec * 2.2f - abs(norm_i) * 1.8f);
+            h = mix(0.042f, 0.145f, calm * (0.60f + 0.40f * u.pulse)) * arch;
+            bar_energy = calm * 0.55f;
         } else if (u.mode == 2u) {
             float wave = pow(0.5f + 0.5f * sin(u.time_sec * 6.5f - fi * 0.90f), 1.6f);
             h = mix(0.045f, 0.27f, wave * (0.55f + 0.45f * u.pulse)) * arch;

@@ -166,6 +166,7 @@ impl OwoPillUniforms {
 
         let pulse = match state {
             HudState::Starting => 0.5 + 0.5 * (safe_time * 3.5).sin(),
+            HudState::MeetingDetected => 0.5 + 0.5 * (safe_time * 2.0).sin(),
             HudState::Processing => 0.5 + 0.5 * (safe_time * 4.5).sin(),
             HudState::Committed => 1.0,
             HudState::Error => 0.5 + 0.5 * (safe_time * 7.5).sin(),
@@ -438,6 +439,7 @@ impl SharedHudRenderState {
             7 => HudState::CommandListening,
             8 => HudState::Resting,
             9 => HudState::Starting,
+            10 => HudState::MeetingDetected,
             _ => HudState::Hidden,
         }
     }

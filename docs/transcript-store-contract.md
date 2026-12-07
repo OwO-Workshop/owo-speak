@@ -138,8 +138,9 @@ Every `.owoe` and `index.enc` file uses `owo_core::crypto`'s canonical `owoe-v1`
 - Read/write socket timeout: `2 seconds`.
 - Strict allowlist: zero shell execution or arbitrary file verbs (`deny_unknown_fields` on every
   request schema). Service RPC verbs (`dictation.start`, `dictation.stop`, `meeting.start`,
-  `meeting.stop`, `transcript.copy_last`, `transcript.flag_last`, `permissions.status`,
-  `permissions.request`, `permissions.open_settings`) bridge to the live `owo-ui` process over
+  `meeting.stop`, `meeting.dismiss_prompt`, `transcript.copy_last`, `transcript.flag_last`,
+  `permissions.status`, `permissions.request`, `permissions.open_settings`) bridge to the live
+  `owo-ui` process over
   bounded stdin/stdout JSONL pipes so `owo-ui` keeps zero network/socket symbols and raises macOS
   TCC prompts in-process.
 
