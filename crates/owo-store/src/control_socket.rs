@@ -1800,20 +1800,20 @@ impl ControlSocketHandle {
                 context: "control.sock stdin pipe JSONL",
                 message: err.to_string(),
             })?;
-        match msg {
+        match &msg {
             ControlPipeMessage::StateUpdate {
                 timestamp_unix_ms,
                 state,
-            } => self.update_live_state(state, timestamp_unix_ms),
+            } => self.update_live_state(state.clone(), *timestamp_unix_ms),
             ControlPipeMessage::Event { event } => {
-                if let ControlEvent::StateChanged { ref state, .. } = event {
+                if let ControlEvent::StateChanged { state, .. } = event {
                     self.runtime.replace_live_state(state.clone());
                 }
-                self.publish_event(event);
+                self.publish_event(event.clone());
             }
             ControlPipeMessage::RpcResponse { id, response } => {
                 if let Some(sink) = &self.runtime.rpc_response_sink {
-                    sink(id, response);
+                    sink(*id, response.clone());
                 }
             }
             ControlPipeMessage::LiveSession {
@@ -1821,7 +1821,7 @@ impl ControlSocketHandle {
                 record_id,
                 clear_entries,
             } => {
-                self.set_live_session(mode, record_id, clear_entries);
+                self.set_live_session(*mode, record_id.clone(), *clear_entries);
             }
             ControlPipeMessage::LiveTranscript {
                 timestamp_ms,
@@ -1829,7 +1829,7 @@ impl ControlSocketHandle {
                 text,
                 is_final,
             } => {
-                let _ = self.push_live_transcript(timestamp_ms, speaker, &text, is_final);
+                let _ = self.push_live_transcript(*timestamp_ms, *speaker, text, *is_final);
             }
         }
         Ok(true)
