@@ -462,8 +462,6 @@ pub struct LiveDesktopCoordinator {
     last_transcript_id: Option<String>,
     /// Id of the dictation session in flight; `None` when idle.
     active_dictation_id: Option<u64>,
-    /// Whether the active dictation session should enter Command Mode once `MicrophoneActive` fires.
-    pending_command_mode: bool,
     /// Id handed to the next dictation session; increments on every start.
     next_dictation_id: u64,
     /// Monotonic ns at which the HUD returns to idle after a short tap, or `None` when no hide is pending.
@@ -507,7 +505,6 @@ impl LiveDesktopCoordinator {
             meeting_started_ns: None,
             last_transcript_id: None,
             active_dictation_id: None,
-            pending_command_mode: false,
             next_dictation_id: 1,
             pending_short_tap_hide_deadline_ns: None,
         })
@@ -936,8 +933,10 @@ impl LiveDesktopCoordinator {
             WorkerEvent::MicrophoneActive { session_id } => {
                 if self.active_dictation_id == Some(session_id) {
                     self.daemon_status.permissions.microphone = MicrophoneTccStatus::Granted;
+                    let is_command_mode =
+                        self.daemon_status.dictation == DictationDisplayState::CommandMode;
                     if self.hud_sm.state() == HudState::Starting {
-                        let hud_event = if self.pending_command_mode {
+                        let hud_event = if is_command_mode {
                             HudEvent::StartCommandListening {
                                 timestamp_ns: now_ns,
                             }
@@ -948,13 +947,15 @@ impl LiveDesktopCoordinator {
                         };
                         let _ = self.hud_sm.handle_event(hud_event);
                     }
-                    let delivery = if self.pending_command_mode {
-                        "Command Mode active — speak rewrite instruction…".to_owned()
-                    } else {
-                        "Listening to microphone… pauses format live, release hotkey to paste."
-                            .to_owned()
-                    };
-                    self.feed.set_delivery(delivery);
+                    if self.daemon_status.dictation != DictationDisplayState::Transcribing {
+                        let delivery = if is_command_mode {
+                            "Command Mode active — speak rewrite instruction…".to_owned()
+                        } else {
+                            "Listening to microphone… pauses format live, release hotkey to paste."
+                                .to_owned()
+                        };
+                        self.feed.set_delivery(delivery);
+                    }
                     self.refresh_feed_status();
                     out.push(DesktopCommand::SyncUi);
                 }
@@ -988,7 +989,6 @@ impl LiveDesktopCoordinator {
                     return out;
                 }
                 self.active_dictation_id = None;
-                self.pending_command_mode = false;
                 self.clear_hands_free_hotkey_state();
                 self.feed.remove_entry(&format!("live-{session_id}"));
                 self.daemon_status.dictation = DictationDisplayState::Idle;
@@ -1017,7 +1017,6 @@ impl LiveDesktopCoordinator {
                     return out;
                 }
                 self.active_dictation_id = None;
-                self.pending_command_mode = false;
                 self.clear_hands_free_hotkey_state();
                 self.feed.remove_entry(&format!("live-{session_id}"));
                 self.daemon_status.dictation = DictationDisplayState::Idle;
@@ -1034,7 +1033,6 @@ impl LiveDesktopCoordinator {
                     return out;
                 }
                 self.active_dictation_id = None;
-                self.pending_command_mode = false;
                 self.clear_hands_free_hotkey_state();
                 self.feed.remove_entry(&format!("live-{session_id}"));
                 self.daemon_status.dictation = DictationDisplayState::Idle;
@@ -1048,7 +1046,6 @@ impl LiveDesktopCoordinator {
                     return out;
                 }
                 self.active_dictation_id = None;
-                self.pending_command_mode = false;
                 self.clear_hands_free_hotkey_state();
                 self.feed.remove_entry(&format!("live-{session_id}"));
                 self.daemon_status.dictation = DictationDisplayState::Idle;
@@ -1211,8 +1208,9 @@ impl LiveDesktopCoordinator {
 
     /// Opens a dictation session.
     ///
-    /// If one is already active, `command_mode` upgrades it to Command Mode and nothing else changes.
-    /// Otherwise allocates a session id, moves status, feed and HUD to listening and emits
+    /// If one is already active and not yet transcribing, `command_mode` upgrades it to Command
+    /// Mode and nothing else changes. Otherwise allocates a session id, moves HUD into `Starting`
+    /// warmup (`HudEvent::StartWarmup`) until `WorkerEvent::MicrophoneActive` arrives, and emits
     /// `StartDictation` plus `SyncUi`.
     fn start_dictation_transition(
         &mut self,
@@ -1222,8 +1220,7 @@ impl LiveDesktopCoordinator {
     ) {
         self.pending_short_tap_hide_deadline_ns = None;
         if let Some(session_id) = self.active_dictation_id {
-            if command_mode {
-                self.pending_command_mode = true;
+            if command_mode && self.daemon_status.dictation != DictationDisplayState::Transcribing {
                 self.feed.remove_entry(&format!("live-{session_id}"));
                 self.daemon_status.dictation = DictationDisplayState::CommandMode;
                 self.feed
@@ -1242,7 +1239,6 @@ impl LiveDesktopCoordinator {
         let session_id = self.next_dictation_id;
         self.next_dictation_id = self.next_dictation_id.saturating_add(1);
         self.active_dictation_id = Some(session_id);
-        self.pending_command_mode = command_mode;
         self.daemon_status.dictation = if command_mode {
             DictationDisplayState::CommandMode
         } else {
@@ -1266,7 +1262,9 @@ impl LiveDesktopCoordinator {
         let Some(session_id) = self.active_dictation_id else {
             return;
         };
-        self.pending_command_mode = false;
+        if self.daemon_status.dictation == DictationDisplayState::Transcribing {
+            return;
+        }
         self.daemon_status.dictation = DictationDisplayState::Transcribing;
         self.feed
             .set_delivery("Transcribing locally on Apple Silicon…".to_owned());
@@ -1289,14 +1287,12 @@ impl LiveDesktopCoordinator {
         out: &mut Vec<DesktopCommand>,
     ) {
         let Some(session_id) = self.active_dictation_id.take() else {
-            self.pending_command_mode = false;
             if !defer_hud_hide_for_double_tap {
                 self.pending_short_tap_hide_deadline_ns = None;
                 let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
             }
             return;
         };
-        self.pending_command_mode = false;
         self.feed.remove_entry(&format!("live-{session_id}"));
         self.daemon_status.dictation = DictationDisplayState::Idle;
         self.refresh_feed_status();
@@ -6748,6 +6744,23 @@ mod tests {
             2_100_000_000,
         );
         assert_eq!(coord.hud_state(), HudState::Processing);
+        assert_eq!(
+            coord.feed_model().delivery_line(),
+            "Transcribing locally on Apple Silicon…"
+        );
+
+        let upgrade_while_processing = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: 2_150_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::SECONDARY_FN.union(owo_macos::ModifierFlags::COMMAND),
+        });
+        assert!(upgrade_while_processing.is_empty());
+        assert_eq!(coord.hud_state(), HudState::Processing);
+        assert!(
+            coord
+                .on_hud_action(HudAction::Commit, 2_200_000_000)
+                .is_empty()
+        );
         Ok(())
     }
 

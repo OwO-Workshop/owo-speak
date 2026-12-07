@@ -2048,7 +2048,7 @@ mod tests {
         assert_eq!(t2.current, HudState::Processing);
         assert!(!ctrl.backend().is_paused());
 
-        // CommitSuccess shows brief 150 ms Status Green flash, then collapses to 0 Hz Resting.
+        // CommitSuccess shows 600 ms Status Green flash, then collapses to 0 Hz Resting.
         let t3 = ctrl.handle_event(HudEvent::CommitSuccess {
             timestamp_ns: 3_000_000,
         });

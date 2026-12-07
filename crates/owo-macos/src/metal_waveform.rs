@@ -12,7 +12,7 @@ use std::process::Command;
 use std::ptr;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -77,9 +77,9 @@ pub struct OwoPillUniforms {
     pub time_sec: f32,
     /// Smoothed RMS amplitude in `0.0..=1.0` (`offset 76`).
     pub rms: f32,
-    /// Peak amplitude in `0.0..=1.0` (`offset 80`).
+    /// Peak amplitude / ready-to-speak burst envelope in `0.0..=1.0` (`offset 80`).
     pub peak: f32,
-    /// State pulse / breathing envelope in `0.0..=1.0` (`offset 84`).
+    /// State pulse / breathing envelope / commit draw progress in `0.0..=1.0` (`offset 84`).
     pub pulse: f32,
     /// Numeric [`HudState::shader_mode`] discriminant (`offset 88`).
     pub mode: u32,
@@ -132,7 +132,7 @@ impl OwoPillUniforms {
     /// Colors, bands, RMS, peak and pulse clamp to `0.0..=1.0` (non-finite → `0.0`). Time wraps
     /// at one hour so `sin` keeps its precision, non-finite → `0.0`. A non-finite or non-positive
     /// viewport side becomes `1.0`; a scale below `1.0` or non-finite becomes `1.0`. Pulse is a
-    /// sine per state for Processing/Error/Sleeping, `1.0` for Committed, RMS-driven while
+    /// sine per state for Starting/Processing/Error/Sleeping, `1.0` for Committed, RMS-driven while
     /// listening or recording, and `0.0` when hidden or resting.
     pub fn from_frame_with_colors(
         state: HudState,
@@ -363,6 +363,10 @@ pub struct SharedHudRenderState {
     tint_bits: [AtomicU32; 4],
     /// Secondary ink RGBA, as `f32` bits.
     secondary_bits: [AtomicU32; 4],
+    /// Monotonic counter incremented on every state change (not on same-state recolors).
+    state_generation: AtomicU64,
+    /// Latched when transitioning `Starting -> Listening | CommandListening`, consumed on render.
+    ready_burst_pending: AtomicBool,
 }
 
 impl SharedHudRenderState {
@@ -382,6 +386,8 @@ impl SharedHudRenderState {
             scale_bits: AtomicU32::new(safe_scale.to_bits()),
             tint_bits: std::array::from_fn(|i| AtomicU32::new(tint[i].to_bits())),
             secondary_bits: std::array::from_fn(|i| AtomicU32::new(sec[i].to_bits())),
+            state_generation: AtomicU64::new(0),
+            ready_burst_pending: AtomicBool::new(false),
         }
     }
 
@@ -400,7 +406,15 @@ impl SharedHudRenderState {
         for (slot, val) in self.secondary_bits.iter().zip(sec) {
             slot.store(val.to_bits(), Ordering::Relaxed);
         }
-        self.mode.store(state.shader_mode(), Ordering::Release);
+        let next_mode = state.shader_mode();
+        let prev_mode = self.mode.swap(next_mode, Ordering::AcqRel);
+        if next_mode != prev_mode {
+            let from_starting = prev_mode == HudState::Starting.shader_mode()
+                && matches!(state, HudState::Listening | HudState::CommandListening);
+            self.ready_burst_pending
+                .store(from_starting, Ordering::Release);
+            self.state_generation.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Updates the display scale factor wait-free; a non-finite value or one below `1.0` is
@@ -443,6 +457,16 @@ impl SharedHudRenderState {
     /// Loads the current display scale factor.
     pub fn scale_factor(&self) -> f32 {
         f32::from_bits(self.scale_bits.load(Ordering::Relaxed))
+    }
+
+    /// Loads the monotonic state-transition generation counter.
+    pub fn state_generation(&self) -> u64 {
+        self.state_generation.load(Ordering::Acquire)
+    }
+
+    /// Consumes and returns whether the latest state transition armed the ready-to-speak burst.
+    pub fn take_ready_burst_pending(&self) -> bool {
+        self.ready_burst_pending.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -530,9 +554,9 @@ struct RenderDelegateState {
     last_generation: u64,
     /// Presentation timestamp of the first frame, the zero of the shader clock.
     first_timestamp: Option<f64>,
-    /// Last HUD state rendered, used to detect state-entry transitions.
-    last_hud_state: HudState,
-    /// Presentation timestamp when `last_hud_state` was entered.
+    /// Last `SharedHudRenderState::state_generation` observed by the render callback.
+    last_state_generation: u64,
+    /// Presentation timestamp when the current state generation was first rendered.
     state_entered_ts: Option<f64>,
     /// Whether the current `Listening` / `CommandListening` state was entered from `Starting`.
     entered_from_starting: bool,
@@ -626,12 +650,13 @@ pub(crate) fn apply_state_transition_uniforms(
 /// skips the frame silently.
 fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayLinkUpdate) {
     let hud_state = state.render_state.state();
+    let state_gen = state.render_state.state_generation();
     if !hud_state.is_animating() {
         if state.was_visible {
             state.smoother.reset();
             state.was_visible = false;
         }
-        state.last_hud_state = hud_state;
+        state.last_state_generation = state_gen;
         state.state_entered_ts = None;
         state.entered_from_starting = false;
         return;
@@ -660,11 +685,13 @@ fn render_single_frame(state: &mut RenderDelegateState, update: &CAMetalDisplayL
     let target_ts = update.targetPresentationTimestamp();
     let base_ts = *state.first_timestamp.get_or_insert(target_ts);
     let elapsed_sec = (target_ts - base_ts).max(0.0) as f32;
-    if hud_state != state.last_hud_state {
-        state.entered_from_starting = state.last_hud_state == HudState::Starting
-            && matches!(hud_state, HudState::Listening | HudState::CommandListening);
-        state.last_hud_state = hud_state;
+    if state_gen != state.last_state_generation {
+        state.last_state_generation = state_gen;
         state.state_entered_ts = Some(target_ts);
+        state.entered_from_starting = state.render_state.take_ready_burst_pending();
+        if matches!(hud_state, HudState::Starting) {
+            state.smoother.reset();
+        }
     }
     let state_elapsed_sec = state
         .state_entered_ts
@@ -874,7 +901,7 @@ impl MetalWaveformRenderer {
             was_visible: false,
             last_generation: 0,
             first_timestamp: None,
-            last_hud_state: HudState::Hidden,
+            last_state_generation: 0,
             state_entered_ts: None,
             entered_from_starting: false,
             slot_index: 0,
@@ -1145,6 +1172,37 @@ mod tests {
             COMMIT_ANIMATION_DURATION_SECS,
         );
         assert!((done_u.pulse - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn shared_render_state_tracks_generation_and_ready_burst_across_subframe_transitions() {
+        let rs = SharedHudRenderState::new(2.0);
+        let gen0 = rs.state_generation();
+        assert!(!rs.take_ready_burst_pending());
+
+        rs.set_state(HudState::Starting);
+        let gen1 = rs.state_generation();
+        assert!(gen1 > gen0);
+        assert!(!rs.take_ready_burst_pending());
+
+        rs.set_state(HudState::Listening);
+        let gen2 = rs.state_generation();
+        assert!(gen2 > gen1);
+        assert!(rs.take_ready_burst_pending());
+        assert!(!rs.take_ready_burst_pending());
+
+        rs.set_state_with_theme(HudState::Listening, HudState::Listening.theme());
+        assert_eq!(rs.state_generation(), gen2);
+        assert!(!rs.take_ready_burst_pending());
+
+        rs.set_state(HudState::Resting);
+        let gen3 = rs.state_generation();
+        assert!(gen3 > gen2);
+        assert!(!rs.take_ready_burst_pending());
+
+        rs.set_state(HudState::Listening);
+        assert!(rs.state_generation() > gen3);
+        assert!(!rs.take_ready_burst_pending());
     }
 
     /// A marked slot stays busy until released, other slots stay free, and a slot outside the
