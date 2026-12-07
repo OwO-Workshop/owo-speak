@@ -108,28 +108,25 @@ pub struct SpeakMcpPolicy {
     pub tool_allowlist: Option<Vec<String>>,
     /// Explicit denylist of wire tool names (always wins over allowlist).
     pub tool_denylist: Vec<String>,
-    /// Optional fail-closed diagnostic reason when a policy file failed validation or permissions.
+    /// Optional fail-closed diagnostic reason when a policy file is absent or failed validation
+    /// or permissions.
     pub fail_closed_reason: Option<String>,
 }
 
 impl SpeakMcpPolicy {
     /// Standalone default when `~/.config/owo/mcp-policy.toml` is not present:
-    /// everyday safe tools run directly while all trust-boundary tools enforce `prompt-user`.
+    /// fails closed to [`PolicyTier::Off`] until the user explicitly opts in via
+    /// `~/.config/owo/mcp-policy.toml` (mode `0600`).
     #[must_use]
     pub fn standalone_default() -> Self {
-        Self {
-            mode: PolicyTier::PromptUser,
-            require_touch_id: true,
-            max_window_bytes: MAX_TRANSCRIPT_WINDOW_BYTES,
-            lease_ttl_secs: MAX_LEASE_TTL_SECS,
-            tool_allowlist: None,
-            tool_denylist: Vec::new(),
-            fail_closed_reason: None,
-        }
+        Self::fail_closed(
+            "mcp-policy.toml not found; create ~/.config/owo/mcp-policy.toml (mode 0600) with \
+             [services.speak] mode = \"prompt-user\" or \"read-only\" to opt in",
+        )
     }
 
-    /// Fail-closed `off` policy produced whenever `mcp-policy.toml` is malformed, invalid, or
-    /// exposes group/world permissions.
+    /// Fail-closed `off` policy produced whenever `mcp-policy.toml` is absent, malformed,
+    /// invalid, or exposes group/world permissions.
     #[must_use]
     pub fn fail_closed(reason: impl Into<String>) -> Self {
         Self {
@@ -241,7 +238,8 @@ const fn default_lease_ttl_secs() -> u64 {
 /// Loads and validates `mcp-policy.toml` (mode `0600`, non-symlink, `<= 64 KiB`).
 ///
 /// - When `explicit_path` is `None` and the default `~/.config/owo/mcp-policy.toml` does not
-///   exist yet, returns [`SpeakMcpPolicy::standalone_default`] (`prompt-user`).
+///   exist yet, returns [`SpeakMcpPolicy::standalone_default`] (fail-closed [`PolicyTier::Off`]
+///   with an opt-in diagnostic).
 /// - Any missing explicit file, symlink, group/world permission bit (`mode & 0o077 != 0`),
 ///   parse error, unknown profile, or violated schema invariant immediately fails closed to
 ///   [`PolicyTier::Off`].
@@ -2079,12 +2077,31 @@ mod tests {
         Ok(())
     }
 
+    /// Writes a mode-`0600` `mcp-policy.toml` setting `[services.speak] mode = <mode>` and loads it.
+    fn load_explicit_policy(
+        fx: &McpFixture,
+        mode: &str,
+    ) -> Result<SpeakMcpPolicy, Box<dyn std::error::Error>> {
+        let cfg_dir = fx.root.join("cfg");
+        let policy_path = cfg_dir.join("mcp-policy.toml");
+        fs::write(
+            &policy_path,
+            format!(
+                "schema_version = 1\ndefault_action = \"off\"\n\n[services.speak]\nmode = \"{mode}\"\n"
+            ),
+        )?;
+        fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+        Ok(load_speak_mcp_policy(&cfg_dir, None, None))
+    }
+
     #[test]
     fn mcp_safe_everyday_tools_roundtrip_and_reject_security_fields()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut fx = McpFixture::new("safe")?;
+        let policy = load_explicit_policy(&fx, "prompt-user")?;
+        assert_eq!(policy.mode, PolicyTier::PromptUser);
         let server = McpServer::new(McpServerConfig {
-            policy: SpeakMcpPolicy::standalone_default(),
+            policy,
             approval_token: None,
             theme_paths: None,
         });
@@ -2256,8 +2273,10 @@ mod tests {
         )?;
 
         let active_grant = "grant-9f8e7d6c5b4a3210";
+        let policy = load_explicit_policy(&fx, "prompt-user")?;
+        assert_eq!(policy.mode, PolicyTier::PromptUser);
         let server = McpServer::new(McpServerConfig {
-            policy: SpeakMcpPolicy::standalone_default(),
+            policy,
             approval_token: Some(Zeroizing::new(active_grant.to_owned())),
             theme_paths: None,
         });
@@ -2397,6 +2416,14 @@ tool_denylist = ["owo_speak_doctor"]
         )?;
         assert!(err);
         assert_eq!(ro_denied["status"], "policy_denied");
+        let (err, ro_tb_denied) = call_tool_json(
+            &server,
+            &mut fx.env,
+            "owo_speak_transcripts_list",
+            json!({}),
+        )?;
+        assert!(err);
+        assert_eq!(ro_tb_denied["status"], "policy_denied");
 
         fs::write(
             &policy_path,
@@ -2412,6 +2439,60 @@ expose_raw_audio = true
         fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
         let bad_pol = load_speak_mcp_policy(&fx.root.join("cfg"), Some(&policy_path), None);
         assert_eq!(bad_pol.mode, PolicyTier::Off);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_absent_policy_file_fails_closed_to_off() -> Result<(), Box<dyn std::error::Error>> {
+        let mut fx = McpFixture::new("absent-policy")?;
+        let policy = load_speak_mcp_policy(&fx.root.join("cfg"), None, None);
+
+        assert_eq!(policy.mode, PolicyTier::Off);
+        let reason = policy
+            .fail_closed_reason
+            .as_deref()
+            .ok_or("absent mcp-policy.toml must populate fail_closed_reason")?;
+        assert!(
+            reason.contains("mcp-policy.toml"),
+            "diagnostic should mention mcp-policy.toml, got: {reason}"
+        );
+        assert!(
+            reason.contains("prompt-user") && reason.contains("read-only"),
+            "diagnostic should explain opt-in modes, got: {reason}"
+        );
+
+        let server = McpServer::new(McpServerConfig {
+            policy,
+            approval_token: Some(Zeroizing::new("grant-9f8e7d6c5b4a3210".to_owned())),
+            theme_paths: None,
+        });
+
+        for (tool, args) in [
+            ("owo_speak_status", json!({})),
+            (
+                "owo_speak_config_set",
+                json!({ "resting_pill_enabled": false }),
+            ),
+            (
+                "owo_speak_transcripts_list",
+                json!({ "approval_token": "grant-9f8e7d6c5b4a3210" }),
+            ),
+        ] {
+            let (is_error, body) = call_tool_json(&server, &mut fx.env, tool, args)?;
+            assert!(
+                is_error,
+                "expected isError=true for {tool} when policy absent"
+            );
+            assert_eq!(body["status"], "policy_denied", "tool {tool}");
+            assert_eq!(body["policy_tier"], "off", "tool {tool}");
+            assert!(
+                body["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("mcp-policy.toml"),
+                "tool {tool} denial should surface opt-in diagnostic"
+            );
+        }
         Ok(())
     }
 }
