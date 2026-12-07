@@ -2570,3 +2570,94 @@ fn issue_57_electron_bundles_active_pane_beacon_repo_intelligence_and_shift_retu
     fs::remove_dir_all(&root)?;
     Ok(())
 }
+
+/// Issue #231: `KERN_PROCARGS2` argv parsing stops before `envp`, detects node/bun/python-hosted
+/// coding agents, and window-title matching detects tmux/ssh agents without substring false positives.
+#[test]
+fn coding_agent_detection_argv_and_window_title() {
+    use owo_macos::macos_sys::{
+        match_coding_agent_in_argv, match_coding_agent_in_window_title, parse_procargs2_argv,
+    };
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&3i32.to_ne_bytes());
+    buf.extend_from_slice(b"/opt/homebrew/bin/node\0\0\0");
+    buf.extend_from_slice(b"node\0");
+    buf.extend_from_slice(b"/opt/homebrew/bin/claude\0");
+    buf.extend_from_slice(b"--resume\0");
+    buf.extend_from_slice(b"SECRET_ENV=codex\0");
+
+    let argv = parse_procargs2_argv(&buf);
+    assert_eq!(
+        argv,
+        vec![
+            "node".to_owned(),
+            "/opt/homebrew/bin/claude".to_owned(),
+            "--resume".to_owned(),
+        ]
+    );
+    assert_eq!(match_coding_agent_in_argv(&argv), Some("claude"));
+
+    let mut env_only = Vec::new();
+    env_only.extend_from_slice(&2i32.to_ne_bytes());
+    env_only.extend_from_slice(b"/bin/zsh\0\0");
+    env_only.extend_from_slice(b"-zsh\0");
+    env_only.extend_from_slice(b"-l\0");
+    env_only.extend_from_slice(b"CODING_AGENT=claude\0");
+    let env_argv = parse_procargs2_argv(&env_only);
+    assert_eq!(match_coding_agent_in_argv(&env_argv), None);
+
+    assert_eq!(
+        match_coding_agent_in_argv(&[
+            "node".to_owned(),
+            "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js".to_owned(),
+        ]),
+        Some("claude")
+    );
+    assert_eq!(
+        match_coding_agent_in_argv(&["bun".to_owned(), "/opt/tools/codex.js".to_owned()]),
+        Some("codex")
+    );
+    assert_eq!(
+        match_coding_agent_in_argv(&["python3".to_owned(), "-m".to_owned(), "aider".to_owned(),]),
+        Some("aider")
+    );
+    assert_eq!(
+        match_coding_agent_in_argv(&[
+            "node".to_owned(),
+            "/opt/homebrew/lib/node_modules/@google/gemini-cli/dist/index.js".to_owned(),
+        ]),
+        Some("gemini")
+    );
+    assert_eq!(
+        match_coding_agent_in_argv(&["antigravity-cli".to_owned(), "chat".to_owned()]),
+        Some("antigravity-cli")
+    );
+    assert_eq!(
+        match_coding_agent_in_argv(&["node".to_owned(), "server.js".to_owned()]),
+        None
+    );
+    assert_eq!(
+        match_coding_agent_in_argv(&["cat".to_owned(), "/opt/work/claude/notes.txt".to_owned()]),
+        None
+    );
+
+    assert_eq!(
+        match_coding_agent_in_window_title("✳ Claude Code — owo-speak"),
+        Some("claude")
+    );
+    assert_eq!(
+        match_coding_agent_in_window_title("tmux: codex — owo-speak"),
+        Some("codex")
+    );
+    assert_eq!(
+        match_coding_agent_in_window_title("ssh devbox — gemini"),
+        Some("gemini")
+    );
+    assert_eq!(
+        match_coding_agent_in_window_title("antigravity-cli"),
+        Some("antigravity-cli")
+    );
+    assert_eq!(match_coding_agent_in_window_title("example — zsh"), None);
+    assert_eq!(match_coding_agent_in_window_title("zsh — owo-speak"), None);
+}

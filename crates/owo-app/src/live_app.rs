@@ -3007,9 +3007,10 @@ pub fn build_progressive_config(
     }
 }
 
-/// Returns `true` when hotkey release should reuse progressive tail-only finalization (`> 150`
-/// words); utterances `<= 150` words always run one whole-utterance cleanup pass so live pause
-/// previews cannot fragment final punctuation or casing.
+/// Returns `true` only when hotkey release must fall back to progressive tail finalization
+/// because the stitched raw transcript exceeds [`owo_dictation::pipeline::MAX_RAW_ASR_CHARS`]; all
+/// normal dictations (including `> 150` words) run one whole-utterance Stage 2 cleanup pass on
+/// release so cross-clause numbered lists and paragraphs are preserved.
 #[must_use]
 pub fn should_use_progressive_tail_finalize(
     command_mode: bool,
@@ -3020,7 +3021,7 @@ pub fn should_use_progressive_tail_finalize(
     !command_mode
         && progressive_enabled
         && ingested_clauses > 0
-        && raw_text.split_whitespace().count() > WHOLE_UTTERANCE_WORD_LIMIT
+        && raw_text.chars().count() > owo_dictation::pipeline::MAX_RAW_ASR_CHARS
 }
 
 /// Builds bounded [`HotwordHints`] (`<= MAX_LIVE_HOTWORDS`) combining personal dictionary entries

@@ -17,7 +17,7 @@ use crate::phonetic_rag::{
 };
 use crate::profiles::{
     AppProfile, ProfileSignals, apply_post_rules, apply_style_preset, classify_from_context,
-    resolve_style_preset,
+    is_cli_command, resolve_style_preset,
 };
 use crate::prompt::{
     MAX_RECENT_STYLE_EXAMPLES, OsRandomSource, PromptBundle, RandomSource, SpotlightingConfig,
@@ -340,6 +340,15 @@ impl DictationPipeline {
             SnippetPrePass::InlineSubstituted { text, table } => (text, table),
         };
 
+        let profile = if profile == AppProfile::Terminal
+            && !is_command_mode
+            && !looks_like_shell_command(post_sentinel_asr.as_str())
+        {
+            AppProfile::AgentPrompt
+        } else {
+            profile
+        };
+
         // 1b. Honor `CleanupLevel::Verbatim` and `CleanupLevel::Light` for Dictation Mode
         //     (Command Mode rewrite instructions always route through the cleanup LLM).
         if !is_command_mode {
@@ -574,8 +583,55 @@ impl DictationPipeline {
     }
 }
 
+/// Maximum word count for a `Terminal` utterance to be treated as a short shell command.
+const TERMINAL_SHELL_MAX_WORDS: usize = 12;
+
+/// Returns `true` when `text` looks like a short CLI shell command, flag, path, or env assignment
+/// rather than natural English prose dictated into a terminal.
+fn looks_like_shell_command(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut words = trimmed.split_whitespace();
+    let Some(first) = words.next() else {
+        return true;
+    };
+    if 1 + words.count() > TERMINAL_SHELL_MAX_WORDS {
+        return false;
+    }
+    if first.starts_with('-')
+        || first.starts_with("./")
+        || first.starts_with("../")
+        || first.starts_with('/')
+        || first.starts_with("~/")
+        || first.starts_with('$')
+        || first.starts_with('|')
+        || first.starts_with('>')
+        || first.starts_with('<')
+        || first.starts_with(';')
+        || first.starts_with('`')
+    {
+        return true;
+    }
+    if let Some((lhs, _)) = first.split_once('=')
+        && !lhs.is_empty()
+        && lhs
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return true;
+    }
+    let bare = first.trim_end_matches('.');
+    is_cli_command(bare)
+}
+
 /// Hard filled-pause tokens stripped in [`CleanupLevel::Light`] mode.
-const LIGHT_FILLED_PAUSES: &[&str] = &["um", "uh", "er", "erm", "ah", "hmm", "uhh", "umm"];
+const LIGHT_FILLED_PAUSES: &[&str] = &[
+    "um", "uh", "er", "erm", "ah", "hmm", "uhh", "umm", "mm-hmm", "mhm", "mm", "uh-huh", "uhhuh",
+];
 
 /// Applies [`CleanupLevel::Light`] polish: strips filled pauses and immediate single-word stutters,
 /// and fixes leading capitalization and terminal punctuation for prose profiles while preserving
@@ -598,7 +654,11 @@ fn apply_light_cleanup(raw: &str, profile: AppProfile) -> String {
         let norm = token
             .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
             .to_ascii_lowercase();
-        if LIGHT_FILLED_PAUSES.contains(&norm.as_str()) {
+        let is_metric_mm = norm == "mm"
+            && prev_norm.as_deref().is_some_and(|p| {
+                !p.is_empty() && p.chars().all(|c| c.is_ascii_digit() || c == '.')
+            });
+        if !is_metric_mm && LIGHT_FILLED_PAUSES.contains(&norm.as_str()) {
             continue;
         }
         if !norm.is_empty() && prev_norm.as_deref() == Some(norm.as_str()) {
