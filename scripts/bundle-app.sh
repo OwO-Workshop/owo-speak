@@ -82,10 +82,12 @@ chmod 0755 \
   "$STAGED_XPC/Contents/MacOS/owo-core-xpc"
 
 cp "$ICON_SRC" "$STAGED_APP/Contents/Resources/$ICON_NAME.icns"
+cp "$ROOT_DIR/scripts/uninstall.sh" "$STAGED_APP/Contents/Resources/uninstall.sh"
 chmod 0644 \
   "$STAGED_APP/Contents/Info.plist" \
   "$STAGED_XPC/Contents/Info.plist" \
   "$STAGED_APP/Contents/Resources/$ICON_NAME.icns"
+chmod 0755 "$STAGED_APP/Contents/Resources/uninstall.sh"
 
 echo "==> Signing embedded App-Sandboxed zero-network XPC service ($SIGN_IDENTITY)"
 codesign \
