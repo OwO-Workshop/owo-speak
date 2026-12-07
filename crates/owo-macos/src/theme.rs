@@ -164,6 +164,11 @@ impl UnifiedTheme {
                 self.border,
                 self.surface.with_alpha(0.92),
             ),
+            HudState::Starting => (
+                OwOTokens::STARLIGHT,
+                OwOTokens::STARLIGHT.with_alpha(0.42),
+                blend_tint(self.surface, OwOTokens::STARLIGHT, 0.06, 0.92),
+            ),
             HudState::Listening => {
                 let accent = self.custom_accent_override.unwrap_or(self.listening_accent);
                 (
@@ -192,8 +197,8 @@ impl UnifiedTheme {
             }
             HudState::Committed => (
                 self.committed_accent,
-                self.committed_accent.with_alpha(0.45),
-                blend_tint(self.surface, self.committed_accent, 0.08, 0.92),
+                self.committed_accent.with_alpha(0.55),
+                blend_tint(self.surface, self.committed_accent, 0.10, 0.92),
             ),
             HudState::Error => (
                 self.error_accent,
