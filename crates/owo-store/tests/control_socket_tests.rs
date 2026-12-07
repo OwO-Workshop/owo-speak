@@ -1182,3 +1182,133 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
     handle.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn control_socket_live_snapshot_cursor_polling_and_bounded_ring()
+-> Result<(), Box<dyn std::error::Error>> {
+    use owo_store::{
+        LiveSessionMode, LiveSnapshotResponse, MAX_LIVE_TRANSCRIPT_ENTRIES, format_speaker_label,
+    };
+
+    let root = ShortTestDir::new("live")?;
+    let store_dir = root.path().join("transcripts");
+    let vocab_dir = root.path().join("config/speak");
+    let socket_path = root.path().join("app_support/control.sock");
+    fs::create_dir_all(&vocab_dir)?;
+
+    let store = Arc::new(TranscriptStore::open(
+        &store_dir,
+        InMemoryKeyProvider::new(),
+    )?);
+    let cfg = SpeakConfig::default();
+    let server = ControlSocketServer::bind_if_enabled(
+        &cfg,
+        &socket_path,
+        Arc::clone(&store),
+        vocab_dir,
+        VocabLoadMode::default(),
+    )?
+    .ok_or("expected control socket to bind")?;
+    let handle = server.spawn()?;
+    let sock = handle.socket_path().to_path_buf();
+
+    // Initial idle snapshot via `live.snapshot` and `live_snapshot` alias.
+    let raw = request(&sock, &ControlRequest::LiveSnapshot { after_seq: 0 })?;
+    let idle: ControlResponse<LiveSnapshotResponse> = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        idle,
+        ControlResponse::Ok {
+            ok: true,
+            data: LiveSnapshotResponse {
+                mode: LiveSessionMode::Idle,
+                record_id: None,
+                latest_seq: 0,
+                entries: Vec::new(),
+            },
+        }
+    );
+
+    // Pipe a Meeting session start + multi-speaker turns through `apply_pipe_line`.
+    let start_line = serde_json::to_string(&ControlPipeMessage::LiveSession {
+        mode: LiveSessionMode::Meeting,
+        record_id: Some("mtg-live-1".to_owned()),
+        clear_entries: true,
+    })?;
+    assert!(handle.apply_pipe_line(&start_line)?);
+
+    for (ts, speaker, text, is_final) in [
+        (1000, SpeakerLabel::Me, "Hello team.", true),
+        (2000, SpeakerLabel::Speaker(1), "Hi there.", true),
+        (3000, SpeakerLabel::Speaker(2), "Checking in.", true),
+        (4000, SpeakerLabel::Others, "Sounds good.", true),
+    ] {
+        let line = serde_json::to_string(&ControlPipeMessage::LiveTranscript {
+            timestamp_ms: ts,
+            speaker,
+            text: text.to_owned(),
+            is_final,
+        })?;
+        assert!(handle.apply_pipe_line(&line)?);
+    }
+
+    // Query via `live_snapshot` alias (used by `owo ui speak`) with after_seq = 0.
+    let raw = send_raw(&sock, b"{\"op\":\"live_snapshot\",\"after_seq\":0}\n")?;
+    let ControlResponse::Ok { ok: true, data } =
+        serde_json::from_slice::<ControlResponse<LiveSnapshotResponse>>(&raw)?
+    else {
+        return Err("expected ok live_snapshot response".into());
+    };
+    assert_eq!(data.mode, LiveSessionMode::Meeting);
+    assert_eq!(data.record_id.as_deref(), Some("mtg-live-1"));
+    assert_eq!(data.latest_seq, 4);
+    assert_eq!(data.entries.len(), 4);
+    assert_eq!(
+        data.entries[0].speaker,
+        format_speaker_label(SpeakerLabel::Me)
+    );
+    assert_eq!(data.entries[1].speaker, "Speaker 1");
+    assert_eq!(data.entries[2].speaker, "Speaker 2");
+    assert_eq!(data.entries[3].speaker, "Others");
+
+    // Cursor polling with `live.poll` alias returns only strictly newer entries.
+    let raw = send_raw(&sock, b"{\"op\":\"live.poll\",\"after_seq\":2}\n")?;
+    let ControlResponse::Ok { ok: true, data } =
+        serde_json::from_slice::<ControlResponse<LiveSnapshotResponse>>(&raw)?
+    else {
+        return Err("expected ok live.poll response".into());
+    };
+    assert_eq!(data.entries.len(), 2);
+    assert_eq!(data.entries[0].seq, 3);
+    assert_eq!(data.entries[1].seq, 4);
+
+    // Bounded ring buffer evicts oldest turns beyond MAX_LIVE_TRANSCRIPT_ENTRIES.
+    let overflow_count = MAX_LIVE_TRANSCRIPT_ENTRIES + 15;
+    for idx in 0..overflow_count {
+        let _ = handle.push_live_transcript(
+            5000 + idx as u64,
+            SpeakerLabel::Speaker(1),
+            &format!("turn-{idx}"),
+            true,
+        );
+    }
+    let raw = request(&sock, &ControlRequest::LiveSnapshot { after_seq: 0 })?;
+    let ControlResponse::Ok { ok: true, data } =
+        serde_json::from_slice::<ControlResponse<LiveSnapshotResponse>>(&raw)?
+    else {
+        return Err("expected ok live.snapshot after ring overflow".into());
+    };
+    assert_eq!(data.entries.len(), MAX_LIVE_TRANSCRIPT_ENTRIES);
+    let expected_latest = 4 + overflow_count as u64;
+    assert_eq!(data.latest_seq, expected_latest);
+    assert_eq!(
+        data.entries.first().map(|e| e.seq),
+        Some(expected_latest - MAX_LIVE_TRANSCRIPT_ENTRIES as u64 + 1)
+    );
+    assert_eq!(data.entries.last().map(|e| e.seq), Some(expected_latest));
+
+    // Zero plaintext files written to disk in the transcript store directory.
+    assert_eq!(store.list(0, 10)?.total, 0);
+
+    handle.shutdown()?;
+    Ok(())
+}

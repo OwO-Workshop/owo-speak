@@ -22,14 +22,16 @@ pub use control_socket::{
     ControlLiveState, ControlPipeMessage, ControlPipeRpcRequest, ControlRequest, ControlResponse,
     ControlSocketClient, ControlSocketHandle, ControlSocketServer, DictationActionResponse,
     DictionaryResponse, FeedbackSummaryProvider, FeedbackSummaryResponse, LatestDictationResponse,
-    MAX_CONTROL_REQUEST_BYTES, MAX_CONTROL_RESPONSE_BYTES, MAX_WATCH_EVENT_CLIENTS,
-    MAX_WATCH_EVENT_QUEUE, MeetingActionResponse, PeerCredentials, PermissionOpenSettingsResponse,
+    LiveSessionMode, LiveSnapshotResponse, LiveTranscriptBuffer, LiveTranscriptEntry,
+    MAX_CONTROL_REQUEST_BYTES, MAX_CONTROL_RESPONSE_BYTES, MAX_LIVE_ENTRY_TEXT_BYTES,
+    MAX_LIVE_TRANSCRIPT_ENTRIES, MAX_WATCH_EVENT_CLIENTS, MAX_WATCH_EVENT_QUEUE,
+    MeetingActionResponse, PeerCredentials, PermissionOpenSettingsResponse,
     PermissionRequestAction, PermissionRequestResponse, PermissionsStatusResponse, RpcResponseSink,
     ServicePermissionKind, ServiceRpcHandler, ServiceRpcRequest, ServiceRpcResponse,
     ServiceSettingsPane, SettingsResponse, SnippetsResponse, StatusResponse,
     TranscriptCopyResponse, TranscriptFlagResponse, TranscriptViewResponse, build_feedback_summary,
-    check_peer_audit_token, check_peer_euid, handle_raw_request, handle_raw_request_with_context,
-    verify_peer_credentials,
+    check_peer_audit_token, check_peer_euid, format_speaker_label, handle_raw_request,
+    handle_raw_request_with_context, truncate_live_text, verify_peer_credentials,
 };
 pub use error::{StoreError, StoreResult};
 pub use feedback::{
