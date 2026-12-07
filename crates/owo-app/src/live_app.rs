@@ -119,10 +119,11 @@ const MEETING_DETECT_POLL_INTERVAL_NS: u64 = 2_000_000_000;
 const AUDIO_POLL_SLEEP: Duration = Duration::from_millis(8);
 /// Idle poll interval keeping the `AlwaysWarm` 500 ms `PreRollRing` fresh (`24 ms` ≈ 42 Hz).
 const WARM_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(24);
-/// Maximum post-release capture tail grace window (`250 ms`) preventing hotkey-release word clipping.
-pub const POST_RELEASE_TAIL_GRACE_MS: u64 = 250;
-/// Confirmed post-release VAD silence threshold (`120 ms`) for early tail-grace exit.
-pub const POST_RELEASE_SILENCE_STOP_MS: u64 = 120;
+/// Maximum post-release capture tail grace window (`350 ms`) preventing hotkey-release word clipping.
+pub const POST_RELEASE_TAIL_GRACE_MS: u64 = 350;
+/// Confirmed post-release VAD silence threshold (`200 ms`, `>= VAD_HANGOVER_MS` = `180 ms`) for
+/// early tail-grace exit without cutting off voiceless stop-consonant closures.
+pub const POST_RELEASE_SILENCE_STOP_MS: u64 = 200;
 
 /// Explicit user-copy pasteboard markers (normal clipboard item, visible to Cmd+V and tools).
 const USER_COPY_MARKERS: TransientMarkers = TransientMarkers {
@@ -6511,10 +6512,17 @@ mod tests {
 
     #[test]
     fn clamp_preroll_ms_respects_speak_config_default_and_ring_bounds() {
-        assert_eq!(clamp_preroll_ms(owo_core::DEFAULT_PRE_ROLL_MS), 400);
+        assert_eq!(clamp_preroll_ms(owo_core::DEFAULT_PRE_ROLL_MS), 180);
         assert_eq!(clamp_preroll_ms(0), PRE_ROLL_MIN_MS);
         assert_eq!(clamp_preroll_ms(350), 350);
         assert_eq!(clamp_preroll_ms(2_000), PRE_ROLL_MAX_MS);
+    }
+
+    #[test]
+    fn post_release_tail_grace_constants_exceed_vad_hangover() {
+        assert_eq!(POST_RELEASE_TAIL_GRACE_MS, 350);
+        assert_eq!(POST_RELEASE_SILENCE_STOP_MS, 200);
+        const { assert!(POST_RELEASE_SILENCE_STOP_MS >= owo_asr::VAD_HANGOVER_MS) };
     }
 
     #[test]
@@ -6671,7 +6679,7 @@ mod tests {
     }
 
     #[test]
-    fn post_release_tail_grace_exits_early_after_120ms_confirmed_silence_and_reuses_cached_asr()
+    fn post_release_tail_grace_exits_early_after_200ms_confirmed_silence_and_reuses_cached_asr()
     -> Result<(), Box<dyn std::error::Error>> {
         let tb = HostTimeBase::NANOS_1TO1;
         let (mut tx, rx) = AudioTransferRing::channel(DEFAULT_TRANSFER_RING_CAPACITY);
@@ -6686,7 +6694,7 @@ mod tests {
             received_samples: Arc::clone(&received),
         }));
 
-        // Session 1: speech then immediate silence after release -> must stop early at ~128 ms (< 250 ms).
+        // Session 1: speech then immediate silence after release -> must stop early at ~208 ms (< 350 ms).
         let mut asr1 =
             ProgressiveAsrSession::start(Box::new(shared.clone()), ProgressiveConfig::default())?;
         tx.push_chunk(&synth_48k_tone(7_680, 0.25), 1_000_000);
@@ -6702,14 +6710,14 @@ mod tests {
             || {},
             |_| {
                 sleep_steps += 1;
-                // Push 8 ms of silence per tick (16 ticks = 128 ms >= 120 ms -> early exit).
+                // Push 8 ms of silence per tick (26 ticks = 208 ms >= 200 ms -> early exit).
                 tx.push_chunk(&[0.0_f32; 384], 200_000_000 + sleep_steps * 8_000_000);
                 true
             },
         )?;
         assert!(
-            sleep_steps <= 18,
-            "expected early exit near 120 ms silence (~16 ticks), ran {sleep_steps} ticks"
+            sleep_steps <= 28,
+            "expected early exit near 200 ms silence (~26 ticks), ran {sleep_steps} ticks"
         );
         let t1 = asr1.finalize()?;
         assert_eq!(t1.full_text().expose(), "utterance1");

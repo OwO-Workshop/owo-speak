@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use owo_audio::{VadDecision, rms_safe};
+use owo_core::SensitiveText;
 use zeroize::Zeroizing;
 
 use crate::error::{AsrError, AsrResult};
@@ -23,8 +24,8 @@ use crate::types::{
     zeroize_f32_vec,
 };
 
-/// Default inter-clause VAD silence pause trigger (`500 ms`, avoids splitting brief hesitations).
-pub const DEFAULT_CLAUSE_PAUSE_MS: u64 = 500;
+/// Default inter-clause VAD silence pause trigger (`1_400 ms`, avoids splitting mid-sentence pauses).
+pub const DEFAULT_CLAUSE_PAUSE_MS: u64 = 1_400;
 
 /// Minimum allowed inter-clause VAD silence pause (`250 ms`).
 pub const MIN_CLAUSE_PAUSE_MS: u64 = 250;
@@ -78,7 +79,7 @@ const MAX_IN_FLIGHT_CLAUSES: usize = 32;
 /// Validated configuration for [`ProgressiveAsrSession`].
 #[derive(Debug, Clone)]
 pub struct ProgressiveConfig {
-    /// Inter-clause silence pause threshold (`250..=5_000 ms`, default `500 ms`).
+    /// Inter-clause silence pause threshold (`250..=5_000 ms`, default `1_400 ms`).
     pub pause_threshold_ms: u64,
     /// Maximum continuous speech window (`8_000..=12_000 ms`, default `10_000 ms`).
     pub max_window_ms: u64,
@@ -197,6 +198,8 @@ struct WorkerJob {
     request: AsrRequest,
     /// Acoustic summary the worker's post-ASR filter checks the transcript against.
     acoustic: AcousticSummary,
+    /// Whether this clause begins with audio overlap retained from a forced max-window split.
+    overlap_with_prev: bool,
 }
 
 /// The worker's result for one [`WorkerJob`].
@@ -205,6 +208,8 @@ struct WorkerOutcome {
     seq: u64,
     /// The job's `offset_ms`.
     offset_ms: u64,
+    /// Whether this clause began with audio overlap retained from a forced max-window split.
+    overlap_with_prev: bool,
     /// The filtered transcript, or the backend's error.
     result: AsrResult<AsrTranscript>,
 }
@@ -213,6 +218,8 @@ struct WorkerOutcome {
 struct CompletedClause {
     /// Clause start on the session's audio timeline.
     offset_ms: u64,
+    /// Whether this clause began with audio overlap retained from a forced max-window split.
+    overlap_with_prev: bool,
     /// The filtered clause transcript, with clause-relative timestamps.
     transcript: AsrTranscript,
 }
@@ -256,6 +263,8 @@ pub struct ProgressiveAsrSession {
     clause_start_offset_ms: u64,
     /// Host clock at the open clause's first sample, passed to its [`AsrRequest`].
     clause_start_host_time: u64,
+    /// Whether the open clause starts with overlap frames retained from a forced max-window split.
+    active_starts_with_overlap: bool,
 
     /// Sequence number the next dispatched clause gets.
     next_seq: u64,
@@ -323,6 +332,7 @@ impl ProgressiveAsrSession {
             total_audio_ms: 0,
             clause_start_offset_ms: 0,
             clause_start_host_time: 0,
+            active_starts_with_overlap: false,
             next_seq: 0,
             clauses_dispatched: 0,
             clauses_suppressed: 0,
@@ -755,6 +765,7 @@ impl ProgressiveAsrSession {
         );
         let clause_offset_ms = self.clause_start_offset_ms;
         let clause_host_time = self.clause_start_host_time;
+        let clause_overlap_with_prev = self.active_starts_with_overlap;
 
         let mut dispatch_payload = Zeroizing::new(slice.to_vec());
 
@@ -822,6 +833,7 @@ impl ProgressiveAsrSession {
                 });
             }
             self.active_frames = next_frames;
+            self.active_starts_with_overlap = keep_start_idx <= clamped_idx;
             self.trailing_silence_ms = compute_trailing_silence_ms(&self.active_frames);
             self.in_speech = self.active_frames.iter().any(|f| f.is_speech);
             self.hangover_remaining_ms = if self.in_speech {
@@ -833,6 +845,7 @@ impl ProgressiveAsrSession {
 
         match self.filter.check_pre_asr(&acoustic) {
             PreAsrGateDecision::Suppress(flag) => {
+                self.active_starts_with_overlap = false;
                 self.clauses_suppressed = self.clauses_suppressed.saturating_add(1);
                 if !self.diagnostic_flags.contains(&flag) {
                     self.diagnostic_flags.push(flag);
@@ -866,6 +879,7 @@ impl ProgressiveAsrSession {
             offset_ms: clause_offset_ms,
             request,
             acoustic,
+            overlap_with_prev: clause_overlap_with_prev,
         })
         .map_err(|_| AsrError::WorkerDisconnected)?;
         self.clauses_dispatched = self.clauses_dispatched.saturating_add(1);
@@ -888,6 +902,7 @@ impl ProgressiveAsrSession {
                     outcome.seq,
                     CompletedClause {
                         offset_ms: outcome.offset_ms,
+                        overlap_with_prev: outcome.overlap_with_prev,
                         transcript,
                     },
                 );
@@ -927,9 +942,29 @@ impl ProgressiveAsrSession {
             }
 
             let base_offset = clause.offset_ms;
+            let mut check_overlap = clause.overlap_with_prev;
             for mut seg in clause.transcript.segments.drain(..) {
                 if seg.text.expose().trim().is_empty() {
                     continue;
+                }
+                if check_overlap {
+                    check_overlap = false;
+                    if let Some(prev_seg) = segments.last() {
+                        let k = overlap_word_count(prev_seg.text.expose(), seg.text.expose());
+                        if k > 0 {
+                            let remaining: Vec<&str> =
+                                seg.text.expose().split_whitespace().skip(k).collect();
+                            if remaining.is_empty() {
+                                continue;
+                            }
+                            seg.text = SensitiveText::new(remaining.join(" "));
+                            if seg.words.len() >= k {
+                                seg.words.drain(..k);
+                            } else {
+                                seg.words.clear();
+                            }
+                        }
+                    }
                 }
                 let shifted_start = base_offset.saturating_add(seg.start_ms).max(cursor_ms);
                 let shifted_end = base_offset.saturating_add(seg.end_ms).max(shifted_start);
@@ -967,6 +1002,7 @@ impl ProgressiveAsrSession {
         zeroize_f32_vec(&mut self.active_buffer);
         self.active_frames.clear();
         self.in_speech = false;
+        self.active_starts_with_overlap = false;
         self.hangover_remaining_ms = 0;
         self.trailing_silence_ms = 0;
     }
@@ -1026,6 +1062,7 @@ fn run_worker_loop(
             .send(WorkerOutcome {
                 seq: job.seq,
                 offset_ms: job.offset_ms,
+                overlap_with_prev: job.overlap_with_prev,
                 result,
             })
             .is_err()
@@ -1078,6 +1115,34 @@ fn compute_trailing_silence_ms(frames: &[FrameRecord]) -> u64 {
 fn duration_ms_to_samples(ms: u64) -> usize {
     let samples = (u128::from(ms) * u128::from(ASR_SAMPLE_RATE_HZ)) / 1_000;
     usize::try_from(samples).unwrap_or(MAX_SEGMENT_SAMPLES)
+}
+
+/// Normalizes a word for boundary overlap matching by trimming edge punctuation and lowercasing.
+fn normalize_boundary_word(word: &str) -> String {
+    word.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
+}
+
+/// Returns the largest `1..=3` word suffix/prefix overlap between `prev_text` and `next_text`
+/// using case-insensitive, edge-punctuation-trimmed word comparison, or `0` if none matches.
+fn overlap_word_count(prev_text: &str, next_text: &str) -> usize {
+    let prev_words: Vec<String> = prev_text
+        .split_whitespace()
+        .map(normalize_boundary_word)
+        .collect();
+    let next_words: Vec<String> = next_text
+        .split_whitespace()
+        .map(normalize_boundary_word)
+        .collect();
+    let max_k = 3.min(prev_words.len()).min(next_words.len());
+    for k in (1..=max_k).rev() {
+        let suffix = &prev_words[prev_words.len() - k..];
+        let prefix = &next_words[..k];
+        if suffix == prefix && suffix.iter().all(|w| !w.is_empty()) {
+            return k;
+        }
+    }
+    0
 }
 
 #[cfg(test)]
@@ -1166,7 +1231,7 @@ mod tests {
         let mut host_time = 0_u64;
         for _ in 0..5 {
             push_frames(&mut session, 38, true, &mut host_time)?;
-            push_frames(&mut session, 32, false, &mut host_time)?;
+            push_frames(&mut session, 88, false, &mut host_time)?;
         }
         assert_eq!(session.clauses_dispatched, 5);
 

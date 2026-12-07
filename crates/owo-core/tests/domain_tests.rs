@@ -35,6 +35,15 @@ fn speak_config_defaults_fail_closed() -> Result<(), Box<dyn std::error::Error>>
 }
 
 #[test]
+fn default_preroll_and_vad_pause_match_tuned_targets() {
+    assert_eq!(DEFAULT_PRE_ROLL_MS, 180);
+    assert_eq!(DEFAULT_VAD_PAUSE_MS, 1_400);
+    let config = SpeakConfig::default();
+    assert_eq!(config.runtime.dictation.pre_roll_ms, 180);
+    assert_eq!(config.runtime.dictation.vad_pause_ms, 1_400);
+}
+
+#[test]
 fn speak_config_minimal_toml_yields_fail_closed_defaults() -> Result<(), Box<dyn std::error::Error>>
 {
     let config = SpeakConfig::from_toml_str("schema_version = 1\n")?;

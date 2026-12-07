@@ -347,3 +347,65 @@ fn pre_asr_gate_evaluates_voiced_only_rms_and_tuned_short_utterance_floors() {
         PreAsrGateDecision::Suppress(FilterDiagnosticFlag::SilenceGated)
     );
 }
+
+#[test]
+fn post_asr_filter_gates_parakeet_boundary_backchannel_hallucinations() -> AsrResult<()> {
+    let filter = HallucinationFilter::default();
+    let short_low_speech = AcousticSummary {
+        total_frames: 60,
+        speech_frames: 10,
+        rms: 0.04,
+        voiced_rms: 0.04,
+        peak: 0.1,
+        duration_ms: 960,
+        speech_duration_ms: 160,
+    };
+    let strong_speech = AcousticSummary {
+        total_frames: 125,
+        speech_frames: 100,
+        rms: 0.16,
+        voiced_rms: 0.16,
+        peak: 0.5,
+        duration_ms: 2_000,
+        speech_duration_ms: 1_600,
+    };
+
+    for phrase in ["Mm-hmm.", "Mm hmm", "Mhm.", "Uh-huh.", "Uh huh"] {
+        let low_speech_raw = make_transcript(phrase, 960, 0.72)?;
+        let low_speech_out = filter.filter_transcript(low_speech_raw, &short_low_speech);
+        assert!(
+            low_speech_out.is_empty(),
+            "expected `{phrase}` suppressed under short/low-speech, got `{}`",
+            low_speech_out.full_text().expose()
+        );
+        assert!(
+            low_speech_out
+                .metrics
+                .diagnostic_flags
+                .contains(&FilterDiagnosticFlag::BagOfHallucinationsSuppressed)
+        );
+
+        let low_conf_raw = make_transcript(phrase, 2_000, 0.20)?;
+        let low_conf_out = filter.filter_transcript(low_conf_raw, &strong_speech);
+        assert!(
+            low_conf_out.is_empty(),
+            "expected `{phrase}` suppressed under low confidence, got `{}`",
+            low_conf_out.full_text().expose()
+        );
+        assert!(
+            low_conf_out
+                .metrics
+                .diagnostic_flags
+                .contains(&FilterDiagnosticFlag::BagOfHallucinationsSuppressed)
+        );
+
+        let clear_raw = make_transcript(phrase, 2_000, 0.92)?;
+        let clear_out = filter.filter_transcript(clear_raw, &strong_speech);
+        assert_eq!(
+            clear_out.full_text().expose(),
+            phrase,
+            "expected intentional `{phrase}` preserved under strong speech and high confidence"
+        );
+    }
+    Ok(())
+}

@@ -40,14 +40,16 @@ pub const MAX_APP_IDENTIFIER_CHARS: usize = 256;
 pub const MIN_PRE_ROLL_MS: u32 = 100;
 /// Maximum allowed pre-roll ring buffer duration in milliseconds (2000 ms caps wired RAM budget).
 pub const MAX_PRE_ROLL_MS: u32 = 2_000;
-/// Default pre-roll ring buffer duration in milliseconds (midpoint of the 300-500 ms target window).
-pub const DEFAULT_PRE_ROLL_MS: u32 = 400;
+/// Default pre-roll ring buffer duration in milliseconds (`180 ms` captures soft onset without
+/// pulling preceding ambient breath/clicks into the utterance).
+pub const DEFAULT_PRE_ROLL_MS: u32 = 180;
 /// Minimum allowed VAD inter-clause pause threshold in milliseconds (100 ms avoids mid-word splits).
 pub const MIN_VAD_PAUSE_MS: u32 = 100;
 /// Maximum allowed VAD inter-clause pause threshold in milliseconds (5000 ms bounds flush latency).
 pub const MAX_VAD_PAUSE_MS: u32 = 5_000;
-/// Default VAD inter-clause pause threshold in milliseconds (500 ms avoids mid-sentence splits).
-pub const DEFAULT_VAD_PAUSE_MS: u32 = 500;
+/// Default VAD inter-clause pause threshold in milliseconds (`1_400 ms` avoids mid-sentence splits
+/// during natural thinking pauses).
+pub const DEFAULT_VAD_PAUSE_MS: u32 = 1_400;
 
 /// Maximum number of per-app style override entries permitted in `[style]` (`64`).
 pub const MAX_STYLE_OVERRIDES: usize = 64;
