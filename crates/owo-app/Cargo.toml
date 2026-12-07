@@ -24,19 +24,8 @@ libc.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = [
     "NSApplication",
-    "NSButton",
-    "NSColor",
-    "NSControl",
-    "NSFont",
-    "NSGraphics",
     "NSPasteboard",
     "NSResponder",
-    "NSScrollView",
-    "NSText",
-    "NSTextField",
-    "NSTextView",
-    "NSView",
-    "NSWindow",
     "objc2-core-foundation",
 ] }
 objc2-foundation = { workspace = true, features = ["NSGeometry", "NSRunLoop", "NSTimer", "objc2-core-foundation"] }
@@ -50,7 +39,6 @@ owo-llm = { version = "=0.2.0", path = "../owo-llm" }
 owo-macos = { version = "=0.2.0", path = "../owo-macos" }
 owo-meeting = { version = "=0.2.0", path = "../owo-meeting" }
 owo-store = { version = "=0.2.0", path = "../owo-store" }
-getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

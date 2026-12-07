@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Apple Silicon-native macOS integration for OwO Speak: Fn/Right-Option CGEventTap hotkey state machine, screenshot-free AXUIElement context extractor, transient NSPasteboard + layout-aware Cmd+V text injection, non-activating OwO Pill HUD (NSGlassEffectView + 120 Hz Metal waveform), and NSStatusItem Menu Bar."
+description = "Apple Silicon-native macOS integration for OwO Speak: Fn/Right-Option CGEventTap hotkey state machine, screenshot-free AXUIElement context extractor, transient NSPasteboard + layout-aware Cmd+V text injection, and non-activating OwO Pill HUD (NSGlassEffectView + 120 Hz Metal waveform)."
 
 [lints]
 workspace = true
@@ -29,14 +29,9 @@ objc2-app-kit = { workspace = true, features = [
     "NSGlassEffectView",
     "NSGraphics",
     "NSImage",
-    "NSMenu",
-    "NSMenuItem",
     "NSPanel",
     "NSResponder",
     "NSScreen",
-    "NSStatusBar",
-    "NSStatusBarButton",
-    "NSStatusItem",
     "NSView",
     "NSVisualEffectView",
     "NSWindow",

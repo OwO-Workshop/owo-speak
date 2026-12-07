@@ -1,16 +1,16 @@
-//! Thin non-sandboxed, zero-network macOS GUI host (`owo-ui`) for `OwO Speak.app`.
+//! Thin non-sandboxed, zero-network macOS headless host (`owo-ui`) for `OwO Speak.app`.
 //!
-//! Coordinates `NSStatusItem` Menu Bar, floating `OwO Pill` HUD (`SPEAK-10`), `CGEventTap`
-//! hotkeys & `AXUIElement` context + transient paste (`SPEAK-09`), and zero-copy 256 KiB
-//! `xpc_shmem` dual-channel PCM streaming to the App-Sandboxed `dev.constdecimalserrno.owo-speak.core.xpc`
-//! service. Never links networking libraries or `ControlSocketServer`.
+//! Coordinates the floating `OwO Pill` HUD (`SPEAK-10`), `CGEventTap` hotkeys & `AXUIElement`
+//! context + transient paste (`SPEAK-09`), and zero-copy 256 KiB `xpc_shmem` dual-channel PCM
+//! streaming to the App-Sandboxed `dev.constdecimalserrno.owo-speak.core.xpc` service. Never links
+//! networking libraries or `ControlSocketServer`.
 
 use owo_core::{SpeakConfig, disable_core_dumps};
 use owo_core_xpc::DualChannelShmemRing;
 use owo_macos::{
-    AudioCaptureTccStatus, DictationDisplayState, HotkeyConfig, HotkeyStateMachine, HotkeySummary,
-    HudConfig, HudStateMachine, MenuBarState, MicrophoneTccStatus, TccPermissionsState, TriggerKey,
-    accessibility_status, build_menu_model, check_fn_conflict, status_bar_title,
+    AudioCaptureTccStatus, DaemonStatus, DictationDisplayState, HotkeyConfig, HotkeyStateMachine,
+    HotkeySummary, HudConfig, HudStateMachine, MicrophoneTccStatus, TccPermissionsState,
+    TriggerKey, accessibility_status, check_fn_conflict,
 };
 
 use crate::error::AppResult;
@@ -105,30 +105,26 @@ impl Default for UiHostConfig {
 }
 
 /// Summary produced by `owo-ui --smoke-check` proving startup hardening, 256 KiB `mmap`
-/// `xpc_shmem` allocation, HUD/MenuBar/Hotkey initialization, and zero network usage.
+/// `xpc_shmem` allocation, HUD/Hotkey initialization, and zero network usage.
 #[derive(Debug, Clone)]
 pub struct UiSmokeReport {
     /// Whether `setrlimit(RLIMIT_CORE, 0)` succeeded.
     pub core_dumps_disabled: bool,
     /// Byte size of the allocated `mmap(MAP_SHARED | MAP_ANON)` dual-channel PCM ring.
     pub shmem_ring_bytes: usize,
-    /// Rendered Menu Bar title (`o w o`).
-    pub status_title: String,
-    /// Number of Menu Bar items constructed.
-    pub menu_item_count: usize,
     /// Active `OwO Pill` HUD state label.
     pub hud_initial_state: String,
 }
 
-/// Thin zero-network UI host state machine bundling Menu Bar, HUD, Hotkeys, and the 256 KiB
+/// Thin zero-network UI host state machine bundling HUD, Hotkeys, daemon status, and the 256 KiB
 /// `mmap` `xpc_shmem` dual-channel PCM ring.
 pub struct UiHostController {
     /// Hotkey state machine built from the config's trigger.
     hotkey_sm: HotkeyStateMachine,
     /// `OwO Pill` HUD state machine.
     hud_sm: HudStateMachine,
-    /// Menu Bar state at startup: idle, the trigger, its `Fn` conflict and TCC status.
-    menu_state: MenuBarState,
+    /// Headless daemon status at startup: idle, the trigger, its `Fn` conflict and TCC status.
+    daemon_status: DaemonStatus,
     /// The 256 KiB dual-channel PCM ring; zeroized by `stop_audio_session`.
     shmem_ring: DualChannelShmemRing,
     /// Whether `setrlimit(RLIMIT_CORE, 0)` succeeded at `initialize`.
@@ -143,7 +139,7 @@ impl UiHostController {
         let shmem_ring = DualChannelShmemRing::allocate_default()?;
         let hotkey_sm = HotkeyStateMachine::new(config.hotkey)?;
         let hud_sm = HudStateMachine::new(config.hud)?;
-        let menu_state = MenuBarState {
+        let daemon_status = DaemonStatus {
             dictation: DictationDisplayState::Idle,
             hotkey: HotkeySummary::from_trigger(config.hotkey.trigger, false),
             fn_conflict: check_fn_conflict(config.hotkey.trigger),
@@ -152,13 +148,13 @@ impl UiHostController {
                 microphone: MicrophoneTccStatus::NotDetermined,
                 audio_capture: AudioCaptureTccStatus::UnverifiedUntilCapture,
             },
-            ..MenuBarState::default()
+            ..DaemonStatus::default()
         };
 
         Ok(Self {
             hotkey_sm,
             hud_sm,
-            menu_state,
+            daemon_status,
             shmem_ring,
             core_dumps_disabled,
         })
@@ -167,14 +163,17 @@ impl UiHostController {
     /// Produces a deterministic smoke-check report without blocking on the macOS AppKit runloop.
     #[must_use]
     pub fn smoke_report(&self) -> UiSmokeReport {
-        let items = build_menu_model(&self.menu_state);
         UiSmokeReport {
             core_dumps_disabled: self.core_dumps_disabled,
             shmem_ring_bytes: self.shmem_ring.mapped_len(),
-            status_title: status_bar_title(&self.menu_state),
-            menu_item_count: items.len(),
             hud_initial_state: format!("{:?}", self.hud_sm.state()),
         }
+    }
+
+    /// Returns the startup daemon status snapshot.
+    #[must_use]
+    pub const fn daemon_status(&self) -> &DaemonStatus {
+        &self.daemon_status
     }
 
     /// Returns a reference to the allocated `mmap` dual-channel PCM ring.

@@ -41,7 +41,6 @@ use crate::injection::{
     PasteboardAccessBehavior, PasteboardBackend, PasteboardItemSnapshot, PasteboardSnapshot,
     TransientMarkers,
 };
-use crate::menubar::MicrophoneTccStatus;
 use crate::repo::validate_clean_absolute_path;
 use crate::security::{
     DEFAULT_SURROUNDING_AFTER_CHARS, DEFAULT_SURROUNDING_BEFORE_CHARS, FocusSnapshot, KVK_ANSI_V,
@@ -50,6 +49,7 @@ use crate::security::{
     clamp_surrounding_range, is_direct_ax_allowlisted_bundle, is_remote_handoff_pasteboard_item,
     resolve_char_keycode_with,
 };
+use crate::status::MicrophoneTccStatus;
 
 /// Maximum number of child PIDs inspected when walking a terminal's process subtree.
 const MAX_CHILD_PIDS: usize = 64;

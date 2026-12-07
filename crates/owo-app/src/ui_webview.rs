@@ -10,8 +10,8 @@ use std::fmt::Write as _;
 
 use owo_core::{DictionaryEntry, KeyProvider, SnippetEntry, SpeakConfig};
 use owo_macos::{
-    FnConflictStatus, SHARED_THEME_PRESETS, SystemSettingsPane, ThemePaths, TriggerKey,
-    UnifiedTheme, check_fn_conflict, load_unified_theme,
+    FnConflictStatus, SHARED_THEME_PRESETS, SystemSettingsPane, ThemePaths, UnifiedTheme,
+    check_fn_conflict, load_unified_theme,
 };
 use owo_store::{
     FeedbackStore, FeedbackTelemetry, TranscriptStore, TranscriptSummary, VocabLoadMode,
@@ -24,9 +24,7 @@ use crate::commands::{
     load_speak_config,
 };
 use crate::error::AppResult;
-use crate::settings_ui::settings_url;
-use crate::transcript_feed::trigger_display_label;
-use crate::ui_host::{parse_trigger_key, resolve_trigger_with_override};
+use crate::ui_host::resolve_trigger_with_override;
 
 /// Embedded `.owo-spec/tokens/tokens.css` design tokens.
 pub const EMBEDDED_TOKENS_CSS: &str = include_str!("../../../.owo-spec/tokens/tokens.css");
@@ -62,8 +60,6 @@ pub struct SpeakWebViewSnapshot {
     pub transcript_total: usize,
     /// Whether `control.sock` is currently present on disk.
     pub control_socket_present: bool,
-    /// Per-process `owo-speak://` write-back token; `None` renders settings read-only.
-    pub settings_token: Option<String>,
     /// Live onboarding notice from `OwO Speak.app` (e.g. `Fn` waiting on Accessibility).
     pub notice: Option<String>,
     /// Read-only `AppleFnUsageType` status for the configured trigger (`None` unless it is `Fn`).
@@ -146,7 +142,6 @@ impl SpeakWebViewSnapshot {
             transcripts,
             transcript_total,
             control_socket_present: env.paths.control_socket_path.exists(),
-            settings_token: None,
             notice: None,
             fn_conflict,
         })
@@ -477,47 +472,9 @@ fn render_settings_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
         },
     );
     let _ = writeln!(html, "          </tbody></table>");
-    if let Some(token) = snapshot.settings_token.as_deref() {
-        render_trigger_choices(html, token, &cfg.hotkeys.dictation_shortcut);
-    }
     let _ = writeln!(html, "        </div>");
     let _ = writeln!(html, "      </article>");
     let _ = writeln!(html, "    </section>");
-}
-
-/// Dictation trigger buttons; each is an `owo-speak://` link the running app applies live.
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "fmt::Write for String is infallible"
-)]
-fn render_trigger_choices(html: &mut String, token: &str, current: &str) {
-    let current = parse_trigger_key(current);
-    let _ = writeln!(
-        html,
-        "          <div class=\"owo-row\"><span class=\"owo-label\">Change dictation trigger</span>"
-    );
-    for trigger in [
-        TriggerKey::Fn,
-        TriggerKey::RightOption,
-        TriggerKey::CommandO,
-    ] {
-        let class = if current == Some(trigger) {
-            "owo-btn owo-btn-primary"
-        } else {
-            "owo-btn"
-        };
-        let _ = writeln!(
-            html,
-            "            <a class=\"{class}\" href=\"{}\">{}</a>",
-            escape_html(&settings_url(trigger, token)),
-            trigger_display_label(trigger)
-        );
-    }
-    let _ = writeln!(html, "          </div>");
-    let _ = writeln!(
-        html,
-        "          <p class=\"owo-muted\">Your browser asks to open OwO Speak; the new trigger applies within a second.</p>"
-    );
 }
 
 /// Writes the dictionary and snippets cards; snippet payloads are never rendered.
@@ -1005,7 +962,6 @@ mod tests {
             }],
             transcript_total: 1,
             control_socket_present: false,
-            settings_token: None,
             notice: None,
             fn_conflict: FnConflictStatus::None,
         }
@@ -1029,24 +985,15 @@ mod tests {
     }
 
     #[test]
-    fn trigger_links_and_notice_render_only_when_app_supplies_them() {
+    fn notice_renders_only_when_supplied_and_never_emits_private_scheme() {
         let read_only = render_speak_webview_html(&sample_snapshot());
         assert!(!read_only.contains("owo-speak://"));
         assert!(!read_only.contains("data-owo-notice"));
 
-        let token = "0123456789abcdef0123456789abcdef";
         let mut snapshot = sample_snapshot();
-        snapshot.settings_token = Some(token.to_owned());
         snapshot.notice = Some("Fn needs <Accessibility>".to_owned());
         let html = render_speak_webview_html(&snapshot);
-        for trigger in [
-            TriggerKey::Fn,
-            TriggerKey::RightOption,
-            TriggerKey::CommandO,
-        ] {
-            let href = escape_html(&crate::settings_ui::settings_url(trigger, token));
-            assert!(html.contains(&format!("href=\"{href}\"")), "missing {href}");
-        }
+        assert!(!html.contains("owo-speak://"));
         assert!(html.contains("Fn needs &lt;Accessibility&gt;"));
         assert!(html.contains("data-owo-notice"));
     }

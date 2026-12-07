@@ -14,8 +14,7 @@
 //! - Zero-focus-stealing floating OwO Pill HUD (`NSPanel` subclass, macOS 26
 //!   `NSGlassEffectView` / macOS 15 `NSVisualEffectView` capsule, exact `.owo-spec` tokens,
 //!   120 Hz Metal procedural SDF `o w o` waveform with `0 Hz` idle `CAMetalDisplayLink` pause)
-//! - Native `NSStatusItem` Menu Bar controller (dictation status, Meeting Mode live timer,
-//!   `AppleFnUsageType` conflict banner, quick actions, honest TCC status + System Settings links)
+//! - Headless daemon status, TCC permission snapshots, and System Settings deep links
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
@@ -36,14 +35,14 @@ pub mod hud;
 pub mod injection;
 /// Audited native Apple Silicon macOS FFI adapters (`objc2-*`, Carbon HIToolbox, `libproc`).
 pub mod macos_sys;
-/// Native `NSStatusItem` menu bar state model, elapsed timer, TCC links, and AppKit controller.
-pub mod menubar;
 /// 120 Hz `CAMetalDisplayLink` procedural Metal SDF `o w o` waveform renderer and shader verifier.
 pub mod metal_waveform;
 /// Safe local repository discovery and de-compounded declaration symbol extraction.
 pub mod repo;
 /// Critical-path (`PROG-099`) pure security policy, TOCTOU focus verification, and sanitizers.
 pub mod security;
+/// Headless daemon status, elapsed timer, TCC permission models, and System Settings deep links.
+pub mod status;
 /// Standalone-first Unified OwO Theme Loader (`owo.toml` + `themes.json` + hot-reload).
 pub mod theme;
 
@@ -101,12 +100,6 @@ pub use macos_sys::{
     microphone_authorization_status, query_frontmost_app, request_microphone_access_prompt,
     resolve_active_v_keycode, resolve_active_z_keycode, resolve_terminal_shell_cwd,
 };
-pub use menubar::{
-    AudioCaptureTccStatus, DictationDisplayState, HotkeySummary, MeetingTimerState, MenuBarAction,
-    MenuBarActionCallback, MenuBarItem, MenuBarPaths, MenuBarState, MicrophoneTccStatus,
-    NativeMenuBarController, SystemSettingsPane, TccPermissionsState, build_menu_model,
-    format_elapsed_timer, open_system_settings_pane, status_bar_title,
-};
 pub use metal_waveform::{
     MetalWaveformRenderer, OWO_PILL_FRAGMENT_FN, OWO_PILL_MSL_SOURCE, OWO_PILL_VERTEX_FN,
     OwoPillUniforms, ShaderCompileOutcome, SharedHudRenderState, UNIFORM_RING_SLOTS,
@@ -132,6 +125,11 @@ pub use security::{
     parse_apple_fn_usage_type, resolve_char_keycode_with, sanitize_for_target,
     sanitize_for_terminal, sanitize_for_terminal_multiline, slice_utf16_window,
     verify_focus_unchanged,
+};
+pub use status::{
+    AudioCaptureTccStatus, DaemonStatus, DictationDisplayState, HotkeySummary, MeetingTimerState,
+    MicrophoneTccStatus, SystemSettingsPane, TccPermissionsState, format_elapsed_timer,
+    open_system_settings_pane,
 };
 pub use theme::{
     DEFAULT_THEME_PRESET, EMBEDDED_THEMES_JSON, MAX_THEME_CATALOG_BYTES, MAX_THEME_CONFIG_BYTES,

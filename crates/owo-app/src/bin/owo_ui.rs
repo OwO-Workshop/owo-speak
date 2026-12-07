@@ -1,8 +1,8 @@
-//! `OwO Speak.app/Contents/MacOS/owo-ui` entry point (thin non-sandboxed, zero-network host).
+//! `OwO Speak.app/Contents/MacOS/owo-ui` entry point (thin non-sandboxed, zero-network headless host).
 //!
 //! Disables core dumps immediately at startup (`setrlimit(RLIMIT_CORE, 0)`), initializes the
-//! Menu Bar, OwO Pill HUD, Hotkey state machine, and 256 KiB `mmap` `xpc_shmem` PCM ring,
-//! and communicates exclusively with `dev.constdecimalserrno.owo-speak.core.xpc` over `libxpc`.
+//! OwO Pill HUD, Hotkey state machine, and 256 KiB `mmap` `xpc_shmem` PCM ring, and communicates
+//! exclusively with `dev.constdecimalserrno.owo-speak.core.xpc` over `libxpc`.
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
@@ -49,12 +49,8 @@ fn main() -> ExitCode {
         };
         let report = controller.smoke_report();
         let line = format!(
-            "{{\"binary\":\"owo-ui\",\"core_dumps_disabled\":{},\"shmem_ring_bytes\":{},\"status_title\":\"{}\",\"menu_items\":{},\"hud_state\":\"{}\"}}\n",
-            report.core_dumps_disabled,
-            report.shmem_ring_bytes,
-            report.status_title,
-            report.menu_item_count,
-            report.hud_initial_state
+            "{{\"binary\":\"owo-ui\",\"core_dumps_disabled\":{},\"shmem_ring_bytes\":{},\"hud_state\":\"{}\"}}\n",
+            report.core_dumps_disabled, report.shmem_ring_bytes, report.hud_initial_state
         );
         controller.stop_audio_session();
         return write_stdout(&line, ExitCode::SUCCESS);
