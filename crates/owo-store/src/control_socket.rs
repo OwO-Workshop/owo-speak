@@ -2747,7 +2747,6 @@ mod tests {
         assert_eq!(snap.entries[2].speaker, "Others");
         assert!(!snap.entries[2].is_final);
 
-        // Debug output must redact live transcript text on both entry and pipe message.
         let dbg = format!("{:?}", snap.entries[0]);
         assert!(dbg.contains(REDACTED) && !dbg.contains("two"), "{dbg}");
         let pipe_dbg = format!(
@@ -2765,13 +2764,11 @@ mod tests {
         );
         assert!(MAX_LIVE_ENTRY_TEXT_BYTES * 6 < MAX_CONTROL_REQUEST_BYTES);
 
-        // Cursor polling returns only entries strictly after `after_seq`.
         let delta = buf.snapshot(3);
         assert_eq!(delta.entries.len(), 1);
         assert_eq!(delta.entries[0].seq, 4);
         assert!(buf.snapshot(4).entries.is_empty());
 
-        // Clearing entries for a new session preserves strictly monotonic `seq`.
         buf.set_session(LiveSessionMode::Dictation, None, true);
         assert!(buf.snapshot(0).entries.is_empty());
         let s5 = buf.push(500, SpeakerLabel::Me, &"é".repeat(3000), false);

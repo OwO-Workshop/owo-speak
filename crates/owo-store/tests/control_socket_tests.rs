@@ -1212,7 +1212,6 @@ fn control_socket_live_snapshot_cursor_polling_and_bounded_ring()
     let handle = server.spawn()?;
     let sock = handle.socket_path().to_path_buf();
 
-    // Initial idle snapshot via `live.snapshot` and `live_snapshot` alias.
     let raw = request(&sock, &ControlRequest::LiveSnapshot { after_seq: 0 })?;
     let idle: ControlResponse<LiveSnapshotResponse> = serde_json::from_slice(&raw)?;
     assert_eq!(
@@ -1228,7 +1227,6 @@ fn control_socket_live_snapshot_cursor_polling_and_bounded_ring()
         }
     );
 
-    // Pipe a Meeting session start + multi-speaker turns through `apply_pipe_line`.
     let start_line = serde_json::to_string(&ControlPipeMessage::LiveSession {
         mode: LiveSessionMode::Meeting,
         record_id: Some("mtg-live-1".to_owned()),
@@ -1251,7 +1249,6 @@ fn control_socket_live_snapshot_cursor_polling_and_bounded_ring()
         assert!(handle.apply_pipe_line(&line)?);
     }
 
-    // Query via `live_snapshot` alias (used by `owo ui speak`) with after_seq = 0.
     let raw = send_raw(&sock, b"{\"op\":\"live_snapshot\",\"after_seq\":0}\n")?;
     let ControlResponse::Ok { ok: true, data } =
         serde_json::from_slice::<ControlResponse<LiveSnapshotResponse>>(&raw)?
@@ -1270,7 +1267,6 @@ fn control_socket_live_snapshot_cursor_polling_and_bounded_ring()
     assert_eq!(data.entries[2].speaker, "Speaker 2");
     assert_eq!(data.entries[3].speaker, "Others");
 
-    // Cursor polling with `live.poll` alias returns only strictly newer entries.
     let raw = send_raw(&sock, b"{\"op\":\"live.poll\",\"after_seq\":2}\n")?;
     let ControlResponse::Ok { ok: true, data } =
         serde_json::from_slice::<ControlResponse<LiveSnapshotResponse>>(&raw)?
@@ -1281,7 +1277,6 @@ fn control_socket_live_snapshot_cursor_polling_and_bounded_ring()
     assert_eq!(data.entries[0].seq, 3);
     assert_eq!(data.entries[1].seq, 4);
 
-    // Bounded ring buffer evicts oldest turns beyond MAX_LIVE_TRANSCRIPT_ENTRIES.
     let overflow_count = MAX_LIVE_TRANSCRIPT_ENTRIES + 15;
     for idx in 0..overflow_count {
         let _ = handle.push_live_transcript(
@@ -1306,7 +1301,6 @@ fn control_socket_live_snapshot_cursor_polling_and_bounded_ring()
     );
     assert_eq!(data.entries.last().map(|e| e.seq), Some(expected_latest));
 
-    // Zero plaintext files written to disk in the transcript store directory.
     assert_eq!(store.list(0, 10)?.total, 0);
 
     handle.shutdown()?;
