@@ -419,6 +419,7 @@ impl MeetingConfig {
     }
 }
 
+/// Validates a tap bundle-ID list for emptiness, max count, trimming, length, and allowed chars.
 fn validate_bundle_id_list(
     field: &'static str,
     ids: &[String],

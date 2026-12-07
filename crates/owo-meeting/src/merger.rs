@@ -380,6 +380,7 @@ pub struct ChronologicalMerger {
     last_emitted_host_time_ns: u64,
 }
 
+/// Recently emitted remote (`Others` / `Speaker(n)`) transcript span retained for bleed dedup.
 struct RecentOthersSpan {
     start_ms: u64,
     end_ms: u64,
@@ -448,6 +449,8 @@ impl ChronologicalMerger {
         self.release_up_to(None)
     }
 
+    /// Sorts pending segments chronologically and releases the head-of-line prefix up to `cutoff_ms`
+    /// (or all segments when `cutoff_ms` is `None`), applying bleed deduplication as segments emit.
     fn release_up_to(&mut self, cutoff_ms: Option<u64>) -> MergeOutput {
         self.pending.sort_by(|a, b| {
             a.start_ms
@@ -691,10 +694,7 @@ mod tests {
     #[test]
     fn chronological_merger_orders_interleaved_crosstalk_and_out_of_order_asr_completions()
     -> MeetingResult<()> {
-        let mut clock = MeetingClock::with_origin(
-            HostTimeBase::APPLE_SILICON_24MHZ,
-            24_000_000, // 1.000 s in 24 MHz ticks
-        )?;
+        let mut clock = MeetingClock::with_origin(HostTimeBase::APPLE_SILICON_24MHZ, 24_000_000)?;
 
         let backend = FixtureAsrBackend::new([
             FixtureResponse::Text {
@@ -715,7 +715,6 @@ mod tests {
         ]);
         let queue = SerialAsrQueue::new(backend, None, None);
 
-        // Simulate out-of-order ASR completion: t=2000ms arrives BEFORE t=500ms, followed by t=1000ms.
         let segs_late = queue.transcribe(
             PendingUtterance {
                 speaker: MeetingSpeaker::Me,
@@ -785,12 +784,10 @@ mod tests {
             words: Vec::new(),
         });
 
-        // Watermark at 3_000 ms: `Me` (end 2_500) must NOT overtake `Others` (start 1_000, end 6_000).
         merger.advance_watermark(MeetingSpeaker::Me, 3_000);
         merger.advance_watermark(MeetingSpeaker::Others, 3_000);
         assert!(merger.drain_ready().committed.is_empty());
 
-        // Once both watermarks pass 6_000 ms, both release in exact chronological order.
         merger.advance_watermark(MeetingSpeaker::Me, 6_500);
         merger.advance_watermark(MeetingSpeaker::Others, 6_500);
         let ready = merger.drain_ready();
