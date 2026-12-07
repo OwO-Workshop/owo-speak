@@ -2376,11 +2376,11 @@ impl PersistentWorkerState {
             return false;
         }
         let next_config = load_speak_config_or_default(&paths.config_path);
-        let backend_changed = next_config.dictation.cleanup_provider
-            != self.speak_config.dictation.cleanup_provider
-            || next_config.models.cleanup_model_id != self.speak_config.models.cleanup_model_id
-            || next_config.models.lora_adapter_path != self.speak_config.models.lora_adapter_path
-            || next_config.models.asr_model_id != self.speak_config.models.asr_model_id;
+        let backend_changed = next_config.runtime.dictation.cleanup_provider
+            != self.speak_config.runtime.dictation.cleanup_provider
+            || next_config.cleanup.model != self.speak_config.cleanup.model
+            || next_config.runtime.lora_adapter_path != self.speak_config.runtime.lora_adapter_path
+            || next_config.asr.model != self.speak_config.asr.model;
         self.speak_config = next_config;
         self.dictionary_entries = load_dictionary_entries(paths, &self.key_provider);
         self.vocab_stamp = current_stamp;
@@ -2588,10 +2588,10 @@ fn xpc_unavailable(err: &XpcCoreError) -> String {
 /// Maps `speak_config` onto the XPC `Configure` payload (models, cleanup provider, LoRA path).
 fn backend_config(speak_config: &SpeakConfig) -> BackendConfig {
     BackendConfig {
-        asr_model_id: speak_config.models.asr_model_id.clone(),
-        cleanup_provider: speak_config.dictation.cleanup_provider,
-        cleanup_model_id: speak_config.models.cleanup_model_id.clone(),
-        lora_adapter_path: speak_config.models.lora_adapter_path.clone(),
+        asr_model_id: speak_config.asr.model.as_str().to_owned(),
+        cleanup_provider: speak_config.runtime.dictation.cleanup_provider,
+        cleanup_model_id: speak_config.cleanup.model.as_str().to_owned(),
+        lora_adapter_path: speak_config.runtime.lora_adapter_path.clone(),
     }
 }
 
@@ -2642,7 +2642,7 @@ fn runtime_status(backends: &CoreBackends, speak_config: &SpeakConfig) -> Runtim
     RuntimeBackendStatus {
         asr_flavor: asr_flavor_of(backends),
         lora_adapter: speak_config
-            .models
+            .runtime
             .lora_adapter_path
             .clone()
             .filter(|_| lora_attached),
@@ -3424,13 +3424,14 @@ fn begin_live_dictation(
     command_mode: bool,
 ) -> Result<(ActiveDictationRun, LiveAsrFlavor, Option<String>), DictationStartError> {
     let now_ms = now_unix_ms();
-    let preroll_ms = clamp_preroll_ms(worker_state.speak_config.dictation.pre_roll_ms);
+    let preroll_ms = clamp_preroll_ms(worker_state.speak_config.runtime.dictation.pre_roll_ms);
     let progressive_enabled = worker_state
         .speak_config
+        .runtime
         .dictation
         .progressive_pause_cleanup;
-    let capture_feedback_audio = worker_state.speak_config.feedback.enabled
-        && worker_state.speak_config.feedback.capture_audio;
+    let capture_feedback_audio = worker_state.speak_config.runtime.feedback.enabled
+        && worker_state.speak_config.runtime.feedback.capture_audio;
 
     // Capture must be live before the slow Accessibility extraction so early speech is not clipped.
     let (mut audio, preroll_snapshot) = if let Some(mut warm) = worker_state.warm_audio.take() {
@@ -3563,7 +3564,7 @@ fn begin_live_dictation(
     };
 
     let progressive_cfg = build_progressive_config(
-        worker_state.speak_config.dictation.vad_pause_ms,
+        worker_state.speak_config.runtime.dictation.vad_pause_ms,
         build_hotword_hints_with_repo(&worker_state.dictionary_entries, repo_ref),
     );
     let mut asr_session = match ProgressiveAsrSession::start(Box::new(shared_asr), progressive_cfg)
@@ -3954,6 +3955,7 @@ fn finish_live_dictation(
         terminal_multiline_shift_return: active_profile == AppProfile::AgentPrompt
             && worker_state
                 .speak_config
+                .runtime
                 .dictation
                 .agent_multiline_shift_return,
         ..InjectionConfig::default()
@@ -4209,7 +4211,7 @@ fn finish_live_dictation(
     }
 
     // Feedback persistence and the edit watcher run on a background thread to keep them off the paste path.
-    if worker_state.speak_config.feedback.enabled {
+    if worker_state.speak_config.runtime.feedback.enabled {
         let paste_completed_unix_ms = now_unix_ms();
         let security = FeedbackSecurityContext {
             is_secure_field: run.app_context.is_secure_field,
@@ -4251,7 +4253,7 @@ fn finish_live_dictation(
         feedback_worker.send(FeedbackJob::RecordAndWatch(Box::new(RecordFeedbackJob {
             feedback_dir: paths.feedback_dir(),
             vocab_dir: paths.vocab_dir.clone(),
-            settings: worker_state.speak_config.feedback.clone(),
+            settings: worker_state.speak_config.runtime.feedback.clone(),
             trace,
             security,
             audio_pcm16: run.captured_audio_16k.take(),
@@ -5655,7 +5657,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     let paths = AppPaths::from_default_env()?;
     let speak_cfg = load_speak_config_or_default(&paths.config_path);
     let mut config = config;
-    config.hud.resting_pill_enabled = speak_cfg.hud.resting_pill_enabled;
+    config.hud.resting_pill_enabled = speak_cfg.pill.enabled;
 
     let ArmedTrigger {
         carbon_hotkey,
@@ -5664,7 +5666,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         ax_status,
     } = arm_trigger(config.hotkey.trigger, mtm);
 
-    let flag_hotkey = if should_register_flag_hotkey(speak_cfg.feedback.enabled) {
+    let flag_hotkey = if should_register_flag_hotkey(speak_cfg.runtime.feedback.enabled) {
         match CarbonHotKeyHandle::register_flag_feedback(mtm) {
             Ok(handle) => Some(handle),
             Err(err) => {
@@ -5682,10 +5684,10 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         ax_status,
         carbon_hotkey.is_some(),
     )?;
-    coordinator.set_control_socket_enabled(speak_cfg.mux_control_socket_enabled);
-    coordinator.set_feedback_enabled(speak_cfg.feedback.enabled);
+    coordinator.set_control_socket_enabled(speak_cfg.meetings.control_socket_enabled);
+    coordinator.set_feedback_enabled(speak_cfg.runtime.feedback.enabled);
     let mut control_socket_helper = ControlSocketHelper::new();
-    if speak_cfg.mux_control_socket_enabled {
+    if speak_cfg.meetings.control_socket_enabled {
         control_socket_helper.start();
         control_socket_helper.sync_state(coordinator.control_live_state());
     }

@@ -47,7 +47,7 @@ pub fn resolve_trigger_with_override(
 ) -> TriggerKey {
     env_override
         .and_then(parse_trigger_key)
-        .or_else(|| parse_trigger_key(&speak_cfg.hotkeys.dictation_shortcut))
+        .or_else(|| parse_trigger_key(&speak_cfg.runtime.hotkeys.dictation_shortcut))
         .unwrap_or(TriggerKey::Fn)
 }
 
@@ -77,11 +77,11 @@ impl UiHostConfig {
         Self {
             hotkey: HotkeyConfig {
                 trigger: resolve_trigger_with_override(env_override, speak_cfg),
-                enable_command_mode: speak_cfg.command.enabled,
+                enable_command_mode: speak_cfg.runtime.command.enabled,
                 ..HotkeyConfig::default()
             },
             hud: HudConfig {
-                resting_pill_enabled: speak_cfg.hud.resting_pill_enabled,
+                resting_pill_enabled: speak_cfg.pill.enabled,
                 ..HudConfig::default()
             },
         }

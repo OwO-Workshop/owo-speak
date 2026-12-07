@@ -161,7 +161,7 @@ fn sample_transcript(id: &str, ts: u64, title: &str) -> Result<StoredTranscript,
     )
 }
 
-/// Explicitly opting out (`mux_control_socket_enabled = false`) leaves the socket off:
+/// Explicitly opting out (`meetings.control_socket_enabled = false`) leaves the socket off:
 /// `bind_if_enabled` returns `None` and creates neither the socket nor its parent dir.
 #[test]
 fn control_socket_opt_out_binds_nothing() -> Result<(), Box<dyn std::error::Error>> {
@@ -171,13 +171,9 @@ fn control_socket_opt_out_binds_nothing() -> Result<(), Box<dyn std::error::Erro
         InMemoryKeyProvider::new(),
     )?);
     let socket_path = fixture.path().join("nope/control.sock");
-    let default_cfg = SpeakConfig::default();
-    assert!(default_cfg.mux_control_socket_enabled);
-
-    let cfg = SpeakConfig {
-        mux_control_socket_enabled: false,
-        ..default_cfg
-    };
+    let mut cfg = SpeakConfig::default();
+    assert!(cfg.meetings.control_socket_enabled);
+    cfg.meetings.control_socket_enabled = false;
 
     let bound = ControlSocketServer::bind_if_enabled(
         &cfg,
@@ -254,10 +250,7 @@ fn peer_euid_verification_and_socket_hardening() -> Result<(), Box<dyn std::erro
         fixture.path().join("t"),
         InMemoryKeyProvider::new(),
     )?);
-    let enabled = SpeakConfig {
-        mux_control_socket_enabled: true,
-        ..SpeakConfig::default()
-    };
+    let enabled = SpeakConfig::default();
 
     assert!(matches!(
         ControlSocketServer::bind_if_enabled(
@@ -359,10 +352,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         )?],
     )?;
 
-    let cfg = SpeakConfig {
-        mux_control_socket_enabled: true,
-        ..SpeakConfig::default()
-    };
+    let cfg = SpeakConfig::default();
     let speak_toml_bytes = toml::to_string_pretty(&cfg)?;
     atomic_write_private(
         fixture.path(),
@@ -469,8 +459,9 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
     let settings_resp: ControlResponse<SettingsResponse> = serde_json::from_slice(&raw_settings)?;
     match settings_resp {
         ControlResponse::Ok { ok: true, data } => {
-            assert!(data.config.mux_control_socket_enabled);
-            assert_eq!(data.config.hotkeys.dictation_shortcut, "Fn");
+            assert_eq!(data.config.schema_version, 1);
+            assert!(data.config.meetings.control_socket_enabled);
+            assert!(data.config.cleanup.anti_chatbot_guard);
         }
         other => return Err(format!("unexpected get_settings response: {other:?}").into()),
     }
@@ -710,10 +701,7 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
         3_000,
     )?;
 
-    let cfg = SpeakConfig {
-        mux_control_socket_enabled: true,
-        ..SpeakConfig::default()
-    };
+    let cfg = SpeakConfig::default();
     let server = ControlSocketServer::bind_if_enabled(
         &cfg,
         &sock_path,
@@ -890,7 +878,7 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
         InMemoryKeyProvider::new(),
     )?);
     let cfg = SpeakConfig::default();
-    assert!(cfg.mux_control_socket_enabled);
+    assert!(cfg.meetings.control_socket_enabled);
 
     let unattached_path = fixture.path().join("no-rpc/control.sock");
     let unattached_handle = ControlSocketServer::bind_if_enabled(

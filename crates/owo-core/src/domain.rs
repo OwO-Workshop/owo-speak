@@ -1,6 +1,6 @@
 //! Canonical domain types for OwO Speak (`GLOSSARY.md`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -83,6 +83,46 @@ pub const MIN_FEEDBACK_SAMPLE_DELAY_SECS: u16 = 1;
 pub const MAX_FEEDBACK_SAMPLE_DELAY_SECS: u16 = 60;
 /// Maximum number of user-excluded bundle identifiers permitted in `[feedback]` (`64`).
 pub const MAX_FEEDBACK_EXCLUDED_BUNDLES: usize = 64;
+/// Canonical `speak.toml` configuration schema version (`schemas/v1/speak.schema.json`).
+pub const SPEAK_CONFIG_SCHEMA_VERSION: u32 = 1;
+/// Maximum allowed character count for `audio.input_device` (`256`).
+pub const MAX_INPUT_DEVICE_CHARS: usize = 256;
+/// Maximum allowed character count for `asr.model_cache_dir` and `vault.vault_dir` (`512`).
+pub const MAX_CONFIG_DIR_CHARS: usize = 512;
+/// Maximum allowed `earshot` VAD aggressiveness tier (`0..=3`).
+pub const MAX_VAD_AGGRESSIVENESS: u8 = 3;
+/// Default `earshot` VAD aggressiveness tier (`2`).
+pub const DEFAULT_VAD_AGGRESSIVENESS: u8 = 2;
+/// Default internal resampled PCM rate in Hz (`16000`).
+pub const DEFAULT_SAMPLE_RATE_HZ: u32 = 16_000;
+/// Minimum allowed `cleanup.max_output_ratio` (`1.0`).
+pub const MIN_MAX_OUTPUT_RATIO: f64 = 1.0;
+/// Maximum allowed `cleanup.max_output_ratio` (`2.5`).
+pub const MAX_MAX_OUTPUT_RATIO: f64 = 2.5;
+/// Default `cleanup.max_output_ratio` (`1.4`).
+pub const DEFAULT_MAX_OUTPUT_RATIO: f64 = 1.4;
+/// Default floating pill waveform refresh rate in Hz (`120`).
+pub const DEFAULT_WAVEFORM_FPS: u16 = 120;
+/// Maximum allowed `meetings.audio_retention_days` (`365`).
+pub const MAX_AUDIO_RETENTION_DAYS: u16 = 365;
+/// Maximum number of terms permitted in `public_glossary` (`500`).
+pub const MAX_PUBLIC_GLOSSARY_ITEMS: usize = 500;
+/// Maximum character count per `public_glossary` term (`128`).
+pub const MAX_PUBLIC_GLOSSARY_TERM_CHARS: usize = 128;
+/// Default Core Audio input device selector (`"system-default"`).
+pub const DEFAULT_INPUT_DEVICE: &str = "system-default";
+/// Default BCP-47 language tag for ASR (`"en"`).
+pub const DEFAULT_ASR_LANGUAGE: &str = "en";
+/// Default local model cache directory (`~/Library/Application Support/owo/speak/models`).
+pub const DEFAULT_MODEL_CACHE_DIR: &str = "~/Library/Application Support/owo/speak/models";
+/// Default encrypted vault directory (`~/Library/Application Support/owo/speak/vault`).
+pub const DEFAULT_VAULT_DIR: &str = "~/Library/Application Support/owo/speak/vault";
+/// Canonical encrypted vault envelope format identifier (`"owoe-v1"`).
+pub const VAULT_ENVELOPE_FORMAT: &str = "owoe-v1";
+/// Canonical encrypted vault AEAD cipher identifier (`"aes-256-gcm"`).
+pub const VAULT_CIPHER: &str = "aes-256-gcm";
+/// Canonical macOS Keychain accessibility attribute (`"WhenUnlockedThisDeviceOnly"`).
+pub const VAULT_KEYCHAIN_ACCESSIBILITY: &str = "WhenUnlockedThisDeviceOnly";
 /// Highest ASCII C0 control byte (`0x00..=0x1F`) rejected in paths and identifiers.
 pub(crate) const ASCII_CONTROL_MAX: u8 = 0x1F;
 /// ASCII DEL byte (`0x7F`) rejected in paths and identifiers.
@@ -397,56 +437,368 @@ impl Default for FeedbackSettings {
     }
 }
 
-/// Top-level user configuration loaded from `~/.config/owo/speak.toml`.
+/// Audio capture and VAD configuration (`[audio]` in `schemas/v1/speak.schema.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct SpeakConfig {
-    /// Dictation Mode configuration.
-    pub dictation: DictationSettings,
-    /// Meeting Mode configuration.
-    pub meeting: MeetingSettings,
-    /// Command Mode configuration.
-    pub command: CommandSettings,
-    /// Global hotkey configuration.
-    pub hotkeys: HotkeyBinding,
-    /// Local ASR and cleanup LLM model IDs.
-    pub models: ModelSelection,
-    /// Context-aware style presets and per-application overrides.
-    pub style: StyleSettings,
-    /// Floating OwO Pill HUD preferences.
-    pub hud: HudSettings,
-    /// Opt-in, fail-closed local dogfood feedback vault settings.
-    pub feedback: FeedbackSettings,
-    /// Optional absolute directory override for the encrypted Transcript Store (never `/tmp`).
-    pub transcript_store_dir: Option<PathBuf>,
-    /// Enables the `0600` `getpeereid()`-authenticated `control.sock` Service RPC & query socket
-    /// (default `true` for headless OwO Speak; set `false` to opt out).
-    pub mux_control_socket_enabled: bool,
+pub struct AudioConfig {
+    /// Preferred Core Audio AUHAL input device UID or `"system-default"`.
+    pub input_device: String,
+    /// Internal resampled PCM rate produced via Accelerate `vDSP_desamp` (`16000` or `48000`).
+    pub sample_rate_hz: u32,
+    /// `earshot` VAD sensitivity tier (`0` permissive .. `3` strict).
+    pub vad_aggressiveness: u8,
+    /// Join macOS audio real-time workgroup via `os_workgroup_join`.
+    pub realtime_workgroup: bool,
 }
 
-impl Default for SpeakConfig {
+impl Default for AudioConfig {
     fn default() -> Self {
         Self {
-            dictation: DictationSettings::default(),
-            meeting: MeetingSettings::default(),
-            command: CommandSettings::default(),
-            hotkeys: HotkeyBinding::default(),
-            models: ModelSelection::default(),
-            style: StyleSettings::default(),
-            hud: HudSettings::default(),
-            feedback: FeedbackSettings::default(),
-            transcript_store_dir: None,
-            mux_control_socket_enabled: true,
+            input_device: DEFAULT_INPUT_DEVICE.to_owned(),
+            sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
+            vad_aggressiveness: DEFAULT_VAD_AGGRESSIVENESS,
+            realtime_workgroup: true,
         }
     }
 }
 
-impl SpeakConfig {
-    /// Parses and validates a `SpeakConfig` from raw TOML bytes with a strict size cap.
-    ///
-    /// Fails with [`OwoError::ConfigTooLarge`] if `raw.len() > MAX_CONFIG_BYTES`,
-    /// [`OwoError::ConfigParse`] on invalid UTF-8 or malformed/unknown TOML, or
-    /// [`OwoError::ConfigValidation`] if any field violates range or path invariants.
+/// Primary local on-device ASR model identifier (`[asr].model`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum AsrModel {
+    /// Apple Neural Engine Parakeet TDT 0.6B (`"parakeet-tdt-0.6b-ane"`).
+    #[default]
+    #[serde(rename = "parakeet-tdt-0.6b-ane")]
+    ParakeetTdt06bAne,
+    /// Local MLX Whisper Large v3 Turbo (`"whisper-large-v3-turbo-mlx"`).
+    #[serde(rename = "whisper-large-v3-turbo-mlx")]
+    WhisperLargeV3TurboMlx,
+}
+
+impl AsrModel {
+    /// Returns the canonical schema string for this ASR model.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ParakeetTdt06bAne => "parakeet-tdt-0.6b-ane",
+            Self::WhisperLargeV3TurboMlx => "whisper-large-v3-turbo-mlx",
+        }
+    }
+}
+
+/// Low-latency streaming partial spotter model identifier (`[asr].spotter_model`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SpotterModel {
+    /// Apple Neural Engine Parakeet 110M CTC spotter (`"parakeet-110m-ctc-ane"`).
+    #[default]
+    #[serde(rename = "parakeet-110m-ctc-ane")]
+    Parakeet110mCtcAne,
+    /// Disable streaming spotter (`"none"`).
+    #[serde(rename = "none")]
+    None,
+}
+
+impl SpotterModel {
+    /// Returns the canonical schema string for this spotter model.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Parakeet110mCtcAne => "parakeet-110m-ctc-ane",
+            Self::None => "none",
+        }
+    }
+}
+
+/// CoreML compute fabric preference (`[asr].compute_units`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ComputeUnits {
+    /// Keep acoustic inference on CPU + Apple Neural Engine (`"cpuAndNeuralEngine"`).
+    #[default]
+    #[serde(rename = "cpuAndNeuralEngine")]
+    CpuAndNeuralEngine,
+    /// Run acoustic inference on CPU + Metal GPU (`"cpuAndGPU"`).
+    #[serde(rename = "cpuAndGPU")]
+    CpuAndGpu,
+}
+
+impl ComputeUnits {
+    /// Returns the canonical schema string for this compute fabric preference.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CpuAndNeuralEngine => "cpuAndNeuralEngine",
+            Self::CpuAndGpu => "cpuAndGPU",
+        }
+    }
+}
+
+/// On-device ASR configuration (`[asr]` in `schemas/v1/speak.schema.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AsrConfig {
+    /// Primary local on-device ASR model identifier.
+    pub model: AsrModel,
+    /// Low-latency streaming partial spotter model.
+    pub spotter_model: SpotterModel,
+    /// CoreML compute fabric preference.
+    pub compute_units: ComputeUnits,
+    /// BCP-47 language tag (`^[a-z]{2}(-[A-Z]{2})?$`) or `"auto"`.
+    pub language: String,
+    /// Directory holding local on-device ASR model caches.
+    pub model_cache_dir: String,
+}
+
+impl Default for AsrConfig {
+    fn default() -> Self {
+        Self {
+            model: AsrModel::ParakeetTdt06bAne,
+            spotter_model: SpotterModel::Parakeet110mCtcAne,
+            compute_units: ComputeUnits::CpuAndNeuralEngine,
+            language: DEFAULT_ASR_LANGUAGE.to_owned(),
+            model_cache_dir: DEFAULT_MODEL_CACHE_DIR.to_owned(),
+        }
+    }
+}
+
+/// Local Metal GPU cleanup backend (`[cleanup].backend`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum CleanupBackendKind {
+    /// MVP `llama-cpp-2` backend (`"llama-cpp-2"`).
+    #[default]
+    #[serde(rename = "llama-cpp-2")]
+    LlamaCpp2,
+    /// Pure-Rust custom MSL backend (`"owo-qwen3-metal"`).
+    #[serde(rename = "owo-qwen3-metal")]
+    OwoQwen3Metal,
+}
+
+impl CleanupBackendKind {
+    /// Returns the canonical schema string for this cleanup backend.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LlamaCpp2 => "llama-cpp-2",
+            Self::OwoQwen3Metal => "owo-qwen3-metal",
+        }
+    }
+}
+
+/// Local Qwen3 cleanup model identifier (`[cleanup].model`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum CleanupModel {
+    /// Qwen3 0.6B (`"qwen3-0.6b"`).
+    #[default]
+    #[serde(rename = "qwen3-0.6b")]
+    Qwen3_06b,
+    /// Qwen3 1.7B (`"qwen3-1.7b"`).
+    #[serde(rename = "qwen3-1.7b")]
+    Qwen3_17b,
+}
+
+impl CleanupModel {
+    /// Returns the canonical schema string for this cleanup model.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Qwen3_06b => "qwen3-0.6b",
+            Self::Qwen3_17b => "qwen3-1.7b",
+        }
+    }
+}
+
+/// Local dictation cleanup configuration (`[cleanup]` in `schemas/v1/speak.schema.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CleanupConfig {
+    /// Whether local Metal LLM dictation cleanup is enabled.
+    pub enabled: bool,
+    /// Local cleanup backend implementation.
+    pub backend: CleanupBackendKind,
+    /// Local Qwen3 cleanup model identifier.
+    pub model: CleanupModel,
+    /// Enable Prompt Lookup Decoding for low-latency speculative token acceptance.
+    pub prompt_lookup_decoding: bool,
+    /// Mandatory 7-layer anti-chatbot guard (schema `const: true`).
+    pub anti_chatbot_guard: bool,
+    /// Maximum cleaned-text to raw-ASR length ratio before failing closed (`1.0..=2.5`).
+    pub max_output_ratio: f64,
+}
+
+impl Default for CleanupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            backend: CleanupBackendKind::LlamaCpp2,
+            model: CleanupModel::Qwen3_06b,
+            prompt_lookup_decoding: true,
+            anti_chatbot_guard: true,
+            max_output_ratio: DEFAULT_MAX_OUTPUT_RATIO,
+        }
+    }
+}
+
+/// Floating pill screen placement (`[pill].position`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum PillPosition {
+    /// Centered near the top of the active display (`"top-center"`).
+    #[serde(rename = "top-center")]
+    TopCenter,
+    /// Centered above the Dock (`"bottom-center"`).
+    #[default]
+    #[serde(rename = "bottom-center")]
+    BottomCenter,
+    /// Positioned near the active cursor (`"cursor"`).
+    #[serde(rename = "cursor")]
+    Cursor,
+}
+
+impl PillPosition {
+    /// Returns the canonical schema string for this pill position.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TopCenter => "top-center",
+            Self::BottomCenter => "bottom-center",
+            Self::Cursor => "cursor",
+        }
+    }
+}
+
+/// Dictation trigger mechanism (`[pill].trigger_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum TriggerMode {
+    /// Hold `Fn` (push-to-talk) or double-tap `Fn` (hands-free lock).
+    #[default]
+    #[serde(rename = "fn-hold-or-double-tap")]
+    FnHoldOrDoubleTap,
+    /// OwO Pad unwrapped Talk key (`"pad-talk-key"`).
+    #[serde(rename = "pad-talk-key")]
+    PadTalkKey,
+    /// Custom hotkey binding (`"custom"`).
+    #[serde(rename = "custom")]
+    Custom,
+}
+
+impl TriggerMode {
+    /// Returns the canonical schema string for this trigger mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FnHoldOrDoubleTap => "fn-hold-or-double-tap",
+            Self::PadTalkKey => "pad-talk-key",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+/// Floating OwO Pill overlay configuration (`[pill]` in `schemas/v1/speak.schema.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PillConfig {
+    /// Whether the floating pill overlay is enabled.
+    pub enabled: bool,
+    /// Screen placement for the floating pill.
+    pub position: PillPosition,
+    /// Metal waveform target refresh rate in Hz (`60` or `120`).
+    pub waveform_fps: u16,
+    /// Dictation trigger mode.
+    pub trigger_mode: TriggerMode,
+}
+
+impl Default for PillConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: PillPosition::BottomCenter,
+            waveform_fps: DEFAULT_WAVEFORM_FPS,
+            trigger_mode: TriggerMode::FnHoldOrDoubleTap,
+        }
+    }
+}
+
+/// Dual-stream meeting capture and control socket configuration (`[meetings]` in `schemas/v1/speak.schema.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MeetingsConfig {
+    /// Whether Meeting Mode is enabled.
+    pub enabled: bool,
+    /// Use macOS 15+ Core Audio Process Taps for remote call audio (`Others`).
+    pub capture_others_via_process_tap: bool,
+    /// Opt-in flag to retain encrypted raw meeting audio on disk (fail-closed `false`).
+    pub retain_raw_audio: bool,
+    /// Retention period in days for opted-in raw meeting audio (`0..=365`).
+    pub audio_retention_days: u16,
+    /// Opt-in flag enabling read-only transcript queries from OwO Mux over `control.sock`.
+    pub emit_mux_readonly_feed: bool,
+    /// Enables the `0600` `getpeereid()`-authenticated `control.sock` Service RPC socket
+    /// (default `true` for headless OwO Speak per ADR-0003; set `false` to opt out).
+    pub control_socket_enabled: bool,
+}
+
+impl Default for MeetingsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            capture_others_via_process_tap: true,
+            retain_raw_audio: false,
+            audio_retention_days: 0,
+            emit_mux_readonly_feed: false,
+            control_socket_enabled: true,
+        }
+    }
+}
+
+/// Encrypted AEAD vault coordinates (`[vault]` in `schemas/v1/speak.schema.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VaultConfig {
+    /// Encrypted vault directory holding `dictionary.owoe`, `snippets.owoe`, and `transcripts/`.
+    pub vault_dir: String,
+    /// Mandatory envelope format identifier (`const: "owoe-v1"`).
+    pub envelope_format: String,
+    /// Mandatory AEAD cipher identifier (`const: "aes-256-gcm"`).
+    pub cipher: String,
+    /// Mandatory macOS Keychain accessibility attribute (`const: "WhenUnlockedThisDeviceOnly"`).
+    pub keychain_accessibility: String,
+}
+
+impl Default for VaultConfig {
+    fn default() -> Self {
+        Self {
+            vault_dir: DEFAULT_VAULT_DIR.to_owned(),
+            envelope_format: VAULT_ENVELOPE_FORMAT.to_owned(),
+            cipher: VAULT_CIPHER.to_owned(),
+            keychain_accessibility: VAULT_KEYCHAIN_ACCESSIBILITY.to_owned(),
+        }
+    }
+}
+
+/// Non-schema local runtime overrides stored in sibling `speak.local.toml` (`0600`) when customized.
+///
+/// Kept outside `SpeakConfig`'s serialized TOML/JSON so `~/.config/owo/speak.toml` remains 100%
+/// conformant with `.owo-spec/schemas/v1/speak.schema.json` (`additionalProperties: false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalRuntimeConfig {
+    /// Local Dictation Mode fine-tuning parameters.
+    pub dictation: DictationSettings,
+    /// Command Mode voice-rewrite settings.
+    pub command: CommandSettings,
+    /// Global hotkey bindings.
+    pub hotkeys: HotkeyBinding,
+    /// Context-aware style presets and per-application overrides.
+    pub style: StyleSettings,
+    /// Opt-in, fail-closed local dogfood feedback vault settings.
+    pub feedback: FeedbackSettings,
+    /// Optional path to a local LoRA adapter for Qwen3 cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lora_adapter_path: Option<PathBuf>,
+    /// Optional absolute directory override for the encrypted Transcript Store (never `/tmp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_store_dir: Option<PathBuf>,
+}
+
+impl LocalRuntimeConfig {
+    /// Parses and validates a `LocalRuntimeConfig` from raw TOML bytes with a strict size cap.
     pub fn from_toml_bytes(raw: &[u8]) -> OwoResult<Self> {
         if raw.len() > MAX_CONFIG_BYTES {
             return Err(OwoError::ConfigTooLarge {
@@ -460,10 +812,7 @@ impl SpeakConfig {
         Self::from_toml_str(text)
     }
 
-    /// Parses and validates a `SpeakConfig` from a TOML string with a strict size cap.
-    ///
-    /// Fails with [`OwoError::ConfigTooLarge`], [`OwoError::ConfigParse`], or
-    /// [`OwoError::ConfigValidation`].
+    /// Parses and validates a `LocalRuntimeConfig` from a TOML string with a strict size cap.
     pub fn from_toml_str(raw: &str) -> OwoResult<Self> {
         if raw.len() > MAX_CONFIG_BYTES {
             return Err(OwoError::ConfigTooLarge {
@@ -471,14 +820,14 @@ impl SpeakConfig {
                 max_bytes: MAX_CONFIG_BYTES,
             });
         }
-        let config: Self = toml::from_str(raw).map_err(|err| OwoError::ConfigParse {
+        let cfg: Self = toml::from_str(raw).map_err(|err| OwoError::ConfigParse {
             message: err.to_string(),
         })?;
-        config.validate()?;
-        Ok(config)
+        cfg.validate()?;
+        Ok(cfg)
     }
 
-    /// Validates all numeric ranges, identifier hygiene, and path overrides on this configuration.
+    /// Validates all local runtime bounds, identifiers, and path overrides.
     pub fn validate(&self) -> OwoResult<()> {
         if !(MIN_PRE_ROLL_MS..=MAX_PRE_ROLL_MS).contains(&self.dictation.pre_roll_ms) {
             return Err(OwoError::ConfigValidation {
@@ -489,7 +838,6 @@ impl SpeakConfig {
                 ),
             });
         }
-
         if !(MIN_VAD_PAUSE_MS..=MAX_VAD_PAUSE_MS).contains(&self.dictation.vad_pause_ms) {
             return Err(OwoError::ConfigValidation {
                 field: "dictation.vad_pause_ms",
@@ -519,28 +867,9 @@ impl SpeakConfig {
             false,
         )?;
 
-        validate_config_ident(
-            "models.asr_model_id",
-            &self.models.asr_model_id,
-            MAX_MODEL_ID_CHARS,
-            true,
-        )?;
-        validate_config_ident(
-            "models.spotter_model_id",
-            &self.models.spotter_model_id,
-            MAX_MODEL_ID_CHARS,
-            true,
-        )?;
-        validate_config_ident(
-            "models.cleanup_model_id",
-            &self.models.cleanup_model_id,
-            MAX_MODEL_ID_CHARS,
-            true,
-        )?;
-        if let Some(adapter_path) = &self.models.lora_adapter_path {
+        if let Some(adapter_path) = &self.lora_adapter_path {
             validate_config_path_override("models.lora_adapter_path", adapter_path, false)?;
         }
-
         if let Some(dir) = &self.transcript_store_dir {
             validate_config_path_override("transcript_store_dir", dir, true)?;
         }
@@ -564,7 +893,6 @@ impl SpeakConfig {
         }
 
         self.validate_feedback()?;
-
         Ok(())
     }
 
@@ -653,6 +981,304 @@ impl SpeakConfig {
                 true,
             )?;
         }
+        Ok(())
+    }
+}
+
+/// Top-level user configuration loaded from `~/.config/owo/speak.toml`, aligned 1:1 with
+/// `.owo-spec/schemas/v1/speak.schema.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeakConfig {
+    /// Configuration schema version (`const: 1`, required).
+    pub schema_version: u32,
+    /// Audio capture and VAD settings (`[audio]`).
+    #[serde(default)]
+    pub audio: AudioConfig,
+    /// On-device ASR model and compute settings (`[asr]`).
+    #[serde(default)]
+    pub asr: AsrConfig,
+    /// Local Metal LLM dictation cleanup settings (`[cleanup]`).
+    #[serde(default)]
+    pub cleanup: CleanupConfig,
+    /// Floating OwO Pill overlay settings (`[pill]`).
+    #[serde(default)]
+    pub pill: PillConfig,
+    /// Dual-stream meeting capture and control socket settings (`[meetings]`).
+    #[serde(default)]
+    pub meetings: MeetingsConfig,
+    /// Encrypted `.owoe` vault coordinates (`[vault]`).
+    #[serde(default)]
+    pub vault: VaultConfig,
+    /// Optional non-secret public technical terms (max 500 unique strings, `<= 128` chars each).
+    #[serde(default)]
+    pub public_glossary: Vec<String>,
+    /// Local-only runtime overrides persisted in sibling `speak.local.toml` when non-default.
+    #[serde(skip)]
+    pub runtime: LocalRuntimeConfig,
+}
+
+impl Default for SpeakConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: SPEAK_CONFIG_SCHEMA_VERSION,
+            audio: AudioConfig::default(),
+            asr: AsrConfig::default(),
+            cleanup: CleanupConfig::default(),
+            pill: PillConfig::default(),
+            meetings: MeetingsConfig::default(),
+            vault: VaultConfig::default(),
+            public_glossary: Vec::new(),
+            runtime: LocalRuntimeConfig::default(),
+        }
+    }
+}
+
+/// Legacy pre-v1 `speak.toml` layout supported by [`SpeakConfig::migrate_legacy_toml`].
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LegacySpeakConfig {
+    dictation: DictationSettings,
+    meeting: MeetingSettings,
+    command: CommandSettings,
+    hotkeys: HotkeyBinding,
+    models: ModelSelection,
+    style: StyleSettings,
+    hud: HudSettings,
+    feedback: FeedbackSettings,
+    transcript_store_dir: Option<PathBuf>,
+    mux_control_socket_enabled: bool,
+}
+
+impl Default for LegacySpeakConfig {
+    fn default() -> Self {
+        Self {
+            dictation: DictationSettings::default(),
+            meeting: MeetingSettings::default(),
+            command: CommandSettings::default(),
+            hotkeys: HotkeyBinding::default(),
+            models: ModelSelection::default(),
+            style: StyleSettings::default(),
+            hud: HudSettings::default(),
+            feedback: FeedbackSettings::default(),
+            transcript_store_dir: None,
+            mux_control_socket_enabled: true,
+        }
+    }
+}
+
+impl SpeakConfig {
+    /// Parses and validates a canonical `SpeakConfig` from raw TOML bytes with a strict size cap.
+    ///
+    /// Fails with [`OwoError::ConfigTooLarge`] if `raw.len() > MAX_CONFIG_BYTES`,
+    /// [`OwoError::ConfigParse`] on invalid UTF-8 or malformed/unknown TOML (including missing
+    /// `schema_version`), or [`OwoError::ConfigValidation`] if any schema constraint is violated.
+    pub fn from_toml_bytes(raw: &[u8]) -> OwoResult<Self> {
+        if raw.len() > MAX_CONFIG_BYTES {
+            return Err(OwoError::ConfigTooLarge {
+                actual_bytes: raw.len(),
+                max_bytes: MAX_CONFIG_BYTES,
+            });
+        }
+        let text = std::str::from_utf8(raw).map_err(|err| OwoError::ConfigParse {
+            message: format!("invalid UTF-8: {err}"),
+        })?;
+        Self::from_toml_str(text)
+    }
+
+    /// Parses and validates a canonical `SpeakConfig` from a TOML string with a strict size cap.
+    pub fn from_toml_str(raw: &str) -> OwoResult<Self> {
+        if raw.len() > MAX_CONFIG_BYTES {
+            return Err(OwoError::ConfigTooLarge {
+                actual_bytes: raw.len(),
+                max_bytes: MAX_CONFIG_BYTES,
+            });
+        }
+        let config: Self = toml::from_str(raw).map_err(|err| OwoError::ConfigParse {
+            message: err.to_string(),
+        })?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Migrates a legacy pre-v1 `speak.toml` into a validated canonical [`SpeakConfig`].
+    pub fn migrate_legacy_toml(raw: &str) -> OwoResult<Self> {
+        if raw.len() > MAX_CONFIG_BYTES {
+            return Err(OwoError::ConfigTooLarge {
+                actual_bytes: raw.len(),
+                max_bytes: MAX_CONFIG_BYTES,
+            });
+        }
+        let legacy: LegacySpeakConfig =
+            toml::from_str(raw).map_err(|err| OwoError::ConfigParse {
+                message: err.to_string(),
+            })?;
+        let mut cfg = Self::default();
+        cfg.meetings.enabled = legacy.meeting.enabled;
+        cfg.meetings.capture_others_via_process_tap = legacy.meeting.capture_system_audio;
+        cfg.meetings.retain_raw_audio = legacy.meeting.retain_raw_audio;
+        cfg.meetings.control_socket_enabled = legacy.mux_control_socket_enabled;
+        cfg.cleanup.enabled = legacy.dictation.enable_llm_cleanup;
+        cfg.cleanup.model = match legacy.models.cleanup_model_id.as_str() {
+            "qwen3-1.7b" => CleanupModel::Qwen3_17b,
+            _ => CleanupModel::Qwen3_06b,
+        };
+        cfg.asr.model = match legacy.models.asr_model_id.as_str() {
+            "whisper-large-v3-turbo-mlx" => AsrModel::WhisperLargeV3TurboMlx,
+            _ => AsrModel::ParakeetTdt06bAne,
+        };
+        cfg.asr.spotter_model = match legacy.models.spotter_model_id.as_str() {
+            "none" => SpotterModel::None,
+            _ => SpotterModel::Parakeet110mCtcAne,
+        };
+        cfg.pill.enabled = legacy.hud.resting_pill_enabled;
+        cfg.runtime = LocalRuntimeConfig {
+            dictation: legacy.dictation,
+            command: legacy.command,
+            hotkeys: legacy.hotkeys,
+            style: legacy.style,
+            feedback: legacy.feedback,
+            lora_adapter_path: legacy.models.lora_adapter_path,
+            transcript_store_dir: legacy.transcript_store_dir,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates all canonical `.owo-spec/schemas/v1/speak.schema.json` constraints and local
+    /// runtime bounds on this configuration.
+    pub fn validate(&self) -> OwoResult<()> {
+        if self.schema_version != SPEAK_CONFIG_SCHEMA_VERSION {
+            return Err(OwoError::ConfigValidation {
+                field: "schema_version",
+                reason: format!(
+                    "expected schema_version = {SPEAK_CONFIG_SCHEMA_VERSION}, got {}",
+                    self.schema_version
+                ),
+            });
+        }
+
+        validate_config_ident(
+            "audio.input_device",
+            &self.audio.input_device,
+            MAX_INPUT_DEVICE_CHARS,
+            false,
+        )?;
+        if !matches!(self.audio.sample_rate_hz, 16_000 | 48_000) {
+            return Err(OwoError::ConfigValidation {
+                field: "audio.sample_rate_hz",
+                reason: format!("value {} must be 16000 or 48000", self.audio.sample_rate_hz),
+            });
+        }
+        if self.audio.vad_aggressiveness > MAX_VAD_AGGRESSIVENESS {
+            return Err(OwoError::ConfigValidation {
+                field: "audio.vad_aggressiveness",
+                reason: format!(
+                    "value {} must be in 0..={MAX_VAD_AGGRESSIVENESS}",
+                    self.audio.vad_aggressiveness
+                ),
+            });
+        }
+
+        if !is_valid_language_tag(&self.asr.language) {
+            return Err(OwoError::ConfigValidation {
+                field: "asr.language",
+                reason: format!(
+                    "language `{}` must match ^[a-z]{{2}}(-[A-Z]{{2}})?$|^auto$",
+                    self.asr.language
+                ),
+            });
+        }
+        validate_config_dir_string("asr.model_cache_dir", &self.asr.model_cache_dir)?;
+
+        if !self.cleanup.anti_chatbot_guard {
+            return Err(OwoError::ConfigValidation {
+                field: "cleanup.anti_chatbot_guard",
+                reason: "anti_chatbot_guard is mandatory and must be true".to_owned(),
+            });
+        }
+        if !self.cleanup.max_output_ratio.is_finite()
+            || !(MIN_MAX_OUTPUT_RATIO..=MAX_MAX_OUTPUT_RATIO)
+                .contains(&self.cleanup.max_output_ratio)
+        {
+            return Err(OwoError::ConfigValidation {
+                field: "cleanup.max_output_ratio",
+                reason: format!(
+                    "value {} must be finite and in {MIN_MAX_OUTPUT_RATIO}..={MAX_MAX_OUTPUT_RATIO}",
+                    self.cleanup.max_output_ratio
+                ),
+            });
+        }
+
+        if !matches!(self.pill.waveform_fps, 60 | 120) {
+            return Err(OwoError::ConfigValidation {
+                field: "pill.waveform_fps",
+                reason: format!("value {} must be 60 or 120", self.pill.waveform_fps),
+            });
+        }
+
+        if self.meetings.audio_retention_days > MAX_AUDIO_RETENTION_DAYS {
+            return Err(OwoError::ConfigValidation {
+                field: "meetings.audio_retention_days",
+                reason: format!(
+                    "value {} must be in 0..={MAX_AUDIO_RETENTION_DAYS}",
+                    self.meetings.audio_retention_days
+                ),
+            });
+        }
+
+        validate_config_dir_string("vault.vault_dir", &self.vault.vault_dir)?;
+        if self.vault.envelope_format != VAULT_ENVELOPE_FORMAT {
+            return Err(OwoError::ConfigValidation {
+                field: "vault.envelope_format",
+                reason: format!(
+                    "expected `{VAULT_ENVELOPE_FORMAT}`, got `{}`",
+                    self.vault.envelope_format
+                ),
+            });
+        }
+        if self.vault.cipher != VAULT_CIPHER {
+            return Err(OwoError::ConfigValidation {
+                field: "vault.cipher",
+                reason: format!("expected `{VAULT_CIPHER}`, got `{}`", self.vault.cipher),
+            });
+        }
+        if self.vault.keychain_accessibility != VAULT_KEYCHAIN_ACCESSIBILITY {
+            return Err(OwoError::ConfigValidation {
+                field: "vault.keychain_accessibility",
+                reason: format!(
+                    "expected `{VAULT_KEYCHAIN_ACCESSIBILITY}`, got `{}`",
+                    self.vault.keychain_accessibility
+                ),
+            });
+        }
+
+        if self.public_glossary.len() > MAX_PUBLIC_GLOSSARY_ITEMS {
+            return Err(OwoError::ConfigValidation {
+                field: "public_glossary",
+                reason: format!(
+                    "glossary count {} exceeds maximum {MAX_PUBLIC_GLOSSARY_ITEMS}",
+                    self.public_glossary.len()
+                ),
+            });
+        }
+        let mut seen = HashSet::with_capacity(self.public_glossary.len());
+        for term in &self.public_glossary {
+            validate_config_ident(
+                "public_glossary",
+                term,
+                MAX_PUBLIC_GLOSSARY_TERM_CHARS,
+                false,
+            )?;
+            if !seen.insert(term.as_str()) {
+                return Err(OwoError::ConfigValidation {
+                    field: "public_glossary",
+                    reason: format!("duplicate public_glossary term `{term}`"),
+                });
+            }
+        }
+
+        self.runtime.validate()?;
         Ok(())
     }
 }
@@ -1091,6 +1717,38 @@ fn validate_safe_slug(field: &'static str, value: &str, max_len: usize) -> OwoRe
         });
     }
     Ok(())
+}
+
+/// Returns `true` when `lang` matches `^[a-z]{2}(-[A-Z]{2})?$|^auto$`.
+fn is_valid_language_tag(lang: &str) -> bool {
+    if lang == "auto" {
+        return true;
+    }
+    let bytes = lang.as_bytes();
+    match bytes.len() {
+        2 => bytes[0].is_ascii_lowercase() && bytes[1].is_ascii_lowercase(),
+        5 => {
+            bytes[0].is_ascii_lowercase()
+                && bytes[1].is_ascii_lowercase()
+                && bytes[2] == b'-'
+                && bytes[3].is_ascii_uppercase()
+                && bytes[4].is_ascii_uppercase()
+        }
+        _ => false,
+    }
+}
+
+/// Validates a canonical directory string (`minLength: 1`, `maxLength: 512`, no control chars,
+/// no `..`, and no `/tmp` or `/var/tmp` prefix).
+fn validate_config_dir_string(field: &'static str, value: &str) -> OwoResult<()> {
+    let char_len = value.chars().count();
+    if char_len == 0 || char_len > MAX_CONFIG_DIR_CHARS {
+        return Err(OwoError::ConfigValidation {
+            field,
+            reason: format!("directory length {char_len} must be in 1..={MAX_CONFIG_DIR_CHARS}"),
+        });
+    }
+    validate_config_path_override(field, Path::new(value), false)
 }
 
 /// Validates an optional filesystem path override inside `SpeakConfig`.

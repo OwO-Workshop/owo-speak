@@ -308,8 +308,8 @@ fn core_engine_honors_cleanup_levels_and_style_presets_end_to_end() -> TestResul
     assert!(!verbatim.kv_cache_cleared);
 
     let mut light_cfg = SpeakConfig::default();
-    light_cfg.dictation.cleanup_level = CleanupLevel::Light;
-    light_cfg.style.personal_chat = StylePreset::VeryCasual;
+    light_cfg.runtime.dictation.cleanup_level = CleanupLevel::Light;
+    light_cfg.runtime.style.personal_chat = StylePreset::VeryCasual;
     engine.apply_speak_config(&light_cfg);
     let light = engine.run_dictation_text(
         "rec-light",
@@ -326,8 +326,9 @@ fn core_engine_honors_cleanup_levels_and_style_presets_end_to_end() -> TestResul
     assert!(!light.kv_cache_cleared);
 
     let mut formal_cfg = SpeakConfig::default();
-    formal_cfg.dictation.cleanup_level = CleanupLevel::Medium;
+    formal_cfg.runtime.dictation.cleanup_level = CleanupLevel::Medium;
     formal_cfg
+        .runtime
         .style
         .per_app_overrides
         .insert("com.apple.MobileSMS".to_owned(), StylePreset::Formal);

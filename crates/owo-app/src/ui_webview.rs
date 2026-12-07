@@ -325,7 +325,7 @@ fn render_status_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
         .as_deref()
         .map(escape_html)
         .unwrap_or_else(|| "none".to_owned());
-    let sock_label = if snapshot.config.mux_control_socket_enabled {
+    let sock_label = if snapshot.config.meetings.control_socket_enabled {
         if snapshot.control_socket_present {
             "Enabled (bound 0600)"
         } else {
@@ -427,23 +427,35 @@ fn render_settings_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     let _ = writeln!(html, "        <div class=\"owo-card-body\">");
     let _ = writeln!(html, "          <table class=\"owo-table\"><tbody>");
     render_kv_row(html, "Active OwO Theme", &snapshot.theme_preset);
-    render_kv_row(html, "Dictation Trigger", &cfg.hotkeys.dictation_shortcut);
-    render_kv_row(html, "Command Trigger", &cfg.hotkeys.command_shortcut);
-    render_kv_row(html, "Meeting Trigger", &cfg.hotkeys.meeting_shortcut);
+    render_kv_row(
+        html,
+        "Dictation Trigger",
+        &cfg.runtime.hotkeys.dictation_shortcut,
+    );
+    render_kv_row(
+        html,
+        "Command Trigger",
+        &cfg.runtime.hotkeys.command_shortcut,
+    );
+    render_kv_row(
+        html,
+        "Meeting Trigger",
+        &cfg.runtime.hotkeys.meeting_shortcut,
+    );
     render_kv_row(
         html,
         "Cleanup Level",
-        &format!("{:?}", cfg.dictation.cleanup_level),
+        &format!("{:?}", cfg.runtime.dictation.cleanup_level),
     );
     render_kv_row(
         html,
         "Cleanup Provider",
-        &format!("{:?}", cfg.dictation.cleanup_provider),
+        &format!("{:?}", cfg.runtime.dictation.cleanup_provider),
     );
     render_kv_row(
         html,
         "Resting Pill (0 Hz idle)",
-        if cfg.hud.resting_pill_enabled {
+        if cfg.pill.enabled {
             "enabled"
         } else {
             "disabled"
@@ -452,12 +464,12 @@ fn render_settings_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     render_kv_row(
         html,
         "Default Style Preset",
-        &format!("{:?}", cfg.style.default_preset),
+        &format!("{:?}", cfg.runtime.style.default_preset),
     );
     render_kv_row(
         html,
         "Control Socket (OwO Mux)",
-        if cfg.mux_control_socket_enabled {
+        if cfg.meetings.control_socket_enabled {
             "enabled"
         } else {
             "disabled"
@@ -567,7 +579,7 @@ fn render_feedback_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     render_metric_card(
         html,
         "Feedback Vault",
-        if snapshot.config.feedback.enabled {
+        if snapshot.config.runtime.feedback.enabled {
             "Enabled (Opt-In)"
         } else {
             "Disabled (Fail-Closed)"

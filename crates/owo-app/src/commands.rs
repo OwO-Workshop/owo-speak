@@ -17,8 +17,9 @@ use owo_asr::{
 use owo_audio::{EnergySpectralVad, HostTimeBase, TARGET_SAMPLE_RATE_HZ, TransportType};
 use owo_core::{
     AppContext, CleanupProvider, DictionaryEntry, KeyProvider, KeychainKeyProvider,
-    PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, SnippetEntry, SpeakConfig, ToneProfile,
-    atomic_write_private, disable_core_dumps, ensure_private_dir, read_bounded_private,
+    LocalRuntimeConfig, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, SnippetEntry, SpeakConfig,
+    ToneProfile, atomic_write_private, disable_core_dumps, ensure_private_dir,
+    read_bounded_private,
 };
 use owo_core_xpc::{
     CoreEngine, CoreRequest, CoreResponse, CoreTransport, InProcessCoreTransport,
@@ -312,7 +313,11 @@ where
     }
 }
 
-/// Atomically writes `~/.config/owo/speak.toml` (`0700` dir, `0600` file) after validation.
+/// Sibling filename for non-schema local runtime overrides alongside `speak.toml`.
+const LOCAL_RUNTIME_CONFIG_FILE: &str = "speak.local.toml";
+
+/// Atomically writes `~/.config/owo/speak.toml` (`0700` dir, `0600` file) after validation,
+/// and persists non-default local runtime overrides in sibling `speak.local.toml` (`0600`).
 pub fn save_speak_config(config_path: &Path, config: &SpeakConfig) -> AppResult<PathBuf> {
     config.validate()?;
     let parent = config_path.parent().ok_or_else(|| AppError::Config {
@@ -337,6 +342,32 @@ pub fn save_speak_config(config_path: &Path, config: &SpeakConfig) -> AppResult<
         Path::new(file_name),
         serialized.as_bytes(),
     )?;
+    let local_path = canonical_parent.join(LOCAL_RUNTIME_CONFIG_FILE);
+    if config.runtime != LocalRuntimeConfig::default() {
+        let local_serialized =
+            Zeroizing::new(toml::to_string_pretty(&config.runtime).map_err(|err| {
+                AppError::Config {
+                    context: LOCAL_RUNTIME_CONFIG_FILE,
+                    message: err.to_string(),
+                }
+            })?);
+        let _ = atomic_write_private(
+            &canonical_parent,
+            Path::new(LOCAL_RUNTIME_CONFIG_FILE),
+            local_serialized.as_bytes(),
+        )?;
+    } else if local_path.exists() {
+        match fs::remove_file(&local_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(AppError::Io {
+                    context: "remove default speak.local.toml",
+                    source,
+                });
+            }
+        }
+    }
     Ok(written)
 }
 
@@ -574,7 +605,7 @@ where
     )?
     else {
         return Ok(
-            "control.sock disabled in speak.toml (set mux_control_socket_enabled = true to enable)\n"
+            "control.sock disabled in speak.toml (set [meetings] control_socket_enabled = true to enable)\n"
                 .to_owned(),
         );
     };
@@ -624,8 +655,9 @@ where
     Ok(String::new())
 }
 
-/// Loads `~/.config/owo/speak.toml` if present, otherwise returns defaults
-/// (`mux_control_socket_enabled = true` for headless OwO Speak).
+/// Loads `~/.config/owo/speak.toml` (canonical `schemas/v1/speak.schema.json`) if present,
+/// plus optional sibling `speak.local.toml` runtime overrides, otherwise returns defaults
+/// (`meetings.control_socket_enabled = true` for headless OwO Speak per ADR-0003).
 pub fn load_speak_config(config_path: &Path) -> AppResult<SpeakConfig> {
     let Some(parent) = config_path.parent() else {
         return Ok(SpeakConfig::default());
@@ -633,22 +665,33 @@ pub fn load_speak_config(config_path: &Path) -> AppResult<SpeakConfig> {
     let Some(file_name) = config_path.file_name() else {
         return Ok(SpeakConfig::default());
     };
-    if !config_path.exists() {
-        return Ok(SpeakConfig::default());
+    let mut cfg = if config_path.exists() {
+        let raw = read_bounded_private(
+            parent,
+            Path::new(file_name),
+            owo_core::MAX_CONFIG_BYTES as u64,
+        )?;
+        SpeakConfig::from_toml_bytes(&raw).map_err(|err| AppError::Config {
+            context: "speak.toml",
+            message: err.to_string(),
+        })?
+    } else {
+        SpeakConfig::default()
+    };
+
+    let local_path = parent.join(LOCAL_RUNTIME_CONFIG_FILE);
+    if local_path.exists() {
+        let local_raw = read_bounded_private(
+            parent,
+            Path::new(LOCAL_RUNTIME_CONFIG_FILE),
+            owo_core::MAX_CONFIG_BYTES as u64,
+        )?;
+        cfg.runtime =
+            LocalRuntimeConfig::from_toml_bytes(&local_raw).map_err(|err| AppError::Config {
+                context: LOCAL_RUNTIME_CONFIG_FILE,
+                message: err.to_string(),
+            })?;
     }
-    let raw = read_bounded_private(
-        parent,
-        Path::new(file_name),
-        owo_core::MAX_CONFIG_BYTES as u64,
-    )?;
-    let text = std::str::from_utf8(&raw).map_err(|err| AppError::Config {
-        context: "speak.toml",
-        message: format!("invalid UTF-8: {err}"),
-    })?;
-    let cfg: SpeakConfig = toml::from_str(text).map_err(|err| AppError::Config {
-        context: "speak.toml",
-        message: err.to_string(),
-    })?;
     cfg.validate()?;
     Ok(cfg)
 }
@@ -722,7 +765,8 @@ fn start_control_socket_with_feedback_and_rpc<
     };
     match FeedbackStore::open(paths.feedback_dir(), feedback_key_provider) {
         Ok(fb_store) => {
-            server = server.with_feedback_store(Arc::new(fb_store), config.feedback.enabled);
+            server =
+                server.with_feedback_store(Arc::new(fb_store), config.runtime.feedback.enabled);
         }
         Err(err) => {
             eprintln!("owo-speak: feedback vault did not open, feedback summary is off: {err}")
@@ -782,8 +826,9 @@ where
 {
     let config = load_speak_config(&env.paths.config_path)?;
     if daemon {
-        let sock_status = if !config.mux_control_socket_enabled {
-            "disabled in speak.toml (set mux_control_socket_enabled = true to enable)".to_owned()
+        let sock_status = if !config.meetings.control_socket_enabled {
+            "disabled in speak.toml (set [meetings] control_socket_enabled = true to enable)"
+                .to_owned()
         } else if env.paths.control_socket_path.exists() {
             format!("active at {}", env.paths.control_socket_path.display())
         } else {
@@ -792,7 +837,7 @@ where
             let status = if handle.is_some() {
                 format!("bound {}", env.paths.control_socket_path.display())
             } else {
-                "disabled in speak.toml (set mux_control_socket_enabled = true to enable)"
+                "disabled in speak.toml (set [meetings] control_socket_enabled = true to enable)"
                     .to_owned()
             };
             drop(handle);
@@ -2026,12 +2071,12 @@ where
     ));
 
     let sock_exists = env.paths.control_socket_path.exists();
-    let (sock_status, sock_detail) = if !cfg.mux_control_socket_enabled && !sock_exists {
+    let (sock_status, sock_detail) = if !cfg.meetings.control_socket_enabled && !sock_exists {
         (
             "ok",
             "control.sock disabled in speak.toml and absent on disk".to_owned(),
         )
-    } else if cfg.mux_control_socket_enabled {
+    } else if cfg.meetings.control_socket_enabled {
         (
             "ok",
             format!("control.sock enabled (default-on; exists={sock_exists})"),
@@ -2097,7 +2142,7 @@ where
         None => {
             let asr_probe = crate::live_app::probe_live_asr_backend(
                 Some(&env.paths.models_dir),
-                Some(&cfg.models.asr_model_id),
+                Some(cfg.asr.model.as_str()),
             );
             let asr_label = asr_probe.flavor.label().to_owned();
             let asr_check = match (&asr_probe.bundle_path, &asr_probe.fallback_reason) {
@@ -2121,9 +2166,9 @@ where
 
             let cleanup_res = resolve_live_cleanup_backend(
                 Some(&env.paths.models_dir),
-                cfg.dictation.cleanup_provider,
-                &cfg.models.cleanup_model_id,
-                cfg.models.lora_adapter_path.as_deref(),
+                cfg.runtime.dictation.cleanup_provider,
+                cfg.cleanup.model.as_str(),
+                cfg.runtime.lora_adapter_path.as_deref(),
             );
             let cleanup_label = cleanup_res.label.to_owned();
             let lora_display = cleanup_res
@@ -2147,7 +2192,7 @@ where
                         _ => format!("active={cleanup_label}"),
                     },
                 }
-            } else if cfg.dictation.cleanup_provider == CleanupProvider::Deterministic {
+            } else if cfg.runtime.dictation.cleanup_provider == CleanupProvider::Deterministic {
                 DoctorCheck {
                     name: "cleanup_backend".to_owned(),
                     status: "ok".to_owned(),

@@ -855,7 +855,7 @@ pub struct DictionaryResponse {
 }
 
 /// Response payload for `{ "op": "get_settings" }`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsResponse {
     /// Non-secret validated OwO Speak configuration (`speak.toml`).
@@ -1527,8 +1527,8 @@ pub struct ControlSocketServer<K: KeyProvider> {
 }
 
 impl<K: KeyProvider + 'static> ControlSocketServer<K> {
-    /// Binds `control.sock` ONLY when `config.mux_control_socket_enabled == true` (default ON for
-    /// headless OwO Speak; explicit `false` opts out).
+    /// Binds `control.sock` ONLY when `config.meetings.control_socket_enabled == true` (default ON for
+    /// headless OwO Speak per ADR-0003; explicit `false` opts out).
     ///
     /// Returns `Ok(None)` without touching the filesystem when disabled. When enabled,
     /// creates the `0700` parent if needed and replaces a stale socket the user owns. Fails on a
@@ -1541,7 +1541,7 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
         vault_dir: PathBuf,
         config_dir: PathBuf,
     ) -> StoreResult<Option<Self>> {
-        if !config.mux_control_socket_enabled {
+        if !config.meetings.control_socket_enabled {
             return Ok(None);
         }
 

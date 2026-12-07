@@ -79,8 +79,8 @@ impl PipelineConfig {
     #[must_use]
     pub fn from_speak_config(speak_config: &SpeakConfig) -> Self {
         Self {
-            cleanup_level: speak_config.dictation.cleanup_level,
-            style: speak_config.style.clone(),
+            cleanup_level: speak_config.runtime.dictation.cleanup_level,
+            style: speak_config.runtime.style.clone(),
             ..Self::default()
         }
     }
@@ -271,8 +271,8 @@ impl DictationPipeline {
 
     /// Applies `cleanup_level` and `style` from a validated [`SpeakConfig`].
     pub fn apply_speak_config(&mut self, speak_config: &SpeakConfig) {
-        self.config.cleanup_level = speak_config.dictation.cleanup_level;
-        self.config.style = speak_config.style.clone();
+        self.config.cleanup_level = speak_config.runtime.dictation.cleanup_level;
+        self.config.style = speak_config.runtime.style.clone();
     }
 
     /// Runs deterministic pre-pass (snippets, profile classification, phonetic RAG, fast-path,
