@@ -54,7 +54,7 @@ impl FnConflictStatus {
         !matches!(self, Self::None)
     }
 
-    /// Menu bar / settings page warning naming the Globe key action, or `None` without a conflict.
+    /// Settings page warning naming the Globe key action, or `None` without a conflict.
     pub fn warning(self) -> Option<String> {
         let action = match self {
             Self::None => return None,

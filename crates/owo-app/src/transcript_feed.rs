@@ -1,7 +1,8 @@
 //! Pure live transcript feed state for `OwO Speak.app` (no native window).
 //!
 //! Tracks live dictation status, hotkey readiness, delivery outcome, and the newest decrypted
-//! transcripts in RAM so the menu bar can copy the latest text without touching `.owot` files.
+//! transcripts in RAM so Service RPC (`transcript.copy_last`) can copy the latest text without
+//! touching `.owot` files.
 
 use owo_macos::TriggerKey;
 

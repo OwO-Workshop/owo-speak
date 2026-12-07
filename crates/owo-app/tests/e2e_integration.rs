@@ -663,7 +663,7 @@ fn e2e_doctor_models_meeting_lifecycle_and_ui_host_smoke() -> TestResult {
     let smoke = ui.smoke_report();
     assert!(smoke.core_dumps_disabled);
     assert!(smoke.shmem_ring_bytes >= 256 * 1024);
-    assert!(smoke.menu_item_count > 0);
+    assert_eq!(smoke.hud_initial_state, "Resting");
     ui.stop_audio_session();
 
     fs::remove_dir_all(&root)?;
@@ -683,8 +683,7 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     };
     use owo_macos::{
         AccessibilityStatus, AudioCaptureTccStatus, FocusMismatch, HotkeyConfig, HotkeySummary,
-        HudAction, HudState, KVK_ANSI_O, KVK_FUNCTION, MenuBarAction, MenuBarPaths, ModifierFlags,
-        RawTapEvent, TriggerKey,
+        HudAction, HudState, KVK_ANSI_O, KVK_FUNCTION, ModifierFlags, RawTapEvent, TriggerKey,
     };
 
     assert_eq!(parse_trigger_key("fn"), Some(TriggerKey::Fn));
@@ -716,13 +715,6 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
         FocusMismatchRecovery::CopyToClipboard
     );
 
-    let paths = MenuBarPaths {
-        transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
-        snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
-        dictionary_path: PathBuf::from("/nonexistent/dictionary.toml"),
-        control_socket_path: PathBuf::from("/nonexistent/control.sock"),
-    };
-
     let cmd_o_cfg = UiHostConfig {
         hotkey: HotkeyConfig {
             trigger: TriggerKey::CommandO,
@@ -730,15 +722,11 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
         },
         ..UiHostConfig::default()
     };
-    let mut coord = LiveDesktopCoordinator::new(
-        &cmd_o_cfg,
-        paths.clone(),
-        false,
-        AccessibilityStatus::NotTrusted,
-    )?;
+    let mut coord =
+        LiveDesktopCoordinator::new(&cmd_o_cfg, false, AccessibilityStatus::NotTrusted)?;
     assert!(!coord.is_tap_armed());
     assert_eq!(coord.trigger_key(), TriggerKey::CommandO);
-    assert_eq!(coord.menu_state().hotkey, HotkeySummary::CommandO);
+    assert_eq!(coord.daemon_status().hotkey, HotkeySummary::CommandO);
     assert_eq!(coord.hud_state(), HudState::Resting);
 
     let retry_cmds = coord.on_tick(2_500_000_000);
@@ -787,11 +775,7 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
             .render_feed_text()
             .contains("Hello from OwO Speak.")
     );
-    assert_eq!(
-        coord.on_menu_action(MenuBarAction::OpenSettings, 3_800_000_000),
-        vec![DesktopCommand::OpenSettings]
-    );
-    let copy_cmds = coord.on_menu_action(MenuBarAction::CopyLastTranscript, 3_850_000_000);
+    let copy_cmds = coord.copy_last_transcript();
     assert!(copy_cmds.contains(&DesktopCommand::CopyTextNow(
         "Hello from OwO Speak.".to_owned()
     )));
@@ -803,9 +787,8 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
         },
         ..UiHostConfig::default()
     };
-    let mut fn_coord =
-        LiveDesktopCoordinator::new(&fn_cfg, paths, true, AccessibilityStatus::Trusted)?;
-    assert_eq!(fn_coord.menu_state().hotkey, HotkeySummary::HoldFn);
+    let mut fn_coord = LiveDesktopCoordinator::new(&fn_cfg, true, AccessibilityStatus::Trusted)?;
+    assert_eq!(fn_coord.daemon_status().hotkey, HotkeySummary::HoldFn);
     let fn_press = fn_coord.on_tap_event(RawTapEvent::FlagsChanged {
         keycode: KVK_FUNCTION,
         flags: ModifierFlags::SECONDARY_FN,
@@ -886,26 +869,21 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
     let _ = coord.on_tick(6_450_000_000);
     assert_eq!(coord.hud_state(), HudState::Resting);
 
-    let mtg_start = coord.on_menu_action(MenuBarAction::StartMeeting, 10_000_000_000);
+    let mtg_start = coord.start_meeting(10_000_000_000);
     assert!(mtg_start.contains(&DesktopCommand::StartMeeting));
     assert_eq!(coord.hud_state(), HudState::MeetingRecording);
     let tick_mtg = coord.on_tick(15_000_000_000);
     assert!(tick_mtg.contains(&DesktopCommand::SyncUi));
-    assert_eq!(coord.menu_state().meeting.elapsed_secs, 5);
+    assert_eq!(coord.daemon_status().meeting.elapsed_secs, 5);
 
     let _ = coord.on_worker_event(WorkerEvent::MeetingAudioCaptureDenied, 16_000_000_000);
     assert_eq!(
-        coord.menu_state().permissions.audio_capture,
+        coord.daemon_status().permissions.audio_capture,
         AudioCaptureTccStatus::SilentZeroDetected
     );
-    let mtg_stop = coord.on_menu_action(MenuBarAction::StopMeeting, 17_000_000_000);
+    let mtg_stop = coord.stop_meeting();
     assert!(mtg_stop.contains(&DesktopCommand::StopMeeting));
-    assert!(!coord.menu_state().meeting.active);
-
-    assert_eq!(
-        coord.on_menu_action(MenuBarAction::Quit, 18_000_000_000),
-        vec![DesktopCommand::Quit]
-    );
+    assert!(!coord.daemon_status().meeting.active);
 
     Ok(())
 }
@@ -923,8 +901,8 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
     };
     use owo_core::DictionaryEntry;
     use owo_macos::{
-        AccessibilityStatus, HotkeyConfig, KVK_ANSI_O, MenuBarAction, MenuBarPaths, ModifierFlags,
-        RawTapEvent, RepoSymbol, TriggerKey,
+        AccessibilityStatus, HotkeyConfig, KVK_ANSI_O, ModifierFlags, RawTapEvent, RepoSymbol,
+        TriggerKey,
     };
 
     let mut dict: Vec<DictionaryEntry> = Vec::new();
@@ -1018,12 +996,6 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
     assert_ne!(after_snip_owoc, after_dict_owoc);
     fs::remove_dir_all(&vocab_root)?;
 
-    let paths = MenuBarPaths {
-        transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
-        snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
-        dictionary_path: PathBuf::from("/nonexistent/dictionary.toml"),
-        control_socket_path: PathBuf::from("/nonexistent/control.sock"),
-    };
     let cfg = UiHostConfig {
         hotkey: HotkeyConfig {
             trigger: TriggerKey::CommandO,
@@ -1031,7 +1003,7 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
         },
         ..UiHostConfig::default()
     };
-    let mut coord = LiveDesktopCoordinator::new(&cfg, paths, true, AccessibilityStatus::Trusted)?;
+    let mut coord = LiveDesktopCoordinator::new(&cfg, true, AccessibilityStatus::Trusted)?;
 
     let cmds = coord.on_tap_event(RawTapEvent::KeyDown {
         keycode: KVK_ANSI_O,
@@ -1078,13 +1050,11 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
     );
     assert!(!coord.feed_model().render_feed_text().contains("live-1"));
 
-    assert!(coord.menu_state().control_socket_enabled);
-    let disable_cmds = coord.on_menu_action(MenuBarAction::ToggleControlSocket, 3_000_000_000);
-    assert!(disable_cmds.contains(&DesktopCommand::SetControlSocketEnabled(false)));
-    assert!(!coord.menu_state().control_socket_enabled);
-    let enable_cmds = coord.on_menu_action(MenuBarAction::ToggleControlSocket, 3_100_000_000);
-    assert!(enable_cmds.contains(&DesktopCommand::SetControlSocketEnabled(true)));
-    assert!(coord.menu_state().control_socket_enabled);
+    assert!(coord.daemon_status().control_socket_enabled);
+    coord.set_control_socket_enabled(false);
+    assert!(!coord.daemon_status().control_socket_enabled);
+    coord.set_control_socket_enabled(true);
+    assert!(coord.daemon_status().control_socket_enabled);
 
     let root = fresh_test_root("sock-cfg")?;
     let cfg_path = root.join("config").join("speak.toml");
@@ -1281,8 +1251,7 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     };
     use owo_macos::{
         AccessibilityStatus, DEFAULT_HOLD_THRESHOLD_NS, DictationDisplayState, FnConflictStatus,
-        HotkeySummary, HudState, KVK_ANSI_O, KVK_FUNCTION, MenuBarPaths, ModifierFlags,
-        RawTapEvent, TriggerKey,
+        HotkeySummary, HudState, KVK_ANSI_O, KVK_FUNCTION, ModifierFlags, RawTapEvent, TriggerKey,
     };
 
     assert_eq!(parse_trigger_key("fn"), Some(TriggerKey::Fn));
@@ -1342,18 +1311,7 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert!(opt_feed.delivery_line().contains("Right Option"));
     assert!(opt_feed.render_feed_text().contains("Hold Right Option"));
 
-    let paths = MenuBarPaths {
-        transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
-        snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
-        dictionary_path: PathBuf::from("/nonexistent/dictionary.toml"),
-        control_socket_path: PathBuf::from("/nonexistent/control.sock"),
-    };
-    let mut coord = LiveDesktopCoordinator::new(
-        &cfg_default,
-        paths.clone(),
-        true,
-        AccessibilityStatus::Trusted,
-    )?;
+    let mut coord = LiveDesktopCoordinator::new(&cfg_default, true, AccessibilityStatus::Trusted)?;
     assert_eq!(coord.trigger_key(), TriggerKey::Fn);
     assert_eq!(coord.desired_trigger(), TriggerKey::Fn);
 
@@ -1384,7 +1342,7 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     });
     assert!(upgrade_cmds.contains(&DesktopCommand::UpgradeToCommandMode { session_id: 1 }));
     assert_eq!(
-        coord.menu_state().dictation,
+        coord.daemon_status().dictation,
         DictationDisplayState::CommandMode
     );
     assert_eq!(coord.hud_state(), HudState::CommandListening);
@@ -1431,7 +1389,7 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
         false,
     );
     assert_eq!(
-        coord.menu_state().fn_conflict,
+        coord.daemon_status().fn_conflict,
         FnConflictStatus::StartDictation
     );
     assert!(conflict_cmds.contains(&DesktopCommand::SyncUi));
@@ -1443,7 +1401,7 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
         FnConflictStatus::None,
         false,
     );
-    assert_eq!(coord.menu_state().fn_conflict, FnConflictStatus::None);
+    assert_eq!(coord.daemon_status().fn_conflict, FnConflictStatus::None);
     assert!(clear_conflict_cmds.contains(&DesktopCommand::SyncUi));
 
     let dead_tap_cmds = coord.on_tap_health_check(
@@ -1454,19 +1412,22 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     );
     assert!(!coord.is_tap_armed());
     assert_eq!(
-        coord.menu_state().permissions.accessibility,
+        coord.daemon_status().permissions.accessibility,
         AccessibilityStatus::TapUnavailable
     );
     assert!(dead_tap_cmds.contains(&DesktopCommand::RetryEventTap));
     assert!(dead_tap_cmds.contains(&DesktopCommand::SyncUi));
 
     let mut fallback_coord =
-        LiveDesktopCoordinator::new(&cfg_default, paths, false, AccessibilityStatus::NotTrusted)?;
+        LiveDesktopCoordinator::new(&cfg_default, false, AccessibilityStatus::NotTrusted)?;
     assert_eq!(fallback_coord.desired_trigger(), TriggerKey::Fn);
     assert!(fallback_coord.set_active_trigger(TriggerKey::CommandO)?);
     assert_eq!(fallback_coord.trigger_key(), TriggerKey::CommandO);
     assert_eq!(fallback_coord.desired_trigger(), TriggerKey::Fn);
-    assert_eq!(fallback_coord.menu_state().hotkey, HotkeySummary::CommandO);
+    assert_eq!(
+        fallback_coord.daemon_status().hotkey,
+        HotkeySummary::CommandO
+    );
     assert!(
         fallback_coord
             .feed_model()
@@ -1494,7 +1455,7 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
     assert!(fallback_coord.set_active_trigger(fallback_coord.desired_trigger())?);
     assert!(fallback_coord.set_tap_status(true, AccessibilityStatus::Trusted));
     assert_eq!(fallback_coord.trigger_key(), TriggerKey::Fn);
-    assert_eq!(fallback_coord.menu_state().hotkey, HotkeySummary::HoldFn);
+    assert_eq!(fallback_coord.daemon_status().hotkey, HotkeySummary::HoldFn);
     assert!(
         fallback_coord
             .feed_model()
@@ -1545,7 +1506,7 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
     };
     use owo_asr::ApprovedModelRoot;
     use owo_core::{CleanupLevel, SpeakConfig, StylePreset};
-    use owo_macos::{AccessibilityStatus, MenuBarPaths};
+    use owo_macos::AccessibilityStatus;
 
     assert!(matches!(
         approved_model_root_for(Path::new("/Library/Application Support/owo-speak/models")),
@@ -1662,18 +1623,8 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
             .is_some()
     );
 
-    let menu_paths = MenuBarPaths {
-        transcripts_dir: root.join("transcripts"),
-        snippets_path: root.join("vocab/snippets.toml"),
-        dictionary_path: root.join("vocab/dictionary.toml"),
-        control_socket_path: root.join("control.sock"),
-    };
-    let mut coord = LiveDesktopCoordinator::new(
-        &UiHostConfig::default(),
-        menu_paths,
-        true,
-        AccessibilityStatus::Trusted,
-    )?;
+    let mut coord =
+        LiveDesktopCoordinator::new(&UiHostConfig::default(), true, AccessibilityStatus::Trusted)?;
     let _ = coord.on_worker_event(
         WorkerEvent::BackendsUpdated {
             status: RuntimeBackendStatus {
@@ -1749,16 +1700,11 @@ fn e2e_parakeet_layout_root_discovery_doctor_json_runtime_status_and_cleanup_lev
 #[test]
 fn meeting_stop_with_dropped_tap_samples_shows_a_notice() -> TestResult {
     use owo_app::{LiveDesktopCoordinator, UiHostConfig, WorkerEvent};
-    use owo_macos::{AccessibilityStatus, MenuBarAction, MenuBarPaths};
+    use owo_macos::AccessibilityStatus;
 
-    let root = fresh_test_root("meeting-dropped")?;
-    let mut coord = LiveDesktopCoordinator::new(
-        &UiHostConfig::default(),
-        MenuBarPaths::from_home(&root),
-        true,
-        AccessibilityStatus::Trusted,
-    )?;
-    let _ = coord.on_menu_action(MenuBarAction::StartMeeting, 1_000_000_000);
+    let mut coord =
+        LiveDesktopCoordinator::new(&UiHostConfig::default(), true, AccessibilityStatus::Trusted)?;
+    let _ = coord.start_meeting(1_000_000_000);
     let _ = coord.on_worker_event(
         WorkerEvent::MeetingStopped {
             record_id: "meeting-1".to_owned(),
@@ -1766,9 +1712,9 @@ fn meeting_stop_with_dropped_tap_samples_shows_a_notice() -> TestResult {
         },
         2_000_000_000,
     );
-    assert_eq!(coord.menu_state().notice, None);
+    assert_eq!(coord.daemon_status().notice, None);
 
-    let _ = coord.on_menu_action(MenuBarAction::StartMeeting, 3_000_000_000);
+    let _ = coord.start_meeting(3_000_000_000);
     let _ = coord.on_worker_event(
         WorkerEvent::MeetingStopped {
             record_id: "meeting-2".to_owned(),
@@ -1776,14 +1722,12 @@ fn meeting_stop_with_dropped_tap_samples_shows_a_notice() -> TestResult {
         },
         4_000_000_000,
     );
-    assert!(!coord.menu_state().meeting.active);
-    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    assert!(!coord.daemon_status().meeting.active);
+    let notice = coord.daemon_status().notice.clone().unwrap_or_default();
     assert!(
         notice.contains("4800") && notice.contains("gaps"),
         "{notice:?}"
     );
-
-    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
@@ -1791,54 +1735,35 @@ fn meeting_stop_with_dropped_tap_samples_shows_a_notice() -> TestResult {
 #[test]
 fn dictation_with_dropped_mic_samples_shows_a_notice() -> TestResult {
     use owo_app::{LiveDesktopCoordinator, UiHostConfig, WorkerEvent};
-    use owo_macos::{AccessibilityStatus, MenuBarPaths};
+    use owo_macos::AccessibilityStatus;
 
-    let root = fresh_test_root("dictation-dropped")?;
-    let mut coord = LiveDesktopCoordinator::new(
-        &UiHostConfig::default(),
-        MenuBarPaths::from_home(&root),
-        true,
-        AccessibilityStatus::Trusted,
-    )?;
+    let mut coord =
+        LiveDesktopCoordinator::new(&UiHostConfig::default(), true, AccessibilityStatus::Trusted)?;
     let _ = coord.on_worker_event(
         WorkerEvent::MicAudioDropped {
             dropped_samples: 2_400,
         },
         1_000_000_000,
     );
-    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    let notice = coord.daemon_status().notice.clone().unwrap_or_default();
     assert!(
         notice.contains("2400") && notice.contains("gaps"),
         "{notice:?}"
     );
-
-    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
-/// A failed meeting or dictation puts the HUD in `Error`, ends the meeting, and shows the
-/// worker's reason in the feed and the menu bar.
+/// A failed meeting or dictation puts the HUD in `Error`, ends the meeting, and records the
+/// worker's reason in the feed and daemon status notice.
 #[test]
-fn worker_failures_show_their_reason_in_the_pill_and_the_menu_bar() -> TestResult {
+fn worker_failures_show_their_reason_in_the_pill_and_daemon_status() -> TestResult {
     use owo_app::{LiveDesktopCoordinator, UiHostConfig, WorkerEvent};
-    use owo_macos::{
-        AccessibilityStatus, HudState, MenuBarAction, MenuBarItem, MenuBarPaths, build_menu_model,
-    };
+    use owo_macos::{AccessibilityStatus, HudState};
 
-    let root = fresh_test_root("worker-failures")?;
-    let mut coord = LiveDesktopCoordinator::new(
-        &UiHostConfig::default(),
-        MenuBarPaths::from_home(&root),
-        true,
-        AccessibilityStatus::Trusted,
-    )?;
-    let menu_shows = |coord: &LiveDesktopCoordinator, needle: &str| {
-        build_menu_model(coord.menu_state())
-            .iter()
-            .any(|item| matches!(item, MenuBarItem::Info(text) if text.contains(needle)))
-    };
+    let mut coord =
+        LiveDesktopCoordinator::new(&UiHostConfig::default(), true, AccessibilityStatus::Trusted)?;
 
-    let _ = coord.on_menu_action(MenuBarAction::StartMeeting, 1_000_000_000);
+    let _ = coord.start_meeting(1_000_000_000);
     let _ = coord.on_worker_event(
         WorkerEvent::MeetingFailed {
             reason: "meeting step failed: tap died".to_owned(),
@@ -1846,15 +1771,17 @@ fn worker_failures_show_their_reason_in_the_pill_and_the_menu_bar() -> TestResul
         2_000_000_000,
     );
     assert_eq!(coord.hud_state(), HudState::Error);
-    assert!(!coord.menu_state().meeting.active);
+    assert!(!coord.daemon_status().meeting.active);
     assert!(
-        menu_shows(&coord, "tap died"),
-        "menu: {:?}",
-        build_menu_model(coord.menu_state())
+        coord
+            .daemon_status()
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("tap died"))
     );
     assert!(coord.feed_model().delivery_line().contains("tap died"));
 
-    let _ = coord.on_menu_action(MenuBarAction::StartDictation, 3_000_000_000);
+    let _ = coord.start_dictation(3_000_000_000);
     let _ = coord.on_worker_event(
         WorkerEvent::DictationFailed {
             session_id: 1,
@@ -1863,50 +1790,44 @@ fn worker_failures_show_their_reason_in_the_pill_and_the_menu_bar() -> TestResul
         4_000_000_000,
     );
     assert_eq!(coord.hud_state(), HudState::Error);
-    assert!(menu_shows(&coord, "worker disconnected"));
-
-    fs::remove_dir_all(&root)?;
+    assert!(
+        coord
+            .daemon_status()
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("worker disconnected"))
+    );
     Ok(())
 }
 
-/// The flag hotkey registers, and the hotkey and menu action flag the last dictation, only while
-/// feedback is enabled.
+/// The flag hotkey registers, and flagging the last dictation works, only while feedback is enabled.
 #[test]
-fn e2e_feedback_flag_hotkey_and_menu_action_gate_strictly_on_feedback_enabled() -> TestResult {
+fn e2e_feedback_flag_hotkey_and_rpc_action_gate_strictly_on_feedback_enabled() -> TestResult {
     use owo_app::{
         DesktopCommand, LiveDesktopCoordinator, UiHostConfig, WorkerEvent,
         should_register_flag_hotkey,
     };
-    use owo_macos::{AccessibilityStatus, MenuBarAction, MenuBarPaths};
+    use owo_macos::AccessibilityStatus;
 
     assert!(!should_register_flag_hotkey(false));
     assert!(should_register_flag_hotkey(true));
 
-    let root = fresh_test_root("flag-gate")?;
-    let mut coord = LiveDesktopCoordinator::new(
-        &UiHostConfig::default(),
-        MenuBarPaths::from_home(&root),
-        true,
-        AccessibilityStatus::Trusted,
-    )?;
+    let mut coord =
+        LiveDesktopCoordinator::new(&UiHostConfig::default(), true, AccessibilityStatus::Trusted)?;
 
-    assert!(!coord.menu_state().feedback_enabled);
+    assert!(!coord.daemon_status().feedback_enabled);
     assert!(coord.on_flag_hotkey().is_empty());
-    assert!(
-        coord
-            .on_menu_action(MenuBarAction::FlagLastDictation, 1_000)
-            .is_empty()
-    );
+    assert!(coord.flag_last_dictation().is_empty());
 
     coord.set_feedback_enabled(true);
-    assert!(coord.menu_state().feedback_enabled);
+    assert!(coord.daemon_status().feedback_enabled);
     let hk_cmds = coord.on_flag_hotkey();
     assert!(hk_cmds.contains(&DesktopCommand::FlagLastDictation));
     assert!(hk_cmds.contains(&DesktopCommand::SyncUi));
 
-    let menu_cmds = coord.on_menu_action(MenuBarAction::FlagLastDictation, 2_000);
-    assert!(menu_cmds.contains(&DesktopCommand::FlagLastDictation));
-    assert!(menu_cmds.contains(&DesktopCommand::SyncUi));
+    let rpc_cmds = coord.flag_last_dictation();
+    assert!(rpc_cmds.contains(&DesktopCommand::FlagLastDictation));
+    assert!(rpc_cmds.contains(&DesktopCommand::SyncUi));
 
     let flagged_cmds = coord.on_worker_event(
         WorkerEvent::FeedbackFlagged {
@@ -1915,8 +1836,6 @@ fn e2e_feedback_flag_hotkey_and_menu_action_gate_strictly_on_feedback_enabled() 
         3_000,
     );
     assert!(flagged_cmds.contains(&DesktopCommand::SyncUi));
-
-    fs::remove_dir_all(&root)?;
     Ok(())
 }
 
@@ -2575,16 +2494,8 @@ fn e2e_cli_ui_export_and_mcp_arg_parsing() -> TestResult {
 fn tap_death_falls_back_to_cmd_o_or_shows_no_hotkey_notice()
 -> Result<(), Box<dyn std::error::Error>> {
     use owo_app::{DesktopCommand, LiveDesktopCoordinator};
-    use owo_macos::{
-        AccessibilityStatus, FnConflictStatus, HotkeyConfig, MenuBarPaths, TriggerKey,
-    };
+    use owo_macos::{AccessibilityStatus, FnConflictStatus, HotkeyConfig, TriggerKey};
 
-    let paths = MenuBarPaths {
-        transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
-        snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
-        dictionary_path: PathBuf::from("/nonexistent/dictionary.toml"),
-        control_socket_path: PathBuf::from("/nonexistent/control.sock"),
-    };
     let cfg = UiHostConfig {
         hotkey: HotkeyConfig {
             trigger: TriggerKey::Fn,
@@ -2592,9 +2503,9 @@ fn tap_death_falls_back_to_cmd_o_or_shows_no_hotkey_notice()
         },
         ..UiHostConfig::default()
     };
-    let mut coord = LiveDesktopCoordinator::new(&cfg, paths, true, AccessibilityStatus::Trusted)?;
+    let mut coord = LiveDesktopCoordinator::new(&cfg, true, AccessibilityStatus::Trusted)?;
     coord.apply_armed_trigger(TriggerKey::Fn, true, AccessibilityStatus::Trusted, false)?;
-    assert_eq!(coord.menu_state().notice, None);
+    assert_eq!(coord.daemon_status().notice, None);
 
     let cmds = coord.on_tap_health_check(
         false,
@@ -2603,7 +2514,7 @@ fn tap_death_falls_back_to_cmd_o_or_shows_no_hotkey_notice()
         false,
     );
     assert!(cmds.contains(&DesktopCommand::RetryEventTap));
-    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    let notice = coord.daemon_status().notice.clone().unwrap_or_default();
     assert!(
         notice.contains("No hotkey armed"),
         "a dead tap with no Cmd+O must say so: {notice:?}"
@@ -2616,7 +2527,7 @@ fn tap_death_falls_back_to_cmd_o_or_shows_no_hotkey_notice()
         true,
     )?;
     assert_eq!(coord.trigger_key(), TriggerKey::CommandO);
-    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    let notice = coord.daemon_status().notice.clone().unwrap_or_default();
     assert!(
         notice.contains("Cmd+O") && !notice.contains("No hotkey armed"),
         "{notice:?}"
@@ -2624,7 +2535,7 @@ fn tap_death_falls_back_to_cmd_o_or_shows_no_hotkey_notice()
 
     assert!(coord.set_active_trigger(TriggerKey::Fn)?);
     let _ = coord.set_tap_status(true, AccessibilityStatus::Trusted);
-    assert_eq!(coord.menu_state().notice, None);
+    assert_eq!(coord.daemon_status().notice, None);
 
     coord.apply_armed_trigger(
         TriggerKey::CommandO,
@@ -2640,7 +2551,7 @@ fn tap_death_falls_back_to_cmd_o_or_shows_no_hotkey_notice()
     );
     assert!(cmds.contains(&DesktopCommand::RetryEventTap));
     assert_eq!(
-        coord.menu_state().notice,
+        coord.daemon_status().notice,
         None,
         "Carbon still holds Cmd+O after the tap dies"
     );
@@ -2683,14 +2594,8 @@ fn cli_exits_quietly_when_stdout_reader_is_closed() -> TestResult {
 fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
 -> Result<(), Box<dyn std::error::Error>> {
     use owo_app::LiveDesktopCoordinator;
-    use owo_macos::{AccessibilityStatus, HotkeyConfig, MenuBarPaths, TriggerKey};
+    use owo_macos::{AccessibilityStatus, HotkeyConfig, TriggerKey};
 
-    let paths = MenuBarPaths {
-        transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
-        snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
-        dictionary_path: PathBuf::from("/nonexistent/dictionary.toml"),
-        control_socket_path: PathBuf::from("/nonexistent/control.sock"),
-    };
     let cfg = UiHostConfig {
         hotkey: HotkeyConfig {
             trigger: TriggerKey::Fn,
@@ -2698,14 +2603,13 @@ fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
         },
         ..UiHostConfig::default()
     };
-    let mut coord =
-        LiveDesktopCoordinator::new(&cfg, paths, false, AccessibilityStatus::NotTrusted)?;
-    assert_eq!(coord.menu_state().notice, None);
+    let mut coord = LiveDesktopCoordinator::new(&cfg, false, AccessibilityStatus::NotTrusted)?;
+    assert_eq!(coord.daemon_status().notice, None);
 
     coord.apply_armed_trigger(TriggerKey::Fn, false, AccessibilityStatus::NotTrusted, true)?;
     assert_eq!(coord.desired_trigger(), TriggerKey::Fn);
     assert_eq!(coord.trigger_key(), TriggerKey::CommandO);
-    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    let notice = coord.daemon_status().notice.clone().unwrap_or_default();
     assert!(notice.contains("Fn") && notice.contains("Accessibility") && notice.contains("Cmd+O"));
 
     coord.on_worker_event(
@@ -2714,7 +2618,7 @@ fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
         },
         1_000,
     );
-    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    let notice = coord.daemon_status().notice.clone().unwrap_or_default();
     assert!(notice.contains("Cmd+O"), "{notice}");
     assert!(
         notice.contains("Last error: copying the transcript failed"),
@@ -2727,13 +2631,13 @@ fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
         AccessibilityStatus::NotTrusted,
         false,
     )?;
-    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    let notice = coord.daemon_status().notice.clone().unwrap_or_default();
     assert!(
         notice.contains("No hotkey armed") && notice.contains("Cmd+O"),
         "a failed Cmd+O fallback must be visible: {notice:?}"
     );
     let _ = coord.set_tap_status(true, AccessibilityStatus::Trusted);
-    assert_eq!(coord.menu_state().notice, None);
+    assert_eq!(coord.daemon_status().notice, None);
 
     coord.apply_armed_trigger(
         TriggerKey::RightOption,
@@ -2741,7 +2645,7 @@ fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
         AccessibilityStatus::NotTrusted,
         false,
     )?;
-    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    let notice = coord.daemon_status().notice.clone().unwrap_or_default();
     assert!(
         notice.contains("No hotkey armed") && !notice.contains("Cmd+O"),
         "{notice:?}"
@@ -2756,7 +2660,7 @@ fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
     assert_eq!(coord.desired_trigger(), TriggerKey::RightOption);
     assert_eq!(coord.trigger_key(), TriggerKey::RightOption);
     assert!(coord.is_tap_armed());
-    assert_eq!(coord.menu_state().notice, None);
+    assert_eq!(coord.daemon_status().notice, None);
     Ok(())
 }
 
@@ -2766,17 +2670,8 @@ fn trigger_rearm_shows_fallback_notice_and_applies_speak_toml_trigger()
 #[test]
 fn tap_retry_waits_until_the_session_ends() -> TestResult {
     use owo_app::{DesktopCommand, LiveDesktopCoordinator, WorkerEvent};
-    use owo_macos::{
-        AccessibilityStatus, FnConflictStatus, HotkeyConfig, MenuBarAction, MenuBarPaths,
-        TriggerKey,
-    };
+    use owo_macos::{AccessibilityStatus, FnConflictStatus, HotkeyConfig, TriggerKey};
 
-    let paths = MenuBarPaths {
-        transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
-        snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
-        dictionary_path: PathBuf::from("/nonexistent/dictionary.toml"),
-        control_socket_path: PathBuf::from("/nonexistent/control.sock"),
-    };
     let cfg = UiHostConfig {
         hotkey: HotkeyConfig {
             trigger: TriggerKey::Fn,
@@ -2784,22 +2679,21 @@ fn tap_retry_waits_until_the_session_ends() -> TestResult {
         },
         ..UiHostConfig::default()
     };
-    let mut coord =
-        LiveDesktopCoordinator::new(&cfg, paths, false, AccessibilityStatus::NotTrusted)?;
+    let mut coord = LiveDesktopCoordinator::new(&cfg, false, AccessibilityStatus::NotTrusted)?;
     coord.apply_armed_trigger(TriggerKey::Fn, false, AccessibilityStatus::NotTrusted, true)?;
     assert_eq!(coord.trigger_key(), TriggerKey::CommandO);
 
-    let _ = coord.on_menu_action(MenuBarAction::StartDictation, 1_000_000_000);
-    assert!(coord.menu_state().dictation.is_active());
+    let _ = coord.start_dictation(1_000_000_000);
+    assert!(coord.daemon_status().dictation.is_active());
     let cmds = coord.on_tick(5_000_000_000);
     assert!(
         !cmds.contains(&DesktopCommand::RetryEventTap),
         "re-arm mid-dictation: {cmds:?}"
     );
-    let _ = coord.on_menu_action(MenuBarAction::StopDictation, 5_100_000_000);
+    let _ = coord.stop_dictation(5_100_000_000);
     let _ = coord.on_worker_event(WorkerEvent::DictationEmpty { session_id: 1 }, 5_150_000_000);
-    assert!(!coord.menu_state().dictation.is_active());
-    let _ = coord.on_menu_action(MenuBarAction::StartMeeting, 5_200_000_000);
+    assert!(!coord.daemon_status().dictation.is_active());
+    let _ = coord.start_meeting(5_200_000_000);
     let cmds = coord.on_tick(9_000_000_000);
     assert!(
         !cmds.contains(&DesktopCommand::RetryEventTap),
@@ -2819,7 +2713,7 @@ fn tap_retry_waits_until_the_session_ends() -> TestResult {
     );
     assert!(!coord.is_tap_armed());
 
-    let _ = coord.on_menu_action(MenuBarAction::StopMeeting, 9_500_000_000);
+    let _ = coord.stop_meeting();
     let cmds = coord.on_tick(13_000_000_000);
     assert!(cmds.contains(&DesktopCommand::RetryEventTap), "{cmds:?}");
     Ok(())
@@ -2830,16 +2724,8 @@ fn tap_retry_waits_until_the_session_ends() -> TestResult {
 #[test]
 fn dead_tap_notice_names_the_tap_not_accessibility() -> TestResult {
     use owo_app::LiveDesktopCoordinator;
-    use owo_macos::{
-        AccessibilityStatus, FnConflictStatus, HotkeyConfig, MenuBarPaths, TriggerKey,
-    };
+    use owo_macos::{AccessibilityStatus, FnConflictStatus, HotkeyConfig, TriggerKey};
 
-    let paths = MenuBarPaths {
-        transcripts_dir: PathBuf::from("/nonexistent/transcripts"),
-        snippets_path: PathBuf::from("/nonexistent/snippets.toml"),
-        dictionary_path: PathBuf::from("/nonexistent/dictionary.toml"),
-        control_socket_path: PathBuf::from("/nonexistent/control.sock"),
-    };
     let cfg = UiHostConfig {
         hotkey: HotkeyConfig {
             trigger: TriggerKey::Fn,
@@ -2847,7 +2733,7 @@ fn dead_tap_notice_names_the_tap_not_accessibility() -> TestResult {
         },
         ..UiHostConfig::default()
     };
-    let mut coord = LiveDesktopCoordinator::new(&cfg, paths, true, AccessibilityStatus::Trusted)?;
+    let mut coord = LiveDesktopCoordinator::new(&cfg, true, AccessibilityStatus::Trusted)?;
     coord.apply_armed_trigger(TriggerKey::Fn, true, AccessibilityStatus::Trusted, false)?;
 
     let _ = coord.on_tap_health_check(
@@ -2856,7 +2742,7 @@ fn dead_tap_notice_names_the_tap_not_accessibility() -> TestResult {
         FnConflictStatus::None,
         false,
     );
-    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    let notice = coord.daemon_status().notice.clone().unwrap_or_default();
     assert!(
         notice.contains("No hotkey armed") && notice.contains("event tap is down"),
         "{notice:?}"
@@ -2869,7 +2755,7 @@ fn dead_tap_notice_names_the_tap_not_accessibility() -> TestResult {
         AccessibilityStatus::TapUnavailable,
         true,
     )?;
-    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    let notice = coord.daemon_status().notice.clone().unwrap_or_default();
     assert!(
         notice.contains("event tap is down") && notice.contains("Cmd+O"),
         "{notice:?}"
@@ -2877,11 +2763,11 @@ fn dead_tap_notice_names_the_tap_not_accessibility() -> TestResult {
     assert!(!notice.contains("needs Accessibility"), "{notice:?}");
 
     coord.apply_armed_trigger(TriggerKey::Fn, false, AccessibilityStatus::NotTrusted, true)?;
-    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    let notice = coord.daemon_status().notice.clone().unwrap_or_default();
     assert!(notice.contains("needs Accessibility"), "{notice:?}");
 
     let _ = coord.set_tap_status(false, AccessibilityStatus::TapUnavailable);
-    let notice = coord.menu_state().notice.clone().unwrap_or_default();
+    let notice = coord.daemon_status().notice.clone().unwrap_or_default();
     assert!(
         notice.contains("event tap is down"),
         "a status-only change must refresh the notice: {notice:?}"

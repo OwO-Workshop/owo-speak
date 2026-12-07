@@ -24,8 +24,8 @@ pub mod feedback_cli;
 pub mod live_app;
 /// Zero-network local MCP server (`owo-speak mcp`, JSON-RPC 2.0 over stdio).
 pub mod mcp;
-/// "Open Settings…": OwO Mux `owo-ui://speak/` or offline browser bundle + `owo-speak://` write-back.
-pub mod settings_ui;
+/// Headless settings launcher (`owo ui speak --detach` + missing-`owo` notification).
+pub mod settings_launcher;
 /// Pure live transcript feed state (copy-last, delivery and status lines) for `OwO Speak.app`.
 pub mod transcript_feed;
 /// Thin non-sandboxed, zero-network macOS GUI host (`owo-ui`).

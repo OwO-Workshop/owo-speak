@@ -2,14 +2,13 @@
 //!
 //! Wires together:
 //! - [`LiveDesktopCoordinator`] — pure, clock-injected, headlessly testable orchestrator bridging
-//!   `HotkeyStateMachine`, `HudStateMachine`, `MenuBarState`, Accessibility retry, and Meeting timer.
+//!   `HotkeyStateMachine`, `HudStateMachine`, `DaemonStatus`, Accessibility retry, and Meeting timer.
 //! - `LivePipelineWorker` — off-UI-thread audio/ASR/cleanup/injection & dual-channel Meeting Mode
 //!   worker (zero blocking on AppKit's main thread so the 120 Hz Metal `o w o` pill stays smooth).
 //!   The ML runtimes (Parakeet ASR, Qwen3 cleanup) run inside the sandboxed `owo-core.xpc`, reached
 //!   through `RemoteAsrBackend` / `RemoteCleanupBackend`; there is no in-process fallback.
 //! - [`run_live_desktop_app`] — native AppKit `NSApplicationActivationPolicy::Accessory` (`LSUIElement`)
-//!   runloop mounting `NativeMenuBarController`, `OwOPillWindow`, `MetalWaveformRenderer`, and
-//!   `EventTapHandle`.
+//!   headless runloop mounting `OwOPillWindow`, `MetalWaveformRenderer`, and `EventTapHandle`.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -26,7 +25,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::NSApplication;
-use objc2_foundation::{NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer};
+use objc2_foundation::{NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSTimer};
 use owo_asr::{
     AsrBackend, AsrError, AsrRequest, FixtureAsrBackend, HotwordEntry, HotwordHints,
     MAX_CLAUSE_PAUSE_MS, MAX_HOTWORD_ALIASES, MIN_CLAUSE_PAUSE_MS, ProgressiveAsrSession,
@@ -59,17 +58,16 @@ use owo_dictation::{
 use owo_llm::{LifecycleConfig, LlmError, RamState};
 use owo_macos::{
     AccessibilityStatus, AudioCaptureTccStatus, CarbonHotKeyHandle, ContextExtractError,
-    ContextExtractor, ContextExtractorConfig, ContextWorker, DictationDisplayState, EditOutcome,
-    EditWatchConfig, EventTapHandle, ExtractedContext, FnConflictStatus, FocusMismatch,
-    FocusProbeBackend, FocusSnapshot, HotkeyAction, HotkeyState, HotkeyStateMachine, HotkeySummary,
-    HudAction, HudEvent, HudState, HudStateMachine, InjectionConfig, InjectionResult, KVK_ESCAPE,
-    MacOsError, MenuBarAction, MenuBarPaths, MenuBarState, MetalWaveformRenderer,
-    MicrophoneTccStatus, NativeMenuBarController, OwOPillWindow, PasteboardBackend,
-    PostPasteEditWatcher, RawTapEvent, RealAxEditProbeBackend, RealContextBackend,
-    RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend, RealPasteboardBackend, Rect,
-    RepoContext, RepoSymbol, ScreenGeometry, SharedMeterBuffer, SystemSettingsPane,
-    TccPermissionsState, TextInjector, ThemePaths, ThemeWatcher, ThreadSleeper, TransientMarkers,
-    TriggerKey, accessibility_status, active_screen_geometry, check_fn_conflict,
+    ContextExtractor, ContextExtractorConfig, ContextWorker, DaemonStatus, DictationDisplayState,
+    EditOutcome, EditWatchConfig, EventTapHandle, ExtractedContext, FnConflictStatus,
+    FocusMismatch, FocusProbeBackend, FocusSnapshot, HotkeyAction, HotkeyState, HotkeyStateMachine,
+    HotkeySummary, HudAction, HudEvent, HudState, HudStateMachine, InjectionConfig,
+    InjectionResult, KVK_ESCAPE, MacOsError, MetalWaveformRenderer, MicrophoneTccStatus,
+    OwOPillWindow, PasteboardBackend, PostPasteEditWatcher, RawTapEvent, RealAxEditProbeBackend,
+    RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend,
+    RealPasteboardBackend, Rect, RepoContext, RepoSymbol, ScreenGeometry, SharedMeterBuffer,
+    SystemSettingsPane, TccPermissionsState, TextInjector, ThemePaths, ThemeWatcher, ThreadSleeper,
+    TransientMarkers, TriggerKey, accessibility_status, active_screen_geometry, check_fn_conflict,
     configure_accessory_activation_policy, is_terminal_bundle, microphone_authorization_status,
     open_system_settings_pane, request_accessibility_trust_prompt,
     request_microphone_access_prompt,
@@ -93,12 +91,11 @@ use owo_store::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::commands::{
-    AppPaths, DoctorBackendStatus, add_dictionary_entry, build_dictation_pipeline_with_config,
-    load_speak_config, save_speak_config,
+    AppPaths, add_dictionary_entry, build_dictation_pipeline_with_config, load_speak_config,
 };
 use crate::error::{AppError, AppResult};
-use crate::settings_ui::{
-    new_settings_token, open_settings, parse_settings_url, settings_bundle_path, trigger_slug,
+use crate::settings_launcher::{
+    is_login_item_launch, open_settings_surface, should_open_settings_on_first_run,
 };
 use crate::transcript_feed::{
     TranscriptEntry, TranscriptFeedModel, ready_delivery_line, trigger_display_label,
@@ -304,29 +301,16 @@ pub enum DesktopCommand {
     StartMeeting,
     /// Stop live Meeting Mode and finalize encrypted `*.owot` transcript.
     StopMeeting,
-    /// Synchronize native `OwOPillWindow`, `MetalWaveformRenderer`, and `NativeMenuBarController`.
+    /// Synchronize native `OwOPillWindow`, `MetalWaveformRenderer`, and `control.sock` live state.
     SyncUi,
     /// Attempt to re-arm `CGEventTap` after Accessibility permission is granted.
     RetryEventTap,
-    /// Open the requested macOS System Settings privacy/keyboard pane.
-    OpenSystemSettings(SystemSettingsPane),
-    /// Reveal a local config or transcripts path in Finder / default editor.
-    OpenLocalPath(PathBuf),
-    /// Open the local settings web app (OwO Mux `owo-ui://speak/` or the default browser).
-    OpenSettings,
     /// Copy plain text directly to the macOS clipboard on the main thread.
     CopyTextNow(String),
     /// Copy the most recent encrypted transcript to the clipboard.
     CopyLastTranscript,
-    /// Export the most recent transcript to a timestamped Markdown file.
-    ExportLastTranscript,
     /// Flag the most recent dictation trace in the opt-in encrypted feedback vault (`Cmd+Shift+B`).
     FlagLastDictation,
-    /// Enable or disable the opt-in read-only local query socket (`control.sock`) in `speak.toml`
-    /// and start/stop the isolated sibling `owo-speak control-socket serve` helper process.
-    SetControlSocketEnabled(bool),
-    /// Cleanly terminate the `NSApplication` runloop.
-    Quit,
 }
 
 /// Asynchronous events posted from the background pipeline worker back to the main-thread coordinator.
@@ -444,18 +428,16 @@ pub struct LiveDesktopCoordinator {
     desired_trigger: TriggerKey,
     /// Drives the HUD pill's visual state.
     hud_sm: HudStateMachine,
-    /// Menu-bar state: dictation label, permissions, hotkey, notice.
-    menu_state: MenuBarState,
+    /// Headless daemon status: dictation label, permissions, hotkey, notice.
+    daemon_status: DaemonStatus,
     /// Backends the XPC last reported, shown in the status line.
     backends: RuntimeBackendStatus,
     /// Classified profile label of the frontmost app at the last dictation start.
     active_profile: Option<String>,
     /// Git repository basename observed at the last dictation start (never a full path).
     active_repo: Option<String>,
-    /// Transcript feed shown in the UI.
+    /// Transcript feed kept in RAM for copy-last and status reporting.
     feed: TranscriptFeedModel,
-    /// Menu-bar file locations (transcripts, config).
-    paths: MenuBarPaths,
     /// Whether the `CGEventTap` is armed.
     tap_armed: bool,
     /// Whether the last arming left no hotkey at all (tap unarmed, no Carbon `Cmd+O`).
@@ -475,16 +457,15 @@ pub struct LiveDesktopCoordinator {
 }
 
 impl LiveDesktopCoordinator {
-    /// Creates a coordinator initialized with `config`, `paths`, and observed Accessibility trust.
+    /// Creates a coordinator initialized with `config` and observed Accessibility trust.
     pub fn new(
         config: &UiHostConfig,
-        paths: MenuBarPaths,
         tap_armed: bool,
         initial_accessibility: AccessibilityStatus,
     ) -> AppResult<Self> {
         let hotkey_sm = HotkeyStateMachine::new(config.hotkey)?;
         let hud_sm = HudStateMachine::new(config.hud)?;
-        let menu_state = MenuBarState {
+        let daemon_status = DaemonStatus {
             dictation: DictationDisplayState::Idle,
             hotkey: HotkeySummary::from_trigger(config.hotkey.trigger, false),
             fn_conflict: check_fn_conflict(config.hotkey.trigger),
@@ -493,20 +474,19 @@ impl LiveDesktopCoordinator {
                 microphone: MicrophoneTccStatus::NotDetermined,
                 audio_capture: AudioCaptureTccStatus::UnverifiedUntilCapture,
             },
-            ..MenuBarState::default()
+            ..DaemonStatus::default()
         };
         let backends = RuntimeBackendStatus::default();
-        let status_line = format_status_line(&menu_state, &backends);
+        let status_line = format_status_line(&daemon_status, &backends);
         Ok(Self {
             hotkey_sm,
             desired_trigger: config.hotkey.trigger,
             hud_sm,
-            menu_state,
+            daemon_status,
             backends,
             active_profile: None,
             active_repo: None,
             feed: TranscriptFeedModel::with_trigger(status_line, config.hotkey.trigger),
-            paths,
             tap_armed,
             hotkey_unarmed: false,
             last_tap_retry_ns: 0,
@@ -527,10 +507,10 @@ impl LiveDesktopCoordinator {
     /// Snapshot of live desktop runtime metadata piped as JSONL into `owo-speak control-socket serve`.
     #[must_use]
     pub fn control_live_state(&self) -> ControlLiveState {
-        let live_state = if self.menu_state.meeting.active {
+        let live_state = if self.daemon_status.meeting.active {
             "meeting"
         } else {
-            match self.menu_state.dictation {
+            match self.daemon_status.dictation {
                 DictationDisplayState::Idle => "idle",
                 DictationDisplayState::Listening => "listening",
                 DictationDisplayState::Transcribing => "transcribing",
@@ -565,7 +545,7 @@ impl LiveDesktopCoordinator {
         self.desired_trigger
     }
 
-    /// Switches the active [`HotkeyStateMachine`], Menu Bar summary, and feed copy to `trigger`
+    /// Switches the active [`HotkeyStateMachine`], daemon status summary, and feed copy to `trigger`
     /// (used for temporary Carbon `Cmd+O` fallback and promotion back to `Fn`).
     pub fn set_active_trigger(&mut self, trigger: TriggerKey) -> AppResult<bool> {
         if self.hotkey_sm.config().trigger == trigger {
@@ -574,8 +554,8 @@ impl LiveDesktopCoordinator {
         let mut next_cfg = self.hotkey_sm.config();
         next_cfg.trigger = trigger;
         self.hotkey_sm = HotkeyStateMachine::new(next_cfg)?;
-        self.menu_state.hotkey = HotkeySummary::from_trigger(trigger, false);
-        self.menu_state.fn_conflict = check_fn_conflict(trigger);
+        self.daemon_status.hotkey = HotkeySummary::from_trigger(trigger, false);
+        self.daemon_status.fn_conflict = check_fn_conflict(trigger);
         self.feed.set_trigger(trigger);
         if self.active_dictation_id.is_none() {
             self.feed.set_delivery(ready_delivery_line(trigger));
@@ -607,9 +587,9 @@ impl LiveDesktopCoordinator {
         Ok(())
     }
 
-    /// Sets the menu notice to [`Self::trigger_notice`], clearing it when that is `None`.
+    /// Sets the runtime notice to [`Self::trigger_notice`], clearing it when that is `None`.
     fn refresh_trigger_notice(&mut self) {
-        self.menu_state.notice = self.trigger_notice();
+        self.daemon_status.notice = self.trigger_notice();
     }
 
     /// The "No hotkey armed" notice, or the fallback notice when the active trigger differs from
@@ -617,15 +597,16 @@ impl LiveDesktopCoordinator {
     /// Accessibility status is `TapUnavailable` (granted, but the tap died), else
     /// "needs Accessibility".
     fn trigger_notice(&self) -> Option<String> {
-        let (cause, until) =
-            if self.menu_state.permissions.accessibility == AccessibilityStatus::TapUnavailable {
-                (
-                    "event tap is down (re-toggle Accessibility if it persists)",
-                    "it re-arms",
-                )
-            } else {
-                ("needs Accessibility", "granted")
-            };
+        let (cause, until) = if self.daemon_status.permissions.accessibility
+            == AccessibilityStatus::TapUnavailable
+        {
+            (
+                "event tap is down (re-toggle Accessibility if it persists)",
+                "it re-arms",
+            )
+        } else {
+            ("needs Accessibility", "granted")
+        };
         if self.hotkey_unarmed {
             let fallback = if matches!(self.desired_trigger, TriggerKey::Fn | TriggerKey::CommandO)
             {
@@ -663,8 +644,8 @@ impl LiveDesktopCoordinator {
         let mut out = Vec::new();
         let mut changed = false;
 
-        if self.menu_state.fn_conflict != fn_conflict {
-            self.menu_state.fn_conflict = fn_conflict;
+        if self.daemon_status.fn_conflict != fn_conflict {
+            self.daemon_status.fn_conflict = fn_conflict;
             changed = true;
         }
 
@@ -676,7 +657,7 @@ impl LiveDesktopCoordinator {
             } else {
                 ax_status
             };
-            self.menu_state.permissions.accessibility = reported;
+            self.daemon_status.permissions.accessibility = reported;
             self.refresh_trigger_notice();
             self.refresh_feed_status();
             changed = true;
@@ -697,17 +678,17 @@ impl LiveDesktopCoordinator {
         self.hud_sm.state()
     }
 
-    /// Current Menu Bar state snapshot.
+    /// Current headless daemon status snapshot.
     #[must_use]
-    pub const fn menu_state(&self) -> &MenuBarState {
-        &self.menu_state
+    pub const fn daemon_status(&self) -> &DaemonStatus {
+        &self.daemon_status
     }
 
     /// Whether a dictation or meeting runs. Hotkey swaps (`speak.toml` reload, tap re-arm) wait
     /// until it ends, since a swap mid-session drops its key-up / stop trigger.
     #[must_use]
     const fn is_session_active(&self) -> bool {
-        self.menu_state.dictation.is_active() || self.menu_state.meeting.active
+        self.daemon_status.dictation.is_active() || self.daemon_status.meeting.active
     }
 
     /// Whether the `CGEventTap` is currently armed.
@@ -722,19 +703,19 @@ impl LiveDesktopCoordinator {
         self.last_transcript_id.as_deref()
     }
 
-    /// Synchronizes the Menu Bar opt-in control socket flag (loaded from `speak.toml` at startup).
+    /// Synchronizes the local `control.sock` flag (loaded from `speak.toml` at startup).
     pub fn set_control_socket_enabled(&mut self, enabled: bool) {
-        self.menu_state.control_socket_enabled = enabled;
+        self.daemon_status.control_socket_enabled = enabled;
     }
 
     /// Synchronizes the opt-in feedback vault flag (loaded from `speak.toml` at startup).
     pub fn set_feedback_enabled(&mut self, enabled: bool) {
-        self.menu_state.feedback_enabled = enabled;
+        self.daemon_status.feedback_enabled = enabled;
     }
 
     /// Handles the optional global Carbon `Cmd+Shift+B` hotkey press when `feedback.enabled == true`.
     pub fn on_flag_hotkey(&mut self) -> Vec<DesktopCommand> {
-        if !self.menu_state.feedback_enabled {
+        if !self.daemon_status.feedback_enabled {
             return Vec::new();
         }
         self.feed
@@ -746,9 +727,9 @@ impl LiveDesktopCoordinator {
     /// trigger notice and feed status line. Returns `true` when the armed flag or status changed.
     pub fn set_tap_status(&mut self, armed: bool, status: AccessibilityStatus) -> bool {
         let changed =
-            self.tap_armed != armed || self.menu_state.permissions.accessibility != status;
+            self.tap_armed != armed || self.daemon_status.permissions.accessibility != status;
         self.tap_armed = armed;
-        self.menu_state.permissions.accessibility = status;
+        self.daemon_status.permissions.accessibility = status;
         let newly_armed = armed && self.hotkey_unarmed;
         if newly_armed {
             self.hotkey_unarmed = false;
@@ -833,92 +814,77 @@ impl LiveDesktopCoordinator {
         out
     }
 
-    /// Handles a native `NSStatusItem` Menu Bar click.
-    pub fn on_menu_action(&mut self, action: MenuBarAction, now_ns: u64) -> Vec<DesktopCommand> {
+    /// Starts a hands-free dictation session (called by Service RPC `dictation.start`).
+    pub fn start_dictation(&mut self, now_ns: u64) -> Vec<DesktopCommand> {
         let mut out = Vec::new();
-        match action {
-            MenuBarAction::StartDictation => {
-                self.start_dictation_transition(false, now_ns, &mut out);
-            }
-            MenuBarAction::StopDictation => {
-                if let Ok(fresh) = HotkeyStateMachine::new(self.hotkey_sm.config()) {
-                    self.hotkey_sm = fresh;
-                }
-                self.commit_dictation_transition(now_ns, &mut out);
-            }
-            MenuBarAction::StartMeeting => {
-                if !self.menu_state.meeting.active {
-                    self.menu_state.meeting.active = true;
-                    self.menu_state.meeting.elapsed_secs = 0;
-                    self.meeting_started_ns = Some(now_ns);
-                    let _ = self.hud_sm.handle_event(HudEvent::StartMeeting {
-                        timestamp_ns: now_ns,
-                    });
-                    out.push(DesktopCommand::StartMeeting);
-                    out.push(DesktopCommand::SyncUi);
-                }
-            }
-            MenuBarAction::StopMeeting => {
-                if self.menu_state.meeting.active {
-                    self.menu_state.meeting.active = false;
-                    self.meeting_started_ns = None;
-                    let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
-                    out.push(DesktopCommand::StopMeeting);
-                    out.push(DesktopCommand::SyncUi);
-                }
-            }
-            MenuBarAction::CopyLastTranscript => {
-                if let Some(text) = self.feed.latest_text() {
-                    let owned = text.to_owned();
-                    self.feed
-                        .set_delivery("Copied latest transcript to clipboard.".to_owned());
-                    out.push(DesktopCommand::CopyTextNow(owned));
-                    out.push(DesktopCommand::SyncUi);
-                } else {
-                    out.push(DesktopCommand::CopyLastTranscript);
-                }
-            }
-            MenuBarAction::ExportLastTranscript => out.push(DesktopCommand::ExportLastTranscript),
-            MenuBarAction::OpenTranscriptsFolder => {
-                out.push(DesktopCommand::OpenLocalPath(
-                    self.paths.transcripts_dir.clone(),
-                ));
-            }
-            MenuBarAction::OpenSnippets => {
-                out.push(DesktopCommand::OpenLocalPath(
-                    self.paths.snippets_path.clone(),
-                ));
-            }
-            MenuBarAction::OpenPersonalDictionary => {
-                out.push(DesktopCommand::OpenLocalPath(
-                    self.paths.dictionary_path.clone(),
-                ));
-            }
-            MenuBarAction::ToggleControlSocket => {
-                self.menu_state.control_socket_enabled = !self.menu_state.control_socket_enabled;
-                let enabled = self.menu_state.control_socket_enabled;
-                self.feed.set_delivery(if enabled {
-                    "OwO Mux local query socket (control.sock) enabled.".to_owned()
-                } else {
-                    "OwO Mux local query socket (control.sock) disabled.".to_owned()
-                });
-                out.push(DesktopCommand::SetControlSocketEnabled(enabled));
-                out.push(DesktopCommand::SyncUi);
-            }
-            MenuBarAction::OpenSystemSettings(pane) => {
-                out.push(DesktopCommand::OpenSystemSettings(pane));
-            }
-            MenuBarAction::OpenSettings => out.push(DesktopCommand::OpenSettings),
-            MenuBarAction::FlagLastDictation => {
-                if self.menu_state.feedback_enabled {
-                    self.feed.set_delivery(
-                        "Flagged last dictation in encrypted local feedback vault.".to_owned(),
-                    );
-                    out.push(DesktopCommand::FlagLastDictation);
-                    out.push(DesktopCommand::SyncUi);
-                }
-            }
-            MenuBarAction::Quit => out.push(DesktopCommand::Quit),
+        self.start_dictation_transition(false, now_ns, &mut out);
+        out
+    }
+
+    /// Commits the active dictation session (called by Service RPC `dictation.stop`).
+    pub fn stop_dictation(&mut self, now_ns: u64) -> Vec<DesktopCommand> {
+        let mut out = Vec::new();
+        if let Ok(fresh) = HotkeyStateMachine::new(self.hotkey_sm.config()) {
+            self.hotkey_sm = fresh;
+        }
+        self.commit_dictation_transition(now_ns, &mut out);
+        out
+    }
+
+    /// Starts dual-channel Meeting Mode recording (called by Service RPC `meeting.start`).
+    pub fn start_meeting(&mut self, now_ns: u64) -> Vec<DesktopCommand> {
+        let mut out = Vec::new();
+        if !self.daemon_status.meeting.active {
+            self.daemon_status.meeting.active = true;
+            self.daemon_status.meeting.elapsed_secs = 0;
+            self.meeting_started_ns = Some(now_ns);
+            let _ = self.hud_sm.handle_event(HudEvent::StartMeeting {
+                timestamp_ns: now_ns,
+            });
+            out.push(DesktopCommand::StartMeeting);
+            out.push(DesktopCommand::SyncUi);
+        }
+        out
+    }
+
+    /// Stops dual-channel Meeting Mode recording (called by Service RPC `meeting.stop`).
+    pub fn stop_meeting(&mut self) -> Vec<DesktopCommand> {
+        let mut out = Vec::new();
+        if self.daemon_status.meeting.active {
+            self.daemon_status.meeting.active = false;
+            self.meeting_started_ns = None;
+            let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
+            out.push(DesktopCommand::StopMeeting);
+            out.push(DesktopCommand::SyncUi);
+        }
+        out
+    }
+
+    /// Copies the latest transcript to the clipboard (called by Service RPC `transcript.copy_last`).
+    pub fn copy_last_transcript(&mut self) -> Vec<DesktopCommand> {
+        let mut out = Vec::new();
+        if let Some(text) = self.feed.latest_text() {
+            let owned = text.to_owned();
+            self.feed
+                .set_delivery("Copied latest transcript to clipboard.".to_owned());
+            out.push(DesktopCommand::CopyTextNow(owned));
+            out.push(DesktopCommand::SyncUi);
+        } else {
+            out.push(DesktopCommand::CopyLastTranscript);
+        }
+        out
+    }
+
+    /// Flags the most recent dictation trace in the opt-in feedback vault
+    /// (called by Service RPC `transcript.flag_last`).
+    pub fn flag_last_dictation(&mut self) -> Vec<DesktopCommand> {
+        let mut out = Vec::new();
+        if self.daemon_status.feedback_enabled {
+            self.feed.set_delivery(
+                "Flagged last dictation in encrypted local feedback vault.".to_owned(),
+            );
+            out.push(DesktopCommand::FlagLastDictation);
+            out.push(DesktopCommand::SyncUi);
         }
         out
     }
@@ -935,7 +901,7 @@ impl LiveDesktopCoordinator {
             WorkerEvent::InitialTranscriptsLoaded { entries } => {
                 if let Some(first) = entries.first() {
                     self.last_transcript_id = Some(first.id.clone());
-                    self.menu_state.has_last_transcript = true;
+                    self.daemon_status.has_last_transcript = true;
                     self.feed.set_delivery(format!(
                         "Loaded {} saved transcript(s) from encrypted local store.",
                         entries.len()
@@ -947,7 +913,7 @@ impl LiveDesktopCoordinator {
             }
             WorkerEvent::MicrophoneActive { session_id } => {
                 if self.active_dictation_id == Some(session_id) {
-                    self.menu_state.permissions.microphone = MicrophoneTccStatus::Granted;
+                    self.daemon_status.permissions.microphone = MicrophoneTccStatus::Granted;
                     self.feed.set_delivery(
                         "Listening to microphone… pauses format live, release hotkey to paste."
                             .to_owned(),
@@ -961,7 +927,7 @@ impl LiveDesktopCoordinator {
                 live_text,
             } => {
                 if self.active_dictation_id == Some(session_id)
-                    && self.menu_state.dictation != DictationDisplayState::CommandMode
+                    && self.daemon_status.dictation != DictationDisplayState::CommandMode
                     && !live_text.trim().is_empty()
                 {
                     self.feed.push_entry(TranscriptEntry {
@@ -987,13 +953,13 @@ impl LiveDesktopCoordinator {
                 self.active_dictation_id = None;
                 self.clear_hands_free_hotkey_state();
                 self.feed.remove_entry(&format!("live-{session_id}"));
-                self.menu_state.dictation = DictationDisplayState::Idle;
+                self.daemon_status.dictation = DictationDisplayState::Idle;
                 let entry_id = record_id
                     .clone()
                     .unwrap_or_else(|| format!("dict-{now_ns}"));
                 if let Some(id) = record_id {
                     self.last_transcript_id = Some(id);
-                    self.menu_state.has_last_transcript = true;
+                    self.daemon_status.has_last_transcript = true;
                 }
                 self.feed.push_entry(TranscriptEntry {
                     id: entry_id,
@@ -1015,7 +981,7 @@ impl LiveDesktopCoordinator {
                 self.active_dictation_id = None;
                 self.clear_hands_free_hotkey_state();
                 self.feed.remove_entry(&format!("live-{session_id}"));
-                self.menu_state.dictation = DictationDisplayState::Idle;
+                self.daemon_status.dictation = DictationDisplayState::Idle;
                 self.feed.set_delivery(
                     "Last: No speech recognized (check mic input / hold slightly longer)"
                         .to_owned(),
@@ -1031,7 +997,7 @@ impl LiveDesktopCoordinator {
                 self.active_dictation_id = None;
                 self.clear_hands_free_hotkey_state();
                 self.feed.remove_entry(&format!("live-{session_id}"));
-                self.menu_state.dictation = DictationDisplayState::Idle;
+                self.daemon_status.dictation = DictationDisplayState::Idle;
                 self.feed.set_delivery(format!("Last: Aborted ({reason})"));
                 self.refresh_feed_status();
                 let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
@@ -1044,9 +1010,9 @@ impl LiveDesktopCoordinator {
                 self.active_dictation_id = None;
                 self.clear_hands_free_hotkey_state();
                 self.feed.remove_entry(&format!("live-{session_id}"));
-                self.menu_state.dictation = DictationDisplayState::Idle;
+                self.daemon_status.dictation = DictationDisplayState::Idle;
                 if reason.to_ascii_lowercase().contains("microphone") {
-                    self.menu_state.permissions.microphone = MicrophoneTccStatus::Denied;
+                    self.daemon_status.permissions.microphone = MicrophoneTccStatus::Denied;
                 }
                 self.show_last_error(&reason);
                 let _ = self.hud_sm.handle_event(HudEvent::ShowError {
@@ -1057,13 +1023,13 @@ impl LiveDesktopCoordinator {
             WorkerEvent::MeetingStarted { record_id } => {
                 self.refresh_trigger_notice();
                 self.last_transcript_id = Some(record_id);
-                self.menu_state.has_last_transcript = true;
-                self.menu_state.permissions.audio_capture =
+                self.daemon_status.has_last_transcript = true;
+                self.daemon_status.permissions.audio_capture =
                     AudioCaptureTccStatus::ActiveAudioDetected;
                 out.push(DesktopCommand::SyncUi);
             }
             WorkerEvent::MeetingAudioCaptureDenied => {
-                self.menu_state.permissions.audio_capture =
+                self.daemon_status.permissions.audio_capture =
                     AudioCaptureTccStatus::SilentZeroDetected;
                 out.push(DesktopCommand::SyncUi);
             }
@@ -1071,10 +1037,10 @@ impl LiveDesktopCoordinator {
                 record_id,
                 dropped_samples,
             } => {
-                self.menu_state.meeting.active = false;
+                self.daemon_status.meeting.active = false;
                 self.meeting_started_ns = None;
                 self.last_transcript_id = Some(record_id);
-                self.menu_state.has_last_transcript = true;
+                self.daemon_status.has_last_transcript = true;
                 if dropped_samples > 0 {
                     self.show_last_error(&format!(
                         "meeting audio dropped {dropped_samples} samples; the transcript may have gaps"
@@ -1090,7 +1056,7 @@ impl LiveDesktopCoordinator {
                 out.push(DesktopCommand::SyncUi);
             }
             WorkerEvent::MeetingFailed { reason } => {
-                self.menu_state.meeting.active = false;
+                self.daemon_status.meeting.active = false;
                 self.meeting_started_ns = None;
                 self.show_last_error(&reason);
                 let _ = self.hud_sm.handle_event(HudEvent::ShowError {
@@ -1138,7 +1104,7 @@ impl LiveDesktopCoordinator {
             && now_ns >= deadline_ns
         {
             self.pending_short_tap_hide_deadline_ns = None;
-            if self.active_dictation_id.is_none() && !self.menu_state.meeting.active {
+            if self.active_dictation_id.is_none() && !self.daemon_status.meeting.active {
                 let _ = self.hud_sm.handle_event(HudEvent::ReturnToIdle);
             }
         }
@@ -1148,11 +1114,11 @@ impl LiveDesktopCoordinator {
         }
 
         if let Some(started_ns) = self.meeting_started_ns
-            && self.menu_state.meeting.active
+            && self.daemon_status.meeting.active
         {
             let elapsed_secs = now_ns.saturating_sub(started_ns) / 1_000_000_000;
-            if elapsed_secs != self.menu_state.meeting.elapsed_secs {
-                self.menu_state.meeting.elapsed_secs = elapsed_secs;
+            if elapsed_secs != self.daemon_status.meeting.elapsed_secs {
+                self.daemon_status.meeting.elapsed_secs = elapsed_secs;
                 need_sync = true;
             }
         }
@@ -1180,13 +1146,13 @@ impl LiveDesktopCoordinator {
         }
     }
 
-    /// Shows `reason` in the feed's delivery line and as the menu bar notice until the next
+    /// Shows `reason` in the feed's delivery line and runtime notice until the next
     /// dictation or meeting starts. An Accessibility fallback notice stays first, since it is
     /// the one the user can act on.
     fn show_last_error(&mut self, reason: &str) {
         let error = format!("Last error: {reason}");
         self.feed.set_delivery(error.clone());
-        self.menu_state.notice = Some(match self.trigger_notice() {
+        self.daemon_status.notice = Some(match self.trigger_notice() {
             Some(fallback) => format!("{fallback} · {error}"),
             None => error,
         });
@@ -1196,15 +1162,15 @@ impl LiveDesktopCoordinator {
     /// Pushes the status line and whether dictation is active into the transcript feed.
     fn refresh_feed_status(&mut self) {
         self.feed.set_status(
-            format_status_line(&self.menu_state, &self.backends),
-            self.menu_state.dictation.is_active(),
+            format_status_line(&self.daemon_status, &self.backends),
+            self.daemon_status.dictation.is_active(),
         );
     }
 
     /// Opens a dictation session.
     ///
     /// If one is already active, `command_mode` upgrades it to Command Mode and nothing else changes.
-    /// Otherwise allocates a session id, moves menu, feed and HUD to listening and emits
+    /// Otherwise allocates a session id, moves status, feed and HUD to listening and emits
     /// `StartDictation` plus `SyncUi`.
     fn start_dictation_transition(
         &mut self,
@@ -1216,7 +1182,7 @@ impl LiveDesktopCoordinator {
         if let Some(session_id) = self.active_dictation_id {
             if command_mode {
                 self.feed.remove_entry(&format!("live-{session_id}"));
-                self.menu_state.dictation = DictationDisplayState::CommandMode;
+                self.daemon_status.dictation = DictationDisplayState::CommandMode;
                 self.feed
                     .set_delivery("Command Mode active — speak rewrite instruction…".to_owned());
                 self.refresh_feed_status();
@@ -1231,7 +1197,7 @@ impl LiveDesktopCoordinator {
         let session_id = self.next_dictation_id;
         self.next_dictation_id = self.next_dictation_id.saturating_add(1);
         self.active_dictation_id = Some(session_id);
-        self.menu_state.dictation = if command_mode {
+        self.daemon_status.dictation = if command_mode {
             DictationDisplayState::CommandMode
         } else {
             DictationDisplayState::Listening
@@ -1261,7 +1227,7 @@ impl LiveDesktopCoordinator {
         let Some(session_id) = self.active_dictation_id else {
             return;
         };
-        self.menu_state.dictation = DictationDisplayState::Transcribing;
+        self.daemon_status.dictation = DictationDisplayState::Transcribing;
         self.feed
             .set_delivery("Transcribing locally on Apple Silicon…".to_owned());
         self.refresh_feed_status();
@@ -1290,7 +1256,7 @@ impl LiveDesktopCoordinator {
             return;
         };
         self.feed.remove_entry(&format!("live-{session_id}"));
-        self.menu_state.dictation = DictationDisplayState::Idle;
+        self.daemon_status.dictation = DictationDisplayState::Idle;
         self.refresh_feed_status();
         if defer_hud_hide_for_double_tap {
             // Keep the pill smoothly visible across the double-tap window so Tap 1 -> Tap 2
@@ -1308,8 +1274,8 @@ impl LiveDesktopCoordinator {
 
 /// One-line status text: dictation state, hotkey, ASR and cleanup backends (marking fallbacks,
 /// and LoRA when attached) and Accessibility.
-fn format_status_line(menu: &MenuBarState, backends: &RuntimeBackendStatus) -> String {
-    let ax_label = match menu.permissions.accessibility {
+fn format_status_line(status: &DaemonStatus, backends: &RuntimeBackendStatus) -> String {
+    let ax_label = match status.permissions.accessibility {
         AccessibilityStatus::Trusted => "Granted",
         AccessibilityStatus::NotTrusted => "Not Granted",
         AccessibilityStatus::TapUnavailable => "Re-toggle in Settings",
@@ -1322,8 +1288,8 @@ fn format_status_line(menu: &MenuBarState, backends: &RuntimeBackendStatus) -> S
     let fallback = |reason: &Option<String>| if reason.is_some() { " (FALLBACK)" } else { "" };
     format!(
         "Status: {}  •  {}  •  ASR: {}{}  •  Cleanup: {}{}  •  Accessibility: {ax_label}",
-        menu.dictation.label(),
-        menu.hotkey.label(),
+        status.dictation.label(),
+        status.hotkey.label(),
         backends.asr_flavor.label(),
         fallback(&backends.asr_fallback_reason),
         cleanup_suffix,
@@ -1368,11 +1334,6 @@ enum WorkerCommand {
     /// Copies a transcript to the pasteboard.
     CopyLastTranscript {
         /// Transcript to copy; `None` copies the worker's last one.
-        record_id: Option<String>,
-    },
-    /// Exports a transcript as Markdown.
-    ExportLastTranscript {
-        /// Transcript to export; `None` exports the worker's last one.
         record_id: Option<String>,
     },
     /// Flags a dictation's feedback trace as bad.
@@ -2610,20 +2571,6 @@ fn load_dictionary_entries(
     .unwrap_or_default()
 }
 
-/// The worker's XPC-reported backends in the doctor's shape (for Settings).
-fn doctor_backend_status(status: &RuntimeBackendStatus) -> DoctorBackendStatus {
-    DoctorBackendStatus {
-        asr: status.asr_flavor.label().to_owned(),
-        asr_fallback_reason: status.asr_fallback_reason.clone(),
-        cleanup: status.cleanup_backend.clone(),
-        cleanup_fallback_reason: status.cleanup_fallback_reason.clone(),
-        lora_adapter: status
-            .lora_adapter
-            .as_ref()
-            .map(|p| p.display().to_string()),
-    }
-}
-
 /// Prefixes an `owo-core.xpc` connect/configure error the way dictation failures report it.
 fn xpc_unavailable(err: &XpcCoreError) -> String {
     format!("owo-core.xpc unavailable: {err}")
@@ -3287,18 +3234,6 @@ fn run_pipeline_worker_loop(
                         && let Err(err) = copy_transcript_to_pasteboard(&paths, &id)
                     {
                         let reason = format!("copying the transcript failed: {err}");
-                        eprintln!("owo-ui: {reason}");
-                        send_while_running(
-                            &event_tx,
-                            WorkerEvent::TranscriptActionFailed { reason },
-                        );
-                    }
-                }
-                WorkerCommand::ExportLastTranscript { record_id } => {
-                    if let Some(id) = record_id
-                        && let Err(err) = export_transcript_markdown(&paths, &id)
-                    {
-                        let reason = format!("exporting the transcript failed: {err}");
                         eprintln!("owo-ui: {reason}");
                         send_while_running(
                             &event_tx,
@@ -4499,19 +4434,6 @@ fn copy_for_user(text: &str, delivery: &str) -> String {
     }
 }
 
-/// Exports the transcript as `<record_id>.md` into `~/Downloads` (the store dir when that is
-/// missing) and returns the written path. Fails on store or write errors.
-fn export_transcript_markdown(paths: &AppPaths, record_id: &str) -> AppResult<PathBuf> {
-    let store = TranscriptStore::open(&paths.store_dir, KeychainKeyProvider::default_speak())?;
-    let filename = format!("{record_id}.md");
-    let export_dir = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("Downloads"))
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| paths.store_dir.clone());
-    let written = store.export_markdown(record_id, &export_dir, &filename)?;
-    Ok(written)
-}
-
 /// Short snake_case label for `profile`, as shown in the UI and traces.
 fn app_profile_label(profile: AppProfile) -> &'static str {
     match profile {
@@ -4629,7 +4551,8 @@ fn resolve_ax_status(
 ) -> AccessibilityStatus {
     let live_ax = perms.accessibility_status();
     if live_ax == AccessibilityStatus::Trusted
-        && coordinator.menu_state.permissions.accessibility == AccessibilityStatus::TapUnavailable
+        && coordinator.daemon_status.permissions.accessibility
+            == AccessibilityStatus::TapUnavailable
     {
         AccessibilityStatus::TapUnavailable
     } else {
@@ -4680,8 +4603,8 @@ fn handle_service_rpc_request(
 ) -> (ControlResponse<ServiceRpcResponse>, Vec<DesktopCommand>) {
     match request {
         ServiceRpcRequest::DictationStart => {
-            let cmds = coordinator.on_menu_action(MenuBarAction::StartDictation, now_ns);
-            let dictation = coordinator.menu_state().dictation;
+            let cmds = coordinator.start_dictation(now_ns);
+            let dictation = coordinator.daemon_status().dictation;
             (
                 rpc_ok(ServiceRpcResponse::Dictation(DictationActionResponse {
                     active: dictation.is_active(),
@@ -4691,8 +4614,8 @@ fn handle_service_rpc_request(
             )
         }
         ServiceRpcRequest::DictationStop => {
-            let cmds = coordinator.on_menu_action(MenuBarAction::StopDictation, now_ns);
-            let dictation = coordinator.menu_state().dictation;
+            let cmds = coordinator.stop_dictation(now_ns);
+            let dictation = coordinator.daemon_status().dictation;
             (
                 rpc_ok(ServiceRpcResponse::Dictation(DictationActionResponse {
                     active: dictation.is_active(),
@@ -4702,8 +4625,8 @@ fn handle_service_rpc_request(
             )
         }
         ServiceRpcRequest::MeetingStart => {
-            let cmds = coordinator.on_menu_action(MenuBarAction::StartMeeting, now_ns);
-            let meeting = coordinator.menu_state().meeting;
+            let cmds = coordinator.start_meeting(now_ns);
+            let meeting = coordinator.daemon_status().meeting;
             (
                 rpc_ok(ServiceRpcResponse::Meeting(MeetingActionResponse {
                     active: meeting.active,
@@ -4713,8 +4636,8 @@ fn handle_service_rpc_request(
             )
         }
         ServiceRpcRequest::MeetingStop => {
-            let cmds = coordinator.on_menu_action(MenuBarAction::StopMeeting, now_ns);
-            let meeting = coordinator.menu_state().meeting;
+            let cmds = coordinator.stop_meeting();
+            let meeting = coordinator.daemon_status().meeting;
             (
                 rpc_ok(ServiceRpcResponse::Meeting(MeetingActionResponse {
                     active: meeting.active,
@@ -4724,7 +4647,7 @@ fn handle_service_rpc_request(
             )
         }
         ServiceRpcRequest::TranscriptCopyLast => {
-            if !coordinator.menu_state().has_last_transcript
+            if !coordinator.daemon_status().has_last_transcript
                 && coordinator.feed.latest_text().is_none()
             {
                 return (
@@ -4733,7 +4656,7 @@ fn handle_service_rpc_request(
                 );
             }
             let record_id = coordinator.last_transcript_id().map(ToOwned::to_owned);
-            let cmds = coordinator.on_menu_action(MenuBarAction::CopyLastTranscript, now_ns);
+            let cmds = coordinator.copy_last_transcript();
             (
                 rpc_ok(ServiceRpcResponse::TranscriptCopy(TranscriptCopyResponse {
                     copied: true,
@@ -4743,20 +4666,20 @@ fn handle_service_rpc_request(
             )
         }
         ServiceRpcRequest::TranscriptFlagLast => {
-            if !coordinator.menu_state().feedback_enabled {
+            if !coordinator.daemon_status().feedback_enabled {
                 return (
                     rpc_err("disabled", "feedback vault is disabled in speak.toml"),
                     Vec::new(),
                 );
             }
-            if !coordinator.menu_state().has_last_transcript {
+            if !coordinator.daemon_status().has_last_transcript {
                 return (
                     rpc_err("not_found", "no dictation available to flag"),
                     Vec::new(),
                 );
             }
             let trace_id = coordinator.last_transcript_id().map(ToOwned::to_owned);
-            let cmds = coordinator.on_menu_action(MenuBarAction::FlagLastDictation, now_ns);
+            let cmds = coordinator.flag_last_dictation();
             (
                 rpc_ok(ServiceRpcResponse::TranscriptFlag(TranscriptFlagResponse {
                     flagged: true,
@@ -4768,9 +4691,9 @@ fn handle_service_rpc_request(
         ServiceRpcRequest::PermissionsStatus => {
             let mic = perms.microphone_status();
             let ax = resolve_ax_status(coordinator, perms);
-            coordinator.menu_state.permissions.microphone = mic;
-            coordinator.menu_state.permissions.accessibility = ax;
-            let audio_capture = coordinator.menu_state.permissions.audio_capture;
+            coordinator.daemon_status.permissions.microphone = mic;
+            coordinator.daemon_status.permissions.accessibility = ax;
+            let audio_capture = coordinator.daemon_status.permissions.audio_capture;
             (
                 rpc_ok(ServiceRpcResponse::PermissionsStatus(
                     PermissionsStatusResponse {
@@ -4785,7 +4708,7 @@ fn handle_service_rpc_request(
         ServiceRpcRequest::PermissionsRequest { permission } => match permission {
             ServicePermissionKind::Microphone => {
                 let current = perms.microphone_status();
-                coordinator.menu_state.permissions.microphone = current;
+                coordinator.daemon_status.permissions.microphone = current;
                 match current {
                     MicrophoneTccStatus::Granted => (
                         rpc_ok(ServiceRpcResponse::PermissionRequest(
@@ -4799,7 +4722,7 @@ fn handle_service_rpc_request(
                     ),
                     MicrophoneTccStatus::NotDetermined => {
                         let after = perms.request_microphone();
-                        coordinator.menu_state.permissions.microphone = after;
+                        coordinator.daemon_status.permissions.microphone = after;
                         (
                             rpc_ok(ServiceRpcResponse::PermissionRequest(
                                 PermissionRequestResponse {
@@ -4823,7 +4746,7 @@ fn handle_service_rpc_request(
             }
             ServicePermissionKind::Accessibility => {
                 let current = resolve_ax_status(coordinator, perms);
-                coordinator.menu_state.permissions.accessibility = current;
+                coordinator.daemon_status.permissions.accessibility = current;
                 match current {
                     AccessibilityStatus::Trusted => (
                         rpc_ok(ServiceRpcResponse::PermissionRequest(
@@ -4837,7 +4760,7 @@ fn handle_service_rpc_request(
                     ),
                     AccessibilityStatus::NotTrusted => {
                         let after = perms.request_accessibility();
-                        coordinator.menu_state.permissions.accessibility = after;
+                        coordinator.daemon_status.permissions.accessibility = after;
                         (
                             rpc_ok(ServiceRpcResponse::PermissionRequest(
                                 PermissionRequestResponse {
@@ -4860,7 +4783,7 @@ fn handle_service_rpc_request(
                 }
             }
             ServicePermissionKind::AudioCapture => {
-                let current = coordinator.menu_state.permissions.audio_capture;
+                let current = coordinator.daemon_status.permissions.audio_capture;
                 if current == AudioCaptureTccStatus::ActiveAudioDetected {
                     (
                         rpc_ok(ServiceRpcResponse::PermissionRequest(
@@ -5134,8 +5057,6 @@ struct LiveLoopState {
     event_tap: Option<EventTapHandle>,
     /// HUD actions from the pill.
     hud_rx: mpsc::Receiver<HudAction>,
-    /// Actions from the menu bar.
-    menu_rx: mpsc::Receiver<MenuBarAction>,
     /// The HUD pill window.
     pill: OwOPillWindow,
     /// Metal waveform renderer; `None` when Metal is unavailable.
@@ -5146,16 +5067,8 @@ struct LiveLoopState {
     last_theme_poll_ns: u64,
     /// `speak.toml` modification time at the last trigger check.
     speak_config_mtime: Option<SystemTime>,
-    /// Token authorising `owo-speak://` settings URLs for this launch; `None` when it could not be made.
-    settings_token: Option<String>,
-    /// Whether the `kAEGetURL` Apple Event handler is installed (done once, on the first tick).
-    url_handler_registered: bool,
-    /// Application Support directory holding the settings page.
-    app_support_dir: PathBuf,
     /// Monotonic ns of the last tap health check.
     last_health_check_ns: u64,
-    /// The native menu bar.
-    menubar: NativeMenuBarController,
     /// The live-pipeline worker.
     worker: LivePipelineWorker,
     /// Set once Quit begins, so later ticks do nothing.
@@ -5168,8 +5081,44 @@ struct LiveTimerIvars {
     state: RefCell<Option<LiveLoopState>>,
 }
 
+/// Spawns `owo ui speak --detach` (or posts the missing-`owo` notification) off the main thread.
+fn spawn_open_settings_surface() {
+    let spawned = thread::Builder::new()
+        .name("owo-open-settings".to_owned())
+        .spawn(|| {
+            if let Err(err) = open_settings_surface() {
+                eprintln!("owo-ui: opening settings failed: {err}");
+            }
+        });
+    if let Err(err) = spawned {
+        eprintln!("owo-ui: failed to spawn Open Settings thread: {err}");
+    }
+}
+
+/// Cleanly tears down all live-loop handles (`control.sock` helper, hotkeys, event tap, worker,
+/// and Metal display link) when `OwO Speak.app` terminates.
+fn teardown_live_loop(state: &mut LiveLoopState) {
+    if state.shutting_down.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    state.control_socket_helper.stop();
+    if let Some(hotkey) = state.carbon_hotkey.as_mut() {
+        hotkey.stop();
+    }
+    if let Some(flag_hk) = state.flag_hotkey.as_mut() {
+        flag_hk.stop();
+    }
+    if let Some(tap) = state.event_tap.as_mut() {
+        tap.stop();
+    }
+    state.worker.shutdown();
+    if let Some(wf) = state.waveform.as_ref() {
+        wf.invalidate();
+    }
+}
+
 define_class!(
-    /// Main-thread `NSObject` the UI tick timer and the `kAEGetURL` handler call into.
+    /// Main-thread `NSObject` acting as the UI tick timer target and `NSApplication` delegate.
     ///
     /// Owns the whole live loop state through its ivars, so AppKit callbacks reach it only here.
     #[unsafe(super(NSObject))]
@@ -5180,42 +5129,38 @@ define_class!(
     unsafe impl NSObjectProtocol for LiveTickTarget {}
 
     impl LiveTickTarget {
-        /// `kAEGetURL` handler for `owo-speak://` settings write-back from the web app.
-        #[unsafe(method(handleGetURLEvent:withReplyEvent:))]
-        fn handle_get_url_event(&self, event: &AnyObject, _reply: &AnyObject) {
-            // SAFETY: `event` is the `NSAppleEventDescriptor` AppKit passes to Apple Event
-            // handlers; `paramDescriptorForKeyword:` / `stringValue` return nil-able objects.
-            let url: Option<Retained<NSString>> = unsafe {
-                let param: Option<Retained<AnyObject>> =
-                    msg_send![event, paramDescriptorForKeyword: KEY_DIRECT_OBJECT];
-                match param {
-                    Some(param) => msg_send![&*param, stringValue],
-                    None => None,
-                }
-            };
-            let Some(url) = url else {
-                return;
-            };
-            match self.ivars().state.try_borrow_mut() {
-                Ok(mut guard) => {
-                    if let Some(state) = guard.as_mut() {
-                        apply_settings_url(state, &url.to_string());
-                    }
-                }
-                Err(_) => eprintln!("owo-ui: settings URL arrived mid-tick; ignored"),
+        /// `NSApplicationDelegate` relaunch hook: opening an already-running `OwO Speak.app`
+        /// launches `owo ui speak --detach` (or notifies with the install command if `owo` is absent).
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn application_should_handle_reopen(
+            &self,
+            _sender: &AnyObject,
+            _has_visible_windows: bool,
+        ) -> bool {
+            spawn_open_settings_surface();
+            false
+        }
+
+        /// `NSApplicationDelegate` termination hook: cleanly stops hotkeys, event tap, control
+        /// socket helper, worker thread, and Metal display link before exit.
+        #[unsafe(method(applicationWillTerminate:))]
+        fn application_will_terminate(&self, _notification: &AnyObject) {
+            if let Ok(mut guard) = self.ivars().state.try_borrow_mut()
+                && let Some(state) = guard.as_mut()
+            {
+                teardown_live_loop(state);
             }
         }
 
-        /// One UI tick (`UI_TICK_INTERVAL_SECS`): drains hotkey, HUD, menu and worker events into
-        /// the coordinator and runs the commands it returns.
+        /// One UI tick (`UI_TICK_INTERVAL_SECS`): drains hotkey, HUD, Service RPC, and worker
+        /// events into the coordinator and runs the commands it returns.
         ///
-        /// Registers the `kAEGetURL` handler on the first tick. Forwards committed dictations,
-        /// meeting changes and feedback flags to the control socket. Every
-        /// `TAP_HEALTH_CHECK_INTERVAL_NS` it drops a dead event tap and re-probes Accessibility
-        /// and the `Fn` conflict; every `THEME_POLL_INTERVAL_NS` it reloads the theme and the
-        /// trigger from `speak.toml`. On `Quit` it stops the hotkeys, worker and menu, removes
-        /// the settings page and terminates the app. Does nothing off the main thread, after
-        /// teardown, or once shutting down.
+        /// Forwards committed dictations, meeting changes and feedback flags to the control
+        /// socket. Every `TAP_HEALTH_CHECK_INTERVAL_NS` it drops a dead event tap and re-probes
+        /// Accessibility and the `Fn` conflict; every `THEME_POLL_INTERVAL_NS` it reloads the
+        /// theme and the trigger from `speak.toml`. On `Quit` it stops the hotkeys and worker
+        /// and terminates the app. Does nothing off the main thread, after teardown, or once
+        /// shutting down.
         #[unsafe(method(onTick:))]
         fn on_tick(&self, _timer: &NSTimer) {
             let Some(mtm) = MainThreadMarker::new() else {
@@ -5227,23 +5172,6 @@ define_class!(
             };
             if state.shutting_down.load(Ordering::Relaxed) {
                 return;
-            }
-            if !state.url_handler_registered {
-                state.url_handler_registered = true;
-                // SAFETY: `self` implements `handleGetURLEvent:withReplyEvent:` and is retained by
-                // the runloop timer for the app's lifetime. Registered on the first tick, after
-                // `finishLaunching`, so AppKit's own `kAEGetURL` setup cannot replace it.
-                unsafe {
-                    let manager: Retained<AnyObject> =
-                        msg_send![objc2::class!(NSAppleEventManager), sharedAppleEventManager];
-                    let () = msg_send![
-                        &*manager,
-                        setEventHandler: self,
-                        andSelector: sel!(handleGetURLEvent:withReplyEvent:),
-                        forEventClass: K_INTERNET_EVENT_CLASS,
-                        andEventID: K_AE_GET_URL,
-                    ];
-                }
             }
 
             let now_ns = monotonic_uptime_ns();
@@ -5268,9 +5196,6 @@ define_class!(
             }
             while let Ok(hud_action) = state.hud_rx.try_recv() {
                 commands.extend(state.coordinator.on_hud_action(hud_action, now_ns));
-            }
-            while let Ok(menu_action) = state.menu_rx.try_recv() {
-                commands.extend(state.coordinator.on_menu_action(menu_action, now_ns));
             }
             for rpc_req in state.control_socket_helper.drain_rpc_requests() {
                 let (response, rpc_cmds) = handle_service_rpc_request(
@@ -5356,7 +5281,6 @@ define_class!(
             }
 
             let mut need_sync = false;
-            let mut should_quit = false;
 
             for cmd in commands {
                 match cmd {
@@ -5450,33 +5374,6 @@ define_class!(
                             need_sync = true;
                         }
                     }
-                    DesktopCommand::OpenSystemSettings(pane) => {
-                        if let Err(err) = open_system_settings_pane(pane) {
-                            eprintln!("owo-ui: opening System Settings failed: {err}");
-                        }
-                    }
-                    DesktopCommand::OpenLocalPath(path) => {
-                        match Command::new("/usr/bin/open").arg(&path).status() {
-                            Ok(status) if status.success() => {}
-                            Ok(status) => eprintln!("owo-ui: opening a local path failed: {status}"),
-                            Err(err) => eprintln!("owo-ui: opening a local path failed: {err}"),
-                        }
-                    }
-                    DesktopCommand::OpenSettings => {
-                        let token = state.settings_token.clone();
-                        let notice = state.coordinator.menu_state().notice.clone();
-                        let live = doctor_backend_status(state.coordinator.runtime_backends());
-                        let spawned = thread::Builder::new()
-                            .name("owo-open-settings".to_owned())
-                            .spawn(move || {
-                                if let Err(err) = open_settings(token, notice, Some(live)) {
-                                    eprintln!("owo-ui: Open Settings failed: {err}");
-                                }
-                            });
-                        if let Err(err) = spawned {
-                            eprintln!("owo-ui: failed to spawn Open Settings thread: {err}");
-                        }
-                    }
                     DesktopCommand::CopyTextNow(text) => {
                         let mut pb = RealPasteboardBackend;
                         if let Err(err) = pb.write_transient_string(&text, USER_COPY_MARKERS) {
@@ -5489,45 +5386,11 @@ define_class!(
                             .worker
                             .send(WorkerCommand::CopyLastTranscript { record_id });
                     }
-                    DesktopCommand::ExportLastTranscript => {
-                        let record_id = state.coordinator.last_transcript_id().map(ToOwned::to_owned);
-                        state
-                            .worker
-                            .send(WorkerCommand::ExportLastTranscript { record_id });
-                    }
                     DesktopCommand::FlagLastDictation => {
                         let record_id = state.coordinator.last_transcript_id().map(ToOwned::to_owned);
                         state
                             .worker
                             .send(WorkerCommand::FlagLastDictation { record_id });
-                    }
-                    DesktopCommand::SetControlSocketEnabled(enabled) => {
-                        // Never overwrite an unreadable speak.toml with defaults (the reload poll
-                        // would then switch the live trigger back to Fn).
-                        match load_speak_config(&state.config_path) {
-                            Ok(mut cfg) => {
-                                cfg.mux_control_socket_enabled = enabled;
-                                if let Err(err) = save_speak_config(&state.config_path, &cfg) {
-                                    eprintln!(
-                                        "owo-ui: failed to save speak.toml control.sock toggle: {err}"
-                                    );
-                                }
-                            }
-                            Err(err) => eprintln!(
-                                "owo-ui: not saving control.sock toggle over unreadable speak.toml: {err}"
-                            ),
-                        }
-                        if enabled {
-                            state.control_socket_helper.start();
-                            state
-                                .control_socket_helper
-                                .sync_state(state.coordinator.control_live_state());
-                        } else {
-                            state.control_socket_helper.stop();
-                        }
-                    }
-                    DesktopCommand::Quit => {
-                        should_quit = true;
                     }
                 }
             }
@@ -5553,36 +5416,9 @@ define_class!(
                 if let Some(wf) = state.waveform.as_mut() {
                     wf.set_hud_state(hud_state);
                 }
-                state.menubar.update(state.coordinator.menu_state(), mtm);
                 state
                     .control_socket_helper
                     .sync_state(state.coordinator.control_live_state());
-            }
-
-            if should_quit {
-                state.shutting_down.store(true, Ordering::Relaxed);
-                state.control_socket_helper.stop();
-                if let Some(hotkey) = state.carbon_hotkey.as_mut() {
-                    hotkey.stop();
-                }
-                if let Some(flag_hk) = state.flag_hotkey.as_mut() {
-                    flag_hk.stop();
-                }
-                if let Some(tap) = state.event_tap.as_mut() {
-                    tap.stop();
-                }
-                state.worker.shutdown();
-                if let Some(wf) = state.waveform.as_ref() {
-                    wf.invalidate();
-                }
-                state.menubar.shutdown();
-                match std::fs::remove_file(settings_bundle_path(&state.app_support_dir)) {
-                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                        eprintln!("owo-ui: failed to remove settings bundle: {err}");
-                    }
-                    _ => {}
-                }
-                NSApplication::sharedApplication(mtm).terminate(None);
             }
         }
     }
@@ -5613,13 +5449,6 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     let mut config = config;
     config.hud.resting_pill_enabled = speak_cfg.hud.resting_pill_enabled;
 
-    let menu_paths = MenuBarPaths {
-        transcripts_dir: paths.store_dir.clone(),
-        snippets_path: paths.vocab_dir.join("snippets.toml"),
-        dictionary_path: paths.vocab_dir.join("dictionary.toml"),
-        control_socket_path: paths.control_socket_path.clone(),
-    };
-
     let ArmedTrigger {
         carbon_hotkey,
         event_tap,
@@ -5638,7 +5467,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     } else {
         None
     };
-    let mut coordinator = LiveDesktopCoordinator::new(&config, menu_paths, tap_armed, ax_status)?;
+    let mut coordinator = LiveDesktopCoordinator::new(&config, tap_armed, ax_status)?;
     coordinator.apply_armed_trigger(
         config.hotkey.trigger,
         tap_armed,
@@ -5653,7 +5482,6 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         control_socket_helper.sync_state(coordinator.control_live_state());
     }
     let (hud_tx, hud_rx) = mpsc::channel::<HudAction>();
-    let (menu_tx, menu_rx) = mpsc::channel::<MenuBarAction>();
 
     let initial_screen = active_screen_geometry(mtm).unwrap_or(ScreenGeometry {
         visible_frame: Rect::new(0.0, 0.0, 1440.0, 900.0),
@@ -5692,31 +5520,16 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         wf.set_hud_state(initial_hud_state);
     }
 
-    let menubar = NativeMenuBarController::new(
-        coordinator.menu_state(),
-        Arc::new(move |action| {
-            send_while_running(&menu_tx, action);
-        }),
-        mtm,
-    );
-
     let config_path = paths.config_path.clone();
-    let app_support_dir = paths.app_support_dir.clone();
-    // A crash skips the on-Quit cleanup; never leave a stale settings page behind.
-    match std::fs::remove_file(settings_bundle_path(&app_support_dir)) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-            eprintln!("owo-ui: failed to remove stale settings bundle: {err}");
-        }
-        _ => {}
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let login_item_env = std::env::var("OWO_SPEAK_LOGIN_ITEM").ok();
+    let is_login_item = is_login_item_launch(&args, login_item_env.as_deref());
+    match should_open_settings_on_first_run(&paths.app_support_dir, is_login_item) {
+        Ok(true) => spawn_open_settings_surface(),
+        Ok(false) => {}
+        Err(err) => eprintln!("owo-ui: first-run marker check failed: {err}"),
     }
     let speak_config_mtime = file_mtime(&config_path);
-    let settings_token = match new_settings_token() {
-        Ok(token) => Some(token),
-        Err(err) => {
-            eprintln!("owo-ui: settings web app will be read-only: {err}");
-            None
-        }
-    };
     let worker = LivePipelineWorker::spawn(paths, shared_meter)?;
     let shutting_down = Arc::new(AtomicBool::new(false));
     let last_theme_poll_ns = monotonic_uptime_ns();
@@ -5730,22 +5543,24 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
             flag_hotkey,
             event_tap,
             hud_rx,
-            menu_rx,
             pill,
             waveform,
             theme_watcher,
             last_theme_poll_ns,
             speak_config_mtime,
-            settings_token,
-            url_handler_registered: false,
-            app_support_dir,
             last_health_check_ns: last_theme_poll_ns,
-            menubar,
             worker,
             shutting_down,
         },
         mtm,
     );
+
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: `tick_target` implements `applicationShouldHandleReopen:hasVisibleWindows:` on the
+    // main thread and outlives `NSApplication::run()`.
+    unsafe {
+        let () = msg_send![&*app, setDelegate: &*tick_target];
+    }
 
     // SAFETY: `tick_target` implements `onTick:` on the main thread and is retained for the
     // duration of `NSApplication::run()`.
@@ -5760,22 +5575,24 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     };
     let main_run_loop = NSRunLoop::mainRunLoop();
     // SAFETY: Adding the timer to `NSRunLoopCommonModes` on the main thread keeps hotkey/meter
-    // polling alive even while the `NSStatusItem` menu is pulled down.
+    // polling alive across modal tracking loops.
     unsafe {
         main_run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
     }
 
-    NSApplication::sharedApplication(mtm).run();
+    app.run();
     timer.invalidate();
+    // SAFETY: Detach the delegate before `tick_target` drops so `NSApp` holds no dangling pointer.
+    unsafe {
+        let () = msg_send![&*app, setDelegate: std::ptr::null::<AnyObject>()];
+    }
+    if let Ok(mut guard) = tick_target.ivars().state.try_borrow_mut()
+        && let Some(state) = guard.as_mut()
+    {
+        teardown_live_loop(state);
+    }
     Ok(())
 }
-
-/// Apple Event class/ID for `owo-speak://` URL opens (`kInternetEventClass` / `kAEGetURL`).
-const K_INTERNET_EVENT_CLASS: u32 = u32::from_be_bytes(*b"GURL");
-/// Event ID of `kAEGetURL`, same four-char code as the class.
-const K_AE_GET_URL: u32 = u32::from_be_bytes(*b"GURL");
-/// `keyDirectObject` holding the URL string inside a `kAEGetURL` event.
-const KEY_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
 
 /// Hotkey handles produced by arming a trigger (Carbon `Cmd+O` and/or `CGEventTap`).
 struct ArmedTrigger {
@@ -5867,7 +5684,7 @@ fn arm_cmd_o_fallback(state: &mut LiveLoopState, mtm: MainThreadMarker) -> bool 
         return false;
     };
     state.carbon_hotkey = Some(handle);
-    let status = state.coordinator.menu_state().permissions.accessibility;
+    let status = state.coordinator.daemon_status().permissions.accessibility;
     if let Err(err) = state
         .coordinator
         .apply_armed_trigger(TriggerKey::Fn, false, status, true)
@@ -5882,8 +5699,8 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Re-arms the hotkey when `speak.toml`'s effective dictation trigger changed on disk (web app,
-/// `owo_speak_config_set`, `owo` CLI). Returns `true` when the menu bar needs a sync.
+/// Re-arms the hotkey when `speak.toml`'s effective dictation trigger changed on disk (`owo ui speak`,
+/// `owo_speak_config_set`, `owo` CLI). Returns `true` when daemon state needs a sync.
 fn reload_trigger_if_config_changed(state: &mut LiveLoopState, mtm: MainThreadMarker) -> bool {
     let mtime = file_mtime(&state.config_path);
     // Keep the old mtime while a session runs so the change applies once it ends.
@@ -5922,33 +5739,6 @@ fn reload_trigger_if_config_changed(state: &mut LiveLoopState, mtm: MainThreadMa
         eprintln!("owo-ui: failed to apply reloaded trigger: {err}");
     }
     true
-}
-
-/// Applies a token-checked `owo-speak://settings/set` URL by writing `speak.toml`; the
-/// `speak.toml` reload poll then re-arms the hotkey.
-fn apply_settings_url(state: &mut LiveLoopState, url: &str) {
-    let Some(token) = state.settings_token.as_deref() else {
-        eprintln!("owo-ui: settings URL rejected: no settings token this session");
-        return;
-    };
-    let trigger = match parse_settings_url(url, token) {
-        Ok(trigger) => trigger,
-        Err(err) => {
-            eprintln!("owo-ui: settings URL rejected: {err}");
-            return;
-        }
-    };
-    let mut cfg = match load_speak_config(&state.config_path) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            eprintln!("owo-ui: not overwriting unreadable speak.toml: {err}");
-            return;
-        }
-    };
-    cfg.hotkeys.dictation_shortcut = trigger_slug(trigger).to_owned();
-    if let Err(err) = save_speak_config(&state.config_path, &cfg) {
-        eprintln!("owo-ui: failed to save dictation trigger to speak.toml: {err}");
-    }
 }
 
 /// Shows the system Accessibility prompt once per process.
@@ -6370,12 +6160,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut coord = LiveDesktopCoordinator::new(
             &UiHostConfig::default(),
-            MenuBarPaths::from_home(Path::new("owo-test-home")),
             true,
             AccessibilityStatus::Trusted,
         )?;
         assert_eq!(coord.hud_state(), HudState::Resting);
-        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+        assert_eq!(coord.daemon_status().dictation, DictationDisplayState::Idle);
 
         let started = coord.on_hud_action(HudAction::StartDictation, 1_000_000_000);
         assert_eq!(
@@ -6390,7 +6179,7 @@ mod tests {
         );
         assert_eq!(coord.hud_state(), HudState::Listening);
         assert_eq!(
-            coord.menu_state().dictation,
+            coord.daemon_status().dictation,
             DictationDisplayState::Listening
         );
 
@@ -6411,7 +6200,7 @@ mod tests {
         );
         assert_eq!(coord.hud_state(), HudState::Processing);
         assert_eq!(
-            coord.menu_state().dictation,
+            coord.daemon_status().dictation,
             DictationDisplayState::Transcribing
         );
         assert!(
@@ -6423,20 +6212,20 @@ mod tests {
 
         let _ = coord.on_worker_event(WorkerEvent::DictationEmpty { session_id: 1 }, 2_500_000_000);
         assert_eq!(coord.hud_state(), HudState::Resting);
-        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+        assert_eq!(coord.daemon_status().dictation, DictationDisplayState::Idle);
 
-        let _ = coord.on_menu_action(MenuBarAction::StartMeeting, 3_000_000_000);
+        let _ = coord.start_meeting(3_000_000_000);
         assert_eq!(coord.hud_state(), HudState::MeetingRecording);
-        assert!(coord.menu_state().meeting.active);
+        assert!(coord.daemon_status().meeting.active);
         assert!(
             coord
                 .on_hud_action(HudAction::StartDictation, 3_100_000_000)
                 .is_empty()
         );
         assert_eq!(coord.hud_state(), HudState::MeetingRecording);
-        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+        assert_eq!(coord.daemon_status().dictation, DictationDisplayState::Idle);
 
-        let _ = coord.on_menu_action(MenuBarAction::StopMeeting, 4_000_000_000);
+        let _ = coord.stop_meeting();
         let started2 = coord.on_hud_action(HudAction::StartDictation, 4_500_000_000);
         assert_eq!(
             started2,
@@ -6533,7 +6322,7 @@ mod tests {
             flags: owo_macos::ModifierFlags::SECONDARY_FN.union(owo_macos::ModifierFlags::COMMAND),
         });
         assert_eq!(
-            coord.menu_state().dictation,
+            coord.daemon_status().dictation,
             DictationDisplayState::CommandMode
         );
         assert!(
@@ -6549,7 +6338,6 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut coord = LiveDesktopCoordinator::new(
             &UiHostConfig::default(),
-            MenuBarPaths::from_home(Path::new("owo-test-home")),
             true,
             AccessibilityStatus::Trusted,
         )?;
@@ -6561,7 +6349,7 @@ mod tests {
 
         assert!(coord.on_tap_event(esc_event(100_000_000)).is_empty());
         assert_eq!(coord.hud_state(), HudState::Resting);
-        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+        assert_eq!(coord.daemon_status().dictation, DictationDisplayState::Idle);
 
         let _ = coord.on_tap_event(RawTapEvent::FlagsChanged {
             timestamp_ns: 1_000_000_000,
@@ -6578,7 +6366,7 @@ mod tests {
             ]
         );
         assert_eq!(coord.hud_state(), HudState::Resting);
-        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+        assert_eq!(coord.daemon_status().dictation, DictationDisplayState::Idle);
 
         let _ = coord.on_tap_event(RawTapEvent::FlagsChanged {
             timestamp_ns: 2_000_000_000,
@@ -6602,7 +6390,7 @@ mod tests {
         );
         assert_eq!(coord.hud_state(), HudState::Processing);
         assert_eq!(
-            coord.menu_state().dictation,
+            coord.daemon_status().dictation,
             DictationDisplayState::Transcribing
         );
 
@@ -6615,7 +6403,7 @@ mod tests {
             ]
         );
         assert_eq!(coord.hud_state(), HudState::Resting);
-        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+        assert_eq!(coord.daemon_status().dictation, DictationDisplayState::Idle);
 
         assert!(
             coord
@@ -6634,7 +6422,7 @@ mod tests {
         let _ = coord.on_hud_action(HudAction::Commit, 3_500_000_000);
         assert_eq!(coord.hud_state(), HudState::Processing);
         assert_eq!(
-            coord.menu_state().dictation,
+            coord.daemon_status().dictation,
             DictationDisplayState::Transcribing
         );
         let pill_cancel = coord.on_hud_action(HudAction::Cancel, 3_600_000_000);
@@ -6646,7 +6434,7 @@ mod tests {
             ]
         );
         assert_eq!(coord.hud_state(), HudState::Resting);
-        assert_eq!(coord.menu_state().dictation, DictationDisplayState::Idle);
+        assert_eq!(coord.daemon_status().dictation, DictationDisplayState::Idle);
 
         assert!(coord.on_tap_event(esc_event(3_700_000_000)).is_empty());
         Ok(())
@@ -6780,7 +6568,6 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut coord = LiveDesktopCoordinator::new(
             &UiHostConfig::default(),
-            MenuBarPaths::from_home(Path::new("/nonexistent/home")),
             false,
             AccessibilityStatus::NotTrusted,
         )?;

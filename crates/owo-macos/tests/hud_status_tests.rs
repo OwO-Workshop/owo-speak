@@ -1,8 +1,5 @@
 //! Public-API headless integration tests for the OwO Pill floating HUD (`hud`),
-//! 120 Hz Metal procedural SDF waveform (`metal_waveform`), and native `NSStatusItem`
-//! Menu Bar (`menubar`).
-
-use std::path::Path;
+//! 120 Hz Metal procedural SDF waveform (`metal_waveform`), and headless daemon status (`status`).
 
 use owo_audio::meter::{MeterFrame, MeterRing};
 use owo_macos::error::{AccessibilityStatus, FnConflictStatus, MacOsResult};
@@ -13,14 +10,13 @@ use owo_macos::hud::{
     PillLayout, Point, Rect, ScreenCandidate, ScreenGeometry, SharedMeterBuffer, WaveformSmoother,
     anchor_pill_frame, detect_preferred_backdrop, pixel_align, select_active_screen,
 };
-use owo_macos::menubar::{
-    AudioCaptureTccStatus, DictationDisplayState, HotkeySummary, MeetingTimerState, MenuBarAction,
-    MenuBarItem, MenuBarPaths, MenuBarState, MicrophoneTccStatus, SystemSettingsPane,
-    TccPermissionsState, build_menu_model, format_elapsed_timer, status_bar_title,
-};
 use owo_macos::metal_waveform::{
     OWO_PILL_FRAGMENT_FN, OWO_PILL_MSL_SOURCE, OWO_PILL_VERTEX_FN, OwoPillUniforms,
     ShaderCompileOutcome, SharedHudRenderState, verify_shader_runtime_compilation,
+};
+use owo_macos::status::{
+    AudioCaptureTccStatus, DaemonStatus, DictationDisplayState, HotkeySummary, MeetingTimerState,
+    MicrophoneTccStatus, SystemSettingsPane, TccPermissionsState, format_elapsed_timer,
 };
 
 #[derive(Debug, Default)]
@@ -270,7 +266,7 @@ fn msl_shader_contains_required_entry_points_and_compiles_cleanly() -> MacOsResu
 }
 
 #[test]
-fn pill_layout_and_menu_bar_end_to_end_dispatch_contract() -> MacOsResult<()> {
+fn pill_layout_and_daemon_status_contract() -> MacOsResult<()> {
     let layout = PillLayout::from_config(HudConfig::default())?;
     assert!(layout.cancel_button.origin.x < layout.waveform_canvas.origin.x);
     assert!(
@@ -286,7 +282,7 @@ fn pill_layout_and_menu_bar_end_to_end_dispatch_contract() -> MacOsResult<()> {
         Some(HudAction::Commit)
     );
 
-    let state = MenuBarState {
+    let status = DaemonStatus {
         dictation: DictationDisplayState::CommandMode,
         hotkey: HotkeySummary::from_trigger(TriggerKey::Fn, true),
         fn_conflict: FnConflictStatus::StartDictation,
@@ -306,73 +302,22 @@ fn pill_layout_and_menu_bar_end_to_end_dispatch_contract() -> MacOsResult<()> {
     };
 
     assert_eq!(format_elapsed_timer(3_723), "01:02:03");
-    assert_eq!(status_bar_title(&state), " ● 01:02:03");
-
-    let model = build_menu_model(&state);
-    assert!(model.iter().any(|item| matches!(
-        item,
-        MenuBarItem::Info(text) if text.contains("Command Mode") && text.contains("Double-tap Fn")
-    )));
-    assert!(model.iter().any(|item| matches!(
-        item,
-        MenuBarItem::Action {
-            action: MenuBarAction::StopDictation,
-            enabled: true,
-            ..
-        }
-    )));
-    assert!(model.iter().any(|item| matches!(
-        item,
-        MenuBarItem::Action {
-            action: MenuBarAction::CopyLastTranscript,
-            enabled: true,
-            ..
-        }
-    )));
-    assert!(model.iter().any(|item| matches!(
-        item,
-        MenuBarItem::Action {
-            action: MenuBarAction::ToggleControlSocket,
-            checked: Some(false),
-            ..
-        }
-    )));
-    assert!(model.iter().any(|item| matches!(
-        item,
-        MenuBarItem::Action {
-            action: MenuBarAction::FlagLastDictation,
-            enabled: true,
-            ..
-        }
-    )));
-    // Flag Last Dictation is hidden when feedback_enabled is false (default fail-closed).
-    let default_model = build_menu_model(&MenuBarState::default());
-    assert!(!default_model.iter().any(|item| matches!(
-        item,
-        MenuBarItem::Action {
-            action: MenuBarAction::FlagLastDictation,
-            ..
-        }
-    )));
-    assert_eq!(
-        MenuBarAction::from_tag(
-            MenuBarAction::OpenSystemSettings(SystemSettingsPane::AudioCapture).tag()
-        ),
-        Some(MenuBarAction::OpenSystemSettings(
-            SystemSettingsPane::AudioCapture
-        ))
+    assert_eq!(status.meeting.formatted_elapsed(), "01:02:03");
+    assert!(status.dictation.is_active());
+    assert!(status.should_show_fn_conflict_warning());
+    assert!(
+        SystemSettingsPane::AudioCapture
+            .url_str()
+            .contains("Privacy_AudioCapture")
     );
 
-    let paths = MenuBarPaths::from_home(Path::new("/var/empty/home"));
-    assert!(paths.snippets_path.ends_with("snippets.toml"));
-    assert!(paths.dictionary_path.ends_with("dictionary.toml"));
-
-    // Verify zero forbidden private/WindowServer Screen Recording APIs in new modules.
+    // Verify zero forbidden private/WindowServer Screen Recording or NSStatusItem APIs.
     let hud_src = include_str!("../src/hud.rs");
     let metal_src = include_str!("../src/metal_waveform.rs");
-    let menu_src = include_str!("../src/menubar.rs");
-    for src in [hud_src, metal_src, menu_src] {
+    let status_src = include_str!("../src/status.rs");
+    for src in [hud_src, metal_src, status_src] {
         assert!(!src.contains("CGWindowListCopyWindowInfo"));
+        assert!(!src.contains("NSStatusItem"));
     }
     Ok(())
 }
