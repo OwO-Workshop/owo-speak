@@ -589,11 +589,7 @@ const TERMINAL_SHELL_MAX_WORDS: usize = 12;
 /// Returns `true` when `text` looks like a short CLI shell command, flag, path, or env assignment
 /// rather than natural English prose dictated into a terminal.
 fn looks_like_shell_command(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let mut words = trimmed.split_whitespace();
+    let mut words = text.split_whitespace();
     let Some(first) = words.next() else {
         return true;
     };
@@ -615,7 +611,6 @@ fn looks_like_shell_command(text: &str) -> bool {
         return true;
     }
     if let Some((lhs, _)) = first.split_once('=')
-        && !lhs.is_empty()
         && lhs
             .chars()
             .next()
@@ -624,8 +619,7 @@ fn looks_like_shell_command(text: &str) -> bool {
     {
         return true;
     }
-    let bare = first.trim_end_matches('.');
-    is_cli_command(bare)
+    is_cli_command(first.trim_end_matches('.'))
 }
 
 /// Hard filled-pause tokens stripped in [`CleanupLevel::Light`] mode.
@@ -656,7 +650,8 @@ fn apply_light_cleanup(raw: &str, profile: AppProfile) -> String {
             .to_ascii_lowercase();
         let is_metric_mm = norm == "mm"
             && prev_norm.as_deref().is_some_and(|p| {
-                !p.is_empty() && p.chars().all(|c| c.is_ascii_digit() || c == '.')
+                crate::itn::is_spoken_number_word(p)
+                    || (!p.is_empty() && p.chars().all(|c| c.is_ascii_digit() || c == '.'))
             });
         if !is_metric_mm && LIGHT_FILLED_PAUSES.contains(&norm.as_str()) {
             continue;

@@ -2986,9 +2986,10 @@ fn build_persistent_engine(
 /// Maximum hotword hints passed to live ASR backends (matches Apple Speech 100-term cap).
 pub const MAX_LIVE_HOTWORDS: usize = 100;
 
-/// Maximum stitched raw word count that runs one unified whole-utterance cleanup pass on hotkey
-/// release so mid-sentence pauses never fragment final prose formatting.
-pub const WHOLE_UTTERANCE_WORD_LIMIT: usize = 150;
+/// Maximum stitched raw word count that runs one unified whole-utterance Stage 2 cleanup pass
+/// on hotkey release (fits within the 2048-token Stage 2 LLM context window while preserving
+/// cross-clause numbered lists and paragraphs on long dictations `> 150` words).
+pub const WHOLE_UTTERANCE_WORD_LIMIT: usize = 500;
 
 /// Builds a validated [`ProgressiveConfig`] with `speak_config.dictation.vad_pause_ms` clamped
 /// into the progressive clause pause range (`MIN_CLAUSE_PAUSE_MS..=MAX_CLAUSE_PAUSE_MS`).
@@ -3008,8 +3009,8 @@ pub fn build_progressive_config(
 }
 
 /// Returns `true` only when hotkey release must fall back to progressive tail finalization
-/// because the stitched raw transcript exceeds [`owo_dictation::pipeline::MAX_RAW_ASR_CHARS`]; all
-/// normal dictations (including `> 150` words) run one whole-utterance Stage 2 cleanup pass on
+/// (`> WHOLE_UTTERANCE_WORD_LIMIT` words so single-pass Stage 2 stays within the 2048-token LLM
+/// context budget); utterances `<= 500` words run one whole-utterance Stage 2 cleanup pass on
 /// release so cross-clause numbered lists and paragraphs are preserved.
 #[must_use]
 pub fn should_use_progressive_tail_finalize(
@@ -3021,7 +3022,7 @@ pub fn should_use_progressive_tail_finalize(
     !command_mode
         && progressive_enabled
         && ingested_clauses > 0
-        && raw_text.chars().count() > owo_dictation::pipeline::MAX_RAW_ASR_CHARS
+        && raw_text.split_whitespace().count() > WHOLE_UTTERANCE_WORD_LIMIT
 }
 
 /// Builds bounded [`HotwordHints`] (`<= MAX_LIVE_HOTWORDS`) combining personal dictionary entries

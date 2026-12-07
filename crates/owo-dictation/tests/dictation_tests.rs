@@ -2795,11 +2795,13 @@ fn terminal_prose_routes_to_agent_prompt_and_backchannels_strip_in_light_mode() 
         },
     );
     let notes_ctx = app_context("md.obsidian", "Obsidian", ToneProfile::Structured);
-    let light_turn =
-        light_pipeline.prepare_turn("mm-hmm mhm mm uh-huh uhhuh use a 35 mm lens", &notes_ctx)?;
+    let light_turn = light_pipeline.prepare_turn(
+        "mm-hmm mhm mm uh-huh uhhuh use a 35 mm lens and five mm bolt",
+        &notes_ctx,
+    )?;
     match light_turn {
         PreparedTurn::Bypassed(u) => {
-            assert_eq!(u.expose_text(), "Use a 35 mm lens.");
+            assert_eq!(u.expose_text(), "Use a 35 mm lens and five mm bolt.");
         }
         PreparedTurn::NeedsLlm(_) => return Err("Light mode must bypass LLM".into()),
     }

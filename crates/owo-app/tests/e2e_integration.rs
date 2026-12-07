@@ -976,36 +976,35 @@ fn e2e_realtime_pause_partial_preview_and_hotword_hints() -> TestResult {
         owo_asr::MIN_CLAUSE_PAUSE_MS
     );
 
-    // Whole-utterance formatting runs even for > 150 words; progressive tail finalize is only for
-    // transcripts exceeding `MAX_RAW_ASR_CHARS`.
+    // Whole-utterance formatting runs even for > 150 words (up to WHOLE_UTTERANCE_WORD_LIMIT = 500
+    // to fit the 2048-token LLM context); progressive tail finalize is reserved above that limit.
     let short_raw = "we could use an API or like our own custom model";
     assert!(!should_use_progressive_tail_finalize(
         false, true, 3, short_raw
     ));
-    let exact_150 = vec!["word"; WHOLE_UTTERANCE_WORD_LIMIT].join(" ");
-    assert!(!should_use_progressive_tail_finalize(
-        false, true, 3, &exact_150
-    ));
-    let long_151 = vec!["word"; WHOLE_UTTERANCE_WORD_LIMIT + 1].join(" ");
+    let long_151 = vec!["word"; 151].join(" ");
     assert!(!should_use_progressive_tail_finalize(
         false, true, 3, &long_151
     ));
-    let long_300 = vec!["word"; 300].join(" ");
+    let exact_limit = vec!["word"; WHOLE_UTTERANCE_WORD_LIMIT].join(" ");
     assert!(!should_use_progressive_tail_finalize(
-        false, true, 5, &long_300
+        false,
+        true,
+        5,
+        &exact_limit
     ));
-    let huge_over_limit = "w ".repeat(owo_dictation::pipeline::MAX_RAW_ASR_CHARS);
+    let over_limit = vec!["word"; WHOLE_UTTERANCE_WORD_LIMIT + 1].join(" ");
     assert!(should_use_progressive_tail_finalize(
         false,
         true,
         3,
-        &huge_over_limit
+        &over_limit
     ));
     assert!(!should_use_progressive_tail_finalize(
         true,
         true,
         3,
-        &huge_over_limit
+        &over_limit
     ));
 
     let vocab_root = fresh_test_root("vocab-owoe-watch")?;

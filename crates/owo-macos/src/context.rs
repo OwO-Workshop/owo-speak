@@ -479,14 +479,24 @@ impl<B: SystemContextBackend> ContextExtractor<B> {
                 .and_then(|b| b.process_name.as_deref())
                 .and_then(match_coding_agent_process_name)
                 .map(str::to_owned);
-            from_beacon.or_else(|| {
-                let probe_pid = pane_beacon
-                    .as_ref()
-                    .and_then(|b| b.pid)
-                    .filter(|&p| p > 0)
-                    .unwrap_or(app.pid);
-                self.backend.terminal_coding_agent(probe_pid).ok().flatten()
-            })
+            from_beacon
+                .or_else(|| {
+                    let probe_pid = pane_beacon
+                        .as_ref()
+                        .and_then(|b| b.pid)
+                        .filter(|&p| p > 0)
+                        .unwrap_or(app.pid);
+                    self.backend.terminal_coding_agent(probe_pid).ok().flatten()
+                })
+                .or_else(|| {
+                    ax_snapshot
+                        .window_title
+                        .as_ref()
+                        .and_then(|t| {
+                            crate::macos_sys::match_coding_agent_in_window_title(t.expose())
+                        })
+                        .map(str::to_owned)
+                })
         } else {
             None
         };

@@ -2607,6 +2607,16 @@ fn coding_agent_detection_argv_and_window_title() {
     let env_argv = parse_procargs2_argv(&env_only);
     assert_eq!(match_coding_agent_in_argv(&env_argv), None);
 
+    let mut non_utf8_argv = Vec::new();
+    non_utf8_argv.extend_from_slice(&2i32.to_ne_bytes());
+    non_utf8_argv.extend_from_slice(b"/opt/homebrew/bin/node\0\0");
+    non_utf8_argv.extend_from_slice(b"node\0");
+    non_utf8_argv.extend_from_slice(b"bad\xFFarg\0");
+    non_utf8_argv.extend_from_slice(b"SECRET_ENV=codex\0");
+    let non_utf8_parsed = parse_procargs2_argv(&non_utf8_argv);
+    assert_eq!(non_utf8_parsed.len(), 2);
+    assert_eq!(match_coding_agent_in_argv(&non_utf8_parsed), None);
+
     assert_eq!(
         match_coding_agent_in_argv(&[
             "node".to_owned(),
@@ -2657,6 +2667,14 @@ fn coding_agent_detection_argv_and_window_title() {
     assert_eq!(
         match_coding_agent_in_window_title("antigravity-cli"),
         Some("antigravity-cli")
+    );
+    assert_eq!(
+        match_coding_agent_in_window_title("claude-code — owo-speak"),
+        Some("claude")
+    );
+    assert_eq!(
+        match_coding_agent_in_window_title("gemini-cli — owo-speak"),
+        Some("gemini")
     );
     assert_eq!(match_coding_agent_in_window_title("example — zsh"), None);
     assert_eq!(match_coding_agent_in_window_title("zsh — owo-speak"), None);

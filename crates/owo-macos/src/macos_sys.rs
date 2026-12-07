@@ -510,14 +510,15 @@ pub fn parse_procargs2_argv(buf: &[u8]) -> Vec<String> {
         idx += 1;
     }
     let mut argv = Vec::with_capacity(target_argc);
-    while argv.len() < target_argc && idx < buf.len() {
+    for _ in 0..target_argc {
+        if idx >= buf.len() {
+            break;
+        }
         let start = idx;
         while idx < buf.len() && buf[idx] != 0 {
             idx += 1;
         }
-        if let Ok(arg) = std::str::from_utf8(&buf[start..idx]) {
-            argv.push(arg.to_owned());
-        }
+        argv.push(String::from_utf8_lossy(&buf[start..idx]).into_owned());
         idx = idx.saturating_add(1);
     }
     argv
@@ -557,9 +558,6 @@ fn match_coding_agent_arg_token(arg: &str) -> Option<&'static str> {
     if trimmed.is_empty() || trimmed.starts_with('-') {
         return None;
     }
-    if let Some(matched) = match_coding_agent_process_name(trimmed) {
-        return Some(matched);
-    }
     let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     for ext in [".js", ".mjs", ".cjs", ".ts", ".py"] {
         if let Some(stem) = basename.strip_suffix(ext)
@@ -573,10 +571,12 @@ fn match_coding_agent_arg_token(arg: &str) -> Option<&'static str> {
             return Some(matched);
         }
         let seg_lower = segment.to_ascii_lowercase();
-        for &known in owo_dictation::CODING_AGENT_PROCESS_NAMES {
-            if seg_lower == format!("{known}-cli") || seg_lower == format!("{known}-code") {
-                return Some(known);
-            }
+        if let Some(matched) = seg_lower
+            .strip_suffix("-cli")
+            .or_else(|| seg_lower.strip_suffix("-code"))
+            .and_then(match_coding_agent_process_name)
+        {
+            return Some(matched);
         }
     }
     None
@@ -591,10 +591,14 @@ pub fn match_coding_agent_in_window_title(title: &str) -> Option<&'static str> {
         if token.is_empty() {
             continue;
         }
-        if let Some(matched) = owo_dictation::CODING_AGENT_PROCESS_NAMES
-            .iter()
-            .copied()
-            .find(|known| known.eq_ignore_ascii_case(token))
+        if let Some(matched) = match_coding_agent_process_name(token) {
+            return Some(matched);
+        }
+        let token_lower = token.to_ascii_lowercase();
+        if let Some(matched) = token_lower
+            .strip_suffix("-cli")
+            .or_else(|| token_lower.strip_suffix("-code"))
+            .and_then(match_coding_agent_process_name)
         {
             return Some(matched);
         }
@@ -603,9 +607,8 @@ pub fn match_coding_agent_in_window_title(title: &str) -> Option<&'static str> {
 }
 
 /// Walks descendant processes of `terminal_pid` via Darwin `libproc` and `KERN_PROCARGS2`
-/// (zero subprocess spawning), falling back to the terminal's focused window title, and returns
-/// the canonical name of any active coding agent (`claude`, `codex`, `opencode`, `aider`,
-/// `gemini`, `goose`, `amp`, `antigravity-cli`).
+/// (zero subprocess spawning) and returns the canonical name of any active coding-agent child
+/// process (`claude`, `codex`, `opencode`, `aider`, `gemini`, `goose`, `amp`, `antigravity-cli`).
 pub fn detect_terminal_coding_agent(terminal_pid: i32) -> MacOsResult<Option<String>> {
     if terminal_pid <= 0 {
         return Ok(None);
@@ -644,12 +647,6 @@ pub fn detect_terminal_coding_agent(terminal_pid: i32) -> MacOsResult<Option<Str
         }
     }
 
-    if let Some(title) = read_focused_window_title(terminal_pid)
-        && let Some(matched) = match_coding_agent_in_window_title(&title)
-    {
-        return Ok(Some(matched.to_owned()));
-    }
-
     Ok(None)
 }
 
@@ -671,7 +668,7 @@ fn read_pid_argv(pid: i32) -> Option<Vec<String>> {
     if probe_rc != 0 || !(4..=MAX_PROCARGS_BYTES).contains(&size) {
         return None;
     }
-    let mut buf = vec![0u8; size];
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; size]);
     // SAFETY: `buf` has capacity and length `size` bytes; `sysctl` writes at most `size` bytes
     // into `buf` and updates `size` with the actual bytes written.
     let read_rc = unsafe {
@@ -689,15 +686,6 @@ fn read_pid_argv(pid: i32) -> Option<Vec<String>> {
     }
     buf.truncate(size);
     Some(parse_procargs2_argv(&buf))
-}
-
-fn read_focused_window_title(app_pid: i32) -> Option<String> {
-    // SAFETY: `AXUIElement::new_application` takes a valid `pid_t` and returns a retained handle.
-    let app_elem = unsafe { AXUIElement::new_application(app_pid) };
-    // SAFETY: `app_elem` is a valid retained handle; sets a bounded 250 ms AX timeout.
-    let _ = unsafe { app_elem.set_messaging_timeout(crate::context::AX_MESSAGING_TIMEOUT_SECS) };
-    let focused_window = copy_ax_element(&app_elem, "AXFocusedWindow").ok()?;
-    copy_ax_string(&focused_window, "AXTitle").ok()
 }
 
 fn read_pid_name(pid: i32) -> Option<String> {
