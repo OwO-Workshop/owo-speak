@@ -4,7 +4,9 @@ use crate::phonetic_rag::PhoneticRetrieval;
 use crate::profiles::AppProfile;
 
 /// Unambiguous filled-pause tokens that always require cleanup.
-const HARD_FILLERS: &[&str] = &["um", "uh", "er", "erm", "ah", "hmm", "uhh", "umm"];
+const HARD_FILLERS: &[&str] = &[
+    "um", "uh", "er", "erm", "ah", "hmm", "uhh", "umm", "mm-hmm", "mhm", "mm", "uh-huh", "uhhuh",
+];
 
 /// Multi-word discourse fillers that require cleanup.
 const MULTIWORD_FILLERS: &[&str] = &["you know", "i mean"];

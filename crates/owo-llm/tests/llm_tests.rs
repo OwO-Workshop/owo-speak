@@ -1479,3 +1479,25 @@ fn deterministic_command_mode_transforms_bullets_numbered_snake_camel_and_code_b
 
     Ok(())
 }
+
+/// Issue #233: deterministic cleanup strips backchannel fillers (`mm-hmm`, `mhm`, `mm`, `uh-huh`,
+/// `uhhuh`), while the pre-LLM variant preserves mid-sentence self-repair cues for Qwen3.
+#[test]
+fn backchannel_fillers_and_pre_llm_self_repair_preservation_issue_233() {
+    assert_eq!(
+        clean_transcript_deterministic("mm-hmm mhm mm uh-huh uhhuh ship the fix").as_str(),
+        "Ship the fix."
+    );
+    assert_eq!(
+        clean_transcript_deterministic("mm-hmm meet tuesday no wait wednesday").as_str(),
+        "Meet wednesday."
+    );
+    assert_eq!(
+        owo_llm::deterministic::clean_transcript_pre_llm_with_candidates(
+            "mm-hmm meet tuesday no wait wednesday",
+            &[],
+        )
+        .as_str(),
+        "Meet tuesday no wait wednesday."
+    );
+}

@@ -18,7 +18,9 @@ use crate::backend::{
 use crate::error::{LlmError, LlmResult};
 
 /// Hard spoken filled-pause tokens removed unconditionally.
-const HARD_FILLERS: &[&str] = &["um", "uh", "er", "ah", "erm", "hmm", "uhh", "umm"];
+const HARD_FILLERS: &[&str] = &[
+    "um", "uh", "er", "ah", "erm", "hmm", "uhh", "umm", "mm-hmm", "mhm", "mm", "uh-huh", "uhhuh",
+];
 
 /// Soft single-word discourse fillers stripped when used as filler prose.
 const SOFT_DISCOURSE_FILLERS: &[&str] = &["basically", "honestly", "literally"];
@@ -558,6 +560,25 @@ pub fn clean_transcript_deterministic_with_candidates(
     raw: &str,
     phonetic_candidates: &[RetrievedCandidate],
 ) -> Zeroizing<String> {
+    clean_transcript_with_options(raw, phonetic_candidates, true)
+}
+
+/// Same as [`clean_transcript_deterministic_with_candidates`], but skips naive
+/// `apply_self_repairs` so a downstream LLM (Qwen3) resolves self-repairs with full context.
+#[must_use]
+pub fn clean_transcript_pre_llm_with_candidates(
+    raw: &str,
+    phonetic_candidates: &[RetrievedCandidate],
+) -> Zeroizing<String> {
+    clean_transcript_with_options(raw, phonetic_candidates, false)
+}
+
+/// Shared implementation for deterministic cleanup with optional mid-sentence self-repair removal.
+fn clean_transcript_with_options(
+    raw: &str,
+    phonetic_candidates: &[RetrievedCandidate],
+    apply_repairs: bool,
+) -> Zeroizing<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Zeroizing::new(String::new());
@@ -565,7 +586,7 @@ pub fn clean_transcript_deterministic_with_candidates(
 
     let cleaned_lines: Vec<String> = trimmed
         .split('\n')
-        .map(|line| clean_single_line_deterministic(line, phonetic_candidates))
+        .map(|line| clean_single_line_deterministic(line, phonetic_candidates, apply_repairs))
         .collect();
     let mut joined = cleaned_lines.join("\n");
     if joined.trim().is_empty() {
@@ -576,12 +597,13 @@ pub fn clean_transcript_deterministic_with_candidates(
     Zeroizing::new(joined)
 }
 
-/// Cleans one line: strips fillers, resolves self-repairs, applies high-confidence phonetic
-/// substitutions, collapses stutters, then applies basic number/contraction rewrites. Returns the
-/// tokens joined by single spaces (empty for a blank line).
+/// Cleans one line: strips fillers, optionally resolves self-repairs, applies high-confidence
+/// phonetic substitutions, collapses stutters, then applies basic number/contraction rewrites.
+/// Returns the tokens joined by single spaces (empty for a blank line).
 fn clean_single_line_deterministic(
     line: &str,
     phonetic_candidates: &[RetrievedCandidate],
+    apply_repairs: bool,
 ) -> String {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -589,7 +611,11 @@ fn clean_single_line_deterministic(
     }
     let raw_tokens: Vec<String> = trimmed.split_whitespace().map(str::to_owned).collect();
     let without_fillers = strip_fillers(&raw_tokens);
-    let repaired = apply_self_repairs(&without_fillers);
+    let repaired = if apply_repairs {
+        apply_self_repairs(&without_fillers)
+    } else {
+        without_fillers
+    };
     let after_phonetic: Vec<String> = if phonetic_candidates.is_empty() || repaired.is_empty() {
         repaired
     } else {

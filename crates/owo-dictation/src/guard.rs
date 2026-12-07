@@ -236,7 +236,9 @@ const NEGATION_TOKENS: &[&str] = &[
 ];
 
 /// Unambiguous filled pauses stripped by Layer 7 deterministic fallback.
-const FALLBACK_HARD_FILLERS: &[&str] = &["um", "uh", "er", "erm", "ah", "hmm", "uhh", "umm"];
+const FALLBACK_HARD_FILLERS: &[&str] = &[
+    "um", "uh", "er", "erm", "ah", "hmm", "uhh", "umm", "mm-hmm", "mhm", "mm", "uh-huh", "uhhuh",
+];
 /// Single-word discourse fillers stripped by Layer 7 deterministic fallback.
 const FALLBACK_DISCOURSE_FILLERS: &[&str] = &["basically", "honestly", "literally"];
 /// Interrogative sentence starters used for Layer 7 fallback punctuation.
@@ -356,6 +358,13 @@ const CONTENT_STOPWORDS: &[&str] = &[
     "erm",
     "ah",
     "hmm",
+    "mm",
+    "mhm",
+    "huh",
+    "uhhuh",
+    "alright",
+    "lastly",
+    "cause",
     "basically",
     "honestly",
     "actually",
@@ -917,6 +926,16 @@ fn check_layer3_jaccard_grounding(
             extra_allowed.insert(stem);
         }
     }
+    if split_grounding_tokens(input.raw_asr_sanitized, false)
+        .iter()
+        .any(|tok| tok == "cause")
+    {
+        extra_allowed.insert("because".to_owned());
+    }
+    let mut compound_merges = extract_adjacent_compound_merges(input.raw_asr_sanitized);
+    if input.post_sentinel_asr != input.raw_asr_sanitized {
+        compound_merges.extend(extract_adjacent_compound_merges(input.post_sentinel_asr));
+    }
 
     // Close short-utterance empty-`raw_stems` blindspot (e.g. `"hello"` -> `"Hello! How can I help?"`).
     if raw_stems.is_empty() {
@@ -949,6 +968,13 @@ fn check_layer3_jaccard_grounding(
                 for p in sub_parts {
                     matched_raw_keys.insert(p);
                 }
+            } else if let Some((_, left, right)) = compound_merges
+                .iter()
+                .find(|(merged, _, _)| merged == token)
+            {
+                matched_allowed += 1;
+                matched_raw_keys.insert(left.clone());
+                matched_raw_keys.insert(right.clone());
             }
         }
     }
@@ -2221,11 +2247,36 @@ fn extract_content_stems(
             "kilobyte" | "kilobytes" => "kb",
             "megabyte" | "megabytes" => "mb",
             "gigabyte" | "gigabytes" => "gb",
+            "pound" | "pounds" | "lbs" => "lb",
+            "kilogram" | "kilograms" | "kgs" => "kg",
+            "ounce" | "ounces" => "oz",
             other => other,
         };
         stems.insert(simple_stem(canonical_unit));
     }
     stems
+}
+
+/// Returns `(merged_stem, left_stem, right_stem)` for every pair of adjacent folded tokens in
+/// `text` so Layer 3 credits valid compound merges (`run book` -> `runbook`, `q five` -> `Q5`).
+fn extract_adjacent_compound_merges(text: &str) -> Vec<(String, String, String)> {
+    let mut merges = Vec::new();
+    for sentence in split_number_sentences(text) {
+        let folded = fold_spoken_numbers(&split_grounding_tokens(
+            &expand_common_contractions(&sentence),
+            false,
+        ));
+        for pair in folded.windows(2) {
+            let left = &pair[0];
+            let right = &pair[1];
+            if left.is_empty() || right.is_empty() {
+                continue;
+            }
+            let merged = simple_stem(&format!("{left}{right}"));
+            merges.push((merged, simple_stem(left), simple_stem(right)));
+        }
+    }
+    merges
 }
 
 /// Expands common contractions (`don't` -> `do not`) to match how ASR and the LLM may spell them;
@@ -2251,6 +2302,7 @@ fn expand_common_contractions(text: &str) -> String {
             "they're" => out.push("they are".to_owned()),
             "that's" | "thats" => out.push("that is".to_owned()),
             "what's" | "whats" => out.push("what is".to_owned()),
+            "'cause" => out.push("because".to_owned()),
             _ => out.push(token.to_owned()),
         }
     }

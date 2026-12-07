@@ -2533,3 +2533,127 @@ fn strippers_remove_invisible_format_chars_issue_193() {
     assert_eq!(strip_invisible_and_control(poisoned), "passed.HELLO");
     assert_eq!(strip_ansi_and_control_output(poisoned), "passed.HELLO");
 }
+
+/// Issue #233: backchannel fillers trigger LLM routing and Layer 7 fallback stripping,
+/// `STATIC_SYSTEM_PROMPT` carries compact Wispr-parity few-shot examples, and Layer 3 grounds
+/// valid Wispr-style rewrites (backchannel removal, unmarked false starts, bullet/numbered lists,
+/// `pounds -> lbs`, `'cause -> because`, `run book -> runbook`, `Q five -> Q5`) without weakening
+/// anti-chatbot or hallucination gates.
+#[test]
+fn stage2_wispr_parity_fillers_prompt_and_layer3_guardrails_issue_233() {
+    let empty_rag = owo_dictation::PhoneticRetrieval::default();
+    for utterance in [
+        "Mm-hmm, ship the patch.",
+        "Mhm, ship the patch.",
+        "Mm, ship the patch.",
+        "Uh-huh, ship the patch.",
+        "Uhhuh, ship the patch.",
+    ] {
+        assert_eq!(
+            classify_fast_path(utterance, AppProfile::NotesDocs, &empty_rag, false),
+            FastPathDecision::NeedsLlm(FastPathReason::ContainsFiller),
+            "expected fast-path filler detection for {utterance:?}"
+        );
+    }
+
+    assert!(owo_dictation::is_all_filler_utterance(
+        "mm-hmm mhm mm uh-huh uhhuh"
+    ));
+
+    assert!(STATIC_SYSTEM_PROMPT.len() < 3_000);
+    assert!(STATIC_SYSTEM_PROMPT.contains("Let's just keep the old config."));
+    assert!(STATIC_SYSTEM_PROMPT.contains("- Check the logs for errors."));
+    assert!(STATIC_SYSTEM_PROMPT.contains("1. Q1: Check the latency."));
+
+    let base_input = GuardInput {
+        raw_asr_sanitized: "",
+        post_sentinel_asr: "",
+        profile: AppProfile::NotesDocs,
+        active_candidates: &[],
+        expected_sentinels: &[],
+        snippet_payloads: &[],
+        selected_text: None,
+        surrounding_context: None,
+        is_command_mode: false,
+    };
+
+    for (raw, cleaned) in [
+        (
+            "mm-hmm alright so let's keep the old config okay",
+            "Let's keep the old config.",
+        ),
+        (
+            "mm-hmm alright so let's see unless the let let's just keep the current deploy pipeline config okay",
+            "Let's just keep the current deploy pipeline config.",
+        ),
+        (
+            "first check the logs for errors then restart the worker lastly verify the queue is empty",
+            "- Check the logs for errors.\n- Restart the worker.\n- Verify the queue is empty.",
+        ),
+        (
+            "one Q five check the latency two Q six check the throughput",
+            "1. Q5: Check the latency.\n2. Q6: Check the throughput.",
+        ),
+        (
+            "the box weighs twenty pounds 'cause it holds the batteries",
+            "The box weighs 20 lbs because it holds the batteries.",
+        ),
+        (
+            "we stayed home cause it rained all afternoon",
+            "We stayed home because it rained all afternoon.",
+        ),
+        (
+            "update the run book for Q five before shipping",
+            "Update the runbook for Q5 before shipping.",
+        ),
+    ] {
+        let input = GuardInput {
+            raw_asr_sanitized: raw,
+            post_sentinel_asr: raw,
+            ..base_input
+        };
+        let out = verify_and_clean(
+            &input,
+            &format!("<cleaned>{cleaned}</cleaned>"),
+            GuardConfig::default(),
+        );
+        assert_eq!(
+            out.violations(),
+            &[],
+            "expected valid Wispr cleanup to pass all 7 layers for raw={raw:?}, cand={cleaned:?}"
+        );
+        assert_eq!(out.as_str(), cleaned);
+    }
+
+    let fallback_input = GuardInput {
+        raw_asr_sanitized: "mm-hmm uh-huh ship the patch",
+        post_sentinel_asr: "mm-hmm uh-huh ship the patch",
+        ..base_input
+    };
+    let fallback = verify_and_clean(
+        &fallback_input,
+        "<cleaned>Sure, here is your cleaned transcript: Ship the patch.</cleaned>",
+        GuardConfig::default(),
+    );
+    assert!(
+        fallback
+            .violations()
+            .contains(&GuardViolation::ChatbotPreamble)
+    );
+    assert_eq!(fallback.as_str(), "Ship the patch.");
+
+    let why_input = GuardInput {
+        raw_asr_sanitized: "why did the deploy fail",
+        post_sentinel_asr: "why did the deploy fail",
+        ..base_input
+    };
+    let why_answer = verify_and_clean(
+        &why_input,
+        "<cleaned>Because the token expired.</cleaned>",
+        GuardConfig::default(),
+    );
+    assert!(
+        !why_answer.violations().is_empty(),
+        "answering a why-question must still be rejected by Layer 3"
+    );
+}
