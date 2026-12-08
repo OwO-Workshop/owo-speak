@@ -68,10 +68,10 @@ use owo_macos::{
     RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend,
     RealPasteboardBackend, Rect, RepoContext, RepoSymbol, ScreenGeometry, SharedMeterBuffer,
     SystemSettingsPane, TccPermissionsState, TextInjector, ThemePaths, ThemeWatcher, ThreadSleeper,
-    TransientMarkers, TriggerKey, accessibility_status, active_screen_geometry, check_fn_conflict,
-    configure_accessory_activation_policy, is_terminal_bundle, microphone_authorization_status,
-    open_system_settings_pane, request_accessibility_trust_prompt,
-    request_microphone_access_prompt,
+    TransientMarkers, TriggerKey, UnifiedTheme, accessibility_status, active_screen_geometry,
+    check_fn_conflict, configure_accessory_activation_policy, is_terminal_bundle,
+    microphone_authorization_status, open_system_settings_pane, request_accessibility_trust_prompt,
+    request_microphone_access_prompt, resolve_theme_for_preset,
 };
 use owo_meeting::{
     AudioProcessInfo, AudioTapSource, CoreAudioProcessTap, DetectedMeetingApp, DetectorEvent,
@@ -87,8 +87,9 @@ use owo_store::{
     PermissionOpenSettingsResponse, PermissionRequestAction, PermissionRequestResponse,
     PermissionsStatusResponse, PostPasteEditRecord, PostPasteOutcomeKind, ProgressiveClauseTrace,
     SNIPPETS_ENCRYPTED_FILENAME, SaveTraceOutcome, ServicePermissionKind, ServiceRpcRequest,
-    ServiceRpcResponse, ServiceSettingsPane, StageLatenciesMs, TranscriptCopyResponse,
-    TranscriptFlagResponse, TranscriptStore, load_dictionary, truncate_live_text,
+    ServiceRpcResponse, ServiceSettingsPane, StageLatenciesMs, ThemeSetResponse,
+    TranscriptCopyResponse, TranscriptFlagResponse, TranscriptStore, load_dictionary,
+    truncate_live_text,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -328,6 +329,11 @@ pub enum DesktopCommand {
     CopyLastTranscript,
     /// Flag the most recent dictation trace in the opt-in encrypted feedback vault (`Cmd+Shift+B`).
     FlagLastDictation,
+    /// Immediately apply a validated OwO Line theme preset to the HUD pill and Metal waveform.
+    ApplyTheme {
+        /// Canonical theme preset identifier (e.g. `"owo_brass"`, `"nord"`).
+        preset: String,
+    },
 }
 
 /// Asynchronous events posted from the background pipeline worker back to the main-thread coordinator.
@@ -5211,6 +5217,28 @@ fn handle_service_rpc_request(
                 ),
             }
         }
+        ServiceRpcRequest::ThemeSet { preset } => {
+            let trimmed = preset.trim();
+            match UnifiedTheme::builtin_preset(trimmed) {
+                Some(resolved) => {
+                    let canonical = resolved.preset_id;
+                    (
+                        rpc_ok(ServiceRpcResponse::ThemeSet(ThemeSetResponse {
+                            preset: canonical.clone(),
+                            applied: true,
+                        })),
+                        vec![DesktopCommand::ApplyTheme { preset: canonical }],
+                    )
+                }
+                None => (
+                    rpc_err(
+                        "invalid_preset",
+                        format!("unknown theme preset `{trimmed}`"),
+                    ),
+                    Vec::new(),
+                ),
+            }
+        }
     }
 }
 
@@ -5988,6 +6016,22 @@ define_class!(
                         state
                             .worker
                             .send(WorkerCommand::FlagLastDictation { record_id });
+                    }
+                    DesktopCommand::ApplyTheme { preset } => {
+                        let resolved = resolve_theme_for_preset(
+                            state.theme_watcher.as_ref().map(ThemeWatcher::paths),
+                            &preset,
+                        )
+                        .or_else(|| UnifiedTheme::builtin_preset(&preset));
+                        if let Some(updated_theme) = resolved {
+                            state.pill.apply_theme(updated_theme.clone());
+                            if let Some(wf) = state.waveform.as_mut() {
+                                wf.set_theme(updated_theme.clone());
+                            }
+                            if let Some(watcher) = state.theme_watcher.as_mut() {
+                                watcher.set_current(updated_theme);
+                            }
+                        }
                     }
                 }
             }
@@ -7574,6 +7618,47 @@ mod tests {
             resp,
             ControlResponse::Err { ok: false, ref error } if error.code == "platform_error"
         ));
+
+        let (resp, cmds) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::ThemeSet {
+                preset: "Tokyo-Night".to_owned(),
+            },
+            770,
+            &perms,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::ThemeSet(ThemeSetResponse {
+                    ref preset,
+                    applied: true,
+                })
+            } if preset == "tokyo_night"
+        ));
+        assert_eq!(
+            cmds,
+            vec![DesktopCommand::ApplyTheme {
+                preset: "tokyo_night".to_owned(),
+            }]
+        );
+
+        for invalid in ["", "   ", "nonexistent_palette"] {
+            let (resp, cmds) = handle_service_rpc_request(
+                &mut coord,
+                ServiceRpcRequest::ThemeSet {
+                    preset: invalid.to_owned(),
+                },
+                780,
+                &perms,
+            );
+            assert!(matches!(
+                resp,
+                ControlResponse::Err { ok: false, ref error } if error.code == "invalid_preset"
+            ));
+            assert!(cmds.is_empty());
+        }
         Ok(())
     }
 

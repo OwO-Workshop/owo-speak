@@ -1642,6 +1642,15 @@ impl OwOPillWindow {
             theme.commit_glyph,
             PillButtonGlyph::Commit,
         );
+        NSView::setNeedsDisplay(&self.cancel_btn, true);
+        NSView::setNeedsDisplay(&self.commit_btn, true);
+        self.content_root.setNeedsDisplay(true);
+        self.root_container.setNeedsDisplay(true);
+        if active_state.is_visible() {
+            // Flush the dirty backdrop/layer immediately even while `CAMetalDisplayLink`
+            // stays paused at `0 Hz` in `HudState::Resting`.
+            self.panel.displayIfNeeded();
+        }
     }
 
     /// Applies state tinting, resting <-> active geometry transitions, and non-activating
@@ -1699,14 +1708,17 @@ impl OwOPillWindow {
         match &self.backdrop {
             NativeBackdrop::LiquidGlass(glass) => {
                 glass.setTintColor(Some(&theme.glass_tint.to_ns_color()));
+                glass.setNeedsDisplay(true);
             }
-            NativeBackdrop::VisualEffect(_) => {
+            NativeBackdrop::VisualEffect(effect) => {
                 if let Some(content_layer) = self.content_root.layer() {
                     let bg_cg = theme.glass_tint.to_ns_color().CGColor();
                     content_layer.setBackgroundColor(Some(&bg_cg));
                     let border_cg = theme.border.to_ns_color().CGColor();
                     content_layer.setBorderColor(Some(&border_cg));
+                    content_layer.setNeedsDisplay();
                 }
+                effect.setNeedsDisplay(true);
             }
         }
     }

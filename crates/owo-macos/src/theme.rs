@@ -479,6 +479,73 @@ pub fn load_unified_theme(paths: &ThemePaths) -> UnifiedTheme {
     resolve_unified_theme(spec.as_ref(), catalog.as_ref())
 }
 
+/// Resolves `preset` against the configured `themes.json` catalog or
+/// [`UnifiedTheme::builtin_preset`], returning `None` for unknown or oversized presets.
+///
+/// When `paths` is supplied, any explicit color overrides from `owo.toml` (or fallback
+/// `mux.toml`) are applied on top of the resolved preset without letting the file's
+/// `preset` field override the requested `preset`.
+pub fn resolve_theme_for_preset(paths: Option<&ThemePaths>, preset: &str) -> Option<UnifiedTheme> {
+    let trimmed = preset.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+
+    let catalog = paths
+        .and_then(|p| p.themes_json.as_deref())
+        .and_then(read_themes_catalog_json);
+
+    let mut theme = catalog
+        .as_ref()
+        .and_then(|json| lookup_catalog_preset(json, trimmed))
+        .or_else(|| UnifiedTheme::builtin_preset(trimmed))?;
+
+    if let Some(p) = paths {
+        let spec = read_theme_spec_from_toml(&p.owo_toml)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                p.mux_toml
+                    .as_deref()
+                    .and_then(read_theme_spec_from_toml)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(s) = spec.as_ref() {
+            apply_spec_color_overrides(&mut theme, s);
+        }
+    }
+
+    Some(theme)
+}
+
+/// Applies explicit color overrides from `spec` onto `theme`.
+fn apply_spec_color_overrides(theme: &mut UnifiedTheme, spec: &ParsedThemeSpec) {
+    if let Some(surface) = spec.surface {
+        theme.surface = surface;
+    }
+    if let Some(recessed) = spec.recessed {
+        theme.recessed = recessed;
+    }
+    if let Some(milled) = spec.milled {
+        theme.milled = milled;
+    }
+    if let Some(elevated) = spec.elevated {
+        theme.elevated = elevated;
+    }
+    if let Some(ink) = spec.ink {
+        theme.ink = ink;
+    }
+    if let Some(muted) = spec.muted {
+        theme.muted = muted;
+    }
+    if let Some(accent) = spec.accent {
+        theme.accent = accent;
+        theme.custom_accent_override = Some(accent);
+    }
+    if let Some(border) = spec.border {
+        theme.border = border;
+    }
+}
+
 /// Picks the base theme, then applies `spec`'s color overrides.
 ///
 /// The base is `spec`'s preset from `catalog`, then the embedded catalog or built-ins, else
@@ -505,31 +572,7 @@ fn resolve_unified_theme(
     };
 
     if let Some(s) = spec {
-        if let Some(surface) = s.surface {
-            theme.surface = surface;
-        }
-        if let Some(recessed) = s.recessed {
-            theme.recessed = recessed;
-        }
-        if let Some(milled) = s.milled {
-            theme.milled = milled;
-        }
-        if let Some(elevated) = s.elevated {
-            theme.elevated = elevated;
-        }
-        if let Some(ink) = s.ink {
-            theme.ink = ink;
-        }
-        if let Some(muted) = s.muted {
-            theme.muted = muted;
-        }
-        if let Some(accent) = s.accent {
-            theme.accent = accent;
-            theme.custom_accent_override = Some(accent);
-        }
-        if let Some(border) = s.border {
-            theme.border = border;
-        }
+        apply_spec_color_overrides(&mut theme, s);
     }
 
     theme
@@ -919,6 +962,19 @@ impl ThemeWatcher {
     /// Returns the currently resolved [`UnifiedTheme`].
     pub const fn current(&self) -> &UnifiedTheme {
         &self.current
+    }
+
+    /// Returns the watched [`ThemePaths`].
+    pub const fn paths(&self) -> &ThemePaths {
+        &self.paths
+    }
+
+    /// Applies a theme pushed via live RPC (`theme.set`), updating `current` and re-capturing
+    /// file stamps so the next 500 ms [`Self::poll_reload`] neither reverts nor double-applies
+    /// while still detecting subsequent external edits to `owo.toml`.
+    pub fn set_current(&mut self, theme: UnifiedTheme) {
+        self.stamp = ThemeStamp::capture(&self.paths);
+        self.current = theme;
     }
 
     /// Checks file metadata (`mtime` + byte size); reloads only on change and returns
@@ -1368,6 +1424,83 @@ preset = "nord_custom"
             .poll_reload()
             .ok_or("expected reload after owo.toml removal")?;
         assert_eq!(reverted, &UnifiedTheme::owo_brass());
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_theme_for_preset_validates_and_honors_owo_toml_color_overrides()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = fresh_dir("preset-rpc")?;
+        let owo_toml = dir.join("owo.toml");
+        fs::write(
+            &owo_toml,
+            "[theme]\npreset = \"midnight\"\naccent = \"#39C5CF\"\n",
+        )?;
+        let paths = ThemePaths {
+            owo_toml,
+            mux_toml: None,
+            themes_json: None,
+        };
+
+        // Unknown, empty, and oversized presets must fail closed with None.
+        assert!(resolve_theme_for_preset(Some(&paths), "").is_none());
+        assert!(resolve_theme_for_preset(Some(&paths), "   ").is_none());
+        assert!(resolve_theme_for_preset(Some(&paths), "unknown_palette").is_none());
+        assert!(resolve_theme_for_preset(Some(&paths), &"a".repeat(65)).is_none());
+
+        // Valid preset uses requested base (nord) rather than owo.toml's old preset (midnight),
+        // while preserving explicit color overrides from owo.toml.
+        let resolved = resolve_theme_for_preset(Some(&paths), "nord")
+            .ok_or("expected nord preset to resolve")?;
+        let expected_nord = UnifiedTheme::builtin_preset("nord").ok_or("expected builtin nord")?;
+        assert_eq!(resolved.preset_id, expected_nord.preset_id);
+        assert_eq!(resolved.surface, expected_nord.surface);
+        assert_eq!(resolved.accent, OwOTokens::TELEMETRY_CYAN);
+        assert_eq!(
+            resolved.custom_accent_override,
+            Some(OwOTokens::TELEMETRY_CYAN)
+        );
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn theme_watcher_set_current_avoids_revert_and_double_apply_while_keeping_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = fresh_dir("watch-rpc")?;
+        let owo_toml = dir.join("owo.toml");
+        fs::write(&owo_toml, "[theme]\npreset = \"owo_brass\"\n")?;
+
+        let paths = ThemePaths {
+            owo_toml: owo_toml.clone(),
+            mux_toml: None,
+            themes_json: None,
+        };
+        let mut watcher = ThemeWatcher::new(paths);
+        assert_eq!(watcher.current().preset_id, "owo_brass");
+
+        // Push nord via live RPC before owo.toml changes: next poll must not revert.
+        let nord = UnifiedTheme::builtin_preset("nord").ok_or("expected builtin nord")?;
+        watcher.set_current(nord.clone());
+        assert_eq!(watcher.current(), &nord);
+        assert!(watcher.poll_reload().is_none());
+
+        // Writing matching nord to owo.toml must not double-apply.
+        fs::write(&owo_toml, "[theme]\npreset = \"nord\"\n# flushed\n")?;
+        assert!(watcher.poll_reload().is_none());
+
+        // Subsequent external edit to a different preset still triggers fallback hot-reload.
+        fs::write(
+            &owo_toml,
+            "[theme]\npreset = \"midnight\"\n# external edit\n",
+        )?;
+        let reloaded = watcher
+            .poll_reload()
+            .ok_or("expected fallback reload on external owo.toml edit")?;
+        assert_eq!(reloaded.preset_id, "midnight");
 
         fs::remove_dir_all(&dir)?;
         Ok(())

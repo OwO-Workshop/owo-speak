@@ -28,7 +28,7 @@ pub use control_socket::{
     MeetingActionResponse, PeerCredentials, PermissionOpenSettingsResponse,
     PermissionRequestAction, PermissionRequestResponse, PermissionsStatusResponse, RpcResponseSink,
     ServicePermissionKind, ServiceRpcHandler, ServiceRpcRequest, ServiceRpcResponse,
-    ServiceSettingsPane, SettingsResponse, SnippetsResponse, StatusResponse,
+    ServiceSettingsPane, SettingsResponse, SnippetsResponse, StatusResponse, ThemeSetResponse,
     TranscriptCopyResponse, TranscriptFlagResponse, TranscriptViewResponse, build_feedback_summary,
     check_peer_audit_token, check_peer_euid, format_speaker_label, handle_raw_request,
     handle_raw_request_with_context, truncate_live_text, verify_peer_credentials,
