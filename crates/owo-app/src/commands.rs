@@ -3068,4 +3068,70 @@ mod tests {
         })?;
         Ok(())
     }
+
+    #[test]
+    fn save_speak_config_enforces_schema_version_0600_0700_and_roundtrips()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let target_dir =
+            fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))?;
+        let root = target_dir.join(format!("owo-save-config-{}", std::process::id()));
+        match fs::remove_dir_all(&root) {
+            Err(err) if err.kind() != ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+        let cfg_dir = root.join("owo");
+        fs::create_dir_all(&cfg_dir)?;
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o755))?;
+        let cfg_path = cfg_dir.join("speak.toml");
+        fs::write(&cfg_path, "mux_control_socket_enabled = false\n")?;
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o644))?;
+
+        let mut cfg = SpeakConfig::default();
+        cfg.meetings.control_socket_enabled = false;
+        cfg.audio.vad_aggressiveness = 3;
+        cfg.public_glossary = vec!["OwO".to_owned(), "CoreML".to_owned()];
+
+        let written = save_speak_config(&cfg_path, &cfg)?;
+        let dir_mode = fs::symlink_metadata(&cfg_dir)?.permissions().mode() & 0o7777;
+        let file_mode = fs::symlink_metadata(&written)?.permissions().mode() & 0o7777;
+        assert_eq!(dir_mode, PRIVATE_DIR_MODE);
+        assert_eq!(file_mode, PRIVATE_FILE_MODE);
+
+        let raw = fs::read_to_string(&written)?;
+        assert!(
+            raw.contains("schema_version = 1"),
+            "missing schema_version = 1:\n{raw}"
+        );
+        let loaded = load_speak_config(&cfg_path)?;
+        assert_eq!(loaded, cfg);
+
+        let invalid = SpeakConfig {
+            schema_version: 0,
+            ..SpeakConfig::default()
+        };
+        assert!(save_speak_config(&cfg_path, &invalid).is_err());
+
+        fs::write(
+            &cfg_path,
+            "schema_version = 1\nmux_control_socket_enabled = false\n",
+        )?;
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
+        let loaded_alias = load_speak_config(&cfg_path)?;
+        assert_eq!(loaded_alias.schema_version, 1);
+        assert!(!loaded_alias.meetings.control_socket_enabled);
+        let rewritten = save_speak_config(&cfg_path, &loaded_alias)?;
+        let rewritten_raw = fs::read_to_string(&rewritten)?;
+        assert!(rewritten_raw.contains("schema_version = 1"));
+        assert_eq!(
+            fs::symlink_metadata(&rewritten)?.permissions().mode() & 0o7777,
+            PRIVATE_FILE_MODE
+        );
+        let reloaded_alias = load_speak_config(&cfg_path)?;
+        assert!(!reloaded_alias.meetings.control_socket_enabled);
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 }

@@ -466,3 +466,31 @@ enabled = true
     validate_against_schema(&schema, &serde_json::to_value(&migrated)?, "")?;
     Ok(())
 }
+
+#[test]
+fn top_level_mux_control_socket_enabled_aligns_with_canonical_schema()
+-> Result<(), Box<dyn std::error::Error>> {
+    let schema = load_canonical_schema()?;
+
+    let disabled =
+        SpeakConfig::from_toml_str("schema_version = 1\nmux_control_socket_enabled = false\n")?;
+    assert_eq!(disabled.schema_version, SPEAK_CONFIG_SCHEMA_VERSION);
+    assert!(!disabled.meetings.control_socket_enabled);
+    validate_against_schema(&schema, &serde_json::to_value(&disabled)?, "")?;
+
+    let enabled =
+        SpeakConfig::from_toml_str("schema_version = 1\nmux_control_socket_enabled = true\n")?;
+    assert_eq!(enabled.schema_version, SPEAK_CONFIG_SCHEMA_VERSION);
+    assert!(enabled.meetings.control_socket_enabled);
+
+    let canonical_wins = SpeakConfig::from_toml_str(
+        "schema_version = 1\nmux_control_socket_enabled = false\n\n[meetings]\ncontrol_socket_enabled = true\n",
+    )?;
+    assert!(canonical_wins.meetings.control_socket_enabled);
+
+    let serialized = toml::to_string_pretty(&disabled)?;
+    assert!(serialized.contains("schema_version = 1"));
+    let reparsed = SpeakConfig::from_toml_str(&serialized)?;
+    assert_eq!(reparsed, disabled);
+    Ok(())
+}

@@ -1194,16 +1194,63 @@ impl SpeakConfig {
     }
 
     /// Parses and validates a canonical `SpeakConfig` from a TOML string with a strict size cap.
+    ///
+    /// Accepts optional top-level `mux_control_socket_enabled` alongside `schema_version = 1`
+    /// and folds it into `meetings.control_socket_enabled` unless `[meetings].control_socket_enabled`
+    /// is explicitly set.
     pub fn from_toml_str(raw: &str) -> OwoResult<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SpeakConfigWire {
+            schema_version: u32,
+            #[serde(default)]
+            audio: AudioConfig,
+            #[serde(default)]
+            asr: AsrConfig,
+            #[serde(default)]
+            cleanup: CleanupConfig,
+            #[serde(default)]
+            pill: PillConfig,
+            #[serde(default)]
+            meetings: MeetingsConfig,
+            #[serde(default)]
+            vault: VaultConfig,
+            #[serde(default)]
+            public_glossary: Vec<String>,
+            #[serde(default)]
+            mux_control_socket_enabled: Option<bool>,
+        }
+
         if raw.len() > MAX_CONFIG_BYTES {
             return Err(OwoError::ConfigTooLarge {
                 actual_bytes: raw.len(),
                 max_bytes: MAX_CONFIG_BYTES,
             });
         }
-        let config: Self = toml::from_str(raw).map_err(|err| OwoError::ConfigParse {
+        let wire: SpeakConfigWire = toml::from_str(raw).map_err(|err| OwoError::ConfigParse {
             message: err.to_string(),
         })?;
+        let mut meetings = wire.meetings;
+        if let Some(legacy_enabled) = wire.mux_control_socket_enabled {
+            let has_canonical = toml::from_str::<toml::Value>(raw)
+                .ok()
+                .and_then(|v| v.get("meetings")?.get("control_socket_enabled").cloned())
+                .is_some();
+            if !has_canonical {
+                meetings.control_socket_enabled = legacy_enabled;
+            }
+        }
+        let config = Self {
+            schema_version: wire.schema_version,
+            audio: wire.audio,
+            asr: wire.asr,
+            cleanup: wire.cleanup,
+            pill: wire.pill,
+            meetings,
+            vault: wire.vault,
+            public_glossary: wire.public_glossary,
+            runtime: LocalRuntimeConfig::default(),
+        };
         config.validate()?;
         Ok(config)
     }
