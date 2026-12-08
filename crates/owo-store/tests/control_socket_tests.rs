@@ -20,9 +20,10 @@ use owo_store::{
     PermissionOpenSettingsResponse, PermissionRequestAction, PermissionRequestResponse,
     PermissionsStatusResponse, ServicePermissionKind, ServiceRpcRequest, ServiceRpcResponse,
     ServiceSettingsPane, SettingsResponse, SnippetsResponse, StatusResponse, StoreError,
-    StoredTranscript, TranscriptAppContext, TranscriptCopyResponse, TranscriptFlagResponse,
-    TranscriptPage, TranscriptStore, TranscriptViewResponse, check_peer_audit_token,
-    check_peer_euid, save_dictionary_encrypted, save_snippets_encrypted, verify_peer_credentials,
+    StoredTranscript, ThemeSetResponse, TranscriptAppContext, TranscriptCopyResponse,
+    TranscriptFlagResponse, TranscriptPage, TranscriptStore, TranscriptViewResponse,
+    check_peer_audit_token, check_peer_euid, save_dictionary_encrypted, save_snippets_encrypted,
+    verify_peer_credentials,
 };
 use zeroize::Zeroizing;
 
@@ -1027,6 +1028,19 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
                     opened: true,
                 }),
             ),
+            ServiceRpcRequest::ThemeSet { preset } => {
+                if preset == "nord" {
+                    Ok(ServiceRpcResponse::ThemeSet(ThemeSetResponse {
+                        preset,
+                        applied: true,
+                    }))
+                } else {
+                    Err(ControlErrorBody {
+                        code: "invalid_preset".to_owned(),
+                        message: format!("unknown theme preset `{preset}`"),
+                    })
+                }
+            }
         }
     }))
     .with_rpc_response_sink(Arc::new(move |id, _resp| {
@@ -1197,6 +1211,41 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
         ControlResponse::Err { ok: false, ref error } if error.code == "invalid_request"
     ));
 
+    let raw = send_raw(&sock, b"{\"op\":\"theme.set\",\"preset\":\"nord\"}\n")?;
+    let resp: ControlResponse<ThemeSetResponse> = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        resp,
+        ControlResponse::Ok {
+            ok: true,
+            data: ThemeSetResponse {
+                preset: "nord".to_owned(),
+                applied: true,
+            },
+        }
+    );
+
+    let raw = request(
+        &sock,
+        &ControlRequest::ThemeSet {
+            preset: "unknown_palette".to_owned(),
+        },
+    )?;
+    let resp: ControlResponse<ThemeSetResponse> = serde_json::from_slice(&raw)?;
+    assert!(matches!(
+        resp,
+        ControlResponse::Err { ok: false, ref error } if error.code == "invalid_preset"
+    ));
+
+    let raw = send_raw(
+        &sock,
+        b"{\"op\":\"theme.set\",\"preset\":\"nord\",\"extra\":true}\n",
+    )?;
+    let resp: ControlResponse<serde_json::Value> = serde_json::from_slice(&raw)?;
+    assert!(matches!(
+        resp,
+        ControlResponse::Err { ok: false, ref error } if error.code == "invalid_request"
+    ));
+
     let pipe_resp = serde_json::to_string(&ControlPipeMessage::RpcResponse {
         id: 7,
         response: ControlResponse::Ok {
@@ -1212,7 +1261,7 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
         seen_sink.lock().map_err(|_| "lock poisoned")?.as_slice(),
         &[7]
     );
-    assert_eq!(seen_rpc.lock().map_err(|_| "lock poisoned")?.len(), 11);
+    assert_eq!(seen_rpc.lock().map_err(|_| "lock poisoned")?.len(), 13);
 
     handle.shutdown()?;
     Ok(())

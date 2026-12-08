@@ -188,6 +188,12 @@ pub enum ServiceRpcRequest {
         /// Which System Settings pane to open.
         permission: ServiceSettingsPane,
     },
+    /// Immediately switch the live HUD pill and waveform theme to `preset`.
+    #[serde(rename = "theme.set")]
+    ThemeSet {
+        /// Canonical OwO Line theme preset identifier (e.g. `"owo_brass"`, `"nord"`).
+        preset: String,
+    },
 }
 
 /// Response payload for `dictation.start` and `dictation.stop`.
@@ -266,6 +272,16 @@ pub struct PermissionOpenSettingsResponse {
     pub opened: bool,
 }
 
+/// Response payload for `theme.set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThemeSetResponse {
+    /// Canonical applied theme preset identifier (e.g. `"owo_brass"`, `"nord"`).
+    pub preset: String,
+    /// Always `true` when the theme was applied immediately.
+    pub applied: bool,
+}
+
 /// Typed response union for all Service RPC actions on `control.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -284,6 +300,8 @@ pub enum ServiceRpcResponse {
     PermissionRequest(PermissionRequestResponse),
     /// Response for `permissions.open_settings`.
     PermissionOpenSettings(PermissionOpenSettingsResponse),
+    /// Response for `theme.set`.
+    ThemeSet(ThemeSetResponse),
 }
 
 /// Callback executing live Service RPC actions inside the OwO Speak desktop runtime.
@@ -377,6 +395,12 @@ pub enum ControlRequest {
     PermissionsOpenSettings {
         /// Which System Settings pane to open.
         permission: ServiceSettingsPane,
+    },
+    /// Service RPC: immediately switch the live HUD pill and waveform theme to `preset`.
+    #[serde(rename = "theme.set")]
+    ThemeSet {
+        /// Canonical OwO Line theme preset identifier (e.g. `"owo_brass"`, `"nord"`).
+        preset: String,
     },
 }
 
@@ -1285,6 +1309,9 @@ fn dispatch_parsed_request<K: KeyProvider>(
             ServiceRpcRequest::PermissionsOpenSettings { permission },
             service_rpc_handler,
         ),
+        ControlRequest::ThemeSet { preset } => {
+            dispatch_service_rpc(ServiceRpcRequest::ThemeSet { preset }, service_rpc_handler)
+        }
     }
 }
 
