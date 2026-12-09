@@ -5820,10 +5820,6 @@ define_class!(
                 commands.extend(state.coordinator.on_hud_action(hud_action, now_ns));
             }
             let (rpc_requests, pipe_disconnected) = state.control_socket_helper.drain_rpc_requests();
-            if pipe_disconnected && state.owod_connected {
-                state.owod_connected = false;
-                state.last_theme_poll_ns = 0;
-            }
             for rpc_req in rpc_requests {
                 let (response, rpc_cmds) = handle_service_rpc_request(
                     &mut state.coordinator,
@@ -6191,6 +6187,11 @@ define_class!(
                         state.owod_connected = connected;
                     }
                 }
+            }
+
+            if pipe_disconnected {
+                state.owod_connected = false;
+                state.last_theme_poll_ns = 0;
             }
 
             if state.pending_speak_config_reload && !state.coordinator.is_session_active() {
