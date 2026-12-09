@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-CEILING=637
+CEILING=651
 FILES=(
   crates/owo-audio/src/meter.rs
   crates/owo-audio/src/pipeline.rs
@@ -81,6 +81,13 @@ FILES=(
   crates/owo-meeting/src/diarizer.rs
   crates/owo-meeting/src/lib.rs
   crates/owo-meeting/src/merger.rs
+  crates/owo-app/src/cli.rs
+  crates/owo-core/src/domain.rs
+  crates/owo-core/src/memory.rs
+  crates/owo-core/tests/crypto_tests.rs
+  crates/owo-store/Cargo.toml
+  crates/owo-store/src/lib.rs
+  deny.toml
 )
 
 # `//` not preceded by `/` or `:` (skips `///` and `https://`) and not followed by a docstring
