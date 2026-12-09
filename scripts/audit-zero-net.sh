@@ -22,7 +22,7 @@ if [ ! -x "$XPC_BIN" ]; then
   fail "owo-core-xpc binary not found at: $XPC_BIN"
 fi
 
-echo "==> [1/5] Verifying single-architecture Apple Silicon (arm64) binaries"
+echo "==> [1/6] Verifying single-architecture Apple Silicon (arm64) binaries"
 for bin in "$UI_BIN" "$XPC_BIN"; do
   archs="$(lipo -archs "$bin")"
   if [ "$archs" != "arm64" ]; then
@@ -30,7 +30,7 @@ for bin in "$UI_BIN" "$XPC_BIN"; do
   fi
 done
 
-echo "==> [2/5] Verifying codesign signatures, Hardened Runtime, App Sandbox, and zero network entitlements"
+echo "==> [2/6] Verifying codesign signatures, Hardened Runtime, App Sandbox, and zero network entitlements"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 audit_entitlements() {
@@ -73,7 +73,7 @@ audit_entitlements() {
 audit_entitlements "$XPC_BUNDLE" "yes" "owo-core.xpc"
 audit_entitlements "$APP_BUNDLE" "no" "OwO Speak.app (owo-ui)"
 
-echo "==> [3/5] Verifying otool -L has ZERO dynamic linkage to networking libraries"
+echo "==> [3/6] Verifying otool -L has ZERO dynamic linkage to networking libraries"
 BANNED_LIBS_REGEX='(CFNetwork|Network\.framework|libcurl|libssl|libcrypto|WebKit)'
 for bin in "$UI_BIN" "$XPC_BIN"; do
   linked="$(otool -L "$bin")"
@@ -82,7 +82,7 @@ for bin in "$UI_BIN" "$XPC_BIN"; do
   fi
 done
 
-echo "==> [4/5] Verifying nm -u has ZERO imported network/socket symbols"
+echo "==> [4/6] Verifying nm -u has ZERO imported network/socket symbols"
 STRICT_SYMS_REGEX='(^|[[:space:]])(_socket$|_connect$|_sendto$|_recvfrom$|_getaddrinfo$|_CFStream|_NSURLSession|_nw_connection)'
 for bin in "$UI_BIN" "$XPC_BIN"; do
   if nm -u "$bin" | grep -E "$STRICT_SYMS_REGEX"; then
@@ -90,7 +90,10 @@ for bin in "$UI_BIN" "$XPC_BIN"; do
   fi
 done
 
-echo "==> [5/5] Verifying cargo-deny zero-network crate bans across workspace"
+echo "==> [5/6] Verifying code-signed Contents/Resources/owo-component.json drop-in manifest"
+"$ROOT_DIR/scripts/validate-component-manifest.sh" --bundle "$APP_BUNDLE"
+
+echo "==> [6/6] Verifying cargo-deny zero-network crate bans across workspace"
 if command -v cargo-deny >/dev/null 2>&1 && [ -f "$ROOT_DIR/deny.toml" ]; then
   (cd "$ROOT_DIR" && cargo deny check bans)
 else
