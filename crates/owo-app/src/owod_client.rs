@@ -15,14 +15,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    AbilityManifest, BackoffConfig, ClientIdentity, CommandSpec, ConfigChangedParams, ConfigFile,
-    CtlClient, CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams, EventSpec,
-    EventTopic, HealthReportParams, HelloParams, HubDrainingParams, MAX_FRAME_BYTES,
-    MAX_SUN_PATH_BYTES, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy,
-    PollInterest, ReadinessState, ReconnectMachine, RegisterParams, RiskTier, ServiceHealthStatus,
-    SubsystemHealth, SurfaceKind, SurfaceSpec, ThemeSetParams, UpdateDrainParams,
-    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
-    WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready, write_frame,
+    AbilityManifest, BackoffConfig, ClientIdentity, CommandSpec, ConfigChangedParams, CtlClient,
+    CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams, EventSpec,
+    HealthReportParams, HelloParams, HubDrainingParams, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES,
+    PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PollInterest,
+    ReadinessState, ReconnectMachine, RegisterParams, RiskTier, ServiceHealthStatus,
+    SubsystemHealth, SurfaceSpec, ThemeSetParams, UpdateDrainParams, UpdateDrainResult,
+    UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame,
+    resolve_socket_path, wait_ready, write_frame,
 };
 use owo_store::{
     ControlEvent, ControlLiveState, ControlPipeMessage, ServiceRpcHandler, ServiceRpcRequest,
@@ -269,10 +269,10 @@ pub fn readiness_from_live_state(
     }
 }
 
-/// Tracks `(ConfigFile, blake3)` hashes to suppress redundant `config.changed` reloads.
+/// Tracks `(config_file, blake3)` hashes to suppress redundant `config.changed` reloads.
 #[derive(Debug, Default, Clone)]
 pub struct ConfigHashTracker {
-    seen: HashMap<ConfigFile, String>,
+    seen: HashMap<String, String>,
 }
 
 impl ConfigHashTracker {
@@ -282,24 +282,24 @@ impl ConfigHashTracker {
         Self::default()
     }
 
-    /// Returns `true` when `file` is relevant to Speak (`speak.toml` or `owo.toml`) and its
+    /// Returns `true` when `file` is relevant to Speak (`"speak.toml"` or `"owo.toml"`) and its
     /// `blake3` digest differs from the last applied digest for `file`.
     #[must_use]
-    pub fn is_new(&self, file: ConfigFile, blake3: &str) -> bool {
-        matches!(file, ConfigFile::SpeakToml | ConfigFile::OwoToml)
-            && self.seen.get(&file).map(String::as_str) != Some(blake3)
+    pub fn is_new(&self, file: &str, blake3: &str) -> bool {
+        matches!(file, "speak.toml" | "owo.toml")
+            && self.seen.get(file).map(String::as_str) != Some(blake3)
     }
 
     /// Records `blake3` as the last successfully applied digest for `file`.
-    pub fn record(&mut self, file: ConfigFile, blake3: &str) {
-        if matches!(file, ConfigFile::SpeakToml | ConfigFile::OwoToml) {
-            self.seen.insert(file, blake3.to_owned());
+    pub fn record(&mut self, file: &str, blake3: &str) {
+        if matches!(file, "speak.toml" | "owo.toml") {
+            self.seen.insert(file.to_owned(), blake3.to_owned());
         }
     }
 
-    /// Returns `true` when `file` is relevant to Speak (`speak.toml` or `owo.toml`) and its
+    /// Returns `true` when `file` is relevant to Speak (`"speak.toml"` or `"owo.toml"`) and its
     /// `blake3` digest differs from the last applied digest for `file`, recording it immediately.
-    pub fn should_reload(&mut self, file: ConfigFile, blake3: &str) -> bool {
+    pub fn should_reload(&mut self, file: &str, blake3: &str) -> bool {
         if !self.is_new(file, blake3) {
             return false;
         }
@@ -411,7 +411,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
         ],
         events: vec![
             EventSpec {
-                topic: "speak.state.changed".to_owned(),
+                topic: "speak.dictation.state".to_owned(),
                 description: "Metadata-only OwO Speak dictation/runtime state transition"
                     .to_owned(),
                 payload_schema: None,
@@ -433,9 +433,14 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                     .to_owned(),
                 payload_schema: None,
             },
+            EventSpec {
+                topic: "speak.feedback.flagged".to_owned(),
+                description: "Metadata-only feedback flag notice (opaque trace_id only)".to_owned(),
+                payload_schema: None,
+            },
         ],
         surfaces: vec![SurfaceSpec {
-            surface: SurfaceKind::Speak,
+            surface: SPEAK_SERVICE_ID.to_owned(),
             path: None,
             title: "OwO Speak".to_owned(),
             description: "Dictation, meeting mode, vault, and settings".to_owned(),
@@ -474,7 +479,7 @@ pub fn build_metadata_event(event: &ControlEvent) -> Result<EventEmitParams, Ctl
             if let Some(ref r) = state.active_repo {
                 m.insert("active_repo".to_owned(), Value::String(r.clone()));
             }
-            (EventTopic::SpeakStateChanged, m)
+            ("speak.dictation.state", m)
         }
         ControlEvent::DictationCommitted {
             timestamp_unix_ms,
@@ -492,7 +497,7 @@ pub fn build_metadata_event(event: &ControlEvent) -> Result<EventEmitParams, Ctl
             if let Some(p) = active_profile {
                 m.insert("active_profile".to_owned(), Value::String(p.clone()));
             }
-            (EventTopic::SpeakDictationCommitted, m)
+            ("speak.dictation.committed", m)
         }
         ControlEvent::MeetingStateChanged {
             timestamp_unix_ms,
@@ -508,7 +513,7 @@ pub fn build_metadata_event(event: &ControlEvent) -> Result<EventEmitParams, Ctl
             if let Some(id) = record_id {
                 m.insert("record_id".to_owned(), Value::String(id.clone()));
             }
-            (EventTopic::SpeakMeetingState, m)
+            ("speak.meeting.state", m)
         }
         ControlEvent::MeetingDetected {
             timestamp_unix_ms,
@@ -524,7 +529,7 @@ pub fn build_metadata_event(event: &ControlEvent) -> Result<EventEmitParams, Ctl
             m.insert("bundle_id".to_owned(), Value::String(bundle_id.clone()));
             m.insert("app_name".to_owned(), Value::String(app_name.clone()));
             m.insert("active".to_owned(), Value::Bool(*active));
-            (EventTopic::SpeakMeetingDetected, m)
+            ("speak.meeting.detected", m)
         }
         ControlEvent::FeedbackFlagged {
             timestamp_unix_ms,
@@ -532,22 +537,18 @@ pub fn build_metadata_event(event: &ControlEvent) -> Result<EventEmitParams, Ctl
         } => {
             let mut m = Map::new();
             m.insert(
-                "kind".to_owned(),
-                Value::String("feedback_flagged".to_owned()),
-            );
-            m.insert(
                 "timestamp_unix_ms".to_owned(),
                 Value::from(*timestamp_unix_ms),
             );
             if let Some(id) = trace_id {
                 m.insert("trace_id".to_owned(), Value::String(id.clone()));
             }
-            (EventTopic::SpeakStateChanged, m)
+            ("speak.feedback.flagged", m)
         }
     };
 
     let params = EventEmitParams {
-        topic,
+        topic: topic.to_owned(),
         source_service: SPEAK_SERVICE_ID.to_owned(),
         payload,
     };
@@ -1113,26 +1114,24 @@ fn handle_inbound_notify(
                 eprintln!("owo-speak: ignored invalid owod config.changed notification: {err}");
                 return None;
             }
-            if !session.config_hashes.is_new(parsed.file, &parsed.blake3) {
+            if !session.config_hashes.is_new(&parsed.file, &parsed.blake3) {
                 return None;
             }
-            if let Some(file) = serde_slug(parsed.file) {
-                if let Some(handler) = cfg.rpc_handler.as_ref() {
-                    match handler(ServiceRpcRequest::ConfigReload {
-                        file,
-                        blake3: parsed.blake3.clone(),
-                    }) {
-                        Ok(_) => session.config_hashes.record(parsed.file, &parsed.blake3),
-                        Err(err) => {
-                            eprintln!(
-                                "owo-speak: failed to relay owod config.changed to owo-ui: {} ({})",
-                                err.message, err.code
-                            );
-                        }
+            if let Some(handler) = cfg.rpc_handler.as_ref() {
+                match handler(ServiceRpcRequest::ConfigReload {
+                    file: parsed.file.clone(),
+                    blake3: parsed.blake3.clone(),
+                }) {
+                    Ok(_) => session.config_hashes.record(&parsed.file, &parsed.blake3),
+                    Err(err) => {
+                        eprintln!(
+                            "owo-speak: failed to relay owod config.changed to owo-ui: {} ({})",
+                            err.message, err.code
+                        );
                     }
-                } else {
-                    session.config_hashes.record(parsed.file, &parsed.blake3);
                 }
+            } else {
+                session.config_hashes.record(&parsed.file, &parsed.blake3);
             }
         }
         "hub.draining" => {

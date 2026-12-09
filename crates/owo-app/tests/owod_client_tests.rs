@@ -15,10 +15,10 @@ use owo_app::owod_client::{
     readiness_from_live_state,
 };
 use owo_ctl::{
-    BackoffConfig, ConfigChangedParams, ConfigFile, CtlError, CtlServerSession, CtlUnixListener,
-    Envelope, EventEmitParams, EventTopic, HealthReportParams, HelloSnapshot, HubDrainingParams,
-    HubDrainingReason, HubHandoffMode, MAX_FRAME_BYTES, PeerAuthPolicy, ReadinessState,
-    RegisterParams, RegisterResult, ServerConfig, ServiceHealthStatus, ThemePreset, ThemeSetParams,
+    BackoffConfig, ConfigChangedParams, CtlError, CtlServerSession, CtlUnixListener, Envelope,
+    EventEmitParams, HealthReportParams, HelloSnapshot, HubDrainingParams, HubDrainingReason,
+    HubHandoffMode, MAX_FRAME_BYTES, PeerAuthPolicy, ReadinessState, RegisterParams,
+    RegisterResult, ServerConfig, ServiceHealthStatus, ThemePreset, ThemeSetParams,
     UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
     UpdateReadinessParams, darwin_user_temp_dir,
 };
@@ -176,7 +176,7 @@ fn hello_register_health_and_event_emit_round_trip() -> TestResult {
             let emit: EventEmitParams = serde_json::from_value(Value::Object(event_params))?;
             emit.validate()?;
             assert_eq!(emit.source_service, SPEAK_SERVICE_ID);
-            assert_eq!(emit.topic, EventTopic::SpeakDictationCommitted);
+            assert_eq!(emit.topic, "speak.dictation.committed");
             assert_eq!(
                 emit.payload.get("record_id").and_then(Value::as_str),
                 Some("rec-42")
@@ -279,7 +279,7 @@ fn theme_config_dedup_and_update_lifecycle() -> TestResult {
 
             let digest = "a".repeat(64);
             let cfg_changed = ConfigChangedParams {
-                file: ConfigFile::SpeakToml,
+                file: "speak.toml".to_owned(),
                 generation: 1,
                 blake3: digest.clone(),
                 changed_keys: vec!["trigger".to_owned()],
@@ -499,10 +499,10 @@ fn event_emit_enforces_zero_pii_and_4kib_cap() -> TestResult {
         timestamp_unix_ms: 1_700_000_000_000,
         trace_id: Some("trace-77".to_owned()),
     })?;
-    assert_eq!(clean.topic, EventTopic::SpeakStateChanged);
+    assert_eq!(clean.topic, "speak.feedback.flagged");
     assert_eq!(
-        clean.payload.get("kind").and_then(Value::as_str),
-        Some("feedback_flagged")
+        clean.payload.get("trace_id").and_then(Value::as_str),
+        Some("trace-77")
     );
     Ok(())
 }
@@ -602,10 +602,10 @@ fn pure_helpers_manifest_readiness_and_config_hash_tracker() -> TestResult {
     let mut tracker = ConfigHashTracker::new();
     let h1 = "1".repeat(64);
     let h2 = "2".repeat(64);
-    assert!(tracker.should_reload(ConfigFile::SpeakToml, &h1));
-    assert!(!tracker.should_reload(ConfigFile::SpeakToml, &h1));
-    assert!(tracker.should_reload(ConfigFile::SpeakToml, &h2));
-    assert!(!tracker.should_reload(ConfigFile::MuxToml, &h1));
+    assert!(tracker.should_reload("speak.toml", &h1));
+    assert!(!tracker.should_reload("speak.toml", &h1));
+    assert!(tracker.should_reload("speak.toml", &h2));
+    assert!(!tracker.should_reload("mux.toml", &h1));
     Ok(())
 }
 
@@ -658,6 +658,22 @@ fn update_drain_propagates_owo_ui_refusal_and_stays_connected() -> TestResult {
             };
             assert!(!drain_res.ready);
             assert_eq!(drain_res.busy_reason.as_deref(), Some("active_dictation"));
+
+            session.send_ping(42_424)?;
+            loop {
+                match session.recv_envelope()? {
+                    Envelope::Pong { ts_ms } => {
+                        assert_eq!(ts_ms, 42_424);
+                        break;
+                    }
+                    Envelope::Notify { .. } => continue,
+                    other => {
+                        return Err(
+                            format!("expected Pong after drain refusal, got {other:?}").into()
+                        );
+                    }
+                }
+            }
             Ok(())
         })();
         if done_tx.send(res.map_err(|e| e.to_string())).is_err() {
@@ -676,7 +692,7 @@ fn update_drain_propagates_owo_ui_refusal_and_stays_connected() -> TestResult {
     if let Err(msg) = server_res {
         return Err(msg.into());
     }
-    assert_eq!(client.state(), OwodClientState::Connected);
+    assert_ne!(client.state(), OwodClientState::Draining);
     client.shutdown();
     server_thread.join().map_err(|_| "server thread panicked")?;
     Ok(())
