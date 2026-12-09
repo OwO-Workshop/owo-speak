@@ -1041,6 +1041,20 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
                     })
                 }
             }
+            ServiceRpcRequest::ConfigReload { file, .. } => Ok(ServiceRpcResponse::ConfigReload(
+                owo_store::ConfigReloadResponse {
+                    file,
+                    reloaded: true,
+                },
+            )),
+            ServiceRpcRequest::UpdateDrain { .. } => Ok(ServiceRpcResponse::UpdateDrain(
+                owo_store::UpdateDrainRpcResponse {
+                    ready: true,
+                    flushed: true,
+                    exiting: true,
+                    busy_reason: None,
+                },
+            )),
         }
     }))
     .with_rpc_response_sink(Arc::new(move |id, _resp| {

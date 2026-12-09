@@ -693,6 +693,7 @@ dependencies = [
  "owo-audio",
  "owo-core",
  "owo-core-xpc",
+ "owo-ctl",
  "owo-dictation",
  "owo-eval",
  "owo-llm",
@@ -767,6 +768,15 @@ dependencies = [
  "serde_json",
  "thiserror",
  "zeroize",
+]
+
+[[package]]
+name = "owo-ctl"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

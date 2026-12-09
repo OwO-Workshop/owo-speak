@@ -15,6 +15,7 @@ members = [
     "crates/owo-store",
 ]
 exclude = [
+    ".owo-spec/crates/owo-ctl",
     "crates/owo-fetch",
 ]
 
