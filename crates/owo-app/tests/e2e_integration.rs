@@ -2484,14 +2484,15 @@ fn e2e_cli_ui_export_and_mcp_arg_parsing() -> TestResult {
         &mut env,
     )?;
 
-    let mcp_cmd = parse_args(["mcp", "--policy", "/var/empty/p.toml", "--profile", "ci"])?;
-    assert_eq!(
-        mcp_cmd,
-        owo_app::CliCommand::Mcp {
-            policy_path: Some(PathBuf::from("/var/empty/p.toml")),
-            profile: Some("ci".to_owned()),
-        }
-    );
+    // Duplicate standalone `owo-speak mcp` is retired in favor of `owo mcp --service speak`.
+    assert!(matches!(
+        parse_args(["mcp"]),
+        Err(owo_app::AppError::CliUsage { .. })
+    ));
+    assert!(matches!(
+        parse_args(["mcp", "--policy", "/var/empty/p.toml", "--profile", "ci"]),
+        Err(owo_app::AppError::CliUsage { .. })
+    ));
 
     let html_out = root.join("exports").join("speak-ui.html");
     let msg = dispatch_command(

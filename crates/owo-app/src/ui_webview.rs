@@ -791,7 +791,7 @@ fn build_inline_js() -> String {
           return;
         }
         if (window.OwOUI.transport() === 'offline') {
-          window.OwOUI.toast('Offline snapshot: connect via owo-ui://speak or owo-speak mcp to execute.', 'info', 3200);
+          window.OwOUI.toast('Offline snapshot: connect via owo-ui://speak or owo mcp --service speak to execute.', 'info', 3200);
           return;
         }
         window.OwOUI.call('/api/feedback/purge', { approved: true }).then(function () {

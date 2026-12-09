@@ -23,7 +23,8 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter and policies synce
 - **Product:** OwO Speak
 - **App Bundle / ID:** `OwO Speak.app` / `dev.constdecimalserrno.owo-speak`
 - **Sandboxed XPC Core:** `dev.constdecimalserrno.owo-speak.core` (`owo-core.xpc`, `app-sandbox = true`, zero network entitlements)
-- **CLI / Downloader:** `owo-speak`, `owo-fetch`
+- **One-CLI Surfaces:** `owo speak <action>`, `owo mcp --service speak`, `owo ui speak` (via `owo` on `$PATH`)
+- **Internal Bundle Helper / Downloader:** `OwO Speak.app/Contents/MacOS/owo-speak` (internal app-bundle helper, never installed on `$PATH`), `owo-fetch`
 - **Config (Non-Secret):** `~/.config/owo/speak.toml` (`0600`; non-secret settings + optional `public_glossary` only)
 - **Encrypted `.owoe` Vault:** `~/Library/Application Support/owo/speak/vault/{dictionary.owoe,snippets.owoe,transcripts/}` (`0700` dir, `0600` `owoe-v1` `AES-256-GCM` encrypted `*.owoe` & `index.enc` records; macOS Keychain `WhenUnlockedThisDeviceOnly` key; zero plaintext on disk)
 - **Control Socket:** `~/Library/Application Support/owo/speak/control.sock` (`0600`, `getpeereid()` auth, default-ON for headless Speak per ADR-0003; opt-out via `[meetings] control_socket_enabled = false`)

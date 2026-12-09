@@ -308,10 +308,6 @@ where
         }
         CliCommand::Models { subcommand } => Ok(render_models_guidance(subcommand.as_deref())),
         CliCommand::ControlSocketServe => run_control_socket_serve(env),
-        CliCommand::Mcp {
-            policy_path,
-            profile,
-        } => run_mcp_stdio(env, policy_path.as_deref(), profile.as_deref()),
         CliCommand::UiExport { out_path, theme } => run_ui_export(env, out_path, theme.as_deref()),
     }
 }
@@ -391,27 +387,6 @@ pub fn save_speak_config(config_path: &Path, config: &SpeakConfig) -> AppResult<
         }
     }
     Ok(written)
-}
-
-/// `owo-speak mcp`: serves the MCP server over this process's stdin/stdout until stdin closes.
-///
-/// `policy_path` and `profile` override the policy `speak.toml` names. Returns an empty string;
-/// fails when the server's stdio loop fails.
-fn run_mcp_stdio<K, C>(
-    env: &mut AppEnv<K, C>,
-    policy_path: Option<&Path>,
-    profile: Option<&str>,
-) -> AppResult<String>
-where
-    K: KeyProvider + Clone + Send + Sync + 'static,
-    C: ClipboardCopier,
-{
-    let cfg = crate::mcp::McpServerConfig::from_env(&env.paths.config_path, policy_path, profile);
-    let server = crate::mcp::McpServer::new(cfg);
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    server.serve_stdio(stdin.lock(), stdout.lock(), env)?;
-    Ok(String::new())
 }
 
 /// `owo-speak ui-export`: renders the zero-network WebView HTML for the current state.
