@@ -61,8 +61,8 @@ pub use error::{
 };
 pub use event_tap::{
     CarbonHotKeyHandle, EVENT_TAP_RING_CAPACITY, EventTapHandle, EventTapStats,
-    accessibility_status, check_fn_conflict, read_apple_fn_usage_type,
-    request_accessibility_trust_prompt,
+    accessibility_status, check_fn_conflict, post_event_access_granted, read_apple_fn_usage_type,
+    request_accessibility_trust_prompt, request_post_event_access_prompt,
 };
 pub use hotkey::{
     CG_EVENT_TAP_DISABLED_BY_TIMEOUT, CG_EVENT_TAP_DISABLED_BY_USER_INPUT,
@@ -119,12 +119,13 @@ pub use security::{
     KVK_SHIFT_LEFT, MAX_TERMINAL_BACKSPACE_CHARS, MAX_UNICODE_CHUNK_UTF16_UNITS,
     NSPB_TYPE_REMOTE_CLIPBOARD, SecuritySignals, SyntheticKeyEvent, TextWindowRange,
     build_backspace_event_sequence, build_cmd_v_event_sequence, build_cmd_z_event_sequence,
-    build_shift_return_event_sequence, chunk_utf16_surrogate_safe, clamp_surrounding_range,
-    evaluate_security_gate, is_direct_ax_allowlisted_bundle, is_electron_or_chromium_bundle,
-    is_password_manager_bundle, is_remote_handoff_pasteboard_item, is_terminal_bundle,
-    parse_apple_fn_usage_type, resolve_char_keycode_with, sanitize_for_target,
-    sanitize_for_terminal, sanitize_for_terminal_multiline, slice_utf16_window,
-    verify_focus_unchanged,
+    build_shift_return_event_sequence, cg_event_flags_for_step, chunk_utf16_surrogate_safe,
+    clamp_surrounding_range, evaluate_security_gate, is_direct_ax_allowlisted_bundle,
+    is_electron_or_chromium_bundle, is_modifier_keycode, is_password_manager_bundle,
+    is_remote_handoff_pasteboard_item, is_terminal_bundle, parse_apple_fn_usage_type,
+    resolve_char_keycode_with, sanitize_for_target, sanitize_for_terminal,
+    sanitize_for_terminal_multiline, slice_utf16_window, verify_focus_same_app,
+    verify_focus_unchanged, verify_post_event_access,
 };
 pub use status::{
     AudioCaptureTccStatus, DaemonStatus, DictationDisplayState, HotkeySummary, MeetingTimerState,

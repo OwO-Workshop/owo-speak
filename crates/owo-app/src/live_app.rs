@@ -71,7 +71,7 @@ use owo_macos::{
     TransientMarkers, TriggerKey, UnifiedTheme, accessibility_status, active_screen_geometry,
     check_fn_conflict, configure_accessory_activation_policy, is_terminal_bundle,
     microphone_authorization_status, open_system_settings_pane, request_accessibility_trust_prompt,
-    request_microphone_access_prompt, resolve_theme_for_preset,
+    request_microphone_access_prompt, request_post_event_access_prompt, resolve_theme_for_preset,
 };
 use owo_meeting::{
     AudioProcessInfo, AudioTapSource, CoreAudioProcessTap, DetectedMeetingApp, DetectorEvent,
@@ -249,6 +249,19 @@ pub fn classify_focus_mismatch(mismatch: &FocusMismatch) -> FocusMismatchRecover
         FocusMismatchRecovery::RetrySameApp
     } else {
         FocusMismatchRecovery::CopyToClipboard
+    }
+}
+
+/// Returns the user-facing clipboard fallback message for an Accessibility or PostEvent TCC failure.
+#[must_use]
+pub const fn accessibility_fallback_message(status: AccessibilityStatus) -> &'static str {
+    match status {
+        AccessibilityStatus::TapUnavailable => {
+            "Copied to clipboard — re-toggle Accessibility for OwO Speak in System Settings to auto-paste"
+        }
+        AccessibilityStatus::NotTrusted | AccessibilityStatus::Trusted => {
+            "Copied to clipboard — enable Accessibility for OwO Speak to auto-paste"
+        }
     }
 }
 
@@ -4433,7 +4446,7 @@ fn finish_live_dictation(
                                 }
                                 let retry_res =
                                     match run_if_not_cancelled(session_id, cancel_token, || {
-                                        injector.inject(&final_text, &live.focus)
+                                        injector.inject_same_app_retry(&final_text, &focus)
                                     }) {
                                         Ok(res) => res,
                                         Err(ev) => return ev,
@@ -4445,16 +4458,16 @@ fn finish_live_dictation(
                                             reason: format!("injection aborted: {abort:?}"),
                                         };
                                     }
-                                    Err(MacOsError::Accessibility { .. }) => {
+                                    Err(MacOsError::Accessibility { status }) => {
                                         if cancel_token.is_cancelled(session_id) {
                                             return cancelled_dictation_event(session_id);
                                         }
                                         injection_outcome =
                                             InjectionOutcomeKind::CopiedFallbackNoAccessibility;
-                                        prompt_accessibility_once();
+                                        prompt_accessibility_once(status);
                                         delivery = copy_for_user(
                                             &final_text,
-                                            "Copied to clipboard — enable Accessibility for OwO Speak to auto-paste",
+                                            accessibility_fallback_message(status),
                                         );
                                     }
                                     Ok(InjectionResult::FocusChanged(_)) => {
@@ -4518,16 +4531,13 @@ fn finish_live_dictation(
                         }
                     }
                 }
-                Err(MacOsError::Accessibility { .. }) => {
+                Err(MacOsError::Accessibility { status }) => {
                     if cancel_token.is_cancelled(session_id) {
                         return cancelled_dictation_event(session_id);
                     }
                     injection_outcome = InjectionOutcomeKind::CopiedFallbackNoAccessibility;
-                    prompt_accessibility_once();
-                    delivery = copy_for_user(
-                        &final_text,
-                        "Copied to clipboard — enable Accessibility for OwO Speak to auto-paste",
-                    );
+                    prompt_accessibility_once(status);
+                    delivery = copy_for_user(&final_text, accessibility_fallback_message(status));
                 }
                 Err(err) => {
                     if cancel_token.is_cancelled(session_id) {
@@ -6479,7 +6489,7 @@ fn arm_trigger(trigger: TriggerKey, mtm: MainThreadMarker) -> ArmedTrigger {
         Err(_) => {
             let ax_status = unarmed_status();
             let carbon_hotkey = if trigger == TriggerKey::Fn {
-                prompt_accessibility_once();
+                prompt_accessibility_once(ax_status);
                 register_cmd_o("temporary Carbon Cmd+O fallback")
             } else {
                 None
@@ -6609,12 +6619,16 @@ fn reload_trigger_if_config_changed(state: &mut LiveLoopState, mtm: MainThreadMa
     true
 }
 
-/// Shows the system Accessibility prompt once per process.
-fn prompt_accessibility_once() {
+/// Shows the system Accessibility or PostEvent prompt once per process.
+fn prompt_accessibility_once(status: AccessibilityStatus) {
     /// Set by the first call; later calls skip the prompt so it never nags twice.
     static ACCESSIBILITY_PROMPTED: AtomicBool = AtomicBool::new(false);
     if !ACCESSIBILITY_PROMPTED.swap(true, Ordering::Relaxed) {
-        let _ = request_accessibility_trust_prompt();
+        if status == AccessibilityStatus::TapUnavailable {
+            let _ = request_post_event_access_prompt();
+        } else {
+            let _ = request_accessibility_trust_prompt();
+        }
     }
 }
 

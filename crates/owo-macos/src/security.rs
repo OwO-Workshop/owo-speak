@@ -9,7 +9,9 @@ use owo_dictation::strip_ansi_and_control_output;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-use crate::error::{ContextAbort, FnConflictStatus, FocusMismatch, MacOsError, MacOsResult};
+use crate::error::{
+    AccessibilityStatus, ContextAbort, FnConflictStatus, FocusMismatch, MacOsError, MacOsResult,
+};
 use crate::hotkey::ModifierFlags;
 
 /// Accessibility subrole value identifying macOS password / secure text inputs.
@@ -38,6 +40,10 @@ pub const KVK_RETURN: u16 = 0x24;
 pub const KVK_COMMAND_LEFT: u16 = 0x37;
 /// Physical virtual keycode for Left Shift (`kVK_Shift = 56`).
 pub const KVK_SHIFT_LEFT: u16 = 0x38;
+/// macOS device-dependent Left Shift flag (`NX_DEVICELSHIFTKEYMASK`, `IOKit/hidsystem/IOLLEvent.h`).
+const NX_DEVICELSHIFTKEYMASK: u64 = 0x0000_0002;
+/// macOS device-dependent Left Command flag (`NX_DEVICELCMDKEYMASK`, `IOKit/hidsystem/IOLLEvent.h`).
+const NX_DEVICELCMDKEYMASK: u64 = 0x0000_0008;
 /// Maximum virtual keycode scanned during layout-aware `UCKeyTranslate` lookup (0..128).
 pub const MAX_VIRTUAL_KEYCODE_SCAN: u16 = 128;
 /// Maximum terminal Backspace count emitted during `"scratch that"` undo (`<= 240` chars).
@@ -218,6 +224,64 @@ pub fn verify_focus_unchanged(
         });
     }
     Ok(())
+}
+
+/// Verifies that the same application bundle and positive PID remain frontmost, tolerating
+/// dynamic `AXFocusedUIElement` / `AXFocusedWindow` hash churn during same-app injection retries.
+pub fn verify_focus_same_app(
+    expected: &FocusSnapshot,
+    actual: &FocusSnapshot,
+) -> Result<(), FocusMismatch> {
+    let bundle_changed = !expected.bundle_id.eq_ignore_ascii_case(&actual.bundle_id);
+    let pid_changed = expected.pid <= 0 || expected.pid != actual.pid;
+
+    if bundle_changed || pid_changed {
+        return Err(FocusMismatch {
+            expected_bundle_id: expected.bundle_id.clone(),
+            actual_bundle_id: actual.bundle_id.clone(),
+            expected_pid: expected.pid,
+            actual_pid: actual.pid,
+            element_changed: false,
+        });
+    }
+    Ok(())
+}
+
+/// Fail-closed gate verifying both Accessibility trust (`AXIsProcessTrusted`) and CoreGraphics
+/// event-posting access (`CGPreflightPostEventAccess`) before posting synthetic keyboard events.
+pub fn verify_post_event_access(
+    ax_status: AccessibilityStatus,
+    post_event_granted: bool,
+) -> MacOsResult<()> {
+    if ax_status != AccessibilityStatus::Trusted {
+        return Err(MacOsError::Accessibility { status: ax_status });
+    }
+    if !post_event_granted {
+        return Err(MacOsError::Accessibility {
+            status: AccessibilityStatus::TapUnavailable,
+        });
+    }
+    Ok(())
+}
+
+/// Returns `true` when `keycode` is a modifier key that must be posted as `kCGEventFlagsChanged`
+/// rather than `kCGEventKeyDown` / `kCGEventKeyUp`.
+pub const fn is_modifier_keycode(keycode: u16) -> bool {
+    matches!(keycode, KVK_COMMAND_LEFT | KVK_SHIFT_LEFT)
+}
+
+/// Computes the raw `CGEventFlags` bitmask for a [`SyntheticKeyEvent`], pairing device-independent
+/// modifier flags with their left-side device-dependent HID masks (`NX_DEVICELCMDKEYMASK`,
+/// `NX_DEVICELSHIFTKEYMASK`) while clearing to `0` on release.
+pub const fn cg_event_flags_for_step(step: SyntheticKeyEvent) -> u64 {
+    let mut raw = step.flags.bits();
+    if step.flags.contains(ModifierFlags::COMMAND) {
+        raw |= NX_DEVICELCMDKEYMASK;
+    }
+    if step.flags.contains(ModifierFlags::SHIFT) {
+        raw |= NX_DEVICELSHIFTKEYMASK;
+    }
+    raw
 }
 
 /// Returns `true` when an `NSPasteboardItem`'s UTI list indicates a remote Universal Clipboard /

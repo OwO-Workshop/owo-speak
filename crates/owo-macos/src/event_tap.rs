@@ -19,7 +19,7 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
-    CGEventTapProxy, CGEventType,
+    CGEventTapProxy, CGEventType, CGPreflightPostEventAccess, CGRequestPostEventAccess,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -282,6 +282,17 @@ pub fn request_accessibility_trust_prompt() -> AccessibilityStatus {
     } else {
         AccessibilityStatus::NotTrusted
     }
+}
+
+/// Checks CoreGraphics synthetic event posting trust via `CGPreflightPostEventAccess()` without prompting.
+pub fn post_event_access_granted() -> bool {
+    CGPreflightPostEventAccess()
+}
+
+/// Requests CoreGraphics synthetic event posting trust via `CGRequestPostEventAccess()`,
+/// surfacing the macOS prompt when eligible and returning immediately with current access state.
+pub fn request_post_event_access_prompt() -> bool {
+    CGRequestPostEventAccess()
 }
 
 /// Reads `com.apple.HIToolbox` → `AppleFnUsageType` via `CFPreferencesCopyAppValue` without
