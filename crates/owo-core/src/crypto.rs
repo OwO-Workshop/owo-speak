@@ -696,6 +696,13 @@ mod keychain_ffi {
         status == ERR_SEC_MISSING_ENTITLEMENT || status == ERR_SEC_ITEM_NOT_FOUND
     }
 
+    /// Returns `true` when a Data Protection Keychain delete should also purge any matching item
+    /// in the standard macOS Login Keychain (`errSecSuccess`, `-34018`, or `errSecItemNotFound`),
+    /// while still failing closed on auth/lock errors.
+    pub(super) const fn should_also_delete_login_keychain(status: OsStatus) -> bool {
+        status == ERR_SEC_SUCCESS || should_fallback_lookup_to_login_keychain(status)
+    }
+
     /// Builds the common Keychain query dictionary for `(service, account)`.
     fn build_base_query(
         service: &str,
@@ -855,22 +862,21 @@ mod keychain_ffi {
         Ok((status, result))
     }
 
-    /// Deletes the stored key from the macOS Keychain (idempotent when absent).
+    /// Deletes the stored key from both Data Protection and Login Keychains (idempotent when absent).
     pub(super) fn delete_generic_password(service: &str, account: &str) -> OwoResult<()> {
         let query = build_base_query(service, account, true)?;
         // SAFETY: `query` is a valid immutable view of our mutable `CFDictionary`.
         let status = unsafe { SecItemDelete(query.as_ptr()) };
-        let final_status = if should_fallback_lookup_to_login_keychain(status) {
-            let fallback_query = build_base_query(service, account, false)?;
-            // SAFETY: `fallback_query` is a valid immutable view of our mutable `CFDictionary`.
-            unsafe { SecItemDelete(fallback_query.as_ptr()) }
-        } else {
-            status
-        };
-        if final_status == ERR_SEC_SUCCESS || final_status == ERR_SEC_ITEM_NOT_FOUND {
+        if !should_also_delete_login_keychain(status) {
+            return Err(map_osstatus("SecItemDelete", status));
+        }
+        let fallback_query = build_base_query(service, account, false)?;
+        // SAFETY: `fallback_query` is a valid immutable view of our mutable `CFDictionary`.
+        let login_status = unsafe { SecItemDelete(fallback_query.as_ptr()) };
+        if login_status == ERR_SEC_SUCCESS || login_status == ERR_SEC_ITEM_NOT_FOUND {
             Ok(())
         } else {
-            Err(map_osstatus("SecItemDelete", final_status))
+            Err(map_osstatus("SecItemDelete", login_status))
         }
     }
 
@@ -950,6 +956,16 @@ mod keychain_ffi {
                 ERR_SEC_INTERACTION_NOT_ALLOWED
             ));
             assert!(!should_fallback_lookup_to_login_keychain(-25293));
+
+            assert!(should_also_delete_login_keychain(ERR_SEC_SUCCESS));
+            assert!(should_also_delete_login_keychain(
+                ERR_SEC_MISSING_ENTITLEMENT
+            ));
+            assert!(should_also_delete_login_keychain(ERR_SEC_ITEM_NOT_FOUND));
+            assert!(!should_also_delete_login_keychain(
+                ERR_SEC_INTERACTION_NOT_ALLOWED
+            ));
+            assert!(!should_also_delete_login_keychain(-25293));
         }
 
         #[test]

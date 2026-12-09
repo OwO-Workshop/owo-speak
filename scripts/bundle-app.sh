@@ -9,7 +9,24 @@ OUT_ROOT="${OWO_BUNDLE_OUT_DIR:-$ROOT_DIR/target/bundle}"
 APP_NAME="OwO Speak.app"
 XPC_NAME="dev.constdecimalserrno.owo-speak.core.xpc"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+REQUIRE_DEVELOPER_ID="${OWO_REQUIRE_DEVELOPER_ID:-0}"
+case "${GITHUB_REF:-}" in
+  refs/tags/v*) REQUIRE_DEVELOPER_ID="1" ;;
+esac
+if [ "$REQUIRE_DEVELOPER_ID" = "1" ]; then
+  case "$SIGN_IDENTITY" in
+    "Developer ID Application:"*) ;;
+    *)
+      echo "ERROR: release signing requires CODESIGN_IDENTITY starting with 'Developer ID Application:' (got '$SIGN_IDENTITY')" >&2
+      exit 1
+      ;;
+  esac
+fi
+
 CODESIGN_EXTRA_ARGS=()
+if [ -n "${OWO_SPEAK_SIGNING_KEYCHAIN:-}" ]; then
+  CODESIGN_EXTRA_ARGS+=(--keychain "$OWO_SPEAK_SIGNING_KEYCHAIN")
+fi
 if [ "$SIGN_IDENTITY" != "-" ]; then
   if [ "${OWO_CODESIGN_TIMESTAMP:-}" = "1" ]; then
     CODESIGN_EXTRA_ARGS+=(--timestamp)

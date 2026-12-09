@@ -46,9 +46,14 @@ if [ -f "Cargo.toml" ]; then
   echo "==> Running owo-speak eval (S1/S2/S3 zero-tolerance + Wispr formatting CI gates)"
   cargo run --locked -p owo-app -- eval --suite all --backend deterministic --baseline evals/baselines/ci_deterministic_v1.json
 
-  echo "==> Verifying zero networking crates in core runtime"
-  if command -v cargo-deny >/dev/null 2>&1 && [ -f "deny.toml" ]; then
-    cargo deny check bans
+  echo "==> Verifying zero networking crates, advisories, licenses, and sources (cargo-deny)"
+  if command -v cargo-deny >/dev/null 2>&1; then
+    if [ -f "deny.toml" ]; then
+      cargo deny check advisories bans licenses sources
+    fi
+  elif [ "${CI:-}" = "true" ]; then
+    echo "ERROR: cargo-deny is required when CI=true" >&2
+    exit 1
   fi
 
   echo "==> Regenerating app icon from .owo-spec/assets/product-icons/png/owo-speak.png (iconset sizes + iconutil pack)"
@@ -158,8 +163,13 @@ if [ -f "crates/owo-fetch/Cargo.toml" ]; then
   cargo test --manifest-path crates/owo-fetch/Cargo.toml --locked
 
   echo "==> Verifying scoped cargo-deny policy (owo-fetch)"
-  if command -v cargo-deny >/dev/null 2>&1 && [ -f "crates/owo-fetch/deny.toml" ]; then
-    cargo deny --manifest-path crates/owo-fetch/Cargo.toml --config crates/owo-fetch/deny.toml check bans licenses sources
+  if command -v cargo-deny >/dev/null 2>&1; then
+    if [ -f "crates/owo-fetch/deny.toml" ]; then
+      cargo deny --manifest-path crates/owo-fetch/Cargo.toml --config crates/owo-fetch/deny.toml check advisories bans licenses sources
+    fi
+  elif [ "${CI:-}" = "true" ]; then
+    echo "ERROR: cargo-deny is required when CI=true" >&2
+    exit 1
   fi
 fi
 

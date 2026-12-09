@@ -158,6 +158,7 @@ jobs:
           VERSION: ${{ needs.verify-version-sync.outputs.version }}
           CODESIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           OWO_CODESIGN_TIMESTAMP: "1"
+          OWO_REQUIRE_DEVELOPER_ID: "1"
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
@@ -195,6 +196,8 @@ jobs:
             --wait
           xcrun stapler staple "$APP_PATH"
           xcrun stapler validate "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          spctl --assess --type execute --verbose "$APP_PATH"
 
           DMG_STAGE="${WORK_DIR}/dmg-stage"
           mkdir -p -- "$DMG_STAGE"
@@ -209,7 +212,11 @@ jobs:
             -format UDZO \
             "$DMG_PATH" >/dev/null
 
-          codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG_PATH"
+          DMG_CODESIGN_ARGS=(--force --timestamp)
+          if [ -n "${OWO_SPEAK_SIGNING_KEYCHAIN:-}" ]; then
+            DMG_CODESIGN_ARGS+=(--keychain "$OWO_SPEAK_SIGNING_KEYCHAIN")
+          fi
+          codesign "${DMG_CODESIGN_ARGS[@]}" --sign "$CODESIGN_IDENTITY" "$DMG_PATH"
           codesign --verify --strict --verbose=2 "$DMG_PATH"
 
           xcrun notarytool submit "$DMG_PATH" \

@@ -27,5 +27,7 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
+      - name: Install cargo-deny
+        run: brew install cargo-deny
       - name: Run CI checks
         run: ./scripts/ci.sh
