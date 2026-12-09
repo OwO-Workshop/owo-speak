@@ -15,30 +15,43 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    AbilityManifest, BackoffConfig, ClientIdentity, CommandSpec, ConfigChangedParams, CtlClient,
-    CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams, EventSpec,
-    HealthReportParams, HelloParams, HubDrainingParams, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES,
-    PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PollInterest,
-    ReadinessState, ReconnectMachine, RegisterParams, RiskTier, ServiceHealthStatus,
-    SubsystemHealth, SurfaceSpec, ThemeSetParams, UpdateDrainParams, UpdateDrainResult,
-    UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame,
-    resolve_socket_path, wait_ready, write_frame,
+    BackoffConfig, ClientIdentity, CommandInvokeParams, ConfigChangedParams, CtlClient, CtlError,
+    DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams, HealthReportParams, HelloParams,
+    HubDrainingParams, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES, PING_INTERVAL_MS, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PeerAuthPolicy, PollInterest, ReadinessState, ReconnectMachine,
+    RegisterParams, ServiceHealthStatus, SubsystemHealth, ThemeSetParams, UpdateDrainParams,
+    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
+    WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready, write_frame,
 };
 use owo_store::{
     ControlEvent, ControlLiveState, ControlPipeMessage, ServiceRpcHandler, ServiceRpcRequest,
     ServiceRpcResponse,
 };
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
+pub use crate::abilities::{SPEAK_SERVICE_ID, build_speak_ability_manifest};
+use crate::abilities::{dispatch_live_only_command, map_has_secret};
 use crate::error::{AppError, AppResult};
 use crate::feedback_cli::scan_adr0002_leaks;
 
-/// Canonical `owo-ctl/v1` service identifier for OwO Speak.
-pub const SPEAK_SERVICE_ID: &str = "speak";
-
 /// Capabilities advertised by Speak in both `hello` and `register`.
-const SPEAK_CAPABILITIES: [&str; 5] = ["health", "events", "theme", "config", "update"];
+const SPEAK_CAPABILITIES: [&str; 7] = [
+    "abilities",
+    "command.invoke",
+    "health",
+    "events",
+    "theme",
+    "config",
+    "update",
+];
+
+/// Callback executing inbound `command.invoke` requests forwarded by `owod`.
+pub type CommandInvokeHandler = Arc<
+    dyn Fn(&CommandInvokeParams, &ControlLiveState) -> Result<Map<String, Value>, ErrorObject>
+        + Send
+        + Sync,
+>;
 
 /// Bounded local queue depth for `owo-ui` pipe events forwarded to the `owod.sock` worker.
 const PIPE_EVENT_QUEUE_CAP: usize = 64;
@@ -101,6 +114,8 @@ pub struct OwodClientConfig {
     pub auth_policy: PeerAuthPolicy,
     /// Optional bridge relaying `theme.set`, `config.reload`, and `update.drain` to `owo-ui`.
     pub rpc_handler: Option<ServiceRpcHandler>,
+    /// Optional unified dispatcher for inbound `command.invoke` requests from `owod`.
+    pub command_handler: Option<CommandInvokeHandler>,
 }
 
 impl Default for OwodClientConfig {
@@ -114,6 +129,7 @@ impl Default for OwodClientConfig {
             backoff: BackoffConfig::default(),
             auth_policy: PeerAuthPolicy::default(),
             rpc_handler: None,
+            command_handler: None,
         }
     }
 }
@@ -158,6 +174,7 @@ impl OwodClientHandle {
             backoff: config.backoff,
             auth_policy: config.auth_policy,
             rpc_handler: config.rpc_handler,
+            command_handler: config.command_handler,
         };
 
         let worker = thread::Builder::new()
@@ -237,6 +254,7 @@ struct WorkerConfig {
     backoff: BackoffConfig,
     auth_policy: PeerAuthPolicy,
     rpc_handler: Option<ServiceRpcHandler>,
+    command_handler: Option<CommandInvokeHandler>,
 }
 
 /// Returns `true` when `err` indicates a security boundary violation that must halt reconnects
@@ -305,146 +323,6 @@ impl ConfigHashTracker {
         }
         self.record(file, blake3);
         true
-    }
-}
-
-/// Builds OwO Speak's initial `owo-ctl/v1` [`AbilityManifest`] advertised during `register`.
-#[must_use]
-pub fn build_speak_ability_manifest() -> AbilityManifest {
-    let empty_obj = || -> Map<String, Value> {
-        let mut m = Map::new();
-        m.insert("type".to_owned(), Value::String("object".to_owned()));
-        m.insert("additionalProperties".to_owned(), Value::Bool(false));
-        m
-    };
-    let theme_input = || -> Map<String, Value> {
-        let val = json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["preset"],
-            "properties": {
-                "preset": { "type": "string" }
-            }
-        });
-        match val {
-            Value::Object(m) => m,
-            _ => Map::new(),
-        }
-    };
-
-    AbilityManifest {
-        commands: vec![
-            CommandSpec {
-                name: "speak.status".to_owned(),
-                description: "Return OwO Speak live health, state, and vault summary".to_owned(),
-                input_schema: empty_obj(),
-                output_schema: empty_obj(),
-                risk_tier: RiskTier::ReadOnly,
-                requires_approval: false,
-            },
-            CommandSpec {
-                name: "speak.dictation_start".to_owned(),
-                description: "Start hands-free dictation capture".to_owned(),
-                input_schema: empty_obj(),
-                output_schema: empty_obj(),
-                risk_tier: RiskTier::Write,
-                requires_approval: false,
-            },
-            CommandSpec {
-                name: "speak.dictation_stop".to_owned(),
-                description: "Stop and commit active dictation capture".to_owned(),
-                input_schema: empty_obj(),
-                output_schema: empty_obj(),
-                risk_tier: RiskTier::Write,
-                requires_approval: false,
-            },
-            CommandSpec {
-                name: "speak.meeting_start".to_owned(),
-                description: "Start dual-channel Meeting Mode capture".to_owned(),
-                input_schema: empty_obj(),
-                output_schema: empty_obj(),
-                risk_tier: RiskTier::Write,
-                requires_approval: false,
-            },
-            CommandSpec {
-                name: "speak.meeting_stop".to_owned(),
-                description: "Stop active Meeting Mode capture".to_owned(),
-                input_schema: empty_obj(),
-                output_schema: empty_obj(),
-                risk_tier: RiskTier::Write,
-                requires_approval: false,
-            },
-            CommandSpec {
-                name: "speak.copy_last".to_owned(),
-                description: "Copy the most recent transcript to the macOS pasteboard".to_owned(),
-                input_schema: empty_obj(),
-                output_schema: empty_obj(),
-                risk_tier: RiskTier::Write,
-                requires_approval: false,
-            },
-            CommandSpec {
-                name: "speak.flag_last".to_owned(),
-                description: "Flag the most recent dictation in the local feedback vault"
-                    .to_owned(),
-                input_schema: empty_obj(),
-                output_schema: empty_obj(),
-                risk_tier: RiskTier::Write,
-                requires_approval: false,
-            },
-            CommandSpec {
-                name: "speak.permissions_status".to_owned(),
-                description: "Query Microphone, Accessibility, and System Audio TCC states"
-                    .to_owned(),
-                input_schema: empty_obj(),
-                output_schema: empty_obj(),
-                risk_tier: RiskTier::ReadOnly,
-                requires_approval: false,
-            },
-            CommandSpec {
-                name: "speak.theme_set".to_owned(),
-                description: "Switch the live OwO Speak HUD pill and waveform theme".to_owned(),
-                input_schema: theme_input(),
-                output_schema: empty_obj(),
-                risk_tier: RiskTier::Write,
-                requires_approval: false,
-            },
-        ],
-        events: vec![
-            EventSpec {
-                topic: "speak.dictation.state".to_owned(),
-                description: "Metadata-only OwO Speak dictation/runtime state transition"
-                    .to_owned(),
-                payload_schema: None,
-            },
-            EventSpec {
-                topic: "speak.dictation.committed".to_owned(),
-                description: "Metadata-only dictation completion notice (opaque record_id only)"
-                    .to_owned(),
-                payload_schema: None,
-            },
-            EventSpec {
-                topic: "speak.meeting.state".to_owned(),
-                description: "Metadata-only Meeting Mode start/stop state transition".to_owned(),
-                payload_schema: None,
-            },
-            EventSpec {
-                topic: "speak.meeting.detected".to_owned(),
-                description: "Metadata-only automatic meeting detection prompt transition"
-                    .to_owned(),
-                payload_schema: None,
-            },
-            EventSpec {
-                topic: "speak.feedback.flagged".to_owned(),
-                description: "Metadata-only feedback flag notice (opaque trace_id only)".to_owned(),
-                payload_schema: None,
-            },
-        ],
-        surfaces: vec![SurfaceSpec {
-            surface: SPEAK_SERVICE_ID.to_owned(),
-            path: None,
-            title: "OwO Speak".to_owned(),
-            description: "Dictation, meeting mode, vault, and settings".to_owned(),
-        }],
     }
 }
 
@@ -1167,6 +1045,88 @@ fn handle_inbound_req(
     params: Map<String, Value>,
 ) -> Option<SessionOutcome> {
     match method {
+        "command.invoke" => {
+            let parsed = match serde_json::from_value::<CommandInvokeParams>(Value::Object(params))
+            {
+                Ok(p) => match p.validate() {
+                    Ok(()) => p,
+                    Err(err) => {
+                        if send_res_err(stream, max_frame_bytes, id, err.to_error_object()).is_err()
+                        {
+                            return Some(SessionOutcome::Disconnected);
+                        }
+                        return None;
+                    }
+                },
+                Err(err) => {
+                    let obj = ErrorObject::new(
+                        ErrorCode::InvalidParams,
+                        format!("invalid command.invoke params: {err}"),
+                    );
+                    if send_res_err(stream, max_frame_bytes, id, obj).is_err() {
+                        return Some(SessionOutcome::Disconnected);
+                    }
+                    return None;
+                }
+            };
+            if map_has_secret(&parsed.arguments) {
+                let err = ErrorObject::new(
+                    ErrorCode::SecretRejected,
+                    "command.invoke arguments failed zero-secret gate (RULE-036).",
+                );
+                if send_res_err(stream, max_frame_bytes, id, err).is_err() {
+                    return Some(SessionOutcome::Disconnected);
+                }
+                return None;
+            }
+            let outcome = if let Some(handler) = cfg.command_handler.as_ref() {
+                handler(&parsed, &session.live_state)
+            } else {
+                dispatch_live_only_command(
+                    &parsed.command,
+                    &parsed.arguments,
+                    cfg.rpc_handler.as_ref(),
+                )
+            };
+            match outcome {
+                Ok(output) => {
+                    if map_has_secret(&output) {
+                        let err = ErrorObject::new(
+                            ErrorCode::SecretRejected,
+                            "command.invoke output failed zero-secret gate (RULE-036).",
+                        );
+                        if send_res_err(stream, max_frame_bytes, id, err).is_err() {
+                            return Some(SessionOutcome::Disconnected);
+                        }
+                        return None;
+                    }
+                    let env = Envelope::ResOk { id, result: output };
+                    let encoded_len = serde_json::to_vec(&env)
+                        .map(|v| v.len())
+                        .unwrap_or(usize::MAX);
+                    if encoded_len > max_frame_bytes {
+                        let err = ErrorObject::new(
+                            ErrorCode::FrameTooLarge,
+                            format!(
+                                "command.invoke response ({encoded_len} bytes) exceeds {max_frame_bytes}-byte frame cap."
+                            ),
+                        );
+                        if send_res_err(stream, max_frame_bytes, id, err).is_err() {
+                            return Some(SessionOutcome::Disconnected);
+                        }
+                        return None;
+                    }
+                    if write_frame(stream, &env, max_frame_bytes).is_err() {
+                        return Some(SessionOutcome::Disconnected);
+                    }
+                }
+                Err(err) => {
+                    if send_res_err(stream, max_frame_bytes, id, err).is_err() {
+                        return Some(SessionOutcome::Disconnected);
+                    }
+                }
+            }
+        }
         "update.prepare" => {
             let parsed = match serde_json::from_value::<UpdatePrepareParams>(Value::Object(params))
             {
