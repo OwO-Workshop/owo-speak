@@ -5584,10 +5584,13 @@ impl Drop for ControlSocketHelper {
     }
 }
 
-/// Resolves the internal `owo-speak` helper strictly as a sibling of `exe_path` (no `$PATH` fallback).
+/// Resolves the internal `owo-speak` helper strictly as a regular non-symlink sibling of `exe_path` (no `$PATH` fallback).
 fn resolve_sibling_owo_speak_bin_for_exe(exe_path: &Path) -> Option<PathBuf> {
     let sibling = exe_path.parent()?.join("owo-speak");
-    sibling.is_file().then_some(sibling)
+    let is_regular = std::fs::symlink_metadata(&sibling)
+        .ok()
+        .is_some_and(|m| m.file_type().is_file());
+    is_regular.then_some(sibling)
 }
 
 /// Resolves the internal `owo-speak` helper strictly as a sibling of the current executable.
@@ -8119,7 +8122,24 @@ mod tests {
     #[test]
     fn resolve_sibling_owo_speak_bin_requires_sibling_and_never_falls_back_to_path()
     -> Result<(), Box<dyn std::error::Error>> {
-        let base = std::env::current_dir()?.join("target");
+        struct TempRoot(PathBuf);
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                if let Err(err) = std::fs::remove_dir_all(&self.0) {
+                    eprintln!("sibling test cleanup failed: {err}");
+                }
+            }
+        }
+
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(Path::parent)
+                    .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")))
+                    .join("target")
+            });
         std::fs::create_dir_all(&base)?;
         let root = base.join(format!("owo-sibling-test-{}", std::process::id()));
         if root.exists() {
@@ -8127,6 +8147,8 @@ mod tests {
         }
         let macos_dir = root.join("OwO Speak.app/Contents/MacOS");
         std::fs::create_dir_all(&macos_dir)?;
+        let _guard = TempRoot(root.clone());
+
         let fake_ui = macos_dir.join("owo-ui");
         std::fs::write(&fake_ui, b"")?;
 
@@ -8136,14 +8158,23 @@ mod tests {
             "missing sibling must fail closed instead of falling back to PATH"
         );
 
+        let external_target = root.join("external-owo-speak");
+        std::fs::write(&external_target, b"")?;
         let fake_helper = macos_dir.join("owo-speak");
+        std::os::unix::fs::symlink(&external_target, &fake_helper)?;
+        assert_eq!(
+            resolve_sibling_owo_speak_bin_for_exe(&fake_ui),
+            None,
+            "symlink sibling must fail closed"
+        );
+        std::fs::remove_file(&fake_helper)?;
+
         std::fs::write(&fake_helper, b"")?;
         assert_eq!(
             resolve_sibling_owo_speak_bin_for_exe(&fake_ui),
             Some(fake_helper)
         );
 
-        std::fs::remove_dir_all(&root)?;
         Ok(())
     }
 }

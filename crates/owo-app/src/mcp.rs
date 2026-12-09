@@ -1,8 +1,5 @@
-//! Fail-closed `mcp-policy.toml` trust-boundary policy loader and MCP tool catalog for
-//! `owo mcp --service speak` (Pillar 5 100% Agent-User Action Parity).
-//!
-//! Derives its tool catalog directly from [`crate::abilities`] (single source of truth shared
-//! with `owod.sock` `command.invoke` and standalone `control.sock`).
+//! Fail-closed `mcp-policy.toml` trust-boundary policy loader and canonical `owo_speak_*` wire
+//! tool name list for `owo mcp --service speak` (Pillar 5 100% Agent-User Action Parity).
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -11,9 +8,6 @@ use std::path::Path;
 
 use owo_core::MAX_CONFIG_BYTES;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
-
-use crate::abilities::{build_speak_ability_manifest, mcp_wire_name};
 
 /// Minimum allowed `max_window_bytes` per `.owo-spec/schemas/v1/mcp-policy.schema.json`.
 pub const MIN_TRANSCRIPT_WINDOW_BYTES: usize = 1024;
@@ -23,8 +17,6 @@ pub const MAX_TRANSCRIPT_WINDOW_BYTES: usize = 16_384;
 pub const MIN_LEASE_TTL_SECS: u64 = 60;
 /// Maximum allowed RAM-only transcript lease TTL in seconds (`10 minutes`).
 pub const MAX_LEASE_TTL_SECS: u64 = 600;
-/// Minimum byte length required for a verified human approval token.
-pub const MIN_APPROVAL_TOKEN_BYTES: usize = 16;
 
 /// All 30 canonical `owo_speak_*` MCP wire tool names (1:1 parity with [`crate::abilities::SPEAK_COMMAND_NAMES`]).
 pub const MCP_TOOL_NAMES: &[&str] = &[
@@ -367,45 +359,6 @@ pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Returns the complete MCP `tools/list` schema catalog derived directly from
-/// [`build_speak_ability_manifest`] (zero duplicated tool definitions or schemas).
-#[must_use]
-pub fn mcp_tool_catalog() -> Vec<Value> {
-    build_speak_ability_manifest()
-        .commands
-        .into_iter()
-        .filter_map(|spec| {
-            let wire_name = mcp_wire_name(&spec.name)?;
-            let mut input_schema = spec.input_schema;
-            if spec.requires_approval {
-                let props = input_schema
-                    .entry("properties".to_owned())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Value::Object(props_map) = props {
-                    props_map.insert(
-                        "approval_token".to_owned(),
-                        json!({
-                            "type": "string",
-                            "pattern": "^apr_[0-9a-f]{16,64}$",
-                            "description": "Single-use Pillar 5 approval token minted after human confirmation."
-                        }),
-                    );
-                }
-            }
-            let description = if spec.requires_approval {
-                format!("[Trust-boundary: prompt-user approval required] {}", spec.description)
-            } else {
-                spec.description
-            };
-            Some(json!({
-                "name": wire_name,
-                "description": description,
-                "inputSchema": Value::Object(input_schema)
-            }))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs::{self, Permissions};
@@ -416,6 +369,7 @@ mod tests {
 
     use owo_core::{InMemoryKeyProvider, KeyProvider, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE};
     use owo_ctl::ErrorCode;
+    use serde_json::{Map, json};
 
     use super::*;
     use crate::abilities::{DispatchContext, dispatch_speak_command};
