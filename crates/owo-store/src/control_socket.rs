@@ -1,4 +1,4 @@
-//! Opt-in, `getpeereid()` + `LOCAL_PEERTOKEN`-authenticated read-only Unix domain control socket for OwO Mux.
+//! Default-ON (opt-out), `getpeereid()` + `LOCAL_PEERTOKEN`-authenticated Unix domain control socket for local queries and Service RPC.
 
 use std::collections::VecDeque;
 use std::fmt;

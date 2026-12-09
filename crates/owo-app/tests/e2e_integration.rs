@@ -4,7 +4,7 @@
 //! 2. Dual-channel Meeting Mode (`Ch0: Me` + `Ch1: Others`) -> chronological `mHostTime` merge
 //!    -> encrypted `owo-store` + `.md`/`.json` export + zero LLM summaries.
 //! 3. Encryption-at-rest zero-plaintext-leak check across raw ciphertext bytes on disk +
-//!    default-disabled opt-in `control.sock` (`0600` + `getpeereid()`).
+//!    default-ON (opt-out) `control.sock` (`0600` + `getpeereid()`).
 //! 4. Full `owo-speak eval` zero-tolerance CI gate (S1 100%, S2 0% hallucination, S3 100%).
 //! 5. `owo-speak doctor`, `snippets`, `models`, `meeting start/stop`, and `owo-ui` smoke test.
 

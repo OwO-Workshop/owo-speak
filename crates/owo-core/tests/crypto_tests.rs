@@ -71,7 +71,7 @@ fn aead_fails_closed_on_tampered_ciphertext_tag_version_truncation_and_swapped_a
         Err(OwoError::DecryptionFailed)
     ));
 
-    // 2. Tampered Poly1305 authentication tag (final byte).
+    // 2. Tampered AES-256-GCM authentication tag (final byte).
     let mut tampered_tag = envelope.clone();
     let last_idx = tampered_tag.len() - 1;
     tampered_tag[last_idx] ^= 0x80;

@@ -698,7 +698,8 @@ pub struct MeetingsConfig {
     pub retain_raw_audio: bool,
     /// Retention period in days for opted-in raw meeting audio (`0..=365`).
     pub audio_retention_days: u16,
-    /// Opt-in flag enabling read-only transcript queries from OwO Mux over `control.sock`.
+    /// Opt-in flag enabling passive read-only transcript feed exposure for OwO Mux
+    /// (socket binding itself is controlled by `control_socket_enabled`, default `true` per ADR-0003).
     pub emit_mux_readonly_feed: bool,
     /// Enables the `0600` `getpeereid()`-authenticated `control.sock` Service RPC socket
     /// (default `true` for headless OwO Speak per ADR-0003; set `false` to opt out).

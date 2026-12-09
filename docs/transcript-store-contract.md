@@ -1,8 +1,10 @@
-# OwO Speak Transcript Store & Passive OwO Mux Control Contract
+# OwO Speak Transcript Store & Local Control Socket Contract
 
 This document specifies the encrypted-at-rest local Transcript Store (`crates/owo-store`),
 validated personal dictionary/snippets loaders, explicit manual Markdown export, and the
-opt-in read-only `control.sock` IPC protocol exposed for passive `OwO Mux` integration.
+default-ON `control.sock` local query and Service RPC IPC protocol (opt-out via
+`[meetings] control_socket_enabled = false`) exposed for `owo ui speak` and optional `OwO Mux`
+integration.
 
 ---
 
@@ -14,7 +16,7 @@ opt-in read-only `control.sock` IPC protocol exposed for passive `OwO Mux` integ
   `TranscriptStore::export_markdown(id, dest_dir, filename)`.
 - Because transcripts remain encrypted at rest, `OwO Mux` (and any other local tool) **never**
   reads plaintext transcript files from disk. Cross-product access flows exclusively through the
-  opt-in, `getpeereid()`-authenticated `control.sock` described in Section 5.
+  default-ON (opt-out), `getpeereid()`-authenticated `control.sock` described in Section 5.
 - All decrypted payloads, serialization buffers, and IPC frames use zeroizing containers
   (`SensitiveBytes`, `Zeroizing<Vec<u8>>`, `Zeroizing<String>`, `ZeroizeOnDrop`) and redacted
   `Debug` formatting (`[REDACTED]`).
@@ -116,12 +118,13 @@ Every `.owoe` and `index.enc` file uses `owo_core::crypto`'s canonical `owoe-v1`
 
 ### Lifecycle & Authentication
 
-- **Default-ON for headless Speak (ADR-0003):** `SpeakConfig.mux_control_socket_enabled` defaults to
-  `true` so `owo ui speak` (via `owo-control`'s `/api/svc/speak/<tool>` proxy) can control
-  dictation/meetings, copy/flag transcripts, and query/request macOS TCC permissions out of the
-  box. Users can still opt out by setting `mux_control_socket_enabled = false` in `speak.toml`, in
-  which case `ControlSocketServer::bind_if_enabled` returns `Ok(None)` without creating directories
-  or binding any socket.
+- **Default-ON for headless Speak (ADR-0003):** `SpeakConfig.meetings.control_socket_enabled`
+  defaults to `true` so `owo ui speak` (via `owo-control`'s `/api/svc/speak/<tool>` proxy) can
+  control dictation/meetings, copy/flag transcripts, and query/request macOS TCC permissions out of
+  the box. Users can still opt out by setting `[meetings] control_socket_enabled = false` in
+  `speak.toml` (the legacy top-level key is still migrated in-memory for compatibility), in which
+  case `ControlSocketServer::bind_if_enabled` returns `Ok(None)` without creating directories or
+  binding any socket.
 - **Hardened bind:** When enabled, `control.sock` is bound inside a verified `0700` parent
   directory under a serialized `umask(0o077)` guard, set and verified to exact mode `0600` owned
   by `geteuid()`. Existing symlinks or non-socket files at the socket path fail closed.
@@ -161,8 +164,8 @@ Response:
 {
   "ok": true,
   "data": {
-    "version": "0.1.0",
-    "protocol_version": 1,
+    "version": "0.3.2",
+    "protocol_version": 2,
     "standalone": true,
     "transcript_count": 12,
     "encrypted": true
@@ -266,13 +269,13 @@ Response:
 | `error.code` | Condition |
 |---|---|
 | `request_too_large` | Request frame exceeds `16 KiB` (`16,384` bytes) |
-| `invalid_request` | Empty frame, malformed JSON, unknown verb, mutation verb, or extra fields |
+| `invalid_request` | Empty frame, malformed JSON, unknown verb, or extra fields |
 | `invalid_transcript_id` | Transcript ID failed strict slug validation (`..`, `/`, control chars, reserved `index`) |
 | `invalid_pagination` | `limit == 0` or `limit > 100` |
 | `not_found` | Requested transcript ID does not exist |
 | `missing_master_key` | Encrypted data exists on disk, but `KeyProvider` returned no key |
 | `record_id_mismatch` | Decrypted `record.record_id` disagreed with requested ID/AAD |
-| `crypto_error` | AEAD decryption, Poly1305 tag, envelope header, or version check failed |
+| `crypto_error` | AEAD decryption, AES-256-GCM tag, envelope header, or version check failed |
 | `security_error` | Symlink, insecure permissions, `/tmp`, or path-escape violation |
 | `limit_exceeded` | Payload or collection size exceeded enforced security cap |
 | `lock_poisoned` | An internal lock was poisoned by a panicked thread; a poisoned live state clears on the next full state update |
