@@ -115,6 +115,8 @@ pub const MAX_MEETING_DETECT_BUNDLES: usize = 64;
 pub const SPEAK_CONFIG_SCHEMA_VERSION: u32 = 1;
 /// Maximum allowed character count for `audio.input_device` (`256`).
 pub const MAX_INPUT_DEVICE_CHARS: usize = 256;
+/// Maximum allowed character count for `camera.upstream_camera_id` (`256`).
+pub const MAX_CAMERA_ID_CHARS: usize = 256;
 /// Maximum allowed character count for `asr.model_cache_dir` and `vault.vault_dir` (`512`).
 pub const MAX_CONFIG_DIR_CHARS: usize = 512;
 /// Maximum allowed `earshot` VAD aggressiveness tier (`0..=3`).
@@ -1093,6 +1095,26 @@ impl LocalRuntimeConfig {
     }
 }
 
+/// Optional virtual camera disclosure overlay settings (`[camera]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct CameraConfig {
+    /// Enable publishing live disclosure state (`off` / `dictating` / `recording`) for the
+    /// OwO Speak virtual camera extension (default `false`).
+    pub enabled: bool,
+    /// Optional upstream physical camera `uniqueID` (default `None` to auto-select the default camera).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_camera_id: Option<String>,
+}
+
+impl CameraConfig {
+    /// Returns `true` when all fields match their defaults (`enabled == false`, `upstream_camera_id == None`).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        !self.enabled && self.upstream_camera_id.is_none()
+    }
+}
+
 /// Top-level user configuration loaded from `~/.config/owo/speak.toml`, aligned 1:1 with
 /// `.owo-spec/schemas/v1/speak.schema.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1118,6 +1140,9 @@ pub struct SpeakConfig {
     /// Encrypted `.owoe` vault coordinates (`[vault]`).
     #[serde(default)]
     pub vault: VaultConfig,
+    /// Optional virtual camera disclosure settings (`[camera]`).
+    #[serde(default, skip_serializing_if = "CameraConfig::is_default")]
+    pub camera: CameraConfig,
     /// Optional non-secret public technical terms (max 500 unique strings, `<= 128` chars each).
     #[serde(default)]
     pub public_glossary: Vec<String>,
@@ -1136,6 +1161,7 @@ impl Default for SpeakConfig {
             pill: PillConfig::default(),
             meetings: MeetingsConfig::default(),
             vault: VaultConfig::default(),
+            camera: CameraConfig::default(),
             public_glossary: Vec::new(),
             runtime: LocalRuntimeConfig::default(),
         }
@@ -1217,6 +1243,8 @@ impl SpeakConfig {
             #[serde(default)]
             vault: VaultConfig,
             #[serde(default)]
+            camera: CameraConfig,
+            #[serde(default)]
             public_glossary: Vec<String>,
             #[serde(default)]
             mux_control_socket_enabled: Option<bool>,
@@ -1249,6 +1277,7 @@ impl SpeakConfig {
             pill: wire.pill,
             meetings,
             vault: wire.vault,
+            camera: wire.camera,
             public_glossary: wire.public_glossary,
             runtime: LocalRuntimeConfig::default(),
         };
@@ -1407,6 +1436,15 @@ impl SpeakConfig {
                     self.vault.keychain_accessibility
                 ),
             });
+        }
+
+        if let Some(ref camera_id) = self.camera.upstream_camera_id {
+            validate_config_ident(
+                "camera.upstream_camera_id",
+                camera_id,
+                MAX_CAMERA_ID_CHARS,
+                false,
+            )?;
         }
 
         if self.public_glossary.len() > MAX_PUBLIC_GLOSSARY_ITEMS {
