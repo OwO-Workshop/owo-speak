@@ -564,13 +564,39 @@ where
         injected_char_count: usize,
         start_focus: &FocusSnapshot,
     ) -> MacOsResult<InjectionResult> {
+        self.undo_with_focus_policy(is_terminal, injected_char_count, start_focus, false)
+    }
+
+    /// Undoes the most recent dictation injection during a same-app retry when AX element/window
+    /// hashes churn, while still enforcing the 3-check security gate and bundle/PID verification.
+    pub fn undo_last_injection_same_app_retry(
+        &mut self,
+        is_terminal: bool,
+        injected_char_count: usize,
+        start_focus: &FocusSnapshot,
+    ) -> MacOsResult<InjectionResult> {
+        self.undo_with_focus_policy(is_terminal, injected_char_count, start_focus, true)
+    }
+
+    fn undo_with_focus_policy(
+        &mut self,
+        is_terminal: bool,
+        injected_char_count: usize,
+        start_focus: &FocusSnapshot,
+        same_app_only: bool,
+    ) -> MacOsResult<InjectionResult> {
         let live = self.focus_probe.probe_security_and_focus()?;
         if let Err(abort) =
             evaluate_security_gate(&live.security, &self.config.extra_denied_bundles)
         {
             return Ok(InjectionResult::Aborted(abort));
         }
-        if let Err(mismatch) = verify_focus_unchanged(start_focus, &live.focus) {
+        let focus_check = if same_app_only {
+            verify_focus_same_app(start_focus, &live.focus)
+        } else {
+            verify_focus_unchanged(start_focus, &live.focus)
+        };
+        if let Err(mismatch) = focus_check {
             return Ok(InjectionResult::FocusChanged(mismatch));
         }
 

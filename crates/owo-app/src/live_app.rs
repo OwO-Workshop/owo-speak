@@ -72,6 +72,7 @@ use owo_macos::{
     check_fn_conflict, configure_accessory_activation_policy, is_terminal_bundle,
     microphone_authorization_status, open_system_settings_pane, request_accessibility_trust_prompt,
     request_microphone_access_prompt, request_post_event_access_prompt, resolve_theme_for_preset,
+    verify_focus_same_app,
 };
 use owo_meeting::{
     AudioProcessInfo, AudioTapSource, CoreAudioProcessTap, DetectedMeetingApp, DetectorEvent,
@@ -4432,87 +4433,97 @@ fn finish_live_dictation(
                                 if cancel_token.is_cancelled(session_id) {
                                     return cancelled_dictation_event(session_id);
                                 }
-                                resolved_focus = Some(live.focus.clone());
-                                if let Some(ref prev) = undo_before_reinject
-                                    && let Err(err) = injector.undo_last_injection(
-                                        prev.is_terminal,
-                                        prev.char_count,
-                                        &live.focus,
-                                    )
-                                {
-                                    eprintln!(
-                                        "owo-ui: undoing the previous injection failed: {err}"
+                                if verify_focus_same_app(&focus, &live.focus).is_err() {
+                                    injection_outcome =
+                                        InjectionOutcomeKind::CopiedFallbackFocusChanged;
+                                    delivery = copy_for_user(
+                                        &final_text,
+                                        "Copied to clipboard (focus changed)",
                                     );
-                                }
-                                let retry_res =
-                                    match run_if_not_cancelled(session_id, cancel_token, || {
-                                        injector.inject_same_app_retry(&final_text, &focus)
-                                    }) {
-                                        Ok(res) => res,
-                                        Err(ev) => return ev,
-                                    };
-                                match retry_res {
-                                    Ok(InjectionResult::Aborted(abort)) => {
-                                        return WorkerEvent::DictationAborted {
-                                            session_id,
-                                            reason: format!("injection aborted: {abort:?}"),
-                                        };
-                                    }
-                                    Err(MacOsError::Accessibility { status }) => {
-                                        if cancel_token.is_cancelled(session_id) {
-                                            return cancelled_dictation_event(session_id);
-                                        }
-                                        injection_outcome =
-                                            InjectionOutcomeKind::CopiedFallbackNoAccessibility;
-                                        prompt_accessibility_once(status);
-                                        delivery = copy_for_user(
-                                            &final_text,
-                                            accessibility_fallback_message(status),
+                                } else {
+                                    if let Some(ref prev) = undo_before_reinject
+                                        && let Err(err) = injector
+                                            .undo_last_injection_same_app_retry(
+                                                prev.is_terminal,
+                                                prev.char_count,
+                                                &focus,
+                                            )
+                                    {
+                                        eprintln!(
+                                            "owo-ui: undoing the previous injection failed: {err}"
                                         );
                                     }
-                                    Ok(InjectionResult::FocusChanged(_)) => {
-                                        if cancel_token.is_cancelled(session_id) {
-                                            return cancelled_dictation_event(session_id);
-                                        }
-                                        injection_outcome =
-                                            InjectionOutcomeKind::CopiedFallbackFocusChanged;
-                                        delivery =
-                                            copy_for_user(&final_text, "Copied to clipboard");
-                                    }
-                                    Err(_) => {
-                                        if cancel_token.is_cancelled(session_id) {
-                                            return cancelled_dictation_event(session_id);
-                                        }
-                                        injection_outcome =
-                                            InjectionOutcomeKind::CopiedFallbackError;
-                                        delivery =
-                                            copy_for_user(&final_text, "Copied to clipboard");
-                                    }
-                                    Ok(retry_ok) => {
-                                        injection_outcome = match retry_ok {
-                                            InjectionResult::InsertedDirectAx => {
-                                                InjectionOutcomeKind::InsertedDirectAx
-                                            }
-                                            InjectionResult::PastedAndRestored => {
-                                                InjectionOutcomeKind::PastedAndRestored
-                                            }
-                                            InjectionResult::PastedWithoutRestore { .. } => {
-                                                InjectionOutcomeKind::PastedWithoutRestore
-                                            }
-                                            InjectionResult::TypedUnicodeChunks { .. } => {
-                                                InjectionOutcomeKind::TypedUnicodeChunks
-                                            }
-                                            _ => InjectionOutcomeKind::NothingToInject,
+                                    let retry_res =
+                                        match run_if_not_cancelled(session_id, cancel_token, || {
+                                            injector.inject_same_app_retry(&final_text, &focus)
+                                        }) {
+                                            Ok(res) => res,
+                                            Err(ev) => return ev,
                                         };
-                                        injected_target =
-                                            Some((live.focus.bundle_id.clone(), live.focus.pid));
-                                        if keep_on_clipboard {
+                                    match retry_res {
+                                        Ok(InjectionResult::Aborted(abort)) => {
+                                            return WorkerEvent::DictationAborted {
+                                                session_id,
+                                                reason: format!("injection aborted: {abort:?}"),
+                                            };
+                                        }
+                                        Err(MacOsError::Accessibility { status }) => {
+                                            if cancel_token.is_cancelled(session_id) {
+                                                return cancelled_dictation_event(session_id);
+                                            }
+                                            injection_outcome =
+                                                InjectionOutcomeKind::CopiedFallbackNoAccessibility;
+                                            prompt_accessibility_once(status);
                                             delivery = copy_for_user(
                                                 &final_text,
-                                                "Pasted at cursor + copied to clipboard",
+                                                accessibility_fallback_message(status),
                                             );
-                                        } else {
-                                            delivery = "Pasted at cursor".to_owned();
+                                        }
+                                        Ok(InjectionResult::FocusChanged(_)) => {
+                                            if cancel_token.is_cancelled(session_id) {
+                                                return cancelled_dictation_event(session_id);
+                                            }
+                                            injection_outcome =
+                                                InjectionOutcomeKind::CopiedFallbackFocusChanged;
+                                            delivery =
+                                                copy_for_user(&final_text, "Copied to clipboard");
+                                        }
+                                        Err(_) => {
+                                            if cancel_token.is_cancelled(session_id) {
+                                                return cancelled_dictation_event(session_id);
+                                            }
+                                            injection_outcome =
+                                                InjectionOutcomeKind::CopiedFallbackError;
+                                            delivery =
+                                                copy_for_user(&final_text, "Copied to clipboard");
+                                        }
+                                        Ok(retry_ok) => {
+                                            resolved_focus = Some(live.focus.clone());
+                                            injection_outcome = match retry_ok {
+                                                InjectionResult::InsertedDirectAx => {
+                                                    InjectionOutcomeKind::InsertedDirectAx
+                                                }
+                                                InjectionResult::PastedAndRestored => {
+                                                    InjectionOutcomeKind::PastedAndRestored
+                                                }
+                                                InjectionResult::PastedWithoutRestore {
+                                                    ..
+                                                } => InjectionOutcomeKind::PastedWithoutRestore,
+                                                InjectionResult::TypedUnicodeChunks { .. } => {
+                                                    InjectionOutcomeKind::TypedUnicodeChunks
+                                                }
+                                                _ => InjectionOutcomeKind::NothingToInject,
+                                            };
+                                            injected_target =
+                                                Some((focus.bundle_id.clone(), focus.pid));
+                                            if keep_on_clipboard {
+                                                delivery = copy_for_user(
+                                                    &final_text,
+                                                    "Pasted at cursor + copied to clipboard",
+                                                );
+                                            } else {
+                                                delivery = "Pasted at cursor".to_owned();
+                                            }
                                         }
                                     }
                                 }
@@ -6619,16 +6630,24 @@ fn reload_trigger_if_config_changed(state: &mut LiveLoopState, mtm: MainThreadMa
     true
 }
 
-/// Shows the system Accessibility or PostEvent prompt once per process.
+/// Shows the system Accessibility or PostEvent prompt once per process per permission kind.
 fn prompt_accessibility_once(status: AccessibilityStatus) {
-    /// Set by the first call; later calls skip the prompt so it never nags twice.
+    /// Latches the Accessibility prompt so it never nags twice in one process.
     static ACCESSIBILITY_PROMPTED: AtomicBool = AtomicBool::new(false);
-    if !ACCESSIBILITY_PROMPTED.swap(true, Ordering::Relaxed) {
-        if status == AccessibilityStatus::TapUnavailable {
-            let _ = request_post_event_access_prompt();
-        } else {
-            let _ = request_accessibility_trust_prompt();
+    /// Latches the PostEvent prompt independently so stale TCC still prompts after an earlier AX prompt.
+    static POST_EVENT_PROMPTED: AtomicBool = AtomicBool::new(false);
+    match status {
+        AccessibilityStatus::NotTrusted => {
+            if !ACCESSIBILITY_PROMPTED.swap(true, Ordering::Relaxed) {
+                let _ = request_accessibility_trust_prompt();
+            }
         }
+        AccessibilityStatus::TapUnavailable => {
+            if !POST_EVENT_PROMPTED.swap(true, Ordering::Relaxed) {
+                let _ = request_post_event_access_prompt();
+            }
+        }
+        AccessibilityStatus::Trusted => {}
     }
 }
 

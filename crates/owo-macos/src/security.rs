@@ -232,7 +232,8 @@ pub fn verify_focus_same_app(
     expected: &FocusSnapshot,
     actual: &FocusSnapshot,
 ) -> Result<(), FocusMismatch> {
-    let bundle_changed = !expected.bundle_id.eq_ignore_ascii_case(&actual.bundle_id);
+    let bundle_changed = expected.bundle_id.trim().is_empty()
+        || !expected.bundle_id.eq_ignore_ascii_case(&actual.bundle_id);
     let pid_changed = expected.pid <= 0 || expected.pid != actual.pid;
 
     if bundle_changed || pid_changed {

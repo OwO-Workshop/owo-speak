@@ -2770,6 +2770,12 @@ fn issue_267_post_event_gate_modifier_flags_changed_and_same_app_hash_churn() ->
     };
     assert!(verify_focus_same_app(&invalid_pid_focus, &invalid_pid_focus).is_err());
 
+    let empty_bundle_focus = FocusSnapshot {
+        bundle_id: "   ".to_owned(),
+        ..start_focus.clone()
+    };
+    assert!(verify_focus_same_app(&empty_bundle_focus, &empty_bundle_focus).is_err());
+
     let mut churn_injector = TextInjector::new(
         MockPasteboard::with_rich_items(),
         MockKeyEvents {
@@ -2804,6 +2810,14 @@ fn issue_267_post_event_gate_modifier_flags_changed_and_same_app_hash_churn() ->
     assert_eq!(
         churn_injector.key_events().posted_cmd_v_keycodes,
         vec![KVK_ANSI_V]
+    );
+    assert!(matches!(
+        churn_injector.undo_last_injection_same_app_retry(false, 11, &start_focus)?,
+        InjectionResult::PastedWithoutRestore { .. }
+    ));
+    assert_eq!(
+        churn_injector.key_events().posted_cmd_z_keycodes,
+        vec![KVK_ANSI_Z]
     );
 
     let mut cross_app_injector = TextInjector::new(
