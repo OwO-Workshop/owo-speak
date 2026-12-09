@@ -12,6 +12,9 @@ macro_rules! eprintln {
     };
 }
 
+/// Single source of truth for Speak's `AbilityManifest`, Draft 2020-12 schemas, Pillar 5
+/// approval verification, and unified `command.invoke` / MCP dispatch.
+pub mod abilities;
 /// Zero-dependency strict CLI argument parser.
 pub mod cli;
 /// End-to-end CLI command orchestrators with injectable test seams.
@@ -37,6 +40,13 @@ pub mod ui_webview;
 /// Bounded RIFF/WAVE reader & writer for headless audio dictation and meeting fixtures.
 pub mod wav;
 
+pub use abilities::{
+    DiskApprovalToken, DispatchContext, SPEAK_COMMAND_NAMES, SPEAK_MCP_PREFIX, SPEAK_SERVICE_ID,
+    build_speak_ability_manifest, canonical_arguments_sha256_hex, canonical_command_name,
+    default_approvals_dir, dispatch_live_only_command, dispatch_speak_command, find_command_spec,
+    map_has_secret, mcp_wire_name, value_has_secret, verify_and_consume_disk_approval,
+    write_disk_approval_token,
+};
 pub use cli::{
     CLI_HELP, CliCommand, DictSuggestionsCommand, EvalBackendChoice, EvalSuiteFilter, ExportFormat,
     FeedbackCommand, FeedbackExportFormat, parse_args,
@@ -65,10 +75,10 @@ pub use live_app::{
     should_use_progressive_tail_finalize,
 };
 pub use mcp::{
-    MAX_LEASE_TTL_SECS, MAX_MCP_FRAME_BYTES, MAX_TRANSCRIPT_WINDOW_BYTES, MCP_APPROVAL_TOKEN_ENV,
-    MCP_PROTOCOL_VERSION, MCP_TOOL_NAMES, MIN_APPROVAL_TOKEN_BYTES, MIN_LEASE_TTL_SECS,
-    MIN_TRANSCRIPT_WINDOW_BYTES, McpServer, McpServerConfig, PolicyTier, SpeakMcpPolicy,
-    load_speak_mcp_policy, mcp_tool_catalog,
+    MAX_LEASE_TTL_SECS, MAX_MCP_FRAME_BYTES, MAX_TRANSCRIPT_WINDOW_BYTES, MCP_PROTOCOL_VERSION,
+    MCP_TOOL_NAMES, MIN_APPROVAL_TOKEN_BYTES, MIN_LEASE_TTL_SECS, MIN_TRANSCRIPT_WINDOW_BYTES,
+    McpServer, McpServerConfig, PolicyTier, SpeakMcpPolicy, load_speak_mcp_policy,
+    mcp_tool_catalog,
 };
 pub use transcript_feed::{
     MAX_FEED_ENTRIES, TranscriptEntry, TranscriptFeedModel, ready_delivery_line,

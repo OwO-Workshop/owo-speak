@@ -47,10 +47,10 @@ use owo_meeting::{
     FixtureAudioChunk, FixtureMicSource, FixtureTapSource, MeetingConfig, MeetingSession, TapMode,
 };
 use owo_store::{
-    ControlErrorBody, ControlPipeRpcRequest, ControlResponse, ControlSocketHandle,
-    ControlSocketServer, FeedbackStore, MAX_CONTROL_REQUEST_BYTES, RpcResponseSink,
-    ServiceRpcHandler, ServiceRpcRequest, ServiceRpcResponse, StoredTranscript, TranscriptStore,
-    default_app_support_dir, default_config_dir, default_control_socket_path,
+    ControlCommandInvokeHandler, ControlErrorBody, ControlPipeRpcRequest, ControlResponse,
+    ControlSocketHandle, ControlSocketServer, FeedbackStore, MAX_CONTROL_REQUEST_BYTES,
+    RpcResponseSink, ServiceRpcHandler, ServiceRpcRequest, ServiceRpcResponse, StoredTranscript,
+    TranscriptStore, default_app_support_dir, default_config_dir, default_control_socket_path,
     default_transcript_store_dir, default_vault_dir, load_dictionary, load_snippets,
     render_transcript_markdown, save_dictionary_encrypted, save_snippets_encrypted,
     validate_non_tmp_dir, validate_transcript_id,
@@ -59,9 +59,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::abilities::{DispatchContext, default_approvals_dir, dispatch_speak_command};
 use crate::cli::{CliCommand, EvalBackendChoice, EvalSuiteFilter, ExportFormat};
 use crate::error::{AppError, AppResult};
-use crate::owod_client::{OwodClientConfig, OwodClientHandle};
+use crate::mcp::{MAX_TRANSCRIPT_WINDOW_BYTES, load_speak_mcp_policy};
+use crate::owod_client::{CommandInvokeHandler, OwodClientConfig, OwodClientHandle};
 use crate::ui_host::resolve_trigger_with_override;
 use crate::wav::read_wav_mono_f32;
 
@@ -616,12 +618,78 @@ where
     };
 
     let owod_rpc = rpc_handler.clone();
+    let standalone_cmd_handler: ControlCommandInvokeHandler = {
+        let paths = env.paths.clone();
+        let kp = env.key_provider.clone();
+        let fb_kp = env.feedback_key_provider.clone();
+        let rpc = rpc_handler.clone();
+        Arc::new(move |command, arguments, approval_token, live_state| {
+            let local_env = AppEnv {
+                paths: paths.clone(),
+                key_provider: kp.clone(),
+                feedback_key_provider: fb_kp.clone(),
+                clipboard: MacOsClipboardCopier,
+                fixture_asr: None,
+            };
+            let policy = load_speak_mcp_policy(&paths.config_dir(), None, None);
+            let approvals_dir = default_approvals_dir();
+            let theme_paths = owo_macos::ThemePaths::default_paths();
+            let ctx = DispatchContext {
+                rpc_handler: rpc.as_ref(),
+                live_state: Some(live_state),
+                theme_paths: theme_paths.as_ref(),
+                policy: Some(&policy),
+                approvals_dir: approvals_dir.as_deref(),
+                max_window_bytes: policy.max_window_bytes,
+                now_unix_secs: None,
+            };
+            dispatch_speak_command(command, arguments, approval_token, &local_env, &ctx).map_err(
+                |err| ControlErrorBody {
+                    code: err.code.as_str().to_owned(),
+                    message: err.message,
+                },
+            )
+        })
+    };
+    let owod_cmd_handler: CommandInvokeHandler = {
+        let paths = env.paths.clone();
+        let kp = env.key_provider.clone();
+        let fb_kp = env.feedback_key_provider.clone();
+        let rpc = owod_rpc.clone();
+        Arc::new(move |params, live_state| {
+            let local_env = AppEnv {
+                paths: paths.clone(),
+                key_provider: kp.clone(),
+                feedback_key_provider: fb_kp.clone(),
+                clipboard: MacOsClipboardCopier,
+                fixture_asr: None,
+            };
+            let theme_paths = owo_macos::ThemePaths::default_paths();
+            let ctx = DispatchContext {
+                rpc_handler: rpc.as_ref(),
+                live_state: Some(live_state),
+                theme_paths: theme_paths.as_ref(),
+                policy: None,
+                approvals_dir: None,
+                max_window_bytes: MAX_TRANSCRIPT_WINDOW_BYTES,
+                now_unix_secs: None,
+            };
+            dispatch_speak_command(
+                &params.command,
+                &params.arguments,
+                params.approval_token.as_deref(),
+                &local_env,
+                &ctx,
+            )
+        })
+    };
     let Some(handle) = start_control_socket_with_feedback_and_rpc(
         &env.paths,
         &config,
         env.key_provider.clone(),
         env.feedback_key_provider.clone(),
         rpc_handler,
+        Some(standalone_cmd_handler),
         rpc_sink,
     )?
     else {
@@ -633,6 +701,7 @@ where
     let owod_client = match OwodClientHandle::start(OwodClientConfig {
         direct_socket_path: Some(handle.socket_path().to_path_buf()),
         rpc_handler: owod_rpc,
+        command_handler: Some(owod_cmd_handler),
         ..OwodClientConfig::default()
     }) {
         Ok(client) => Some(client),
@@ -819,11 +888,12 @@ pub fn start_opt_in_control_socket_with_feedback<
         feedback_key_provider,
         None,
         None,
+        None,
     )
 }
 
-/// Starts `control.sock` with optional feedback store, live [`ServiceRpcHandler`], and
-/// [`RpcResponseSink`] for the `owo-ui` stdin/stdout pipe bridge.
+/// Starts `control.sock` with optional feedback store, live [`ServiceRpcHandler`], standalone
+/// [`ControlCommandInvokeHandler`], and [`RpcResponseSink`] for the `owo-ui` stdin/stdout pipe bridge.
 fn start_control_socket_with_feedback_and_rpc<
     K: KeyProvider + Send + Sync + 'static,
     FK: KeyProvider + Send + Sync + 'static,
@@ -833,6 +903,7 @@ fn start_control_socket_with_feedback_and_rpc<
     key_provider: K,
     feedback_key_provider: FK,
     service_rpc_handler: Option<ServiceRpcHandler>,
+    command_invoke_handler: Option<ControlCommandInvokeHandler>,
     rpc_response_sink: Option<RpcResponseSink>,
 ) -> AppResult<Option<ControlSocketHandle>> {
     let store = Arc::new(TranscriptStore::open(&paths.store_dir, key_provider)?);
@@ -857,6 +928,9 @@ fn start_control_socket_with_feedback_and_rpc<
     }
     if let Some(handler) = service_rpc_handler {
         server = server.with_service_rpc_handler(handler);
+    }
+    if let Some(handler) = command_invoke_handler {
+        server = server.with_command_invoke_handler(handler);
     }
     if let Some(sink) = rpc_response_sink {
         server = server.with_rpc_response_sink(sink);

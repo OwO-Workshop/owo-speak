@@ -18,14 +18,15 @@ pub mod store;
 pub mod vocab;
 
 pub use control_socket::{
-    CONTROL_PROTOCOL_VERSION, CONTROL_SOCKET_IO_TIMEOUT, ConfigReloadResponse, ControlErrorBody,
-    ControlEvent, ControlLiveState, ControlPipeMessage, ControlPipeRpcRequest, ControlRequest,
-    ControlResponse, ControlSocketClient, ControlSocketHandle, ControlSocketServer,
-    DictationActionResponse, DictionaryResponse, FeedbackSummaryProvider, FeedbackSummaryResponse,
-    LatestDictationResponse, LiveSessionMode, LiveSnapshotResponse, LiveTranscriptBuffer,
-    LiveTranscriptEntry, MAX_CONTROL_REQUEST_BYTES, MAX_CONTROL_RESPONSE_BYTES,
-    MAX_LIVE_ENTRY_TEXT_BYTES, MAX_LIVE_TRANSCRIPT_ENTRIES, MAX_WATCH_EVENT_CLIENTS,
-    MAX_WATCH_EVENT_QUEUE, MeetingActionResponse, PeerCredentials, PermissionOpenSettingsResponse,
+    CONTROL_PROTOCOL_VERSION, CONTROL_SOCKET_IO_TIMEOUT, ConfigReloadResponse,
+    ControlCommandInvokeHandler, ControlErrorBody, ControlEvent, ControlLiveState,
+    ControlPipeMessage, ControlPipeRpcRequest, ControlRequest, ControlResponse,
+    ControlSocketClient, ControlSocketHandle, ControlSocketServer, DictationActionResponse,
+    DictionaryResponse, FeedbackSummaryProvider, FeedbackSummaryResponse, LatestDictationResponse,
+    LiveSessionMode, LiveSnapshotResponse, LiveTranscriptBuffer, LiveTranscriptEntry,
+    MAX_CONTROL_REQUEST_BYTES, MAX_CONTROL_RESPONSE_BYTES, MAX_LIVE_ENTRY_TEXT_BYTES,
+    MAX_LIVE_TRANSCRIPT_ENTRIES, MAX_WATCH_EVENT_CLIENTS, MAX_WATCH_EVENT_QUEUE,
+    MeetingActionResponse, PeerCredentials, PermissionOpenSettingsResponse,
     PermissionRequestAction, PermissionRequestResponse, PermissionsStatusResponse, RpcResponseSink,
     ServicePermissionKind, ServiceRpcHandler, ServiceRpcRequest, ServiceRpcResponse,
     ServiceSettingsPane, SettingsResponse, SnippetsResponse, StatusResponse, ThemeSetResponse,

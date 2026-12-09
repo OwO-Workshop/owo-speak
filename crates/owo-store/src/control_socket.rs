@@ -356,6 +356,18 @@ pub enum ServiceRpcResponse {
 pub type ServiceRpcHandler =
     Arc<dyn Fn(ServiceRpcRequest) -> Result<ServiceRpcResponse, ControlErrorBody> + Send + Sync>;
 
+/// Callback executing unified `command.invoke` actions over standalone `control.sock`.
+pub type ControlCommandInvokeHandler = Arc<
+    dyn Fn(
+            &str,
+            &serde_json::Map<String, serde_json::Value>,
+            Option<&str>,
+            &ControlLiveState,
+        ) -> Result<serde_json::Map<String, serde_json::Value>, ControlErrorBody>
+        + Send
+        + Sync,
+>;
+
 /// Callback delivering an `RpcResponse` frame received over the `owo-ui -> owo-speak` stdin pipe.
 pub type RpcResponseSink = Arc<dyn Fn(u64, ControlResponse<ServiceRpcResponse>) + Send + Sync>;
 
@@ -449,6 +461,18 @@ pub enum ControlRequest {
     ThemeSet {
         /// Canonical OwO Line theme preset identifier (e.g. `"owo_brass"`, `"nord"`).
         preset: String,
+    },
+    /// Unified standalone `command.invoke` fallback (`owo-ctl/v1` parity when `owod` is absent).
+    #[serde(rename = "command.invoke")]
+    CommandInvoke {
+        /// Namespaced target command (`speak.<action>`).
+        command: String,
+        /// Command arguments object matching the target command's input schema.
+        #[serde(default)]
+        arguments: serde_json::Map<String, serde_json::Value>,
+        /// Optional Pillar 5 single-use approval token (`apr_<hex>`).
+        #[serde(default)]
+        approval_token: Option<String>,
     },
 }
 
@@ -1185,11 +1209,12 @@ pub fn handle_raw_request_with_context<K: KeyProvider>(
         feedback_provider,
         None,
         None,
+        None,
     )
 }
 
 /// Dispatches a single raw JSON request frame with optional live state, live transcript ring,
-/// feedback provider, and Service RPC handler.
+/// feedback provider, Service RPC handler, and standalone `command.invoke` handler.
 #[allow(clippy::too_many_arguments)]
 fn handle_raw_request_with_service_rpc<K: KeyProvider>(
     store: &TranscriptStore<K>,
@@ -1199,6 +1224,7 @@ fn handle_raw_request_with_service_rpc<K: KeyProvider>(
     live_state: &ControlLiveState,
     feedback_provider: Option<&FeedbackSummaryProvider>,
     service_rpc_handler: Option<&ServiceRpcHandler>,
+    command_invoke_handler: Option<&ControlCommandInvokeHandler>,
     live_transcript: Option<&Mutex<LiveTranscriptBuffer>>,
 ) -> Zeroizing<Vec<u8>> {
     if raw.len() > MAX_CONTROL_REQUEST_BYTES {
@@ -1232,6 +1258,7 @@ fn handle_raw_request_with_service_rpc<K: KeyProvider>(
         live_state,
         feedback_provider,
         service_rpc_handler,
+        command_invoke_handler,
         live_transcript,
     )
 }
@@ -1251,6 +1278,7 @@ fn dispatch_parsed_request<K: KeyProvider>(
     live_state: &ControlLiveState,
     feedback_provider: Option<&FeedbackSummaryProvider>,
     service_rpc_handler: Option<&ServiceRpcHandler>,
+    command_invoke_handler: Option<&ControlCommandInvokeHandler>,
     live_transcript: Option<&Mutex<LiveTranscriptBuffer>>,
 ) -> Zeroizing<Vec<u8>> {
     match request {
@@ -1359,6 +1387,22 @@ fn dispatch_parsed_request<K: KeyProvider>(
         ),
         ControlRequest::ThemeSet { preset } => {
             dispatch_service_rpc(ServiceRpcRequest::ThemeSet { preset }, service_rpc_handler)
+        }
+        ControlRequest::CommandInvoke {
+            command,
+            arguments,
+            approval_token,
+        } => {
+            let Some(handler) = command_invoke_handler else {
+                return encode_error_line(
+                    "service_unavailable",
+                    "command.invoke handler is not attached to control.sock".to_owned(),
+                );
+            };
+            match handler(&command, &arguments, approval_token.as_deref(), live_state) {
+                Ok(output) => encode_ok_line(&output),
+                Err(err) => encode_error_line(&err.code, err.message),
+            }
         }
     }
 }
@@ -1474,6 +1518,8 @@ struct ControlRuntimeState {
     feedback_provider: Option<FeedbackSummaryProvider>,
     /// Live Service RPC handler bridged to `owo-ui`; `None` answers `service_unavailable`.
     service_rpc_handler: Option<ServiceRpcHandler>,
+    /// Unified standalone `command.invoke` handler; `None` answers `service_unavailable`.
+    command_invoke_handler: Option<ControlCommandInvokeHandler>,
     /// Sink delivering `ControlPipeMessage::RpcResponse` frames from `owo-ui` stdin.
     rpc_response_sink: Option<RpcResponseSink>,
     /// Active `watch_events` subscribers, at most [`MAX_WATCH_EVENT_CLIENTS`].
@@ -1489,6 +1535,7 @@ impl ControlRuntimeState {
     fn new(
         feedback_provider: Option<FeedbackSummaryProvider>,
         service_rpc_handler: Option<ServiceRpcHandler>,
+        command_invoke_handler: Option<ControlCommandInvokeHandler>,
         rpc_response_sink: Option<RpcResponseSink>,
     ) -> Self {
         Self {
@@ -1496,6 +1543,7 @@ impl ControlRuntimeState {
             live_transcript: Mutex::new(LiveTranscriptBuffer::default()),
             feedback_provider,
             service_rpc_handler,
+            command_invoke_handler,
             rpc_response_sink,
             watchers: Mutex::new(Vec::new()),
             watcher_threads: Mutex::new(Vec::new()),
@@ -1632,6 +1680,8 @@ pub struct ControlSocketServer<K: KeyProvider> {
     feedback_provider: Option<FeedbackSummaryProvider>,
     /// Live Service RPC handler bridged to `owo-ui`; `None` answers `service_unavailable`.
     service_rpc_handler: Option<ServiceRpcHandler>,
+    /// Unified standalone `command.invoke` handler; `None` answers `service_unavailable`.
+    command_invoke_handler: Option<ControlCommandInvokeHandler>,
     /// Sink delivering `ControlPipeMessage::RpcResponse` frames from `owo-ui` stdin.
     rpc_response_sink: Option<RpcResponseSink>,
     /// Whether `Drop` must unlink the socket; cleared when the handle takes ownership.
@@ -1688,6 +1738,7 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
             config_dir,
             feedback_provider: None,
             service_rpc_handler: None,
+            command_invoke_handler: None,
             rpc_response_sink: None,
             owns_socket_file: true,
         }))
@@ -1704,6 +1755,13 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
     #[must_use]
     pub fn with_service_rpc_handler(mut self, handler: ServiceRpcHandler) -> Self {
         self.service_rpc_handler = Some(handler);
+        self
+    }
+
+    /// Attaches a unified standalone [`ControlCommandInvokeHandler`] for `command.invoke` on `control.sock`.
+    #[must_use]
+    pub fn with_command_invoke_handler(mut self, handler: ControlCommandInvokeHandler) -> Self {
+        self.command_invoke_handler = Some(handler);
         self
     }
 
@@ -1747,6 +1805,7 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
         let runtime = Arc::new(ControlRuntimeState::new(
             self.feedback_provider.clone(),
             self.service_rpc_handler.clone(),
+            self.command_invoke_handler.clone(),
             self.rpc_response_sink.clone(),
         ));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1780,6 +1839,7 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
         let runtime = Arc::new(ControlRuntimeState::new(
             self.feedback_provider.take(),
             self.service_rpc_handler.take(),
+            self.command_invoke_handler.take(),
             self.rpc_response_sink.take(),
         ));
         let worker_runtime = Arc::clone(&runtime);
@@ -2401,6 +2461,7 @@ fn serve_connection<K: KeyProvider>(
             &live_snapshot,
             runtime.feedback_provider.as_ref(),
             runtime.service_rpc_handler.as_ref(),
+            runtime.command_invoke_handler.as_ref(),
             Some(&runtime.live_transcript),
         ),
         Err(err) => encode_store_error_line(&err),
@@ -2734,7 +2795,7 @@ mod tests {
     fn poisoned_live_state_answers_an_error_not_the_idle_default()
     -> Result<(), Box<dyn std::error::Error>> {
         for request in [r#"{"op":"status"}"#, r#"{"op":"watch_events"}"#] {
-            let runtime = Arc::new(ControlRuntimeState::new(None, None, None));
+            let runtime = Arc::new(ControlRuntimeState::new(None, None, None, None));
             poison(&runtime.live_state);
             let reply = serve_one(&runtime, request)?;
             assert!(
@@ -2747,7 +2808,7 @@ mod tests {
 
     #[test]
     fn full_state_update_heals_a_poisoned_live_state() -> Result<(), Box<dyn std::error::Error>> {
-        let runtime = Arc::new(ControlRuntimeState::new(None, None, None));
+        let runtime = Arc::new(ControlRuntimeState::new(None, None, None, None));
         poison(&runtime.live_state);
         let state = ControlLiveState {
             live_state: Some("listening".to_owned()),
@@ -2762,7 +2823,7 @@ mod tests {
     #[test]
     fn poisoned_watchers_lock_still_registers_and_publishes()
     -> Result<(), Box<dyn std::error::Error>> {
-        let runtime = ControlRuntimeState::new(None, None, None);
+        let runtime = ControlRuntimeState::new(None, None, None, None);
         poison(&runtime.watchers);
         let Some((id, rx)) = runtime.register_watcher() else {
             return Err("register_watcher refused a subscriber on a poisoned lock".into());
@@ -2900,7 +2961,7 @@ mod tests {
 
     #[test]
     fn poisoned_live_transcript_answers_lock_poisoned() -> Result<(), Box<dyn std::error::Error>> {
-        let runtime = Arc::new(ControlRuntimeState::new(None, None, None));
+        let runtime = Arc::new(ControlRuntimeState::new(None, None, None, None));
         poison(&runtime.live_transcript);
         let reply = serve_one(&runtime, r#"{"op":"live.snapshot"}"#)?;
         assert!(
