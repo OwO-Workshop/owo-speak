@@ -216,17 +216,6 @@ pub enum KeychainPurgeTarget {
     Feedback,
 }
 
-impl KeychainPurgeTarget {
-    /// Returns the canonical macOS Keychain account identifier for this target.
-    #[must_use]
-    pub const fn account_name(self) -> &'static str {
-        match self {
-            Self::Transcript => DEFAULT_KEYCHAIN_ACCOUNT,
-            Self::Feedback => DEFAULT_FEEDBACK_KEYCHAIN_ACCOUNT,
-        }
-    }
-}
-
 /// Parsed `owo-speak` CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {

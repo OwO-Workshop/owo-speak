@@ -328,10 +328,15 @@ fn run_internal_keychain_purge<K: KeyProvider, C: ClipboardCopier>(
         });
     }
     match target {
-        KeychainPurgeTarget::Transcript => env.key_provider.delete_key()?,
-        KeychainPurgeTarget::Feedback => env.feedback_key_provider.delete_key()?,
+        KeychainPurgeTarget::Transcript => {
+            env.key_provider.delete_key()?;
+            Ok("Deleted transcript vault keychain entry.\n".to_owned())
+        }
+        KeychainPurgeTarget::Feedback => {
+            env.feedback_key_provider.delete_key()?;
+            Ok("Deleted feedback vault keychain entry.\n".to_owned())
+        }
     }
-    Ok(format!("Deleted Keychain key: {}\n", target.account_name()))
 }
 
 /// Sibling filename for non-schema local runtime overrides alongside `speak.toml`.
@@ -3363,12 +3368,12 @@ mod tests {
         assert!(env.key_provider.load_key()?.is_some());
 
         let out_tr = dispatch_command(parsed_tr, &mut env)?;
-        assert!(out_tr.contains(DEFAULT_KEYCHAIN_ACCOUNT));
+        assert!(out_tr.contains("transcript vault"));
         assert!(env.key_provider.load_key()?.is_none());
         assert!(env.feedback_key_provider.load_key()?.is_some());
 
         let out_fb = dispatch_command(parsed_fb, &mut env)?;
-        assert!(out_fb.contains(DEFAULT_FEEDBACK_KEYCHAIN_ACCOUNT));
+        assert!(out_fb.contains("feedback vault"));
         assert!(env.feedback_key_provider.load_key()?.is_none());
 
         let idempotent = dispatch_command(
@@ -3378,7 +3383,7 @@ mod tests {
             },
             &mut env,
         )?;
-        assert!(idempotent.contains(DEFAULT_KEYCHAIN_ACCOUNT));
+        assert!(idempotent.contains("transcript vault"));
         Ok(())
     }
 }
