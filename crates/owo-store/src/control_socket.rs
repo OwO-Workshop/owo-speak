@@ -194,6 +194,25 @@ pub enum ServiceRpcRequest {
         /// Canonical OwO Line theme preset identifier (e.g. `"owo_brass"`, `"nord"`).
         preset: String,
     },
+    /// Reload a changed OwO config file after `owod` `config.changed` notification.
+    #[serde(rename = "config.reload")]
+    ConfigReload {
+        /// Canonical config filename (`"speak.toml"` or `"owo.toml"`).
+        file: String,
+        /// Content BLAKE3 hex digest from `owod` for deduplication diagnostics.
+        blake3: String,
+    },
+    /// Flush any active utterance/meeting and initiate a clean exit for centralized update.
+    #[serde(rename = "update.drain")]
+    UpdateDrain {
+        /// Target OwO Speak version being installed.
+        target_version: String,
+        /// Drain deadline in milliseconds.
+        deadline_ms: u64,
+        /// Whether `owod` forced the drain even while busy.
+        #[serde(default)]
+        force: bool,
+    },
 }
 
 /// Response payload for `dictation.start` and `dictation.stop`.
@@ -282,6 +301,31 @@ pub struct ThemeSetResponse {
     pub applied: bool,
 }
 
+/// Response payload for `config.reload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigReloadResponse {
+    /// Canonical config filename (`"speak.toml"` or `"owo.toml"`).
+    pub file: String,
+    /// `true` when a reload was scheduled or applied.
+    pub reloaded: bool,
+}
+
+/// Response payload for `update.drain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateDrainRpcResponse {
+    /// `true` when the desktop runtime accepted the drain request.
+    pub ready: bool,
+    /// `true` when any active dictation or meeting was flushed/stopped.
+    pub flushed: bool,
+    /// `true` when the desktop runtime initiated clean termination.
+    pub exiting: bool,
+    /// Optional busy reason when `ready` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy_reason: Option<String>,
+}
+
 /// Typed response union for all Service RPC actions on `control.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -302,6 +346,10 @@ pub enum ServiceRpcResponse {
     PermissionOpenSettings(PermissionOpenSettingsResponse),
     /// Response for `theme.set`.
     ThemeSet(ThemeSetResponse),
+    /// Response for `config.reload`.
+    ConfigReload(ConfigReloadResponse),
+    /// Response for `update.drain`.
+    UpdateDrain(UpdateDrainRpcResponse),
 }
 
 /// Callback executing live Service RPC actions inside the OwO Speak desktop runtime.
@@ -1837,14 +1885,11 @@ impl ControlSocketHandle {
     }
 
     /// Parses one JSONL line from the `owo-ui -> owo-speak control-socket serve` stdin pipe
-    /// and applies it to the live state snapshot and event subscribers.
-    ///
-    /// Returns `Ok(true)` when a valid message was applied, `Ok(false)` for blank lines,
-    /// and `Err` for malformed or oversized frames.
-    pub fn apply_pipe_line(&self, line: &str) -> StoreResult<bool> {
+    /// without mutating state. Returns `Ok(None)` for blank lines.
+    pub fn parse_pipe_line(line: &str) -> StoreResult<Option<ControlPipeMessage>> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         if trimmed.len() > MAX_CONTROL_REQUEST_BYTES {
             return Err(StoreError::RequestTooLarge {
@@ -1857,7 +1902,12 @@ impl ControlSocketHandle {
                 context: "control.sock stdin pipe JSONL",
                 message: err.to_string(),
             })?;
-        match &msg {
+        Ok(Some(msg))
+    }
+
+    /// Applies a pre-parsed [`ControlPipeMessage`] to the live state snapshot and subscribers.
+    pub fn apply_pipe_message(&self, msg: &ControlPipeMessage) {
+        match msg {
             ControlPipeMessage::StateUpdate {
                 timestamp_unix_ms,
                 state,
@@ -1889,6 +1939,18 @@ impl ControlSocketHandle {
                 let _ = self.push_live_transcript(*timestamp_ms, *speaker, text, *is_final);
             }
         }
+    }
+
+    /// Parses one JSONL line from the `owo-ui -> owo-speak control-socket serve` stdin pipe
+    /// and applies it to the live state snapshot and event subscribers.
+    ///
+    /// Returns `Ok(true)` when a valid message was applied, `Ok(false)` for blank lines,
+    /// and `Err` for malformed or oversized frames.
+    pub fn apply_pipe_line(&self, line: &str) -> StoreResult<bool> {
+        let Some(msg) = Self::parse_pipe_line(line)? else {
+            return Ok(false);
+        };
+        self.apply_pipe_message(&msg);
         Ok(true)
     }
 

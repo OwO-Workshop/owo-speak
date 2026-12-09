@@ -79,8 +79,8 @@ use owo_meeting::{
     MeetingSession, MicAudioSource, TapMode, list_audio_processes,
 };
 use owo_store::{
-    ControlErrorBody, ControlEvent, ControlLiveState, ControlPipeMessage, ControlPipeRpcRequest,
-    ControlResponse, DICTIONARY_ENCRYPTED_FILENAME, DictationActionResponse,
+    ConfigReloadResponse, ControlErrorBody, ControlEvent, ControlLiveState, ControlPipeMessage,
+    ControlPipeRpcRequest, ControlResponse, DICTIONARY_ENCRYPTED_FILENAME, DictationActionResponse,
     FEEDBACK_AUDIO_SAMPLE_RATE_HZ, FEEDBACK_SCHEMA_VERSION, FeedbackSecurityContext, FeedbackStore,
     FeedbackTrace, InjectionOutcomeKind, LiveSessionMode, MAX_CONTROL_REQUEST_BYTES,
     MAX_FEEDBACK_AUDIO_SAMPLES, MAX_LIVE_ENTRY_TEXT_BYTES, MeetingActionResponse,
@@ -88,8 +88,8 @@ use owo_store::{
     PermissionsStatusResponse, PostPasteEditRecord, PostPasteOutcomeKind, ProgressiveClauseTrace,
     SNIPPETS_ENCRYPTED_FILENAME, SaveTraceOutcome, ServicePermissionKind, ServiceRpcRequest,
     ServiceRpcResponse, ServiceSettingsPane, StageLatenciesMs, ThemeSetResponse,
-    TranscriptCopyResponse, TranscriptFlagResponse, TranscriptStore, load_dictionary,
-    truncate_live_text,
+    TranscriptCopyResponse, TranscriptFlagResponse, TranscriptStore, UpdateDrainRpcResponse,
+    load_dictionary, truncate_live_text,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -334,6 +334,13 @@ pub enum DesktopCommand {
         /// Canonical theme preset identifier (e.g. `"owo_brass"`, `"nord"`).
         preset: String,
     },
+    /// Force an immediate reload of `speak.toml` and/or `owo.toml` theme settings.
+    ReloadConfig {
+        /// Canonical config filename (`"speak.toml"` or `"owo.toml"`).
+        file: String,
+    },
+    /// Terminate `OwO Speak.app` cleanly after flushing active sessions for a centralized update.
+    DrainAndExit,
 }
 
 /// Asynchronous events posted from the background pipeline worker back to the main-thread coordinator.
@@ -5239,6 +5246,67 @@ fn handle_service_rpc_request(
                 ),
             }
         }
+        ServiceRpcRequest::ConfigReload { file, blake3: _ } => {
+            let canonical = file.trim().to_owned();
+            if canonical == "speak.toml" || canonical == "owo.toml" {
+                (
+                    rpc_ok(ServiceRpcResponse::ConfigReload(ConfigReloadResponse {
+                        file: canonical.clone(),
+                        reloaded: true,
+                    })),
+                    vec![DesktopCommand::ReloadConfig { file: canonical }],
+                )
+            } else {
+                (
+                    rpc_ok(ServiceRpcResponse::ConfigReload(ConfigReloadResponse {
+                        file: canonical,
+                        reloaded: false,
+                    })),
+                    Vec::new(),
+                )
+            }
+        }
+        ServiceRpcRequest::UpdateDrain {
+            target_version: _,
+            deadline_ms: _,
+            force,
+        } => {
+            let busy_reason = if coordinator.daemon_status().meeting.active {
+                Some("active_meeting".to_owned())
+            } else if coordinator.daemon_status().dictation.is_active() {
+                Some("active_dictation".to_owned())
+            } else {
+                None
+            };
+            if busy_reason.is_some() && !force {
+                return (
+                    rpc_ok(ServiceRpcResponse::UpdateDrain(UpdateDrainRpcResponse {
+                        ready: false,
+                        flushed: false,
+                        exiting: false,
+                        busy_reason,
+                    })),
+                    Vec::new(),
+                );
+            }
+            let mut cmds = Vec::new();
+            if coordinator.daemon_status().dictation.is_active() {
+                cmds.extend(coordinator.stop_dictation(now_ns));
+            }
+            if coordinator.daemon_status().meeting.active {
+                cmds.extend(coordinator.stop_meeting());
+            }
+            cmds.push(DesktopCommand::DrainAndExit);
+            (
+                rpc_ok(ServiceRpcResponse::UpdateDrain(UpdateDrainRpcResponse {
+                    ready: true,
+                    flushed: true,
+                    exiting: true,
+                    busy_reason: None,
+                })),
+                cmds,
+            )
+        }
     }
 }
 
@@ -5681,6 +5749,7 @@ define_class!(
 
             let now_ns = monotonic_uptime_ns();
             let mut commands: Vec<DesktopCommand> = Vec::new();
+            let mut drain_and_exit = false;
 
             if let Some(hotkey) = state.carbon_hotkey.as_mut() {
                 while let Some(ev) = hotkey.try_recv() {
@@ -6033,6 +6102,27 @@ define_class!(
                             }
                         }
                     }
+                    DesktopCommand::ReloadConfig { file } => {
+                        if file == "owo.toml" {
+                            if let Some(watcher) = state.theme_watcher.as_mut()
+                                && let Some(updated_theme) = watcher.poll_reload().cloned()
+                            {
+                                state.pill.apply_theme(updated_theme.clone());
+                                if let Some(wf) = state.waveform.as_mut() {
+                                    wf.set_theme(updated_theme);
+                                }
+                            }
+                        } else if file == "speak.toml" {
+                            state.speak_config_mtime = None;
+                            state.local_config_mtime = None;
+                            if reload_trigger_if_config_changed(state, mtm) {
+                                need_sync = true;
+                            }
+                        }
+                    }
+                    DesktopCommand::DrainAndExit => {
+                        drain_and_exit = true;
+                    }
                 }
             }
 
@@ -6049,6 +6139,13 @@ define_class!(
                 if reload_trigger_if_config_changed(state, mtm) {
                     need_sync = true;
                 }
+            }
+
+            if drain_and_exit {
+                teardown_live_loop(state);
+                drop(guard);
+                NSApplication::sharedApplication(mtm).terminate(None);
+                return;
             }
 
             if need_sync {

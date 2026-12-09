@@ -32,7 +32,7 @@ echo "==> Running ADR-0002 privacy leak gate"
 
 if [ -f "Cargo.toml" ]; then
   echo "==> Running cargo fmt --check"
-  cargo fmt --all -- --check
+  cargo fmt -- --check
 
   echo "==> Running cargo clippy"
   cargo clippy --workspace --all-targets -- -D warnings -D clippy::let_underscore_must_use

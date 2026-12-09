@@ -1,0 +1,1329 @@
+//! Outbound `owo-ctl/v1` client connecting the isolated `owo-speak control-socket serve`
+//! helper to the optional `owod` hub daemon (`owod.sock`).
+//!
+//! Strictly isolated inside `owo-speak` so `owo-ui` and `owo-core-xpc` retain zero
+//! `_socket`/`_connect` symbols (`./scripts/audit-zero-net.sh`).
+
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use owo_ctl::{
+    AbilityManifest, BackoffConfig, ClientIdentity, CommandSpec, ConfigChangedParams, CtlClient,
+    CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams, EventSpec,
+    HealthReportParams, HelloParams, HubDrainingParams, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES,
+    PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PollInterest,
+    ReadinessState, ReconnectMachine, RegisterParams, RiskTier, ServiceHealthStatus,
+    SubsystemHealth, SurfaceSpec, ThemeSetParams, UpdateDrainParams, UpdateDrainResult,
+    UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame,
+    resolve_socket_path, wait_ready, write_frame,
+};
+use owo_store::{
+    ControlEvent, ControlLiveState, ControlPipeMessage, ServiceRpcHandler, ServiceRpcRequest,
+    ServiceRpcResponse,
+};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+use crate::error::{AppError, AppResult};
+use crate::feedback_cli::scan_adr0002_leaks;
+
+/// Canonical `owo-ctl/v1` service identifier for OwO Speak.
+pub const SPEAK_SERVICE_ID: &str = "speak";
+
+/// Capabilities advertised by Speak in both `hello` and `register`.
+const SPEAK_CAPABILITIES: [&str; 5] = ["health", "events", "theme", "config", "update"];
+
+/// Bounded local queue depth for `owo-ui` pipe events forwarded to the `owod.sock` worker.
+const PIPE_EVENT_QUEUE_CAP: usize = 64;
+
+/// Maximum `kqueue` poll slice while connected so shutdown and local pipe events stay responsive.
+const CONNECTED_POLL_SLICE: Duration = Duration::from_millis(50);
+
+/// Maximum `EVFILT_VNODE` wait slice while disconnected so shutdown stays within `ControlSocketHelper::stop`'s 500 ms window.
+const DISCONNECTED_WAIT_SLICE: Duration = Duration::from_millis(150);
+
+/// Minimum fast-reconnect delay after `hub.draining` or `ctl.evicted` (`100 ms`).
+const FAST_RECONNECT_MIN_MS: u64 = 100;
+
+/// Maximum fast-reconnect delay after `hub.draining` or `ctl.evicted` (`250 ms`).
+const FAST_RECONNECT_MAX_MS: u64 = 250;
+
+/// Retry hint returned in `update.prepare` when Speak is busy (`2 s`).
+const BUSY_RETRY_AFTER_MS: u64 = 2_000;
+
+/// Observable lifecycle state of the outbound `owod.sock` client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OwodClientState {
+    /// Not currently connected to `owod.sock` (standalone fallback active).
+    Disconnected = 0,
+    /// Handshaken and registered with `owod.sock`.
+    Connected = 1,
+    /// Accepted an `update.drain` request and exiting cleanly.
+    Draining = 2,
+    /// Halted fail-closed after a peer authentication, permission, or symlink violation.
+    SecurityHalted = 3,
+}
+
+impl OwodClientState {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Connected,
+            2 => Self::Draining,
+            3 => Self::SecurityHalted,
+            _ => Self::Disconnected,
+        }
+    }
+}
+
+/// Configuration for [`OwodClientHandle::start`].
+pub struct OwodClientConfig {
+    /// Explicit `owod.sock` path override; when `None`, resolves via [`owo_ctl::resolve_socket_path`].
+    pub socket_path: Option<PathBuf>,
+    /// Standalone Speak `control.sock` path advertised in `register.direct_socket_path`.
+    pub direct_socket_path: Option<PathBuf>,
+    /// OwO Speak semantic version advertised in `hello`, `register`, and `health.report`.
+    pub service_version: String,
+    /// Periodic `health.report` heartbeat interval (defaults to `15 s`).
+    pub heartbeat_interval: Duration,
+    /// Socket connect/read/write timeout (defaults to `2 s`).
+    pub io_timeout: Duration,
+    /// Jittered exponential backoff parameters (`250 ms..10 s`).
+    pub backoff: BackoffConfig,
+    /// Peer authentication policy for verifying `owod` (defaults to fail-closed).
+    pub auth_policy: PeerAuthPolicy,
+    /// Optional bridge relaying `theme.set`, `config.reload`, and `update.drain` to `owo-ui`.
+    pub rpc_handler: Option<ServiceRpcHandler>,
+}
+
+impl Default for OwodClientConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: None,
+            direct_socket_path: None,
+            service_version: env!("CARGO_PKG_VERSION").to_owned(),
+            heartbeat_interval: Duration::from_millis(PING_INTERVAL_MS),
+            io_timeout: Duration::from_millis(WRITE_TIMEOUT_MS),
+            backoff: BackoffConfig::default(),
+            auth_policy: PeerAuthPolicy::default(),
+            rpc_handler: None,
+        }
+    }
+}
+
+/// Handle to the background `QOS_CLASS_UTILITY` `owod.sock` connector thread.
+///
+/// Dropping the handle signals clean shutdown and joins the worker thread.
+pub struct OwodClientHandle {
+    stop_flag: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
+    tx: Option<mpsc::SyncSender<LocalSignal>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+enum LocalSignal {
+    StateUpdate(ControlLiveState),
+    Event(ControlEvent),
+}
+
+impl OwodClientHandle {
+    /// Spawns the background `QOS_CLASS_UTILITY` thread connecting to `owod.sock`.
+    pub fn start(config: OwodClientConfig) -> AppResult<Self> {
+        let socket_path = match config.socket_path {
+            Some(path) => path,
+            None => resolve_socket_path().map_err(|err| AppError::Config {
+                context: "owod.sock",
+                message: format!("failed to resolve owod.sock path: {err}"),
+            })?,
+        };
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(AtomicU8::new(OwodClientState::Disconnected as u8));
+        let (tx, rx) = mpsc::sync_channel::<LocalSignal>(PIPE_EVENT_QUEUE_CAP);
+
+        let worker_stop = Arc::clone(&stop_flag);
+        let worker_state = Arc::clone(&state);
+        let worker_cfg = WorkerConfig {
+            socket_path,
+            direct_socket_path: config.direct_socket_path,
+            service_version: config.service_version,
+            heartbeat_interval: config.heartbeat_interval,
+            io_timeout: config.io_timeout,
+            backoff: config.backoff,
+            auth_policy: config.auth_policy,
+            rpc_handler: config.rpc_handler,
+        };
+
+        let worker = thread::Builder::new()
+            .name("owo-speak-owod-ctl".to_owned())
+            .spawn(move || {
+                set_utility_qos();
+                run_worker(worker_cfg, rx, worker_stop, worker_state);
+            })
+            .map_err(|source| AppError::Io {
+                context: "spawn owod.sock connector thread",
+                source,
+            })?;
+
+        Ok(Self {
+            stop_flag,
+            state,
+            tx: Some(tx),
+            worker: Some(worker),
+        })
+    }
+
+    /// Forwards a parsed [`ControlPipeMessage`] from `owo-ui` into the `owod.sock` connector.
+    ///
+    /// Never blocks the stdin pipe loop; drops overflow frames if the bounded queue is full.
+    pub fn on_pipe_message(&self, msg: &ControlPipeMessage) {
+        let Some(tx) = self.tx.as_ref() else {
+            return;
+        };
+        let signal = match msg {
+            ControlPipeMessage::StateUpdate { state, .. } => {
+                LocalSignal::StateUpdate(state.clone())
+            }
+            ControlPipeMessage::Event { event } => LocalSignal::Event(event.clone()),
+            ControlPipeMessage::RpcResponse { .. }
+            | ControlPipeMessage::LiveSession { .. }
+            | ControlPipeMessage::LiveTranscript { .. } => return,
+        };
+        if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(signal) {
+            eprintln!("owo-speak: dropped owod.sock outbound signal (bounded queue full)");
+        }
+    }
+
+    /// Returns the current lifecycle state of the `owod.sock` connector.
+    #[must_use]
+    pub fn state(&self) -> OwodClientState {
+        OwodClientState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    /// Signals the background connector thread to disconnect cleanly and joins it.
+    pub fn shutdown(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.tx.take();
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            eprintln!("owo-speak: owod.sock connector thread panicked");
+        }
+    }
+}
+
+impl Drop for OwodClientHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+struct WorkerConfig {
+    socket_path: PathBuf,
+    direct_socket_path: Option<PathBuf>,
+    service_version: String,
+    heartbeat_interval: Duration,
+    io_timeout: Duration,
+    backoff: BackoffConfig,
+    auth_policy: PeerAuthPolicy,
+    rpc_handler: Option<ServiceRpcHandler>,
+}
+
+/// Returns `true` when `err` indicates a security boundary violation that must halt reconnects
+/// fail-closed (`PeerUidMismatch`, `InsecurePermissions`, `SymlinkRefused`, `PeerAuth`,
+/// `PtyAncestryDenied`).
+#[must_use]
+pub fn is_security_halt_error(err: &CtlError) -> bool {
+    matches!(
+        err,
+        CtlError::PeerUidMismatch { .. }
+            | CtlError::InsecurePermissions { .. }
+            | CtlError::SymlinkRefused(_)
+            | CtlError::PeerAuth(_)
+            | CtlError::PtyAncestryDenied(_)
+    )
+}
+
+/// Maps Speak's [`ControlLiveState`] to its `owo-ctl/v1` update readiness state and optional
+/// `busy_reason` (`"active_dictation"` or `"active_meeting"`).
+#[must_use]
+pub fn readiness_from_live_state(
+    state: &ControlLiveState,
+) -> (ReadinessState, Option<&'static str>) {
+    match state.live_state.as_deref() {
+        Some("meeting") => (ReadinessState::Busy, Some("active_meeting")),
+        Some("listening" | "processing" | "transcribing" | "command_mode") => {
+            (ReadinessState::Busy, Some("active_dictation"))
+        }
+        _ => (ReadinessState::Ready, None),
+    }
+}
+
+/// Tracks `(config_file, blake3)` hashes to suppress redundant `config.changed` reloads.
+#[derive(Debug, Default, Clone)]
+pub struct ConfigHashTracker {
+    seen: HashMap<String, String>,
+}
+
+impl ConfigHashTracker {
+    /// Creates an empty tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when `file` is relevant to Speak (`"speak.toml"` or `"owo.toml"`) and its
+    /// `blake3` digest differs from the last applied digest for `file`.
+    #[must_use]
+    pub fn is_new(&self, file: &str, blake3: &str) -> bool {
+        matches!(file, "speak.toml" | "owo.toml")
+            && self.seen.get(file).map(String::as_str) != Some(blake3)
+    }
+
+    /// Records `blake3` as the last successfully applied digest for `file`.
+    pub fn record(&mut self, file: &str, blake3: &str) {
+        if matches!(file, "speak.toml" | "owo.toml") {
+            self.seen.insert(file.to_owned(), blake3.to_owned());
+        }
+    }
+
+    /// Returns `true` when `file` is relevant to Speak (`"speak.toml"` or `"owo.toml"`) and its
+    /// `blake3` digest differs from the last applied digest for `file`, recording it immediately.
+    pub fn should_reload(&mut self, file: &str, blake3: &str) -> bool {
+        if !self.is_new(file, blake3) {
+            return false;
+        }
+        self.record(file, blake3);
+        true
+    }
+}
+
+/// Builds OwO Speak's initial `owo-ctl/v1` [`AbilityManifest`] advertised during `register`.
+#[must_use]
+pub fn build_speak_ability_manifest() -> AbilityManifest {
+    let empty_obj = || -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("type".to_owned(), Value::String("object".to_owned()));
+        m.insert("additionalProperties".to_owned(), Value::Bool(false));
+        m
+    };
+    let theme_input = || -> Map<String, Value> {
+        let val = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["preset"],
+            "properties": {
+                "preset": { "type": "string" }
+            }
+        });
+        match val {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        }
+    };
+
+    AbilityManifest {
+        commands: vec![
+            CommandSpec {
+                name: "speak.status".to_owned(),
+                description: "Return OwO Speak live health, state, and vault summary".to_owned(),
+                input_schema: empty_obj(),
+                output_schema: empty_obj(),
+                risk_tier: RiskTier::ReadOnly,
+                requires_approval: false,
+            },
+            CommandSpec {
+                name: "speak.dictation_start".to_owned(),
+                description: "Start hands-free dictation capture".to_owned(),
+                input_schema: empty_obj(),
+                output_schema: empty_obj(),
+                risk_tier: RiskTier::Write,
+                requires_approval: false,
+            },
+            CommandSpec {
+                name: "speak.dictation_stop".to_owned(),
+                description: "Stop and commit active dictation capture".to_owned(),
+                input_schema: empty_obj(),
+                output_schema: empty_obj(),
+                risk_tier: RiskTier::Write,
+                requires_approval: false,
+            },
+            CommandSpec {
+                name: "speak.meeting_start".to_owned(),
+                description: "Start dual-channel Meeting Mode capture".to_owned(),
+                input_schema: empty_obj(),
+                output_schema: empty_obj(),
+                risk_tier: RiskTier::Write,
+                requires_approval: false,
+            },
+            CommandSpec {
+                name: "speak.meeting_stop".to_owned(),
+                description: "Stop active Meeting Mode capture".to_owned(),
+                input_schema: empty_obj(),
+                output_schema: empty_obj(),
+                risk_tier: RiskTier::Write,
+                requires_approval: false,
+            },
+            CommandSpec {
+                name: "speak.copy_last".to_owned(),
+                description: "Copy the most recent transcript to the macOS pasteboard".to_owned(),
+                input_schema: empty_obj(),
+                output_schema: empty_obj(),
+                risk_tier: RiskTier::Write,
+                requires_approval: false,
+            },
+            CommandSpec {
+                name: "speak.flag_last".to_owned(),
+                description: "Flag the most recent dictation in the local feedback vault"
+                    .to_owned(),
+                input_schema: empty_obj(),
+                output_schema: empty_obj(),
+                risk_tier: RiskTier::Write,
+                requires_approval: false,
+            },
+            CommandSpec {
+                name: "speak.permissions_status".to_owned(),
+                description: "Query Microphone, Accessibility, and System Audio TCC states"
+                    .to_owned(),
+                input_schema: empty_obj(),
+                output_schema: empty_obj(),
+                risk_tier: RiskTier::ReadOnly,
+                requires_approval: false,
+            },
+            CommandSpec {
+                name: "speak.theme_set".to_owned(),
+                description: "Switch the live OwO Speak HUD pill and waveform theme".to_owned(),
+                input_schema: theme_input(),
+                output_schema: empty_obj(),
+                risk_tier: RiskTier::Write,
+                requires_approval: false,
+            },
+        ],
+        events: vec![
+            EventSpec {
+                topic: "speak.dictation.state".to_owned(),
+                description: "Metadata-only OwO Speak dictation/runtime state transition"
+                    .to_owned(),
+                payload_schema: None,
+            },
+            EventSpec {
+                topic: "speak.dictation.committed".to_owned(),
+                description: "Metadata-only dictation completion notice (opaque record_id only)"
+                    .to_owned(),
+                payload_schema: None,
+            },
+            EventSpec {
+                topic: "speak.meeting.state".to_owned(),
+                description: "Metadata-only Meeting Mode start/stop state transition".to_owned(),
+                payload_schema: None,
+            },
+            EventSpec {
+                topic: "speak.meeting.detected".to_owned(),
+                description: "Metadata-only automatic meeting detection prompt transition"
+                    .to_owned(),
+                payload_schema: None,
+            },
+            EventSpec {
+                topic: "speak.feedback.flagged".to_owned(),
+                description: "Metadata-only feedback flag notice (opaque trace_id only)".to_owned(),
+                payload_schema: None,
+            },
+        ],
+        surfaces: vec![SurfaceSpec {
+            surface: SPEAK_SERVICE_ID.to_owned(),
+            path: None,
+            title: "OwO Speak".to_owned(),
+            description: "Dictation, meeting mode, vault, and settings".to_owned(),
+        }],
+    }
+}
+
+/// Converts a [`ControlEvent`] into a metadata-only, `<= 4_096` B, ADR-0002/RULE-036-verified
+/// [`EventEmitParams`].
+///
+/// Fails closed (returns `Err`) if the serialized payload exceeds `4_096` B or matches any
+/// ADR-0002 secret/path leak pattern.
+pub fn build_metadata_event(event: &ControlEvent) -> Result<EventEmitParams, CtlError> {
+    let (topic, payload) = match event {
+        ControlEvent::StateChanged {
+            timestamp_unix_ms,
+            state,
+        } => {
+            let mut m = Map::new();
+            m.insert(
+                "timestamp_unix_ms".to_owned(),
+                Value::from(*timestamp_unix_ms),
+            );
+            if let Some(ref s) = state.live_state {
+                m.insert("live_state".to_owned(), Value::String(s.clone()));
+            }
+            if let Some(ref p) = state.active_profile {
+                m.insert("active_profile".to_owned(), Value::String(p.clone()));
+            }
+            if let Some(ref a) = state.asr_flavor {
+                m.insert("asr_flavor".to_owned(), Value::String(a.clone()));
+            }
+            if let Some(ref c) = state.cleanup_backend {
+                m.insert("cleanup_backend".to_owned(), Value::String(c.clone()));
+            }
+            if let Some(ref r) = state.active_repo {
+                m.insert("active_repo".to_owned(), Value::String(r.clone()));
+            }
+            ("speak.dictation.state", m)
+        }
+        ControlEvent::DictationCommitted {
+            timestamp_unix_ms,
+            record_id,
+            active_profile,
+        } => {
+            let mut m = Map::new();
+            m.insert(
+                "timestamp_unix_ms".to_owned(),
+                Value::from(*timestamp_unix_ms),
+            );
+            if let Some(id) = record_id {
+                m.insert("record_id".to_owned(), Value::String(id.clone()));
+            }
+            if let Some(p) = active_profile {
+                m.insert("active_profile".to_owned(), Value::String(p.clone()));
+            }
+            ("speak.dictation.committed", m)
+        }
+        ControlEvent::MeetingStateChanged {
+            timestamp_unix_ms,
+            active,
+            record_id,
+        } => {
+            let mut m = Map::new();
+            m.insert(
+                "timestamp_unix_ms".to_owned(),
+                Value::from(*timestamp_unix_ms),
+            );
+            m.insert("active".to_owned(), Value::Bool(*active));
+            if let Some(id) = record_id {
+                m.insert("record_id".to_owned(), Value::String(id.clone()));
+            }
+            ("speak.meeting.state", m)
+        }
+        ControlEvent::MeetingDetected {
+            timestamp_unix_ms,
+            bundle_id,
+            app_name,
+            active,
+        } => {
+            let mut m = Map::new();
+            m.insert(
+                "timestamp_unix_ms".to_owned(),
+                Value::from(*timestamp_unix_ms),
+            );
+            m.insert("bundle_id".to_owned(), Value::String(bundle_id.clone()));
+            m.insert("app_name".to_owned(), Value::String(app_name.clone()));
+            m.insert("active".to_owned(), Value::Bool(*active));
+            ("speak.meeting.detected", m)
+        }
+        ControlEvent::FeedbackFlagged {
+            timestamp_unix_ms,
+            trace_id,
+        } => {
+            let mut m = Map::new();
+            m.insert(
+                "timestamp_unix_ms".to_owned(),
+                Value::from(*timestamp_unix_ms),
+            );
+            if let Some(id) = trace_id {
+                m.insert("trace_id".to_owned(), Value::String(id.clone()));
+            }
+            ("speak.feedback.flagged", m)
+        }
+    };
+
+    let params = EventEmitParams {
+        topic: topic.to_owned(),
+        source_service: SPEAK_SERVICE_ID.to_owned(),
+        payload,
+    };
+    params.validate()?;
+
+    if payload_has_secret_or_pii(&params.payload) {
+        return Err(CtlError::Remote(ErrorObject::new(
+            ErrorCode::SecretRejected,
+            "event.emit payload failed zero-secret/PII gate",
+        )));
+    }
+    Ok(params)
+}
+
+fn payload_has_secret_or_pii(map: &Map<String, Value>) -> bool {
+    map.values().any(value_has_secret_or_pii)
+}
+
+fn value_has_secret_or_pii(val: &Value) -> bool {
+    match val {
+        Value::String(s) => !scan_adr0002_leaks(s).is_empty(),
+        Value::Array(items) => items.iter().any(value_has_secret_or_pii),
+        Value::Object(map) => payload_has_secret_or_pii(map),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn serde_slug<T: Serialize>(value: T) -> Option<String> {
+    match serde_json::to_value(value) {
+        Ok(Value::String(slug)) => Some(slug),
+        _ => None,
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn set_utility_qos() {
+    // SAFETY: `pthread_set_qos_class_self_np` operates solely on the calling thread's QoS class
+    // with a valid `QOS_CLASS_UTILITY` enum value and relative priority `0`.
+    let rc =
+        unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+    if rc != 0 {
+        eprintln!("owo-speak: pthread_set_qos_class_self_np(QOS_CLASS_UTILITY) returned {rc}");
+    }
+}
+
+fn serialize_object<T: Serialize>(value: &T) -> Result<Map<String, Value>, CtlError> {
+    match serde_json::to_value(value) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(CtlError::InvalidFrame(
+            "expected JSON object payload".to_owned(),
+        )),
+        Err(err) => Err(CtlError::InvalidFrame(format!(
+            "failed to serialize payload: {err}"
+        ))),
+    }
+}
+
+struct SessionState {
+    started_at: Instant,
+    live_state: ControlLiveState,
+    config_hashes: ConfigHashTracker,
+    seq: u64,
+    last_readiness: (ReadinessState, Option<&'static str>),
+}
+
+impl SessionState {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            live_state: ControlLiveState::default(),
+            config_hashes: ConfigHashTracker::new(),
+            seq: 0,
+            last_readiness: (ReadinessState::Ready, None),
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        self.seq
+    }
+
+    fn build_health_report(
+        &self,
+        version: &str,
+        status: ServiceHealthStatus,
+    ) -> HealthReportParams {
+        let live_label = self
+            .live_state
+            .live_state
+            .clone()
+            .unwrap_or_else(|| "idle".to_owned());
+        HealthReportParams {
+            service_id: SPEAK_SERVICE_ID.to_owned(),
+            status,
+            version: version.to_owned(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            heartbeat_age_ms: Some(0),
+            ui_hang_count: Some(0),
+            subsystems: vec![SubsystemHealth {
+                name: "dictation".to_owned(),
+                status: ServiceHealthStatus::Healthy,
+                detail: Some(live_label),
+            }],
+            last_error: None,
+        }
+    }
+}
+
+enum SessionOutcome {
+    /// Clean local shutdown requested via `stop_flag`.
+    Shutdown,
+    /// Accepted `update.drain` and exiting cleanly.
+    Draining,
+    /// Hub sent `hub.draining` or `ctl.evicted`; reconnect after `delay` (`100..=250 ms`).
+    FastReconnect(Duration),
+    /// Normal disconnect/error; reconnect via `ReconnectMachine` backoff.
+    Disconnected,
+}
+
+fn run_worker(
+    cfg: WorkerConfig,
+    rx: mpsc::Receiver<LocalSignal>,
+    stop_flag: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
+) {
+    let seed = u64::from(std::process::id()).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ now_unix_ms();
+    let mut reconnect = ReconnectMachine::new(cfg.backoff, seed);
+    let mut session = SessionState::new();
+    let mut dir_watcher: Option<DirWatcher> = None;
+
+    while !stop_flag.load(Ordering::Acquire) {
+        drain_pending_local_signals(&rx, &mut session);
+
+        reconnect.on_connect_start();
+        match connect_and_register(&cfg, &mut session) {
+            Ok((mut stream, max_frame_bytes)) => {
+                reconnect.on_handshake_complete();
+                state.store(OwodClientState::Connected as u8, Ordering::Release);
+
+                let outcome = run_connected_session(
+                    &cfg,
+                    &mut stream,
+                    max_frame_bytes,
+                    &rx,
+                    &stop_flag,
+                    &mut session,
+                );
+                match outcome {
+                    SessionOutcome::Shutdown => {
+                        state.store(OwodClientState::Disconnected as u8, Ordering::Release);
+                        return;
+                    }
+                    SessionOutcome::Draining => {
+                        state.store(OwodClientState::Draining as u8, Ordering::Release);
+                        return;
+                    }
+                    SessionOutcome::FastReconnect(delay) => {
+                        state.store(OwodClientState::Disconnected as u8, Ordering::Release);
+                        let mut no_watcher: Option<DirWatcher> = None;
+                        wait_interruptible(delay, &stop_flag, &mut no_watcher);
+                    }
+                    SessionOutcome::Disconnected => {
+                        state.store(OwodClientState::Disconnected as u8, Ordering::Release);
+                        let delay = reconnect.on_failure();
+                        wait_disconnected(
+                            &cfg.socket_path,
+                            delay,
+                            &stop_flag,
+                            &mut reconnect,
+                            &mut dir_watcher,
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                if is_security_halt_error(&err) {
+                    eprintln!(
+                        "owo-speak: halting owod.sock connection fail-closed due to security error: {err}"
+                    );
+                    state.store(OwodClientState::SecurityHalted as u8, Ordering::Release);
+                    return;
+                }
+                state.store(OwodClientState::Disconnected as u8, Ordering::Release);
+                let delay = reconnect.on_failure();
+                wait_disconnected(
+                    &cfg.socket_path,
+                    delay,
+                    &stop_flag,
+                    &mut reconnect,
+                    &mut dir_watcher,
+                );
+            }
+        }
+    }
+}
+
+fn drain_pending_local_signals(rx: &mpsc::Receiver<LocalSignal>, session: &mut SessionState) {
+    while let Ok(sig) = rx.try_recv() {
+        if let LocalSignal::StateUpdate(new_state) = sig {
+            session.live_state = new_state;
+        } else if let LocalSignal::Event(ControlEvent::StateChanged { state, .. }) = sig {
+            session.live_state = state;
+        }
+    }
+}
+
+fn wait_disconnected(
+    socket_path: &Path,
+    delay: Duration,
+    stop_flag: &Arc<AtomicBool>,
+    reconnect: &mut ReconnectMachine,
+    dir_watcher: &mut Option<DirWatcher>,
+) {
+    if dir_watcher.is_none()
+        && let Some(parent) = socket_path.parent()
+        && let Ok(watcher) = DirWatcher::new(parent)
+    {
+        *dir_watcher = Some(watcher);
+    }
+    if wait_interruptible(delay, stop_flag, dir_watcher) {
+        reconnect.on_dir_event();
+    }
+}
+
+/// Sleeps up to `delay` using `DirWatcher::wait_change` (`EVFILT_VNODE`) when available,
+/// waking early on a directory event (`true`) or `stop_flag` (`false`). Clears `*watcher` on
+/// error so the caller recreates it on the next reconnect cycle.
+fn wait_interruptible(
+    delay: Duration,
+    stop_flag: &Arc<AtomicBool>,
+    watcher: &mut Option<DirWatcher>,
+) -> bool {
+    let deadline = Instant::now() + delay;
+    while !stop_flag.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(DISCONNECTED_WAIT_SLICE);
+        if let Some(w) = watcher.as_mut() {
+            match w.wait_change(slice) {
+                Ok(true) => return true,
+                Ok(false) => continue,
+                Err(_) => {
+                    *watcher = None;
+                }
+            }
+        } else {
+            thread::sleep(slice);
+        }
+    }
+    false
+}
+
+fn connect_and_register(
+    cfg: &WorkerConfig,
+    session: &mut SessionState,
+) -> Result<(UnixStream, usize), CtlError> {
+    let mut client =
+        CtlClient::connect_with_policy(&cfg.socket_path, cfg.io_timeout, &cfg.auth_policy)?;
+
+    let pid = std::process::id();
+    let capabilities: Vec<String> = SPEAK_CAPABILITIES.iter().map(|s| (*s).to_owned()).collect();
+    let hello = HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_version: PROTOCOL_VERSION,
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: owo_ctl::PeerRole::Product,
+        client: ClientIdentity {
+            service_id: Some(SPEAK_SERVICE_ID.to_owned()),
+            version: cfg.service_version.clone(),
+            pid,
+            instance_id: format!("speak-{pid}"),
+        },
+        capabilities: capabilities.clone(),
+    };
+    let _hello_res = client.handshake(&hello)?;
+
+    let direct_socket_path = cfg.direct_socket_path.as_ref().and_then(|p| {
+        let s = p.to_string_lossy().into_owned();
+        if !s.is_empty() && s.len() <= MAX_SUN_PATH_BYTES {
+            Some(s)
+        } else {
+            None
+        }
+    });
+    let register = RegisterParams {
+        service_id: SPEAK_SERVICE_ID.to_owned(),
+        version: cfg.service_version.clone(),
+        pid,
+        direct_socket_path,
+        capabilities,
+        abilities: build_speak_ability_manifest(),
+    };
+    register.validate()?;
+    let reg_params = serialize_object(&register)?;
+    let _reg_res = client.call("register", reg_params)?;
+
+    let max_frame_bytes = client.max_frame_bytes();
+    let mut stream = client.into_inner();
+
+    let health = session.build_health_report(&cfg.service_version, ServiceHealthStatus::Healthy);
+    send_notify(
+        &mut stream,
+        max_frame_bytes,
+        session,
+        "health.report",
+        &health,
+    )?;
+
+    let readiness = readiness_from_live_state(&session.live_state);
+    session.last_readiness = readiness;
+    send_readiness(&mut stream, max_frame_bytes, session, readiness)?;
+
+    Ok((stream, max_frame_bytes))
+}
+
+fn send_readiness(
+    stream: &mut UnixStream,
+    max_frame_bytes: usize,
+    session: &mut SessionState,
+    readiness: (ReadinessState, Option<&'static str>),
+) -> Result<(), CtlError> {
+    let params = UpdateReadinessParams {
+        service_id: SPEAK_SERVICE_ID.to_owned(),
+        readiness: readiness.0,
+        busy_reason: readiness.1.map(ToOwned::to_owned),
+    };
+    send_notify(
+        stream,
+        max_frame_bytes,
+        session,
+        "update.readiness",
+        &params,
+    )
+}
+
+fn send_notify<T: Serialize>(
+    stream: &mut UnixStream,
+    max_frame_bytes: usize,
+    session: &mut SessionState,
+    method: &str,
+    payload: &T,
+) -> Result<(), CtlError> {
+    let params = serialize_object(payload)?;
+    let env = Envelope::Notify {
+        method: method.to_owned(),
+        seq: Some(session.next_seq()),
+        ts_ms: Some(now_unix_ms()),
+        params,
+    };
+    write_frame(stream, &env, max_frame_bytes)
+}
+
+fn send_res_ok<T: Serialize>(
+    stream: &mut UnixStream,
+    max_frame_bytes: usize,
+    id: u64,
+    payload: &T,
+) -> Result<(), CtlError> {
+    let result = serialize_object(payload)?;
+    write_frame(stream, &Envelope::ResOk { id, result }, max_frame_bytes)
+}
+
+fn send_res_err(
+    stream: &mut UnixStream,
+    max_frame_bytes: usize,
+    id: u64,
+    error: ErrorObject,
+) -> Result<(), CtlError> {
+    write_frame(stream, &Envelope::ResErr { id, error }, max_frame_bytes)
+}
+
+fn run_connected_session(
+    cfg: &WorkerConfig,
+    stream: &mut UnixStream,
+    max_frame_bytes: usize,
+    rx: &mpsc::Receiver<LocalSignal>,
+    stop_flag: &Arc<AtomicBool>,
+    session: &mut SessionState,
+) -> SessionOutcome {
+    let mut last_heartbeat = Instant::now();
+
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            let stopping =
+                session.build_health_report(&cfg.service_version, ServiceHealthStatus::Stopping);
+            if let Err(err) =
+                send_notify(stream, max_frame_bytes, session, "health.report", &stopping)
+            {
+                eprintln!("owo-speak: best-effort stopping health.report failed: {err}");
+            }
+            return SessionOutcome::Shutdown;
+        }
+
+        while let Ok(sig) = rx.try_recv() {
+            if handle_local_signal(cfg, stream, max_frame_bytes, session, sig).is_err() {
+                return SessionOutcome::Disconnected;
+            }
+        }
+
+        if last_heartbeat.elapsed() >= cfg.heartbeat_interval {
+            let health =
+                session.build_health_report(&cfg.service_version, ServiceHealthStatus::Healthy);
+            if send_notify(stream, max_frame_bytes, session, "health.report", &health).is_err() {
+                return SessionOutcome::Disconnected;
+            }
+            last_heartbeat = Instant::now();
+        }
+
+        let until_heartbeat = cfg
+            .heartbeat_interval
+            .saturating_sub(last_heartbeat.elapsed());
+        let slice = until_heartbeat.min(CONNECTED_POLL_SLICE);
+
+        let ready = match wait_ready(stream.as_raw_fd(), PollInterest::Readable, slice) {
+            Ok(r) => r,
+            Err(_) => return SessionOutcome::Disconnected,
+        };
+
+        if ready.readable || ready.hangup {
+            let env = match read_frame(stream, max_frame_bytes) {
+                Ok(env) => env,
+                Err(_) => return SessionOutcome::Disconnected,
+            };
+            if let Some(outcome) =
+                handle_inbound_envelope(cfg, stream, max_frame_bytes, session, env)
+            {
+                return outcome;
+            }
+        }
+    }
+}
+
+fn handle_local_signal(
+    cfg: &WorkerConfig,
+    stream: &mut UnixStream,
+    max_frame_bytes: usize,
+    session: &mut SessionState,
+    sig: LocalSignal,
+) -> Result<(), CtlError> {
+    match sig {
+        LocalSignal::StateUpdate(new_state) => {
+            let changed = session.live_state != new_state;
+            session.live_state = new_state;
+            if changed {
+                let health =
+                    session.build_health_report(&cfg.service_version, ServiceHealthStatus::Healthy);
+                send_notify(stream, max_frame_bytes, session, "health.report", &health)?;
+
+                let readiness = readiness_from_live_state(&session.live_state);
+                if readiness != session.last_readiness {
+                    session.last_readiness = readiness;
+                    send_readiness(stream, max_frame_bytes, session, readiness)?;
+                }
+
+                let state_event = ControlEvent::StateChanged {
+                    timestamp_unix_ms: now_unix_ms(),
+                    state: session.live_state.clone(),
+                };
+                if let Ok(emit) = build_metadata_event(&state_event) {
+                    send_notify(stream, max_frame_bytes, session, "event.emit", &emit)?;
+                }
+            }
+        }
+        LocalSignal::Event(event) => {
+            if let ControlEvent::StateChanged { ref state, .. } = event {
+                session.live_state = state.clone();
+                let readiness = readiness_from_live_state(&session.live_state);
+                if readiness != session.last_readiness {
+                    session.last_readiness = readiness;
+                    send_readiness(stream, max_frame_bytes, session, readiness)?;
+                }
+            }
+            match build_metadata_event(&event) {
+                Ok(emit) => {
+                    send_notify(stream, max_frame_bytes, session, "event.emit", &emit)?;
+                }
+                Err(err) => {
+                    eprintln!("owo-speak: blocked outbound event.emit fail-closed: {err}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_inbound_envelope(
+    cfg: &WorkerConfig,
+    stream: &mut UnixStream,
+    max_frame_bytes: usize,
+    session: &mut SessionState,
+    env: Envelope,
+) -> Option<SessionOutcome> {
+    match env {
+        Envelope::Ping { ts_ms } => {
+            if write_frame(stream, &Envelope::Pong { ts_ms }, max_frame_bytes).is_err() {
+                return Some(SessionOutcome::Disconnected);
+            }
+        }
+        Envelope::Pong { .. } | Envelope::ResOk { .. } | Envelope::ResErr { .. } => {}
+        Envelope::Notify { method, params, .. } => {
+            return handle_inbound_notify(cfg, session, &method, params);
+        }
+        Envelope::Req { id, method, params } => {
+            return handle_inbound_req(cfg, stream, max_frame_bytes, session, id, &method, params);
+        }
+        _ => {}
+    }
+    None
+}
+
+fn handle_inbound_notify(
+    cfg: &WorkerConfig,
+    session: &mut SessionState,
+    method: &str,
+    params: Map<String, Value>,
+) -> Option<SessionOutcome> {
+    match method {
+        "theme.set" => {
+            let parsed = match serde_json::from_value::<ThemeSetParams>(Value::Object(params)) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("owo-speak: ignored malformed owod theme.set notification: {err}");
+                    return None;
+                }
+            };
+            if let Err(err) = parsed.validate() {
+                eprintln!("owo-speak: ignored invalid owod theme.set notification: {err}");
+                return None;
+            }
+            if let Some(preset) = serde_slug(parsed.preset)
+                && let Some(handler) = cfg.rpc_handler.as_ref()
+                && let Err(err) = handler(ServiceRpcRequest::ThemeSet { preset })
+            {
+                eprintln!(
+                    "owo-speak: failed to relay owod theme.set to owo-ui: {} ({})",
+                    err.message, err.code
+                );
+            }
+        }
+        "config.changed" => {
+            let parsed = match serde_json::from_value::<ConfigChangedParams>(Value::Object(params))
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!(
+                        "owo-speak: ignored malformed owod config.changed notification: {err}"
+                    );
+                    return None;
+                }
+            };
+            if let Err(err) = parsed.validate() {
+                eprintln!("owo-speak: ignored invalid owod config.changed notification: {err}");
+                return None;
+            }
+            if !session.config_hashes.is_new(&parsed.file, &parsed.blake3) {
+                return None;
+            }
+            if let Some(handler) = cfg.rpc_handler.as_ref() {
+                match handler(ServiceRpcRequest::ConfigReload {
+                    file: parsed.file.clone(),
+                    blake3: parsed.blake3.clone(),
+                }) {
+                    Ok(_) => session.config_hashes.record(&parsed.file, &parsed.blake3),
+                    Err(err) => {
+                        eprintln!(
+                            "owo-speak: failed to relay owod config.changed to owo-ui: {} ({})",
+                            err.message, err.code
+                        );
+                    }
+                }
+            } else {
+                session.config_hashes.record(&parsed.file, &parsed.blake3);
+            }
+        }
+        "hub.draining" => {
+            let delay_ms = serde_json::from_value::<HubDrainingParams>(Value::Object(params))
+                .ok()
+                .filter(|p| p.validate().is_ok())
+                .map(|p| {
+                    p.reconnect_after_ms
+                        .clamp(FAST_RECONNECT_MIN_MS, FAST_RECONNECT_MAX_MS)
+                })
+                .unwrap_or(FAST_RECONNECT_MIN_MS);
+            return Some(SessionOutcome::FastReconnect(Duration::from_millis(
+                delay_ms,
+            )));
+        }
+        "ctl.evicted" => {
+            return Some(SessionOutcome::FastReconnect(Duration::from_millis(
+                FAST_RECONNECT_MIN_MS,
+            )));
+        }
+        _ => {}
+    }
+    None
+}
+
+fn handle_inbound_req(
+    cfg: &WorkerConfig,
+    stream: &mut UnixStream,
+    max_frame_bytes: usize,
+    session: &mut SessionState,
+    id: u64,
+    method: &str,
+    params: Map<String, Value>,
+) -> Option<SessionOutcome> {
+    match method {
+        "update.prepare" => {
+            let parsed = match serde_json::from_value::<UpdatePrepareParams>(Value::Object(params))
+            {
+                Ok(p) => match p.validate() {
+                    Ok(()) => p,
+                    Err(err) => {
+                        if send_res_err(stream, max_frame_bytes, id, err.to_error_object()).is_err()
+                        {
+                            return Some(SessionOutcome::Disconnected);
+                        }
+                        return None;
+                    }
+                },
+                Err(err) => {
+                    let obj = ErrorObject::new(
+                        ErrorCode::InvalidParams,
+                        format!("invalid update.prepare params: {err}"),
+                    );
+                    if send_res_err(stream, max_frame_bytes, id, obj).is_err() {
+                        return Some(SessionOutcome::Disconnected);
+                    }
+                    return None;
+                }
+            };
+            let force = parsed.force.unwrap_or(false);
+            let (readiness, busy_reason) = readiness_from_live_state(&session.live_state);
+            let result = if readiness == ReadinessState::Busy && !force {
+                UpdatePrepareResult {
+                    ready: false,
+                    busy_reason: busy_reason.map(ToOwned::to_owned),
+                    retry_after_ms: Some(BUSY_RETRY_AFTER_MS),
+                }
+            } else {
+                UpdatePrepareResult {
+                    ready: true,
+                    busy_reason: None,
+                    retry_after_ms: None,
+                }
+            };
+            if send_res_ok(stream, max_frame_bytes, id, &result).is_err() {
+                return Some(SessionOutcome::Disconnected);
+            }
+        }
+        "update.drain" => {
+            let parsed = match serde_json::from_value::<UpdateDrainParams>(Value::Object(params)) {
+                Ok(p) => match p.validate() {
+                    Ok(()) => p,
+                    Err(err) => {
+                        if send_res_err(stream, max_frame_bytes, id, err.to_error_object()).is_err()
+                        {
+                            return Some(SessionOutcome::Disconnected);
+                        }
+                        return None;
+                    }
+                },
+                Err(err) => {
+                    let obj = ErrorObject::new(
+                        ErrorCode::InvalidParams,
+                        format!("invalid update.drain params: {err}"),
+                    );
+                    if send_res_err(stream, max_frame_bytes, id, obj).is_err() {
+                        return Some(SessionOutcome::Disconnected);
+                    }
+                    return None;
+                }
+            };
+            let force = parsed.force.unwrap_or(false);
+            let deadline_ms = parsed.effective_deadline_ms().unwrap_or(5_000);
+            let (readiness, busy_reason) = readiness_from_live_state(&session.live_state);
+            if readiness == ReadinessState::Busy && !force {
+                let result = UpdateDrainResult {
+                    ready: false,
+                    flushed: Some(false),
+                    exiting: Some(false),
+                    busy_reason: busy_reason.map(ToOwned::to_owned),
+                };
+                if send_res_ok(stream, max_frame_bytes, id, &result).is_err() {
+                    return Some(SessionOutcome::Disconnected);
+                }
+                return None;
+            }
+
+            let drain_result = if let Some(handler) = cfg.rpc_handler.as_ref() {
+                match handler(ServiceRpcRequest::UpdateDrain {
+                    target_version: parsed.target_version,
+                    deadline_ms,
+                    force,
+                }) {
+                    Ok(ServiceRpcResponse::UpdateDrain(resp)) => UpdateDrainResult {
+                        ready: resp.ready,
+                        flushed: Some(resp.flushed),
+                        exiting: Some(resp.exiting),
+                        busy_reason: resp.busy_reason,
+                    },
+                    Ok(_) => {
+                        let err = ErrorObject::new(
+                            ErrorCode::InternalError,
+                            "unexpected ServiceRpcResponse variant for update.drain",
+                        );
+                        if send_res_err(stream, max_frame_bytes, id, err).is_err() {
+                            return Some(SessionOutcome::Disconnected);
+                        }
+                        return None;
+                    }
+                    Err(err) => {
+                        let obj = ErrorObject::new(
+                            ErrorCode::Unavailable,
+                            format!(
+                                "failed to relay update.drain to owo-ui: {} ({})",
+                                err.message, err.code
+                            ),
+                        )
+                        .with_retryable(true);
+                        if send_res_err(stream, max_frame_bytes, id, obj).is_err() {
+                            return Some(SessionOutcome::Disconnected);
+                        }
+                        return None;
+                    }
+                }
+            } else {
+                UpdateDrainResult {
+                    ready: true,
+                    flushed: Some(true),
+                    exiting: Some(true),
+                    busy_reason: None,
+                }
+            };
+
+            if !drain_result.ready {
+                if send_res_ok(stream, max_frame_bytes, id, &drain_result).is_err() {
+                    return Some(SessionOutcome::Disconnected);
+                }
+                return None;
+            }
+
+            if let Err(err) = send_readiness(
+                stream,
+                max_frame_bytes,
+                session,
+                (ReadinessState::Draining, None),
+            ) {
+                eprintln!("owo-speak: best-effort draining update.readiness failed: {err}");
+            }
+            if let Err(err) = send_res_ok(stream, max_frame_bytes, id, &drain_result) {
+                eprintln!("owo-speak: best-effort update.drain reply failed: {err}");
+            }
+            return Some(SessionOutcome::Draining);
+        }
+        other => {
+            let err = ErrorObject::new(
+                ErrorCode::MethodNotFound,
+                format!("method '{other}' not supported by speak helper"),
+            );
+            if send_res_err(stream, max_frame_bytes, id, err).is_err() {
+                return Some(SessionOutcome::Disconnected);
+            }
+        }
+    }
+    None
+}

@@ -61,6 +61,7 @@ use zeroize::Zeroizing;
 
 use crate::cli::{CliCommand, EvalBackendChoice, EvalSuiteFilter, ExportFormat};
 use crate::error::{AppError, AppResult};
+use crate::owod_client::{OwodClientConfig, OwodClientHandle};
 use crate::ui_host::resolve_trigger_with_override;
 use crate::wav::read_wav_mono_f32;
 
@@ -614,6 +615,7 @@ where
         (Some(bridge), Some(handler), Some(sink))
     };
 
+    let owod_rpc = rpc_handler.clone();
     let Some(handle) = start_control_socket_with_feedback_and_rpc(
         &env.paths,
         &config,
@@ -627,6 +629,17 @@ where
             "control.sock disabled in speak.toml (set [meetings] control_socket_enabled = true to enable)\n"
                 .to_owned(),
         );
+    };
+    let owod_client = match OwodClientHandle::start(OwodClientConfig {
+        direct_socket_path: Some(handle.socket_path().to_path_buf()),
+        rpc_handler: owod_rpc,
+        ..OwodClientConfig::default()
+    }) {
+        Ok(client) => Some(client),
+        Err(err) => {
+            eprintln!("owo-speak: owod.sock client disabled (standalone mode active): {err}");
+            None
+        }
     };
     let _cancel_bridge = bridge.map(CancelBridgeOnDrop);
 
@@ -646,8 +659,17 @@ where
                 if line_buf.len() <= MAX_CONTROL_REQUEST_BYTES
                     && let Ok(text) = std::str::from_utf8(&line_buf)
                 {
-                    if let Err(err) = handle.apply_pipe_line(text) {
-                        eprintln!("owo-speak: control.sock live-state line dropped: {err}");
+                    match ControlSocketHandle::parse_pipe_line(text) {
+                        Ok(Some(msg)) => {
+                            handle.apply_pipe_message(&msg);
+                            if let Some(client) = owod_client.as_ref() {
+                                client.on_pipe_message(&msg);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            eprintln!("owo-speak: control.sock live-state line dropped: {err}");
+                        }
                     }
                 } else {
                     // Skip the rest of an oversized line so the next read starts on a new line.
@@ -670,6 +692,7 @@ where
         }
     }
     drop(_cancel_bridge);
+    drop(owod_client);
     drop(handle);
     Ok(String::new())
 }
