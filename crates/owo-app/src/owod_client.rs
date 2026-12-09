@@ -17,16 +17,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use owo_ctl::{
     AbilityManifest, BackoffConfig, ClientIdentity, CommandSpec, ConfigChangedParams, ConfigFile,
     CtlClient, CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams, EventSpec,
-    EventTopic, HealthReportParams, HelloParams, HubDrainingParams, MAX_EVENT_PAYLOAD_BYTES,
-    MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PeerAuthPolicy, PollInterest, ReadinessState, ReconnectMachine, RegisterParams, RiskTier,
-    ServiceHealthStatus, SubsystemHealth, SurfaceKind, SurfaceSpec, ThemePreset, ThemeSetParams,
-    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
-    UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready,
-    write_frame,
+    EventTopic, HealthReportParams, HelloParams, HubDrainingParams, MAX_FRAME_BYTES,
+    MAX_SUN_PATH_BYTES, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy,
+    PollInterest, ReadinessState, ReconnectMachine, RegisterParams, RiskTier, ServiceHealthStatus,
+    SubsystemHealth, SurfaceKind, SurfaceSpec, ThemeSetParams, UpdateDrainParams,
+    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
+    WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready, write_frame,
 };
 use owo_store::{
     ControlEvent, ControlLiveState, ControlPipeMessage, ServiceRpcHandler, ServiceRpcRequest,
+    ServiceRpcResponse,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -36,6 +36,9 @@ use crate::feedback_cli::scan_adr0002_leaks;
 
 /// Canonical `owo-ctl/v1` service identifier for OwO Speak.
 pub const SPEAK_SERVICE_ID: &str = "speak";
+
+/// Capabilities advertised by Speak in both `hello` and `register`.
+const SPEAK_CAPABILITIES: [&str; 5] = ["health", "events", "theme", "config", "update"];
 
 /// Bounded local queue depth for `owo-ui` pipe events forwarded to the `owod.sock` worker.
 const PIPE_EVENT_QUEUE_CAP: usize = 64;
@@ -281,14 +284,26 @@ impl ConfigHashTracker {
 
     /// Returns `true` when `file` is relevant to Speak (`speak.toml` or `owo.toml`) and its
     /// `blake3` digest differs from the last applied digest for `file`.
+    #[must_use]
+    pub fn is_new(&self, file: ConfigFile, blake3: &str) -> bool {
+        matches!(file, ConfigFile::SpeakToml | ConfigFile::OwoToml)
+            && self.seen.get(&file).map(String::as_str) != Some(blake3)
+    }
+
+    /// Records `blake3` as the last successfully applied digest for `file`.
+    pub fn record(&mut self, file: ConfigFile, blake3: &str) {
+        if matches!(file, ConfigFile::SpeakToml | ConfigFile::OwoToml) {
+            self.seen.insert(file, blake3.to_owned());
+        }
+    }
+
+    /// Returns `true` when `file` is relevant to Speak (`speak.toml` or `owo.toml`) and its
+    /// `blake3` digest differs from the last applied digest for `file`, recording it immediately.
     pub fn should_reload(&mut self, file: ConfigFile, blake3: &str) -> bool {
-        if !matches!(file, ConfigFile::SpeakToml | ConfigFile::OwoToml) {
+        if !self.is_new(file, blake3) {
             return false;
         }
-        if self.seen.get(&file).map(String::as_str) == Some(blake3) {
-            return false;
-        }
-        self.seen.insert(file, blake3.to_owned());
+        self.record(file, blake3);
         true
     }
 }
@@ -538,14 +553,6 @@ pub fn build_metadata_event(event: &ControlEvent) -> Result<EventEmitParams, Ctl
     };
     params.validate()?;
 
-    let serialized = serde_json::to_string(&params.payload)
-        .map_err(|err| CtlError::InvalidFrame(format!("serialize event.emit payload: {err}")))?;
-    if serialized.len() > MAX_EVENT_PAYLOAD_BYTES {
-        return Err(CtlError::FrameTooLarge {
-            len: serialized.len(),
-            max: MAX_EVENT_PAYLOAD_BYTES,
-        });
-    }
     if payload_has_secret_or_pii(&params.payload) {
         return Err(CtlError::Remote(ErrorObject::new(
             ErrorCode::SecretRejected,
@@ -568,15 +575,8 @@ fn value_has_secret_or_pii(val: &Value) -> bool {
     }
 }
 
-fn theme_preset_slug(preset: ThemePreset) -> Option<String> {
-    match serde_json::to_value(preset) {
-        Ok(Value::String(slug)) => Some(slug),
-        _ => None,
-    }
-}
-
-fn config_file_slug(file: ConfigFile) -> Option<String> {
-    match serde_json::to_value(file) {
+fn serde_slug<T: Serialize>(value: T) -> Option<String> {
+    match serde_json::to_value(value) {
         Ok(Value::String(slug)) => Some(slug),
         _ => None,
     }
@@ -712,7 +712,8 @@ fn run_worker(
                     }
                     SessionOutcome::FastReconnect(delay) => {
                         state.store(OwodClientState::Disconnected as u8, Ordering::Release);
-                        wait_interruptible(delay, &stop_flag, None);
+                        let mut no_watcher: Option<DirWatcher> = None;
+                        wait_interruptible(delay, &stop_flag, &mut no_watcher);
                     }
                     SessionOutcome::Disconnected => {
                         state.store(OwodClientState::Disconnected as u8, Ordering::Release);
@@ -772,17 +773,18 @@ fn wait_disconnected(
     {
         *dir_watcher = Some(watcher);
     }
-    if wait_interruptible(delay, stop_flag, dir_watcher.as_mut()) {
+    if wait_interruptible(delay, stop_flag, dir_watcher) {
         reconnect.on_dir_event();
     }
 }
 
 /// Sleeps up to `delay` using `DirWatcher::wait_change` (`EVFILT_VNODE`) when available,
-/// waking early on a directory event (`true`) or `stop_flag` (`false`).
+/// waking early on a directory event (`true`) or `stop_flag` (`false`). Clears `*watcher` on
+/// error so the caller recreates it on the next reconnect cycle.
 fn wait_interruptible(
     delay: Duration,
     stop_flag: &Arc<AtomicBool>,
-    mut watcher: Option<&mut DirWatcher>,
+    watcher: &mut Option<DirWatcher>,
 ) -> bool {
     let deadline = Instant::now() + delay;
     while !stop_flag.load(Ordering::Acquire) {
@@ -793,12 +795,12 @@ fn wait_interruptible(
         let slice = deadline
             .saturating_duration_since(now)
             .min(DISCONNECTED_WAIT_SLICE);
-        if let Some(w) = watcher.as_deref_mut() {
+        if let Some(w) = watcher.as_mut() {
             match w.wait_change(slice) {
                 Ok(true) => return true,
                 Ok(false) => continue,
                 Err(_) => {
-                    watcher = None;
+                    *watcher = None;
                 }
             }
         } else {
@@ -816,6 +818,7 @@ fn connect_and_register(
         CtlClient::connect_with_policy(&cfg.socket_path, cfg.io_timeout, &cfg.auth_policy)?;
 
     let pid = std::process::id();
+    let capabilities: Vec<String> = SPEAK_CAPABILITIES.iter().map(|s| (*s).to_owned()).collect();
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
@@ -828,13 +831,7 @@ fn connect_and_register(
             pid,
             instance_id: format!("speak-{pid}"),
         },
-        capabilities: vec![
-            "health".to_owned(),
-            "events".to_owned(),
-            "theme".to_owned(),
-            "config".to_owned(),
-            "update".to_owned(),
-        ],
+        capabilities: capabilities.clone(),
     };
     let _hello_res = client.handshake(&hello)?;
 
@@ -851,13 +848,7 @@ fn connect_and_register(
         version: cfg.service_version.clone(),
         pid,
         direct_socket_path,
-        capabilities: vec![
-            "health".to_owned(),
-            "events".to_owned(),
-            "theme".to_owned(),
-            "config".to_owned(),
-            "update".to_owned(),
-        ],
+        capabilities,
         abilities: build_speak_ability_manifest(),
     };
     register.validate()?;
@@ -878,20 +869,29 @@ fn connect_and_register(
 
     let readiness = readiness_from_live_state(&session.live_state);
     session.last_readiness = readiness;
-    let readiness_params = UpdateReadinessParams {
+    send_readiness(&mut stream, max_frame_bytes, session, readiness)?;
+
+    Ok((stream, max_frame_bytes))
+}
+
+fn send_readiness(
+    stream: &mut UnixStream,
+    max_frame_bytes: usize,
+    session: &mut SessionState,
+    readiness: (ReadinessState, Option<&'static str>),
+) -> Result<(), CtlError> {
+    let params = UpdateReadinessParams {
         service_id: SPEAK_SERVICE_ID.to_owned(),
         readiness: readiness.0,
         busy_reason: readiness.1.map(ToOwned::to_owned),
     };
     send_notify(
-        &mut stream,
+        stream,
         max_frame_bytes,
         session,
         "update.readiness",
-        &readiness_params,
-    )?;
-
-    Ok((stream, max_frame_bytes))
+        &params,
+    )
 }
 
 fn send_notify<T: Serialize>(
@@ -1010,18 +1010,7 @@ fn handle_local_signal(
                 let readiness = readiness_from_live_state(&session.live_state);
                 if readiness != session.last_readiness {
                     session.last_readiness = readiness;
-                    let params = UpdateReadinessParams {
-                        service_id: SPEAK_SERVICE_ID.to_owned(),
-                        readiness: readiness.0,
-                        busy_reason: readiness.1.map(ToOwned::to_owned),
-                    };
-                    send_notify(
-                        stream,
-                        max_frame_bytes,
-                        session,
-                        "update.readiness",
-                        &params,
-                    )?;
+                    send_readiness(stream, max_frame_bytes, session, readiness)?;
                 }
 
                 let state_event = ControlEvent::StateChanged {
@@ -1039,18 +1028,7 @@ fn handle_local_signal(
                 let readiness = readiness_from_live_state(&session.live_state);
                 if readiness != session.last_readiness {
                     session.last_readiness = readiness;
-                    let params = UpdateReadinessParams {
-                        service_id: SPEAK_SERVICE_ID.to_owned(),
-                        readiness: readiness.0,
-                        busy_reason: readiness.1.map(ToOwned::to_owned),
-                    };
-                    send_notify(
-                        stream,
-                        max_frame_bytes,
-                        session,
-                        "update.readiness",
-                        &params,
-                    )?;
+                    send_readiness(stream, max_frame_bytes, session, readiness)?;
                 }
             }
             match build_metadata_event(&event) {
@@ -1099,9 +1077,18 @@ fn handle_inbound_notify(
 ) -> Option<SessionOutcome> {
     match method {
         "theme.set" => {
-            if let Ok(parsed) = serde_json::from_value::<ThemeSetParams>(Value::Object(params))
-                && parsed.validate().is_ok()
-                && let Some(preset) = theme_preset_slug(parsed.preset)
+            let parsed = match serde_json::from_value::<ThemeSetParams>(Value::Object(params)) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("owo-speak: ignored malformed owod theme.set notification: {err}");
+                    return None;
+                }
+            };
+            if let Err(err) = parsed.validate() {
+                eprintln!("owo-speak: ignored invalid owod theme.set notification: {err}");
+                return None;
+            }
+            if let Some(preset) = serde_slug(parsed.preset)
                 && let Some(handler) = cfg.rpc_handler.as_ref()
                 && let Err(err) = handler(ServiceRpcRequest::ThemeSet { preset })
             {
@@ -1112,22 +1099,40 @@ fn handle_inbound_notify(
             }
         }
         "config.changed" => {
-            if let Ok(parsed) = serde_json::from_value::<ConfigChangedParams>(Value::Object(params))
-                && parsed.validate().is_ok()
-                && session
-                    .config_hashes
-                    .should_reload(parsed.file, &parsed.blake3)
-                && let Some(file) = config_file_slug(parsed.file)
-                && let Some(handler) = cfg.rpc_handler.as_ref()
-                && let Err(err) = handler(ServiceRpcRequest::ConfigReload {
-                    file,
-                    blake3: parsed.blake3,
-                })
+            let parsed = match serde_json::from_value::<ConfigChangedParams>(Value::Object(params))
             {
-                eprintln!(
-                    "owo-speak: failed to relay owod config.changed to owo-ui: {} ({})",
-                    err.message, err.code
-                );
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!(
+                        "owo-speak: ignored malformed owod config.changed notification: {err}"
+                    );
+                    return None;
+                }
+            };
+            if let Err(err) = parsed.validate() {
+                eprintln!("owo-speak: ignored invalid owod config.changed notification: {err}");
+                return None;
+            }
+            if !session.config_hashes.is_new(parsed.file, &parsed.blake3) {
+                return None;
+            }
+            if let Some(file) = serde_slug(parsed.file) {
+                if let Some(handler) = cfg.rpc_handler.as_ref() {
+                    match handler(ServiceRpcRequest::ConfigReload {
+                        file,
+                        blake3: parsed.blake3.clone(),
+                    }) {
+                        Ok(_) => session.config_hashes.record(parsed.file, &parsed.blake3),
+                        Err(err) => {
+                            eprintln!(
+                                "owo-speak: failed to relay owod config.changed to owo-ui: {} ({})",
+                                err.message, err.code
+                            );
+                        }
+                    }
+                } else {
+                    session.config_hashes.record(parsed.file, &parsed.blake3);
+                }
             }
         }
         "hub.draining" => {
@@ -1245,41 +1250,68 @@ fn handle_inbound_req(
                 return None;
             }
 
-            let draining_params = UpdateReadinessParams {
-                service_id: SPEAK_SERVICE_ID.to_owned(),
-                readiness: ReadinessState::Draining,
-                busy_reason: None,
-            };
-            if let Err(err) = send_notify(
-                stream,
-                max_frame_bytes,
-                session,
-                "update.readiness",
-                &draining_params,
-            ) {
-                eprintln!("owo-speak: best-effort draining update.readiness failed: {err}");
-            }
-
-            if let Some(handler) = cfg.rpc_handler.as_ref()
-                && let Err(err) = handler(ServiceRpcRequest::UpdateDrain {
+            let drain_result = if let Some(handler) = cfg.rpc_handler.as_ref() {
+                match handler(ServiceRpcRequest::UpdateDrain {
                     target_version: parsed.target_version,
                     deadline_ms,
                     force,
-                })
-            {
-                eprintln!(
-                    "owo-speak: failed to relay update.drain to owo-ui: {} ({})",
-                    err.message, err.code
-                );
+                }) {
+                    Ok(ServiceRpcResponse::UpdateDrain(resp)) => UpdateDrainResult {
+                        ready: resp.ready,
+                        flushed: Some(resp.flushed),
+                        exiting: Some(resp.exiting),
+                        busy_reason: resp.busy_reason,
+                    },
+                    Ok(_) => {
+                        let err = ErrorObject::new(
+                            ErrorCode::InternalError,
+                            "unexpected ServiceRpcResponse variant for update.drain",
+                        );
+                        if send_res_err(stream, max_frame_bytes, id, err).is_err() {
+                            return Some(SessionOutcome::Disconnected);
+                        }
+                        return None;
+                    }
+                    Err(err) => {
+                        let obj = ErrorObject::new(
+                            ErrorCode::Unavailable,
+                            format!(
+                                "failed to relay update.drain to owo-ui: {} ({})",
+                                err.message, err.code
+                            ),
+                        )
+                        .with_retryable(true);
+                        if send_res_err(stream, max_frame_bytes, id, obj).is_err() {
+                            return Some(SessionOutcome::Disconnected);
+                        }
+                        return None;
+                    }
+                }
+            } else {
+                UpdateDrainResult {
+                    ready: true,
+                    flushed: Some(true),
+                    exiting: Some(true),
+                    busy_reason: None,
+                }
+            };
+
+            if !drain_result.ready {
+                if send_res_ok(stream, max_frame_bytes, id, &drain_result).is_err() {
+                    return Some(SessionOutcome::Disconnected);
+                }
+                return None;
             }
 
-            let result = UpdateDrainResult {
-                ready: true,
-                flushed: Some(true),
-                exiting: Some(true),
-                busy_reason: None,
-            };
-            if let Err(err) = send_res_ok(stream, max_frame_bytes, id, &result) {
+            if let Err(err) = send_readiness(
+                stream,
+                max_frame_bytes,
+                session,
+                (ReadinessState::Draining, None),
+            ) {
+                eprintln!("owo-speak: best-effort draining update.readiness failed: {err}");
+            }
+            if let Err(err) = send_res_ok(stream, max_frame_bytes, id, &drain_result) {
                 eprintln!("owo-speak: best-effort update.drain reply failed: {err}");
             }
             return Some(SessionOutcome::Draining);

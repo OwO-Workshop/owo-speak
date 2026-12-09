@@ -691,8 +691,8 @@ where
             }
         }
     }
-    drop(owod_client);
     drop(_cancel_bridge);
+    drop(owod_client);
     drop(handle);
     Ok(String::new())
 }

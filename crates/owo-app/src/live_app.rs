@@ -5749,6 +5749,7 @@ define_class!(
 
             let now_ns = monotonic_uptime_ns();
             let mut commands: Vec<DesktopCommand> = Vec::new();
+            let mut drain_and_exit = false;
 
             if let Some(hotkey) = state.carbon_hotkey.as_mut() {
                 while let Some(ev) = hotkey.try_recv() {
@@ -6120,7 +6121,7 @@ define_class!(
                         }
                     }
                     DesktopCommand::DrainAndExit => {
-                        NSApplication::sharedApplication(mtm).terminate(None);
+                        drain_and_exit = true;
                     }
                 }
             }
@@ -6138,6 +6139,13 @@ define_class!(
                 if reload_trigger_if_config_changed(state, mtm) {
                     need_sync = true;
                 }
+            }
+
+            if drain_and_exit {
+                teardown_live_loop(state);
+                drop(guard);
+                NSApplication::sharedApplication(mtm).terminate(None);
+                return;
             }
 
             if need_sync {

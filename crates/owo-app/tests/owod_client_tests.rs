@@ -608,3 +608,76 @@ fn pure_helpers_manifest_readiness_and_config_hash_tracker() -> TestResult {
     assert!(!tracker.should_reload(ConfigFile::MuxToml, &h1));
     Ok(())
 }
+
+#[test]
+fn update_drain_propagates_owo_ui_refusal_and_stays_connected() -> TestResult {
+    let dir = ShortTempDir::new("dr")?;
+    let sock_path = dir.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let rpc_handler: ServiceRpcHandler = Arc::new(|req| match req {
+        ServiceRpcRequest::UpdateDrain { .. } => {
+            Ok(ServiceRpcResponse::UpdateDrain(UpdateDrainRpcResponse {
+                ready: false,
+                flushed: false,
+                exiting: false,
+                busy_reason: Some("active_dictation".to_owned()),
+            }))
+        }
+        _ => Err(owo_store::ControlErrorBody {
+            code: "unsupported".to_owned(),
+            message: "unexpected rpc".to_owned(),
+        }),
+    });
+
+    let (done_tx, done_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+
+    let server_thread = thread::spawn(move || {
+        let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let (mut session, _reg) = accept_hello_and_register(&listener)?;
+            let _ = recv_notify_matching(&mut session, "health.report")?;
+            let _ = recv_notify_matching(&mut session, "update.readiness")?;
+
+            let drain_id = session.send_request(
+                "update.drain",
+                to_map(&UpdateDrainParams {
+                    target_version: "0.4.0".to_owned(),
+                    deadline_ms: Some(5_000),
+                    timeout_ms: None,
+                    force: Some(false),
+                })?,
+            )?;
+            let drain_res: UpdateDrainResult = loop {
+                match session.recv_envelope()? {
+                    Envelope::ResOk { id, result } if id == drain_id => {
+                        break serde_json::from_value(Value::Object(result))?;
+                    }
+                    Envelope::Notify { .. } => continue,
+                    other => return Err(format!("unexpected envelope: {other:?}").into()),
+                }
+            };
+            assert!(!drain_res.ready);
+            assert_eq!(drain_res.busy_reason.as_deref(), Some("active_dictation"));
+            Ok(())
+        })();
+        if done_tx.send(res.map_err(|e| e.to_string())).is_err() {
+            eprintln!("test receiver dropped before server finished");
+        }
+    });
+
+    let client = OwodClientHandle::start(OwodClientConfig {
+        socket_path: Some(sock_path),
+        heartbeat_interval: Duration::from_secs(60),
+        rpc_handler: Some(rpc_handler),
+        ..OwodClientConfig::default()
+    })?;
+
+    let server_res = done_rx.recv_timeout(Duration::from_secs(5))?;
+    if let Err(msg) = server_res {
+        return Err(msg.into());
+    }
+    assert_eq!(client.state(), OwodClientState::Connected);
+    client.shutdown();
+    server_thread.join().map_err(|_| "server thread panicked")?;
+    Ok(())
+}
