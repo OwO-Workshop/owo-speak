@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "service_id": "speak",
+  "display_name": "OwO Speak",
+  "binary_path": "Contents/MacOS/owo-ui",
+  "direct_socket": "~/Library/Application Support/owo/speak/control.sock",
+  "config_file": "speak.toml",
+  "config_schema_path": "speak.schema.json",
+  "ui_surface": {
+    "surface": "speak",
+    "title": "OwO Speak",
+    "description": "Local-only Apple Silicon voice dictation and encrypted meeting transcription.",
+    "bundle_dir": "Contents/Resources/ui",
+    "icon": "owo-speak"
+  },
+  "default_policy_tier": "off",
+  "purge_metadata": {
+    "runtime_dir": "speak",
+    "bundle_id": "dev.constdecimalserrno.owo-speak",
+    "keychain_service": "dev.constdecimalserrno.owo-speak",
+    "tcc_reset": true
+  },
+  "cold_start": {
+    "kind": "app_bundle",
+    "label": "dev.constdecimalserrno.owo-speak"
+  }
+}

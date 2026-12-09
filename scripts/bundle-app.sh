@@ -28,6 +28,9 @@ plutil -lint \
   "$ROOT_DIR/entitlements/owo-ui.entitlements" \
   "$ROOT_DIR/entitlements/owo-core-xpc.entitlements"
 
+echo "==> Validating drop-in component manifest (bundle/owo-component.json)"
+"$ROOT_DIR/scripts/validate-component-manifest.sh"
+
 ICON_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$ROOT_DIR/bundle/OwO-Speak.Info.plist")"
 ICON_SRC="$ROOT_DIR/bundle/$ICON_NAME.icns"
 if [ ! -f "$ICON_SRC" ]; then
@@ -82,11 +85,15 @@ chmod 0755 \
   "$STAGED_XPC/Contents/MacOS/owo-core-xpc"
 
 cp "$ICON_SRC" "$STAGED_APP/Contents/Resources/$ICON_NAME.icns"
+cp "$ROOT_DIR/bundle/owo-component.json" "$STAGED_APP/Contents/Resources/owo-component.json"
+cp "$ROOT_DIR/.owo-spec/schemas/v1/speak.schema.json" "$STAGED_APP/Contents/Resources/speak.schema.json"
 cp "$ROOT_DIR/scripts/uninstall.sh" "$STAGED_APP/Contents/Resources/uninstall.sh"
 chmod 0644 \
   "$STAGED_APP/Contents/Info.plist" \
   "$STAGED_XPC/Contents/Info.plist" \
-  "$STAGED_APP/Contents/Resources/$ICON_NAME.icns"
+  "$STAGED_APP/Contents/Resources/$ICON_NAME.icns" \
+  "$STAGED_APP/Contents/Resources/owo-component.json" \
+  "$STAGED_APP/Contents/Resources/speak.schema.json"
 chmod 0755 "$STAGED_APP/Contents/Resources/uninstall.sh"
 
 echo "==> Signing embedded App-Sandboxed zero-network XPC service ($SIGN_IDENTITY)"

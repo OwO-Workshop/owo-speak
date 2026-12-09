@@ -15,7 +15,10 @@ if [ "$(wc -l < LICENSE | tr -d ' ')" -ne 201 ]; then
 fi
 
 echo "==> Checking shell script syntax"
-bash -n scripts/bundle-app.sh scripts/audit-zero-net.sh scripts/ci.sh scripts/comment-ratchet.sh scripts/make-icon.sh scripts/privacy-gate.sh scripts/release.sh scripts/test-uninstall.sh scripts/uninstall.sh scripts/wall-clock-guard.sh
+bash -n scripts/bundle-app.sh scripts/audit-zero-net.sh scripts/ci.sh scripts/comment-ratchet.sh scripts/make-icon.sh scripts/privacy-gate.sh scripts/release.sh scripts/test-uninstall.sh scripts/uninstall.sh scripts/validate-component-manifest.sh scripts/wall-clock-guard.sh
+
+echo "==> Validating drop-in component manifest and running self-test"
+./scripts/validate-component-manifest.sh --self-test
 
 echo "==> Running uninstall.sh tests and dry-run verification"
 ./scripts/test-uninstall.sh
@@ -137,7 +140,9 @@ PY
 
   echo "==> Building OwO Speak.app bundle and running zero-network binary audit"
   ./scripts/bundle-app.sh
-  BUNDLE_UNINSTALL="${OWO_BUNDLE_OUT_DIR:-$ROOT_DIR/target/bundle}/OwO Speak.app/Contents/Resources/uninstall.sh"
+  BUNDLE_APP="${OWO_BUNDLE_OUT_DIR:-$ROOT_DIR/target/bundle}/OwO Speak.app"
+  ./scripts/validate-component-manifest.sh --bundle "$BUNDLE_APP" --check-tamper
+  BUNDLE_UNINSTALL="$BUNDLE_APP/Contents/Resources/uninstall.sh"
   test -x "$BUNDLE_UNINSTALL"
   bash -n "$BUNDLE_UNINSTALL"
 fi
