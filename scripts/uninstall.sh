@@ -390,16 +390,14 @@ confirm_uninstall() {
 preflight_validate_all
 confirm_uninstall
 
-# Step 1: Stop app/daemon and unload LaunchAgent.
 stop_runtime
 
-# Step 2 (Tier-2): Crypto-shred macOS Keychain keys FIRST before deleting any vault data.
+# Crypto-shred macOS Keychain keys FIRST before deleting any vault data.
 if [ "$PURGE_DATA" -eq 1 ]; then
   delete_keychain_key "$KEYCHAIN_SERVICE" "$KEYCHAIN_ACCOUNT_TRANSCRIPT"
   delete_keychain_key "$KEYCHAIN_SERVICE" "$KEYCHAIN_ACCOUNT_FEEDBACK"
 fi
 
-# Step 3 (Tier-1 & Tier-2): Remove LaunchAgent plist, app bundles, CLI helpers, socket, and caches.
 remove_path "$HOME_DIR" "Library/LaunchAgents/${APP_BUNDLE_ID}.plist" "file"
 remove_path "$APPLICATIONS_DIR" "OwO Speak.app" "dir"
 remove_path "$HOME_DIR" "Applications/OwO Speak.app" "dir"
@@ -410,7 +408,6 @@ remove_path "$HOME_DIR" "Library/Application Support/owo/speak/control.sock" "fi
 remove_path "$HOME_DIR" "Library/Caches/${APP_BUNDLE_ID}" "dir"
 remove_path "$HOME_DIR" "Library/Caches/${XPC_BUNDLE_ID}" "dir"
 
-# Step 4 (Tier-2): Remove encrypted vaults, XPC container/models, config overlays, preferences, saved state, and TCC grants.
 if [ "$PURGE_DATA" -eq 1 ]; then
   remove_path "$HOME_DIR" "Library/Application Support/owo/speak" "dir"
   remove_path "$HOME_DIR" "Library/Containers/${XPC_BUNDLE_ID}" "dir"
