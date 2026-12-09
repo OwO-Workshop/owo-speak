@@ -5,9 +5,10 @@
 //! Strictly zero-network (no sockets or HTTP/TLS crates) so `owo-ui` and `owo-core-xpc`
 //! retain zero network symbols (`./scripts/audit-zero-net.sh`).
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -717,10 +718,12 @@ pub fn find_command_spec(name: &str) -> Option<CommandSpec> {
         .find(|spec| spec.name == canonical)
 }
 
-/// Returns `true` when `value` (or any nested string value) matches a `RULE-036` secret pattern
-/// (`PrivateKey`, `SecretToken`, or `HighEntropySecret`).
+/// Returns `true` when `value` (or any nested string value or object key) matches a `RULE-036`
+/// secret pattern (`LeakKind::PrivateKey` or `LeakKind::SecretToken`).
 ///
-/// Skips the `"approval_token"` object key when its value is a validated `apr_<hex>` token.
+/// `LeakKind::HighEntropySecret` is intentionally excluded here because `dict_learn::looks_like_secret`
+/// classifies pure numeric strings like semantic versions (`"0.3.2"`) as high-entropy.
+/// Skips the `"approval_token"` object key's value when it is a validated `apr_<hex>` token.
 #[must_use]
 pub fn value_has_secret(value: &Value) -> bool {
     match value {
@@ -731,10 +734,13 @@ pub fn value_has_secret(value: &Value) -> bool {
     }
 }
 
-/// Returns `true` when any value in `map` matches a `RULE-036` secret pattern.
+/// Returns `true` when any key or value in `map` matches a `RULE-036` secret pattern.
 #[must_use]
 pub fn map_has_secret(map: &Map<String, Value>) -> bool {
     map.iter().any(|(k, v)| {
+        if string_has_secret(k) {
+            return true;
+        }
         if k == "approval_token" && v.as_str().is_some_and(is_valid_approval_id) {
             return false;
         }
@@ -846,12 +852,52 @@ pub fn write_disk_approval_token(
     Ok(written)
 }
 
+struct ApprovalDirLock {
+    file: File,
+}
+
+impl ApprovalDirLock {
+    fn acquire(approvals_dir: &Path) -> Result<Self, ErrorObject> {
+        let lock_path = approvals_dir.join(".approvals.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+            .map_err(|_| {
+                ErrorObject::new(
+                    ErrorCode::Unauthorized,
+                    "Failed to open approvals lock file.",
+                )
+            })?;
+        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor for the lifetime of `file`,
+        // and `LOCK_EX` is a valid `flock(2)` operation flag.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(ErrorObject::new(
+                ErrorCode::InternalError,
+                "Failed to acquire exclusive approvals lock.",
+            ));
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for ApprovalDirLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.file.as_raw_fd()` is open until `self.file` drops immediately after this.
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 /// Verifies and atomically consumes a single-use Pillar 5 on-disk approval token
 /// (`<approvals_dir>/<token>.json`) bound to `(command, sha256(canonical_arguments))` with TTL check.
 ///
-/// Fails closed with [`ErrorCode::Unauthorized`] on malformed token format, missing/symlink/insecure
-/// dir or file, expired TTL, wrong status (including already-consumed replay), command mismatch,
-/// or argument-hash mismatch.
+/// Holds an exclusive `flock` on `<approvals_dir>/.approvals.lock` and opens the token with
+/// `O_NOFOLLOW` + `fstat` so concurrent processes cannot replay a single-use token or exploit
+/// symlink TOCTOU races.
 pub fn verify_and_consume_disk_approval(
     approvals_dir: &Path,
     token: &str,
@@ -885,18 +931,30 @@ pub fn verify_and_consume_disk_approval(
         ));
     }
 
+    let _lock = ApprovalDirLock::acquire(approvals_dir)?;
+
     let filename = format!("{token}.json");
     let token_path = approvals_dir.join(&filename);
-    let file_meta = fs::symlink_metadata(&token_path).map_err(|_| {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&token_path)
+        .map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::Unauthorized,
+                "Unknown, symlinked, or unreadable approval_token.",
+            )
+        })?;
+    let file_meta = file.metadata().map_err(|_| {
         ErrorObject::new(
             ErrorCode::Unauthorized,
-            "Unknown or expired approval_token.",
+            "Failed to inspect approval token file metadata.",
         )
     })?;
-    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+    if !file_meta.is_file() {
         return Err(ErrorObject::new(
             ErrorCode::Unauthorized,
-            "Approval token file must be a regular non-symlink file.",
+            "Approval token file must be a regular file.",
         ));
     }
     if (file_meta.mode() & 0o077) != 0 {
@@ -912,12 +970,6 @@ pub fn verify_and_consume_disk_approval(
         ));
     }
 
-    let mut file = File::open(&token_path).map_err(|_| {
-        ErrorObject::new(
-            ErrorCode::Unauthorized,
-            "Failed to open approval token file.",
-        )
-    })?;
     let mut raw = Vec::new();
     file.by_ref()
         .take((MAX_APPROVAL_FILE_BYTES as u64).saturating_add(1))
@@ -1058,7 +1110,7 @@ where
     K: KeyProvider + Clone + Send + Sync + 'static,
     C: ClipboardCopier,
 {
-    if map_has_secret(arguments) {
+    if string_has_secret(command) || map_has_secret(arguments) {
         return Err(ErrorObject::new(
             ErrorCode::SecretRejected,
             "Command arguments failed zero-secret gate (RULE-036).",
@@ -1089,78 +1141,52 @@ where
         .max_window_bytes
         .clamp(MIN_TRANSCRIPT_WINDOW_BYTES, MAX_TRANSCRIPT_WINDOW_BYTES);
 
-    let output_value = match spec.name.as_str() {
-        // --- Live runtime actions (ControlPipeRpcRequest) ---
-        "speak.start_dictation" => relay_live_rpc(ServiceRpcRequest::DictationStart, ctx),
-        "speak.stop_dictation" => relay_live_rpc(ServiceRpcRequest::DictationStop, ctx),
-        "speak.meeting_start" => relay_live_rpc(ServiceRpcRequest::MeetingStart, ctx),
-        "speak.meeting_stop" => relay_live_rpc(ServiceRpcRequest::MeetingStop, ctx),
-        "speak.meeting_dismiss_prompt" => {
-            relay_live_rpc(ServiceRpcRequest::MeetingDismissPrompt, ctx)
+    let output_value = if let Some(res) = try_dispatch_live_command(&spec.name, arguments, ctx) {
+        res?
+    } else {
+        match spec.name.as_str() {
+            // --- Status & diagnostics ---
+            "speak.status" => cmd_status(env, ctx).map_err(internal_err)?,
+            "speak.health" => cmd_health(env, ctx).map_err(internal_err)?,
+            "speak.doctor" => cmd_doctor(arguments, env).map_err(internal_err)?,
+            "speak.models_status" => cmd_models_status(env).map_err(internal_err)?,
+            // --- Config, vault & feedback ---
+            "speak.config_get" => cmd_config_get(env).map_err(internal_err)?,
+            "speak.config_set" => cmd_config_set(arguments, env).map_err(invalid_params_err)?,
+            "speak.security_config_set" => {
+                cmd_security_config_set(arguments, env).map_err(invalid_params_err)?
+            }
+            "speak.dictionary_list" => cmd_dictionary_list(env).map_err(internal_err)?,
+            "speak.dictionary_add" => {
+                cmd_dictionary_add(arguments, env).map_err(invalid_params_err)?
+            }
+            "speak.dictionary_remove" => {
+                cmd_dictionary_remove(arguments, env).map_err(invalid_params_err)?
+            }
+            "speak.snippets_list" => cmd_snippets_list(env).map_err(internal_err)?,
+            "speak.snippets_add" => cmd_snippets_add(arguments, env).map_err(invalid_params_err)?,
+            "speak.snippets_remove" => {
+                cmd_snippets_remove(arguments, env).map_err(invalid_params_err)?
+            }
+            "speak.feedback_summary" => cmd_feedback_summary(env).map_err(internal_err)?,
+            "speak.feedback_purge" => cmd_feedback_purge(env).map_err(internal_err)?,
+            "speak.transcripts_list" => {
+                cmd_transcripts_list(arguments, env).map_err(internal_err)?
+            }
+            "speak.transcripts_get" => {
+                cmd_transcripts_get(arguments, env, max_window).map_err(invalid_params_err)?
+            }
+            "speak.transcripts_export" => {
+                cmd_transcripts_export(arguments, env, max_window).map_err(invalid_params_err)?
+            }
+            other => {
+                return Err(ErrorObject::new(
+                    ErrorCode::MethodNotFound,
+                    format!("command `{other}` not implemented"),
+                ));
+            }
         }
-        "speak.transcript_copy_last" => relay_live_rpc(ServiceRpcRequest::TranscriptCopyLast, ctx),
-        "speak.transcript_flag_last" => relay_live_rpc(ServiceRpcRequest::TranscriptFlagLast, ctx),
-        "speak.permissions_status" => relay_live_rpc(ServiceRpcRequest::PermissionsStatus, ctx),
-        "speak.permissions_request" => {
-            let permission = parse_permission_kind(arguments)?;
-            relay_live_rpc(ServiceRpcRequest::PermissionsRequest { permission }, ctx)
-        }
-        "speak.permissions_open_settings" => {
-            let permission = parse_settings_pane(arguments)?;
-            relay_live_rpc(
-                ServiceRpcRequest::PermissionsOpenSettings { permission },
-                ctx,
-            )
-        }
-        "speak.theme_set" => {
-            let preset = arguments
-                .get("preset")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ErrorObject::new(
-                        ErrorCode::InvalidParams,
-                        "`preset` string is required for speak.theme_set",
-                    )
-                })?
-                .to_owned();
-            relay_live_rpc(ServiceRpcRequest::ThemeSet { preset }, ctx)
-        }
-        // --- Status & diagnostics ---
-        "speak.status" => cmd_status(env, ctx).map_err(internal_err),
-        "speak.health" => cmd_health(env, ctx).map_err(internal_err),
-        "speak.version" => Ok(cmd_version()),
-        "speak.doctor" => cmd_doctor(arguments, env).map_err(internal_err),
-        "speak.models_status" => cmd_models_status(env).map_err(internal_err),
-        // --- Config, vault & feedback ---
-        "speak.config_get" => cmd_config_get(env).map_err(internal_err),
-        "speak.config_set" => cmd_config_set(arguments, env).map_err(invalid_params_err),
-        "speak.security_config_set" => {
-            cmd_security_config_set(arguments, env).map_err(invalid_params_err)
-        }
-        "speak.dictionary_list" => cmd_dictionary_list(env).map_err(internal_err),
-        "speak.dictionary_add" => cmd_dictionary_add(arguments, env).map_err(invalid_params_err),
-        "speak.dictionary_remove" => {
-            cmd_dictionary_remove(arguments, env).map_err(invalid_params_err)
-        }
-        "speak.snippets_list" => cmd_snippets_list(env).map_err(internal_err),
-        "speak.snippets_add" => cmd_snippets_add(arguments, env).map_err(invalid_params_err),
-        "speak.snippets_remove" => cmd_snippets_remove(arguments, env).map_err(invalid_params_err),
-        "speak.feedback_summary" => cmd_feedback_summary(env).map_err(internal_err),
-        "speak.feedback_purge" => cmd_feedback_purge(env).map_err(internal_err),
-        "speak.transcripts_list" => cmd_transcripts_list(arguments, env).map_err(internal_err),
-        "speak.transcripts_get" => {
-            cmd_transcripts_get(arguments, env, max_window).map_err(invalid_params_err)
-        }
-        "speak.transcripts_export" => {
-            cmd_transcripts_export(arguments, env, max_window).map_err(invalid_params_err)
-        }
-        other => Err(ErrorObject::new(
-            ErrorCode::MethodNotFound,
-            format!("command `{other}` not implemented"),
-        )),
-    }?;
+    };
 
     let output_map = match output_value {
         Value::Object(map) => map,
@@ -1193,6 +1219,69 @@ where
     Ok(output_map)
 }
 
+/// Shared dispatch for live `ServiceRpcRequest` actions and `speak.version` (used by both
+/// [`dispatch_speak_command`] and [`dispatch_live_only_command`]).
+fn try_dispatch_live_command(
+    canonical_name: &str,
+    arguments: &Map<String, Value>,
+    ctx: &DispatchContext<'_>,
+) -> Option<Result<Value, ErrorObject>> {
+    match canonical_name {
+        "speak.start_dictation" => Some(relay_live_rpc(ServiceRpcRequest::DictationStart, ctx)),
+        "speak.stop_dictation" => Some(relay_live_rpc(ServiceRpcRequest::DictationStop, ctx)),
+        "speak.meeting_start" => Some(relay_live_rpc(ServiceRpcRequest::MeetingStart, ctx)),
+        "speak.meeting_stop" => Some(relay_live_rpc(ServiceRpcRequest::MeetingStop, ctx)),
+        "speak.meeting_dismiss_prompt" => {
+            Some(relay_live_rpc(ServiceRpcRequest::MeetingDismissPrompt, ctx))
+        }
+        "speak.transcript_copy_last" => {
+            Some(relay_live_rpc(ServiceRpcRequest::TranscriptCopyLast, ctx))
+        }
+        "speak.transcript_flag_last" => {
+            Some(relay_live_rpc(ServiceRpcRequest::TranscriptFlagLast, ctx))
+        }
+        "speak.permissions_status" => {
+            Some(relay_live_rpc(ServiceRpcRequest::PermissionsStatus, ctx))
+        }
+        "speak.permissions_request" => {
+            Some(parse_permission_kind(arguments).and_then(|permission| {
+                relay_live_rpc(ServiceRpcRequest::PermissionsRequest { permission }, ctx)
+            }))
+        }
+        "speak.permissions_open_settings" => {
+            Some(parse_settings_pane(arguments).and_then(|permission| {
+                relay_live_rpc(
+                    ServiceRpcRequest::PermissionsOpenSettings { permission },
+                    ctx,
+                )
+            }))
+        }
+        "speak.theme_set" => Some(
+            arguments
+                .get("preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ErrorObject::new(
+                        ErrorCode::InvalidParams,
+                        "`preset` string is required for speak.theme_set",
+                    )
+                })
+                .and_then(|preset| {
+                    relay_live_rpc(
+                        ServiceRpcRequest::ThemeSet {
+                            preset: preset.to_owned(),
+                        },
+                        ctx,
+                    )
+                }),
+        ),
+        "speak.version" => Some(Ok(cmd_version())),
+        _ => None,
+    }
+}
+
 /// Dispatches only live [`ServiceRpcRequest`] commands (used as a lightweight fallback inside
 /// `owod_client` when no full `AppEnv` dispatcher is attached, e.g. in isolated transport tests).
 pub fn dispatch_live_only_command(
@@ -1200,7 +1289,7 @@ pub fn dispatch_live_only_command(
     arguments: &Map<String, Value>,
     rpc_handler: Option<&ServiceRpcHandler>,
 ) -> Result<Map<String, Value>, ErrorObject> {
-    if map_has_secret(arguments) {
+    if string_has_secret(command) || map_has_secret(arguments) {
         return Err(ErrorObject::new(
             ErrorCode::SecretRejected,
             "Command arguments failed zero-secret gate (RULE-036).",
@@ -1213,46 +1302,9 @@ pub fn dispatch_live_only_command(
         ));
     };
     let ctx = DispatchContext::for_owod(rpc_handler, None, MAX_TRANSCRIPT_WINDOW_BYTES);
-    let val = match spec.name.as_str() {
-        "speak.start_dictation" => relay_live_rpc(ServiceRpcRequest::DictationStart, &ctx)?,
-        "speak.stop_dictation" => relay_live_rpc(ServiceRpcRequest::DictationStop, &ctx)?,
-        "speak.meeting_start" => relay_live_rpc(ServiceRpcRequest::MeetingStart, &ctx)?,
-        "speak.meeting_stop" => relay_live_rpc(ServiceRpcRequest::MeetingStop, &ctx)?,
-        "speak.meeting_dismiss_prompt" => {
-            relay_live_rpc(ServiceRpcRequest::MeetingDismissPrompt, &ctx)?
-        }
-        "speak.transcript_copy_last" => {
-            relay_live_rpc(ServiceRpcRequest::TranscriptCopyLast, &ctx)?
-        }
-        "speak.transcript_flag_last" => {
-            relay_live_rpc(ServiceRpcRequest::TranscriptFlagLast, &ctx)?
-        }
-        "speak.permissions_status" => relay_live_rpc(ServiceRpcRequest::PermissionsStatus, &ctx)?,
-        "speak.permissions_request" => {
-            let permission = parse_permission_kind(arguments)?;
-            relay_live_rpc(ServiceRpcRequest::PermissionsRequest { permission }, &ctx)?
-        }
-        "speak.permissions_open_settings" => {
-            let permission = parse_settings_pane(arguments)?;
-            relay_live_rpc(
-                ServiceRpcRequest::PermissionsOpenSettings { permission },
-                &ctx,
-            )?
-        }
-        "speak.theme_set" => {
-            let preset = arguments
-                .get("preset")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ErrorObject::new(ErrorCode::InvalidParams, "`preset` string is required")
-                })?
-                .to_owned();
-            relay_live_rpc(ServiceRpcRequest::ThemeSet { preset }, &ctx)?
-        }
-        "speak.version" => cmd_version(),
-        _ => {
+    let val = match try_dispatch_live_command(&spec.name, arguments, &ctx) {
+        Some(res) => res?,
+        None => {
             return Err(ErrorObject::new(
                 ErrorCode::Unavailable,
                 format!(
@@ -1364,7 +1416,7 @@ pub fn build_approval_required_data(
                     .unwrap_or(DEFAULT_PAGE_LIMIT as u64)
             )],
         ),
-        "speak.transcripts_get" | "speak.transcripts_export" => {
+        "speak.transcripts_get" => {
             let id = arguments
                 .get("id")
                 .and_then(Value::as_str)
@@ -1376,6 +1428,26 @@ pub fn build_approval_required_data(
                     "Decrypt transcript `{id}` capped at {} bytes (zero raw audio, zero vault keys)",
                     policy.max_window_bytes
                 )],
+            )
+        }
+        "speak.transcripts_export" => {
+            let id = arguments
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("<missing>");
+            let detail = match arguments.get("out_path").and_then(Value::as_str) {
+                Some(path) => format!(
+                    "Export decrypted transcript `{id}` to atomic 0600 file `{path}` (zero raw audio, zero vault keys)"
+                ),
+                None => format!(
+                    "Export decrypted transcript `{id}` inline capped at {} bytes (zero raw audio, zero vault keys)",
+                    policy.max_window_bytes
+                ),
+            };
+            (
+                format!("Export encrypted transcript `{id}`"),
+                "vault:transcripts:export",
+                vec![detail],
             )
         }
         "speak.feedback_purge" => (

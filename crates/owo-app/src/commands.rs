@@ -618,68 +618,64 @@ where
     };
 
     let owod_rpc = rpc_handler.clone();
-    let standalone_cmd_handler: ControlCommandInvokeHandler = {
+    let dispatch_with_env = {
         let paths = env.paths.clone();
         let kp = env.key_provider.clone();
         let fb_kp = env.feedback_key_provider.clone();
         let rpc = rpc_handler.clone();
+        Arc::new(
+            move |command: &str,
+                  arguments: &serde_json::Map<String, serde_json::Value>,
+                  approval_token: Option<&str>,
+                  live_state: &owo_store::ControlLiveState,
+                  enforce_local_policy: bool| {
+                let local_env = AppEnv {
+                    paths: paths.clone(),
+                    key_provider: kp.clone(),
+                    feedback_key_provider: fb_kp.clone(),
+                    clipboard: MacOsClipboardCopier,
+                    fixture_asr: None,
+                };
+                let theme_paths = owo_macos::ThemePaths::default_paths();
+                let local_policy = enforce_local_policy
+                    .then(|| load_speak_mcp_policy(&paths.config_dir(), None, None));
+                let approvals_dir = enforce_local_policy.then(default_approvals_dir).flatten();
+                let max_window = local_policy
+                    .as_ref()
+                    .map_or(MAX_TRANSCRIPT_WINDOW_BYTES, |p| p.max_window_bytes);
+                let ctx = DispatchContext {
+                    rpc_handler: rpc.as_ref(),
+                    live_state: Some(live_state),
+                    theme_paths: theme_paths.as_ref(),
+                    policy: local_policy.as_ref(),
+                    approvals_dir: approvals_dir.as_deref(),
+                    max_window_bytes: max_window,
+                    now_unix_secs: None,
+                };
+                dispatch_speak_command(command, arguments, approval_token, &local_env, &ctx)
+            },
+        )
+    };
+    let standalone_cmd_handler: ControlCommandInvokeHandler = {
+        let dispatch = Arc::clone(&dispatch_with_env);
         Arc::new(move |command, arguments, approval_token, live_state| {
-            let local_env = AppEnv {
-                paths: paths.clone(),
-                key_provider: kp.clone(),
-                feedback_key_provider: fb_kp.clone(),
-                clipboard: MacOsClipboardCopier,
-                fixture_asr: None,
-            };
-            let policy = load_speak_mcp_policy(&paths.config_dir(), None, None);
-            let approvals_dir = default_approvals_dir();
-            let theme_paths = owo_macos::ThemePaths::default_paths();
-            let ctx = DispatchContext {
-                rpc_handler: rpc.as_ref(),
-                live_state: Some(live_state),
-                theme_paths: theme_paths.as_ref(),
-                policy: Some(&policy),
-                approvals_dir: approvals_dir.as_deref(),
-                max_window_bytes: policy.max_window_bytes,
-                now_unix_secs: None,
-            };
-            dispatch_speak_command(command, arguments, approval_token, &local_env, &ctx).map_err(
-                |err| ControlErrorBody {
+            dispatch(command, arguments, approval_token, live_state, true).map_err(|err| {
+                ControlErrorBody {
                     code: err.code.as_str().to_owned(),
                     message: err.message,
-                },
-            )
+                }
+            })
         })
     };
     let owod_cmd_handler: CommandInvokeHandler = {
-        let paths = env.paths.clone();
-        let kp = env.key_provider.clone();
-        let fb_kp = env.feedback_key_provider.clone();
-        let rpc = owod_rpc.clone();
+        let dispatch = Arc::clone(&dispatch_with_env);
         Arc::new(move |params, live_state| {
-            let local_env = AppEnv {
-                paths: paths.clone(),
-                key_provider: kp.clone(),
-                feedback_key_provider: fb_kp.clone(),
-                clipboard: MacOsClipboardCopier,
-                fixture_asr: None,
-            };
-            let theme_paths = owo_macos::ThemePaths::default_paths();
-            let ctx = DispatchContext {
-                rpc_handler: rpc.as_ref(),
-                live_state: Some(live_state),
-                theme_paths: theme_paths.as_ref(),
-                policy: None,
-                approvals_dir: None,
-                max_window_bytes: MAX_TRANSCRIPT_WINDOW_BYTES,
-                now_unix_secs: None,
-            };
-            dispatch_speak_command(
+            dispatch(
                 &params.command,
                 &params.arguments,
                 params.approval_token.as_deref(),
-                &local_env,
-                &ctx,
+                live_state,
+                false,
             )
         })
     };

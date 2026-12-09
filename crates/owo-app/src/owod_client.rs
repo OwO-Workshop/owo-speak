@@ -1100,14 +1100,15 @@ fn handle_inbound_req(
                         }
                         return None;
                     }
-                    let encoded_len = serde_json::to_vec(&output)
+                    let env = Envelope::ResOk { id, result: output };
+                    let encoded_len = serde_json::to_vec(&env)
                         .map(|v| v.len())
                         .unwrap_or(usize::MAX);
                     if encoded_len > max_frame_bytes {
                         let err = ErrorObject::new(
                             ErrorCode::FrameTooLarge,
                             format!(
-                                "command.invoke output ({encoded_len} bytes) exceeds {max_frame_bytes}-byte frame cap."
+                                "command.invoke response ({encoded_len} bytes) exceeds {max_frame_bytes}-byte frame cap."
                             ),
                         );
                         if send_res_err(stream, max_frame_bytes, id, err).is_err() {
@@ -1115,13 +1116,7 @@ fn handle_inbound_req(
                         }
                         return None;
                     }
-                    if write_frame(
-                        stream,
-                        &Envelope::ResOk { id, result: output },
-                        max_frame_bytes,
-                    )
-                    .is_err()
-                    {
+                    if write_frame(stream, &env, max_frame_bytes).is_err() {
                         return Some(SessionOutcome::Disconnected);
                     }
                 }
