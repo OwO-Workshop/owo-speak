@@ -49,7 +49,6 @@ fn aead_encrypt_uses_unique_nonces_and_roundtrips_cleanly() -> Result<(), Box<dy
     assert_eq!(dec1.expose(), plaintext);
     assert_eq!(dec2.expose(), plaintext);
 
-    // Empty plaintext roundtrip works at the exact minimum envelope size.
     let empty_env = encrypt_record(&key, "rec-empty", b"")?;
     assert_eq!(empty_env.len(), MIN_ENVELOPE_LEN);
     let empty_dec = decrypt_record(&key, "rec-empty", &empty_env)?;
@@ -63,7 +62,6 @@ fn aead_fails_closed_on_tampered_ciphertext_tag_version_truncation_and_swapped_a
     let key = MasterKey::generate()?;
     let envelope = encrypt_record(&key, "rec-alpha", b"sensitive meeting notes")?;
 
-    // 1. Tampered ciphertext byte.
     let mut tampered_ct = envelope.clone();
     tampered_ct[ENVELOPE_HEADER_LEN] ^= 0x01;
     assert!(matches!(
@@ -71,7 +69,6 @@ fn aead_fails_closed_on_tampered_ciphertext_tag_version_truncation_and_swapped_a
         Err(OwoError::DecryptionFailed)
     ));
 
-    // 2. Tampered AES-256-GCM authentication tag (final byte).
     let mut tampered_tag = envelope.clone();
     let last_idx = tampered_tag.len() - 1;
     tampered_tag[last_idx] ^= 0x80;
@@ -80,21 +77,18 @@ fn aead_fails_closed_on_tampered_ciphertext_tag_version_truncation_and_swapped_a
         Err(OwoError::DecryptionFailed)
     ));
 
-    // 3. Truncated envelope (below minimum header + tag).
     let truncated_short = &envelope[..MIN_ENVELOPE_LEN - 1];
     assert!(matches!(
         decrypt_record(&key, "rec-alpha", truncated_short),
         Err(OwoError::InvalidEnvelope { .. })
     ));
 
-    // 4. Truncated ciphertext body (still >= MIN_ENVELOPE_LEN).
     let truncated_body = &envelope[..envelope.len() - 1];
     assert!(matches!(
         decrypt_record(&key, "rec-alpha", truncated_body),
         Err(OwoError::DecryptionFailed)
     ));
 
-    // 5. Corrupted magic header.
     let mut bad_magic = envelope.clone();
     bad_magic[0] = b'X';
     assert!(matches!(
@@ -102,7 +96,6 @@ fn aead_fails_closed_on_tampered_ciphertext_tag_version_truncation_and_swapped_a
         Err(OwoError::InvalidEnvelope { .. })
     ));
 
-    // 6. Wrong format_version in header.
     let mut wrong_version = envelope.clone();
     let next_ver = (ENVELOPE_FORMAT_VERSION + 1).to_be_bytes();
     wrong_version[4] = next_ver[0];
@@ -113,7 +106,6 @@ fn aead_fails_closed_on_tampered_ciphertext_tag_version_truncation_and_swapped_a
             if found == ENVELOPE_FORMAT_VERSION + 1 && expected == ENVELOPE_FORMAT_VERSION
     ));
 
-    // 6b. Unsupported cipher algorithm ID in header.
     let mut wrong_alg = envelope.clone();
     wrong_alg[6] = ENVELOPE_ALG_AES_256_GCM.wrapping_add(1);
     assert!(matches!(
@@ -121,7 +113,6 @@ fn aead_fails_closed_on_tampered_ciphertext_tag_version_truncation_and_swapped_a
         Err(OwoError::InvalidEnvelope { .. })
     ));
 
-    // 6c. Unsupported key ID in header.
     let mut wrong_key_id = envelope.clone();
     wrong_key_id[7] = ENVELOPE_KEY_ID_DEFAULT.wrapping_add(1);
     assert!(matches!(
@@ -129,7 +120,6 @@ fn aead_fails_closed_on_tampered_ciphertext_tag_version_truncation_and_swapped_a
         Err(OwoError::InvalidEnvelope { .. })
     ));
 
-    // 6d. Legacy OWOT (ChaCha20-Poly1305) magic fails closed with a clear migration diagnostic.
     let mut legacy_owot = envelope.clone();
     legacy_owot[0..4].copy_from_slice(b"OWOT");
     assert!(matches!(
@@ -137,13 +127,11 @@ fn aead_fails_closed_on_tampered_ciphertext_tag_version_truncation_and_swapped_a
         Err(OwoError::InvalidEnvelope { reason }) if reason.contains("OWOT")
     ));
 
-    // 7. Swapped record_id AAD (cross-record replay/swap attack).
     assert!(matches!(
         decrypt_record(&key, "rec-beta", &envelope),
         Err(OwoError::DecryptionFailed)
     ));
 
-    // 8. Wrong key.
     let other_key = MasterKey::generate()?;
     assert!(matches!(
         decrypt_record(&other_key, "rec-alpha", &envelope),
@@ -176,7 +164,6 @@ fn in_memory_key_provider_lifecycle_and_master_key_validation()
     provider.delete_key()?;
     assert!(provider.load_key()?.is_none());
 
-    // Idempotent delete when already empty.
     provider.delete_key()?;
     Ok(())
 }
