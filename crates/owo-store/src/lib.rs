@@ -26,7 +26,7 @@ pub use control_socket::{
     LiveSessionMode, LiveSnapshotResponse, LiveTranscriptBuffer, LiveTranscriptEntry,
     MAX_CONTROL_REQUEST_BYTES, MAX_CONTROL_RESPONSE_BYTES, MAX_LIVE_ENTRY_TEXT_BYTES,
     MAX_LIVE_TRANSCRIPT_ENTRIES, MAX_WATCH_EVENT_CLIENTS, MAX_WATCH_EVENT_QUEUE,
-    MeetingActionResponse, PeerCredentials, PermissionOpenSettingsResponse,
+    MeetingActionResponse, OwodStatusResponse, PeerCredentials, PermissionOpenSettingsResponse,
     PermissionRequestAction, PermissionRequestResponse, PermissionsStatusResponse, RpcResponseSink,
     ServicePermissionKind, ServiceRpcHandler, ServiceRpcRequest, ServiceRpcResponse,
     ServiceSettingsPane, SettingsResponse, SnippetsResponse, StatusResponse, ThemeSetResponse,

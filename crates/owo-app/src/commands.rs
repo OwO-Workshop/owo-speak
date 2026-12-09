@@ -554,6 +554,31 @@ impl PipeRpcBridge {
         }
     }
 
+    /// Writes a one-way `owod.status` notification (`id: 0`, no reply expected) over stdout so
+    /// `owo-ui` suspends standalone `mtime` polling while `owod.sock` is connected.
+    fn notify_owod_connection(&self, connected: bool) {
+        if let Ok(state) = self.state.lock()
+            && state.closed
+        {
+            return;
+        }
+        let frame = ControlPipeRpcRequest {
+            id: 0,
+            request: ServiceRpcRequest::OwodStatus { connected },
+        };
+        let Ok(encoded) = serde_json::to_string(&frame) else {
+            return;
+        };
+        let mut stdout = std::io::stdout().lock();
+        if let Err(err) = stdout
+            .write_all(encoded.as_bytes())
+            .and_then(|()| stdout.write_all(b"\n"))
+            .and_then(|()| stdout.flush())
+        {
+            eprintln!("owo-speak: failed to notify owo-ui of owod connection state: {err}");
+        }
+    }
+
     /// Marks the bridge closed and drops all pending waiters so shutdown never stalls.
     fn cancel_all(&self) {
         if let Ok(mut state) = self.state.lock() {
@@ -669,10 +694,17 @@ where
                 .to_owned(),
         );
     };
+    let owod_connection_sink = bridge.as_ref().map(|b| {
+        let notify_bridge = Arc::clone(b);
+        let sink: crate::owod_client::OwodConnectionSink =
+            Arc::new(move |connected| notify_bridge.notify_owod_connection(connected));
+        sink
+    });
     let owod_client = match OwodClientHandle::start(OwodClientConfig {
         direct_socket_path: Some(handle.socket_path().to_path_buf()),
         rpc_handler: owod_rpc,
         command_handler: Some(owod_cmd_handler),
+        connection_sink: owod_connection_sink,
         ..OwodClientConfig::default()
     }) {
         Ok(client) => Some(client),

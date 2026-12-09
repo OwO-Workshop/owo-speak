@@ -723,6 +723,7 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
             asr_flavor: Some("coreml-parakeet-ane".to_owned()),
             cleanup_backend: Some("qwen3-metal".to_owned()),
             active_repo: Some("owo-speak".to_owned()),
+            ..ControlLiveState::default()
         },
     })?;
     assert!(handle.apply_pipe_line(&pipe_line)?);
@@ -1054,6 +1055,9 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
                     exiting: true,
                     busy_reason: None,
                 },
+            )),
+            ServiceRpcRequest::OwodStatus { connected } => Ok(ServiceRpcResponse::OwodStatus(
+                owo_store::OwodStatusResponse { connected },
             )),
         }
     }))

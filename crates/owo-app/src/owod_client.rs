@@ -19,9 +19,10 @@ use owo_ctl::{
     DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams, HealthReportParams, HelloParams,
     HubDrainingParams, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES, PING_INTERVAL_MS, PROTOCOL_NAME,
     PROTOCOL_VERSION, PeerAuthPolicy, PollInterest, ReadinessState, ReconnectMachine,
-    RegisterParams, ServiceHealthStatus, SubsystemHealth, ThemeSetParams, UpdateDrainParams,
-    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
-    WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready, write_frame,
+    RegisterParams, ServiceHealthStatus, StatePublishParams, SubsystemHealth, SummaryState,
+    ThemeSetParams, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
+    UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready,
+    write_frame,
 };
 use owo_store::{
     ControlEvent, ControlLiveState, ControlPipeMessage, ServiceRpcHandler, ServiceRpcRequest,
@@ -36,15 +37,52 @@ use crate::error::{AppError, AppResult};
 use crate::feedback_cli::scan_adr0002_leaks;
 
 /// Capabilities advertised by Speak in both `hello` and `register`.
-const SPEAK_CAPABILITIES: [&str; 7] = [
+const SPEAK_CAPABILITIES: [&str; 8] = [
     "abilities",
     "command.invoke",
     "health",
     "events",
+    "state",
     "theme",
     "config",
     "update",
 ];
+
+/// Retained `StateTable` key published by OwO Speak (`state.schema.json#/$defs/stateKey`).
+pub const SPEAK_STATE_KEY: &str = "runtime";
+
+/// Callback notified whenever `owod.sock` connection state transitions (`true` = connected,
+/// `false` = disconnected/halted/draining) so `owo-ui` suspends or resumes standalone `mtime`
+/// polling.
+pub type OwodConnectionSink = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// Compile-time metadata-only DTO published to `owod`'s `StateTable` via `state.publish`.
+///
+/// Hard privacy invariant (`RULE-036` + Pillar 2 `.owoe` isolation): intentionally omits
+/// transcript plaintext, live partials, personal dictionary entries, snippet bodies, audio
+/// PCM/file metadata, window titles, local filesystem paths, and Keychain/vault keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SpeakStatePayload {
+    /// Current live runtime state (`idle`, `listening`, `processing`, `transcribing`, `command_mode`, `meeting`, `committed`, `sleeping`).
+    pub live_state: String,
+    /// Whether active dictation capture or processing is in flight.
+    pub dictating: bool,
+    /// Whether dual-channel Meeting Mode recording is active.
+    pub meeting_active: bool,
+    /// Whether local ASR/cleanup backends have finished initializing.
+    pub model_loaded: bool,
+    /// Whether a required TCC permission (Microphone/Accessibility) or runtime error needs attention.
+    pub permission_alert: bool,
+    /// Active local ASR runtime flavor (`coreml-parakeet-ane` or `apple-on-device-speech`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asr_flavor: Option<String>,
+    /// Active local cleanup backend (`qwen3-metal` or `deterministic`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleanup_backend: Option<String>,
+    /// Classified application profile label (`chat`, `ide_code`, `email`, `terminal`, etc.).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
+}
 
 /// Callback executing inbound `command.invoke` requests forwarded by `owod`.
 pub type CommandInvokeHandler = Arc<
@@ -116,6 +154,8 @@ pub struct OwodClientConfig {
     pub rpc_handler: Option<ServiceRpcHandler>,
     /// Optional unified dispatcher for inbound `command.invoke` requests from `owod`.
     pub command_handler: Option<CommandInvokeHandler>,
+    /// Optional callback notified on `owod.sock` connect (`true`) and disconnect (`false`).
+    pub connection_sink: Option<OwodConnectionSink>,
 }
 
 impl Default for OwodClientConfig {
@@ -130,6 +170,7 @@ impl Default for OwodClientConfig {
             auth_policy: PeerAuthPolicy::default(),
             rpc_handler: None,
             command_handler: None,
+            connection_sink: None,
         }
     }
 }
@@ -175,6 +216,7 @@ impl OwodClientHandle {
             auth_policy: config.auth_policy,
             rpc_handler: config.rpc_handler,
             command_handler: config.command_handler,
+            connection_sink: config.connection_sink,
         };
 
         let worker = thread::Builder::new()
@@ -255,6 +297,7 @@ struct WorkerConfig {
     auth_policy: PeerAuthPolicy,
     rpc_handler: Option<ServiceRpcHandler>,
     command_handler: Option<CommandInvokeHandler>,
+    connection_sink: Option<OwodConnectionSink>,
 }
 
 /// Returns `true` when `err` indicates a security boundary violation that must halt reconnects
@@ -270,6 +313,61 @@ pub fn is_security_halt_error(err: &CtlError) -> bool {
             | CtlError::PeerAuth(_)
             | CtlError::PtyAncestryDenied(_)
     )
+}
+
+/// Maps Speak's [`ControlLiveState`] to its canonical 6-state `owo-ctl/v1` [`SummaryState`].
+#[must_use]
+pub fn summary_state_from_live_state(state: &ControlLiveState) -> SummaryState {
+    match state.live_state.as_deref() {
+        Some("listening" | "processing" | "transcribing" | "command_mode" | "meeting") => {
+            SummaryState::Working
+        }
+        Some("committed" | "happy") => SummaryState::Happy,
+        Some("sleeping") => SummaryState::Sleeping,
+        _ if state.permission_alert == Some(true) || state.runtime_error == Some(true) => {
+            SummaryState::Alert
+        }
+        _ => SummaryState::Idle,
+    }
+}
+
+/// Converts a [`ControlLiveState`] into a metadata-only, `<= 4_096` B, ADR-0002/RULE-036-verified
+/// [`StatePublishParams`] for `owod`'s retained `StateTable`.
+///
+/// Fails closed (returns `Err`) if the serialized payload exceeds `4_096` B or matches any
+/// secret/PII leak pattern.
+pub fn build_state_publish(state: &ControlLiveState) -> Result<StatePublishParams, CtlError> {
+    let live_state = state.live_state.as_deref().unwrap_or("idle");
+    let dictating = matches!(
+        live_state,
+        "listening" | "processing" | "transcribing" | "command_mode"
+    );
+    let meeting_active = live_state == "meeting";
+    let dto = SpeakStatePayload {
+        live_state: live_state.to_owned(),
+        dictating,
+        meeting_active,
+        model_loaded: state.model_loaded.unwrap_or(false),
+        permission_alert: state.permission_alert == Some(true) || state.runtime_error == Some(true),
+        asr_flavor: state.asr_flavor.clone(),
+        cleanup_backend: state.cleanup_backend.clone(),
+        active_profile: state.active_profile.clone(),
+    };
+    let payload = serialize_object(&dto)?;
+    let params = StatePublishParams {
+        service_id: SPEAK_SERVICE_ID.to_owned(),
+        key: SPEAK_STATE_KEY.to_owned(),
+        summary_state: Some(summary_state_from_live_state(state)),
+        payload,
+    };
+    params.validate()?;
+    if payload_has_secret_or_pii(&params.payload) || map_has_secret(&params.payload) {
+        return Err(CtlError::Remote(ErrorObject::new(
+            ErrorCode::SecretRejected,
+            "state.publish payload failed zero-secret/PII gate",
+        )));
+    }
+    Ok(params)
 }
 
 /// Maps Speak's [`ControlLiveState`] to its `owo-ctl/v1` update readiness state and optional
@@ -496,6 +594,7 @@ struct SessionState {
     config_hashes: ConfigHashTracker,
     seq: u64,
     last_readiness: (ReadinessState, Option<&'static str>),
+    last_published_state: Option<StatePublishParams>,
 }
 
 impl SessionState {
@@ -506,6 +605,7 @@ impl SessionState {
             config_hashes: ConfigHashTracker::new(),
             seq: 0,
             last_readiness: (ReadinessState::Ready, None),
+            last_published_state: None,
         }
     }
 
@@ -571,6 +671,9 @@ fn run_worker(
             Ok((mut stream, max_frame_bytes)) => {
                 reconnect.on_handshake_complete();
                 state.store(OwodClientState::Connected as u8, Ordering::Release);
+                if let Some(sink) = cfg.connection_sink.as_ref() {
+                    sink(true);
+                }
 
                 let outcome = run_connected_session(
                     &cfg,
@@ -580,6 +683,9 @@ fn run_worker(
                     &stop_flag,
                     &mut session,
                 );
+                if let Some(sink) = cfg.connection_sink.as_ref() {
+                    sink(false);
+                }
                 match outcome {
                     SessionOutcome::Shutdown => {
                         state.store(OwodClientState::Disconnected as u8, Ordering::Release);
@@ -750,7 +856,30 @@ fn connect_and_register(
     session.last_readiness = readiness;
     send_readiness(&mut stream, max_frame_bytes, session, readiness)?;
 
+    session.last_published_state = None;
+    publish_state_if_changed(&mut stream, max_frame_bytes, session)?;
+
     Ok((stream, max_frame_bytes))
+}
+
+fn publish_state_if_changed(
+    stream: &mut UnixStream,
+    max_frame_bytes: usize,
+    session: &mut SessionState,
+) -> Result<(), CtlError> {
+    let params = match build_state_publish(&session.live_state) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("owo-speak: blocked outbound state.publish fail-closed: {err}");
+            return Ok(());
+        }
+    };
+    if session.last_published_state.as_ref() == Some(&params) {
+        return Ok(());
+    }
+    send_notify(stream, max_frame_bytes, session, "state.publish", &params)?;
+    session.last_published_state = Some(params);
+    Ok(())
 }
 
 fn send_readiness(
@@ -892,6 +1021,8 @@ fn handle_local_signal(
                     send_readiness(stream, max_frame_bytes, session, readiness)?;
                 }
 
+                publish_state_if_changed(stream, max_frame_bytes, session)?;
+
                 let state_event = ControlEvent::StateChanged {
                     timestamp_unix_ms: now_unix_ms(),
                     state: session.live_state.clone(),
@@ -909,6 +1040,7 @@ fn handle_local_signal(
                     session.last_readiness = readiness;
                     send_readiness(stream, max_frame_bytes, session, readiness)?;
                 }
+                publish_state_if_changed(stream, max_frame_bytes, session)?;
             }
             match build_metadata_event(&event) {
                 Ok(emit) => {
@@ -977,7 +1109,7 @@ fn handle_inbound_notify(
                 );
             }
         }
-        "config.changed" => {
+        "config.changed" | "config.speak.changed" | "config.owo.changed" => {
             let parsed = match serde_json::from_value::<ConfigChangedParams>(Value::Object(params))
             {
                 Ok(p) => p,

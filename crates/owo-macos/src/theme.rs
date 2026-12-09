@@ -1,5 +1,5 @@
 //! Standalone-first Unified OwO Theme Loader (`~/.config/owo/owo.toml` +
-//! optional `.owo-spec/themes/themes.json` + optional `~/.config/owo/mux.toml` fallback)
+//! optional `.owo-spec/themes/themes.json`)
 //! with canonical [`OwOTokens`] fallback and zero-restart `mtime` hot-reload.
 
 use std::fs::File;
@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use crate::hud::{HudState, HudTheme, OwOColor, OwOTokens, blend_tint};
 
-/// Maximum accepted byte size for `owo.toml` / `mux.toml` theme reads (`64 KiB`); a larger
+/// Maximum accepted byte size for `owo.toml` theme reads (`64 KiB`); a larger
 /// file is ignored, so a hostile or runaway config cannot balloon memory on every poll.
 pub const MAX_THEME_CONFIG_BYTES: usize = 64 * 1024;
 /// Maximum accepted byte size for `.owo-spec/themes/themes.json` catalog reads (`256 KiB`); a
@@ -238,19 +238,16 @@ impl UnifiedTheme {
 pub struct ThemePaths {
     /// Primary shared OwO hub configuration (`~/.config/owo/owo.toml`).
     pub owo_toml: PathBuf,
-    /// Optional fallback OwO Mux configuration (`~/.config/owo/mux.toml`).
-    pub mux_toml: Option<PathBuf>,
     /// Optional synced `.owo-spec/themes/themes.json` preset catalog.
     pub themes_json: Option<PathBuf>,
 }
 
 impl ThemePaths {
-    /// Constructs standard paths rooted at `home` (`~/.config/owo/{owo,mux}.toml`).
+    /// Constructs standard paths rooted at `home` (`~/.config/owo/owo.toml`).
     pub fn from_home(home: &Path, themes_json: Option<PathBuf>) -> Self {
         let cfg_dir = home.join(".config").join("owo");
         Self {
             owo_toml: cfg_dir.join("owo.toml"),
-            mux_toml: Some(cfg_dir.join("mux.toml")),
             themes_json,
         }
     }
@@ -384,7 +381,7 @@ fn normalize_preset_key(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace('_', "-")
 }
 
-/// Extracted `[theme]` specification from `owo.toml` (or fallback `mux.toml`).
+/// Extracted `[theme]` specification from `owo.toml`.
 ///
 /// Every field is `None` when its key is absent or its color does not parse.
 #[derive(Debug, Default)]
@@ -410,7 +407,7 @@ struct ParsedThemeSpec {
 }
 
 impl ParsedThemeSpec {
-    /// `true` when no field is set, so the file falls through to `mux.toml`.
+    /// `true` when no field is set, so `owo.toml` falls back to built-in defaults.
     fn is_empty(&self) -> bool {
         self.preset.is_none()
             && self.surface.is_none()
@@ -458,18 +455,10 @@ impl ParsedThemeSpec {
 /// Loads and resolves [`UnifiedTheme`] from `paths`, failing closed gracefully to canonical
 /// [`OwOTokens`] (`UnifiedTheme::default()`) on missing, malformed, or oversized files.
 ///
-/// `mux.toml` is read only when `owo.toml` yields no theme settings; the two never merge.
+/// Standalone fallback reads only `~/.config/owo/owo.toml` and `themes.json`/built-in presets.
 /// An unreadable catalog falls back to the embedded one.
 pub fn load_unified_theme(paths: &ThemePaths) -> UnifiedTheme {
-    let spec = read_theme_spec_from_toml(&paths.owo_toml)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            paths
-                .mux_toml
-                .as_deref()
-                .and_then(read_theme_spec_from_toml)
-                .filter(|s| !s.is_empty())
-        });
+    let spec = read_theme_spec_from_toml(&paths.owo_toml).filter(|s| !s.is_empty());
 
     let catalog = paths
         .themes_json
@@ -482,9 +471,9 @@ pub fn load_unified_theme(paths: &ThemePaths) -> UnifiedTheme {
 /// Resolves `preset` against the configured `themes.json` catalog or
 /// [`UnifiedTheme::builtin_preset`], returning `None` for unknown or oversized presets.
 ///
-/// When `paths` is supplied, any explicit color overrides from `owo.toml` (or fallback
-/// `mux.toml`) are applied on top of the resolved preset without letting the file's
-/// `preset` field override the requested `preset`.
+/// When `paths` is supplied, any explicit color overrides from `owo.toml` are applied on top
+/// of the resolved preset without letting the file's `preset` field override the requested
+/// `preset`.
 pub fn resolve_theme_for_preset(paths: Option<&ThemePaths>, preset: &str) -> Option<UnifiedTheme> {
     let trimmed = preset.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
@@ -501,14 +490,7 @@ pub fn resolve_theme_for_preset(paths: Option<&ThemePaths>, preset: &str) -> Opt
         .or_else(|| UnifiedTheme::builtin_preset(trimmed))?;
 
     if let Some(p) = paths {
-        let spec = read_theme_spec_from_toml(&p.owo_toml)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                p.mux_toml
-                    .as_deref()
-                    .and_then(read_theme_spec_from_toml)
-                    .filter(|s| !s.is_empty())
-            });
+        let spec = read_theme_spec_from_toml(&p.owo_toml).filter(|s| !s.is_empty());
         if let Some(s) = spec.as_ref() {
             apply_spec_color_overrides(&mut theme, s);
         }
@@ -912,8 +894,6 @@ impl FileStamp {
 struct ThemeStamp {
     /// Stamp of `owo.toml`.
     owo_toml: FileStamp,
-    /// Stamp of `mux.toml`; empty when not configured.
-    mux_toml: FileStamp,
     /// Stamp of the external `themes.json`; empty when not configured.
     themes_json: FileStamp,
 }
@@ -923,10 +903,6 @@ impl ThemeStamp {
     fn capture(paths: &ThemePaths) -> Self {
         Self {
             owo_toml: FileStamp::capture(&paths.owo_toml),
-            mux_toml: paths
-                .mux_toml
-                .as_deref()
-                .map_or_else(FileStamp::default, FileStamp::capture),
             themes_json: paths
                 .themes_json
                 .as_deref()
@@ -936,7 +912,7 @@ impl ThemeStamp {
 }
 
 /// Lightweight `mtime`-based theme watcher that hot-reloads [`UnifiedTheme`] whenever
-/// `~/.config/owo/owo.toml` (or optional `mux.toml` / `themes.json`) changes on disk.
+/// `~/.config/owo/owo.toml` (or optional `themes.json`) changes on disk.
 #[derive(Debug, Clone)]
 pub struct ThemeWatcher {
     /// Files watched and loaded.
@@ -1068,7 +1044,6 @@ mod tests {
         let dir = fresh_dir("missing")?;
         let paths = ThemePaths {
             owo_toml: dir.join("owo.toml"),
-            mux_toml: Some(dir.join("mux.toml")),
             themes_json: Some(dir.join("themes.json")),
         };
 
@@ -1127,7 +1102,6 @@ mod tests {
             fs::write(&owo_toml, format!("[theme]\npreset = \"{id}\"\n"))?;
             let resolved = load_unified_theme(&ThemePaths {
                 owo_toml,
-                mux_toml: None,
                 themes_json: None,
             });
 
@@ -1273,7 +1247,6 @@ border = "#CBA6F7"
 
         let paths = ThemePaths {
             owo_toml,
-            mux_toml: None,
             themes_json: Some(themes_json),
         };
         let resolved = load_unified_theme(&paths);
@@ -1298,10 +1271,13 @@ border = "#CBA6F7"
     }
 
     #[test]
-    fn supports_array_themes_json_builtin_presets_and_mux_toml_fallback()
+    fn supports_array_themes_json_builtin_presets_and_ignores_legacy_mux_toml()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = fresh_dir("fallback")?;
-        let mux_toml = dir.join("mux.toml");
+        let cfg_dir = dir.join(".config").join("owo");
+        fs::create_dir_all(&cfg_dir)?;
+        let owo_toml = cfg_dir.join("owo.toml");
+        let legacy_mux_toml = cfg_dir.join("mux.toml");
         let themes_json = dir.join("themes.json");
 
         fs::write(
@@ -1320,19 +1296,27 @@ border = "#CBA6F7"
   ]
 }"##,
         )?;
+        // A legacy sibling `mux.toml` must be ignored when `owo.toml` is absent.
         fs::write(
-            &mux_toml,
+            &legacy_mux_toml,
             r##"
 [theme]
 preset = "nord_custom"
 "##,
         )?;
 
-        let paths = ThemePaths {
-            owo_toml: dir.join("absent-owo.toml"),
-            mux_toml: Some(mux_toml),
-            themes_json: Some(themes_json),
-        };
+        let paths = ThemePaths::from_home(&dir, Some(themes_json.clone()));
+        let without_owo = load_unified_theme(&paths);
+        assert_eq!(without_owo, UnifiedTheme::owo_brass());
+
+        // Writing `owo.toml` resolves custom presets from `themes.json`.
+        fs::write(
+            &owo_toml,
+            r##"
+[theme]
+preset = "nord_custom"
+"##,
+        )?;
         let resolved = load_unified_theme(&paths);
         assert_eq!(resolved.preset_id, "nord-custom");
         assert_eq!(resolved.surface, OwOColor::rgb(0x2E, 0x34, 0x40));
@@ -1343,7 +1327,6 @@ preset = "nord_custom"
         fs::write(&midnight_toml, "[theme]\npreset = \"midnight\"\n")?;
         let midnight = load_unified_theme(&ThemePaths {
             owo_toml: midnight_toml,
-            mux_toml: None,
             themes_json: None,
         });
         assert_eq!(midnight.preset_id, "midnight");
@@ -1365,7 +1348,6 @@ preset = "nord_custom"
 
         let paths = ThemePaths {
             owo_toml: bad_toml.clone(),
-            mux_toml: None,
             themes_json: Some(bad_json),
         };
         assert_eq!(load_unified_theme(&paths), UnifiedTheme::owo_brass());
@@ -1389,7 +1371,6 @@ preset = "nord_custom"
 
         let paths = ThemePaths {
             owo_toml: owo_toml.clone(),
-            mux_toml: None,
             themes_json: None,
         };
         let mut watcher = ThemeWatcher::new(paths);
@@ -1440,7 +1421,6 @@ preset = "nord_custom"
         )?;
         let paths = ThemePaths {
             owo_toml,
-            mux_toml: None,
             themes_json: None,
         };
 
@@ -1476,7 +1456,6 @@ preset = "nord_custom"
 
         let paths = ThemePaths {
             owo_toml: owo_toml.clone(),
-            mux_toml: None,
             themes_json: None,
         };
         let mut watcher = ThemeWatcher::new(paths);

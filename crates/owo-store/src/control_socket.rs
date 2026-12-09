@@ -213,6 +213,13 @@ pub enum ServiceRpcRequest {
         #[serde(default)]
         force: bool,
     },
+    /// Notify `owo-ui` whether `owod.sock` is currently connected so standalone `mtime` polling
+    /// suspends while `owod` pushes `theme.set` and `config.speak.changed` directly.
+    #[serde(rename = "owod.status")]
+    OwodStatus {
+        /// `true` when handshaken and registered with `owod.sock`; `false` when disconnected.
+        connected: bool,
+    },
 }
 
 /// Response payload for `dictation.start` and `dictation.stop`.
@@ -326,6 +333,14 @@ pub struct UpdateDrainRpcResponse {
     pub busy_reason: Option<String>,
 }
 
+/// Response payload for `owod.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwodStatusResponse {
+    /// Whether `owo-ui` now considers `owod.sock` connected.
+    pub connected: bool,
+}
+
 /// Typed response union for all Service RPC actions on `control.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -350,6 +365,8 @@ pub enum ServiceRpcResponse {
     ConfigReload(ConfigReloadResponse),
     /// Response for `update.drain`.
     UpdateDrain(UpdateDrainRpcResponse),
+    /// Response for `owod.status`.
+    OwodStatus(OwodStatusResponse),
 }
 
 /// Callback executing live Service RPC actions inside the OwO Speak desktop runtime.
@@ -495,6 +512,15 @@ pub struct ControlLiveState {
     /// Active git repository name (basename only, never full local filesystem path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_repo: Option<String>,
+    /// Whether local ASR/cleanup backends have finished initializing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_loaded: Option<bool>,
+    /// Whether a required TCC permission (Microphone/Accessibility) is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_alert: Option<bool>,
+    /// Whether a fatal runtime/model error alert is currently active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_error: Option<bool>,
 }
 
 /// Read-only real-time event frame streamed as NDJSON to `watch_events` subscribers.

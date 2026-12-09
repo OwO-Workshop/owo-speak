@@ -11,20 +11,21 @@ use std::time::{Duration, Instant};
 
 use owo_app::owod_client::{
     ConfigHashTracker, OwodClientConfig, OwodClientHandle, OwodClientState, SPEAK_SERVICE_ID,
-    build_metadata_event, build_speak_ability_manifest, is_security_halt_error,
-    readiness_from_live_state,
+    SPEAK_STATE_KEY, build_metadata_event, build_speak_ability_manifest, build_state_publish,
+    is_security_halt_error, readiness_from_live_state, summary_state_from_live_state,
 };
 use owo_ctl::{
     BackoffConfig, ConfigChangedParams, CtlError, CtlServerSession, CtlUnixListener, Envelope,
-    EventEmitParams, HealthReportParams, HelloSnapshot, HubDrainingParams, HubDrainingReason,
-    HubHandoffMode, MAX_FRAME_BYTES, PeerAuthPolicy, ReadinessState, RegisterParams,
-    RegisterResult, ServerConfig, ServiceHealthStatus, ThemePreset, ThemeSetParams,
-    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
-    UpdateReadinessParams, darwin_user_temp_dir,
+    ErrorCode, EventEmitParams, HealthReportParams, HelloSnapshot, HubDrainingParams,
+    HubDrainingReason, HubHandoffMode, MAX_FRAME_BYTES, PeerAuthPolicy, ReadinessState,
+    RegisterParams, RegisterResult, ServerConfig, ServiceHealthStatus, StatePublishParams,
+    SummaryState, ThemePreset, ThemeSetParams, UpdateDrainParams, UpdateDrainResult,
+    UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, darwin_user_temp_dir,
 };
 use owo_store::{
-    ConfigReloadResponse, ControlEvent, ControlLiveState, ControlPipeMessage, ServiceRpcHandler,
-    ServiceRpcRequest, ServiceRpcResponse, ThemeSetResponse, UpdateDrainRpcResponse,
+    ConfigReloadResponse, ControlEvent, ControlLiveState, ControlPipeMessage, LiveSessionMode,
+    ServiceRpcHandler, ServiceRpcRequest, ServiceRpcResponse, ThemeSetResponse,
+    UpdateDrainRpcResponse,
 };
 use serde_json::{Map, Value};
 
@@ -429,6 +430,7 @@ fn hub_draining_triggers_fast_reconnect() -> TestResult {
             let (mut s1, _reg1) = accept_hello_and_register(&listener)?;
             let _ = recv_notify_matching(&mut s1, "health.report")?;
             let _ = recv_notify_matching(&mut s1, "update.readiness")?;
+            let _ = recv_notify_matching(&mut s1, "state.publish")?;
 
             let draining = HubDrainingParams {
                 target_version: "0.2.0".to_owned(),
@@ -695,5 +697,362 @@ fn update_drain_propagates_owo_ui_refusal_and_stays_connected() -> TestResult {
     assert_ne!(client.state(), OwodClientState::Draining);
     client.shutdown();
     server_thread.join().map_err(|_| "server thread panicked")?;
+    Ok(())
+}
+
+#[test]
+fn state_publish_startup_transitions_zero_leak_and_config_speak_changed() -> TestResult {
+    let dir = ShortTempDir::new("st")?;
+    let sock_path = dir.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let conn_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let conn_cb = Arc::clone(&conn_events);
+    let recorded_rpcs: Arc<Mutex<Vec<ServiceRpcRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let rpcs_for_cb = Arc::clone(&recorded_rpcs);
+    let rpc_handler: ServiceRpcHandler = Arc::new(move |req| {
+        if let Ok(mut list) = rpcs_for_cb.lock() {
+            list.push(req.clone());
+        }
+        match req {
+            ServiceRpcRequest::ThemeSet { preset } => {
+                Ok(ServiceRpcResponse::ThemeSet(ThemeSetResponse {
+                    preset,
+                    applied: true,
+                }))
+            }
+            ServiceRpcRequest::ConfigReload { file, .. } => {
+                Ok(ServiceRpcResponse::ConfigReload(ConfigReloadResponse {
+                    file,
+                    reloaded: true,
+                }))
+            }
+            _ => Err(owo_store::ControlErrorBody {
+                code: "unsupported".to_owned(),
+                message: "unexpected rpc".to_owned(),
+            }),
+        }
+    });
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+
+    let server_thread = thread::spawn(move || {
+        let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let (mut session, _reg) = accept_hello_and_register(&listener)?;
+
+            let assert_no_forbidden_keys = |p: &StatePublishParams| {
+                let serialized = serde_json::to_string(&p.payload).unwrap_or_default();
+                assert!(!serialized.contains("top secret transcript"));
+                for forbidden in [
+                    "text",
+                    "transcript",
+                    "dictionary",
+                    "snippets",
+                    "audio",
+                    "window_title",
+                    "active_repo",
+                ] {
+                    assert!(
+                        !p.payload.contains_key(forbidden),
+                        "forbidden key `{forbidden}` leaked into state.publish: {serialized}"
+                    );
+                }
+            };
+
+            // 1. Startup state.publish (idle, model not yet loaded).
+            let startup: StatePublishParams = serde_json::from_value(Value::Object(
+                recv_notify_matching(&mut session, "state.publish")?,
+            ))?;
+            startup.validate()?;
+            assert_eq!(startup.service_id, SPEAK_SERVICE_ID);
+            assert_eq!(startup.key, SPEAK_STATE_KEY);
+            assert_eq!(startup.summary_state, Some(SummaryState::Idle));
+            assert_eq!(startup.payload.get("dictating"), Some(&Value::Bool(false)));
+            assert_eq!(
+                startup.payload.get("meeting_active"),
+                Some(&Value::Bool(false))
+            );
+            assert_eq!(
+                startup.payload.get("model_loaded"),
+                Some(&Value::Bool(false))
+            );
+            assert_no_forbidden_keys(&startup);
+
+            // Signal main test thread to drive live state transitions + LiveTranscript noise.
+            if ready_tx.send(()).is_err() {
+                return Err("ready channel closed".into());
+            }
+
+            // 2. Model loaded -> Idle with model_loaded=true.
+            let loaded: StatePublishParams = serde_json::from_value(Value::Object(
+                recv_notify_matching(&mut session, "state.publish")?,
+            ))?;
+            assert_eq!(loaded.summary_state, Some(SummaryState::Idle));
+            assert_eq!(loaded.payload.get("model_loaded"), Some(&Value::Bool(true)));
+            assert_no_forbidden_keys(&loaded);
+
+            // 3. Dictation listening -> Working (dictating=true).
+            let listening: StatePublishParams = serde_json::from_value(Value::Object(
+                recv_notify_matching(&mut session, "state.publish")?,
+            ))?;
+            assert_eq!(listening.summary_state, Some(SummaryState::Working));
+            assert_eq!(listening.payload.get("dictating"), Some(&Value::Bool(true)));
+            assert_no_forbidden_keys(&listening);
+
+            // 4. Dictation committed flash -> Happy.
+            let committed: StatePublishParams = serde_json::from_value(Value::Object(
+                recv_notify_matching(&mut session, "state.publish")?,
+            ))?;
+            assert_eq!(committed.summary_state, Some(SummaryState::Happy));
+            assert_eq!(
+                committed.payload.get("dictating"),
+                Some(&Value::Bool(false))
+            );
+            assert_no_forbidden_keys(&committed);
+
+            // 5. Meeting active -> Working (meeting_active=true).
+            let meeting: StatePublishParams = serde_json::from_value(Value::Object(
+                recv_notify_matching(&mut session, "state.publish")?,
+            ))?;
+            assert_eq!(meeting.summary_state, Some(SummaryState::Working));
+            assert_eq!(
+                meeting.payload.get("meeting_active"),
+                Some(&Value::Bool(true))
+            );
+            assert_no_forbidden_keys(&meeting);
+
+            // 6. Permission alert -> Alert.
+            let alert: StatePublishParams = serde_json::from_value(Value::Object(
+                recv_notify_matching(&mut session, "state.publish")?,
+            ))?;
+            assert_eq!(alert.summary_state, Some(SummaryState::Alert));
+            assert_eq!(
+                alert.payload.get("permission_alert"),
+                Some(&Value::Bool(true))
+            );
+            assert_no_forbidden_keys(&alert);
+
+            // 7. Push theme.set and per-service config.speak.changed (twice with same hash).
+            session.send_notify(
+                "theme.set",
+                Some(1),
+                Some(1_700_000_000_100),
+                to_map(&ThemeSetParams {
+                    preset: ThemePreset::Nord,
+                    follow_system: None,
+                    accent_hex: None,
+                    generation: Some(1),
+                    blake3: None,
+                })?,
+            )?;
+            let cfg_params = ConfigChangedParams {
+                file: "speak.toml".to_owned(),
+                generation: 2,
+                blake3: "d".repeat(64),
+                changed_keys: vec!["trigger.key".to_owned()],
+            };
+            session.send_notify(
+                "config.speak.changed",
+                Some(2),
+                Some(1_700_000_000_101),
+                to_map(&cfg_params)?,
+            )?;
+            session.send_notify(
+                "config.speak.changed",
+                Some(3),
+                Some(1_700_000_000_102),
+                to_map(&cfg_params)?,
+            )?;
+
+            // Round-trip ping guarantees inbound notifies were processed before exit.
+            session.send_ping(9_001)?;
+            loop {
+                match session.recv_envelope()? {
+                    Envelope::Pong { ts_ms } => {
+                        assert_eq!(ts_ms, 9_001);
+                        break;
+                    }
+                    Envelope::Notify { .. } => continue,
+                    other => return Err(format!("expected Pong, got {other:?}").into()),
+                }
+            }
+            Ok(())
+        })();
+        if done_tx.send(res.map_err(|e| e.to_string())).is_err() {
+            eprintln!("test receiver dropped before server finished");
+        }
+    });
+
+    let client = OwodClientHandle::start(OwodClientConfig {
+        socket_path: Some(sock_path),
+        heartbeat_interval: Duration::from_secs(60),
+        rpc_handler: Some(rpc_handler),
+        connection_sink: Some(Arc::new(move |connected| {
+            if let Ok(mut list) = conn_cb.lock() {
+                list.push(connected);
+            }
+        })),
+        ..OwodClientConfig::default()
+    })?;
+
+    ready_rx.recv_timeout(Duration::from_secs(5))?;
+
+    // Send LiveSession + LiveTranscript carrying sensitive text — must NEVER emit to owod.
+    client.on_pipe_message(&ControlPipeMessage::LiveSession {
+        mode: LiveSessionMode::Dictation,
+        record_id: Some("rec-secret".to_owned()),
+        clear_entries: true,
+    });
+    client.on_pipe_message(&ControlPipeMessage::LiveTranscript {
+        timestamp_ms: 1_700_000_000_001,
+        speaker: owo_core::SpeakerLabel::Me,
+        text: "top secret transcript body".to_owned(),
+        is_final: false,
+    });
+
+    // Drive StateUpdate transitions.
+    let base = ControlLiveState {
+        live_state: Some("idle".to_owned()),
+        active_profile: Some("ide_code".to_owned()),
+        asr_flavor: Some("coreml-parakeet-ane".to_owned()),
+        cleanup_backend: Some("qwen3-metal".to_owned()),
+        active_repo: Some("owo-speak".to_owned()),
+        model_loaded: Some(true),
+        permission_alert: Some(false),
+        runtime_error: Some(false),
+    };
+    client.on_pipe_message(&ControlPipeMessage::StateUpdate {
+        timestamp_unix_ms: 1_700_000_000_010,
+        state: base.clone(),
+    });
+    client.on_pipe_message(&ControlPipeMessage::StateUpdate {
+        timestamp_unix_ms: 1_700_000_000_020,
+        state: ControlLiveState {
+            live_state: Some("listening".to_owned()),
+            ..base.clone()
+        },
+    });
+    client.on_pipe_message(&ControlPipeMessage::StateUpdate {
+        timestamp_unix_ms: 1_700_000_000_030,
+        state: ControlLiveState {
+            live_state: Some("committed".to_owned()),
+            ..base.clone()
+        },
+    });
+    client.on_pipe_message(&ControlPipeMessage::StateUpdate {
+        timestamp_unix_ms: 1_700_000_000_040,
+        state: ControlLiveState {
+            live_state: Some("meeting".to_owned()),
+            ..base.clone()
+        },
+    });
+    client.on_pipe_message(&ControlPipeMessage::StateUpdate {
+        timestamp_unix_ms: 1_700_000_000_050,
+        state: ControlLiveState {
+            live_state: Some("idle".to_owned()),
+            permission_alert: Some(true),
+            ..base
+        },
+    });
+
+    let server_res = done_rx.recv_timeout(Duration::from_secs(5))?;
+    if let Err(msg) = server_res {
+        return Err(msg.into());
+    }
+
+    client.shutdown();
+    server_thread.join().map_err(|_| "server thread panicked")?;
+
+    let rpcs = recorded_rpcs.lock().map_err(|_| "rpcs lock poisoned")?;
+    assert_eq!(
+        rpcs.as_slice(),
+        &[
+            ServiceRpcRequest::ThemeSet {
+                preset: "nord".to_owned(),
+            },
+            ServiceRpcRequest::ConfigReload {
+                file: "speak.toml".to_owned(),
+                blake3: "d".repeat(64),
+            },
+        ]
+    );
+
+    let conns = conn_events.lock().map_err(|_| "conn lock poisoned")?;
+    assert_eq!(conns.as_slice(), &[true, false]);
+    Ok(())
+}
+
+#[test]
+fn state_publish_summary_mapping_and_secret_pii_guard_fail_closed() -> TestResult {
+    assert_eq!(
+        summary_state_from_live_state(&ControlLiveState::default()),
+        SummaryState::Idle
+    );
+    for active in [
+        "listening",
+        "processing",
+        "transcribing",
+        "command_mode",
+        "meeting",
+    ] {
+        assert_eq!(
+            summary_state_from_live_state(&ControlLiveState {
+                live_state: Some(active.to_owned()),
+                ..ControlLiveState::default()
+            }),
+            SummaryState::Working
+        );
+    }
+    assert_eq!(
+        summary_state_from_live_state(&ControlLiveState {
+            live_state: Some("committed".to_owned()),
+            ..ControlLiveState::default()
+        }),
+        SummaryState::Happy
+    );
+    assert_eq!(
+        summary_state_from_live_state(&ControlLiveState {
+            live_state: Some("sleeping".to_owned()),
+            ..ControlLiveState::default()
+        }),
+        SummaryState::Sleeping
+    );
+    assert_eq!(
+        summary_state_from_live_state(&ControlLiveState {
+            permission_alert: Some(true),
+            ..ControlLiveState::default()
+        }),
+        SummaryState::Alert
+    );
+    assert_eq!(
+        summary_state_from_live_state(&ControlLiveState {
+            runtime_error: Some(true),
+            ..ControlLiveState::default()
+        }),
+        SummaryState::Alert
+    );
+
+    // Secret-tainted field must fail closed with SecretRejected.
+    let secret_prefix = ["sk", "ant", "api03"].join("-");
+    let secret_state = ControlLiveState {
+        live_state: Some("idle".to_owned()),
+        active_profile: Some(format!("{secret_prefix}-1234567890abcdef")),
+        ..ControlLiveState::default()
+    };
+    let secret_err = build_state_publish(&secret_state);
+    assert!(matches!(
+        secret_err,
+        Err(CtlError::Remote(ref obj)) if obj.code == ErrorCode::SecretRejected
+    ));
+
+    // Oversized payload (> 4_096 B) must fail closed.
+    let oversized_state = ControlLiveState {
+        live_state: Some("idle".to_owned()),
+        active_profile: Some("x".repeat(5_000)),
+        ..ControlLiveState::default()
+    };
+    assert!(build_state_publish(&oversized_state).is_err());
+
     Ok(())
 }
