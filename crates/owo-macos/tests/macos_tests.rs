@@ -2679,3 +2679,209 @@ fn coding_agent_detection_argv_and_window_title() {
     assert_eq!(match_coding_agent_in_window_title("example — zsh"), None);
     assert_eq!(match_coding_agent_in_window_title("zsh — owo-speak"), None);
 }
+
+#[test]
+fn issue_267_post_event_gate_modifier_flags_changed_and_same_app_hash_churn() -> MacOsResult<()> {
+    use owo_macos::{
+        AccessibilityStatus, KVK_ANSI_Z, KVK_RETURN, KVK_SHIFT_LEFT, MacOsError,
+        build_backspace_event_sequence, build_cmd_z_event_sequence,
+        build_shift_return_event_sequence, cg_event_flags_for_step, is_modifier_keycode,
+        verify_focus_same_app, verify_post_event_access,
+    };
+
+    assert!(verify_post_event_access(AccessibilityStatus::Trusted, true).is_ok());
+    assert!(matches!(
+        verify_post_event_access(AccessibilityStatus::Trusted, false),
+        Err(MacOsError::Accessibility {
+            status: AccessibilityStatus::TapUnavailable
+        })
+    ));
+    assert!(matches!(
+        verify_post_event_access(AccessibilityStatus::NotTrusted, true),
+        Err(MacOsError::Accessibility {
+            status: AccessibilityStatus::NotTrusted
+        })
+    ));
+    assert!(matches!(
+        verify_post_event_access(AccessibilityStatus::NotTrusted, false),
+        Err(MacOsError::Accessibility {
+            status: AccessibilityStatus::NotTrusted
+        })
+    ));
+    assert!(matches!(
+        verify_post_event_access(AccessibilityStatus::TapUnavailable, true),
+        Err(MacOsError::Accessibility {
+            status: AccessibilityStatus::TapUnavailable
+        })
+    ));
+
+    assert!(is_modifier_keycode(KVK_COMMAND_LEFT));
+    assert!(is_modifier_keycode(KVK_SHIFT_LEFT));
+    assert!(!is_modifier_keycode(KVK_ANSI_V));
+    assert!(!is_modifier_keycode(KVK_ANSI_Z));
+    assert!(!is_modifier_keycode(KVK_RETURN));
+
+    let cmd_v = build_cmd_v_event_sequence(KVK_ANSI_V);
+    assert!(is_modifier_keycode(cmd_v[0].keycode));
+    assert!(!is_modifier_keycode(cmd_v[1].keycode));
+    assert!(!is_modifier_keycode(cmd_v[2].keycode));
+    assert!(is_modifier_keycode(cmd_v[3].keycode));
+    let expected_cmd_flags = ModifierFlags::COMMAND.bits() | 0x0000_0008;
+    assert_eq!(cg_event_flags_for_step(cmd_v[0]), expected_cmd_flags);
+    assert_eq!(cg_event_flags_for_step(cmd_v[1]), expected_cmd_flags);
+    assert_eq!(cg_event_flags_for_step(cmd_v[2]), expected_cmd_flags);
+    assert_eq!(cg_event_flags_for_step(cmd_v[3]), 0);
+
+    let cmd_z = build_cmd_z_event_sequence(KVK_ANSI_Z);
+    assert_eq!(cg_event_flags_for_step(cmd_z[0]), expected_cmd_flags);
+    assert_eq!(cg_event_flags_for_step(cmd_z[3]), 0);
+
+    let shift_ret = build_shift_return_event_sequence();
+    let expected_shift_flags = ModifierFlags::SHIFT.bits() | 0x0000_0002;
+    assert!(is_modifier_keycode(shift_ret[0].keycode));
+    assert!(is_modifier_keycode(shift_ret[3].keycode));
+    assert_eq!(cg_event_flags_for_step(shift_ret[0]), expected_shift_flags);
+    assert_eq!(cg_event_flags_for_step(shift_ret[1]), expected_shift_flags);
+    assert_eq!(cg_event_flags_for_step(shift_ret[2]), expected_shift_flags);
+    assert_eq!(cg_event_flags_for_step(shift_ret[3]), 0);
+
+    let backspaces = build_backspace_event_sequence(1);
+    assert_eq!(cg_event_flags_for_step(backspaces[0]), 0);
+    assert_eq!(cg_event_flags_for_step(backspaces[1]), 0);
+
+    let start_focus = FocusSnapshot {
+        bundle_id: "com.microsoft.VSCode".to_owned(),
+        pid: 4242,
+        focused_element_hash: Some(0x1111),
+        focused_window_hash: Some(0x2222),
+    };
+    let churned_focus = FocusSnapshot {
+        bundle_id: "com.microsoft.vscode".to_owned(),
+        pid: 4242,
+        focused_element_hash: Some(0x9999),
+        focused_window_hash: Some(0x8888),
+    };
+    assert!(verify_focus_unchanged(&start_focus, &churned_focus).is_err());
+    assert!(verify_focus_same_app(&start_focus, &churned_focus).is_ok());
+
+    let invalid_pid_focus = FocusSnapshot {
+        pid: 0,
+        ..start_focus.clone()
+    };
+    assert!(verify_focus_same_app(&invalid_pid_focus, &invalid_pid_focus).is_err());
+
+    let empty_bundle_focus = FocusSnapshot {
+        bundle_id: "   ".to_owned(),
+        ..start_focus.clone()
+    };
+    assert!(verify_focus_same_app(&empty_bundle_focus, &empty_bundle_focus).is_err());
+
+    let mut churn_injector = TextInjector::new(
+        MockPasteboard::with_rich_items(),
+        MockKeyEvents {
+            v_keycode: KVK_ANSI_V,
+            ..MockKeyEvents::default()
+        },
+        MockDirectAx {
+            outcome: DirectAxOutcome::FallbackRequired,
+            calls: Vec::new(),
+        },
+        MockFocusProbe {
+            live: LiveFocusState {
+                security: SecuritySignals {
+                    secure_event_input_enabled: false,
+                    focused_subrole: None,
+                    bundle_id: churned_focus.bundle_id.clone(),
+                },
+                focus: churned_focus.clone(),
+            },
+        },
+        RecordingSleeper::default(),
+        InjectionConfig::default(),
+    )?;
+    assert!(matches!(
+        churn_injector.inject("hello world", &start_focus)?,
+        InjectionResult::FocusChanged(_)
+    ));
+    assert_eq!(
+        churn_injector.inject_same_app_retry("hello world", &start_focus)?,
+        InjectionResult::PastedAndRestored
+    );
+    assert_eq!(
+        churn_injector.key_events().posted_cmd_v_keycodes,
+        vec![KVK_ANSI_V]
+    );
+    assert!(matches!(
+        churn_injector.undo_last_injection_same_app_retry(false, 11, &start_focus)?,
+        InjectionResult::PastedWithoutRestore { .. }
+    ));
+    assert_eq!(
+        churn_injector.key_events().posted_cmd_z_keycodes,
+        vec![KVK_ANSI_Z]
+    );
+
+    let mut cross_app_injector = TextInjector::new(
+        MockPasteboard::with_rich_items(),
+        MockKeyEvents {
+            v_keycode: KVK_ANSI_V,
+            ..MockKeyEvents::default()
+        },
+        MockDirectAx {
+            outcome: DirectAxOutcome::FallbackRequired,
+            calls: Vec::new(),
+        },
+        MockFocusProbe {
+            live: LiveFocusState {
+                security: SecuritySignals {
+                    secure_event_input_enabled: false,
+                    focused_subrole: None,
+                    bundle_id: "com.apple.Safari".to_owned(),
+                },
+                focus: FocusSnapshot {
+                    bundle_id: "com.apple.Safari".to_owned(),
+                    pid: 9999,
+                    focused_element_hash: Some(0x1111),
+                    focused_window_hash: Some(0x2222),
+                },
+            },
+        },
+        RecordingSleeper::default(),
+        InjectionConfig::default(),
+    )?;
+    assert!(matches!(
+        cross_app_injector.inject_same_app_retry("hello world", &start_focus)?,
+        InjectionResult::FocusChanged(_)
+    ));
+    assert_eq!(cross_app_injector.pasteboard().write_count, 0);
+
+    let mut secure_retry_injector = TextInjector::new(
+        MockPasteboard::with_rich_items(),
+        MockKeyEvents {
+            v_keycode: KVK_ANSI_V,
+            ..MockKeyEvents::default()
+        },
+        MockDirectAx {
+            outcome: DirectAxOutcome::FallbackRequired,
+            calls: Vec::new(),
+        },
+        MockFocusProbe {
+            live: LiveFocusState {
+                security: SecuritySignals {
+                    secure_event_input_enabled: false,
+                    focused_subrole: Some("AXSecureTextField".to_owned()),
+                    bundle_id: churned_focus.bundle_id.clone(),
+                },
+                focus: churned_focus.clone(),
+            },
+        },
+        RecordingSleeper::default(),
+        InjectionConfig::default(),
+    )?;
+    assert_eq!(
+        secure_retry_injector.inject_same_app_retry("secret", &start_focus)?,
+        InjectionResult::Aborted(ContextAbort::SecureTextField)
+    );
+    assert_eq!(secure_retry_injector.pasteboard().write_count, 0);
+
+    Ok(())
+}

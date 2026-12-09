@@ -67,12 +67,12 @@ pub use live_app::{
     DesktopCommand, FocusMismatchRecovery, LastInjection, LiveAsrFlavor, LiveAsrProbe,
     LiveDesktopCoordinator, POST_RELEASE_SILENCE_STOP_MS, POST_RELEASE_TAIL_GRACE_MS,
     RuntimeBackendStatus, SharedAsrBackend, VocabMtimeStamp, WHOLE_UTTERANCE_WORD_LIMIT,
-    WorkerEvent, approved_model_root_for, build_hotword_hints, build_hotword_hints_with_repo,
-    build_progressive_config, capture_post_release_tail, clamp_preroll_ms, classify_focus_mismatch,
-    discover_coreml_parakeet_config, discover_models_dir, drain_dsp_frames_into_asr,
-    inject_preroll_snapshot_into_asr, open_live_asr_backend_for_model, probe_live_asr_backend,
-    resolve_no_selection_command_target, run_live_desktop_app, should_register_flag_hotkey,
-    should_use_progressive_tail_finalize,
+    WorkerEvent, accessibility_fallback_message, approved_model_root_for, build_hotword_hints,
+    build_hotword_hints_with_repo, build_progressive_config, capture_post_release_tail,
+    clamp_preroll_ms, classify_focus_mismatch, discover_coreml_parakeet_config,
+    discover_models_dir, drain_dsp_frames_into_asr, inject_preroll_snapshot_into_asr,
+    open_live_asr_backend_for_model, probe_live_asr_backend, resolve_no_selection_command_target,
+    run_live_desktop_app, should_register_flag_hotkey, should_use_progressive_tail_finalize,
 };
 pub use mcp::{
     MAX_LEASE_TTL_SECS, MAX_TRANSCRIPT_WINDOW_BYTES, MCP_TOOL_NAMES, MIN_LEASE_TTL_SECS,

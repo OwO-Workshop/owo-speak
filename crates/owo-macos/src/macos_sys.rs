@@ -25,7 +25,7 @@ use objc2_core_foundation::{
     CFBoolean, CFData, CFNumber, CFRange, CFRetained, CFString, CFType, CFURL,
 };
 use objc2_core_graphics::{
-    CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType,
 };
 use objc2_foundation::{NSArray, NSData, NSObjectProtocol, NSString};
 use owo_core::{MAX_CONTEXT_CHARS, SensitiveBytes, SensitiveText};
@@ -33,8 +33,8 @@ use zeroize::Zeroizing;
 
 use crate::context::{AxQueryError, FrontmostApp, RawAxSnapshot, SystemContextBackend};
 use crate::edit_watch::{AxEditProbeBackend, AxEditProbeSnapshot};
-use crate::error::{AccessibilityStatus, MacOsError, MacOsResult};
-use crate::event_tap::accessibility_status;
+use crate::error::{MacOsError, MacOsResult};
+use crate::event_tap::{accessibility_status, post_event_access_granted};
 use crate::injection::{
     DirectAxBackend, DirectAxOutcome, FocusProbeBackend, KeyEventBackend, LiveFocusState,
     NSPB_TYPE_AUTO_GENERATED, NSPB_TYPE_CONCEALED, NSPB_TYPE_STRING, NSPB_TYPE_TRANSIENT,
@@ -46,8 +46,9 @@ use crate::security::{
     DEFAULT_SURROUNDING_AFTER_CHARS, DEFAULT_SURROUNDING_BEFORE_CHARS, FocusSnapshot, KVK_ANSI_V,
     KVK_ANSI_Z, SecuritySignals, SyntheticKeyEvent, build_backspace_event_sequence,
     build_cmd_v_event_sequence, build_cmd_z_event_sequence, build_shift_return_event_sequence,
-    clamp_surrounding_range, is_direct_ax_allowlisted_bundle, is_remote_handoff_pasteboard_item,
-    resolve_char_keycode_with,
+    cg_event_flags_for_step, clamp_surrounding_range, is_direct_ax_allowlisted_bundle,
+    is_modifier_keycode, is_remote_handoff_pasteboard_item, resolve_char_keycode_with,
+    verify_post_event_access,
 };
 use crate::status::MicrophoneTccStatus;
 
@@ -1178,10 +1179,7 @@ fn post_synthetic_key_sequence(
     settle_delay: Duration,
     inter_event_pace: Duration,
 ) -> MacOsResult<()> {
-    let ax_status = accessibility_status();
-    if ax_status != AccessibilityStatus::Trusted {
-        return Err(MacOsError::Accessibility { status: ax_status });
-    }
+    verify_post_event_access(accessibility_status(), post_event_access_granted())?;
     if !settle_delay.is_zero() {
         std::thread::sleep(settle_delay);
     }
@@ -1201,7 +1199,10 @@ fn post_synthetic_key_sequence(
                     step.keycode
                 ),
             })?;
-        CGEvent::set_flags(Some(&event), CGEventFlags(step.flags.bits()));
+        if is_modifier_keycode(step.keycode) {
+            CGEvent::set_type(Some(&event), CGEventType::FlagsChanged);
+        }
+        CGEvent::set_flags(Some(&event), CGEventFlags(cg_event_flags_for_step(*step)));
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
         if !inter_event_pace.is_zero() && idx + 1 < sequence.len() {
             std::thread::sleep(inter_event_pace);
@@ -1247,10 +1248,7 @@ impl KeyEventBackend for RealKeyEventBackend {
         chunks: &[Vec<u16>],
         pace_delay: Duration,
     ) -> MacOsResult<()> {
-        let ax_status = accessibility_status();
-        if ax_status != AccessibilityStatus::Trusted {
-            return Err(MacOsError::Accessibility { status: ax_status });
-        }
+        verify_post_event_access(accessibility_status(), post_event_access_granted())?;
         let source = CGEventSource::new(CGEventSourceStateID::Private).ok_or_else(|| {
             MacOsError::PlatformApi {
                 api: "CGEventSourceCreate",

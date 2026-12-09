@@ -712,6 +712,14 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
         }),
         FocusMismatchRecovery::CopyToClipboard
     );
+    assert!(
+        owo_app::accessibility_fallback_message(AccessibilityStatus::TapUnavailable)
+            .contains("re-toggle Accessibility")
+    );
+    assert!(
+        owo_app::accessibility_fallback_message(AccessibilityStatus::NotTrusted)
+            .contains("enable Accessibility")
+    );
 
     let cmd_o_cfg = UiHostConfig {
         hotkey: HotkeyConfig {

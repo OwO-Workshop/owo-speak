@@ -14,7 +14,7 @@ use crate::security::{
     FocusSnapshot, HARD_MAX_UNICODE_CHUNK_UTF16_UNITS, KVK_ANSI_Z, MAX_UNICODE_CHUNK_UTF16_UNITS,
     SecuritySignals, chunk_utf16_surrogate_safe, evaluate_security_gate,
     is_direct_ax_allowlisted_bundle, is_terminal_bundle, sanitize_for_target,
-    sanitize_for_terminal_multiline, verify_focus_unchanged,
+    sanitize_for_terminal_multiline, verify_focus_same_app, verify_focus_unchanged,
 };
 
 /// Canonical UTI for UTF-8 plain text (`NSPasteboardTypeString`).
@@ -408,6 +408,26 @@ where
         raw_text: &str,
         start_focus: &FocusSnapshot,
     ) -> MacOsResult<InjectionResult> {
+        self.inject_with_focus_policy(raw_text, start_focus, false)
+    }
+
+    /// Retries injection into the same frontmost application (`bundle_id` + `pid`) when dynamic
+    /// `AXFocusedUIElement` / `AXFocusedWindow` hashes churn across consecutive probes. Still runs
+    /// the mandatory 3-check fail-closed security gate and rejects any app or PID switch.
+    pub fn inject_same_app_retry(
+        &mut self,
+        raw_text: &str,
+        start_focus: &FocusSnapshot,
+    ) -> MacOsResult<InjectionResult> {
+        self.inject_with_focus_policy(raw_text, start_focus, true)
+    }
+
+    fn inject_with_focus_policy(
+        &mut self,
+        raw_text: &str,
+        start_focus: &FocusSnapshot,
+        same_app_only: bool,
+    ) -> MacOsResult<InjectionResult> {
         // 1. Live security abort gate + TOCTOU focus check BEFORE any write or pasteboard access.
         let live = self.focus_probe.probe_security_and_focus()?;
         if let Err(abort) =
@@ -415,7 +435,12 @@ where
         {
             return Ok(InjectionResult::Aborted(abort));
         }
-        if let Err(mismatch) = verify_focus_unchanged(start_focus, &live.focus) {
+        let focus_check = if same_app_only {
+            verify_focus_same_app(start_focus, &live.focus)
+        } else {
+            verify_focus_unchanged(start_focus, &live.focus)
+        };
+        if let Err(mismatch) = focus_check {
             return Ok(InjectionResult::FocusChanged(mismatch));
         }
 
@@ -539,13 +564,39 @@ where
         injected_char_count: usize,
         start_focus: &FocusSnapshot,
     ) -> MacOsResult<InjectionResult> {
+        self.undo_with_focus_policy(is_terminal, injected_char_count, start_focus, false)
+    }
+
+    /// Undoes the most recent dictation injection during a same-app retry when AX element/window
+    /// hashes churn, while still enforcing the 3-check security gate and bundle/PID verification.
+    pub fn undo_last_injection_same_app_retry(
+        &mut self,
+        is_terminal: bool,
+        injected_char_count: usize,
+        start_focus: &FocusSnapshot,
+    ) -> MacOsResult<InjectionResult> {
+        self.undo_with_focus_policy(is_terminal, injected_char_count, start_focus, true)
+    }
+
+    fn undo_with_focus_policy(
+        &mut self,
+        is_terminal: bool,
+        injected_char_count: usize,
+        start_focus: &FocusSnapshot,
+        same_app_only: bool,
+    ) -> MacOsResult<InjectionResult> {
         let live = self.focus_probe.probe_security_and_focus()?;
         if let Err(abort) =
             evaluate_security_gate(&live.security, &self.config.extra_denied_bundles)
         {
             return Ok(InjectionResult::Aborted(abort));
         }
-        if let Err(mismatch) = verify_focus_unchanged(start_focus, &live.focus) {
+        let focus_check = if same_app_only {
+            verify_focus_same_app(start_focus, &live.focus)
+        } else {
+            verify_focus_unchanged(start_focus, &live.focus)
+        };
+        if let Err(mismatch) = focus_check {
             return Ok(InjectionResult::FocusChanged(mismatch));
         }
 
