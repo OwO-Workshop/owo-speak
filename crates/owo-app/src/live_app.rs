@@ -84,12 +84,12 @@ use owo_store::{
     FEEDBACK_AUDIO_SAMPLE_RATE_HZ, FEEDBACK_SCHEMA_VERSION, FeedbackSecurityContext, FeedbackStore,
     FeedbackTrace, InjectionOutcomeKind, LiveSessionMode, MAX_CONTROL_REQUEST_BYTES,
     MAX_FEEDBACK_AUDIO_SAMPLES, MAX_LIVE_ENTRY_TEXT_BYTES, MeetingActionResponse,
-    PermissionOpenSettingsResponse, PermissionRequestAction, PermissionRequestResponse,
-    PermissionsStatusResponse, PostPasteEditRecord, PostPasteOutcomeKind, ProgressiveClauseTrace,
-    SNIPPETS_ENCRYPTED_FILENAME, SaveTraceOutcome, ServicePermissionKind, ServiceRpcRequest,
-    ServiceRpcResponse, ServiceSettingsPane, StageLatenciesMs, ThemeSetResponse,
-    TranscriptCopyResponse, TranscriptFlagResponse, TranscriptStore, UpdateDrainRpcResponse,
-    load_dictionary, truncate_live_text,
+    OwodStatusResponse, PermissionOpenSettingsResponse, PermissionRequestAction,
+    PermissionRequestResponse, PermissionsStatusResponse, PostPasteEditRecord,
+    PostPasteOutcomeKind, ProgressiveClauseTrace, SNIPPETS_ENCRYPTED_FILENAME, SaveTraceOutcome,
+    ServicePermissionKind, ServiceRpcRequest, ServiceRpcResponse, ServiceSettingsPane,
+    StageLatenciesMs, ThemeSetResponse, TranscriptCopyResponse, TranscriptFlagResponse,
+    TranscriptStore, UpdateDrainRpcResponse, load_dictionary, truncate_live_text,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -341,6 +341,9 @@ pub enum DesktopCommand {
     },
     /// Terminate `OwO Speak.app` cleanly after flushing active sessions for a centralized update.
     DrainAndExit,
+    /// Record whether the sibling helper is currently connected to `owod.sock` so standalone
+    /// 500 ms `mtime` polling suspends while `owod` pushes `theme.set` and `config.speak.changed`.
+    SetOwodConnected(bool),
 }
 
 /// Asynchronous events posted from the background pipeline worker back to the main-thread coordinator.
@@ -471,6 +474,8 @@ pub struct LiveDesktopCoordinator {
     daemon_status: DaemonStatus,
     /// Backends the XPC last reported, shown in the status line.
     backends: RuntimeBackendStatus,
+    /// `true` once the background worker has emitted `WorkerEvent::BackendsUpdated`.
+    backends_initialized: bool,
     /// Classified profile label of the frontmost app at the last dictation start.
     active_profile: Option<String>,
     /// Git repository basename observed at the last dictation start (never a full path).
@@ -531,6 +536,7 @@ impl LiveDesktopCoordinator {
             hud_sm,
             daemon_status,
             backends,
+            backends_initialized: false,
             active_profile: None,
             active_repo: None,
             feed: TranscriptFeedModel::with_trigger(status_line, config.hotkey.trigger),
@@ -562,18 +568,29 @@ impl LiveDesktopCoordinator {
             "meeting"
         } else {
             match self.daemon_status.dictation {
-                DictationDisplayState::Idle => "idle",
+                DictationDisplayState::Idle => match self.hud_sm.state() {
+                    HudState::Committed => "committed",
+                    HudState::Sleeping => "sleeping",
+                    _ => "idle",
+                },
                 DictationDisplayState::Listening => "listening",
                 DictationDisplayState::Transcribing => "transcribing",
                 DictationDisplayState::CommandMode => "command_mode",
             }
         };
+        let permission_alert = self.daemon_status.permissions.microphone
+            == MicrophoneTccStatus::Denied
+            || self.daemon_status.permissions.accessibility != AccessibilityStatus::Trusted;
+        let runtime_error = self.hud_sm.state() == HudState::Error;
         ControlLiveState {
             live_state: Some(live_state.to_owned()),
             active_profile: self.active_profile.clone(),
             asr_flavor: Some(self.backends.asr_flavor.label().to_owned()),
             cleanup_backend: Some(self.backends.cleanup_backend.clone()),
             active_repo: self.active_repo.clone(),
+            model_loaded: Some(self.backends_initialized),
+            permission_alert: Some(permission_alert),
+            runtime_error: Some(runtime_error),
         }
     }
 
@@ -1109,6 +1126,7 @@ impl LiveDesktopCoordinator {
         match event {
             WorkerEvent::BackendsUpdated { status } => {
                 self.backends = status;
+                self.backends_initialized = true;
                 self.refresh_feed_status();
                 out.push(DesktopCommand::SyncUi);
             }
@@ -5307,6 +5325,12 @@ fn handle_service_rpc_request(
                 cmds,
             )
         }
+        ServiceRpcRequest::OwodStatus { connected } => (
+            rpc_ok(ServiceRpcResponse::OwodStatus(OwodStatusResponse {
+                connected,
+            })),
+            vec![DesktopCommand::SetOwodConnected(connected)],
+        ),
     }
 }
 
@@ -5425,15 +5449,27 @@ impl ControlSocketHelper {
         }
     }
 
-    /// Drains any pending Service RPC requests received from `owo-speak control-socket serve`.
-    fn drain_rpc_requests(&mut self) -> Vec<ControlPipeRpcRequest> {
+    /// Drains any pending Service RPC requests received from `owo-speak control-socket serve`,
+    /// returning `(requests, pipe_disconnected)`.
+    fn drain_rpc_requests(&mut self) -> (Vec<ControlPipeRpcRequest>, bool) {
         let mut out = Vec::new();
+        let mut disconnected = false;
         if let Some(rx) = self.rpc_rx.as_ref() {
-            while let Ok(req) = rx.try_recv() {
-                out.push(req);
+            loop {
+                match rx.try_recv() {
+                    Ok(req) => out.push(req),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
         }
-        out
+        if disconnected {
+            self.rpc_rx = None;
+        }
+        (out, disconnected)
     }
 
     /// Sends a Service RPC response back to `owo-speak control-socket serve` over stdin.
@@ -5623,6 +5659,11 @@ struct LiveLoopState {
     theme_watcher: Option<ThemeWatcher>,
     /// Monotonic ns of the last theme poll.
     last_theme_poll_ns: u64,
+    /// `true` while `owo-speak control-socket serve` is connected to `owod.sock` (suspends
+    /// standalone 500 ms `mtime` polling; disconnecting restores fallback immediately).
+    owod_connected: bool,
+    /// `true` when an inbound `config.speak.changed` reload was deferred during an active session.
+    pending_speak_config_reload: bool,
     /// `speak.toml` modification time at the last trigger check.
     speak_config_mtime: Option<SystemTime>,
     /// Sibling `speak.local.toml` modification time at the last trigger check.
@@ -5778,7 +5819,8 @@ define_class!(
             while let Ok(hud_action) = state.hud_rx.try_recv() {
                 commands.extend(state.coordinator.on_hud_action(hud_action, now_ns));
             }
-            for rpc_req in state.control_socket_helper.drain_rpc_requests() {
+            let (rpc_requests, pipe_disconnected) = state.control_socket_helper.drain_rpc_requests();
+            for rpc_req in rpc_requests {
                 let (response, rpc_cmds) = handle_service_rpc_request(
                     &mut state.coordinator,
                     rpc_req.request,
@@ -5786,9 +5828,11 @@ define_class!(
                     &RealPermissionBackend,
                 );
                 commands.extend(rpc_cmds);
-                state
-                    .control_socket_helper
-                    .send_rpc_response(rpc_req.id, response);
+                if rpc_req.id != 0 {
+                    state
+                        .control_socket_helper
+                        .send_rpc_response(rpc_req.id, response);
+                }
             }
             while let Some(worker_ev) = state.worker.try_recv_event() {
                 match &worker_ev {
@@ -6122,18 +6166,43 @@ define_class!(
                         } else if file == "speak.toml" {
                             state.speak_config_mtime = None;
                             state.local_config_mtime = None;
-                            if reload_trigger_if_config_changed(state, mtm) {
-                                need_sync = true;
+                            if state.coordinator.is_session_active() {
+                                state.pending_speak_config_reload = true;
+                            } else {
+                                state.pending_speak_config_reload = false;
+                                if reload_trigger_if_config_changed(state, mtm) {
+                                    need_sync = true;
+                                }
                             }
                         }
                     }
                     DesktopCommand::DrainAndExit => {
                         drain_and_exit = true;
                     }
+                    DesktopCommand::SetOwodConnected(connected) => {
+                        if state.owod_connected && !connected {
+                            // Force an immediate standalone catch-up poll on disconnect.
+                            state.last_theme_poll_ns = 0;
+                        }
+                        state.owod_connected = connected;
+                    }
                 }
             }
 
-            if now_ns.saturating_sub(state.last_theme_poll_ns) >= THEME_POLL_INTERVAL_NS {
+            if pipe_disconnected {
+                state.owod_connected = false;
+                state.last_theme_poll_ns = 0;
+            }
+
+            if state.pending_speak_config_reload && !state.coordinator.is_session_active() {
+                state.pending_speak_config_reload = false;
+                if reload_trigger_if_config_changed(state, mtm) {
+                    need_sync = true;
+                }
+            }
+
+            if should_poll_standalone_config(state.owod_connected, now_ns, state.last_theme_poll_ns)
+            {
                 state.last_theme_poll_ns = now_ns;
                 if let Some(watcher) = state.theme_watcher.as_mut()
                     && let Some(updated_theme) = watcher.poll_reload().cloned()
@@ -6295,6 +6364,8 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
             waveform,
             theme_watcher,
             last_theme_poll_ns,
+            owod_connected: false,
+            pending_speak_config_reload: false,
             speak_config_mtime,
             local_config_mtime,
             last_health_check_ns: last_theme_poll_ns,
@@ -6442,6 +6513,19 @@ fn arm_cmd_o_fallback(state: &mut LiveLoopState, mtm: MainThreadMarker) -> bool 
         eprintln!("owo-ui: switching to the Cmd+O fallback failed: {err}");
     }
     true
+}
+
+/// Returns `true` when standalone `owo.toml` + `speak.toml` 500 ms `mtime` polling should run.
+///
+/// Suspended while `owod.sock` is connected (push updates arrive via `theme.set` and
+/// `config.speak.changed`); restored immediately when `owod` is absent or disconnected.
+#[must_use]
+const fn should_poll_standalone_config(
+    owod_connected: bool,
+    now_ns: u64,
+    last_poll_ns: u64,
+) -> bool {
+    !owod_connected && now_ns.saturating_sub(last_poll_ns) >= THEME_POLL_INTERVAL_NS
 }
 
 /// Modification time of `path`, or `None` when unreadable.
@@ -8175,6 +8259,84 @@ mod tests {
             Some(fake_helper)
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_config_polling_suspends_when_owod_connected_and_resumes_on_disconnect() {
+        let last = 1_000_000_000_u64;
+        let after_interval = last + THEME_POLL_INTERVAL_NS;
+        // Disconnected: polls once interval elapses (and immediately when last == 0).
+        assert!(!should_poll_standalone_config(false, last + 100, last));
+        assert!(should_poll_standalone_config(false, after_interval, last));
+        assert!(should_poll_standalone_config(false, after_interval, 0));
+
+        // Connected: suspended even well past the 500 ms poll interval.
+        assert!(!should_poll_standalone_config(true, after_interval, last));
+        assert!(!should_poll_standalone_config(
+            true,
+            last + THEME_POLL_INTERVAL_NS * 10,
+            0
+        ));
+    }
+
+    #[test]
+    fn owod_status_rpc_and_control_live_state_metadata_flags() -> AppResult<()> {
+        let mut coord = LiveDesktopCoordinator::new(
+            &UiHostConfig::default(),
+            false,
+            AccessibilityStatus::NotTrusted,
+        )?;
+        let initial = coord.control_live_state();
+        assert_eq!(initial.live_state.as_deref(), Some("idle"));
+        assert_eq!(initial.model_loaded, Some(false));
+        assert_eq!(initial.permission_alert, Some(true));
+        assert_eq!(initial.runtime_error, Some(false));
+
+        let _ = coord.on_worker_event(
+            WorkerEvent::BackendsUpdated {
+                status: RuntimeBackendStatus {
+                    asr_flavor: LiveAsrFlavor::CoreMlParakeetAne,
+                    cleanup_backend: "qwen3-metal".to_owned(),
+                    ..RuntimeBackendStatus::default()
+                },
+            },
+            10_000,
+        );
+        let _ = coord.set_tap_status(true, AccessibilityStatus::Trusted);
+        let ready = coord.control_live_state();
+        assert_eq!(ready.model_loaded, Some(true));
+        assert_eq!(ready.permission_alert, Some(false));
+
+        let (resp_on, cmds_on) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::OwodStatus { connected: true },
+            20_000,
+            &RealPermissionBackend,
+        );
+        assert!(matches!(
+            resp_on,
+            ControlResponse::Ok {
+                data: ServiceRpcResponse::OwodStatus(OwodStatusResponse { connected: true }),
+                ..
+            }
+        ));
+        assert_eq!(cmds_on, vec![DesktopCommand::SetOwodConnected(true)]);
+
+        let (resp_off, cmds_off) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::OwodStatus { connected: false },
+            30_000,
+            &RealPermissionBackend,
+        );
+        assert!(matches!(
+            resp_off,
+            ControlResponse::Ok {
+                data: ServiceRpcResponse::OwodStatus(OwodStatusResponse { connected: false }),
+                ..
+            }
+        ));
+        assert_eq!(cmds_off, vec![DesktopCommand::SetOwodConnected(false)]);
         Ok(())
     }
 }
