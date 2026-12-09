@@ -224,7 +224,7 @@ pub enum CliCommand {
         record_id: Option<String>,
         /// Skip saving to encrypted `owo-store`.
         no_save: bool,
-        /// Run in background daemon mode (honors `speak.toml` opt-in `control.sock`).
+        /// Run in background daemon mode (honors `speak.toml` `[meetings] control_socket_enabled`, default-ON per ADR-0003).
         daemon: bool,
     },
     /// Start dual-channel Meeting Mode (`Me` + `Others`).
@@ -327,7 +327,7 @@ pub enum CliCommand {
         /// Optional subcommand name passed by the user.
         subcommand: Option<String>,
     },
-    /// Serves the opt-in read-only `control.sock` (`0600`, `getpeereid()` auth) until stdin EOF.
+    /// Serves the default-ON (opt-out) `control.sock` local query & Service RPC socket (`0600`, `getpeereid()` auth) until stdin EOF.
     ControlSocketServe,
     /// Renders a zero-network, single-file offline HTML WebView bundle for `owo ui speak` / `OwO Mux`.
     UiExport {

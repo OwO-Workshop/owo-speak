@@ -1,10 +1,10 @@
 //! Encrypted local Transcript Store, validated personal dictionary/snippets loaders,
-//! and opt-in `getpeereid()` + `LOCAL_PEERTOKEN`-authenticated read-only `control.sock` server for OwO Speak.
+//! and default-ON (opt-out) `getpeereid()` + `LOCAL_PEERTOKEN`-authenticated local query & Service RPC `control.sock` server for OwO Speak.
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
 
-/// Opt-in, `getpeereid()` + `LOCAL_PEERTOKEN`-authenticated read-only Unix domain control socket for OwO Mux.
+/// Default-ON (opt-out), `getpeereid()` + `LOCAL_PEERTOKEN`-authenticated Unix domain control socket for local queries and Service RPC.
 pub mod control_socket;
 /// Typed domain and security errors for `owo-store`.
 pub mod error;

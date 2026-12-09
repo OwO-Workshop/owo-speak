@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Encrypted local Transcript Store, validated vocabulary/snippets loaders, and opt-in read-only control.sock for OwO Speak."
+description = "Encrypted local Transcript Store, validated vocabulary/snippets loaders, and default-ON local control.sock (queries and Service RPC) for OwO Speak."
 
 [lints]
 workspace = true

@@ -61,7 +61,7 @@ impl fmt::Display for SensitiveText {
 ///
 /// Wraps `Vec<u8>` directly inside `SecretBox<Vec<u8>>` so ownership transfers without
 /// `shrink_to_fit` / `realloc` (critical for AEAD decrypt outputs whose capacity includes
-/// the stripped 16-byte Poly1305 tag) and wipes the full allocation capacity on drop.
+/// the stripped 16-byte AES-256-GCM tag) and wipes the full allocation capacity on drop.
 pub struct SensitiveBytes {
     inner: SecretBox<Vec<u8>>,
 }

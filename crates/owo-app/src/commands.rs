@@ -99,7 +99,7 @@ pub struct AppPaths {
     pub vocab_dir: PathBuf,
     /// Main non-secret `speak.toml` configuration path (`~/.config/owo/speak.toml`).
     pub config_path: PathBuf,
-    /// Opt-in `control.sock` path (`~/Library/Application Support/owo/speak/control.sock`).
+    /// Local `control.sock` path (`~/Library/Application Support/owo/speak/control.sock`; default-ON per ADR-0003, opt-out via `[meetings] control_socket_enabled = false`).
     pub control_socket_path: PathBuf,
     /// Application support root directory (`~/Library/Application Support/owo/speak`).
     pub app_support_dir: PathBuf,
@@ -968,7 +968,7 @@ pub(crate) fn build_dictation_pipeline_with_config<K: KeyProvider>(
 /// `owo-speak dictate`: runs one dictation turn through an in-process [`CoreEngine`] with
 /// deterministic cleanup and returns the cleaned text.
 ///
-/// `--daemon` only probes the opt-in `control.sock` and reports, transcribing nothing. Otherwise
+/// `--daemon` only probes the `control.sock` configuration (default-ON per ADR-0003, opt-out via `[meetings] control_socket_enabled = false`) and reports, transcribing nothing. Otherwise
 /// the input is a WAV file or fixture ASR text; `env.fixture_asr` is taken if set. The turn is
 /// stored encrypted under `record_id` (default `dict-<unix ms>`) unless `no_save`. Fails on a bad
 /// id, no input, a WAV decode error, or a core engine error.
@@ -2115,7 +2115,7 @@ fn apple_fn_doctor_check(trigger: TriggerKey, conflict: FnConflictStatus) -> Doc
 /// Executes all local `owo-speak doctor` checks, in this order: platform, macOS version (>= 15),
 /// `RLIMIT_CORE == 0`, TCC (Accessibility; Audio Capture is info only, as it has no preflight
 /// API), `AppleFnUsageType`, a read-only Keychain key probe, `0700`/`0600` store and vocab dirs,
-/// the `control.sock` opt-in default, the XPC bundle, one `model_digests` row per pinned model
+/// the `control.sock` default-on/opt-out status, the XPC bundle, one `model_digests` row per pinned model
 /// plus a warning for a legacy models dir, then the active ASR and cleanup backends.
 ///
 /// A backend running on a fallback is a `warn` row naming the reason; a live backend of
