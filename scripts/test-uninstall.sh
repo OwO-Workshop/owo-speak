@@ -307,6 +307,15 @@ if grep -q "security " "$LOG_FILE"; then
   fail "owo-speak purge failure must fail closed without falling back to security CLI"
 fi
 
+CASE_SPEAK_LEGACY="$SANDBOX/case-speak-purge-legacy"
+setup_fixture "$CASE_SPEAK_LEGACY"
+cp "$SPEAK_STUB_TEMPLATE" "$CASE_SPEAK_LEGACY/Applications/OwO Speak.app/Contents/MacOS/owo-speak"
+OWO_TEST_SPEAK_PURGE_RC=2 run_uninstall "$CASE_SPEAK_LEGACY/home" "$CASE_SPEAK_LEGACY/Applications" --purge-data --yes >/dev/null
+log_legacy="$(cat "$LOG_FILE")"
+assert_contains "$log_legacy" "owo-speak internal-keychain-purge --account transcript-master-key-v1 --yes" "legacy owo-speak attempted first"
+assert_contains "$log_legacy" "security delete-generic-password -s dev.constdecimalserrno.owo-speak -a transcript-master-key-v1" "legacy exit 2 falls back to security CLI"
+assert_absent "$CASE_SPEAK_LEGACY/home/Library/Application Support/owo/speak"
+
 echo "==> [10/10] Testing --help exits 0"
 help_out="$(/bin/bash "$SCRIPT" --help)"
 assert_contains "$help_out" "--purge-data" "help text"

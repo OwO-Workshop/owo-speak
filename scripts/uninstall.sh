@@ -220,16 +220,23 @@ remove_path() {
   esac
 }
 
+is_safe_bundle_binary() {
+  local bundle_contents="$1"
+  local macos_dir="${bundle_contents}/MacOS"
+  local bin_path="${macos_dir}/owo-speak"
+  [ ! -L "$bundle_contents" ] && [ ! -L "$macos_dir" ] && [ -f "$bin_path" ] && [ ! -L "$bin_path" ] && [ -x "$bin_path" ]
+}
+
 resolve_owo_speak_bin() {
   local script_parent
   script_parent="$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-  local cand
-  for cand in \
-    "${APPLICATIONS_DIR}/OwO Speak.app/Contents/MacOS/owo-speak" \
-    "${HOME_DIR}/Applications/OwO Speak.app/Contents/MacOS/owo-speak" \
-    "${script_parent}/MacOS/owo-speak"; do
-    if [ -f "$cand" ] && [ ! -L "$cand" ] && [ -x "$cand" ]; then
-      printf '%s' "$cand"
+  local contents_dir
+  for contents_dir in \
+    "${script_parent}" \
+    "${APPLICATIONS_DIR}/OwO Speak.app/Contents" \
+    "${HOME_DIR}/Applications/OwO Speak.app/Contents"; do
+    if is_safe_bundle_binary "$contents_dir"; then
+      printf '%s' "${contents_dir}/MacOS/owo-speak"
       return 0
     fi
   done
@@ -249,11 +256,11 @@ delete_keychain_key() {
     fi
 
     local rc=0
-    "$speak_bin" internal-keychain-purge --account "$account" --yes >/dev/null || rc=$?
+    "$speak_bin" internal-keychain-purge --account "$account" --yes >/dev/null 2>&1 || rc=$?
     if [ "$rc" -eq 0 ]; then
       printf 'Deleted Keychain key via owo-speak SecItemDelete: %s (%s)\n' "$account" "$service"
       return 0
-    else
+    elif [ "$rc" -ne 2 ]; then
       printf 'ERROR: owo-speak internal-keychain-purge failed for %s (%s), exit code %d\n' "$account" "$service" "$rc" >&2
       exit 1
     fi

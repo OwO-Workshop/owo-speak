@@ -48,9 +48,11 @@ if [ -f "Cargo.toml" ]; then
 
   echo "==> Verifying zero networking crates, advisories, licenses, and sources (cargo-deny)"
   if command -v cargo-deny >/dev/null 2>&1; then
-    if [ -f "deny.toml" ]; then
-      cargo deny check advisories bans licenses sources
+    if [ ! -f "deny.toml" ]; then
+      echo "ERROR: root deny.toml is missing" >&2
+      exit 1
     fi
+    cargo deny check advisories bans licenses sources
   elif [ "${CI:-}" = "true" ]; then
     echo "ERROR: cargo-deny is required when CI=true" >&2
     exit 1
@@ -164,9 +166,11 @@ if [ -f "crates/owo-fetch/Cargo.toml" ]; then
 
   echo "==> Verifying scoped cargo-deny policy (owo-fetch)"
   if command -v cargo-deny >/dev/null 2>&1; then
-    if [ -f "crates/owo-fetch/deny.toml" ]; then
-      cargo deny --manifest-path crates/owo-fetch/Cargo.toml --config crates/owo-fetch/deny.toml check advisories bans licenses sources
+    if [ ! -f "crates/owo-fetch/deny.toml" ]; then
+      echo "ERROR: crates/owo-fetch/deny.toml is missing" >&2
+      exit 1
     fi
+    cargo deny --manifest-path crates/owo-fetch/Cargo.toml --config crates/owo-fetch/deny.toml check advisories bans licenses sources
   elif [ "${CI:-}" = "true" ]; then
     echo "ERROR: cargo-deny is required when CI=true" >&2
     exit 1
