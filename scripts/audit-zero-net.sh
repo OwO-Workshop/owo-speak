@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_BUNDLE="${1:-$ROOT_DIR/target/bundle/OwO Speak.app}"
 XPC_BUNDLE="$APP_BUNDLE/Contents/XPCServices/dev.constdecimalserrno.owo-speak.core.xpc"
 UI_BIN="$APP_BUNDLE/Contents/MacOS/owo-ui"
+CLI_BIN="$APP_BUNDLE/Contents/MacOS/owo-speak"
 XPC_BIN="$XPC_BUNDLE/Contents/MacOS/owo-core-xpc"
 
 fail() {
@@ -18,12 +19,15 @@ fi
 if [ ! -x "$UI_BIN" ]; then
   fail "owo-ui binary not found at: $UI_BIN"
 fi
+if [ ! -x "$CLI_BIN" ]; then
+  fail "owo-speak binary not found at: $CLI_BIN"
+fi
 if [ ! -x "$XPC_BIN" ]; then
   fail "owo-core-xpc binary not found at: $XPC_BIN"
 fi
 
 echo "==> [1/6] Verifying single-architecture Apple Silicon (arm64) binaries"
-for bin in "$UI_BIN" "$XPC_BIN"; do
+for bin in "$UI_BIN" "$CLI_BIN" "$XPC_BIN"; do
   archs="$(lipo -archs "$bin")"
   if [ "$archs" != "arm64" ]; then
     fail "Expected single-arch arm64 for $bin, got: $archs"
@@ -71,11 +75,12 @@ audit_entitlements() {
 }
 
 audit_entitlements "$XPC_BUNDLE" "yes" "owo-core.xpc"
+audit_entitlements "$CLI_BIN" "no" "owo-speak"
 audit_entitlements "$APP_BUNDLE" "no" "OwO Speak.app (owo-ui)"
 
 echo "==> [3/6] Verifying otool -L has ZERO dynamic linkage to networking libraries"
 BANNED_LIBS_REGEX='(CFNetwork|Network\.framework|libcurl|libssl|libcrypto|WebKit)'
-for bin in "$UI_BIN" "$XPC_BIN"; do
+for bin in "$UI_BIN" "$CLI_BIN" "$XPC_BIN"; do
   linked="$(otool -L "$bin")"
   if printf '%s\n' "$linked" | grep -E "$BANNED_LIBS_REGEX"; then
     fail "Banned network library linked in $bin"
@@ -100,4 +105,4 @@ else
   echo "    (cargo-deny not installed in PATH; skipped local ban check)"
 fi
 
-echo "==> ZERO-NETWORK AUDIT PASSED for both owo-ui and owo-core.xpc"
+echo "==> ZERO-NETWORK AUDIT PASSED for owo-ui, owo-speak, and owo-core.xpc"

@@ -220,10 +220,51 @@ remove_path() {
   esac
 }
 
-# shortcut: uses security delete-generic-password (Login Keychain); upgrade to an owo-speak SecItemDelete subcommand if keychain-access-groups / Data Protection Keychain is enabled in owo-ui.entitlements.
+is_safe_bundle_binary() {
+  local bundle_contents="$1"
+  local macos_dir="${bundle_contents}/MacOS"
+  local bin_path="${macos_dir}/owo-speak"
+  [ ! -L "$bundle_contents" ] && [ ! -L "$macos_dir" ] && [ -f "$bin_path" ] && [ ! -L "$bin_path" ] && [ -x "$bin_path" ]
+}
+
+resolve_owo_speak_bin() {
+  local script_parent
+  script_parent="$(cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+  local contents_dir
+  for contents_dir in \
+    "${script_parent}" \
+    "${APPLICATIONS_DIR}/OwO Speak.app/Contents" \
+    "${HOME_DIR}/Applications/OwO Speak.app/Contents"; do
+    if is_safe_bundle_binary "$contents_dir"; then
+      printf '%s' "${contents_dir}/MacOS/owo-speak"
+      return 0
+    fi
+  done
+  return 0
+}
+
 delete_keychain_key() {
   local service="$1"
   local account="$2"
+  local speak_bin
+  speak_bin="$(resolve_owo_speak_bin)"
+
+  if [ -n "$speak_bin" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '[dry-run] %s internal-keychain-purge --account %s --yes\n' "$speak_bin" "$account"
+      return 0
+    fi
+
+    local rc=0
+    "$speak_bin" internal-keychain-purge --account "$account" --yes >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      printf 'Deleted Keychain key via owo-speak SecItemDelete: %s (%s)\n' "$account" "$service"
+      return 0
+    elif [ "$rc" -ne 2 ]; then
+      printf 'ERROR: owo-speak internal-keychain-purge failed for %s (%s), exit code %d\n' "$account" "$service" "$rc" >&2
+      exit 1
+    fi
+  fi
 
   if [ "$DRY_RUN" -eq 1 ]; then
     printf '[dry-run] security delete-generic-password -s %s -a %s\n' "$service" "$account"

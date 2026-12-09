@@ -60,7 +60,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::abilities::{DispatchContext, default_approvals_dir, dispatch_speak_command};
-use crate::cli::{CliCommand, EvalBackendChoice, EvalSuiteFilter, ExportFormat};
+use crate::cli::{
+    CliCommand, EvalBackendChoice, EvalSuiteFilter, ExportFormat, KeychainPurgeTarget,
+};
 use crate::error::{AppError, AppResult};
 use crate::mcp::{MAX_TRANSCRIPT_WINDOW_BYTES, load_speak_mcp_policy};
 use crate::owod_client::{CommandInvokeHandler, OwodClientConfig, OwodClientHandle};
@@ -309,6 +311,31 @@ where
         CliCommand::Models { subcommand } => Ok(render_models_guidance(subcommand.as_deref())),
         CliCommand::ControlSocketServe => run_control_socket_serve(env),
         CliCommand::UiExport { out_path, theme } => run_ui_export(env, out_path, theme.as_deref()),
+        CliCommand::InternalKeychainPurge { target, yes } => {
+            run_internal_keychain_purge(env, target, yes)
+        }
+    }
+}
+
+fn run_internal_keychain_purge<K: KeyProvider, C: ClipboardCopier>(
+    env: &AppEnv<K, C>,
+    target: KeychainPurgeTarget,
+    yes: bool,
+) -> AppResult<String> {
+    if !yes {
+        return Err(AppError::CliUsage {
+            message: "refusing to delete Keychain key without `--yes`".to_owned(),
+        });
+    }
+    match target {
+        KeychainPurgeTarget::Transcript => {
+            env.key_provider.delete_key()?;
+            Ok("Deleted transcript vault keychain entry.\n".to_owned())
+        }
+        KeychainPurgeTarget::Feedback => {
+            env.feedback_key_provider.delete_key()?;
+            Ok("Deleted feedback vault keychain entry.\n".to_owned())
+        }
     }
 }
 
@@ -3232,6 +3259,131 @@ mod tests {
         assert!(!reloaded_alias.meetings.control_socket_enabled);
 
         fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn internal_keychain_purge_parses_strictly_and_deletes_only_targeted_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::cli::parse_args;
+        use owo_core::{
+            DEFAULT_FEEDBACK_KEYCHAIN_ACCOUNT, DEFAULT_KEYCHAIN_ACCOUNT, InMemoryKeyProvider,
+        };
+
+        let parsed_tr = parse_args([
+            "internal-keychain-purge",
+            "--account",
+            DEFAULT_KEYCHAIN_ACCOUNT,
+            "--yes",
+        ])?;
+        assert_eq!(
+            parsed_tr,
+            CliCommand::InternalKeychainPurge {
+                target: KeychainPurgeTarget::Transcript,
+                yes: true,
+            }
+        );
+
+        let parsed_fb = parse_args([
+            "internal-keychain-purge",
+            "--account",
+            DEFAULT_FEEDBACK_KEYCHAIN_ACCOUNT,
+            "--yes",
+        ])?;
+        assert_eq!(
+            parsed_fb,
+            CliCommand::InternalKeychainPurge {
+                target: KeychainPurgeTarget::Feedback,
+                yes: true,
+            }
+        );
+
+        assert!(parse_args(["internal-keychain-purge"]).is_err());
+        assert!(
+            parse_args([
+                "internal-keychain-purge",
+                "--account",
+                "arbitrary-other-key",
+                "--yes",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "internal-keychain-purge",
+                "--account",
+                DEFAULT_KEYCHAIN_ACCOUNT,
+                "--bogus",
+            ])
+            .is_err()
+        );
+
+        #[derive(Clone)]
+        struct SharedKey(Arc<InMemoryKeyProvider>);
+        impl KeyProvider for SharedKey {
+            fn get_or_create_key(&self) -> owo_core::OwoResult<owo_core::MasterKey> {
+                self.0.get_or_create_key()
+            }
+            fn load_key(&self) -> owo_core::OwoResult<Option<owo_core::MasterKey>> {
+                self.0.load_key()
+            }
+            fn delete_key(&self) -> owo_core::OwoResult<()> {
+                self.0.delete_key()
+            }
+        }
+
+        struct NoopClipboard;
+        impl ClipboardCopier for NoopClipboard {
+            fn copy_text(&self, _text: &str) -> AppResult<()> {
+                Ok(())
+            }
+        }
+
+        let mut env = AppEnv {
+            paths: AppPaths {
+                store_dir: PathBuf::from("/nonexistent/store"),
+                vocab_dir: PathBuf::from("/nonexistent/vocab"),
+                config_path: PathBuf::from("/nonexistent/speak.toml"),
+                control_socket_path: PathBuf::from("/nonexistent/control.sock"),
+                app_support_dir: PathBuf::from("/nonexistent/speak"),
+                models_dir: PathBuf::from("/nonexistent/models"),
+            },
+            key_provider: SharedKey(Arc::new(InMemoryKeyProvider::new())),
+            feedback_key_provider: SharedKey(Arc::new(InMemoryKeyProvider::new())),
+            clipboard: NoopClipboard,
+            fixture_asr: None,
+        };
+
+        let _ = env.key_provider.get_or_create_key()?;
+        let _ = env.feedback_key_provider.get_or_create_key()?;
+
+        let missing_yes = dispatch_command(
+            CliCommand::InternalKeychainPurge {
+                target: KeychainPurgeTarget::Transcript,
+                yes: false,
+            },
+            &mut env,
+        );
+        assert!(missing_yes.is_err());
+        assert!(env.key_provider.load_key()?.is_some());
+
+        let out_tr = dispatch_command(parsed_tr, &mut env)?;
+        assert!(out_tr.contains("transcript vault"));
+        assert!(env.key_provider.load_key()?.is_none());
+        assert!(env.feedback_key_provider.load_key()?.is_some());
+
+        let out_fb = dispatch_command(parsed_fb, &mut env)?;
+        assert!(out_fb.contains("feedback vault"));
+        assert!(env.feedback_key_provider.load_key()?.is_none());
+
+        let idempotent = dispatch_command(
+            CliCommand::InternalKeychainPurge {
+                target: KeychainPurgeTarget::Transcript,
+                yes: true,
+            },
+            &mut env,
+        )?;
+        assert!(idempotent.contains("transcript vault"));
         Ok(())
     }
 }

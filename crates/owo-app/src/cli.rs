@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use owo_core::DictLearningMode;
+use owo_core::{DEFAULT_FEEDBACK_KEYCHAIN_ACCOUNT, DEFAULT_KEYCHAIN_ACCOUNT, DictLearningMode};
 
 use crate::error::{AppError, AppResult};
 
@@ -207,6 +207,15 @@ pub enum EvalBackendChoice {
     Deterministic,
 }
 
+/// Canonical vault Keychain key target for hidden internal `internal-keychain-purge`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeychainPurgeTarget {
+    /// Primary transcript and vocabulary vault master key (`transcript-master-key-v1`).
+    Transcript,
+    /// Isolated opt-in feedback vault master key (`feedback-master-key-v1`).
+    Feedback,
+}
+
 /// Parsed `owo-speak` CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
@@ -336,6 +345,13 @@ pub enum CliCommand {
         /// Optional OwO Line theme preset override (`owo_brass`, `midnight`, `nord`, etc.).
         theme: Option<String>,
     },
+    /// Hidden internal `SecItemDelete` key-purge command used by `uninstall.sh --purge-data`.
+    InternalKeychainPurge {
+        /// Canonical OwO Speak vault key account to purge from Data Protection + Login Keychain.
+        target: KeychainPurgeTarget,
+        /// Explicit confirmation flag required to invoke `SecItemDelete`.
+        yes: bool,
+    },
 }
 
 /// Usage text printed for `owo-speak --help` (internal app-bundle helper / dev CLI).
@@ -405,6 +421,7 @@ where
             }),
         },
         "ui-export" => parse_ui_export(rest),
+        "internal-keychain-purge" => parse_internal_keychain_purge(rest),
         other => Err(AppError::CliUsage {
             message: format!("unknown command `{other}` (run `owo-speak --help`)"),
         }),
@@ -1287,6 +1304,42 @@ fn parse_ui_export(args: &[String]) -> AppResult<CliCommand> {
         i += 1;
     }
     Ok(CliCommand::UiExport { out_path, theme })
+}
+
+fn parse_internal_keychain_purge(args: &[String]) -> AppResult<CliCommand> {
+    let mut target = None;
+    let mut yes = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--account" => {
+                i += 1;
+                let val = require_value(args, i, "--account")?;
+                target = Some(match val {
+                    DEFAULT_KEYCHAIN_ACCOUNT => KeychainPurgeTarget::Transcript,
+                    DEFAULT_FEEDBACK_KEYCHAIN_ACCOUNT => KeychainPurgeTarget::Feedback,
+                    other => {
+                        return Err(AppError::CliUsage {
+                            message: format!(
+                                "unsupported keychain account `{other}` (expected `{DEFAULT_KEYCHAIN_ACCOUNT}` or `{DEFAULT_FEEDBACK_KEYCHAIN_ACCOUNT}`)"
+                            ),
+                        });
+                    }
+                });
+            }
+            "--yes" => yes = true,
+            other => {
+                return Err(AppError::CliUsage {
+                    message: format!("unknown `internal-keychain-purge` option `{other}`"),
+                });
+            }
+        }
+        i += 1;
+    }
+    let target = target.ok_or_else(|| AppError::CliUsage {
+        message: "usage: owo-speak internal-keychain-purge --account <transcript-master-key-v1|feedback-master-key-v1> --yes".to_owned(),
+    })?;
+    Ok(CliCommand::InternalKeychainPurge { target, yes })
 }
 
 fn require_value<'a>(args: &'a [String], idx: usize, flag: &str) -> AppResult<&'a str> {
