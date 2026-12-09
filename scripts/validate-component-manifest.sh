@@ -214,6 +214,8 @@ def check_ui_bundle_dir(app_bundle: Path, manifest: dict, code_resources_text: s
             return [f"failed to stat ui_surface.bundle_dir component {cur}: {exc}"]
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             return [f"ui_surface.bundle_dir component must be a real non-symlink directory: {cur}"]
+        if stat.S_IMODE(st.st_mode) & 0o002:
+            return [f"ui_surface.bundle_dir component must not be world-writable: {cur}"]
 
     ui_dir = cur
     contents_dir = app_bundle / "Contents"
@@ -225,6 +227,9 @@ def check_ui_bundle_dir(app_bundle: Path, manifest: dict, code_resources_text: s
             st = os.lstat(entry_path)
             if stat.S_ISLNK(st.st_mode):
                 errors.append(f"symlink not allowed inside ui_surface.bundle_dir: {entry_path}")
+                continue
+            if entry.name.startswith(".") or not re.fullmatch(r"[A-Za-z0-9._-]+", entry.name):
+                errors.append(f"disallowed entry name inside ui_surface.bundle_dir: {entry_path}")
                 continue
             if stat.S_ISDIR(st.st_mode):
                 mode = stat.S_IMODE(st.st_mode)
@@ -280,6 +285,10 @@ def check_ui_bundle_dir(app_bundle: Path, manifest: dict, code_resources_text: s
     if "index.html" not in bm_files:
         errors.append("bundle-manifest.json files missing required 'index.html' entry")
 
+    for rel_path in sorted(found_files):
+        if rel_path != "bundle-manifest.json" and rel_path not in bm_files:
+            errors.append(f"unlisted file inside ui_surface.bundle_dir (not in bundle-manifest.json): {rel_path}")
+
     for rel_path, meta in bm_files.items():
         if rel_path not in found_files:
             errors.append(f"bundle-manifest.json lists missing file: {rel_path}")
@@ -289,8 +298,9 @@ def check_ui_bundle_dir(app_bundle: Path, manifest: dict, code_resources_text: s
             continue
         data = found_files[rel_path].read_bytes()
         actual_sha = hashlib.sha256(data).hexdigest()
-        if meta.get("bytes") != len(data):
-            errors.append(f"bundle-manifest.json byte length mismatch for {rel_path}: {meta.get('bytes')!r} != {len(data)}")
+        expected_bytes = meta.get("bytes")
+        if isinstance(expected_bytes, bool) or expected_bytes != len(data):
+            errors.append(f"bundle-manifest.json byte length mismatch for {rel_path}: {expected_bytes!r} != {len(data)}")
         if meta.get("sha256") != actual_sha:
             errors.append(f"bundle-manifest.json sha256 mismatch for {rel_path}")
 
@@ -456,6 +466,22 @@ def run_self_test(root_dir: Path, schema: dict, manifest: dict) -> list[str]:
         abs_manifest["ui_surface"]["bundle_dir"] = "/Contents/Resources/ui"
         if not check_ui_bundle_dir(good_app, abs_manifest, good_cr):
             errors.append("self-test failed: absolute ui_surface.bundle_dir was accepted")
+
+        extra_app, extra_cr = make_synth_bundle("extra")
+        extra_file = extra_app / "Contents" / "Resources" / "ui" / "unlisted.js"
+        extra_file.write_bytes(b"// unlisted\n")
+        os.chmod(extra_file, 0o644)
+        extra_cr += "\n<key>Resources/ui/unlisted.js</key>"
+        if not check_ui_bundle_dir(extra_app, manifest, extra_cr):
+            errors.append("self-test failed: unlisted file inside ui_surface.bundle_dir was accepted")
+
+        dot_app, dot_cr = make_synth_bundle("dotfile")
+        dot_file = dot_app / "Contents" / "Resources" / "ui" / ".DS_Store"
+        dot_file.write_bytes(b"junk")
+        os.chmod(dot_file, 0o644)
+        dot_cr += "\n<key>Resources/ui/.DS_Store</key>"
+        if not check_ui_bundle_dir(dot_app, manifest, dot_cr):
+            errors.append("self-test failed: dotfile inside ui_surface.bundle_dir was accepted")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 

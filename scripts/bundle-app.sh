@@ -119,6 +119,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import shutil
 import stat
 import sys
@@ -154,6 +155,10 @@ files_manifest: dict[str, dict[str, object]] = {}
 
 def copy_tree_no_symlinks(src_dir: Path, dst_dir: Path) -> None:
     for entry in sorted(os.scandir(src_dir), key=lambda e: e.name):
+        if entry.name.startswith(".") or not re.fullmatch(r"[A-Za-z0-9._-]+", entry.name):
+            sys.exit(f"ERROR: disallowed UI bundle filename: {src_dir / entry.name}")
+        if src_dir == src_ui_dir and entry.name == "bundle-manifest.json":
+            sys.exit(f"ERROR: generated file must not exist in UI source tree: {src_dir / entry.name}")
         src_path = Path(entry.path)
         st = os.lstat(src_path)
         if stat.S_ISLNK(st.st_mode):
