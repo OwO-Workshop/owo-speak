@@ -2115,7 +2115,7 @@ fn apple_fn_doctor_check(trigger: TriggerKey, conflict: FnConflictStatus) -> Doc
 /// Executes all local `owo-speak doctor` checks, in this order: platform, macOS version (>= 15),
 /// `RLIMIT_CORE == 0`, TCC (Accessibility; Audio Capture is info only, as it has no preflight
 /// API), `AppleFnUsageType`, a read-only Keychain key probe, `0700`/`0600` store and vocab dirs,
-/// the `control.sock` opt-in default, the XPC bundle, one `model_digests` row per pinned model
+/// the `control.sock` default-on/opt-out status, the XPC bundle, one `model_digests` row per pinned model
 /// plus a warning for a legacy models dir, then the active ASR and cleanup backends.
 ///
 /// A backend running on a fallback is a `warn` row naming the reason; a live backend of

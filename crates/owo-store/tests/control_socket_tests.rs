@@ -487,7 +487,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
         );
     }
 
-    // The socket is read-only: mutation verbs must fail closed like malformed JSON.
+    // Strict verb allowlist: disallowed verbs (delete/exec) must fail closed like malformed JSON.
     for bad_payload in [
         br#"{"op":"delete_transcript","id":"rec-1"}"#.as_slice(),
         br#"{"op":"exec","cmd":"id"}"#.as_slice(),
