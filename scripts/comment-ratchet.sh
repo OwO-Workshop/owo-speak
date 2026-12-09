@@ -95,6 +95,7 @@ FILES=(
   scripts/bundle-app.sh
   scripts/test-uninstall.sh
   scripts/uninstall.sh
+  scripts/validate-component-manifest.sh
 )
 
 # `//` not preceded by `/` or `:` (skips `///` and `https://`) and not followed by a docstring
