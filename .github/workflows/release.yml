@@ -72,18 +72,18 @@ jobs:
 
       - name: Preflight Apple signing and notarization secrets
         env:
-          SECRET_P12_B64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
-          SECRET_P12_PASS: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
-          SECRET_SIGN_ID: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          SECRET_P12_B64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 || secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          SECRET_P12_PASS: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD || secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          SECRET_SIGN_ID: ${{ secrets.MACOS_SIGN_IDENTITY || secrets.APPLE_DEVELOPER_ID_IDENTITY }}
           SECRET_NOTARY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
           SECRET_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           SECRET_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
           missing=()
-          [ -n "$SECRET_P12_B64" ] || missing+=("MACOS_SIGNING_CERT_P12_BASE64")
-          [ -n "$SECRET_P12_PASS" ] || missing+=("MACOS_SIGNING_CERT_PASSWORD")
-          [ -n "$SECRET_SIGN_ID" ] || missing+=("MACOS_SIGN_IDENTITY")
+          [ -n "$SECRET_P12_B64" ] || missing+=("MACOS_SIGNING_CERT_P12_BASE64 / APPLE_DEVELOPER_ID_CERT_P12")
+          [ -n "$SECRET_P12_PASS" ] || missing+=("MACOS_SIGNING_CERT_PASSWORD / APPLE_DEVELOPER_ID_CERT_PASSWORD")
+          [ -n "$SECRET_SIGN_ID" ] || missing+=("MACOS_SIGN_IDENTITY / APPLE_DEVELOPER_ID_IDENTITY")
           [ -n "$SECRET_NOTARY_P8_B64" ] || missing+=("APPLE_NOTARY_KEY_P8_BASE64")
           [ -n "$SECRET_NOTARY_KEY_ID" ] || missing+=("APPLE_NOTARY_KEY_ID")
           [ -n "$SECRET_NOTARY_ISSUER_ID" ] || missing+=("APPLE_NOTARY_ISSUER_ID")
@@ -97,9 +97,9 @@ jobs:
 
       - name: Import Apple Developer ID certificate and notary key
         env:
-          MACOS_SIGNING_CERT_P12_BASE64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
-          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
-          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_SIGNING_CERT_P12_BASE64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 || secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD || secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY || secrets.APPLE_DEVELOPER_ID_IDENTITY }}
           APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
         run: |
           set -euo pipefail
@@ -156,7 +156,7 @@ jobs:
         id: package
         env:
           VERSION: ${{ needs.verify-version-sync.outputs.version }}
-          CODESIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          CODESIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY || secrets.APPLE_DEVELOPER_ID_IDENTITY }}
           OWO_CODESIGN_TIMESTAMP: "1"
           OWO_REQUIRE_DEVELOPER_ID: "1"
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
