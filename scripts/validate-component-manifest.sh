@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 python3 - "$ROOT_DIR" "$@" <<'PY'
 import copy
+import hashlib
 import json
 import os
 import plistlib
@@ -184,7 +185,119 @@ def check_bundle_file(bundle_file: Path, canonical_file: Path, code_resources_te
     return errors
 
 
-def check_bundle(root_dir: Path, app_bundle: Path, check_tamper: bool) -> list[str]:
+def check_ui_bundle_dir(app_bundle: Path, manifest: dict, code_resources_text: str) -> list[str]:
+    errors: list[str] = []
+    ui_surface = manifest.get("ui_surface")
+    if not isinstance(ui_surface, dict):
+        return ["missing ui_surface object in manifest"]
+
+    raw_bundle_dir = ui_surface.get("bundle_dir")
+    if not isinstance(raw_bundle_dir, str) or not raw_bundle_dir.strip():
+        return ["missing or empty ui_surface.bundle_dir in manifest"]
+
+    raw_bundle_dir = raw_bundle_dir.strip()
+    if raw_bundle_dir.startswith("/") or "\\" in raw_bundle_dir:
+        return [f"ui_surface.bundle_dir must be a relative POSIX path: {raw_bundle_dir!r}"]
+
+    parts = [p for p in raw_bundle_dir.split("/") if p != ""]
+    if any(p in (".", "..") for p in parts) or len(parts) < 3 or parts[:2] != ["Contents", "Resources"]:
+        return [f"ui_surface.bundle_dir must be a safe path under Contents/Resources/: {raw_bundle_dir!r}"]
+
+    cur = app_bundle
+    for part in parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return [f"missing ui_surface.bundle_dir component: {cur}"]
+        except OSError as exc:
+            return [f"failed to stat ui_surface.bundle_dir component {cur}: {exc}"]
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return [f"ui_surface.bundle_dir component must be a real non-symlink directory: {cur}"]
+
+    ui_dir = cur
+    contents_dir = app_bundle / "Contents"
+    found_files: dict[str, Path] = {}
+
+    def walk_dir(directory: Path) -> None:
+        for entry in sorted(os.scandir(directory), key=lambda e: e.name):
+            entry_path = Path(entry.path)
+            st = os.lstat(entry_path)
+            if stat.S_ISLNK(st.st_mode):
+                errors.append(f"symlink not allowed inside ui_surface.bundle_dir: {entry_path}")
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                mode = stat.S_IMODE(st.st_mode)
+                if mode & 0o002:
+                    errors.append(f"directory inside ui_surface.bundle_dir must not be world-writable: {entry_path}")
+                walk_dir(entry_path)
+            elif stat.S_ISREG(st.st_mode):
+                mode = stat.S_IMODE(st.st_mode)
+                if mode != 0o644:
+                    errors.append(f"ui bundle file {entry_path} has mode {oct(mode)}, expected 0o644")
+                rel_to_ui = entry_path.relative_to(ui_dir).as_posix()
+                found_files[rel_to_ui] = entry_path
+                rel_to_contents = entry_path.relative_to(contents_dir).as_posix()
+                if f"<key>{rel_to_contents}</key>" not in code_resources_text:
+                    errors.append(f"{rel_to_contents} is not sealed in Contents/_CodeSignature/CodeResources")
+            else:
+                errors.append(f"unsupported non-regular entry inside ui_surface.bundle_dir: {entry_path}")
+
+    walk_dir(ui_dir)
+
+    if not found_files:
+        errors.append(f"ui_surface.bundle_dir is empty: {ui_dir}")
+        return errors
+
+    bm_path = found_files.get("bundle-manifest.json")
+    if bm_path is None:
+        errors.append(f"missing bundle-manifest.json inside {ui_dir}")
+        return errors
+
+    try:
+        bm = json.loads(bm_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        errors.append(f"invalid bundle-manifest.json in {ui_dir}: {exc}")
+        return errors
+
+    if not isinstance(bm, dict):
+        errors.append("bundle-manifest.json must be a JSON object")
+        return errors
+    if bm.get("schemaVersion") != 1:
+        errors.append(f"bundle-manifest.json schemaVersion must be 1, got {bm.get('schemaVersion')!r}")
+    expected_surface = ui_surface.get("surface")
+    if bm.get("surface") != expected_surface:
+        errors.append(f"bundle-manifest.json surface mismatch: got {bm.get('surface')!r}, expected {expected_surface!r}")
+    if not isinstance(bm.get("version"), str) or not bm["version"].strip():
+        errors.append("bundle-manifest.json version must be a non-empty string")
+    if bm.get("entry") != "index.html":
+        errors.append(f"bundle-manifest.json entry must be 'index.html', got {bm.get('entry')!r}")
+
+    bm_files = bm.get("files")
+    if not isinstance(bm_files, dict) or not bm_files:
+        errors.append("bundle-manifest.json files must be a non-empty object")
+        return errors
+    if "index.html" not in bm_files:
+        errors.append("bundle-manifest.json files missing required 'index.html' entry")
+
+    for rel_path, meta in bm_files.items():
+        if rel_path not in found_files:
+            errors.append(f"bundle-manifest.json lists missing file: {rel_path}")
+            continue
+        if not isinstance(meta, dict):
+            errors.append(f"bundle-manifest.json entry for {rel_path!r} must be an object")
+            continue
+        data = found_files[rel_path].read_bytes()
+        actual_sha = hashlib.sha256(data).hexdigest()
+        if meta.get("bytes") != len(data):
+            errors.append(f"bundle-manifest.json byte length mismatch for {rel_path}: {meta.get('bytes')!r} != {len(data)}")
+        if meta.get("sha256") != actual_sha:
+            errors.append(f"bundle-manifest.json sha256 mismatch for {rel_path}")
+
+    return errors
+
+
+def check_bundle(root_dir: Path, app_bundle: Path, manifest: dict, check_tamper: bool) -> list[str]:
     errors: list[str] = []
     code_resources = app_bundle / "Contents" / "_CodeSignature" / "CodeResources"
     if not code_resources.is_file():
@@ -207,6 +320,7 @@ def check_bundle(root_dir: Path, app_bundle: Path, check_tamper: bool) -> list[s
             "Resources/speak.schema.json",
         )
     )
+    errors.extend(check_ui_bundle_dir(app_bundle, manifest, cr_text))
 
     verify = subprocess.run(
         ["codesign", "--verify", "--deep", "--strict", str(app_bundle)],
@@ -265,6 +379,86 @@ def run_self_test(root_dir: Path, schema: dict, manifest: dict) -> list[str]:
     if not check_sync(root_dir, drifted_bid):
         errors.append("self-test failed: sync checker accepted drifted bundle_id")
 
+    target_dir = root_dir / "target"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".manifest-selftest-", dir=target_dir))
+    os.chmod(tmp_dir, 0o700)
+    try:
+        def make_synth_bundle(name: str, with_ui: bool = True, seal_ui: bool = True) -> tuple[Path, str]:
+            app = tmp_dir / f"{name}.app"
+            res = app / "Contents" / "Resources"
+            res.mkdir(parents=True, exist_ok=True)
+            cr_entries = [
+                "<key>Resources/owo-component.json</key>",
+                "<key>Resources/speak.schema.json</key>",
+            ]
+            if with_ui:
+                ui_dir = res / "ui"
+                ui_dir.mkdir(parents=True, exist_ok=True)
+                os.chmod(ui_dir, 0o755)
+                idx = ui_dir / "index.html"
+                idx_bytes = b"<!doctype html><html data-owo-surface=\"speak\"></html>\n"
+                idx.write_bytes(idx_bytes)
+                os.chmod(idx, 0o644)
+                bm = {
+                    "schemaVersion": 1,
+                    "surface": "speak",
+                    "version": "0.3.2",
+                    "entry": "index.html",
+                    "files": {
+                        "index.html": {
+                            "sha256": hashlib.sha256(idx_bytes).hexdigest(),
+                            "bytes": len(idx_bytes),
+                        }
+                    },
+                }
+                bm_path = ui_dir / "bundle-manifest.json"
+                bm_path.write_text(json.dumps(bm, indent=2) + "\n", encoding="utf-8")
+                os.chmod(bm_path, 0o644)
+                if seal_ui:
+                    cr_entries.append("<key>Resources/ui/index.html</key>")
+                    cr_entries.append("<key>Resources/ui/bundle-manifest.json</key>")
+            return app, "\n".join(cr_entries)
+
+        good_app, good_cr = make_synth_bundle("good")
+        good_errs = check_ui_bundle_dir(good_app, manifest, good_cr)
+        if good_errs:
+            errors.append(f"self-test failed: valid ui_surface.bundle_dir rejected: {good_errs}")
+
+        missing_app, missing_cr = make_synth_bundle("missing", with_ui=False)
+        if not check_ui_bundle_dir(missing_app, manifest, missing_cr):
+            errors.append("self-test failed: missing ui_surface.bundle_dir was accepted")
+
+        symlink_app, symlink_cr = make_synth_bundle("symlink", with_ui=False)
+        outside = tmp_dir / "outside-ui"
+        outside.mkdir(parents=True, exist_ok=True)
+        (outside / "index.html").write_bytes(b"<!doctype html>\n")
+        os.symlink(outside, symlink_app / "Contents" / "Resources" / "ui")
+        if not check_ui_bundle_dir(symlink_app, manifest, symlink_cr):
+            errors.append("self-test failed: symlinked ui_surface.bundle_dir was accepted")
+
+        nested_link_app, nested_link_cr = make_synth_bundle("nested-link")
+        os.symlink(outside / "index.html", nested_link_app / "Contents" / "Resources" / "ui" / "escape.html")
+        nested_link_cr += "\n<key>Resources/ui/escape.html</key>"
+        if not check_ui_bundle_dir(nested_link_app, manifest, nested_link_cr):
+            errors.append("self-test failed: symlink inside ui_surface.bundle_dir was accepted")
+
+        unsealed_app, unsealed_cr = make_synth_bundle("unsealed", seal_ui=False)
+        if not check_ui_bundle_dir(unsealed_app, manifest, unsealed_cr):
+            errors.append("self-test failed: unsealed ui_surface.bundle_dir files were accepted")
+
+        bad_manifest = copy.deepcopy(manifest)
+        bad_manifest["ui_surface"]["bundle_dir"] = "../outside-ui"
+        if not check_ui_bundle_dir(good_app, bad_manifest, good_cr):
+            errors.append("self-test failed: traversal ui_surface.bundle_dir was accepted")
+
+        abs_manifest = copy.deepcopy(manifest)
+        abs_manifest["ui_surface"]["bundle_dir"] = "/Contents/Resources/ui"
+        if not check_ui_bundle_dir(good_app, abs_manifest, good_cr):
+            errors.append("self-test failed: absolute ui_surface.bundle_dir was accepted")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
     return errors
 
 
@@ -316,7 +510,7 @@ def main() -> int:
     if self_test:
         all_errors.extend(run_self_test(root_dir, schema, manifest))
     if bundle_path is not None:
-        all_errors.extend(check_bundle(root_dir, bundle_path, check_tamper))
+        all_errors.extend(check_bundle(root_dir, bundle_path, manifest, check_tamper))
 
     if all_errors:
         for err in all_errors:

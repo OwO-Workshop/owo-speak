@@ -113,6 +113,85 @@ chmod 0644 \
   "$STAGED_APP/Contents/Resources/speak.schema.json"
 chmod 0755 "$STAGED_APP/Contents/Resources/uninstall.sh"
 
+echo "==> Staging UI surface bundle into Contents/Resources/ui"
+python3 - "$ROOT_DIR" "$STAGED_APP" <<'PY'
+import hashlib
+import json
+import os
+import plistlib
+import shutil
+import stat
+import sys
+from pathlib import Path
+
+root_dir = Path(sys.argv[1])
+staged_app = Path(sys.argv[2])
+
+manifest_path = root_dir / "bundle" / "owo-component.json"
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+ui_surface = manifest.get("ui_surface") or {}
+surface = ui_surface.get("surface", "")
+raw_bundle_dir = (ui_surface.get("bundle_dir") or "").strip()
+
+if not raw_bundle_dir or raw_bundle_dir.startswith("/") or "\\" in raw_bundle_dir:
+    sys.exit(f"ERROR: invalid ui_surface.bundle_dir in {manifest_path}: {raw_bundle_dir!r}")
+parts = [p for p in raw_bundle_dir.split("/") if p != ""]
+if any(p in (".", "..") for p in parts) or len(parts) < 3 or parts[:2] != ["Contents", "Resources"]:
+    sys.exit(f"ERROR: ui_surface.bundle_dir must live under Contents/Resources/: {raw_bundle_dir!r}")
+
+with (root_dir / "bundle" / "OwO-Speak.Info.plist").open("rb") as f:
+    app_version = plistlib.load(f)["CFBundleShortVersionString"]
+
+src_ui_dir = root_dir / "bundle" / "ui"
+if not src_ui_dir.exists() or stat.S_ISLNK(os.lstat(src_ui_dir).st_mode) or not src_ui_dir.is_dir():
+    sys.exit(f"ERROR: UI source directory missing or symlink: {src_ui_dir}")
+
+dest_ui_dir = staged_app.joinpath(*parts)
+dest_ui_dir.mkdir(parents=True, exist_ok=True)
+os.chmod(dest_ui_dir, 0o755)
+
+files_manifest: dict[str, dict[str, object]] = {}
+
+def copy_tree_no_symlinks(src_dir: Path, dst_dir: Path) -> None:
+    for entry in sorted(os.scandir(src_dir), key=lambda e: e.name):
+        src_path = Path(entry.path)
+        st = os.lstat(src_path)
+        if stat.S_ISLNK(st.st_mode):
+            sys.exit(f"ERROR: symlink not allowed in UI bundle source: {src_path}")
+        dst_path = dst_dir / entry.name
+        if stat.S_ISDIR(st.st_mode):
+            dst_path.mkdir(parents=True, exist_ok=True)
+            os.chmod(dst_path, 0o755)
+            copy_tree_no_symlinks(src_path, dst_path)
+        elif stat.S_ISREG(st.st_mode):
+            shutil.copyfile(src_path, dst_path)
+            os.chmod(dst_path, 0o644)
+            rel = dst_path.relative_to(dest_ui_dir).as_posix()
+            data = dst_path.read_bytes()
+            files_manifest[rel] = {
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "bytes": len(data),
+            }
+        else:
+            sys.exit(f"ERROR: unsupported entry in UI bundle source: {src_path}")
+
+copy_tree_no_symlinks(src_ui_dir, dest_ui_dir)
+
+if "index.html" not in files_manifest:
+    sys.exit(f"ERROR: UI bundle source {src_ui_dir} must contain index.html")
+
+bundle_manifest = {
+    "schemaVersion": 1,
+    "surface": surface,
+    "version": app_version,
+    "entry": "index.html",
+    "files": files_manifest,
+}
+bm_path = dest_ui_dir / "bundle-manifest.json"
+bm_path.write_text(json.dumps(bundle_manifest, indent=2) + "\n", encoding="utf-8")
+os.chmod(bm_path, 0o644)
+PY
+
 echo "==> Signing embedded App-Sandboxed zero-network XPC service ($SIGN_IDENTITY)"
 codesign \
   --force \
