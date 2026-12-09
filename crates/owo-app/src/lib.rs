@@ -1,4 +1,4 @@
-//! OwO Speak application layer (`owo-speak` CLI + `owo-ui` thin zero-network macOS host).
+//! OwO Speak application layer (internal `owo-speak` helper / dev CLI + `owo-ui` thin zero-network macOS host).
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
@@ -25,7 +25,7 @@ pub mod error;
 pub mod feedback_cli;
 /// Live persistent AppKit `NSApplication` desktop runloop and coordinator for `OwO Speak.app`.
 pub mod live_app;
-/// Zero-network local MCP server (`owo-speak mcp`, JSON-RPC 2.0 over stdio).
+/// Fail-closed `mcp-policy.toml` loader and canonical `owo_speak_*` wire names for `owo mcp --service speak`.
 pub mod mcp;
 /// Outbound `owo-ctl/v1` client connecting the isolated `owo-speak` helper to `owod.sock`.
 pub mod owod_client;
@@ -75,10 +75,8 @@ pub use live_app::{
     should_use_progressive_tail_finalize,
 };
 pub use mcp::{
-    MAX_LEASE_TTL_SECS, MAX_MCP_FRAME_BYTES, MAX_TRANSCRIPT_WINDOW_BYTES, MCP_PROTOCOL_VERSION,
-    MCP_TOOL_NAMES, MIN_APPROVAL_TOKEN_BYTES, MIN_LEASE_TTL_SECS, MIN_TRANSCRIPT_WINDOW_BYTES,
-    McpServer, McpServerConfig, PolicyTier, SpeakMcpPolicy, load_speak_mcp_policy,
-    mcp_tool_catalog,
+    MAX_LEASE_TTL_SECS, MAX_TRANSCRIPT_WINDOW_BYTES, MCP_TOOL_NAMES, MIN_LEASE_TTL_SECS,
+    MIN_TRANSCRIPT_WINDOW_BYTES, PolicyTier, SpeakMcpPolicy, load_speak_mcp_policy,
 };
 pub use transcript_feed::{
     MAX_FEED_ENTRIES, TranscriptEntry, TranscriptFeedModel, ready_delivery_line,

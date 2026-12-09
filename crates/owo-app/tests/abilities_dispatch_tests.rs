@@ -19,9 +19,7 @@ use owo_app::abilities::{
 };
 use owo_app::commands::{AppEnv, AppPaths, ClipboardCopier, MacOsClipboardCopier};
 use owo_app::error::AppResult;
-use owo_app::mcp::{
-    MAX_TRANSCRIPT_WINDOW_BYTES, MCP_TOOL_NAMES, load_speak_mcp_policy, mcp_tool_catalog,
-};
+use owo_app::mcp::{MAX_TRANSCRIPT_WINDOW_BYTES, MCP_TOOL_NAMES, load_speak_mcp_policy};
 use owo_app::owod_client::{CommandInvokeHandler, OwodClientConfig, OwodClientHandle};
 use owo_core::{
     InMemoryKeyProvider, KeyProvider, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, SessionMode,
@@ -342,17 +340,6 @@ fn ability_manifest_validates_against_owo_ctl_schemas_and_matches_mcp_catalog() 
     }
     assert_eq!(manifest.surfaces.len(), 1);
     assert_eq!(manifest.surfaces[0].surface, "speak");
-
-    // Verify mcp_tool_catalog() is derived 1:1 from manifest.
-    let catalog = mcp_tool_catalog();
-    assert_eq!(catalog.len(), manifest.commands.len());
-    for (spec, tool) in manifest.commands.iter().zip(catalog.iter()) {
-        assert_eq!(tool["name"].as_str(), mcp_wire_name(&spec.name).as_deref());
-        let has_token_prop = tool["inputSchema"]["properties"]
-            .get("approval_token")
-            .is_some();
-        assert_eq!(has_token_prop, spec.requires_approval);
-    }
 
     Ok(())
 }

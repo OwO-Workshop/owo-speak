@@ -113,7 +113,7 @@ fn open_output_schema() -> Map<String, Value> {
 
 /// Builds OwO Speak's complete `owo-ctl/v1` [`AbilityManifest`] advertised during `register`
 /// and used as the single source of truth for `owo speak <action>`, `owo mcp --service speak`,
-/// and standalone `owo-speak mcp` / `control.sock`.
+/// and `control.sock`.
 #[must_use]
 pub fn build_speak_ability_manifest() -> AbilityManifest {
     AbilityManifest {
@@ -1057,8 +1057,8 @@ pub struct DispatchContext<'a> {
     pub live_state: Option<&'a ControlLiveState>,
     /// Optional theme paths override for deterministic testing.
     pub theme_paths: Option<&'a ThemePaths>,
-    /// Optional local `mcp-policy.toml` to enforce (set for standalone `owo-speak mcp` and
-    /// standalone `control.sock`; `None` when `owod` already enforced policy + approvals).
+    /// Optional local `mcp-policy.toml` to enforce (set for standalone `control.sock`;
+    /// `None` when `owod` already enforced policy + approvals).
     pub policy: Option<&'a SpeakMcpPolicy>,
     /// Directory storing on-disk Pillar 5 `apr_*.json` approval tokens for standalone verification.
     pub approvals_dir: Option<&'a Path>,
@@ -1089,8 +1089,8 @@ impl<'a> DispatchContext<'a> {
     }
 }
 
-/// Unified command dispatcher shared by `owod.sock` (`command.invoke`), standalone `control.sock`
-/// (`command.invoke`), and standalone `owo-speak mcp` (`tools/call`).
+/// Unified command dispatcher shared by `owod.sock` (`command.invoke`) and standalone `control.sock`
+/// (`command.invoke`).
 ///
 /// Enforces:
 /// 1. `RULE-036` secret scanning on input arguments (`ErrorCode::SecretRejected`, zero echo).

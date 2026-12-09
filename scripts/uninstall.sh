@@ -174,6 +174,7 @@ preflight_validate_all() {
   validate_target "$HOME_DIR" "Library/LaunchAgents/${APP_BUNDLE_ID}.plist" "file"
   validate_target "$APPLICATIONS_DIR" "OwO Speak.app" "dir"
   validate_target "$HOME_DIR" "Applications/OwO Speak.app" "dir"
+  # Legacy $PATH cleanup for upgrades from pre-One-CLI installs (owo-speak now lives strictly inside OwO Speak.app/Contents/MacOS/).
   validate_target "$HOME_DIR" ".local/bin/owo-speak" "cli"
   validate_target "$HOME_DIR" ".local/bin/owo-fetch" "cli"
   validate_target "$HOME_DIR" "Library/Application Support/owo/speak/control.sock" "file"
@@ -361,6 +362,7 @@ fi
 remove_path "$HOME_DIR" "Library/LaunchAgents/${APP_BUNDLE_ID}.plist" "file"
 remove_path "$APPLICATIONS_DIR" "OwO Speak.app" "dir"
 remove_path "$HOME_DIR" "Applications/OwO Speak.app" "dir"
+# Legacy $PATH cleanup for upgrades from pre-One-CLI installs (owo-speak now lives strictly inside OwO Speak.app/Contents/MacOS/).
 remove_path "$HOME_DIR" ".local/bin/owo-speak" "cli"
 remove_path "$HOME_DIR" ".local/bin/owo-fetch" "cli"
 remove_path "$HOME_DIR" "Library/Application Support/owo/speak/control.sock" "file"

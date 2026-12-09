@@ -329,13 +329,6 @@ pub enum CliCommand {
     },
     /// Serves the opt-in read-only `control.sock` (`0600`, `getpeereid()` auth) until stdin EOF.
     ControlSocketServe,
-    /// Serves the zero-network local MCP JSON-RPC 2.0 server over stdio (`owo_speak_*` tools).
-    Mcp {
-        /// Optional path to `mcp-policy.toml` (defaults to `~/.config/owo/mcp-policy.toml`).
-        policy_path: Option<PathBuf>,
-        /// Optional named profile in `mcp-policy.toml`.
-        profile: Option<String>,
-    },
     /// Renders a zero-network, single-file offline HTML WebView bundle for `owo ui speak` / `OwO Mux`.
     UiExport {
         /// Optional destination HTML file path (atomic `0600`, non-`/tmp`; stdout when omitted).
@@ -345,14 +338,24 @@ pub enum CliCommand {
     },
 }
 
-/// Usage text printed for `owo-speak --help`.
+/// Usage text printed for `owo-speak --help` (internal app-bundle helper / dev CLI).
 pub const CLI_HELP: &str = "\
-OwO Speak — 100% Local Apple Silicon Voice Dictation & Dual-Channel Meeting Transcription
+OwO Speak — Internal App-Bundle Helper & Dev CLI (`OwO Speak.app/Contents/MacOS/owo-speak`)
 
-USAGE:
+USER-FACING ONE-CLI SURFACES (installed via `owo`):
+    owo speak <action> [args...]     (run Speak commands over owod.sock / control.sock)
+    owo mcp --service speak          (zero-network MCP server exposing owo_speak_* tools)
+    owo ui speak                     (open OwO Speak settings UI)
+
+INTERNAL / DEV HELPER USAGE:
     owo-speak <COMMAND> [OPTIONS]
 
 COMMANDS:
+    control-socket serve             (internal helper spawned by OwO Speak.app for control.sock & owod.sock)
+    eval [--suite all|s1|s2|s3|wispr|dogfood|dogfood-audio] [--dataset <path>] [--backend auto|qwen3|deterministic] [--baseline <path>] [--compare-last] [--record-history] [--json]
+    doctor [--bundle <path>] [--json]
+    ui-export [--out <path>] [--theme <preset>]
+                                     (zero-network offline local WebView HTML bundle)
     dictate [--input <wav>] [--fixture <text>] [--id <id>] [--no-save] [--daemon]
     meeting start [--per-app <bundle_id>...] [--title <title>] [--id <id>] [--ch0-wav <wav>] [--ch1-wav <wav>]
     meeting stop [--id <id>]
@@ -365,15 +368,8 @@ COMMANDS:
     dictionary list
     dictionary add <term> [--alias <alias>...] [--case-sensitive]
     dictionary remove <term>
-    eval [--suite all|s1|s2|s3|wispr|dogfood|dogfood-audio] [--dataset <path>] [--backend auto|qwen3|deterministic] [--baseline <path>] [--compare-last] [--record-history] [--json]
     feedback status|enable|disable|list|show|flag|label|review|clusters|export|dict-suggestions|promote|prune|purge
-    doctor [--bundle <path>] [--json]
     models [list|download|import]    (delegates instructions to isolated zero-TCC `owo-fetch`)
-    control-socket serve             (serves opt-in 0600 control.sock when enabled in speak.toml)
-    mcp [--policy <path>] [--profile <name>]
-                                     (zero-network JSON-RPC 2.0 MCP server over stdio)
-    ui-export [--out <path>] [--theme <preset>]
-                                     (zero-network offline local WebView HTML bundle)
 ";
 
 /// Parses command-line arguments (excluding `argv[0]`) into a typed [`CliCommand`].
@@ -408,7 +404,6 @@ where
                 message: "usage: owo-speak control-socket serve".to_owned(),
             }),
         },
-        "mcp" => parse_mcp(rest),
         "ui-export" => parse_ui_export(rest),
         other => Err(AppError::CliUsage {
             message: format!("unknown command `{other}` (run `owo-speak --help`)"),
@@ -1265,36 +1260,6 @@ fn parse_doctor(args: &[String]) -> AppResult<CliCommand> {
         i += 1;
     }
     Ok(CliCommand::Doctor { bundle_path, json })
-}
-
-fn parse_mcp(args: &[String]) -> AppResult<CliCommand> {
-    let mut policy_path = None;
-    let mut profile = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--policy" => {
-                i += 1;
-                let val = require_value(args, i, "--policy")?;
-                policy_path = Some(PathBuf::from(val));
-            }
-            "--profile" => {
-                i += 1;
-                let val = require_value(args, i, "--profile")?;
-                profile = Some(val.to_owned());
-            }
-            other => {
-                return Err(AppError::CliUsage {
-                    message: format!("unknown `mcp` option `{other}`"),
-                });
-            }
-        }
-        i += 1;
-    }
-    Ok(CliCommand::Mcp {
-        policy_path,
-        profile,
-    })
 }
 
 fn parse_ui_export(args: &[String]) -> AppResult<CliCommand> {

@@ -502,7 +502,7 @@ fn render_vocab_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     if snapshot.dictionary.is_empty() {
         let _ = writeln!(
             html,
-            "          <p class=\"owo-muted\">No personal dictionary entries shown (none configured, or hidden from the settings page; run <code>owo-speak dictionary list</code>).</p>"
+            "          <p class=\"owo-muted\">No personal dictionary entries shown (none configured, or hidden from the settings page; run <code>owo speak dictionary_list</code>).</p>"
         );
     } else {
         let _ = writeln!(
@@ -539,7 +539,7 @@ fn render_vocab_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     if snapshot.snippet_triggers.is_empty() {
         let _ = writeln!(
             html,
-            "          <p class=\"owo-muted\">No Sentinel Snippets shown (none configured, or hidden from the settings page; run <code>owo-speak snippets list</code>).</p>"
+            "          <p class=\"owo-muted\">No Sentinel Snippets shown (none configured, or hidden from the settings page; run <code>owo speak snippets_list</code>).</p>"
         );
     } else {
         let _ = writeln!(
@@ -654,7 +654,7 @@ fn render_transcripts_panel(html: &mut String, snapshot: &SpeakWebViewSnapshot) 
     if snapshot.transcripts.is_empty() {
         let _ = writeln!(
             html,
-            "          <p class=\"owo-muted\">No encrypted transcripts listed (none stored, or hidden from the settings page; run <code>owo-speak transcripts list</code>).</p>"
+            "          <p class=\"owo-muted\">No encrypted transcripts listed (none stored, or hidden from the settings page; run <code>owo speak transcripts_list</code>).</p>"
         );
     } else {
         let _ = writeln!(
@@ -791,7 +791,7 @@ fn build_inline_js() -> String {
           return;
         }
         if (window.OwOUI.transport() === 'offline') {
-          window.OwOUI.toast('Offline snapshot: connect via owo-ui://speak or owo-speak mcp to execute.', 'info', 3200);
+          window.OwOUI.toast('Offline snapshot: connect via owo-ui://speak or owo mcp --service speak to execute.', 'info', 3200);
           return;
         }
         window.OwOUI.call('/api/feedback/purge', { approved: true }).then(function () {
@@ -820,7 +820,7 @@ fn build_inline_js() -> String {
           return;
         }
         if (window.OwOUI.transport() === 'offline') {
-          window.OwOUI.toast('Offline snapshot: open via owo-ui://speak or owo-speak transcripts show.', 'info', 3200);
+          window.OwOUI.toast('Offline snapshot: open via owo-ui://speak or owo speak transcripts_get.', 'info', 3200);
           return;
         }
         window.OwOUI.call('/api/transcripts/get', { id: id }).then(function () {

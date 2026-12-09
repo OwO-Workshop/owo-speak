@@ -5348,7 +5348,12 @@ impl ControlSocketHelper {
         }
         self.stop();
 
-        let helper_bin = resolve_sibling_owo_speak_bin();
+        let Some(helper_bin) = resolve_sibling_owo_speak_bin() else {
+            eprintln!(
+                "owo-ui: sibling owo-speak helper missing next to executable; skipping control.sock helper launch"
+            );
+            return;
+        };
         match Command::new(&helper_bin)
             .args(["control-socket", "serve"])
             .stdin(Stdio::piped())
@@ -5579,17 +5584,19 @@ impl Drop for ControlSocketHelper {
     }
 }
 
-/// The `owo-speak` binary next to this executable, or `owo-speak` on `PATH` when none is there.
-fn resolve_sibling_owo_speak_bin() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join("owo-speak");
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-    PathBuf::from("owo-speak")
+/// Resolves the internal `owo-speak` helper strictly as a regular non-symlink sibling of `exe_path` (no `$PATH` fallback).
+fn resolve_sibling_owo_speak_bin_for_exe(exe_path: &Path) -> Option<PathBuf> {
+    let sibling = exe_path.parent()?.join("owo-speak");
+    let is_regular = std::fs::symlink_metadata(&sibling)
+        .ok()
+        .is_some_and(|m| m.file_type().is_file());
+    is_regular.then_some(sibling)
+}
+
+/// Resolves the internal `owo-speak` helper strictly as a sibling of the current executable.
+fn resolve_sibling_owo_speak_bin() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    resolve_sibling_owo_speak_bin_for_exe(&exe)
 }
 
 /// Everything the main-thread tick handler owns.
@@ -8110,5 +8117,64 @@ mod tests {
             resolve_asr_model_id(Some(" parakeet-tdt-0.6b-v3 "), &cfg),
             "parakeet-tdt-0.6b-v3"
         );
+    }
+
+    #[test]
+    fn resolve_sibling_owo_speak_bin_requires_sibling_and_never_falls_back_to_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct TempRoot(PathBuf);
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                if let Err(err) = std::fs::remove_dir_all(&self.0) {
+                    eprintln!("sibling test cleanup failed: {err}");
+                }
+            }
+        }
+
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(Path::parent)
+                    .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")))
+                    .join("target")
+            });
+        std::fs::create_dir_all(&base)?;
+        let root = base.join(format!("owo-sibling-test-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root)?;
+        }
+        let macos_dir = root.join("OwO Speak.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos_dir)?;
+        let _guard = TempRoot(root.clone());
+
+        let fake_ui = macos_dir.join("owo-ui");
+        std::fs::write(&fake_ui, b"")?;
+
+        assert_eq!(
+            resolve_sibling_owo_speak_bin_for_exe(&fake_ui),
+            None,
+            "missing sibling must fail closed instead of falling back to PATH"
+        );
+
+        let external_target = root.join("external-owo-speak");
+        std::fs::write(&external_target, b"")?;
+        let fake_helper = macos_dir.join("owo-speak");
+        std::os::unix::fs::symlink(&external_target, &fake_helper)?;
+        assert_eq!(
+            resolve_sibling_owo_speak_bin_for_exe(&fake_ui),
+            None,
+            "symlink sibling must fail closed"
+        );
+        std::fs::remove_file(&fake_helper)?;
+
+        std::fs::write(&fake_helper, b"")?;
+        assert_eq!(
+            resolve_sibling_owo_speak_bin_for_exe(&fake_ui),
+            Some(fake_helper)
+        );
+
+        Ok(())
     }
 }
