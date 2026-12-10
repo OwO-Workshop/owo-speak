@@ -1538,6 +1538,21 @@ fn tier4_fuzz_malformed_inputs_return_typed_errors_without_panics() -> TestResul
             json!({ "id": "../escape" }),
             ErrorCode::InvalidParams,
         ),
+        (
+            "speak.models_download",
+            json!({ "id": "--flag-injection" }),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "speak.feedback_list",
+            json!({ "flagged_only": "true" }),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "speak.feedback_label",
+            json!({ "id": "fb-1", "tags": vec!["t"; 33] }),
+            ErrorCode::InvalidParams,
+        ),
     ];
 
     for (cmd, args_val, expected_code) in cases {
@@ -1549,6 +1564,62 @@ fn tier4_fuzz_malformed_inputs_return_typed_errors_without_panics() -> TestResul
             err.code, *expected_code,
             "unexpected code for {cmd} {args_val}: {err:?}"
         );
+    }
+
+    // Wire backwards-compatibility: command_mode=false omits field on JSON wire.
+    let wire = serde_json::to_string(&ServiceRpcRequest::DictationStart {
+        command_mode: false,
+    })?;
+    assert_eq!(wire, r#"{"tool":"dictation.start"}"#);
+
+    // Read-only policy denies speak.eval with record_history=true; prompt-user gates live_snapshot & transcripts_copy.
+    fx.write_policy("read-only")?;
+    let ro_pol = load_speak_mcp_policy(&fx.env.paths.config_dir(), None, None);
+    let ro_ctx = DispatchContext {
+        rpc_handler: None,
+        live_state: None,
+        live_snapshot: None,
+        theme_paths: None,
+        policy: Some(&ro_pol),
+        approvals_dir: Some(&fx.approvals_dir),
+        max_window_bytes: ro_pol.max_window_bytes,
+        now_unix_secs: None,
+    };
+    let eval_ro_err = dispatch_speak_command(
+        "speak.eval",
+        json!({ "suite": "s1", "record_history": true })
+            .as_object()
+            .ok_or("obj")?,
+        None,
+        &fx.env,
+        &ro_ctx,
+    )
+    .err()
+    .ok_or("expected PolicyDenied for eval record_history under read-only")?;
+    assert_eq!(eval_ro_err.code, ErrorCode::PolicyDenied);
+
+    fx.write_policy("prompt-user")?;
+    let pu_pol = load_speak_mcp_policy(&fx.env.paths.config_dir(), None, None);
+    let pu_ctx = DispatchContext {
+        rpc_handler: None,
+        live_state: None,
+        live_snapshot: None,
+        theme_paths: None,
+        policy: Some(&pu_pol),
+        approvals_dir: Some(&fx.approvals_dir),
+        max_window_bytes: pu_pol.max_window_bytes,
+        now_unix_secs: None,
+    };
+    for (cmd, args_val) in [
+        ("speak.live_snapshot", json!({ "after_seq": 0 })),
+        ("speak.transcripts_copy", json!({ "id": "rec-1" })),
+        ("speak.transcript_copy_last", json!({ "id": "rec-1" })),
+    ] {
+        let args = args_val.as_object().cloned().ok_or("obj")?;
+        let err = dispatch_speak_command(cmd, &args, None, &fx.env, &pu_ctx)
+            .err()
+            .ok_or_else(|| format!("expected ApprovalRequired for {cmd} under prompt-user"))?;
+        assert_eq!(err.code, ErrorCode::ApprovalRequired);
     }
 
     Ok(())

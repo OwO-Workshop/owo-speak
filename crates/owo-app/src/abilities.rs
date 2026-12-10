@@ -149,7 +149,7 @@ fn config_set_input_schema() -> Map<String, Value> {
         "spotter_model": { "type": "string", "enum": ["parakeet-110m-ctc-ane", "none"] },
         "compute_units": { "type": "string", "enum": ["cpuAndNeuralEngine", "cpuAndGPU"] },
         "language": { "type": "string", "pattern": "^[a-z]{2}(-[A-Z]{2})?$|^auto$" },
-        "model_cache_dir": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "model_cache_dir": { "type": "string", "minLength": 1, "maxLength": 512 },
         "cleanup_enabled": { "type": "boolean" },
         "cleanup_backend": { "type": "string", "enum": ["llama-cpp-2", "owo-qwen3-metal"] },
         "cleanup_model": { "type": "string", "enum": ["qwen3-0.6b", "qwen3-1.7b"] },
@@ -189,7 +189,7 @@ fn config_set_input_schema() -> Map<String, Value> {
         "personal_chat_style": { "type": "string", "enum": ["formal", "casual", "very_casual", "excited"] },
         "work_chat_style": { "type": "string", "enum": ["formal", "casual", "very_casual", "excited"] },
         "email_style": { "type": "string", "enum": ["formal", "casual", "very_casual", "excited"] },
-        "per_app_style_overrides": { "type": "object", "additionalProperties": { "type": "string", "enum": ["formal", "casual", "very_casual", "excited"] } },
+        "per_app_style_overrides": { "type": "object", "maxProperties": 64, "additionalProperties": { "type": "string", "enum": ["formal", "casual", "very_casual", "excited"] } },
         "dictation_shortcut": { "type": "string" },
         "command_shortcut": { "type": "string" },
         "meeting_shortcut": { "type": "string" },
@@ -197,10 +197,10 @@ fn config_set_input_schema() -> Map<String, Value> {
         "feedback_dict_learning": { "type": "string", "enum": ["off", "suggest", "auto"] },
         "feedback_dict_promote_threshold": { "type": "integer", "minimum": 1, "maximum": 20 },
         "feedback_watch_post_paste_edits": { "type": "boolean" },
-        "feedback_edit_sample_delays_secs": { "type": "array", "maxItems": 4, "items": { "type": "integer", "minimum": 1, "maximum": 120 } },
+        "feedback_edit_sample_delays_secs": { "type": "array", "maxItems": 4, "items": { "type": "integer", "minimum": 1, "maximum": 60 } },
         "feedback_retention_days": { "type": "integer", "minimum": 1, "maximum": 365 },
-        "feedback_max_traces": { "type": "integer", "minimum": 10, "maximum": 10000 },
-        "feedback_max_disk_mb": { "type": "integer", "minimum": 5, "maximum": 1000 },
+        "feedback_max_traces": { "type": "integer", "minimum": 1, "maximum": 10000 },
+        "feedback_max_disk_mb": { "type": "integer", "minimum": 1, "maximum": 2048 },
         "feedback_excluded_bundles": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1, "maxLength": 128 } }
     })));
     json_object(json!({
@@ -402,8 +402,8 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                         "record_id": { "type": "string" }
                     }
                 })),
-                risk_tier: RiskTier::Write,
-                requires_approval: false,
+                risk_tier: RiskTier::Privileged,
+                requires_approval: true,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -418,7 +418,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                     "additionalProperties": false,
                     "properties": {
                         "id": { "type": "string", "minLength": 1, "maxLength": 128 },
-                        "note": { "type": "string", "maxLength": 1024 }
+                        "note": { "type": "string", "minLength": 1, "maxLength": 1024 }
                     }
                 })),
                 output_schema: json_object(json!({
@@ -564,8 +564,8 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                     }
                 })),
                 output_schema: open_output_schema(),
-                risk_tier: RiskTier::ReadOnly,
-                requires_approval: false,
+                risk_tier: RiskTier::Privileged,
+                requires_approval: true,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -997,7 +997,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                     "additionalProperties": false,
                     "properties": {
                         "id": { "type": "string", "minLength": 1, "maxLength": 128 },
-                        "note": { "type": "string", "maxLength": 1024 }
+                        "note": { "type": "string", "minLength": 1, "maxLength": 1024 }
                     }
                 })),
                 output_schema: open_output_schema(),
@@ -1018,9 +1018,9 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                     "required": ["id"],
                     "properties": {
                         "id": { "type": "string", "minLength": 1, "maxLength": 128 },
-                        "gold": { "type": "string", "maxLength": 8192 },
+                        "gold": { "type": "string", "minLength": 1, "maxLength": 8192 },
                         "tags": { "type": "array", "maxItems": 32, "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
-                        "note": { "type": "string", "maxLength": 1024 }
+                        "note": { "type": "string", "minLength": 1, "maxLength": 1024 }
                     }
                 })),
                 output_schema: open_output_schema(),
@@ -1794,112 +1794,125 @@ where
         .max_window_bytes
         .clamp(MIN_TRANSCRIPT_WINDOW_BYTES, MAX_TRANSCRIPT_WINDOW_BYTES);
 
-    let output_value = match spec.name.as_str() {
+    let dispatch_res: Result<Value, ErrorObject> = match spec.name.as_str() {
         // Hybrid live/headless actions
-        "speak.start_dictation" => cmd_start_dictation(arguments, env, ctx)?,
-        "speak.meeting_start" => cmd_meeting_start(arguments, env, ctx)?,
-        "speak.transcript_copy_last" => cmd_transcript_copy(arguments, env, ctx, false)?,
-        "speak.transcripts_copy" => cmd_transcript_copy(arguments, env, ctx, true)?,
-        "speak.transcript_flag_last" => cmd_transcript_flag(arguments, env, ctx)?,
-        "speak.live_snapshot" => cmd_live_snapshot(arguments, ctx, max_window)?,
+        "speak.start_dictation" => cmd_start_dictation(arguments, env, ctx, max_window),
+        "speak.meeting_start" => cmd_meeting_start(arguments, env, ctx),
+        "speak.transcript_copy_last" => cmd_transcript_copy(arguments, env, ctx, false),
+        "speak.transcripts_copy" => cmd_transcript_copy(arguments, env, ctx, true),
+        "speak.transcript_flag_last" => cmd_transcript_flag(arguments, env, ctx),
+        "speak.live_snapshot" => cmd_live_snapshot(arguments, ctx, max_window),
         "speak.get_latest_dictation" => {
-            cmd_get_latest_dictation(env, max_window).map_err(internal_err)?
+            cmd_get_latest_dictation(env, max_window).map_err(internal_err)
         }
         other => {
             if let Some(res) = try_dispatch_live_command(other, arguments, ctx) {
-                res?
+                res
             } else {
                 match other {
                     // --- Status, diagnostics & models ---
-                    "speak.status" => cmd_status(env, ctx).map_err(internal_err)?,
-                    "speak.health" => cmd_health(env, ctx).map_err(internal_err)?,
-                    "speak.doctor" => cmd_doctor(arguments, env).map_err(internal_err)?,
-                    "speak.models_status" => cmd_models_status(env).map_err(internal_err)?,
-                    "speak.models_list" => cmd_models_list().map_err(internal_err)?,
+                    "speak.status" => cmd_status(env, ctx).map_err(internal_err),
+                    "speak.health" => cmd_health(env, ctx).map_err(internal_err),
+                    "speak.doctor" => cmd_doctor(arguments, env).map_err(internal_err),
+                    "speak.models_status" => cmd_models_status(env).map_err(internal_err),
+                    "speak.models_list" => cmd_models_list().map_err(internal_err),
                     "speak.models_verify" => {
-                        cmd_models_verify(arguments, env).map_err(invalid_params_err)?
+                        cmd_models_verify(arguments, env).map_err(invalid_params_err)
                     }
                     "speak.models_download" => {
-                        cmd_models_download(arguments, env).map_err(invalid_params_err)?
+                        cmd_models_download(arguments, env).map_err(invalid_params_err)
                     }
                     "speak.models_import" => {
-                        cmd_models_import(arguments, env).map_err(invalid_params_err)?
+                        cmd_models_import(arguments, env).map_err(invalid_params_err)
                     }
                     // --- Config, vault, feedback & eval ---
-                    "speak.config_get" => cmd_config_get(env).map_err(internal_err)?,
+                    "speak.config_get" => cmd_config_get(env).map_err(internal_err),
                     "speak.config_set" => {
-                        cmd_config_set(arguments, env).map_err(invalid_params_err)?
+                        cmd_config_set(arguments, env).map_err(invalid_params_err)
                     }
                     "speak.security_config_set" => {
-                        cmd_security_config_set(arguments, env).map_err(invalid_params_err)?
+                        cmd_security_config_set(arguments, env).map_err(invalid_params_err)
                     }
-                    "speak.dictionary_list" => cmd_dictionary_list(env).map_err(internal_err)?,
+                    "speak.dictionary_list" => cmd_dictionary_list(env).map_err(internal_err),
                     "speak.dictionary_add" => {
-                        cmd_dictionary_add(arguments, env).map_err(invalid_params_err)?
+                        cmd_dictionary_add(arguments, env).map_err(invalid_params_err)
                     }
                     "speak.dictionary_remove" => {
-                        cmd_dictionary_remove(arguments, env).map_err(invalid_params_err)?
+                        cmd_dictionary_remove(arguments, env).map_err(invalid_params_err)
                     }
-                    "speak.snippets_list" => cmd_snippets_list(env).map_err(internal_err)?,
+                    "speak.snippets_list" => cmd_snippets_list(env).map_err(internal_err),
                     "speak.snippets_add" => {
-                        cmd_snippets_add(arguments, env).map_err(invalid_params_err)?
+                        cmd_snippets_add(arguments, env).map_err(invalid_params_err)
                     }
                     "speak.snippets_remove" => {
-                        cmd_snippets_remove(arguments, env).map_err(invalid_params_err)?
+                        cmd_snippets_remove(arguments, env).map_err(invalid_params_err)
                     }
-                    "speak.feedback_summary" => cmd_feedback_summary(env).map_err(internal_err)?,
+                    "speak.feedback_summary" => cmd_feedback_summary(env).map_err(internal_err),
                     "speak.feedback_list" => {
-                        cmd_feedback_list(arguments, env).map_err(invalid_params_err)?
+                        cmd_feedback_list(arguments, env).map_err(invalid_params_err)
                     }
                     "speak.feedback_show" => {
-                        cmd_feedback_show(arguments, env, max_window).map_err(invalid_params_err)?
+                        cmd_feedback_show(arguments, env, max_window).map_err(invalid_params_err)
                     }
                     "speak.feedback_flag" => {
-                        cmd_feedback_flag(arguments, env).map_err(invalid_params_err)?
+                        cmd_feedback_flag(arguments, env).map_err(invalid_params_err)
                     }
                     "speak.feedback_label" => {
-                        cmd_feedback_label(arguments, env).map_err(invalid_params_err)?
+                        cmd_feedback_label(arguments, env).map_err(invalid_params_err)
                     }
-                    "speak.feedback_review" => cmd_feedback_review(arguments, env, max_window)
-                        .map_err(invalid_params_err)?,
+                    "speak.feedback_review" => {
+                        cmd_feedback_review(arguments, env, max_window).map_err(invalid_params_err)
+                    }
                     "speak.feedback_clusters" => cmd_feedback_clusters(arguments, env, max_window)
-                        .map_err(invalid_params_err)?,
-                    "speak.feedback_export" => cmd_feedback_export(arguments, env, max_window)
-                        .map_err(invalid_params_err)?,
-                    "speak.feedback_promote" => {
-                        cmd_feedback_promote(arguments, env).map_err(invalid_params_err)?
+                        .map_err(invalid_params_err),
+                    "speak.feedback_export" => {
+                        cmd_feedback_export(arguments, env, max_window).map_err(invalid_params_err)
                     }
-                    "speak.feedback_prune" => cmd_feedback_prune(env).map_err(internal_err)?,
-                    "speak.feedback_purge" => cmd_feedback_purge(env).map_err(internal_err)?,
+                    "speak.feedback_promote" => {
+                        cmd_feedback_promote(arguments, env, max_window).map_err(invalid_params_err)
+                    }
+                    "speak.feedback_prune" => cmd_feedback_prune(env).map_err(internal_err),
+                    "speak.feedback_purge" => cmd_feedback_purge(env).map_err(internal_err),
                     "speak.dict_suggestions_list" => {
-                        cmd_dict_suggestions_list(env).map_err(internal_err)?
+                        cmd_dict_suggestions_list(env).map_err(internal_err)
                     }
                     "speak.dict_suggestions_approve" => {
-                        cmd_dict_suggestions_approve(arguments, env).map_err(invalid_params_err)?
+                        cmd_dict_suggestions_decision(arguments, env, true)
+                            .map_err(invalid_params_err)
                     }
                     "speak.dict_suggestions_reject" => {
-                        cmd_dict_suggestions_reject(arguments, env).map_err(invalid_params_err)?
+                        cmd_dict_suggestions_decision(arguments, env, false)
+                            .map_err(invalid_params_err)
                     }
                     "speak.transcripts_list" => {
-                        cmd_transcripts_list(arguments, env).map_err(internal_err)?
+                        cmd_transcripts_list(arguments, env).map_err(internal_err)
                     }
-                    "speak.transcripts_get" => cmd_transcripts_get(arguments, env, max_window)
-                        .map_err(invalid_params_err)?,
+                    "speak.transcripts_get" => {
+                        cmd_transcripts_get(arguments, env, max_window).map_err(invalid_params_err)
+                    }
                     "speak.transcripts_export" => {
                         cmd_transcripts_export(arguments, env, max_window)
-                            .map_err(invalid_params_err)?
+                            .map_err(invalid_params_err)
                     }
-                    "speak.eval" => cmd_eval(arguments, env).map_err(invalid_params_err)?,
-                    unknown => {
-                        return Err(ErrorObject::new(
-                            ErrorCode::MethodNotFound,
-                            format!("command `{unknown}` not implemented"),
-                        ));
-                    }
+                    "speak.eval" => cmd_eval(arguments, env, ctx),
+                    unknown => Err(ErrorObject::new(
+                        ErrorCode::MethodNotFound,
+                        format!("command `{unknown}` not implemented"),
+                    )),
                 }
             }
         }
     };
+    let output_value = dispatch_res.map_err(|err| {
+        if string_has_secret(&err.message) {
+            ErrorObject::new(
+                ErrorCode::SecretRejected,
+                "Command error output failed zero-secret gate (RULE-036).",
+            )
+        } else {
+            err
+        }
+    })?;
 
     let output_map = match output_value {
         Value::Object(map) => map,
@@ -1940,16 +1953,18 @@ fn try_dispatch_live_command(
     ctx: &DispatchContext<'_>,
 ) -> Option<Result<Value, ErrorObject>> {
     match canonical_name {
-        "speak.start_dictation" => Some(parse_optional_bool(arguments, "command_mode").and_then(
-            |command_mode| {
-                relay_live_rpc(
-                    ServiceRpcRequest::DictationStart {
-                        command_mode: command_mode.unwrap_or(false),
-                    },
-                    ctx,
-                )
-            },
-        )),
+        "speak.start_dictation" => Some(
+            parse_optional_bool(arguments, "command_mode")
+                .map_err(invalid_params_err)
+                .and_then(|command_mode| {
+                    relay_live_rpc(
+                        ServiceRpcRequest::DictationStart {
+                            command_mode: command_mode.unwrap_or(false),
+                        },
+                        ctx,
+                    )
+                }),
+        ),
         "speak.stop_dictation" => Some(relay_live_rpc(ServiceRpcRequest::DictationStop, ctx)),
         "speak.cancel_dictation" => Some(relay_live_rpc(ServiceRpcRequest::DictationCancel, ctx)),
         "speak.meeting_start" => Some(relay_live_rpc(ServiceRpcRequest::MeetingStart, ctx)),
@@ -2223,6 +2238,25 @@ pub fn build_approval_required_data(
                     .and_then(Value::as_str)
                     .unwrap_or("<missing>")
             )],
+        ),
+        "speak.live_snapshot" => (
+            "Poll bounded live transcript turns from active session".to_owned(),
+            "vault:transcripts:read",
+            vec![format!(
+                "Read live transcript snapshot capped at {} bytes",
+                policy.max_window_bytes
+            )],
+        ),
+        "speak.transcripts_copy" => (
+            format!(
+                "Decrypt and copy transcript `{}` to transient pasteboard",
+                arguments
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<missing>")
+            ),
+            "vault:transcripts:read",
+            vec!["Decrypt transcript by ID and write to transient pasteboard".to_owned()],
         ),
         "speak.get_latest_dictation" => (
             "Decrypt bounded view of the latest dictation transcript".to_owned(),
@@ -3499,14 +3533,11 @@ where
     }
 }
 
-fn parse_optional_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, ErrorObject> {
+fn parse_optional_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(ErrorObject::new(
-            ErrorCode::InvalidParams,
-            format!("`{key}` must be a boolean"),
-        )),
+        Some(_) => Err(format!("`{key}` must be a boolean")),
     }
 }
 
@@ -3546,13 +3577,14 @@ fn validate_model_id(raw: &str) -> Result<&str, String> {
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err("`id` must be 1..=128 characters".to_owned());
     }
-    if trimmed.contains("..")
+    if trimmed.starts_with('-')
+        || trimmed.contains("..")
         || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(
-            "`id` must contain only ASCII alphanumeric, '-', '_', or '.' characters".to_owned(),
+            "`id` must start with an alphanumeric/dot/underscore and contain only ASCII alphanumeric, '-', '_', or '.' characters".to_owned(),
         );
     }
     Ok(trimmed)
@@ -3562,6 +3594,7 @@ fn cmd_start_dictation<K, C>(
     args: &Map<String, Value>,
     env: &AppEnv<K, C>,
     ctx: &DispatchContext<'_>,
+    max_window_bytes: usize,
 ) -> Result<Value, ErrorObject>
 where
     K: KeyProvider + Clone + Send + Sync + 'static,
@@ -3574,20 +3607,17 @@ where
         .map_err(invalid_params_err)?;
     let fixture_text = parse_optional_string(args, "fixture").map_err(invalid_params_err)?;
     let record_id = parse_optional_string(args, "id").map_err(invalid_params_err)?;
-    let no_save = parse_optional_bool(args, "no_save")?.unwrap_or(false);
-    let command_mode = parse_optional_bool(args, "command_mode")?.unwrap_or(false);
+    let no_save = parse_optional_bool(args, "no_save")
+        .map_err(invalid_params_err)?
+        .unwrap_or(false);
+    let command_mode = parse_optional_bool(args, "command_mode")
+        .map_err(invalid_params_err)?
+        .unwrap_or(false);
 
     if input_wav.is_some() || fixture_text.is_some() {
         if let Some(id) = &record_id {
             validate_transcript_id(id).map_err(|e| invalid_params_err(e.to_string()))?;
         }
-        let mut local_env = AppEnv {
-            paths: env.paths.clone(),
-            key_provider: env.key_provider.clone(),
-            feedback_key_provider: env.feedback_key_provider.clone(),
-            clipboard: &env.clipboard,
-            fixture_asr: None,
-        };
         let output = dispatch_command(
             CliCommand::Dictate {
                 input_wav,
@@ -3596,10 +3626,10 @@ where
                 no_save,
                 daemon: false,
             },
-            &mut local_env,
+            &mut borrowed_mut_env(env),
         )
         .map_err(|e| invalid_params_err(e.to_string()))?;
-        let (bounded_out, truncated) = truncate_utf8_bytes(output.trim(), ctx.max_window_bytes);
+        let (bounded_out, truncated) = truncate_utf8_bytes(output.trim(), max_window_bytes);
         return Ok(json!({
             "active": false,
             "state": "completed",
@@ -3688,13 +3718,6 @@ where
     }
 
     if ch0_wav.is_some() || ch1_wav.is_some() {
-        let mut local_env = AppEnv {
-            paths: env.paths.clone(),
-            key_provider: env.key_provider.clone(),
-            feedback_key_provider: env.feedback_key_provider.clone(),
-            clipboard: &env.clipboard,
-            fixture_asr: None,
-        };
         let output = dispatch_command(
             CliCommand::MeetingStart {
                 per_app_bundle_ids,
@@ -3703,7 +3726,7 @@ where
                 ch0_wav,
                 ch1_wav,
             },
-            &mut local_env,
+            &mut borrowed_mut_env(env),
         )
         .map_err(|e| invalid_params_err(e.to_string()))?;
         return Ok(json!({
@@ -3715,18 +3738,7 @@ where
         }));
     }
 
-    if ctx.rpc_handler.is_some() {
-        return relay_live_rpc(ServiceRpcRequest::MeetingStart, ctx);
-    }
-
     if has_params {
-        let mut local_env = AppEnv {
-            paths: env.paths.clone(),
-            key_provider: env.key_provider.clone(),
-            feedback_key_provider: env.feedback_key_provider.clone(),
-            clipboard: &env.clipboard,
-            fixture_asr: None,
-        };
         let output = dispatch_command(
             CliCommand::MeetingStart {
                 per_app_bundle_ids: per_app_bundle_ids.clone(),
@@ -3735,7 +3747,7 @@ where
                 ch0_wav: None,
                 ch1_wav: None,
             },
-            &mut local_env,
+            &mut borrowed_mut_env(env),
         )
         .map_err(|e| invalid_params_err(e.to_string()))?;
         return Ok(json!({
@@ -3768,6 +3780,22 @@ where
         ));
     }
     if let Some(id) = id {
+        if !require_id
+            && let Some(policy) = ctx.policy
+            && policy.mode == PolicyTier::PromptUser
+        {
+            let mut err = ErrorObject::new(
+                ErrorCode::ApprovalRequired,
+                "Copying a specific transcript by ID requires approval via speak.transcripts_copy.",
+            );
+            err.data = Some(json_object(build_approval_required_data(
+                "speak.transcripts_copy",
+                "owo_speak_transcripts_copy",
+                args,
+                policy,
+            )));
+            return Err(err);
+        }
         validate_transcript_id(&id).map_err(|e| invalid_params_err(e.to_string()))?;
         let store = TranscriptStore::open(&env.paths.store_dir, env.key_provider.clone())
             .map_err(|e| internal_err(e.to_string()))?;
@@ -3828,23 +3856,33 @@ fn cmd_live_snapshot(
             entries: Vec::new(),
         },
     };
-    let cap = max_window_bytes.clamp(MIN_TRANSCRIPT_WINDOW_BYTES, MAX_TRANSCRIPT_WINDOW_BYTES);
+    let cap = max_window_bytes;
     let mut used = 0_usize;
     let mut truncated = false;
     let mut kept = Vec::with_capacity(snapshot.entries.len());
-    for entry in snapshot.entries.drain(..) {
+    for mut entry in snapshot.entries.drain(..) {
         let len = entry.text.len();
         if used.saturating_add(len) > cap {
             truncated = true;
+            if kept.is_empty() {
+                let (head, _) = truncate_utf8_bytes(&entry.text, cap);
+                entry.text = head.to_owned();
+                kept.push(entry);
+            }
             break;
         }
         used = used.saturating_add(len);
         kept.push(entry);
     }
+    let effective_latest_seq = if truncated {
+        kept.last().map_or(after_seq, |e| e.seq)
+    } else {
+        snapshot.latest_seq
+    };
     Ok(json!({
         "mode": snapshot.mode,
         "record_id": snapshot.record_id,
-        "latest_seq": snapshot.latest_seq,
+        "latest_seq": effective_latest_seq,
         "max_window_bytes": cap,
         "truncated": truncated,
         "entries": kept
@@ -3859,7 +3897,7 @@ where
     K: KeyProvider + Clone,
     C: ClipboardCopier,
 {
-    let cap = max_window_bytes.clamp(MIN_TRANSCRIPT_WINDOW_BYTES, MAX_TRANSCRIPT_WINDOW_BYTES);
+    let cap = max_window_bytes;
     if !env.paths.store_dir.exists() {
         return Ok(json!({
             "found": false,
@@ -3935,14 +3973,39 @@ fn run_owo_fetch_json(args: &[String]) -> Result<Value, String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
-        return Err(if detail.is_empty() {
+        let (bounded, _) = truncate_utf8_bytes(detail, 512);
+        return Err(if bounded.is_empty() {
             format!("owo-fetch exited with status {}", output.status)
         } else {
-            format!("owo-fetch failed: {detail}")
+            format!("owo-fetch failed: {bounded}")
         });
+    }
+    if output.stdout.len() > MAX_FRAME_BYTES {
+        return Err(format!(
+            "owo-fetch output ({} bytes) exceeds {MAX_FRAME_BYTES}-byte cap",
+            output.stdout.len()
+        ));
     }
     serde_json::from_slice(&output.stdout)
         .map_err(|err| format!("failed to parse owo-fetch JSON output: {err}"))
+}
+
+fn resolve_models_dest<K, C>(
+    args: &Map<String, Value>,
+    env: &AppEnv<K, C>,
+) -> Result<PathBuf, String>
+where
+    K: KeyProvider,
+    C: ClipboardCopier,
+{
+    match parse_optional_string(args, "dest")? {
+        Some(raw) => {
+            let p = validate_safe_input_path(&raw, "dest")?;
+            validate_non_tmp_dir(&p).map_err(|e| e.to_string())?;
+            Ok(p)
+        }
+        None => Ok(env.paths.models_dir.clone()),
+    }
 }
 
 fn cmd_models_list() -> Result<Value, String> {
@@ -3973,14 +4036,7 @@ where
     let id_raw = parse_optional_string(args, "id")?
         .ok_or_else(|| "`id` string is required for speak.models_download".to_owned())?;
     let id = validate_model_id(&id_raw)?;
-    let dest = match parse_optional_string(args, "dest")? {
-        Some(raw) => {
-            let p = validate_safe_input_path(&raw, "dest")?;
-            validate_non_tmp_dir(&p).map_err(|e| e.to_string())?;
-            p
-        }
-        None => env.paths.models_dir.clone(),
-    };
+    let dest = resolve_models_dest(args, env)?;
     run_owo_fetch_json(&[
         "--download".to_owned(),
         id.to_owned(),
@@ -4001,18 +4057,8 @@ where
     let id_raw = parse_optional_string(args, "id")?
         .ok_or_else(|| "`id` string is required for speak.models_import".to_owned())?;
     let id = validate_model_id(&id_raw)?;
-    let dest = match parse_optional_string(args, "dest")? {
-        Some(raw) => {
-            let p = validate_safe_input_path(&raw, "dest")?;
-            validate_non_tmp_dir(&p).map_err(|e| e.to_string())?;
-            p
-        }
-        None => env.paths.models_dir.clone(),
-    };
-    let allow_unpinned = args
-        .get("allow_unpinned")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let dest = resolve_models_dest(args, env)?;
+    let allow_unpinned = parse_optional_bool(args, "allow_unpinned")?.unwrap_or(false);
     let mut cli_args = vec![
         "--import".to_owned(),
         src.display().to_string(),
@@ -4026,6 +4072,31 @@ where
         cli_args.push("--allow-unpinned".to_owned());
     }
     run_owo_fetch_json(&cli_args)
+}
+
+fn bounded_feedback_json(
+    out: &str,
+    field: &str,
+    raw: bool,
+    cap: usize,
+    id: Option<&str>,
+) -> Result<Value, String> {
+    let mut map = Map::new();
+    if let Some(id_val) = id {
+        map.insert("id".to_owned(), json!(id_val));
+    }
+    map.insert("redacted".to_owned(), json!(!raw));
+    map.insert("max_window_bytes".to_owned(), json!(cap));
+    if out.len() <= cap {
+        let parsed: Value = serde_json::from_str(out).map_err(|e| e.to_string())?;
+        map.insert("truncated".to_owned(), json!(false));
+        map.insert(field.to_owned(), parsed);
+    } else {
+        let (bounded, _) = truncate_utf8_bytes(out, cap);
+        map.insert("truncated".to_owned(), json!(true));
+        map.insert("content".to_owned(), json!(bounded));
+    }
+    Ok(Value::Object(map))
 }
 
 fn cmd_feedback_list<K, C>(args: &Map<String, Value>, env: &AppEnv<K, C>) -> Result<Value, String>
@@ -4046,18 +4117,9 @@ where
             n
         }
     };
-    let flagged_only = args
-        .get("flagged_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let edited_only = args
-        .get("edited_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let with_audio_only = args
-        .get("with_audio_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let flagged_only = parse_optional_bool(args, "flagged_only")?.unwrap_or(false);
+    let edited_only = parse_optional_bool(args, "edited_only")?.unwrap_or(false);
+    let with_audio_only = parse_optional_bool(args, "with_audio_only")?.unwrap_or(false);
     let out = dispatch_feedback_command(
         FeedbackCommand::List {
             limit,
@@ -4089,7 +4151,7 @@ where
     let id =
         parse_optional_string(args, "id")?.ok_or_else(|| "`id` string is required".to_owned())?;
     validate_transcript_id(&id).map_err(|e| e.to_string())?;
-    let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
+    let raw = parse_optional_bool(args, "raw")?.unwrap_or(false);
     let out = dispatch_feedback_command(
         FeedbackCommand::Show {
             id: id.clone(),
@@ -4099,25 +4161,7 @@ where
         &mut borrowed_mut_env(env),
     )
     .map_err(|e| e.to_string())?;
-    let cap = max_window_bytes.clamp(MIN_TRANSCRIPT_WINDOW_BYTES, MAX_TRANSCRIPT_WINDOW_BYTES);
-    if out.len() <= cap {
-        let trace: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
-        return Ok(json!({
-            "id": id,
-            "redacted": !raw,
-            "max_window_bytes": cap,
-            "truncated": false,
-            "trace": trace
-        }));
-    }
-    let (bounded, _) = truncate_utf8_bytes(&out, cap);
-    Ok(json!({
-        "id": id,
-        "redacted": !raw,
-        "max_window_bytes": cap,
-        "truncated": true,
-        "content": bounded
-    }))
+    bounded_feedback_json(&out, "trace", raw, max_window_bytes, Some(&id))
 }
 
 fn cmd_feedback_flag<K, C>(args: &Map<String, Value>, env: &AppEnv<K, C>) -> Result<Value, String>
@@ -4157,15 +4201,25 @@ where
     let note = parse_optional_string(args, "note")?;
     let tags: Vec<String> = match args.get("tags") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "`tags` items must be non-empty strings".to_owned())
-            })
-            .collect::<Result<Vec<_>, _>>()?,
+        Some(Value::Array(items)) => {
+            if items.len() > 32 {
+                return Err("`tags` cannot exceed 32 items".to_owned());
+            }
+            items
+                .iter()
+                .map(|v| {
+                    let s = v
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "`tags` items must be non-empty strings".to_owned())?;
+                    if s.chars().count() > 64 {
+                        return Err("`tags` items cannot exceed 64 characters".to_owned());
+                    }
+                    Ok(s.to_owned())
+                })
+                .collect::<Result<Vec<_>, String>>()?
+        }
         Some(_) => return Err("`tags` must be an array of strings".to_owned()),
     };
     let out = dispatch_feedback_command(
@@ -4195,7 +4249,7 @@ where
     C: ClipboardCopier,
 {
     let since = parse_optional_string(args, "since")?.unwrap_or_else(|| "7d".to_owned());
-    let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
+    let raw = parse_optional_bool(args, "raw")?.unwrap_or(false);
     let out = dispatch_feedback_command(
         FeedbackCommand::Review {
             since,
@@ -4205,23 +4259,7 @@ where
         &mut borrowed_mut_env(env),
     )
     .map_err(|e| e.to_string())?;
-    let cap = max_window_bytes.clamp(MIN_TRANSCRIPT_WINDOW_BYTES, MAX_TRANSCRIPT_WINDOW_BYTES);
-    if out.len() <= cap {
-        let parsed: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
-        return Ok(json!({
-            "redacted": !raw,
-            "max_window_bytes": cap,
-            "truncated": false,
-            "review": parsed
-        }));
-    }
-    let (bounded, _) = truncate_utf8_bytes(&out, cap);
-    Ok(json!({
-        "redacted": !raw,
-        "max_window_bytes": cap,
-        "truncated": true,
-        "content": bounded
-    }))
+    bounded_feedback_json(&out, "review", raw, max_window_bytes, None)
 }
 
 fn cmd_feedback_clusters<K, C>(
@@ -4234,7 +4272,7 @@ where
     C: ClipboardCopier,
 {
     let since = parse_optional_string(args, "since")?;
-    let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
+    let raw = parse_optional_bool(args, "raw")?.unwrap_or(false);
     let out = dispatch_feedback_command(
         FeedbackCommand::Clusters {
             since,
@@ -4244,23 +4282,7 @@ where
         &mut borrowed_mut_env(env),
     )
     .map_err(|e| e.to_string())?;
-    let cap = max_window_bytes.clamp(MIN_TRANSCRIPT_WINDOW_BYTES, MAX_TRANSCRIPT_WINDOW_BYTES);
-    if out.len() <= cap {
-        let parsed: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
-        return Ok(json!({
-            "redacted": !raw,
-            "max_window_bytes": cap,
-            "truncated": false,
-            "clusters": parsed
-        }));
-    }
-    let (bounded, _) = truncate_utf8_bytes(&out, cap);
-    Ok(json!({
-        "redacted": !raw,
-        "max_window_bytes": cap,
-        "truncated": true,
-        "content": bounded
-    }))
+    bounded_feedback_json(&out, "clusters", raw, max_window_bytes, None)
 }
 
 fn cmd_feedback_export<K, C>(
@@ -4284,7 +4306,7 @@ where
         }
     };
     let since = parse_optional_string(args, "since")?;
-    let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
+    let raw = parse_optional_bool(args, "raw")?.unwrap_or(false);
     let out_path = parse_optional_string(args, "out_path")?
         .map(|s| validate_safe_input_path(&s, "out_path"))
         .transpose()?;
@@ -4306,13 +4328,12 @@ where
             "message": out.trim()
         }));
     }
-    let cap = max_window_bytes.clamp(MIN_TRANSCRIPT_WINDOW_BYTES, MAX_TRANSCRIPT_WINDOW_BYTES);
-    let (bounded, truncated) = truncate_utf8_bytes(&out, cap);
+    let (bounded, truncated) = truncate_utf8_bytes(&out, max_window_bytes);
     Ok(json!({
         "status": "exported_inline",
         "format": format_str,
         "redacted": !raw,
-        "max_window_bytes": cap,
+        "max_window_bytes": max_window_bytes,
         "truncated": truncated,
         "content": bounded
     }))
@@ -4321,6 +4342,7 @@ where
 fn cmd_feedback_promote<K, C>(
     args: &Map<String, Value>,
     env: &AppEnv<K, C>,
+    max_window_bytes: usize,
 ) -> Result<Value, String>
 where
     K: KeyProvider + Clone + Send + Sync + 'static,
@@ -4329,10 +4351,7 @@ where
     let id =
         parse_optional_string(args, "id")?.ok_or_else(|| "`id` string is required".to_owned())?;
     validate_transcript_id(&id).map_err(|e| e.to_string())?;
-    let sanitize = args
-        .get("sanitize")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let sanitize = parse_optional_bool(args, "sanitize")?.unwrap_or(true);
     let out_path = parse_optional_string(args, "out_path")?
         .map(|s| validate_safe_input_path(&s, "out_path"))
         .transpose()?;
@@ -4348,10 +4367,21 @@ where
         &mut borrowed_mut_env(env),
     )
     .map_err(|e| e.to_string())?;
+    if out_path.is_none() && out.len() > max_window_bytes {
+        let (bounded, _) = truncate_utf8_bytes(&out, max_window_bytes);
+        return Ok(json!({
+            "status": "promoted",
+            "id": id,
+            "max_window_bytes": max_window_bytes,
+            "truncated": true,
+            "content": bounded
+        }));
+    }
     if let Ok(parsed) = serde_json::from_str::<Value>(&out) {
         return Ok(json!({
             "status": "promoted",
             "id": id,
+            "truncated": false,
             "case": parsed
         }));
     }
@@ -4393,9 +4423,10 @@ where
     }))
 }
 
-fn cmd_dict_suggestions_approve<K, C>(
+fn cmd_dict_suggestions_decision<K, C>(
     args: &Map<String, Value>,
     env: &AppEnv<K, C>,
+    approve: bool,
 ) -> Result<Value, String>
 where
     K: KeyProvider + Clone + Send + Sync + 'static,
@@ -4403,46 +4434,35 @@ where
 {
     let term = parse_optional_string(args, "term")?
         .ok_or_else(|| "`term` string is required".to_owned())?;
+    let sub = if approve {
+        DictSuggestionsCommand::Approve { term: term.clone() }
+    } else {
+        DictSuggestionsCommand::Reject { term: term.clone() }
+    };
     let out = dispatch_feedback_command(
-        FeedbackCommand::DictSuggestions(DictSuggestionsCommand::Approve { term: term.clone() }),
+        FeedbackCommand::DictSuggestions(sub),
         &mut borrowed_mut_env(env),
     )
     .map_err(|e| e.to_string())?;
     Ok(json!({
-        "status": "approved",
+        "status": if approve { "approved" } else { "rejected" },
         "term": term,
         "message": out.trim()
     }))
 }
 
-fn cmd_dict_suggestions_reject<K, C>(
+fn cmd_eval<K, C>(
     args: &Map<String, Value>,
     env: &AppEnv<K, C>,
-) -> Result<Value, String>
+    ctx: &DispatchContext<'_>,
+) -> Result<Value, ErrorObject>
 where
     K: KeyProvider + Clone + Send + Sync + 'static,
     C: ClipboardCopier,
 {
-    let term = parse_optional_string(args, "term")?
-        .ok_or_else(|| "`term` string is required".to_owned())?;
-    let out = dispatch_feedback_command(
-        FeedbackCommand::DictSuggestions(DictSuggestionsCommand::Reject { term: term.clone() }),
-        &mut borrowed_mut_env(env),
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(json!({
-        "status": "rejected",
-        "term": term,
-        "message": out.trim()
-    }))
-}
-
-fn cmd_eval<K, C>(args: &Map<String, Value>, env: &AppEnv<K, C>) -> Result<Value, String>
-where
-    K: KeyProvider + Clone + Send + Sync + 'static,
-    C: ClipboardCopier,
-{
-    let suite_str = parse_optional_string(args, "suite")?.unwrap_or_else(|| "all".to_owned());
+    let suite_str = parse_optional_string(args, "suite")
+        .map_err(invalid_params_err)?
+        .unwrap_or_else(|| "all".to_owned());
     let suite = match suite_str.to_ascii_lowercase().as_str() {
         "all" => EvalSuiteFilter::All,
         "s1" => EvalSuiteFilter::S1,
@@ -4452,37 +4472,47 @@ where
         "dogfood" => EvalSuiteFilter::Dogfood,
         "dogfood-audio" => EvalSuiteFilter::DogfoodAudio,
         other => {
-            return Err(format!(
+            return Err(invalid_params_err(format!(
                 "invalid eval suite `{other}` (use all|s1|s2|s3|wispr|dogfood|dogfood-audio)"
-            ));
+            )));
         }
     };
-    let backend_str =
-        parse_optional_string(args, "backend")?.unwrap_or_else(|| "deterministic".to_owned());
+    let backend_str = parse_optional_string(args, "backend")
+        .map_err(invalid_params_err)?
+        .unwrap_or_else(|| "deterministic".to_owned());
     let backend = match backend_str.to_ascii_lowercase().as_str() {
         "auto" => EvalBackendChoice::Auto,
         "qwen3" => EvalBackendChoice::Qwen3,
         "deterministic" => EvalBackendChoice::Deterministic,
         other => {
-            return Err(format!(
+            return Err(invalid_params_err(format!(
                 "invalid eval backend `{other}` (use auto|qwen3|deterministic)"
-            ));
+            )));
         }
     };
-    let dataset = parse_optional_string(args, "dataset")?
+    let dataset = parse_optional_string(args, "dataset")
+        .map_err(invalid_params_err)?
         .map(|s| validate_safe_input_path(&s, "dataset"))
-        .transpose()?;
-    let baseline = parse_optional_string(args, "baseline")?
+        .transpose()
+        .map_err(invalid_params_err)?;
+    let baseline = parse_optional_string(args, "baseline")
+        .map_err(invalid_params_err)?
         .map(|s| validate_safe_input_path(&s, "baseline"))
-        .transpose()?;
-    let compare_last = args
-        .get("compare_last")
-        .and_then(Value::as_bool)
+        .transpose()
+        .map_err(invalid_params_err)?;
+    let compare_last = parse_optional_bool(args, "compare_last")
+        .map_err(invalid_params_err)?
         .unwrap_or(false);
-    let record_history = args
-        .get("record_history")
-        .and_then(Value::as_bool)
+    let record_history = parse_optional_bool(args, "record_history")
+        .map_err(invalid_params_err)?
         .unwrap_or(false);
+
+    if record_history && ctx.policy.is_some_and(|p| p.mode == PolicyTier::ReadOnly) {
+        return Err(ErrorObject::new(
+            ErrorCode::PolicyDenied,
+            "services.speak.mode is read-only; record_history writes to eval_history.enc are denied",
+        ));
+    }
 
     let out = run_eval_in_env(
         &mut borrowed_mut_env(env),
@@ -4494,8 +4524,8 @@ where
         record_history,
         true,
     )
-    .map_err(|e| e.to_string())?;
-    serde_json::from_str(&out).map_err(|e| e.to_string())
+    .map_err(|e| invalid_params_err(e.to_string()))?;
+    serde_json::from_str(&out).map_err(|e| internal_err(e.to_string()))
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (&str, bool) {

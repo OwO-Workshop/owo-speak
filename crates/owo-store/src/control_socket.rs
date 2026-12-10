@@ -110,6 +110,11 @@ fn default_page_limit() -> usize {
     DEFAULT_PAGE_LIMIT
 }
 
+/// Serde `skip_serializing_if` predicate keeping default `false` flags off the wire.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// macOS TCC permission kinds controllable via `permissions.request` on `control.sock`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -158,7 +163,7 @@ pub enum ServiceRpcRequest {
     #[serde(rename = "dictation.start")]
     DictationStart {
         /// When `true`, start or upgrade directly into Command Mode.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_false")]
         command_mode: bool,
     },
     /// Stop/commit active dictation capture.
@@ -453,7 +458,7 @@ pub enum ControlRequest {
     #[serde(rename = "dictation.start")]
     DictationStart {
         /// When `true`, start or upgrade directly into Command Mode.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_false")]
         command_mode: bool,
     },
     /// Service RPC: stop/commit active dictation capture.
@@ -1995,18 +2000,6 @@ impl ControlSocketHandle {
     ) -> u64 {
         self.runtime
             .push_live_transcript(timestamp_ms, speaker, text, is_final)
-    }
-
-    /// Returns a bounded in-memory live transcript snapshot after `after_seq`.
-    pub fn live_snapshot(&self, after_seq: u64) -> StoreResult<LiveSnapshotResponse> {
-        let guard = self
-            .runtime
-            .live_transcript
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned {
-                context: "control socket live transcript buffer",
-            })?;
-        Ok(guard.snapshot(after_seq))
     }
 
     /// Returns a thread-safe [`LiveSnapshotProvider`] backed by this server's live transcript ring.
