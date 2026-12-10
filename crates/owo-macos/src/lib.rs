@@ -145,8 +145,8 @@ pub use status::{
     open_system_settings_pane,
 };
 pub use status_bar::{
-    MenuBarAction, MenuBarActionCallback, OwOStatusBarItem, resolve_app_bundle_from_exe,
-    resolve_current_app_bundle, spawn_app_relaunch, validate_app_bundle_path,
+    MenuBarAction, MenuBarActionCallback, OwOStatusBarItem, resolve_current_app_bundle,
+    spawn_app_relaunch,
 };
 pub use theme::{
     DEFAULT_THEME_PRESET, EMBEDDED_THEMES_JSON, MAX_THEME_CATALOG_BYTES, MAX_THEME_CONFIG_BYTES,

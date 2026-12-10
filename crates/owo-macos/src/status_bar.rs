@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -33,20 +33,12 @@ fn is_clean_absolute_path(path: &Path) -> bool {
     if !path.is_absolute() || bytes.contains(&0) {
         return false;
     }
-    if bytes
+    !bytes
         .split(|&b| b == b'/')
         .any(|seg| seg == b"." || seg == b"..")
-    {
-        return false;
-    }
-    !path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
 }
 
-/// Validates that `path` is a clean, absolute `.app` bundle path with no traversal segments.
-#[must_use]
-pub fn validate_app_bundle_path(path: &Path) -> Option<PathBuf> {
+fn validate_app_bundle_path(path: &Path) -> Option<PathBuf> {
     if !is_clean_absolute_path(path) {
         return None;
     }
@@ -61,9 +53,7 @@ pub fn validate_app_bundle_path(path: &Path) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 
-/// Resolves the enclosing `.app` bundle path from an executable path `<Bundle>.app/Contents/MacOS/<bin>`.
-#[must_use]
-pub fn resolve_app_bundle_from_exe(exe_path: &Path) -> Option<PathBuf> {
+fn resolve_app_bundle_from_exe(exe_path: &Path) -> Option<PathBuf> {
     if !is_clean_absolute_path(exe_path) {
         return None;
     }
@@ -79,12 +69,20 @@ pub fn resolve_app_bundle_from_exe(exe_path: &Path) -> Option<PathBuf> {
     validate_app_bundle_path(bundle_dir)
 }
 
-/// Resolves the current running process's `.app` bundle directory, returning `None` if not inside a `.app`.
+fn is_real_app_bundle_dir(path: &Path) -> bool {
+    let bundle_ok = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir());
+    let macos_ok = std::fs::symlink_metadata(path.join("Contents/MacOS"))
+        .is_ok_and(|meta| meta.file_type().is_dir());
+    bundle_ok && macos_ok
+}
+
+/// Resolves the current running process's `.app` bundle directory, returning `None` if not inside
+/// a real, non-symlink `.app` bundle.
 #[must_use]
 pub fn resolve_current_app_bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let bundle = resolve_app_bundle_from_exe(&exe)?;
-    bundle.is_dir().then_some(bundle)
+    is_real_app_bundle_dir(&bundle).then_some(bundle)
 }
 
 /// Relaunches a validated `.app` bundle directory via `/usr/bin/open -n <bundle_path>` (no shell).
@@ -95,10 +93,10 @@ pub fn spawn_app_relaunch(bundle_path: &Path) -> io::Result<()> {
             "relaunch target must be an absolute .app bundle path",
         )
     })?;
-    if !validated.is_dir() {
+    if !is_real_app_bundle_dir(&validated) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "relaunch target .app bundle directory does not exist",
+            "relaunch target .app bundle directory is missing or not a real directory",
         ));
     }
     let _child = Command::new("/usr/bin/open")
@@ -125,14 +123,16 @@ define_class!(
     impl OwOStatusBarTarget {
         #[unsafe(method(onRestartClicked:))]
         fn on_restart_clicked(&self, _sender: Option<&AnyObject>) {
-            if let Some(cb) = self.ivars().callback.borrow().as_ref() {
+            let cb = self.ivars().callback.borrow().clone();
+            if let Some(cb) = cb {
                 cb(MenuBarAction::Restart);
             }
         }
 
         #[unsafe(method(onQuitClicked:))]
         fn on_quit_clicked(&self, _sender: Option<&AnyObject>) {
-            if let Some(cb) = self.ivars().callback.borrow().as_ref() {
+            let cb = self.ivars().callback.borrow().clone();
+            if let Some(cb) = cb {
                 cb(MenuBarAction::Quit);
             }
         }
@@ -301,7 +301,8 @@ mod tests {
     }
 
     #[test]
-    fn spawn_app_relaunch_rejects_invalid_and_missing_paths_without_panicking() {
+    fn spawn_app_relaunch_rejects_invalid_missing_and_symlink_paths_without_panicking()
+    -> io::Result<()> {
         let invalid = spawn_app_relaunch(Path::new("/Applications/not-an-app"));
         assert_eq!(
             invalid.err().map(|e| e.kind()),
@@ -313,5 +314,34 @@ mod tests {
             missing.err().map(|e| e.kind()),
             Some(io::ErrorKind::NotFound)
         );
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(manifest_dir.as_path());
+        let base = workspace_root
+            .join("target/test-tmp")
+            .join(format!("owo-macos-status-bar-{}", std::process::id()));
+        if let Err(err) = std::fs::remove_dir_all(&base)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            return Err(err);
+        }
+        let real_target = base.join("Real.app");
+        std::fs::create_dir_all(real_target.join("Contents/MacOS"))?;
+        let symlink_app = base.join("Symlink.app");
+        std::os::unix::fs::symlink(&real_target, &symlink_app)?;
+
+        assert!(is_real_app_bundle_dir(&real_target));
+        assert!(!is_real_app_bundle_dir(&symlink_app));
+        let symlink_res = spawn_app_relaunch(&symlink_app);
+        assert_eq!(
+            symlink_res.err().map(|e| e.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+
+        std::fs::remove_dir_all(&base)?;
+        Ok(())
     }
 }
