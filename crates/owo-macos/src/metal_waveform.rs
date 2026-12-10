@@ -53,7 +53,7 @@ pub const UNIFORM_RING_SLOTS: usize = 3;
 /// Byte stride between uniform slots: Metal's constant-buffer offset alignment (`256`), which
 /// also covers the 96-byte [`OwoPillUniforms`].
 pub const UNIFORM_SLOT_STRIDE_BYTES: usize = 256;
-/// Duration (seconds) of the `Starting` spin-up bar-rise entrance envelope (`300 ms`).
+/// Duration (seconds) of the `Starting` spin-up ticking-clock entrance envelope (`300 ms`).
 pub const SPIN_UP_ANIMATION_DURATION_SECS: f32 = 0.30;
 /// Duration (seconds) of the ready-to-speak visual pop upon entering Listening from Starting.
 pub const READY_BURST_DURATION_SECS: f32 = 0.30;
@@ -614,7 +614,7 @@ impl OwOMetalDisplayLinkDelegate {
 }
 
 /// Applies state-entry transition envelopes to `uniforms` without altering the locked 96-byte ABI:
-/// - `Starting`: drives `pulse` from `0.0` to `1.0` over `300 ms` for the spin-up bar-rise cue.
+/// - `Starting`: drives `pulse` from `0.0` to `1.0` over `300 ms` for the spin-up ticking-clock cue.
 /// - `Listening` / `CommandListening`: drives `peak` as a `300 ms` ready-to-speak burst when
 ///   transitioning from `Starting` (and `0.0` otherwise so audio peaks do not trigger the burst).
 /// - `Committed`: drives `pulse` from `0.0` to `1.0` over `600 ms` for the SDF checkmark animation.
@@ -1317,5 +1317,64 @@ mod tests {
         }
         std::fs::remove_dir_all(&scratch)?;
         Ok(())
+    }
+
+    #[test]
+    fn starting_mode_uses_clock_early_return_and_theme_uniforms()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mode9_pos = OWO_PILL_MSL_SOURCE
+            .find("if (u.mode == 9u)")
+            .ok_or("owo_pill.metal must handle mode 9 (HudState::Starting)")?;
+        let bar_loop_pos = OWO_PILL_MSL_SOURCE
+            .find("constexpr uint BAR_COUNT")
+            .ok_or("owo_pill.metal must define BAR_COUNT for waveform bars")?;
+        assert!(
+            mode9_pos < bar_loop_pos,
+            "mode == 9u must early-return before the waveform bar loop"
+        );
+        assert!(
+            !OWO_PILL_MSL_SOURCE[bar_loop_pos..].contains("u.mode == 9u"),
+            "mode == 9u must not remain inside the waveform bar loop"
+        );
+
+        let clock_block = &OWO_PILL_MSL_SOURCE[mode9_pos..bar_loop_pos];
+        assert!(clock_block.contains("return float4("));
+        assert!(clock_block.contains("u.tint_color"));
+        assert!(clock_block.contains("u.secondary_color"));
+        assert!(clock_block.contains("u.pulse"));
+        assert!(clock_block.contains("u.time_sec"));
+        assert!(
+            !clock_block.contains("float3("),
+            "mode == 9u clock must derive all colors from theme uniforms with no hardcoded float3 literals"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn starting_uniforms_propagate_active_theme_colors_and_clamp_past_spin_up() {
+        let mut custom_theme = HudState::Starting.theme();
+        custom_theme.accent = crate::hud::OwOColor::rgba(0xFF, 0x5A, 0x36, 0.95);
+        custom_theme.secondary_ink = crate::hud::OwOColor::rgb(0xE8, 0xF4, 0xF8);
+
+        let mut u = OwoPillUniforms::from_frame_with_theme(
+            HudState::Starting,
+            custom_theme,
+            WaveformSnapshot::default(),
+            [240.0, 72.0],
+            1.75,
+            2.0,
+        );
+        assert_eq!(u.mode, 9);
+        assert_eq!(u.tint_color, custom_theme.accent.to_rgba_f32());
+        assert_eq!(u.secondary_color, custom_theme.secondary_ink.to_rgba_f32());
+
+        apply_state_transition_uniforms(
+            &mut u,
+            HudState::Starting,
+            false,
+            SPIN_UP_ANIMATION_DURATION_SECS + 0.5,
+        );
+        assert_eq!(u.pulse, 1.0);
+        assert!((u.time_sec - 1.75).abs() < 1e-6);
     }
 }

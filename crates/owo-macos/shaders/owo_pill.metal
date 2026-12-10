@@ -81,11 +81,11 @@ vertex VertexOut owo_pill_vertex(uint vid [[vertex_id]]) {
 }
 
 /// Procedural SDF fragment shader drawing the OwO Pill's 8 anti-aliased capsule bars (or a
-/// procedural SDF checkmark in Committed mode) with a soft halo, on a transparent background,
-/// as premultiplied RGBA.
+/// procedural SDF ticking clock in Starting mode, or a checkmark in Committed mode) with a soft
+/// halo, on a transparent background, as premultiplied RGBA.
 ///
 /// Modes follow `HudState::shader_mode`: 0 Hidden and 8 Resting draw nothing; 9 Starting draws
-/// an ease-out spin-up bar-rise shimmer driven by `pulse`; 10 MeetingDetected draws a calm
+/// an animated ticking clock SDF driven by `pulse` and `time_sec`; 10 MeetingDetected draws a calm
 /// breathing indicator; 2 Processing a high-contrast amber traveling wave; 4 Committed draws a
 /// procedural SDF checkmark with a green bloom driven by `pulse`; 5 Error a fast alert wave;
 /// 6 Sleeping a low idle breath; Listening / CommandListening / MeetingRecording draw live bands
@@ -136,6 +136,62 @@ fragment float4 owo_pill_fragment(
         return float4(color * alpha, alpha);
     }
 
+    if (u.mode == 9u) {
+        float progress = clamp(u.pulse, 0.0f, 1.0f);
+        float ease = progress * (2.0f - progress);
+        float arc = sin(progress * 3.14159265f);
+        float scale = mix(0.84f, 1.0f, ease) + 0.03f * arc;
+        float2 cp = p / scale;
+        float c_aa = aa / scale;
+        float r = length(cp);
+
+        float ring_d = abs(r - 0.285f) - 0.032f;
+
+        float2 ap = abs(cp);
+        float ticks_d = min(
+            sd_segment(ap, float2(0.0f, 0.195f), float2(0.0f, 0.232f)),
+            sd_segment(ap, float2(0.195f, 0.0f), float2(0.232f, 0.0f))
+        ) - 0.015f;
+
+        float hour_angle = -0.95f + u.time_sec * 0.45f;
+        float2 hour_tip = float2(sin(hour_angle), cos(hour_angle)) * 0.120f;
+        float hour_d = sd_segment(cp, float2(0.0f), hour_tip) - 0.024f;
+
+        float tick_phase = u.time_sec * 4.0f + progress * 2.0f;
+        float tick_step = floor(tick_phase);
+        float tick_snap = smoothstep(0.0f, 0.35f, fract(tick_phase));
+        float sweep_angle = (tick_step + tick_snap) * 0.52359878f;
+        float2 sweep_tip = float2(sin(sweep_angle), cos(sweep_angle)) * 0.182f;
+        float sweep_d = sd_segment(cp, float2(0.0f), sweep_tip) - 0.019f;
+
+        float pivot_d = r - 0.034f;
+        float hands_d = min(min(hour_d, sweep_d), pivot_d);
+        float clock_d = min(ring_d, min(ticks_d, hands_d));
+
+        float ring_fill = 1.0f - smoothstep(-c_aa, c_aa, ring_d);
+        float ticks_fill = 1.0f - smoothstep(-c_aa, c_aa, ticks_d);
+        float hands_fill = 1.0f - smoothstep(-c_aa, c_aa, hands_d);
+
+        float bloom_env = 0.35f + 0.65f * arc;
+        float clock_glow = exp(-max(clock_d, 0.0f) * 16.0f) * (0.24f + 0.30f * bloom_env);
+        float radial_bloom = exp(-dot(cp, cp) * 6.5f) * 0.16f * bloom_env;
+
+        float3 accent = u.tint_color.rgb;
+        float3 secondary = u.secondary_color.rgb;
+        float3 ring_color = mix(accent, secondary, 0.35f);
+        float3 tick_color = mix(accent, secondary, 0.20f);
+        float3 hand_color = mix(accent, secondary, 0.62f);
+
+        float fg_fill = max(max(ring_fill, ticks_fill * 0.68f), hands_fill);
+        float3 fg_color = mix(ring_color, tick_color, ticks_fill * (1.0f - ring_fill));
+        fg_color = mix(fg_color, hand_color, hands_fill);
+
+        float3 color = accent * (clock_glow + radial_bloom) + fg_color * fg_fill;
+        float alpha = clamp(fg_fill + clock_glow * 0.60f + radial_bloom * 0.50f, 0.0f, 1.0f)
+            * u.tint_color.a;
+        return float4(color * alpha, alpha);
+    }
+
     float min_d = 1e6f;
     float energy_weight = 0.0f;
 
@@ -156,13 +212,7 @@ fragment float4 owo_pill_fragment(
 
         float h;
         float bar_energy = b;
-        if (u.mode == 9u) {
-            float rise = clamp(u.pulse, 0.0f, 1.0f);
-            float ease = rise * (2.0f - rise);
-            float converge = 0.5f + 0.5f * sin(u.time_sec * 6.0f - abs(norm_i) * 3.2f);
-            h = mix(0.024f, mix(0.055f, 0.185f, converge), ease) * arch;
-            bar_energy = mix(0.25f, 0.85f, ease * (0.55f + 0.45f * converge));
-        } else if (u.mode == 10u) {
+        if (u.mode == 10u) {
             float calm = 0.5f + 0.5f * sin(u.time_sec * 2.2f - abs(norm_i) * 1.8f);
             h = mix(0.042f, 0.145f, calm * (0.60f + 0.40f * u.pulse)) * arch;
             bar_energy = calm * 0.55f;
