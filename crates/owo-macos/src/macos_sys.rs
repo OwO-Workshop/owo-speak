@@ -5,7 +5,7 @@
 //! main-thread APIs safely via `MainThreadMarker` or `dispatch2::DispatchQueue::main()`.
 
 use std::collections::{HashSet, VecDeque};
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::mem::MaybeUninit;
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
@@ -22,12 +22,12 @@ use objc2_app_kit::{
 };
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
-    CFBoolean, CFData, CFNumber, CFRange, CFRetained, CFString, CFType, CFURL,
+    CFBoolean, CFData, CFHash, CFNumber, CFRange, CFRetained, CFString, CFType, CFURL,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType,
 };
-use objc2_foundation::{NSArray, NSData, NSObjectProtocol, NSString};
+use objc2_foundation::{NSArray, NSData, NSObjectProtocol, NSString, ns_string};
 use owo_core::{MAX_CONTEXT_CHARS, SensitiveBytes, SensitiveText};
 use zeroize::Zeroizing;
 
@@ -100,17 +100,6 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFHash(cf: *const CFType) -> usize;
-    fn CFRelease(cf: *const c_void);
-}
-
-#[link(name = "AVFoundation", kind = "framework")]
-unsafe extern "C" {
-    static AVMediaTypeAudio: *const NSString;
-}
-
 /// Maps `AVAuthorizationStatus` (`0 = NotDetermined`, `1 = Restricted`, `2 = Denied`, `3 = Authorized`)
 /// to [`MicrophoneTccStatus`]. Unknown values fail closed to [`MicrophoneTccStatus::NotDetermined`].
 fn parse_av_authorization_status(raw: isize) -> MicrophoneTccStatus {
@@ -127,15 +116,10 @@ pub fn microphone_authorization_status() -> MicrophoneTccStatus {
     let Some(cls) = AnyClass::get(c"AVCaptureDevice") else {
         return MicrophoneTccStatus::NotDetermined;
     };
-    // SAFETY: `AVMediaTypeAudio` is an immutable `AVFoundation` constant initialized before `main`,
-    // and `+[AVCaptureDevice authorizationStatusForMediaType:]` is thread-safe and returns `NSInteger`.
-    let raw: isize = unsafe {
-        let media_type = AVMediaTypeAudio;
-        if media_type.is_null() {
-            return MicrophoneTccStatus::NotDetermined;
-        }
-        msg_send![cls, authorizationStatusForMediaType: media_type]
-    };
+    let media_type = ns_string!("soun");
+    // SAFETY: `media_type` (`"soun"`) matches `AVMediaTypeAudio`, and
+    // `+[AVCaptureDevice authorizationStatusForMediaType:]` is thread-safe and returns `NSInteger`.
+    let raw: isize = unsafe { msg_send![cls, authorizationStatusForMediaType: media_type] };
     parse_av_authorization_status(raw)
 }
 
@@ -151,17 +135,15 @@ pub fn request_microphone_access_prompt() -> MicrophoneTccStatus {
         return MicrophoneTccStatus::NotDetermined;
     };
     let handler = RcBlock::new(|_granted: Bool| {});
-    // SAFETY: `AVMediaTypeAudio` is an immutable `AVFoundation` constant; `RcBlock` provides a
-    // heap-copied Objective-C block matching `void (^)(BOOL)` retained by `AVFoundation` until invoked.
+    let media_type = ns_string!("soun");
+    // SAFETY: `media_type` (`"soun"`) matches `AVMediaTypeAudio`; `RcBlock` provides a heap-copied
+    // Objective-C block matching `void (^)(BOOL)` retained by `AVFoundation` until invoked.
     unsafe {
-        let media_type = AVMediaTypeAudio;
-        if !media_type.is_null() {
-            let _: () = msg_send![
-                cls,
-                requestAccessForMediaType: media_type,
-                completionHandler: &*handler
-            ];
-        }
+        let _: () = msg_send![
+            cls,
+            requestAccessForMediaType: media_type,
+            completionHandler: &*handler
+        ];
     }
     MicrophoneTccStatus::NotDetermined
 }
@@ -329,11 +311,18 @@ pub fn resolve_active_z_keycode() -> MacOsResult<u16> {
 
 fn resolve_active_layout_keycodes() -> MacOsResult<(u16, u16)> {
     run_on_main_thread_result("TISCopyCurrentKeyboardLayoutInputSource", || {
-        // SAFETY: Called on the macOS main thread as required by HIToolbox TIS APIs.
-        let source = unsafe { TISCopyCurrentKeyboardLayoutInputSource() };
-        if source.is_null() {
+        // SAFETY: Called on the macOS main thread as required by HIToolbox TIS APIs; the returned
+        // pointer follows the CoreFoundation Create/Copy rule and is owned by `CFRetained`.
+        let Some(source_ptr) = NonNull::new(unsafe {
+            TISCopyCurrentKeyboardLayoutInputSource()
+                .cast_mut()
+                .cast::<CFType>()
+        }) else {
             return Ok((KVK_ANSI_V, KVK_ANSI_Z));
-        }
+        };
+        // SAFETY: `source_ptr` is a newly created (+1) CF object from `TISCopyCurrentKeyboardLayoutInputSource`.
+        let source_retained = unsafe { CFRetained::from_raw(source_ptr) };
+        let source: *const c_void = source_ptr.as_ptr().cast();
 
         // SAFETY: `source` is a non-null owned `TISInputSourceRef` and
         // `kTISPropertyInputSourceID` is a system constant CFString pointer.
@@ -356,8 +345,6 @@ fn resolve_active_layout_keycodes() -> MacOsResult<(u16, u16)> {
             && let Some((cached_id, cached_v, cached_z)) = guard.as_ref()
             && cached_id == current_id
         {
-            // SAFETY: `source` was acquired via `TISCopyCurrentKeyboardLayoutInputSource` (Copy rule).
-            unsafe { CFRelease(source) };
             return Ok((*cached_v, *cached_z));
         }
 
@@ -376,7 +363,7 @@ fn resolve_active_layout_keycodes() -> MacOsResult<(u16, u16)> {
             (None, None)
         } else {
             // SAFETY: `kTISPropertyUnicodeKeyLayoutData` returns a borrowed `CFDataRef`
-            // containing the `UCKeyboardLayout` table, valid while `source` is retained.
+            // containing the `UCKeyboardLayout` table, valid while `source_retained` is alive.
             let cf_data = unsafe { &*(layout_data_ptr.cast::<CFData>()) };
             let layout_bytes = cf_data.to_vec();
             if layout_bytes.is_empty() {
@@ -393,10 +380,7 @@ fn resolve_active_layout_keycodes() -> MacOsResult<(u16, u16)> {
                 (v_kc, z_kc)
             }
         };
-
-        // SAFETY: `source` was acquired via `TISCopyCurrentKeyboardLayoutInputSource` (Create/Copy rule)
-        // and is non-null; release exactly once.
-        unsafe { CFRelease(source) };
+        drop(source_retained);
 
         let v_keycode = resolved_v.unwrap_or(KVK_ANSI_V);
         let z_keycode = resolved_z.unwrap_or(KVK_ANSI_Z);
@@ -764,12 +748,11 @@ fn read_pid_cwd(pid: i32) -> MacOsResult<Option<String>> {
     if nul_pos == 0 {
         return Ok(None);
     }
-    // SAFETY: `path_bytes[..=nul_pos]` is a valid NUL-terminated C string inside `info`.
-    let cstr = unsafe { CStr::from_ptr(path_bytes.as_ptr()) };
-    let Ok(path_str) = cstr.to_str() else {
+    let bytes: Vec<u8> = path_bytes[..nul_pos].iter().map(|&b| b as u8).collect();
+    let Ok(path_str) = String::from_utf8(bytes) else {
         return Ok(None);
     };
-    Ok(Some(path_str.to_owned()))
+    Ok(Some(path_str))
 }
 
 /// Real macOS [`SystemContextBackend`] using `NSWorkspace`, `AXUIElement`, `IsSecureEventInputEnabled`,
@@ -792,10 +775,7 @@ impl SystemContextBackend for RealContextBackend {
         wake_electron: bool,
         timeout_secs: f32,
     ) -> Result<RawAxSnapshot, AxQueryError> {
-        // SAFETY: `AXUIElement::new_application` takes a `pid_t` and returns an owned retained handle.
-        let app_elem = unsafe { AXUIElement::new_application(pid) };
-        // SAFETY: `app_elem` is a valid retained `AXUIElement`; sets per-app 250 ms IPC timeout.
-        let timeout_err = unsafe { app_elem.set_messaging_timeout(timeout_secs) };
+        let (app_elem, timeout_err) = new_ax_application_with_timeout(pid, timeout_secs);
         if timeout_err == AXError::APIDisabled {
             return Err(AxQueryError::ApiDisabled);
         }
@@ -914,11 +894,8 @@ impl AxEditProbeBackend for RealAxEditProbeBackend {
             });
         }
 
-        // SAFETY: `AXUIElement::new_application` takes a `pid_t` and returns a retained handle.
-        let app_elem = unsafe { AXUIElement::new_application(app.pid) };
-        // SAFETY: `app_elem` is valid; sets 250 ms timeout so post-paste reads never stall.
-        let timeout_err =
-            unsafe { app_elem.set_messaging_timeout(crate::context::AX_MESSAGING_TIMEOUT_SECS) };
+        let (app_elem, timeout_err) =
+            new_ax_application_with_timeout(app.pid, crate::context::AX_MESSAGING_TIMEOUT_SECS);
         if timeout_err == AXError::APIDisabled {
             return Err(AxQueryError::ApiDisabled);
         }
@@ -966,11 +943,8 @@ impl FocusProbeBackend for RealFocusProbeBackend {
         let secure_event_input_enabled = is_secure_event_input_enabled();
         let app = query_frontmost_app()?;
 
-        // SAFETY: `AXUIElement::new_application` takes a `pid_t` and returns a retained handle.
-        let app_elem = unsafe { AXUIElement::new_application(app.pid) };
-        // SAFETY: `app_elem` is valid; sets 250 ms timeout so probing never stalls injection.
-        let _ =
-            unsafe { app_elem.set_messaging_timeout(crate::context::AX_MESSAGING_TIMEOUT_SECS) };
+        let (app_elem, _) =
+            new_ax_application_with_timeout(app.pid, crate::context::AX_MESSAGING_TIMEOUT_SECS);
 
         let focused = copy_ax_element(&app_elem, "AXFocusedUIElement").ok();
         let focused_subrole = focused
@@ -1306,11 +1280,8 @@ impl DirectAxBackend for RealDirectAxBackend {
             return Ok(DirectAxOutcome::FallbackRequired);
         }
 
-        // SAFETY: `AXUIElement::new_application` takes a valid `pid_t` and returns a retained handle.
-        let app_elem = unsafe { AXUIElement::new_application(app.pid) };
-        // SAFETY: Sets 250 ms IPC timeout on valid `app_elem`.
-        let _ =
-            unsafe { app_elem.set_messaging_timeout(crate::context::AX_MESSAGING_TIMEOUT_SECS) };
+        let (app_elem, _) =
+            new_ax_application_with_timeout(app.pid, crate::context::AX_MESSAGING_TIMEOUT_SECS);
 
         let Ok(focused) = copy_ax_element(&app_elem, "AXFocusedUIElement") else {
             return Ok(DirectAxOutcome::FallbackRequired);
@@ -1473,10 +1444,22 @@ fn copy_ax_string_for_range(
     Ok(cf_str.to_string())
 }
 
+fn new_ax_application_with_timeout(
+    pid: i32,
+    timeout_secs: f32,
+) -> (CFRetained<AXUIElement>, AXError) {
+    // SAFETY: `AXUIElement::new_application` takes a `pid_t` and returns an owned retained handle;
+    // `set_messaging_timeout` configures its per-app IPC timeout.
+    unsafe {
+        let app_elem = AXUIElement::new_application(pid);
+        let err = app_elem.set_messaging_timeout(timeout_secs);
+        (app_elem, err)
+    }
+}
+
 fn cf_hash_element(elem: &AXUIElement) -> u64 {
     let cf_ref: &CFType = elem.as_ref();
-    // SAFETY: `cf_ref` is a valid non-null `CFType` reference.
-    (unsafe { CFHash(cf_ref as *const CFType) }) as u64
+    CFHash(Some(cf_ref)) as u64
 }
 
 /// Walks up at most 16 `AXParent` ancestors from `focused` looking for an `AXWebArea` and
