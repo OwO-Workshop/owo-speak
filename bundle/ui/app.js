@@ -1067,6 +1067,7 @@
     }
 
     refs.main.appendChild(stack);
+    updateActionButtons();
     patchTranscriptNodes();
     renderConsole();
   }
