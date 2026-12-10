@@ -26,6 +26,10 @@ echo "==> Running uninstall.sh tests and dry-run verification"
 echo "==> Running comment ratchet"
 ./scripts/comment-ratchet.sh
 
+echo "==> Running ADR-0004 override governance ratchet"
+./scripts/check-override-ratchet.py --self-test
+./scripts/check-override-ratchet.py
+
 echo "==> Checking tests for sub-second wall-clock asserts (#113)"
 ./scripts/wall-clock-guard.sh
 
