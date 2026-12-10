@@ -43,14 +43,22 @@ struct CameraSelectorTests {
         isConnected: true
     )
 
-    @Test("Excludes OwO Speak virtual camera by name and bundle ID")
+    @Test("Excludes OwO Speak virtual camera by name, bundle ID, and device UUID")
     func excludesSelfCamera() {
+        let selfByUUID = CameraDescriptor(
+            uniqueID: CameraConstants.virtualDeviceUUIDString,
+            localizedName: "Renamed Virtual Cam",
+            modelID: "Generic",
+            isSuspended: false,
+            isConnected: true
+        )
         #expect(CameraSelector.isSelfCamera(selfByName) == true)
         #expect(CameraSelector.isSelfCamera(selfByBundle) == true)
+        #expect(CameraSelector.isSelfCamera(selfByUUID) == true)
         #expect(CameraSelector.isSelfCamera(faceTime) == false)
 
         let selected = CameraSelector.selectUpstream(
-            from: [selfByName, selfByBundle, faceTime],
+            from: [selfByName, selfByBundle, selfByUUID, faceTime],
             preferredUniqueID: nil
         )
         #expect(selected == faceTime)

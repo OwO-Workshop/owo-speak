@@ -4,18 +4,20 @@ import CoreMedia
 import CoreMediaIO
 import CoreVideo
 import Foundation
+import os
 import OwOCameraCore
 
 private let defaultFrameWidth = 1280
 private let defaultFrameHeight = 720
 private let defaultFrameRate: Int32 = 30
+private let logger = Logger(subsystem: CameraConstants.extensionBundleIdentifier, category: "camera")
 
 /// CMIOExtension stream source advertising a 1280x720 30fps BGRA virtual camera feed.
 final class OwOCameraStreamSource: NSObject, CMIOExtensionStreamSource, @unchecked Sendable {
     private(set) var stream: CMIOExtensionStream!
     private weak var deviceSource: OwOCameraDeviceSource?
     private let streamFormat: CMIOExtensionStreamFormat
-    private var activeFormatIndex: Int = 0
+    private let activeFormatIndexLock = OSAllocatedUnfairLock(initialState: 0)
 
     init(
         localizedName: String,
@@ -46,7 +48,7 @@ final class OwOCameraStreamSource: NSObject, CMIOExtensionStreamSource, @uncheck
     func streamProperties(forProperties properties: Set<CMIOExtensionProperty>) throws -> CMIOExtensionStreamProperties {
         let props = CMIOExtensionStreamProperties(dictionary: [:])
         if properties.contains(.streamActiveFormatIndex) {
-            props.activeFormatIndex = activeFormatIndex
+            props.activeFormatIndex = activeFormatIndexLock.withLock { $0 }
         }
         if properties.contains(.streamFrameDuration) {
             props.frameDuration = CMTime(value: 1, timescale: defaultFrameRate)
@@ -55,8 +57,8 @@ final class OwOCameraStreamSource: NSObject, CMIOExtensionStreamSource, @uncheck
     }
 
     func setStreamProperties(_ streamProperties: CMIOExtensionStreamProperties) throws {
-        if let index = streamProperties.activeFormatIndex {
-            activeFormatIndex = index
+        if let index = streamProperties.activeFormatIndex, formats.indices.contains(index) {
+            activeFormatIndexLock.withLock { $0 = index }
         }
     }
 
@@ -76,29 +78,33 @@ final class OwOCameraStreamSource: NSObject, CMIOExtensionStreamSource, @uncheck
 /// CMIOExtension device source managing physical webcam capture, disclosure state IPC, and Metal compositing.
 final class OwOCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     private(set) var device: CMIOExtensionDevice!
-    private var streamSource: OwOCameraStreamSource!
+    private var streamSource: OwOCameraStreamSource?
 
     private let workQueue = DispatchQueue(label: "dev.constdecimalserrno.owo-speak.camera.work")
-    private let stateQueue = DispatchQueue(label: "dev.constdecimalserrno.owo-speak.camera.state")
-
+    private let stateFileURLs: [URL]
     private let compositor: MetalOverlayCompositor?
     private var stateObserver: DarwinStateObserver?
-    private var cachedState: DisclosureState = .off
-    private var cachedUpstreamID: String?
+    private var deviceObservers: [NSObjectProtocol] = []
 
+    private var cachedPayload: CameraStatePayload?
     private var captureSession: AVCaptureSession?
     private var activeUpstreamID: String?
     private var pixelBufferPool: CVPixelBufferPool?
-    private var formatDescription: CMVideoFormatDescription?
     private var fallbackTimer: DispatchSourceTimer?
     private var streamingClientCount: Int = 0
     private var lastUpstreamFrameHostTime: UInt64 = 0
 
     init(localizedName: String) {
-        self.compositor = try? MetalOverlayCompositor()
+        self.stateFileURLs = CameraStateEvaluator.defaultStateFileURLs()
+        do {
+            self.compositor = try MetalOverlayCompositor()
+        } catch {
+            logger.error("Failed to initialize MetalOverlayCompositor: \(String(describing: error), privacy: .public)")
+            self.compositor = nil
+        }
         super.init()
 
-        let deviceID = UUID(uuidString: "A7B4F6D2-4E81-4D9A-9C35-0E5F9B7C1A01") ?? UUID()
+        let deviceID = UUID(uuidString: CameraConstants.virtualDeviceUUIDString) ?? UUID()
         self.device = CMIOExtensionDevice(
             localizedName: localizedName,
             deviceID: deviceID,
@@ -116,14 +122,13 @@ final class OwOCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, AVCaptur
             formatDescriptionOut: &desc
         )
         if status == noErr, let formatDescription = desc {
-            self.formatDescription = formatDescription
             let streamFormat = CMIOExtensionStreamFormat(
                 formatDescription: formatDescription,
                 maxFrameDuration: CMTime(value: 1, timescale: defaultFrameRate),
                 minFrameDuration: CMTime(value: 1, timescale: 60),
                 validFrameDurations: nil
             )
-            let streamID = UUID(uuidString: "A7B4F6D2-4E81-4D9A-9C35-0E5F9B7C1A02") ?? UUID()
+            let streamID = UUID(uuidString: CameraConstants.virtualStreamUUIDString) ?? UUID()
             let source = OwOCameraStreamSource(
                 localizedName: "\(localizedName) Stream",
                 streamID: streamID,
@@ -131,13 +136,38 @@ final class OwOCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, AVCaptur
                 deviceSource: self
             )
             self.streamSource = source
-            try? self.device.addStream(source.stream)
+            do {
+                try self.device.addStream(source.stream)
+            } catch {
+                logger.error("Failed to register CMIOExtension stream: \(String(describing: error), privacy: .public)")
+            }
         }
 
         self.pixelBufferPool = Self.makePixelBufferPool(width: defaultFrameWidth, height: defaultFrameHeight)
-        refreshDisclosureState()
+        workQueue.async { [weak self] in
+            self?.refreshDisclosureStateOnWorkQueue()
+        }
         self.stateObserver = DarwinStateObserver { [weak self] in
-            self?.refreshDisclosureState()
+            self?.workQueue.async { [weak self] in
+                self?.refreshDisclosureStateOnWorkQueue()
+            }
+        }
+
+        let center = NotificationCenter.default
+        for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
+            let token = center.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.workQueue.async { [weak self] in
+                    guard let self, self.streamingClientCount > 0 else { return }
+                    self.startUpstreamCaptureIfAvailable()
+                }
+            }
+            deviceObservers.append(token)
+        }
+    }
+
+    deinit {
+        for token in deviceObservers {
+            NotificationCenter.default.removeObserver(token)
         }
     }
 
@@ -163,7 +193,7 @@ final class OwOCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, AVCaptur
             guard let self else { return }
             self.streamingClientCount += 1
             if self.streamingClientCount == 1 {
-                self.refreshDisclosureStateSync()
+                self.refreshDisclosureStateOnWorkQueue()
                 self.startUpstreamCaptureIfAvailable()
                 self.startFallbackTimer()
             }
@@ -181,33 +211,20 @@ final class OwOCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, AVCaptur
         }
     }
 
-    private func refreshDisclosureState() {
-        stateQueue.async { [weak self] in
-            self?.refreshDisclosureStateSync()
+    private func refreshDisclosureStateOnWorkQueue() {
+        let previousUpstream = cachedPayload?.upstreamCameraId
+        cachedPayload = CameraStateEvaluator.loadPayload(from: stateFileURLs)
+        let currentUpstream = cachedPayload?.upstreamCameraId
+
+        if previousUpstream != currentUpstream, streamingClientCount > 0 {
+            startUpstreamCaptureIfAvailable()
         }
     }
 
-    private func refreshDisclosureStateSync() {
-        let loaded = CameraStateEvaluator.loadState()
-        let previousUpstream = cachedUpstreamID
-        cachedState = loaded.state
-        cachedUpstreamID = loaded.upstreamCameraId
-
-        if previousUpstream != loaded.upstreamCameraId {
-            workQueue.async { [weak self] in
-                guard let self, self.streamingClientCount > 0 else { return }
-                self.startUpstreamCaptureIfAvailable()
-            }
-        }
-    }
-
-    private func currentDisclosureState() -> DisclosureState {
-        stateQueue.sync {
-            let loaded = CameraStateEvaluator.loadState()
-            cachedState = loaded.state
-            cachedUpstreamID = loaded.upstreamCameraId
-            return loaded.state
-        }
+    private func currentDisclosureStateOnWorkQueue() -> DisclosureState {
+        guard let payload = cachedPayload else { return .off }
+        let nowUnixMs = Int64(Date().timeIntervalSince1970 * 1000)
+        return CameraStateEvaluator.evaluate(payload: payload, nowUnixMs: nowUnixMs)
     }
 
     private func discoverPhysicalCameras() -> [AVCaptureDevice] {
@@ -230,7 +247,7 @@ final class OwOCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, AVCaptur
                 isConnected: device.isConnected
             )
         }
-        let preferred = stateQueue.sync { cachedUpstreamID }
+        let preferred = cachedPayload?.upstreamCameraId
         guard let chosen = CameraSelector.selectUpstream(from: descriptors, preferredUniqueID: preferred),
               let avDevice = devices.first(where: { $0.uniqueID == chosen.uniqueID })
         else {
@@ -283,7 +300,7 @@ final class OwOCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, AVCaptur
     private func startFallbackTimer() {
         stopFallbackTimer()
         let timer = DispatchSource.makeTimerSource(queue: workQueue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(33))
+        timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(33))
         timer.setEventHandler { [weak self] in
             guard let self, self.streamingClientCount > 0 else { return }
             let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
@@ -313,21 +330,37 @@ final class OwOCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, AVCaptur
         }
 
         lastUpstreamFrameHostTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        let disclosureState = currentDisclosureState()
+        let disclosureState = currentDisclosureStateOnWorkQueue()
 
-        if let compositor, disclosureState != .off {
-            if let pool = pixelBufferPool, let destBuffer = allocateBuffer(from: pool),
-               CVPixelBufferGetWidth(sourceBuffer) == CVPixelBufferGetWidth(destBuffer),
-               CVPixelBufferGetHeight(sourceBuffer) == CVPixelBufferGetHeight(destBuffer),
-               (try? compositor.composite(source: sourceBuffer, destination: destBuffer, state: disclosureState)) != nil
-            {
-                sendPixelBuffer(destBuffer)
-                return
-            }
-            try? compositor.compositeInPlace(pixelBuffer: sourceBuffer, state: disclosureState)
+        if disclosureState == .off {
+            sendPixelBuffer(sourceBuffer)
+            return
         }
 
-        sendPixelBuffer(sourceBuffer)
+        guard let compositor else {
+            logger.error("Dropping active-disclosure frame: MetalOverlayCompositor unavailable")
+            return
+        }
+
+        if let pool = pixelBufferPool, let destBuffer = allocateBuffer(from: pool),
+           CVPixelBufferGetWidth(sourceBuffer) == CVPixelBufferGetWidth(destBuffer),
+           CVPixelBufferGetHeight(sourceBuffer) == CVPixelBufferGetHeight(destBuffer)
+        {
+            do {
+                try compositor.composite(source: sourceBuffer, destination: destBuffer, state: disclosureState)
+                sendPixelBuffer(destBuffer)
+                return
+            } catch {
+                logger.error("Metal composite failed: \(String(describing: error), privacy: .public)")
+            }
+        }
+
+        do {
+            try compositor.compositeInPlace(pixelBuffer: sourceBuffer, state: disclosureState)
+            sendPixelBuffer(sourceBuffer)
+        } catch {
+            logger.error("Dropping active-disclosure frame after in-place composite error: \(String(describing: error), privacy: .public)")
+        }
     }
 
     private func emitDisconnectedFrame() {
@@ -337,11 +370,13 @@ final class OwOCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, AVCaptur
         else {
             return
         }
-        let state = currentDisclosureState()
-        guard (try? compositor.renderDisconnectedFrame(into: destBuffer, state: state)) != nil else {
-            return
+        let state = currentDisclosureStateOnWorkQueue()
+        do {
+            try compositor.renderDisconnectedFrame(into: destBuffer, state: state)
+            sendPixelBuffer(destBuffer)
+        } catch {
+            logger.error("Failed to render disconnected camera card: \(String(describing: error), privacy: .public)")
         }
-        sendPixelBuffer(destBuffer)
     }
 
     private func sendPixelBuffer(_ pixelBuffer: CVPixelBuffer) {
@@ -372,7 +407,7 @@ final class OwOCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, AVCaptur
         )
         guard sbStatus == noErr, let sampleBuffer else { return }
 
-        let hostTime = UInt64(max(0, CMTimeGetSeconds(now) * Double(NSEC_PER_SEC)))
+        let hostTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         streamSource?.stream.send(
             sampleBuffer,
             discontinuity: [],
@@ -414,7 +449,11 @@ final class OwOCameraProviderSource: NSObject, CMIOExtensionProviderSource, @unc
         self.deviceSource = OwOCameraDeviceSource(localizedName: CameraConstants.virtualCameraName)
         super.init()
         self.provider = CMIOExtensionProvider(source: self, clientQueue: clientQueue)
-        try? self.provider.addDevice(deviceSource.device)
+        do {
+            try self.provider.addDevice(deviceSource.device)
+        } catch {
+            logger.error("Failed to register CMIOExtension device: \(String(describing: error), privacy: .public)")
+        }
     }
 
     func connect(to client: CMIOExtensionClient) throws {}

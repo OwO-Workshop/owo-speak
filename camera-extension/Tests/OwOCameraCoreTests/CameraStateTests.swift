@@ -41,6 +41,38 @@ struct CameraStateTests {
         #expect(throws: CameraStateError.negativeTTL(-1)) {
             try CameraStateEvaluator.decode(data: Data(badTTL.utf8))
         }
+
+        let badTimestamp = """
+        {"schema_version":1,"state":"dictating","updated_unix_ms":-5,"ttl_ms":5000,"pid":100}
+        """
+        #expect(throws: CameraStateError.negativeTimestamp(-5)) {
+            try CameraStateEvaluator.decode(data: Data(badTimestamp.utf8))
+        }
+    }
+
+    @Test("Extreme negative updatedUnixMs does not overflow during evaluate")
+    func extremeTimestampDoesNotOverflow() {
+        let payload = CameraStatePayload(
+            schemaVersion: 1,
+            state: .recording,
+            updatedUnixMs: Int64.min,
+            ttlMs: 5_000,
+            pid: 4242,
+            upstreamCameraId: nil
+        )
+        let deadResult = CameraStateEvaluator.evaluate(
+            payload: payload,
+            nowUnixMs: 1_750_000_000_000,
+            isProcessAlive: { _ in false }
+        )
+        #expect(deadResult == .off)
+
+        let aliveResult = CameraStateEvaluator.evaluate(
+            payload: payload,
+            nowUnixMs: 1_750_000_000_000,
+            isProcessAlive: { _ in true }
+        )
+        #expect(aliveResult == .recording)
     }
 
     @Test("Recording always takes precedence over dictating and off")
@@ -155,6 +187,31 @@ struct CameraStateTests {
         )
         #expect(loaded.state == .recording)
         #expect(loaded.upstreamCameraId == "cam-42")
+    }
+
+    @Test("Active App Group state takes precedence over stale off primary file")
+    func activeFallbackBeatsStalePrimary() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("owo-camera-precedence-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let primaryURL = tempRoot.appendingPathComponent("primary.json")
+        let fallbackURL = tempRoot.appendingPathComponent("fallback.json")
+        try Data("""
+        {"schema_version":1,"state":"off","updated_unix_ms":1750000000000,"ttl_ms":5000,"pid":100}
+        """.utf8).write(to: primaryURL)
+        try Data("""
+        {"schema_version":1,"state":"recording","updated_unix_ms":1750000001000,"ttl_ms":5000,"pid":200,"upstream_camera_id":"cam-9"}
+        """.utf8).write(to: fallbackURL)
+
+        let loaded = CameraStateEvaluator.loadState(
+            from: [primaryURL, fallbackURL],
+            nowUnixMs: 1_750_000_002_000,
+            isProcessAlive: { _ in true }
+        )
+        #expect(loaded.state == .recording)
+        #expect(loaded.upstreamCameraId == "cam-9")
     }
 
     @Test("Missing or malformed state files default safely to off")

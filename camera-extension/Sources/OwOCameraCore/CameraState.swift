@@ -1,11 +1,14 @@
 import CoreFoundation
 import Darwin
 import Foundation
+import os
 
 /// Constants shared across OwO Speak Camera IPC, identity, and self-exclusion checks.
 public enum CameraConstants {
     public static let extensionBundleIdentifier = "dev.constdecimalserrno.owo-speak.camera-extension"
     public static let virtualCameraName = "OwO Speak Camera"
+    public static let virtualDeviceUUIDString = "A7B4F6D2-4E81-4D9A-9C35-0E5F9B7C1A01"
+    public static let virtualStreamUUIDString = "A7B4F6D2-4E81-4D9A-9C35-0E5F9B7C1A02"
     public static let darwinNotificationName = "dev.constdecimalserrno.owo-speak.camera-state-changed"
     public static let appGroupIdentifier = "group.dev.constdecimalserrno.owo-speak"
     public static let stateFileName = "camera-state.json"
@@ -83,6 +86,7 @@ public struct CameraStatePayload: Codable, Sendable, Equatable {
 public enum CameraStateError: Error, Equatable, Sendable {
     case unsupportedSchemaVersion(Int)
     case negativeTTL(Int64)
+    case negativeTimestamp(Int64)
     case invalidJSON(String)
 }
 
@@ -108,6 +112,9 @@ public enum CameraStateEvaluator {
         guard payload.schemaVersion == CameraStatePayload.supportedSchemaVersion else {
             throw CameraStateError.unsupportedSchemaVersion(payload.schemaVersion)
         }
+        guard payload.updatedUnixMs >= 0 else {
+            throw CameraStateError.negativeTimestamp(payload.updatedUnixMs)
+        }
         guard payload.ttlMs >= 0 else {
             throw CameraStateError.negativeTTL(payload.ttlMs)
         }
@@ -123,8 +130,8 @@ public enum CameraStateEvaluator {
         if nowUnixMs <= payload.updatedUnixMs {
             return payload.state
         }
-        let elapsedMs = nowUnixMs - payload.updatedUnixMs
-        if elapsedMs <= payload.ttlMs {
+        let (elapsedMs, overflow) = nowUnixMs.subtractingReportingOverflow(payload.updatedUnixMs)
+        if !overflow && elapsedMs <= payload.ttlMs {
             return payload.state
         }
         return isProcessAlive(payload.pid) ? payload.state : .off
@@ -160,37 +167,73 @@ public enum CameraStateEvaluator {
         return urls
     }
 
+    /// Loads all readable valid payloads from candidate URLs, returning the highest-precedence active payload
+    /// (breaking ties by most recent `updatedUnixMs`).
+    public static func loadPayload(
+        from urls: [URL] = defaultStateFileURLs(),
+        nowUnixMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        isProcessAlive: ProcessLivenessCheck = CameraStateEvaluator.isProcessAlive
+    ) -> CameraStatePayload? {
+        var best: (payload: CameraStatePayload, effective: DisclosureState)?
+        for url in urls {
+            guard let data = try? Data(contentsOf: url) else { continue }
+            guard let payload = try? decode(data: data) else { continue }
+            let effective = evaluate(
+                payload: payload,
+                nowUnixMs: nowUnixMs,
+                isProcessAlive: isProcessAlive
+            )
+            if let current = best {
+                let resolved = DisclosureState.resolvePrecedence([current.effective, effective])
+                if effective > current.effective
+                    || (resolved == effective && effective == current.effective && payload.updatedUnixMs > current.payload.updatedUnixMs)
+                {
+                    best = (payload, effective)
+                }
+            } else {
+                best = (payload, effective)
+            }
+        }
+        return best?.payload
+    }
+
     public static func loadState(
         from urls: [URL] = defaultStateFileURLs(),
         nowUnixMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
         isProcessAlive: ProcessLivenessCheck = CameraStateEvaluator.isProcessAlive
     ) -> (state: DisclosureState, upstreamCameraId: String?) {
-        for url in urls {
-            guard let data = try? Data(contentsOf: url) else { continue }
-            guard let payload = try? decode(data: data) else { continue }
-            let evaluated = evaluate(
-                payload: payload,
-                nowUnixMs: nowUnixMs,
-                isProcessAlive: isProcessAlive
-            )
-            return (evaluated, payload.upstreamCameraId)
+        guard let payload = loadPayload(from: urls, nowUnixMs: nowUnixMs, isProcessAlive: isProcessAlive) else {
+            return (.off, nil)
         }
-        return (.off, nil)
+        let evaluated = evaluate(
+            payload: payload,
+            nowUnixMs: nowUnixMs,
+            isProcessAlive: isProcessAlive
+        )
+        return (evaluated, payload.upstreamCameraId)
+    }
+}
+
+private final class DarwinCallbackBox: @unchecked Sendable {
+    let callback: @Sendable () -> Void
+
+    init(_ callback: @escaping @Sendable () -> Void) {
+        self.callback = callback
     }
 }
 
 /// Subscribes to the Darwin notification posted whenever camera-state.json changes.
 public final class DarwinStateObserver: @unchecked Sendable {
-    private let callback: @Sendable () -> Void
     private let notificationName: CFNotificationName
-    private var isObserving = false
+    private let callbackBox: DarwinCallbackBox
+    private let lock = OSAllocatedUnfairLock(initialState: false)
 
     public init(
         notificationName: String = CameraConstants.darwinNotificationName,
         onChange: @escaping @Sendable () -> Void
     ) {
         self.notificationName = CFNotificationName(notificationName as CFString)
-        self.callback = onChange
+        self.callbackBox = DarwinCallbackBox(onChange)
         start()
     }
 
@@ -199,16 +242,21 @@ public final class DarwinStateObserver: @unchecked Sendable {
     }
 
     public func start() {
-        guard !isObserving else { return }
-        isObserving = true
-        let observer = Unmanaged.passUnretained(self).toOpaque()
+        let shouldRegister = lock.withLock { isObserving -> Bool in
+            guard !isObserving else { return false }
+            isObserving = true
+            return true
+        }
+        guard shouldRegister else { return }
+
+        let observer = Unmanaged.passUnretained(callbackBox).toOpaque()
         CFNotificationCenterAddObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
             observer,
             { _, observerPointer, _, _, _ in
                 guard let observerPointer else { return }
-                let instance = Unmanaged<DarwinStateObserver>.fromOpaque(observerPointer).takeUnretainedValue()
-                instance.callback()
+                let box = Unmanaged<DarwinCallbackBox>.fromOpaque(observerPointer).takeUnretainedValue()
+                box.callback()
             },
             notificationName.rawValue,
             nil,
@@ -217,9 +265,14 @@ public final class DarwinStateObserver: @unchecked Sendable {
     }
 
     public func stop() {
-        guard isObserving else { return }
-        isObserving = false
-        let observer = Unmanaged.passUnretained(self).toOpaque()
+        let shouldRemove = lock.withLock { isObserving -> Bool in
+            guard isObserving else { return false }
+            isObserving = false
+            return true
+        }
+        guard shouldRemove else { return }
+
+        let observer = Unmanaged.passUnretained(callbackBox).toOpaque()
         CFNotificationCenterRemoveObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
             observer,

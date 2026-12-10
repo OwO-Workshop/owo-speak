@@ -28,10 +28,13 @@ public enum CameraSelector {
     public static func isSelfCamera(_ device: CameraDescriptor) -> Bool {
         let virtualName = CameraConstants.virtualCameraName
         let bundleID = CameraConstants.extensionBundleIdentifier
+        let virtualUUID = CameraConstants.virtualDeviceUUIDString
         if device.localizedName.localizedCaseInsensitiveContains(virtualName) {
             return true
         }
-        if device.uniqueID.localizedCaseInsensitiveContains(bundleID) {
+        if device.uniqueID.localizedCaseInsensitiveContains(bundleID)
+            || device.uniqueID.localizedCaseInsensitiveContains(virtualUUID)
+        {
             return true
         }
         if device.modelID.localizedCaseInsensitiveContains(bundleID)

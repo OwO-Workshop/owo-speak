@@ -60,6 +60,11 @@ kernel void composite_overlay(
 }
 """
 
+private struct CompositorCaches {
+    var stagingTexture: MTLTexture?
+    var disconnectedCard: (width: Int, height: Int, texture: MTLTexture)?
+}
+
 /// Apple Silicon Metal GPU compositor for OwO Speak disclosure badges and disconnected camera cards.
 public final class MetalOverlayCompositor: @unchecked Sendable {
     private let device: MTLDevice
@@ -68,8 +73,8 @@ public final class MetalOverlayCompositor: @unchecked Sendable {
     private let textureCache: CVMetalTextureCache
     private let dictatingBadgeTexture: MTLTexture
     private let recordingBadgeTexture: MTLTexture
-    private var stagingTexture: MTLTexture?
-    private var disconnectedCardCache: (width: Int, height: Int, texture: MTLTexture)?
+    private let lock = NSLock()
+    private var caches = CompositorCaches()
 
     public init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) throws {
         guard let device else {
@@ -119,40 +124,23 @@ public final class MetalOverlayCompositor: @unchecked Sendable {
             throw MetalCompositorError.invalidPixelBuffer
         }
 
-        let destTexture = try makeMetalTexture(from: pixelBuffer, width: width, height: height)
-        let srcTexture = try ensureStagingTexture(width: width, height: height)
+        lock.lock()
+        defer { lock.unlock() }
+
+        let (cvDest, destTexture) = try makeMetalTexture(from: pixelBuffer, width: width, height: height)
+        let srcTexture = try ensureStagingTexture(caches: &caches, width: width, height: height)
 
         guard let commandBuffer = commandQueue.makeCommandBuffer() else {
             throw MetalCompositorError.commandBufferFailed
         }
-
-        if let blit = commandBuffer.makeBlitCommandEncoder() {
-            blit.copy(
-                from: destTexture,
-                sourceSlice: 0,
-                sourceLevel: 0,
-                sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                sourceSize: MTLSize(width: width, height: height, depth: 1),
-                to: srcTexture,
-                destinationSlice: 0,
-                destinationLevel: 0,
-                destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
-            )
-            blit.endEncoding()
-        }
-
+        try encodeBlit(commandBuffer: commandBuffer, from: destTexture, to: srcTexture)
         try encodeComposite(
             commandBuffer: commandBuffer,
             source: srcTexture,
             destination: destTexture,
             state: state
         )
-
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
-        if commandBuffer.status == .error {
-            throw MetalCompositorError.commandBufferFailed
-        }
+        try commitAndFlush(commandBuffer: commandBuffer, retainedTextures: [cvDest])
     }
 
     /// Composites `source` into `destination`. For `.off`, performs a clean pixel passthrough copy.
@@ -170,41 +158,17 @@ public final class MetalOverlayCompositor: @unchecked Sendable {
             throw MetalCompositorError.invalidPixelBuffer
         }
 
-        let srcTexture = try makeMetalTexture(from: source, width: width, height: height)
-        let dstTexture = try makeMetalTexture(from: destination, width: width, height: height)
-        guard let commandBuffer = commandQueue.makeCommandBuffer() else {
-            throw MetalCompositorError.commandBufferFailed
-        }
+        lock.lock()
+        defer { lock.unlock() }
 
-        if state == .off {
-            if let blit = commandBuffer.makeBlitCommandEncoder() {
-                blit.copy(
-                    from: srcTexture,
-                    sourceSlice: 0,
-                    sourceLevel: 0,
-                    sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                    sourceSize: MTLSize(width: width, height: height, depth: 1),
-                    to: dstTexture,
-                    destinationSlice: 0,
-                    destinationLevel: 0,
-                    destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
-                )
-                blit.endEncoding()
-            }
-        } else {
-            try encodeComposite(
-                commandBuffer: commandBuffer,
-                source: srcTexture,
-                destination: dstTexture,
-                state: state
-            )
-        }
-
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
-        if commandBuffer.status == .error {
-            throw MetalCompositorError.commandBufferFailed
-        }
+        let (cvSrc, srcTexture) = try makeMetalTexture(from: source, width: width, height: height)
+        let (cvDst, dstTexture) = try makeMetalTexture(from: destination, width: width, height: height)
+        try submit(
+            source: srcTexture,
+            destination: dstTexture,
+            state: state,
+            retainedTextures: [cvSrc, cvDst]
+        )
     }
 
     /// Renders the static "No Camera" fallback card and composites the active disclosure badge if active.
@@ -215,38 +179,71 @@ public final class MetalOverlayCompositor: @unchecked Sendable {
             throw MetalCompositorError.invalidPixelBuffer
         }
 
-        let cardTexture = try ensureDisconnectedCardTexture(width: width, height: height)
-        let dstTexture = try makeMetalTexture(from: destination, width: width, height: height)
+        lock.lock()
+        defer { lock.unlock() }
+
+        let cardTexture = try ensureDisconnectedCardTexture(caches: &caches, width: width, height: height)
+        let (cvDst, dstTexture) = try makeMetalTexture(from: destination, width: width, height: height)
+        try submit(
+            source: cardTexture,
+            destination: dstTexture,
+            state: state,
+            retainedTextures: [cvDst]
+        )
+    }
+
+    private func submit(
+        source: MTLTexture,
+        destination: MTLTexture,
+        state: DisclosureState,
+        retainedTextures: [CVMetalTexture]
+    ) throws {
         guard let commandBuffer = commandQueue.makeCommandBuffer() else {
             throw MetalCompositorError.commandBufferFailed
         }
-
         if state == .off {
-            if let blit = commandBuffer.makeBlitCommandEncoder() {
-                blit.copy(
-                    from: cardTexture,
-                    sourceSlice: 0,
-                    sourceLevel: 0,
-                    sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                    sourceSize: MTLSize(width: width, height: height, depth: 1),
-                    to: dstTexture,
-                    destinationSlice: 0,
-                    destinationLevel: 0,
-                    destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
-                )
-                blit.endEncoding()
-            }
+            try encodeBlit(commandBuffer: commandBuffer, from: source, to: destination)
         } else {
             try encodeComposite(
                 commandBuffer: commandBuffer,
-                source: cardTexture,
-                destination: dstTexture,
+                source: source,
+                destination: destination,
                 state: state
             )
         }
+        try commitAndFlush(commandBuffer: commandBuffer, retainedTextures: retainedTextures)
+    }
 
+    private func encodeBlit(
+        commandBuffer: MTLCommandBuffer,
+        from source: MTLTexture,
+        to destination: MTLTexture
+    ) throws {
+        guard let blit = commandBuffer.makeBlitCommandEncoder() else {
+            throw MetalCompositorError.commandBufferFailed
+        }
+        blit.copy(
+            from: source,
+            sourceSlice: 0,
+            sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            sourceSize: MTLSize(width: destination.width, height: destination.height, depth: 1),
+            to: destination,
+            destinationSlice: 0,
+            destinationLevel: 0,
+            destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+        )
+        blit.endEncoding()
+    }
+
+    private func commitAndFlush(
+        commandBuffer: MTLCommandBuffer,
+        retainedTextures: [CVMetalTexture]
+    ) throws {
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
+        withExtendedLifetime(retainedTextures) {}
+        CVMetalTextureCacheFlush(textureCache, 0)
         if commandBuffer.status == .error {
             throw MetalCompositorError.commandBufferFailed
         }
@@ -287,7 +284,11 @@ public final class MetalOverlayCompositor: @unchecked Sendable {
         encoder.endEncoding()
     }
 
-    private func makeMetalTexture(from pixelBuffer: CVPixelBuffer, width: Int, height: Int) throws -> MTLTexture {
+    private func makeMetalTexture(
+        from pixelBuffer: CVPixelBuffer,
+        width: Int,
+        height: Int
+    ) throws -> (CVMetalTexture, MTLTexture) {
         var cvTexture: CVMetalTexture?
         let status = CVMetalTextureCacheCreateTextureFromImage(
             kCFAllocatorDefault,
@@ -306,11 +307,15 @@ public final class MetalOverlayCompositor: @unchecked Sendable {
         else {
             throw MetalCompositorError.metalTextureCreationFailed
         }
-        return metalTexture
+        return (cvTexture, metalTexture)
     }
 
-    private func ensureStagingTexture(width: Int, height: Int) throws -> MTLTexture {
-        if let existing = stagingTexture, existing.width == width, existing.height == height {
+    private func ensureStagingTexture(
+        caches: inout CompositorCaches,
+        width: Int,
+        height: Int
+    ) throws -> MTLTexture {
+        if let existing = caches.stagingTexture, existing.width == width, existing.height == height {
             return existing
         }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -324,16 +329,20 @@ public final class MetalOverlayCompositor: @unchecked Sendable {
         guard let texture = device.makeTexture(descriptor: descriptor) else {
             throw MetalCompositorError.metalTextureCreationFailed
         }
-        stagingTexture = texture
+        caches.stagingTexture = texture
         return texture
     }
 
-    private func ensureDisconnectedCardTexture(width: Int, height: Int) throws -> MTLTexture {
-        if let cached = disconnectedCardCache, cached.width == width, cached.height == height {
+    private func ensureDisconnectedCardTexture(
+        caches: inout CompositorCaches,
+        width: Int,
+        height: Int
+    ) throws -> MTLTexture {
+        if let cached = caches.disconnectedCard, cached.width == width, cached.height == height {
             return cached.texture
         }
         let texture = try Self.makeDisconnectedCardTexture(device: device, width: width, height: height)
-        disconnectedCardCache = (width, height, texture)
+        caches.disconnectedCard = (width, height, texture)
         return texture
     }
 

@@ -168,6 +168,27 @@ struct MetalOverlayCompositorTests {
         let offTopRight = regionPixels(offPixels, width: width, xRange: topRightX, yRange: topRightY)
         let recTopRight = regionPixels(recPixels, width: width, xRange: topRightX, yRange: topRightY)
         #expect(offTopRight != recTopRight)
+
+        var upperTitleBright = 0
+        var lowerSubBright = 0
+        for y in (height / 2 - 40)..<(height / 2) {
+            for x in (width / 4)..<(width * 3 / 4) {
+                let idx = (y * width + x) * 4
+                if offPixels[idx + 2] > 180 && offPixels[idx + 1] > 180 {
+                    upperTitleBright += 1
+                }
+            }
+        }
+        for y in (height / 2)..<(height / 2 + 60) {
+            for x in (width / 4)..<(width * 3 / 4) {
+                let idx = (y * width + x) * 4
+                if offPixels[idx + 2] > 120 && offPixels[idx + 1] > 120 {
+                    lowerSubBright += 1
+                }
+            }
+        }
+        #expect(upperTitleBright > 50)
+        #expect(lowerSubBright > 20)
     }
 
     @Test("Source-to-destination composite copies off passthrough cleanly and overlays active state")
