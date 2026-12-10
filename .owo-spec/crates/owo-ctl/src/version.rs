@@ -37,15 +37,9 @@ impl ProtocolVersion {
             return Err(ProtocolVersionParseError::InvalidFormat);
         }
         let mut parts = input.split('.');
-        let major_s = parts
-            .next()
-            .ok_or(ProtocolVersionParseError::InvalidFormat)?;
-        let minor_s = parts
-            .next()
-            .ok_or(ProtocolVersionParseError::InvalidFormat)?;
-        let patch_s = parts
-            .next()
-            .ok_or(ProtocolVersionParseError::InvalidFormat)?;
+        let major_s = parts.next().ok_or(ProtocolVersionParseError::InvalidFormat)?;
+        let minor_s = parts.next().ok_or(ProtocolVersionParseError::InvalidFormat)?;
+        let patch_s = parts.next().ok_or(ProtocolVersionParseError::InvalidFormat)?;
         if parts.next().is_some() {
             return Err(ProtocolVersionParseError::InvalidFormat);
         }

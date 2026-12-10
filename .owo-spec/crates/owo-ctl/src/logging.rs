@@ -45,9 +45,7 @@ pub const MIN_MAX_ROTATED_FILES: usize = 1;
 pub const MAX_MAX_ROTATED_FILES: usize = 32;
 
 /// Canonical OwO structured logging levels (`policies/logging.md` §1).
-#[derive(
-    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum LogLevel {
@@ -235,9 +233,9 @@ impl OwoLogger {
     pub fn init_global(config: LoggerConfig) -> io::Result<&'static Self> {
         let logger = Self::new(config)?;
         let _ = GLOBAL_LOGGER.set(logger);
-        GLOBAL_LOGGER
-            .get()
-            .ok_or_else(|| io::Error::other("global OwO logger initialization failed unexpectedly"))
+        GLOBAL_LOGGER.get().ok_or_else(|| {
+            io::Error::other("global OwO logger initialization failed unexpectedly")
+        })
     }
 
     /// Access the process-wide singleton logger if initialized.
@@ -341,8 +339,7 @@ impl OwoLogger {
 /// Resolve the default canonical OwO log directory (`~/Library/Logs/OwO`).
 #[must_use]
 pub fn default_log_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join("Library").join("Logs").join("OwO"))
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library").join("Logs").join("OwO"))
 }
 
 /// Parse an `OWO_LOG` environment directive for `service`.
@@ -438,7 +435,9 @@ fn is_sensitive_value(val: &str) -> bool {
         "xoxs-",
         "Bearer ",
     ];
-    SENSITIVE_PREFIXES.iter().any(|needle| val.contains(needle))
+    SENSITIVE_PREFIXES
+        .iter()
+        .any(|needle| val.contains(needle))
 }
 
 fn format_record_line(
@@ -536,10 +535,7 @@ fn ensure_log_dir(dir: &Path) -> io::Result<()> {
             Ok(())
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
             Ok(())
         }
@@ -620,10 +616,7 @@ mod tests {
                 .as_nanos()
         );
         let dir = root.join(uniq);
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         Ok(dir)
     }
 
@@ -737,10 +730,7 @@ mod tests {
         assert_eq!(file_mode, 0o600);
 
         let rotated_1 = rotated_path(&logger.log_path(), 1);
-        assert!(
-            rotated_1.exists(),
-            "expected size-based rotation to create .1"
-        );
+        assert!(rotated_1.exists(), "expected size-based rotation to create .1");
         let rotated_3 = rotated_path(&logger.log_path(), 3);
         assert!(!rotated_3.exists(), "must not exceed max_rotated_files");
 
@@ -777,20 +767,12 @@ mod tests {
             max_rotated_files: 2,
             env_override: None,
         })?;
-        assert!(
-            logger
-                .log(LogLevel::Info, "mux", "test.symlink", Map::new())
-                .is_err()
-        );
+        assert!(logger.log(LogLevel::Info, "mux", "test.symlink", Map::new()).is_err());
         assert_eq!(fs::read_to_string(&victim)?, "untouched");
 
         fs::remove_file(log_dir.join("mux.jsonl"))?;
         fs::set_permissions(&log_dir, fs::Permissions::from_mode(0o770))?;
-        assert!(
-            logger
-                .log(LogLevel::Info, "mux", "test.perms", Map::new())
-                .is_err()
-        );
+        assert!(logger.log(LogLevel::Info, "mux", "test.perms", Map::new()).is_err());
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
