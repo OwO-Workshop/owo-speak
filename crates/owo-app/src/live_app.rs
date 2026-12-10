@@ -63,8 +63,8 @@ use owo_macos::{
     DarwinNotifier, DictationDisplayState, EditOutcome, EditWatchConfig, EventTapHandle,
     ExtractedContext, FnConflictStatus, FocusMismatch, FocusProbeBackend, FocusSnapshot,
     HotkeyAction, HotkeyState, HotkeyStateMachine, HotkeySummary, HudAction, HudEvent, HudState,
-    HudStateMachine, InjectionConfig, InjectionResult, KVK_ESCAPE, MacOsError,
-    MetalWaveformRenderer, MicrophoneTccStatus, OwOPillWindow, PasteboardBackend,
+    HudStateMachine, InjectionConfig, InjectionResult, KVK_ESCAPE, MacOsError, MenuBarAction,
+    MetalWaveformRenderer, MicrophoneTccStatus, OwOPillWindow, OwOStatusBarItem, PasteboardBackend,
     PostPasteEditWatcher, RawTapEvent, RealAxEditProbeBackend, RealContextBackend,
     RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend, RealPasteboardBackend, Rect,
     RepoContext, RepoSymbol, ScreenGeometry, SharedMeterBuffer, SystemSettingsPane,
@@ -72,8 +72,8 @@ use owo_macos::{
     TriggerKey, UnifiedTheme, accessibility_status, active_screen_geometry, check_fn_conflict,
     configure_accessory_activation_policy, current_unix_ms, is_terminal_bundle,
     microphone_authorization_status, open_system_settings_pane, request_accessibility_trust_prompt,
-    request_microphone_access_prompt, request_post_event_access_prompt, resolve_theme_for_preset,
-    verify_focus_same_app,
+    request_microphone_access_prompt, request_post_event_access_prompt, resolve_current_app_bundle,
+    resolve_theme_for_preset, spawn_app_relaunch, verify_focus_same_app,
 };
 use owo_meeting::{
     AudioProcessInfo, AudioTapSource, CoreAudioProcessTap, DetectedMeetingApp, DetectorEvent,
@@ -356,6 +356,8 @@ pub enum DesktopCommand {
     },
     /// Terminate `OwO Speak.app` cleanly after flushing active sessions for a centralized update.
     DrainAndExit,
+    /// Terminate `OwO Speak.app` cleanly after flushing active sessions and relaunch the `.app` bundle.
+    RestartAndExit,
     /// Record whether the sibling helper is currently connected to `owod.sock` so standalone
     /// 500 ms `mtime` polling suspends while `owod` pushes `theme.set` and `config.speak.changed`.
     SetOwodConnected(bool),
@@ -1032,6 +1034,27 @@ impl LiveDesktopCoordinator {
             }
             HudAction::Cancel => self.cancel_dictation_transition(now_ns, false, &mut out),
             HudAction::Commit => self.commit_dictation_transition(now_ns, &mut out),
+        }
+        out
+    }
+
+    /// Dispatches a native top menu bar action (`Quit` or `Restart`), flushing any active
+    /// dictation or meeting session before emitting the terminal exit command.
+    pub fn on_menu_bar_action(
+        &mut self,
+        action: MenuBarAction,
+        now_ns: u64,
+    ) -> Vec<DesktopCommand> {
+        let mut out = Vec::new();
+        if self.daemon_status().dictation.is_active() {
+            out.extend(self.stop_dictation(now_ns));
+        }
+        if self.daemon_status().meeting.active {
+            out.extend(self.stop_meeting());
+        }
+        match action {
+            MenuBarAction::Quit => out.push(DesktopCommand::DrainAndExit),
+            MenuBarAction::Restart => out.push(DesktopCommand::RestartAndExit),
         }
         out
     }
@@ -5739,6 +5762,10 @@ struct LiveLoopState {
     event_tap: Option<EventTapHandle>,
     /// HUD actions from the pill.
     hud_rx: mpsc::Receiver<HudAction>,
+    /// Actions from the top menu bar `NSStatusItem`.
+    menu_bar_rx: mpsc::Receiver<MenuBarAction>,
+    /// Native top menu bar status item; removed on teardown.
+    status_bar: Option<OwOStatusBarItem>,
     /// The HUD pill window.
     pill: OwOPillWindow,
     /// Metal waveform renderer; `None` when Metal is unavailable.
@@ -5809,6 +5836,9 @@ fn spawn_open_meeting_surface() {
 fn teardown_live_loop(state: &mut LiveLoopState) {
     if state.shutting_down.swap(true, Ordering::Relaxed) {
         return;
+    }
+    if let Some(mut status_bar) = state.status_bar.take() {
+        status_bar.remove();
     }
     state.control_socket_helper.stop();
     if let Some(hotkey) = state.carbon_hotkey.as_mut() {
@@ -5886,6 +5916,7 @@ define_class!(
             let now_ns = monotonic_uptime_ns();
             let mut commands: Vec<DesktopCommand> = Vec::new();
             let mut drain_and_exit = false;
+            let mut restart_on_exit = false;
 
             if let Some(hotkey) = state.carbon_hotkey.as_mut() {
                 while let Some(ev) = hotkey.try_recv() {
@@ -5906,6 +5937,9 @@ define_class!(
             }
             while let Ok(hud_action) = state.hud_rx.try_recv() {
                 commands.extend(state.coordinator.on_hud_action(hud_action, now_ns));
+            }
+            while let Ok(menu_action) = state.menu_bar_rx.try_recv() {
+                commands.extend(state.coordinator.on_menu_bar_action(menu_action, now_ns));
             }
             let (rpc_requests, pipe_disconnected) = state.control_socket_helper.drain_rpc_requests();
             for rpc_req in rpc_requests {
@@ -6267,6 +6301,10 @@ define_class!(
                     DesktopCommand::DrainAndExit => {
                         drain_and_exit = true;
                     }
+                    DesktopCommand::RestartAndExit => {
+                        drain_and_exit = true;
+                        restart_on_exit = true;
+                    }
                     DesktopCommand::SetOwodConnected(connected) => {
                         if state.owod_connected && !connected {
                             // Force an immediate standalone catch-up poll on disconnect.
@@ -6308,6 +6346,20 @@ define_class!(
             if drain_and_exit {
                 teardown_live_loop(state);
                 drop(guard);
+                if restart_on_exit {
+                    match resolve_current_app_bundle() {
+                        Some(bundle_path) => {
+                            if let Err(err) = spawn_app_relaunch(&bundle_path) {
+                                eprintln!("owo-ui: failed to relaunch OwO Speak.app: {err}");
+                            }
+                        }
+                        None => {
+                            eprintln!(
+                                "owo-ui: cannot restart: current executable is not inside an OwO Speak.app bundle"
+                            );
+                        }
+                    }
+                }
                 NSApplication::sharedApplication(mtm).terminate(None);
                 return;
             }
@@ -6385,6 +6437,13 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         control_socket_helper.sync_state(coordinator.control_live_state());
     }
     let (hud_tx, hud_rx) = mpsc::channel::<HudAction>();
+    let (menu_bar_tx, menu_bar_rx) = mpsc::channel::<MenuBarAction>();
+    let status_bar = Some(OwOStatusBarItem::new(
+        Arc::new(move |action| {
+            send_while_running(&menu_bar_tx, action);
+        }),
+        mtm,
+    ));
 
     let initial_screen = active_screen_geometry(mtm).unwrap_or(ScreenGeometry {
         visible_frame: Rect::new(0.0, 0.0, 1440.0, 900.0),
@@ -6448,6 +6507,8 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
             flag_hotkey,
             event_tap,
             hud_rx,
+            menu_bar_rx,
+            status_bar,
             pill,
             waveform,
             theme_watcher,
@@ -8659,6 +8720,39 @@ mod tests {
             context: "remove test dir",
             source,
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn menu_bar_quit_and_restart_emit_terminal_commands_and_flush_active_sessions() -> AppResult<()>
+    {
+        let mut coord = LiveDesktopCoordinator::new(
+            &UiHostConfig::default(),
+            true,
+            AccessibilityStatus::Trusted,
+        )?;
+        assert_eq!(
+            coord.on_menu_bar_action(MenuBarAction::Quit, 1_000),
+            vec![DesktopCommand::DrainAndExit]
+        );
+        assert_eq!(
+            coord.on_menu_bar_action(MenuBarAction::Restart, 2_000),
+            vec![DesktopCommand::RestartAndExit]
+        );
+
+        let _ = coord.start_dictation(3_000);
+        let quit_cmds = coord.on_menu_bar_action(MenuBarAction::Quit, 4_000);
+        assert!(
+            quit_cmds
+                .iter()
+                .any(|c| matches!(c, DesktopCommand::CommitDictation { .. }))
+        );
+        assert_eq!(quit_cmds.last(), Some(&DesktopCommand::DrainAndExit));
+
+        let _ = coord.start_meeting(5_000);
+        let restart_cmds = coord.on_menu_bar_action(MenuBarAction::Restart, 6_000);
+        assert!(restart_cmds.contains(&DesktopCommand::StopMeeting));
+        assert_eq!(restart_cmds.last(), Some(&DesktopCommand::RestartAndExit));
         Ok(())
     }
 }

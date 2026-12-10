@@ -45,6 +45,8 @@ pub mod repo;
 pub mod security;
 /// Headless daemon status, elapsed timer, TCC permission models, and System Settings deep links.
 pub mod status;
+/// Native macOS top menu bar `NSStatusItem` with Restart and Quit actions and `.app` relaunch helpers.
+pub mod status_bar;
 /// Standalone-first Unified OwO Theme Loader (`owo.toml` + `themes.json` + hot-reload).
 pub mod theme;
 
@@ -141,6 +143,10 @@ pub use status::{
     AudioCaptureTccStatus, DaemonStatus, DictationDisplayState, HotkeySummary, MeetingTimerState,
     MicrophoneTccStatus, SystemSettingsPane, TccPermissionsState, format_elapsed_timer,
     open_system_settings_pane,
+};
+pub use status_bar::{
+    MenuBarAction, MenuBarActionCallback, OwOStatusBarItem, resolve_app_bundle_from_exe,
+    resolve_current_app_bundle, spawn_app_relaunch, validate_app_bundle_path,
 };
 pub use theme::{
     DEFAULT_THEME_PRESET, EMBEDDED_THEMES_JSON, MAX_THEME_CATALOG_BYTES, MAX_THEME_CONFIG_BYTES,
