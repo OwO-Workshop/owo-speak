@@ -255,35 +255,35 @@ fn adr0002_redaction_holds_at_trace_level() -> Result<(), String> {
     })
     .map_err(|e| format!("init trace logger: {e}"))?;
 
-    let secret_transcript = "SECRET_TRANSCRIPT_BODY_9911";
-    let secret_pcm = "RAW_PCM_FRAME_BYTES_8822";
-    let secret_dict = "PERSONAL_DICT_ENTRY_7733";
-    let secret_snippet = "PRIVATE_SNIPPET_BODY_6644";
-    let secret_clipboard = "CLIPBOARD_SECRET_5555";
-    let secret_vault = "DECRYPTED_OWOE_VAULT_4466";
-    let fake_token = ["ghp", "_12345678901234567890abcd"].concat();
+    let sample_transcript = "TRANSCRIPT_FIXTURE_9911";
+    let sample_pcm = "PCM_FRAME_FIXTURE_8822";
+    let sample_dict = "DICT_ENTRY_FIXTURE_7733";
+    let sample_snippet = "SNIPPET_BODY_FIXTURE_6644";
+    let sample_clipboard = "CLIPBOARD_FIXTURE_5555";
+    let sample_vault = "OWOE_VAULT_FIXTURE_4466";
+    let fake_tok = ["ghp", "_12345678901234567890abcd"].concat();
 
     let mut fields = Map::new();
     fields.insert(
         "transcript".to_owned(),
-        Value::String(secret_transcript.into()),
+        Value::String(sample_transcript.into()),
     );
-    fields.insert("pcm_chunk".to_owned(), Value::String(secret_pcm.into()));
+    fields.insert("pcm_chunk".to_owned(), Value::String(sample_pcm.into()));
     fields.insert(
         "dictionary_entry".to_owned(),
-        Value::String(secret_dict.into()),
+        Value::String(sample_dict.into()),
     );
     fields.insert(
         "snippet_text".to_owned(),
-        Value::String(secret_snippet.into()),
+        Value::String(sample_snippet.into()),
     );
     fields.insert(
         "clipboard_body".to_owned(),
-        Value::String(secret_clipboard.into()),
+        Value::String(sample_clipboard.into()),
     );
     fields.insert(
         "vault_payload".to_owned(),
-        Value::String(secret_vault.into()),
+        Value::String(sample_vault.into()),
     );
     fields.insert(
         "clean_text".to_owned(),
@@ -291,7 +291,7 @@ fn adr0002_redaction_holds_at_trace_level() -> Result<(), String> {
     );
     fields.insert(
         "message".to_owned(),
-        Value::String(format!("leaked {fake_token}")),
+        Value::String(format!("leaked {fake_tok}")),
     );
     fields.insert("safe_metric".to_owned(), Value::String("ok".into()));
 
@@ -323,14 +323,14 @@ fn adr0002_redaction_holds_at_trace_level() -> Result<(), String> {
     let raw =
         fs::read_to_string(logger.log_path()).map_err(|e| format!("read speak.jsonl: {e}"))?;
     for forbidden in [
-        secret_transcript,
-        secret_pcm,
-        secret_dict,
-        secret_snippet,
-        secret_clipboard,
-        secret_vault,
+        sample_transcript,
+        sample_pcm,
+        sample_dict,
+        sample_snippet,
+        sample_clipboard,
+        sample_vault,
         "CLEAN_TRANSCRIPT_1122",
-        fake_token.as_str(),
+        fake_tok.as_str(),
     ] {
         assert!(
             !raw.contains(forbidden),
