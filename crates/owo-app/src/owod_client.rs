@@ -35,6 +35,10 @@ pub use crate::abilities::{SPEAK_SERVICE_ID, build_speak_ability_manifest};
 use crate::abilities::{dispatch_live_only_command, map_has_secret};
 use crate::error::{AppError, AppResult};
 use crate::feedback_cli::scan_adr0002_leaks;
+use crate::logging::{
+    apply_speak_log_level, log_debug, log_error, log_warn, reload_speak_logging_from_default_path,
+    resolve_level_from_logging_payload,
+};
 
 /// Capabilities advertised by Speak in both `hello` and `register`.
 const SPEAK_CAPABILITIES: [&str; 8] = [
@@ -261,7 +265,11 @@ impl OwodClientHandle {
             | ControlPipeMessage::LiveTranscript { .. } => return,
         };
         if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(signal) {
-            eprintln!("owo-speak: dropped owod.sock outbound signal (bounded queue full)");
+            log_warn(
+                "speak::owod_client",
+                "owod.outbound_signal_dropped",
+                "dropped owod.sock outbound signal (bounded queue full)",
+            );
         }
     }
 
@@ -301,7 +309,11 @@ impl OwodClientHandle {
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
-            eprintln!("owo-speak: owod.sock connector thread panicked");
+            log_error(
+                "speak::owod_client",
+                "owod.connector_panicked",
+                "owod.sock connector thread panicked",
+            );
         }
     }
 }
@@ -597,7 +609,11 @@ fn set_utility_qos() {
     let rc =
         unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
     if rc != 0 {
-        eprintln!("owo-speak: pthread_set_qos_class_self_np(QOS_CLASS_UTILITY) returned {rc}");
+        log_debug(
+            "speak::owod_client",
+            "owod.qos_failed",
+            format!("pthread_set_qos_class_self_np(QOS_CLASS_UTILITY) returned {rc}"),
+        );
     }
 }
 
@@ -760,8 +776,12 @@ fn run_worker(
             Err(err) => {
                 session.clear_negotiated();
                 if is_security_halt_error(&err) {
-                    eprintln!(
-                        "owo-speak: halting owod.sock connection fail-closed due to security error: {err}"
+                    log_error(
+                        "speak::owod_client",
+                        "owod.security_halt",
+                        format!(
+                            "halting owod.sock connection fail-closed due to security error: {err}"
+                        ),
                     );
                     state.store(OwodClientState::SecurityHalted as u8, Ordering::Release);
                     return;
@@ -918,7 +938,11 @@ fn publish_state_if_changed(
     let params = match build_state_publish(&session.live_state) {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("owo-speak: blocked outbound state.publish fail-closed: {err}");
+            log_warn(
+                "speak::owod_client",
+                "owod.state_publish_blocked",
+                format!("blocked outbound state.publish fail-closed: {err}"),
+            );
             return Ok(());
         }
     };
@@ -1003,7 +1027,11 @@ fn run_connected_session(
             if let Err(err) =
                 send_notify(stream, max_frame_bytes, session, "health.report", &stopping)
             {
-                eprintln!("owo-speak: best-effort stopping health.report failed: {err}");
+                log_debug(
+                    "speak::owod_client",
+                    "owod.stopping_health_failed",
+                    format!("best-effort stopping health.report failed: {err}"),
+                );
             }
             return SessionOutcome::Shutdown;
         }
@@ -1095,7 +1123,11 @@ fn handle_local_signal(
                     send_notify(stream, max_frame_bytes, session, "event.emit", &emit)?;
                 }
                 Err(err) => {
-                    eprintln!("owo-speak: blocked outbound event.emit fail-closed: {err}");
+                    log_warn(
+                        "speak::owod_client",
+                        "owod.event_emit_blocked",
+                        format!("blocked outbound event.emit fail-closed: {err}"),
+                    );
                 }
             }
         }
@@ -1139,21 +1171,33 @@ fn handle_inbound_notify(
             let parsed = match serde_json::from_value::<ThemeSetParams>(Value::Object(params)) {
                 Ok(p) => p,
                 Err(err) => {
-                    eprintln!("owo-speak: ignored malformed owod theme.set notification: {err}");
+                    log_warn(
+                        "speak::owod_client",
+                        "owod.theme_set_malformed",
+                        format!("ignored malformed owod theme.set notification: {err}"),
+                    );
                     return None;
                 }
             };
             if let Err(err) = parsed.validate() {
-                eprintln!("owo-speak: ignored invalid owod theme.set notification: {err}");
+                log_warn(
+                    "speak::owod_client",
+                    "owod.theme_set_invalid",
+                    format!("ignored invalid owod theme.set notification: {err}"),
+                );
                 return None;
             }
             if let Some(preset) = serde_slug(parsed.preset)
                 && let Some(handler) = cfg.rpc_handler.as_ref()
                 && let Err(err) = handler(ServiceRpcRequest::ThemeSet { preset })
             {
-                eprintln!(
-                    "owo-speak: failed to relay owod theme.set to owo-ui: {} ({})",
-                    err.message, err.code
+                log_warn(
+                    "speak::owod_client",
+                    "owod.theme_set_relay_failed",
+                    format!(
+                        "failed to relay owod theme.set to owo-ui: {} ({})",
+                        err.message, err.code
+                    ),
                 );
             }
         }
@@ -1162,18 +1206,27 @@ fn handle_inbound_notify(
             {
                 Ok(p) => p,
                 Err(err) => {
-                    eprintln!(
-                        "owo-speak: ignored malformed owod config.changed notification: {err}"
+                    log_warn(
+                        "speak::owod_client",
+                        "owod.config_changed_malformed",
+                        format!("ignored malformed owod config.changed notification: {err}"),
                     );
                     return None;
                 }
             };
             if let Err(err) = parsed.validate() {
-                eprintln!("owo-speak: ignored invalid owod config.changed notification: {err}");
+                log_warn(
+                    "speak::owod_client",
+                    "owod.config_changed_invalid",
+                    format!("ignored invalid owod config.changed notification: {err}"),
+                );
                 return None;
             }
             if !session.config_hashes.is_new(&parsed.file, &parsed.blake3) {
                 return None;
+            }
+            if parsed.file == "owo.toml" {
+                let _ = reload_speak_logging_from_default_path();
             }
             if let Some(handler) = cfg.rpc_handler.as_ref() {
                 match handler(ServiceRpcRequest::ConfigReload {
@@ -1182,14 +1235,48 @@ fn handle_inbound_notify(
                 }) {
                     Ok(_) => session.config_hashes.record(&parsed.file, &parsed.blake3),
                     Err(err) => {
-                        eprintln!(
-                            "owo-speak: failed to relay owod config.changed to owo-ui: {} ({})",
-                            err.message, err.code
+                        log_warn(
+                            "speak::owod_client",
+                            "owod.config_changed_relay_failed",
+                            format!(
+                                "failed to relay owod config.changed to owo-ui: {} ({})",
+                                err.message, err.code
+                            ),
                         );
                     }
                 }
             } else {
                 session.config_hashes.record(&parsed.file, &parsed.blake3);
+            }
+        }
+        "event.emit" => {
+            if params.get("topic").and_then(Value::as_str) == Some("logging.changed")
+                && let Some(payload) = params.get("payload").and_then(Value::as_object)
+            {
+                let blake3 = payload
+                    .get("blake3")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                apply_and_relay_logging_payload(
+                    cfg,
+                    payload,
+                    blake3,
+                    "owod.logging_changed_relay_failed",
+                );
+            }
+        }
+        "state.delta" => {
+            if params.get("service_id").and_then(Value::as_str) == Some("control")
+                && params.get("key").and_then(Value::as_str) == Some("logging")
+                && let Some(payload) = params.get("payload").and_then(Value::as_object)
+            {
+                apply_and_relay_logging_payload(
+                    cfg,
+                    payload,
+                    String::new(),
+                    "owod.logging_delta_relay_failed",
+                );
             }
         }
         "hub.draining" => {
@@ -1213,6 +1300,33 @@ fn handle_inbound_notify(
         _ => {}
     }
     None
+}
+
+fn apply_and_relay_logging_payload(
+    cfg: &WorkerConfig,
+    payload: &Map<String, Value>,
+    blake3: String,
+    relay_err_event: &str,
+) {
+    let Some(level) = resolve_level_from_logging_payload(payload) else {
+        return;
+    };
+    apply_speak_log_level(level);
+    if let Some(handler) = cfg.rpc_handler.as_ref()
+        && let Err(err) = handler(ServiceRpcRequest::ConfigReload {
+            file: "owo.toml".to_owned(),
+            blake3,
+        })
+    {
+        log_warn(
+            "speak::owod_client",
+            relay_err_event,
+            format!(
+                "failed to relay owod logging update to owo-ui: {} ({})",
+                err.message, err.code
+            ),
+        );
+    }
 }
 
 fn handle_inbound_req(
@@ -1448,10 +1562,18 @@ fn handle_inbound_req(
                 session,
                 (ReadinessState::Draining, None),
             ) {
-                eprintln!("owo-speak: best-effort draining update.readiness failed: {err}");
+                log_debug(
+                    "speak::owod_client",
+                    "owod.draining_readiness_failed",
+                    format!("best-effort draining update.readiness failed: {err}"),
+                );
             }
             if let Err(err) = send_res_ok(stream, max_frame_bytes, id, &drain_result) {
-                eprintln!("owo-speak: best-effort update.drain reply failed: {err}");
+                log_debug(
+                    "speak::owod_client",
+                    "owod.drain_reply_failed",
+                    format!("best-effort update.drain reply failed: {err}"),
+                );
             }
             return Some(SessionOutcome::Draining);
         }

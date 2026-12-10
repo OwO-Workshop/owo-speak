@@ -6,6 +6,7 @@ compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exc
 
 use std::process::ExitCode;
 
+use owo_app::logging::{init_speak_logging, log_error, log_warn};
 use owo_app::{AppEnv, AppError, dispatch_command, eprintln, parse_args, write_stdout};
 use owo_core::disable_core_dumps;
 
@@ -15,13 +16,20 @@ use owo_core::disable_core_dumps;
 /// gate under `--json` still prints its report to stdout first. A closed stdout (`EPIPE`) keeps
 /// the command's own exit status; any other stdout write error exits `1`.
 fn main() -> ExitCode {
+    init_speak_logging();
+
     if let Err(err) = disable_core_dumps() {
-        eprintln!("warning: failed to disable core dumps: {err}");
+        log_warn(
+            "speak::cli",
+            "startup.core_dumps_disable_failed",
+            format!("failed to disable core dumps: {err}"),
+        );
     }
 
     let cmd = match parse_args(std::env::args().skip(1)) {
         Ok(c) => c,
         Err(err) => {
+            log_warn("speak::cli", "cli.parse_args_failed", format!("{err}"));
             eprintln!("error: {err}");
             return ExitCode::from(2);
         }
@@ -30,6 +38,7 @@ fn main() -> ExitCode {
     let mut env = match AppEnv::production() {
         Ok(e) => e,
         Err(err) => {
+            log_error("speak::cli", "cli.env_init_failed", format!("{err}"));
             eprintln!("error: {err}");
             return ExitCode::FAILURE;
         }
@@ -38,6 +47,7 @@ fn main() -> ExitCode {
     match dispatch_command(cmd, &mut env) {
         Ok(output) => write_stdout(&output, ExitCode::SUCCESS),
         Err(err) => {
+            log_error("speak::cli", "cli.command_failed", format!("{err}"));
             let status = if let AppError::EvalGateFailed {
                 report_json: Some(json),
                 ..

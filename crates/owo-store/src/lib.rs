@@ -10,6 +10,8 @@ pub mod control_socket;
 pub mod error;
 /// AEAD-encrypted opt-in dogfood Feedback Vault (`FeedbackStore<K>`).
 pub mod feedback;
+/// Structured `owo_ctl::logging` helper for `owo-store`.
+mod logging;
 /// Pure data models, validation rules, pagination helpers, and Markdown rendering.
 pub mod model;
 /// Encrypted-at-rest local Transcript Store (`*.owoe` + `index.enc`) and explicit manual export.

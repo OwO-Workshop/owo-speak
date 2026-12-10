@@ -25,6 +25,8 @@ pub mod error;
 pub mod feedback_cli;
 /// Live persistent AppKit `NSApplication` desktop runloop and coordinator for `OwO Speak.app`.
 pub mod live_app;
+/// Structured JSONL logging (`~/Library/Logs/OwO/speak.jsonl`) and live `[logging]` reload.
+pub mod logging;
 /// Fail-closed `mcp-policy.toml` loader and canonical `owo_speak_*` wire names for `owo mcp --service speak`.
 pub mod mcp;
 /// Outbound `owo-ctl/v1` client connecting the isolated `owo-speak` helper to `owod.sock`.

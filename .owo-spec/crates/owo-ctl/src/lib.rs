@@ -5,6 +5,7 @@ pub mod client;
 pub mod codec;
 pub mod error;
 pub mod io_poll;
+pub mod logging;
 pub mod model;
 pub mod peer;
 pub mod reconnect;
@@ -72,10 +73,16 @@ pub use codec::{
 };
 pub use error::{CtlError, ErrorCode, ErrorObject, is_valid_approval_id};
 pub use io_poll::{DirWatcher, PollInterest, PollReady, SplitStream, wait_ready};
+pub use logging::{
+    DEFAULT_MAX_FILE_MB, DEFAULT_MAX_ROTATED_FILES, LogContext, LogLevel, LoggerConfig,
+    MAX_MAX_FILE_MB, MAX_MAX_ROTATED_FILES, MIN_MAX_FILE_MB, MIN_MAX_ROTATED_FILES, OwoLogger,
+    REDACTED, default_log_dir, format_rfc3339_utc, parse_owo_log_env, redact_fields,
+};
 pub use model::{
     AbilitiesGet, AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ApprovalCancel,
     ApprovalCancelParams, ApprovalCancelResult, ApprovalState, ApprovalStatus,
-    ApprovalStatusParams, ApprovalStatusResult, ArtifactRef, ClientIdentity, CommandInvoke,
+    ApprovalStatusParams, ApprovalStatusResult, ArtifactRef, CAPABILITY_LIFECYCLE, ClientIdentity,
+    CommandInvoke,
     CommandInvokeParams, CommandInvokeResult, CommandSpec, ComponentActionParams,
     ComponentActionResult, ComponentInfo, ComponentList, ComponentListParams, ComponentListResult,
     ComponentRestartParams, ComponentStartParams, ComponentState, ComponentStopParams,
@@ -87,13 +94,15 @@ pub use model::{
     HealthReport, HealthReportParams, Hello, HelloParams, HelloResult, HelloSnapshot, HubDraining,
     HubDrainingParams, HubDrainingReason, HubHandoffMode, JobCancel, JobCancelParams,
     JobCancelResult, JobProgress, JobProgressParams, JobState, JobStatus, JobStatusParams,
-    JobStatusResult, LastError, MIN_NEGOTIATED_FRAME_BYTES, PeerRole, ProductAbilitiesRecord,
+    JobStatusResult, LastError, LifecycleCloseWindows, LifecycleCloseWindowsParams,
+    LifecycleCloseWindowsResult, LifecycleQuit, LifecycleQuitParams, LifecycleQuitResult,
+    MIN_NEGOTIATED_FRAME_BYTES, PeerRole, ProductAbilitiesRecord,
     ReadinessState, Register, RegisterParams, RegisterResult, RiskTier, ServiceHealthStatus,
     StateDelta, StateDeltaParams, StateEntry, StateGet, StateGetParams, StateGetResult,
     StatePublish, StatePublishParams, StateWatch, StateWatchParams, StateWatchResult,
     SubsystemHealth, SummaryState, SurfaceSpec, ThemePreset, ThemeSet, ThemeSetParams,
-    ThemeSetResult, UiActiveSurface, UiActiveSurfaceParams, UiActiveSurfaceResult, UiMode, UiOpen,
-    UiOpenParams, UiOpenResult, UpdateApply, UpdateApplyOutcome, UpdateApplyParams,
+    ThemeSetResult, UiActiveSurface, UiActiveSurfaceParams, UiActiveSurfaceResult, UiClose,
+    UiCloseParams, UiCloseResult, UiMode, UiOpen, UiOpenParams, UiOpenResult, UpdateApply, UpdateApplyOutcome, UpdateApplyParams,
     UpdateApplyResult, UpdateApplyServiceResult, UpdateChannel, UpdateCheck, UpdateCheckMode,
     UpdateCheckParams, UpdateCheckResult, UpdateDrain, UpdateDrainParams, UpdateDrainResult,
     UpdatePrepare, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,

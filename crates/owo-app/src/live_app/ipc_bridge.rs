@@ -534,8 +534,10 @@ impl ControlSocketHelper {
         self.stop();
 
         let Some(helper_bin) = resolve_sibling_owo_speak_bin() else {
-            eprintln!(
-                "owo-ui: sibling owo-speak helper missing next to executable; skipping control.sock helper launch"
+            crate::logging::log_warn(
+                "speak::ipc_bridge",
+                "control_socket.helper_missing",
+                "sibling owo-speak helper missing next to executable; skipping control.sock helper launch",
             );
             return;
         };
@@ -568,11 +570,19 @@ impl ControlSocketHelper {
                                                 match serde_json::from_str::<ControlPipeRpcRequest>(trimmed) {
                                                     Ok(req) => {
                                                         if tx.try_send(req).is_err() {
-                                                            eprintln!("owo-ui: dropped incoming control.sock RPC request (queue full or closed)");
+                                                            crate::logging::log_warn(
+                                                                "speak::ipc_bridge",
+                                                                "control_socket.rpc_dropped",
+                                                                "dropped incoming control.sock RPC request (queue full or closed)",
+                                                            );
                                                         }
                                                     }
                                                     Err(err) => {
-                                                        eprintln!("owo-ui: malformed control.sock RPC pipe line dropped: {err}");
+                                                        crate::logging::log_warn(
+                                                            "speak::ipc_bridge",
+                                                            "control_socket.rpc_malformed",
+                                                            format!("malformed control.sock RPC pipe line dropped: {err}"),
+                                                        );
                                                     }
                                                 }
                                             }
@@ -594,7 +604,11 @@ impl ControlSocketHelper {
                             self.stdout_reader = Some(handle);
                         }
                         Err(err) => {
-                            eprintln!("owo-ui: failed to spawn control.sock RPC reader thread: {err}");
+                            crate::logging::log_warn(
+                                "speak::ipc_bridge",
+                                "control_socket.reader_spawn_failed",
+                                format!("failed to spawn control.sock RPC reader thread: {err}"),
+                            );
                         }
                     }
                 }
@@ -602,9 +616,10 @@ impl ControlSocketHelper {
                 self.last_sent_state = None;
             }
             Err(err) => {
-                eprintln!(
-                    "owo-ui: failed to launch `{}` control-socket helper: {err}",
-                    helper_bin.display()
+                crate::logging::log_error(
+                    "speak::ipc_bridge",
+                    "control_socket.helper_launch_failed",
+                    format!("failed to launch control-socket helper: {err}"),
                 );
             }
         }
@@ -640,7 +655,11 @@ impl ControlSocketHelper {
         response: ControlResponse<ServiceRpcResponse>,
     ) {
         if !self.send_pipe_message(&ControlPipeMessage::RpcResponse { id, response }) {
-            eprintln!("owo-ui: failed to deliver control-socket RPC response id={id}");
+            crate::logging::log_warn(
+                "speak::ipc_bridge",
+                "control_socket.rpc_response_failed",
+                format!("failed to deliver control-socket RPC response id={id}"),
+            );
         }
     }
 
@@ -661,7 +680,11 @@ impl ControlSocketHelper {
     /// Sends `event` to the helper; a missing or broken pipe drops it.
     pub(super) fn send_event(&mut self, event: ControlEvent) {
         if !self.send_pipe_message(&ControlPipeMessage::Event { event }) {
-            eprintln!("owo-ui: failed to deliver control-socket event");
+            crate::logging::log_warn(
+                "speak::ipc_bridge",
+                "control_socket.event_delivery_failed",
+                "failed to deliver control-socket event",
+            );
         }
     }
 
@@ -680,7 +703,11 @@ impl ControlSocketHelper {
             record_id,
             clear_entries,
         }) {
-            eprintln!("owo-ui: failed to deliver control-socket live session update");
+            crate::logging::log_warn(
+                "speak::ipc_bridge",
+                "control_socket.live_session_delivery_failed",
+                "failed to deliver control-socket live session update",
+            );
         }
     }
 
@@ -731,7 +758,11 @@ impl ControlSocketHelper {
             text: bounded,
             is_final,
         }) {
-            eprintln!("owo-ui: failed to deliver control-socket live transcript turn");
+            crate::logging::log_warn(
+                "speak::ipc_bridge",
+                "control_socket.live_transcript_delivery_failed",
+                "failed to deliver control-socket live transcript turn",
+            );
         }
     }
 
@@ -772,17 +803,29 @@ impl ControlSocketHelper {
             }
             if !exited {
                 if let Err(err) = child.kill() {
-                    eprintln!("owo-ui: killing the control.sock helper failed: {err}");
+                    crate::logging::log_warn(
+                        "speak::ipc_bridge",
+                        "control_socket.helper_kill_failed",
+                        format!("killing the control.sock helper failed: {err}"),
+                    );
                 }
                 if let Err(err) = child.wait() {
-                    eprintln!("owo-ui: reaping the control.sock helper failed: {err}");
+                    crate::logging::log_warn(
+                        "speak::ipc_bridge",
+                        "control_socket.helper_reap_failed",
+                        format!("reaping the control.sock helper failed: {err}"),
+                    );
                 }
             }
         }
         if let Some(handle) = self.stdout_reader.take()
             && handle.join().is_err()
         {
-            eprintln!("owo-ui: control.sock RPC reader thread panicked");
+            crate::logging::log_error(
+                "speak::ipc_bridge",
+                "control_socket.rpc_reader_panicked",
+                "control.sock RPC reader thread panicked",
+            );
         }
     }
 }

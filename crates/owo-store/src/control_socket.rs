@@ -1508,10 +1508,7 @@ fn load_readonly_speak_config(config_dir: &Path) -> StoreResult<SpeakConfig> {
                 && !text.contains("schema_version")
                 && let Ok(migrated) = SpeakConfig::migrate_legacy_toml(text)
             {
-                eprintln!(
-                    "owo-speak: deprecated pre-v1 speak.toml at {}; migrated in-memory to schema_version = 1",
-                    speak_toml.display()
-                );
+                crate::logging::warn("config.legacy_migrated", "migrated pre-v1 speak.toml");
                 migrated
             } else {
                 return Err(primary_err.into());
@@ -1701,7 +1698,7 @@ impl ControlRuntimeState {
         lock_or_recover(&self.watchers, "watchers").clear();
         for handle in lock_or_recover(&self.watcher_threads, "watcher threads").drain(..) {
             if handle.join().is_err() {
-                eprintln!("owo-store: control socket watcher thread panicked");
+                crate::logging::error("control_socket.watcher_panicked", "watcher panicked");
             }
         }
     }
@@ -1712,7 +1709,10 @@ impl ControlRuntimeState {
 /// Only for state every holder leaves valid: whole-value replacement or `Vec` retain/push/clear.
 fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, name: &str) -> MutexGuard<'a, T> {
     mutex.lock().unwrap_or_else(|poisoned| {
-        eprintln!("owo-store: control socket {name} lock was poisoned; recovering");
+        crate::logging::warn(
+            "control_socket.lock_poisoned",
+            format!("{name} lock poisoned"),
+        );
         mutex.clear_poison();
         poisoned.into_inner()
     })
@@ -1920,7 +1920,7 @@ impl<K: KeyProvider + 'static> ControlSocketServer<K> {
                             &worker_stop,
                         )
                     },
-                    |message| eprintln!("owo-store: {message}"),
+                    |msg| crate::logging::warn("control_socket.accept_error", msg),
                     thread::sleep,
                 );
             })
@@ -2120,7 +2120,7 @@ impl ControlSocketHandle {
 impl Drop for ControlSocketHandle {
     fn drop(&mut self) {
         if let Err(err) = self.stop_worker() {
-            eprintln!("owo-store: control socket worker stop failed on drop: {err}");
+            crate::logging::warn("control_socket.drop_stop_failed", format!("{err}"));
         }
         remove_socket_file_best_effort(&self.socket_path);
     }
@@ -2428,10 +2428,7 @@ fn remove_socket_file_best_effort(socket_path: &Path) {
         && let Err(err) = fs::remove_file(socket_path)
         && err.kind() != ErrorKind::NotFound
     {
-        eprintln!(
-            "owo-store: failed to remove control socket {}: {err}",
-            socket_path.display()
-        );
+        crate::logging::warn("control_socket.unlink_failed", format!("{err}"));
     }
 }
 

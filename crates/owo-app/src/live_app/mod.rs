@@ -473,7 +473,11 @@ pub enum WorkerEvent {
 /// Sends `msg` to the other side of a UI channel.
 fn send_while_running<T>(tx: &mpsc::Sender<T>, msg: T) {
     if tx.send(msg).is_err() {
-        eprintln!("owo-ui: dropped channel message after receiver disconnect");
+        crate::logging::log_debug(
+            "speak::ui",
+            "channel.receiver_disconnected",
+            "dropped channel message after receiver disconnect",
+        );
     }
 }
 
@@ -539,6 +543,8 @@ struct LiveLoopState {
     speak_config_mtime: Option<SystemTime>,
     /// Sibling `speak.local.toml` modification time at the last trigger check.
     local_config_mtime: Option<SystemTime>,
+    /// Shared `owo.toml` modification time at the last `[logging]` check.
+    owo_config_mtime: Option<SystemTime>,
     /// Monotonic ns of the last tap health check.
     last_health_check_ns: u64,
     /// Monotonic ns of the last CoreAudio process poll for automatic meeting detection.
@@ -561,11 +567,19 @@ fn spawn_open_settings_surface() {
         .name("owo-open-settings".to_owned())
         .spawn(|| {
             if let Err(err) = open_settings_surface() {
-                eprintln!("owo-ui: opening settings failed: {err}");
+                crate::logging::log_warn(
+                    "speak::ui",
+                    "settings.open_failed",
+                    format!("opening settings failed: {err}"),
+                );
             }
         });
     if let Err(err) = spawned {
-        eprintln!("owo-ui: failed to spawn Open Settings thread: {err}");
+        crate::logging::log_warn(
+            "speak::ui",
+            "settings.spawn_failed",
+            format!("failed to spawn Open Settings thread: {err}"),
+        );
     }
 }
 
@@ -576,14 +590,26 @@ fn spawn_open_meeting_surface() {
         .spawn(|| match open_meeting_surface() {
             Ok(Some(_)) => {}
             Ok(None) => {
-                eprintln!("owo-ui: owo CLI not found; skipping meeting live transcript auto-open");
+                crate::logging::log_info(
+                    "speak::ui",
+                    "meeting.surface_cli_missing",
+                    "owo CLI not found; skipping meeting live transcript auto-open",
+                );
             }
             Err(err) => {
-                eprintln!("owo-ui: opening speak/meeting surface failed: {err}");
+                crate::logging::log_warn(
+                    "speak::ui",
+                    "meeting.surface_open_failed",
+                    format!("opening speak/meeting surface failed: {err}"),
+                );
             }
         });
     if let Err(err) = spawned {
-        eprintln!("owo-ui: failed to spawn Open Meeting thread: {err}");
+        crate::logging::log_warn(
+            "speak::ui",
+            "meeting.surface_spawn_failed",
+            format!("failed to spawn Open Meeting thread: {err}"),
+        );
     }
 }
 
@@ -862,7 +888,11 @@ define_class!(
                         ));
                     }
                     Err(err) => {
-                        eprintln!("owo-ui: CoreAudio process poll failed: {err}");
+                        crate::logging::log_warn(
+                            "speak::ui",
+                            "audio.process_poll_failed",
+                            format!("CoreAudio process poll failed: {err}"),
+                        );
                     }
                 }
             }
@@ -878,7 +908,11 @@ define_class!(
                         if let Some(screen) = active_screen_geometry(mtm)
                             && let Err(err) = state.pill.reanchor_to_screen(screen)
                         {
-                            eprintln!("owo-ui: moving the pill to the active screen failed: {err}");
+                            crate::logging::log_warn(
+                                "speak::ui",
+                                "pill.reanchor_failed",
+                                format!("moving the pill to the active screen failed: {err}"),
+                            );
                         }
                         if !command_mode && !state.coordinator.daemon_status().meeting.active {
                             state.control_socket_helper.begin_live_dictation(session_id);
@@ -913,7 +947,11 @@ define_class!(
                         if let Some(screen) = active_screen_geometry(mtm)
                             && let Err(err) = state.pill.reanchor_to_screen(screen)
                         {
-                            eprintln!("owo-ui: moving the pill to the active screen failed: {err}");
+                            crate::logging::log_warn(
+                                "speak::ui",
+                                "pill.reanchor_failed",
+                                format!("moving the pill to the active screen failed: {err}"),
+                            );
                         }
                         state.worker.send(WorkerCommand::StartMeeting);
                     }
@@ -932,7 +970,11 @@ define_class!(
                             && let Some(screen) = active_screen_geometry(mtm)
                             && let Err(err) = state.pill.reanchor_to_screen(screen)
                         {
-                            eprintln!("owo-ui: moving the pill to the active screen failed: {err}");
+                            crate::logging::log_warn(
+                                "speak::ui",
+                                "pill.reanchor_failed",
+                                format!("moving the pill to the active screen failed: {err}"),
+                            );
                         }
                         state
                             .control_socket_helper
@@ -996,7 +1038,11 @@ define_class!(
                     DesktopCommand::CopyTextNow(text) => {
                         let mut pb = RealPasteboardBackend;
                         if let Err(err) = pb.write_transient_string(&text, USER_COPY_MARKERS) {
-                            eprintln!("owo-ui: copying the feed text failed: {err}");
+                            crate::logging::log_warn(
+                                "speak::ui",
+                                "clipboard.copy_feed_failed",
+                                format!("copying the feed text failed: {err}"),
+                            );
                         }
                     }
                     DesktopCommand::CopyLastTranscript => {
@@ -1037,6 +1083,7 @@ define_class!(
                                     wf.set_theme(updated_theme);
                                 }
                             }
+                            reload_logging_if_owo_config_changed(state, true);
                         } else if file == "speak.toml" {
                             state.speak_config_mtime = None;
                             state.local_config_mtime = None;
@@ -1075,6 +1122,7 @@ define_class!(
 
             if state.pending_speak_config_reload && !state.coordinator.is_session_active() {
                 state.pending_speak_config_reload = false;
+                reload_logging_if_owo_config_changed(state, false);
                 if reload_trigger_if_config_changed(state, mtm) {
                     need_sync = true;
                 }
@@ -1091,6 +1139,7 @@ define_class!(
                         wf.set_theme(updated_theme);
                     }
                 }
+                reload_logging_if_owo_config_changed(state, false);
                 if reload_trigger_if_config_changed(state, mtm) {
                     need_sync = true;
                 }
@@ -1105,12 +1154,18 @@ define_class!(
                     match resolve_current_app_bundle() {
                         Some(bundle_path) => {
                             if let Err(err) = spawn_app_relaunch(&bundle_path) {
-                                eprintln!("owo-ui: failed to relaunch OwO Speak.app: {err}");
+                                crate::logging::log_error(
+                                    "speak::ui",
+                                    "app.relaunch_failed",
+                                    format!("failed to relaunch OwO Speak.app: {err}"),
+                                );
                             }
                         }
                         None => {
-                            eprintln!(
-                                "owo-ui: cannot restart: current executable is not inside an OwO Speak.app bundle"
+                            crate::logging::log_warn(
+                                "speak::ui",
+                                "app.relaunch_outside_bundle",
+                                "cannot restart: current executable is not inside an OwO Speak.app bundle",
                             );
                         }
                     }
@@ -1169,7 +1224,11 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
         match CarbonHotKeyHandle::register_flag_feedback(mtm) {
             Ok(handle) => Some(handle),
             Err(err) => {
-                eprintln!("owo-ui: Carbon Cmd+Shift+B flag hotkey registration failed: {err}");
+                crate::logging::log_warn(
+                    "speak::ui",
+                    "hotkey.flag_registration_failed",
+                    format!("Carbon Cmd+Shift+B flag hotkey registration failed: {err}"),
+                );
                 None
             }
         }
@@ -1244,7 +1303,11 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     match should_open_settings_on_first_run(&paths.app_support_dir, is_login_item) {
         Ok(true) => spawn_open_settings_surface(),
         Ok(false) => {}
-        Err(err) => eprintln!("owo-ui: first-run marker check failed: {err}"),
+        Err(err) => crate::logging::log_warn(
+            "speak::ui",
+            "startup.first_run_check_failed",
+            format!("first-run marker check failed: {err}"),
+        ),
     }
     let speak_config_mtime = file_mtime(&config_path);
     let local_config_mtime =
@@ -1252,6 +1315,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
     let worker = LivePipelineWorker::spawn(paths, shared_meter)?;
     let shutting_down = Arc::new(AtomicBool::new(false));
     let last_theme_poll_ns = monotonic_uptime_ns();
+    let owo_config_mtime = owo_toml_path_for(theme_watcher.as_ref()).and_then(|p| file_mtime(&p));
 
     let tick_target = LiveTickTarget::new(
         LiveLoopState {
@@ -1273,6 +1337,7 @@ pub fn run_live_desktop_app(config: UiHostConfig) -> AppResult<()> {
             pending_speak_config_reload: false,
             speak_config_mtime,
             local_config_mtime,
+            owo_config_mtime,
             last_health_check_ns: last_theme_poll_ns,
             last_meeting_detect_poll_ns: last_theme_poll_ns,
             worker,
@@ -1346,7 +1411,11 @@ fn arm_trigger(trigger: TriggerKey, mtm: MainThreadMarker) -> ArmedTrigger {
     let register_cmd_o = |what: &str| match CarbonHotKeyHandle::register_cmd_o(mtm) {
         Ok(handle) => Some(handle),
         Err(err) => {
-            eprintln!("owo-ui: {what} registration failed: {err}");
+            crate::logging::log_warn(
+                "speak::ui",
+                "hotkey.registration_failed",
+                format!("{what} registration failed: {err}"),
+            );
             None
         }
     };
@@ -1415,7 +1484,11 @@ fn arm_cmd_o_fallback(state: &mut LiveLoopState, mtm: MainThreadMarker) -> bool 
         .coordinator
         .apply_armed_trigger(TriggerKey::Fn, false, status, true)
     {
-        eprintln!("owo-ui: switching to the Cmd+O fallback failed: {err}");
+        crate::logging::log_warn(
+            "speak::ui",
+            "hotkey.fallback_failed",
+            format!("switching to the Cmd+O fallback failed: {err}"),
+        );
     }
     true
 }
@@ -1431,6 +1504,26 @@ const fn should_poll_standalone_config(
     last_poll_ns: u64,
 ) -> bool {
     !owod_connected && now_ns.saturating_sub(last_poll_ns) >= THEME_POLL_INTERVAL_NS
+}
+
+/// Resolves `owo.toml` path from `theme_watcher` or the canonical default `~/.config/owo/owo.toml`.
+fn owo_toml_path_for(theme_watcher: Option<&ThemeWatcher>) -> Option<PathBuf> {
+    theme_watcher
+        .map(|w| w.paths().owo_toml.clone())
+        .or_else(crate::logging::default_owo_toml_path)
+}
+
+/// Reloads `[logging]` from `owo.toml` when `force` is set or the file's `mtime` changed.
+fn reload_logging_if_owo_config_changed(state: &mut LiveLoopState, force: bool) {
+    let Some(owo_toml) = owo_toml_path_for(state.theme_watcher.as_ref()) else {
+        return;
+    };
+    let mtime = file_mtime(&owo_toml);
+    if !force && mtime == state.owo_config_mtime {
+        return;
+    }
+    state.owo_config_mtime = mtime;
+    let _ = crate::logging::reload_speak_logging_from_path(&owo_toml);
 }
 
 /// Modification time of `path`, or `None` when unreadable.
@@ -1458,7 +1551,11 @@ fn reload_trigger_if_config_changed(state: &mut LiveLoopState, mtm: MainThreadMa
     let cfg = match load_speak_config(&state.config_path) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("owo-ui: keeping current trigger; speak.toml reload failed: {err}");
+            crate::logging::log_warn(
+                "speak::ui",
+                "config.speak_reload_failed",
+                format!("keeping current trigger; speak.toml reload failed: {err}"),
+            );
             return false;
         }
     };
@@ -1509,7 +1606,11 @@ fn reload_trigger_if_config_changed(state: &mut LiveLoopState, mtm: MainThreadMa
         armed.ax_status,
         cmd_o_fallback,
     ) {
-        eprintln!("owo-ui: failed to apply reloaded trigger: {err}");
+        crate::logging::log_warn(
+            "speak::ui",
+            "hotkey.reloaded_trigger_apply_failed",
+            format!("failed to apply reloaded trigger: {err}"),
+        );
     }
     true
 }
