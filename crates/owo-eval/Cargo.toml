@@ -14,11 +14,11 @@ workspace = true
 flate2.workspace = true
 hdrhistogram.workspace = true
 libc.workspace = true
-owo-core = { path = "../owo-core", version = "=0.3.2" }
+owo-core = { path = "../owo-core", version = "=0.4.0" }
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-owo-dictation = { path = "../owo-dictation", version = "=0.3.2" }
+owo-dictation = { path = "../owo-dictation", version = "=0.4.0" }

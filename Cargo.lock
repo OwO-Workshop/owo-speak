@@ -683,7 +683,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "owo-app"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "libc",
  "objc2",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "owo-asr"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "libc",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "owo-audio"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "earshot",
  "libc",
@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "owo-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "getrandom",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "owo-core-xpc"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "libc",
  "owo-asr",
@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "owo-dictation"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "flate2",
@@ -796,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "owo-eval"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "hdrhistogram",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "owo-llm"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "libc",
  "owo-core",
@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "owo-macos"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "block2",
  "dispatch2",
@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "owo-meeting"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "libc",
  "objc2",
@@ -868,7 +868,7 @@ dependencies = [
 
 [[package]]
 name = "owo-qwen3-metal"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "criterion",
  "dispatch2",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "owo-store"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "libc",
