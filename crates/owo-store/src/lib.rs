@@ -18,9 +18,9 @@ pub mod store;
 pub mod vocab;
 
 pub use control_socket::{
-    CONTROL_PROTOCOL_VERSION, CONTROL_SOCKET_IO_TIMEOUT, ConfigReloadResponse,
-    ControlCommandInvokeHandler, ControlErrorBody, ControlEvent, ControlLiveState,
-    ControlPipeMessage, ControlPipeRpcRequest, ControlRequest, ControlResponse,
+    CONTROL_PROTOCOL_SEMVER, CONTROL_PROTOCOL_VERSION, CONTROL_SOCKET_IO_TIMEOUT,
+    ConfigReloadResponse, ControlCommandInvokeHandler, ControlErrorBody, ControlEvent,
+    ControlLiveState, ControlPipeMessage, ControlPipeRpcRequest, ControlRequest, ControlResponse,
     ControlSocketClient, ControlSocketHandle, ControlSocketServer, DictationActionResponse,
     DictionaryResponse, FeedbackSummaryProvider, FeedbackSummaryResponse, LatestDictationResponse,
     LiveSessionMode, LiveSnapshotResponse, LiveTranscriptBuffer, LiveTranscriptEntry,

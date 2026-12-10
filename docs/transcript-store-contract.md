@@ -166,6 +166,7 @@ Response:
   "data": {
     "version": "0.3.2",
     "protocol_version": 2,
+    "protocol_semver": "2.0.0",
     "standalone": true,
     "transcript_count": 12,
     "encrypted": true

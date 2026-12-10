@@ -494,6 +494,19 @@ fn owod_command_invoke_dispatches_live_rpc_and_local_store_actions_and_blocks_se
                 }
                 other => return Err(format!("expected ResOk for status, got {other:?}")),
             }
+            match invoke("speak.version", json!({}))? {
+                Envelope::ResOk { result, .. } => {
+                    if result.get("protocol") != Some(&json!(owo_ctl::PROTOCOL_NAME))
+                        || result.get("protocol_version")
+                            != Some(&json!(owo_ctl::PROTOCOL_VERSION.major))
+                        || result.get("protocol_semver")
+                            != Some(&json!(owo_ctl::PROTOCOL_VERSION_STR))
+                    {
+                        return Err(format!("unexpected speak.version result: {result:?}"));
+                    }
+                }
+                other => return Err(format!("expected ResOk for speak.version, got {other:?}")),
+            }
             match invoke("speak.models_status", json!({}))? {
                 Envelope::ResOk { result, .. } => {
                     if result.get("count") != Some(&json!(1))
@@ -663,6 +676,34 @@ fn standalone_control_socket_command_invoke_enforces_policy_and_single_use_appro
     }))?;
     assert_eq!(ver["ok"], true, "unexpected ver response: {ver}");
     assert_eq!(ver["data"]["service_id"], "speak");
+    assert_eq!(ver["data"]["protocol"], owo_ctl::PROTOCOL_NAME);
+    assert_eq!(
+        ver["data"]["protocol_version"],
+        owo_ctl::PROTOCOL_VERSION.major
+    );
+    assert_eq!(
+        ver["data"]["protocol_semver"],
+        owo_ctl::PROTOCOL_VERSION_STR
+    );
+    let version_spec = build_speak_ability_manifest()
+        .commands
+        .into_iter()
+        .find(|c| c.name == "speak.version")
+        .ok_or("missing speak.version command spec")?;
+    let required = version_spec
+        .output_schema
+        .get("required")
+        .and_then(Value::as_array)
+        .ok_or("missing speak.version required array")?;
+    assert!(required.iter().any(|v| v == "protocol_semver"));
+    assert_eq!(
+        version_spec
+            .output_schema
+            .get("properties")
+            .and_then(|p| p.get("protocol_semver"))
+            .and_then(|s| s.get("type")),
+        Some(&json!("string"))
+    );
 
     // 2. Trust-boundary command without approval_token fails closed with APPROVAL_REQUIRED.
     let denied = send_json(&json!({

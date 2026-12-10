@@ -33,7 +33,7 @@ owo-asr = { version = "=0.3.2", path = "../owo-asr", features = ["coreml-ane", "
 owo-audio = { version = "=0.3.2", path = "../owo-audio" }
 owo-core.workspace = true
 owo-core-xpc = { version = "=0.3.2", path = "../owo-core-xpc" }
-owo-ctl = { version = "=0.1.0", path = "../../.owo-spec/crates/owo-ctl" }
+owo-ctl = { version = "=2.0.0", path = "../../.owo-spec/crates/owo-ctl" }
 owo-dictation.workspace = true
 owo-eval = { version = "=0.3.2", path = "../owo-eval" }
 owo-llm = { version = "=0.3.2", path = "../owo-llm" }

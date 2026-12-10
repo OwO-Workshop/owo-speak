@@ -33,6 +33,8 @@ use crate::vocab::{load_dictionary, load_snippets};
 
 /// Protocol schema version advertised by the `status` operation (`v2` backwards-compatible).
 pub const CONTROL_PROTOCOL_VERSION: u16 = 2;
+/// Strict SemVer 2.0.0 protocol version advertised by the `status` operation.
+pub const CONTROL_PROTOCOL_SEMVER: &str = "2.0.0";
 /// Maximum concurrent `getpeereid()` + `LOCAL_PEERTOKEN`-authenticated `watch_events` NDJSON streaming clients.
 pub const MAX_WATCH_EVENT_CLIENTS: usize = 4;
 /// Bounded per-client event queue depth for `watch_events` subscribers.
@@ -898,6 +900,9 @@ pub struct StatusResponse {
     pub version: String,
     /// Wire protocol version integer.
     pub protocol_version: u16,
+    /// Optional strict SemVer 2.0.0 protocol version string (`"2.0.0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_semver: Option<String>,
     /// Always `true`: OwO Speak operates 100% standalone.
     pub standalone: bool,
     /// Number of transcripts currently indexed in `index.enc`.
@@ -1312,6 +1317,7 @@ fn dispatch_parsed_request<K: KeyProvider>(
             Ok((transcript_count, latest_updated_at_unix_ms)) => encode_ok_line(&StatusResponse {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 protocol_version: CONTROL_PROTOCOL_VERSION,
+                protocol_semver: Some(CONTROL_PROTOCOL_SEMVER.to_owned()),
                 standalone: true,
                 transcript_count,
                 encrypted: true,

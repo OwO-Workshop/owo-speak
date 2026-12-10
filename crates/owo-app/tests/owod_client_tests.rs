@@ -17,10 +17,11 @@ use owo_app::owod_client::{
 use owo_ctl::{
     BackoffConfig, ConfigChangedParams, CtlError, CtlServerSession, CtlUnixListener, Envelope,
     ErrorCode, EventEmitParams, HealthReportParams, HelloSnapshot, HubDrainingParams,
-    HubDrainingReason, HubHandoffMode, MAX_FRAME_BYTES, PeerAuthPolicy, ReadinessState,
-    RegisterParams, RegisterResult, ServerConfig, ServiceHealthStatus, StatePublishParams,
-    SummaryState, ThemePreset, ThemeSetParams, UpdateDrainParams, UpdateDrainResult,
-    UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, darwin_user_temp_dir,
+    HubDrainingReason, HubHandoffMode, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PeerAuthPolicy, ProtocolVersion, ReadinessState, RegisterParams,
+    RegisterResult, ServerConfig, ServiceHealthStatus, StatePublishParams, SummaryState,
+    ThemePreset, ThemeSetParams, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
+    UpdatePrepareResult, UpdateReadinessParams, darwin_user_temp_dir, read_frame, write_frame,
 };
 use owo_store::{
     ConfigReloadResponse, ControlEvent, ControlLiveState, ControlPipeMessage, LiveSessionMode,
@@ -1054,5 +1055,234 @@ fn state_publish_summary_mapping_and_secret_pii_guard_fail_closed() -> TestResul
     };
     assert!(build_state_publish(&oversized_state).is_err());
 
+    Ok(())
+}
+
+#[test]
+fn owod_client_negotiates_semver_2_0_0_and_minor_version_recording_session_state() -> TestResult {
+    let dir = ShortTempDir::new("semver-ok")?;
+    let sock_path = dir.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(
+        move || -> Result<(ProtocolVersion, ProtocolVersion), String> {
+            let (stream, peer) = listener.accept_verified().map_err(|e| e.to_string())?;
+            let mut session = CtlServerSession::new(stream, peer);
+            let server_cfg = ServerConfig {
+                protocol_version: ProtocolVersion::new(2, 1, 0),
+                min_protocol_version: ProtocolVersion::new(2, 0, 0),
+                capabilities: vec!["abilities".to_owned(), "state".to_owned()],
+                ..ServerConfig::default()
+            };
+            let snapshot = HelloSnapshot {
+                theme_preset: ThemePreset::OwoBrass,
+                config_rev: 1,
+            };
+            let hello = session
+                .accept_hello(&server_cfg, "ses_abcdef0123456789".to_owned(), snapshot)
+                .map_err(|e| e.to_string())?;
+            let env = session.recv_envelope().map_err(|e| e.to_string())?;
+            let reg_id = match env {
+                Envelope::Req { id, method, .. } if method == "register" => id,
+                other => return Err(format!("expected register, got {other:?}")),
+            };
+            let reg_res = RegisterResult {
+                registered: true,
+                service_id: SPEAK_SERVICE_ID.to_owned(),
+                registry_rev: 1,
+            };
+            let reg_map = to_map(&reg_res).map_err(|e| e.to_string())?;
+            session
+                .send_response_ok(reg_id, reg_map)
+                .map_err(|e| e.to_string())?;
+            ready_tx.send(()).map_err(|e| e.to_string())?;
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|e| e.to_string())?;
+            Ok((hello.protocol_version, hello.min_protocol_version))
+        },
+    );
+
+    let cfg = OwodClientConfig {
+        socket_path: Some(sock_path),
+        direct_socket_path: None,
+        service_version: "0.3.2".to_owned(),
+        heartbeat_interval: Duration::from_secs(10),
+        io_timeout: Duration::from_secs(2),
+        backoff: BackoffConfig {
+            initial_ms: 20,
+            max_ms: 50,
+            jitter_pct: 0,
+        },
+        auth_policy: PeerAuthPolicy::default(),
+        rpc_handler: None,
+        command_handler: None,
+        connection_sink: None,
+    };
+    let handle = OwodClientHandle::start(cfg)?;
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("server did not complete handshake: {e}"))?;
+
+    assert!(wait_for_state(&handle, OwodClientState::Connected));
+    assert_eq!(handle.negotiated_protocol_semver(), Some(PROTOCOL_VERSION));
+    assert_eq!(
+        handle.hub_capabilities(),
+        vec!["abilities".to_owned(), "state".to_owned()]
+    );
+
+    done_tx.send(())?;
+    let (client_ver, client_min) = server
+        .join()
+        .map_err(|_| "server panicked")?
+        .map_err(|e| format!("server failed: {e}"))?;
+    assert!(wait_for_state(&handle, OwodClientState::Disconnected));
+    assert_eq!(handle.negotiated_protocol_semver(), None);
+    assert!(handle.hub_capabilities().is_empty());
+
+    handle.shutdown();
+    assert_eq!(client_ver, PROTOCOL_VERSION);
+    assert_eq!(client_min, MIN_PROTOCOL_VERSION);
+    Ok(())
+}
+
+fn malformed_hello_payload(
+    negotiated: Option<&str>,
+    server: &str,
+    server_min: &str,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::from_iter([
+        ("protocol".to_owned(), serde_json::json!(PROTOCOL_NAME)),
+        (
+            "server_protocol_version".to_owned(),
+            serde_json::json!(server),
+        ),
+        (
+            "server_min_protocol_version".to_owned(),
+            serde_json::json!(server_min),
+        ),
+        ("daemon_version".to_owned(), serde_json::json!("0.3.2")),
+        (
+            "session_id".to_owned(),
+            serde_json::json!("ses_0123456789abcdef"),
+        ),
+        (
+            "max_frame_bytes".to_owned(),
+            serde_json::json!(MAX_FRAME_BYTES),
+        ),
+        ("ping_interval_ms".to_owned(), serde_json::json!(15_000)),
+        ("idle_timeout_ms".to_owned(), serde_json::json!(45_000)),
+        ("capabilities".to_owned(), serde_json::json!([])),
+        (
+            "snapshot".to_owned(),
+            serde_json::json!({ "theme_preset": "owo-brass", "config_rev": 1 }),
+        ),
+    ]);
+    if let Some(neg) = negotiated {
+        map.insert(
+            "negotiated_protocol_version".to_owned(),
+            serde_json::json!(neg),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
+#[test]
+fn owod_client_rejects_malformed_and_incompatible_hello_semver_fail_closed() -> TestResult {
+    let cases = [
+        (
+            "major_1",
+            malformed_hello_payload(Some("1.0.0"), "1.0.0", "1.0.0"),
+        ),
+        (
+            "major_3",
+            malformed_hello_payload(Some("3.0.0"), "3.0.0", "3.0.0"),
+        ),
+        (
+            "short_2_0",
+            malformed_hello_payload(Some("2.0"), "2.0.0", "2.0.0"),
+        ),
+        (
+            "prerelease",
+            malformed_hello_payload(Some("2.0.0-alpha"), "2.0.0", "2.0.0"),
+        ),
+        (
+            "major_999",
+            malformed_hello_payload(Some("999.0.0"), "999.0.0", "999.0.0"),
+        ),
+        (
+            "missing_field",
+            malformed_hello_payload(None, "2.0.0", "2.0.0"),
+        ),
+    ];
+
+    let dir = ShortTempDir::new("semver-bad")?;
+    let sock_path = dir.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let (all_seen_tx, all_seen_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(move || -> Result<(), String> {
+        for (label, payload) in cases {
+            let (mut stream, _peer) = listener
+                .accept_verified()
+                .map_err(|e| format!("{label}: accept failed: {e}"))?;
+            let env = read_frame(&mut stream, MAX_FRAME_BYTES)
+                .map_err(|e| format!("{label}: read hello failed: {e}"))?;
+            let id = match env {
+                Envelope::Req { id, method, .. } if method == "hello" => id,
+                other => return Err(format!("{label}: expected hello, got {other:?}")),
+            };
+            let result = payload
+                .as_object()
+                .cloned()
+                .ok_or_else(|| format!("{label}: payload not object"))?;
+            write_frame(
+                &mut stream,
+                &Envelope::ResOk { id, result },
+                MAX_FRAME_BYTES,
+            )
+            .map_err(|e| format!("{label}: write hello res failed: {e}"))?;
+            if let Ok(other) = read_frame(&mut stream, MAX_FRAME_BYTES) {
+                return Err(format!(
+                    "{label}: client unexpectedly sent {other:?} after invalid hello"
+                ));
+            }
+        }
+        all_seen_tx.send(()).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+
+    let cfg = OwodClientConfig {
+        socket_path: Some(sock_path),
+        direct_socket_path: None,
+        service_version: "0.3.2".to_owned(),
+        heartbeat_interval: Duration::from_secs(10),
+        io_timeout: Duration::from_secs(2),
+        backoff: BackoffConfig {
+            initial_ms: 15,
+            max_ms: 30,
+            jitter_pct: 0,
+        },
+        auth_policy: PeerAuthPolicy::default(),
+        rpc_handler: None,
+        command_handler: None,
+        connection_sink: None,
+    };
+    let handle = OwodClientHandle::start(cfg)?;
+    all_seen_rx
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|e| format!("mock hub did not exercise all malformed cases: {e}"))?;
+
+    assert_ne!(handle.state(), OwodClientState::Connected);
+    assert_eq!(handle.negotiated_protocol_semver(), None);
+    assert!(handle.hub_capabilities().is_empty());
+
+    handle.shutdown();
+    server
+        .join()
+        .map_err(|_| "mock hub panicked")?
+        .map_err(|e| format!("mock hub failed: {e}"))?;
     Ok(())
 }
