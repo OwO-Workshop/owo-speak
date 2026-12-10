@@ -21,7 +21,12 @@ FILES=(
   crates/owo-store/tests/control_socket_tests.rs
   crates/owo-dictation/src/itn.rs
   crates/owo-app/src/ui_host.rs
-  crates/owo-app/src/live_app.rs
+  crates/owo-app/src/live_app/audio_run.rs
+  crates/owo-app/src/live_app/coordinator.rs
+  crates/owo-app/src/live_app/ipc_bridge.rs
+  crates/owo-app/src/live_app/mod.rs
+  crates/owo-app/src/live_app/tests.rs
+  crates/owo-app/src/live_app/worker.rs
   crates/owo-app/tests/e2e_integration.rs
   crates/owo-core-xpc/tests/xpc_core_tests.rs
   crates/owo-dictation/src/guard.rs
