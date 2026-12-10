@@ -10,8 +10,9 @@ cd "$ROOT_DIR"
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' bundle/OwO-Speak.Info.plist)"
 XPC_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' bundle/owo-core-xpc.Info.plist)"
-if [ "$VERSION" != "$XPC_VERSION" ]; then
-  echo "ERROR: Info.plist version mismatch ($VERSION != $XPC_VERSION)" >&2
+CAM_EXT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' bundle/owo-camera-extension.Info.plist)"
+if [ "$VERSION" != "$XPC_VERSION" ] || [ "$VERSION" != "$CAM_EXT_VERSION" ]; then
+  echo "ERROR: Info.plist version mismatch (app=$VERSION, xpc=$XPC_VERSION, camera-ext=$CAM_EXT_VERSION)" >&2
   exit 1
 fi
 

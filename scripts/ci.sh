@@ -177,4 +177,9 @@ if [ -f "crates/owo-fetch/Cargo.toml" ]; then
   fi
 fi
 
+if [ -f "camera-extension/Package.swift" ]; then
+  echo "==> Running swift test (camera-extension)"
+  swift test --package-path "$ROOT_DIR/camera-extension"
+fi
+
 echo "==> All CI checks passed"

@@ -16,7 +16,7 @@ jobs:
     uses: OwO-Workshop/.github/.github/workflows/verify-version-sync.yml@main
     with:
       cargo_toml: Cargo.toml,crates/owo-fetch/Cargo.toml
-      info_plist: bundle/OwO-Speak.Info.plist,bundle/owo-core-xpc.Info.plist
+      info_plist: bundle/OwO-Speak.Info.plist,bundle/owo-core-xpc.Info.plist,bundle/owo-camera-extension.Info.plist
 
   verify:
     name: Verify (Apple Silicon macOS)

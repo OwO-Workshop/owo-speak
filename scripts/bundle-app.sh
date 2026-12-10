@@ -8,6 +8,7 @@ TARGET_TRIPLE="aarch64-apple-darwin"
 OUT_ROOT="${OWO_BUNDLE_OUT_DIR:-$ROOT_DIR/target/bundle}"
 APP_NAME="OwO Speak.app"
 XPC_NAME="dev.constdecimalserrno.owo-speak.core.xpc"
+CAM_EXT_NAME="dev.constdecimalserrno.owo-speak.camera-extension.systemextension"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 REQUIRE_DEVELOPER_ID="${OWO_REQUIRE_DEVELOPER_ID:-0}"
 case "${GITHUB_REF:-}" in
@@ -42,8 +43,10 @@ echo "==> Validating Info.plist and entitlement plists with plutil -lint"
 plutil -lint \
   "$ROOT_DIR/bundle/OwO-Speak.Info.plist" \
   "$ROOT_DIR/bundle/owo-core-xpc.Info.plist" \
+  "$ROOT_DIR/bundle/owo-camera-extension.Info.plist" \
   "$ROOT_DIR/entitlements/owo-ui.entitlements" \
-  "$ROOT_DIR/entitlements/owo-core-xpc.entitlements"
+  "$ROOT_DIR/entitlements/owo-core-xpc.entitlements" \
+  "$ROOT_DIR/entitlements/owo-camera-extension.entitlements"
 
 echo "==> Validating drop-in component manifest (bundle/owo-component.json)"
 "$ROOT_DIR/scripts/validate-component-manifest.sh"
@@ -75,6 +78,19 @@ for bin_name in owo-ui owo-core-xpc owo-speak; do
   fi
 done
 
+echo "==> Building Apple Silicon release CMIOExtension (OwOCameraExtension)"
+swift build \
+  --package-path "$ROOT_DIR/camera-extension" \
+  -c release \
+  --arch arm64 \
+  --product OwOCameraExtension
+CAM_EXT_BIN_DIR="$(swift build --package-path "$ROOT_DIR/camera-extension" -c release --arch arm64 --show-bin-path)"
+CAM_EXT_BIN="$CAM_EXT_BIN_DIR/OwOCameraExtension"
+if [ ! -x "$CAM_EXT_BIN" ]; then
+  echo "ERROR: expected release binary missing: $CAM_EXT_BIN" >&2
+  exit 1
+fi
+
 mkdir -p "$OUT_ROOT"
 chmod 0700 "$OUT_ROOT"
 STAGING_DIR="$(mktemp -d "$OUT_ROOT/.staging-XXXXXX")"
@@ -85,21 +101,26 @@ trap cleanup EXIT
 
 STAGED_APP="$STAGING_DIR/$APP_NAME"
 STAGED_XPC="$STAGED_APP/Contents/XPCServices/$XPC_NAME"
+STAGED_CAM_EXT="$STAGED_APP/Contents/Library/SystemExtensions/$CAM_EXT_NAME"
 
 mkdir -p \
   "$STAGED_APP/Contents/MacOS" \
   "$STAGED_XPC/Contents/MacOS" \
+  "$STAGED_CAM_EXT/Contents/MacOS" \
   "$STAGED_APP/Contents/Resources"
 
 cp "$ROOT_DIR/bundle/OwO-Speak.Info.plist" "$STAGED_APP/Contents/Info.plist"
 cp "$ROOT_DIR/bundle/owo-core-xpc.Info.plist" "$STAGED_XPC/Contents/Info.plist"
+cp "$ROOT_DIR/bundle/owo-camera-extension.Info.plist" "$STAGED_CAM_EXT/Contents/Info.plist"
 cp "$BIN_DIR/owo-ui" "$STAGED_APP/Contents/MacOS/owo-ui"
 cp "$BIN_DIR/owo-speak" "$STAGED_APP/Contents/MacOS/owo-speak"
 cp "$BIN_DIR/owo-core-xpc" "$STAGED_XPC/Contents/MacOS/owo-core-xpc"
+cp "$CAM_EXT_BIN" "$STAGED_CAM_EXT/Contents/MacOS/OwOCameraExtension"
 chmod 0755 \
   "$STAGED_APP/Contents/MacOS/owo-ui" \
   "$STAGED_APP/Contents/MacOS/owo-speak" \
-  "$STAGED_XPC/Contents/MacOS/owo-core-xpc"
+  "$STAGED_XPC/Contents/MacOS/owo-core-xpc" \
+  "$STAGED_CAM_EXT/Contents/MacOS/OwOCameraExtension"
 
 cp "$ICON_SRC" "$STAGED_APP/Contents/Resources/$ICON_NAME.icns"
 cp "$ROOT_DIR/bundle/owo-component.json" "$STAGED_APP/Contents/Resources/owo-component.json"
@@ -108,6 +129,7 @@ cp "$ROOT_DIR/scripts/uninstall.sh" "$STAGED_APP/Contents/Resources/uninstall.sh
 chmod 0644 \
   "$STAGED_APP/Contents/Info.plist" \
   "$STAGED_XPC/Contents/Info.plist" \
+  "$STAGED_CAM_EXT/Contents/Info.plist" \
   "$STAGED_APP/Contents/Resources/$ICON_NAME.icns" \
   "$STAGED_APP/Contents/Resources/owo-component.json" \
   "$STAGED_APP/Contents/Resources/speak.schema.json"
@@ -205,6 +227,18 @@ codesign \
   --entitlements "$ROOT_DIR/entitlements/owo-core-xpc.entitlements" \
   --sign "$SIGN_IDENTITY" \
   "$STAGED_XPC"
+
+echo "==> Signing embedded App-Sandboxed zero-network CMIOExtension ($SIGN_IDENTITY)"
+if [ "$SIGN_IDENTITY" = "-" ]; then
+  echo "    (ad-hoc signed; macOS SIP requires Developer ID + System Extension provisioning profile to activate)"
+fi
+codesign \
+  --force \
+  --options runtime \
+  ${CODESIGN_EXTRA_ARGS[@]+"${CODESIGN_EXTRA_ARGS[@]}"} \
+  --entitlements "$ROOT_DIR/entitlements/owo-camera-extension.entitlements" \
+  --sign "$SIGN_IDENTITY" \
+  "$STAGED_CAM_EXT"
 
 echo "==> Signing sibling owo-speak helper binary ($SIGN_IDENTITY)"
 codesign \
