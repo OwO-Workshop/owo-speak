@@ -127,22 +127,26 @@ pub fn load_logging_settings_from_path(path: &Path) -> SpeakLoggingSettings {
 }
 
 /// Resolves Speak's configured [`LogLevel`] from an `owod` `StateTable` `("control", "logging")`
-/// or `logging.changed` JSON payload (`services.speak` > `level`).
+/// or `logging.changed` JSON payload (`services.speak` > `level` > `info` when `services` present).
 #[must_use]
 pub fn resolve_level_from_logging_payload(payload: &Map<String, Value>) -> Option<LogLevel> {
-    if let Some(svc_level) = payload
-        .get("services")
-        .and_then(Value::as_object)
-        .and_then(|services| services.get(SPEAK_LOG_SERVICE))
-        .and_then(Value::as_str)
+    if let Some(services) = payload.get("services").and_then(Value::as_object)
+        && let Some(svc_level) = services.get(SPEAK_LOG_SERVICE).and_then(Value::as_str)
         && let Ok(parsed) = LogLevel::from_str(svc_level)
     {
         return Some(parsed);
     }
-    payload
+    if let Some(level) = payload
         .get("level")
         .and_then(Value::as_str)
         .and_then(|lvl| LogLevel::from_str(lvl).ok())
+    {
+        return Some(level);
+    }
+    payload
+        .get("services")
+        .and_then(Value::as_object)
+        .map(|_| LogLevel::Info)
 }
 
 /// Initializes the process-wide [`OwoLogger`] for service `"speak"` using `~/.config/owo/owo.toml`
@@ -257,6 +261,10 @@ fn is_speak_sensitive_key(key: &str) -> bool {
         "utterance",
         "partial_text",
         "dictation_text",
+        "clean_text",
+        "spoken_text",
+        "final_text",
+        "edited_text",
         "decrypted",
     ];
     SPEAK_SENSITIVE_KEYS
@@ -289,7 +297,7 @@ pub fn emit_to_logger(
     if !logger.is_enabled(level) {
         return;
     }
-    let redacted = redact_speak_fields(fields);
+    let redacted = redact_speak_map(fields);
     if let Err(err) = logger.emit(level, target, event, LogContext::default(), redacted) {
         warn_sink_error_once(&format!(
             "owo-speak: structured log write failed ({err}); continuing without file sink"
@@ -297,15 +305,7 @@ pub fn emit_to_logger(
     }
 }
 
-/// Emits a structured log record to the global Speak logger if initialized.
-pub fn log_event(level: LogLevel, target: &str, event: &str, fields: Map<String, Value>) {
-    if let Some(logger) = OwoLogger::global() {
-        emit_to_logger(logger, level, target, event, fields);
-    }
-}
-
-/// Emits a structured diagnostic message record to the global Speak logger.
-pub fn log_msg(level: LogLevel, target: &str, event: &str, message: impl AsRef<str>) {
+fn log_msg(level: LogLevel, target: &str, event: &str, message: impl AsRef<str>) {
     let Some(logger) = OwoLogger::global() else {
         return;
     };

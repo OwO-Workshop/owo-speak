@@ -17,12 +17,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use owo_ctl::{
     BackoffConfig, ClientIdentity, CommandInvokeParams, ConfigChangedParams, CtlClient, CtlError,
     DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams, HealthReportParams, HelloParams,
-    HubDrainingParams, LogLevel, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES, MIN_PROTOCOL_VERSION,
-    PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PollInterest,
-    ProtocolVersion, ReadinessState, ReconnectMachine, RegisterParams, ServiceHealthStatus,
-    StatePublishParams, SubsystemHealth, SummaryState, ThemeSetParams, UpdateDrainParams,
-    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
-    WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready, write_frame,
+    HubDrainingParams, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES, MIN_PROTOCOL_VERSION, PING_INTERVAL_MS,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PollInterest, ProtocolVersion, ReadinessState,
+    ReconnectMachine, RegisterParams, ServiceHealthStatus, StatePublishParams, SubsystemHealth,
+    SummaryState, ThemeSetParams, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
+    UpdatePrepareResult, UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame, resolve_socket_path,
+    wait_ready, write_frame,
 };
 use owo_store::{
     ControlEvent, ControlLiveState, ControlPipeMessage, ServiceRpcHandler, ServiceRpcRequest,
@@ -59,10 +59,6 @@ pub const SPEAK_STATE_KEY: &str = "runtime";
 /// `false` = disconnected/halted/draining) so `owo-ui` suspends or resumes standalone `mtime`
 /// polling.
 pub type OwodConnectionSink = Arc<dyn Fn(bool) + Send + Sync>;
-
-/// Callback notified whenever `owod` delivers a live `[logging]` level update (`logging.changed`,
-/// `state.delta` for `("control", "logging")`, or `config.changed` for `owo.toml`).
-pub type LoggingLevelSink = Arc<dyn Fn(LogLevel) + Send + Sync>;
 
 /// Compile-time metadata-only DTO published to `owod`'s `StateTable` via `state.publish`.
 ///
@@ -164,8 +160,6 @@ pub struct OwodClientConfig {
     pub command_handler: Option<CommandInvokeHandler>,
     /// Optional callback notified on `owod.sock` connect (`true`) and disconnect (`false`).
     pub connection_sink: Option<OwodConnectionSink>,
-    /// Optional callback notified on live `[logging]` level updates from `owod`.
-    pub logging_level_sink: Option<LoggingLevelSink>,
 }
 
 impl Default for OwodClientConfig {
@@ -181,7 +175,6 @@ impl Default for OwodClientConfig {
             rpc_handler: None,
             command_handler: None,
             connection_sink: None,
-            logging_level_sink: None,
         }
     }
 }
@@ -233,7 +226,6 @@ impl OwodClientHandle {
             rpc_handler: config.rpc_handler,
             command_handler: config.command_handler,
             connection_sink: config.connection_sink,
-            logging_level_sink: config.logging_level_sink,
         };
 
         let worker = thread::Builder::new()
@@ -343,7 +335,6 @@ struct WorkerConfig {
     rpc_handler: Option<ServiceRpcHandler>,
     command_handler: Option<CommandInvokeHandler>,
     connection_sink: Option<OwodConnectionSink>,
-    logging_level_sink: Option<LoggingLevelSink>,
 }
 
 /// Returns `true` when `err` indicates a security boundary violation that must halt reconnects
@@ -1235,10 +1226,7 @@ fn handle_inbound_notify(
                 return None;
             }
             if parsed.file == "owo.toml" {
-                let applied = reload_speak_logging_from_default_path();
-                if let Some(sink) = cfg.logging_level_sink.as_ref() {
-                    sink(applied);
-                }
+                let _ = reload_speak_logging_from_default_path();
             }
             if let Some(handler) = cfg.rpc_handler.as_ref() {
                 match handler(ServiceRpcRequest::ConfigReload {
@@ -1264,59 +1252,31 @@ fn handle_inbound_notify(
         "event.emit" => {
             if params.get("topic").and_then(Value::as_str) == Some("logging.changed")
                 && let Some(payload) = params.get("payload").and_then(Value::as_object)
-                && let Some(level) = resolve_level_from_logging_payload(payload)
             {
-                apply_speak_log_level(level);
-                if let Some(sink) = cfg.logging_level_sink.as_ref() {
-                    sink(level);
-                }
-                if let Some(handler) = cfg.rpc_handler.as_ref() {
-                    let blake3 = payload
-                        .get("blake3")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    if let Err(err) = handler(ServiceRpcRequest::ConfigReload {
-                        file: "owo.toml".to_owned(),
-                        blake3,
-                    }) {
-                        log_warn(
-                            "speak::owod_client",
-                            "owod.logging_changed_relay_failed",
-                            format!(
-                                "failed to relay owod logging.changed to owo-ui: {} ({})",
-                                err.message, err.code
-                            ),
-                        );
-                    }
-                }
+                let blake3 = payload
+                    .get("blake3")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                apply_and_relay_logging_payload(
+                    cfg,
+                    payload,
+                    blake3,
+                    "owod.logging_changed_relay_failed",
+                );
             }
         }
         "state.delta" => {
             if params.get("service_id").and_then(Value::as_str) == Some("control")
                 && params.get("key").and_then(Value::as_str) == Some("logging")
                 && let Some(payload) = params.get("payload").and_then(Value::as_object)
-                && let Some(level) = resolve_level_from_logging_payload(payload)
             {
-                apply_speak_log_level(level);
-                if let Some(sink) = cfg.logging_level_sink.as_ref() {
-                    sink(level);
-                }
-                if let Some(handler) = cfg.rpc_handler.as_ref()
-                    && let Err(err) = handler(ServiceRpcRequest::ConfigReload {
-                        file: "owo.toml".to_owned(),
-                        blake3: String::new(),
-                    })
-                {
-                    log_warn(
-                        "speak::owod_client",
-                        "owod.logging_delta_relay_failed",
-                        format!(
-                            "failed to relay owod logging state.delta to owo-ui: {} ({})",
-                            err.message, err.code
-                        ),
-                    );
-                }
+                apply_and_relay_logging_payload(
+                    cfg,
+                    payload,
+                    String::new(),
+                    "owod.logging_delta_relay_failed",
+                );
             }
         }
         "hub.draining" => {
@@ -1340,6 +1300,33 @@ fn handle_inbound_notify(
         _ => {}
     }
     None
+}
+
+fn apply_and_relay_logging_payload(
+    cfg: &WorkerConfig,
+    payload: &Map<String, Value>,
+    blake3: String,
+    relay_err_event: &str,
+) {
+    let Some(level) = resolve_level_from_logging_payload(payload) else {
+        return;
+    };
+    apply_speak_log_level(level);
+    if let Some(handler) = cfg.rpc_handler.as_ref()
+        && let Err(err) = handler(ServiceRpcRequest::ConfigReload {
+            file: "owo.toml".to_owned(),
+            blake3,
+        })
+    {
+        log_warn(
+            "speak::owod_client",
+            relay_err_event,
+            format!(
+                "failed to relay owod logging update to owo-ui: {} ({})",
+                err.message, err.code
+            ),
+        );
+    }
 }
 
 fn handle_inbound_req(

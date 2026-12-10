@@ -621,7 +621,6 @@ impl ControlSocketHelper {
                     "control_socket.helper_launch_failed",
                     format!("failed to launch control-socket helper: {err}"),
                 );
-                let _ = helper_bin;
             }
         }
     }

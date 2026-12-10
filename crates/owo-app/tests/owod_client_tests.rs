@@ -1120,7 +1120,6 @@ fn owod_client_negotiates_semver_2_0_0_and_minor_version_recording_session_state
         rpc_handler: None,
         command_handler: None,
         connection_sink: None,
-        logging_level_sink: None,
     };
     let handle = OwodClientHandle::start(cfg)?;
     ready_rx
@@ -1270,7 +1269,6 @@ fn owod_client_rejects_malformed_and_incompatible_hello_semver_fail_closed() -> 
         rpc_handler: None,
         command_handler: None,
         connection_sink: None,
-        logging_level_sink: None,
     };
     let handle = OwodClientHandle::start(cfg)?;
     all_seen_rx
@@ -1294,6 +1292,16 @@ fn owod_logging_changed_and_state_delta_reload_live() -> TestResult {
     let dir = ShortTempDir::new("log-reload")?;
     let sock_path = dir.path().join("owod.sock");
     let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let logger = owo_ctl::OwoLogger::init_global(owo_ctl::LoggerConfig {
+        service: "speak".to_owned(),
+        level: owo_ctl::LogLevel::Info,
+        log_dir: Some(dir.path().join("logs")),
+        max_file_bytes: 1024 * 1024,
+        max_rotated_files: 2,
+        env_override: None,
+    })?;
+    logger.set_level(owo_ctl::LogLevel::Info);
 
     let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
     let server = thread::spawn(move || {
@@ -1346,10 +1354,12 @@ fn owod_logging_changed_and_state_delta_reload_live() -> TestResult {
         }
     });
 
-    let (lvl_tx, lvl_rx) = mpsc::channel::<owo_ctl::LogLevel>();
-    let (rpc_tx, rpc_rx) = mpsc::channel::<ServiceRpcRequest>();
+    let (rpc_tx, rpc_rx) = mpsc::channel::<(ServiceRpcRequest, owo_ctl::LogLevel)>();
     let rpc_handler: ServiceRpcHandler = Arc::new(move |req| {
-        if rpc_tx.send(req).is_err() {
+        let observed = owo_ctl::OwoLogger::global()
+            .map(owo_ctl::OwoLogger::level)
+            .unwrap_or(owo_ctl::LogLevel::Info);
+        if rpc_tx.send((req, observed)).is_err() {
             eprintln!("rpc_tx receiver dropped");
         }
         Ok(ServiceRpcResponse::ConfigReload(
@@ -1363,11 +1373,6 @@ fn owod_logging_changed_and_state_delta_reload_live() -> TestResult {
     let client = OwodClientHandle::start(OwodClientConfig {
         socket_path: Some(sock_path),
         rpc_handler: Some(rpc_handler),
-        logging_level_sink: Some(Arc::new(move |lvl| {
-            if lvl_tx.send(lvl).is_err() {
-                eprintln!("lvl_tx receiver dropped");
-            }
-        })),
         backoff: BackoffConfig {
             initial_ms: 20,
             max_ms: 50,
@@ -1376,20 +1381,19 @@ fn owod_logging_changed_and_state_delta_reload_live() -> TestResult {
         ..OwodClientConfig::default()
     })?;
 
-    assert_eq!(
-        lvl_rx.recv_timeout(Duration::from_secs(5))?,
-        owo_ctl::LogLevel::Debug
-    );
-    assert_eq!(
-        lvl_rx.recv_timeout(Duration::from_secs(5))?,
-        owo_ctl::LogLevel::Error
-    );
-
-    let first_rpc = rpc_rx.recv_timeout(Duration::from_secs(5))?;
+    let (first_rpc, first_lvl) = rpc_rx.recv_timeout(Duration::from_secs(5))?;
     assert!(matches!(
         first_rpc,
         ServiceRpcRequest::ConfigReload { ref file, .. } if file == "owo.toml"
     ));
+    assert_eq!(first_lvl, owo_ctl::LogLevel::Debug);
+
+    let (second_rpc, second_lvl) = rpc_rx.recv_timeout(Duration::from_secs(5))?;
+    assert!(matches!(
+        second_rpc,
+        ServiceRpcRequest::ConfigReload { ref file, .. } if file == "owo.toml"
+    ));
+    assert_eq!(second_lvl, owo_ctl::LogLevel::Error);
 
     let server_res = done_rx.recv_timeout(Duration::from_secs(5))?;
     client.shutdown();

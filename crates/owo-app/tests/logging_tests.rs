@@ -230,6 +230,13 @@ speak = "debug"
         Some(LogLevel::Error)
     );
 
+    let payload_cleared = json!({ "services": {} });
+    let map3 = payload_cleared.as_object().ok_or("expected JSON object")?;
+    assert_eq!(
+        resolve_level_from_logging_payload(map3),
+        Some(LogLevel::Info)
+    );
+
     Ok(())
 }
 
@@ -279,6 +286,10 @@ fn adr0002_redaction_holds_at_trace_level() -> Result<(), String> {
         Value::String(secret_vault.into()),
     );
     fields.insert(
+        "clean_text".to_owned(),
+        Value::String("CLEAN_TRANSCRIPT_1122".into()),
+    );
+    fields.insert(
         "message".to_owned(),
         Value::String(format!("leaked {fake_token}")),
     );
@@ -318,6 +329,7 @@ fn adr0002_redaction_holds_at_trace_level() -> Result<(), String> {
         secret_snippet,
         secret_clipboard,
         secret_vault,
+        "CLEAN_TRANSCRIPT_1122",
         fake_token.as_str(),
     ] {
         assert!(
