@@ -5,6 +5,13 @@
   const POLL_INTERVAL_MS = 500;
   const MAX_LIVE_TURNS = 200;
 
+  const SECTIONS = [
+    { id: 'overview', label: 'Overview' },
+    { id: 'transcript', label: 'Live Transcript' },
+    { id: 'settings', label: 'Settings' },
+    { id: 'permissions', label: 'Permissions' },
+  ];
+
   const SPEAK_TRIGGER_MODES = [
     { value: 'fn-hold-or-double-tap', label: 'Fn (hold or double-tap)' },
     { value: 'pad-talk-key', label: 'OwO Pad talk key' },
@@ -90,6 +97,8 @@
       autoScroll: true,
       lastSeq: 0,
       pollTimer: null,
+      pollInFlight: false,
+      pollDisabled: false,
     },
   };
 
@@ -97,6 +106,7 @@
     nav: null,
     main: null,
     consoleDrawer: null,
+    consoleToggleBtn: null,
     productBadge: null,
     transportPill: null,
     modeBadge: null,
@@ -106,6 +116,7 @@
     transcriptNodes: new Map(),
     jumpBtn: null,
     permPills: new Map(),
+    selectInputs: new Map(),
     toggleStatePills: new Map(),
     toggleButtons: new Map(),
     glossaryInput: null,
@@ -121,6 +132,25 @@
       node.textContent = String(text);
     }
     return node;
+  }
+
+  function hasLiveBackend() {
+    if (!window.OwOUI) return false;
+    const mode = window.OwOUI.transport();
+    if (mode === 'owo-ui') return true;
+    return mode === 'loopback' && Boolean(window.OwOUI.getToken());
+  }
+
+  function unwrapRpcPayload(raw) {
+    if (!raw || typeof raw !== 'object') return raw;
+    if (Array.isArray(raw.content) && raw.content[0] && typeof raw.content[0].text === 'string') {
+      try {
+        return JSON.parse(raw.content[0].text);
+      } catch (_err) {
+        return { text: raw.content[0].text };
+      }
+    }
+    return raw;
   }
 
   function logConsole(line) {
@@ -204,21 +234,21 @@
 
   function updateActionButtons() {
     const mode = state.live.mode;
-    if (refs.modeBadge) {
+    if (refs.modeBadge && refs.modeBadge.isConnected) {
       refs.modeBadge.textContent = MODE_LABELS[mode] || 'Idle';
       refs.modeBadge.className =
         mode === 'idle' ? 'owo-pill owo-pill--idle' : 'owo-pill owo-pill--working';
     }
-    if (refs.actionButtons.startDictation) {
+    if (refs.actionButtons.startDictation && refs.actionButtons.startDictation.isConnected) {
       refs.actionButtons.startDictation.disabled = mode !== 'idle';
     }
-    if (refs.actionButtons.stopDictation) {
+    if (refs.actionButtons.stopDictation && refs.actionButtons.stopDictation.isConnected) {
       refs.actionButtons.stopDictation.disabled = mode !== 'dictation';
     }
-    if (refs.actionButtons.startMeeting) {
+    if (refs.actionButtons.startMeeting && refs.actionButtons.startMeeting.isConnected) {
       refs.actionButtons.startMeeting.disabled = mode !== 'idle';
     }
-    if (refs.actionButtons.stopMeeting) {
+    if (refs.actionButtons.stopMeeting && refs.actionButtons.stopMeeting.isConnected) {
       refs.actionButtons.stopMeeting.disabled = mode !== 'meeting';
     }
     updateProductBadgeState();
@@ -227,7 +257,7 @@
   function updatePermissionBadges() {
     for (const perm of SPEAK_PERMISSIONS) {
       const pill = refs.permPills.get(perm.id);
-      if (!pill) continue;
+      if (!pill || !pill.isConnected) continue;
       const raw = state.permissions[perm.id] || 'unknown';
       pill.className = permissionPillClass(raw);
       pill.textContent = humanizeTccStatus(raw);
@@ -235,21 +265,22 @@
     }
   }
 
-  async function saveSpeakSetting(key, value, label) {
-    setConfigPath(key, value);
-    if (typeof value === 'boolean') {
-      const pill = refs.toggleStatePills.get(key);
-      if (pill) {
-        pill.className = value ? 'owo-pill owo-pill--happy' : 'owo-pill owo-pill--idle';
-        pill.textContent = value ? 'On' : 'Off';
-      }
-      const btn = refs.toggleButtons.get(key);
-      if (btn) {
-        btn.textContent = value ? 'Disable' : 'Enable';
-        btn.setAttribute('aria-pressed', String(value));
-      }
+  function syncToggleControl(key, label, value) {
+    const pill = refs.toggleStatePills.get(key);
+    if (pill && pill.isConnected) {
+      pill.className = value ? 'owo-pill owo-pill--happy' : 'owo-pill owo-pill--idle';
+      pill.textContent = value ? 'On' : 'Off';
     }
-    if (window.OwOUI && window.OwOUI.transport() !== 'offline') {
+    const btn = refs.toggleButtons.get(key);
+    if (btn && btn.isConnected) {
+      btn.textContent = value ? 'Disable' : 'Enable';
+      btn.setAttribute('aria-pressed', String(value));
+      btn.setAttribute('aria-label', `${value ? 'Disable' : 'Enable'} ${label}`);
+    }
+  }
+
+  async function saveSpeakSetting(key, value, label) {
+    if (hasLiveBackend()) {
       try {
         await window.OwOUI.call('/api/config/set', {
           file: 'speak',
@@ -257,36 +288,54 @@
           value: Array.isArray(value) ? JSON.stringify(value) : String(value),
         });
       } catch (err) {
-        logConsole(`Local config update (${key}): ${err.message || err}`);
+        logConsole(`Failed to save ${label}: ${err.message || err}`);
+        if (window.OwOUI) {
+          window.OwOUI.toast(`Failed to save ${label}`, 'error', 2600);
+        }
+        return;
       }
+    }
+    setConfigPath(key, value);
+    if (typeof value === 'boolean') {
+      syncToggleControl(key, label, value);
     }
     logConsole(`Saved ${label}`);
     if (window.OwOUI) {
-      window.OwOUI.toast(`Saved ${label}`, 'success', 2000);
+      window.OwOUI.toast(`Saved ${label}`, 'ok', 2000);
     }
   }
 
-  async function triggerSpeakAction(action, label) {
-    if (action === 'dictation.start') {
-      state.live.mode = 'dictation';
-    } else if (action === 'meeting.start') {
-      state.live.mode = 'meeting';
-    } else if (action === 'dictation.stop' || action === 'meeting.stop') {
-      state.live.mode = 'idle';
+  async function triggerSpeakAction(tool, nextMode, label) {
+    if (hasLiveBackend()) {
+      try {
+        const raw = await window.OwOUI.call(`/api/svc/speak/${tool}`, {});
+        if (raw && raw.approval_required) {
+          logConsole(`${label} requires approval (prompt-user policy).`);
+          if (window.OwOUI) {
+            window.OwOUI.toast(`${label} staged for approval`, 'warn', 2600);
+          }
+          return;
+        }
+        if (raw && (raw.isError === true || raw.is_error === true)) {
+          throw new Error(`OwO Speak ${tool} returned an error`);
+        }
+      } catch (err) {
+        logConsole(`Failed ${label}: ${err.message || err}`);
+        if (window.OwOUI) {
+          window.OwOUI.toast(`Failed: ${label}`, 'error', 2600);
+        }
+        return;
+      }
+    }
+    state.live.mode = nextMode;
+    if (nextMode === 'idle') {
       state.live.partials.clear();
       patchTranscriptNodes();
     }
     updateActionButtons();
-    if (window.OwOUI && window.OwOUI.transport() !== 'offline') {
-      try {
-        await window.OwOUI.call(`/api/svc/speak/${action}`, {});
-      } catch (err) {
-        logConsole(`RPC ${action} (offline/standalone fallback): ${err.message || err}`);
-      }
-    }
     logConsole(`${label} (mode=${state.live.mode})`);
     if (window.OwOUI) {
-      window.OwOUI.toast(`${label}`, 'info', 1800);
+      window.OwOUI.toast(label, 'ok', 1800);
     }
   }
 
@@ -310,18 +359,34 @@
     const actions = el('div', 'owo-transcript-turn-actions');
     const copyBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', 'Copy');
     copyBtn.type = 'button';
+    copyBtn.setAttribute('aria-label', `Copy ${entry.speaker} turn`);
     copyBtn.addEventListener('click', () => {
-      const currentText = turn._textEl ? turn._textEl.textContent : entry.text;
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        navigator.clipboard.writeText(currentText || '').catch(() => {});
+      const currentText = turn._textEl ? turn._textEl.textContent : '';
+      const speaker = turn._speakerPill ? turn._speakerPill.textContent : 'speaker';
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        if (window.OwOUI) {
+          window.OwOUI.toast('Clipboard unavailable in this context', 'warn', 2000);
+        }
+        return;
       }
-      if (window.OwOUI) {
-        window.OwOUI.toast(`Copied ${entry.speaker} turn`, 'success', 1600);
-      }
+      navigator.clipboard.writeText(currentText || '').then(
+        () => {
+          if (window.OwOUI) {
+            window.OwOUI.toast(`Copied ${speaker} turn`, 'ok', 1600);
+          }
+        },
+        () => {
+          if (window.OwOUI) {
+            window.OwOUI.toast('Could not copy turn to clipboard', 'error', 2000);
+          }
+        }
+      );
     });
+
     const flagBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', isFlagged ? 'Flagged' : 'Flag');
     flagBtn.type = 'button';
     flagBtn.setAttribute('aria-pressed', String(isFlagged));
+    flagBtn.setAttribute('aria-label', `Flag ${entry.speaker} turn`);
     flagBtn.addEventListener('click', () => {
       const seq = turn._seq;
       const nowFlagged = !state.live.flaggedSeqs.has(seq);
@@ -350,6 +415,8 @@
     turn._timeEl = timeEl;
     turn._livePill = livePill;
     turn._textEl = textEl;
+    turn._copyBtn = copyBtn;
+    turn._flagBtn = flagBtn;
     return turn;
   }
 
@@ -367,10 +434,10 @@
 
   function patchTranscriptNodes() {
     const viewport = refs.transcriptViewport;
-    if (!viewport) return;
+    if (!viewport || !viewport.isConnected) return;
 
     const entries = orderedVisibleTurns();
-    if (refs.transcriptEmpty) {
+    if (refs.transcriptEmpty && refs.transcriptEmpty.isConnected) {
       refs.transcriptEmpty.hidden = entries.length > 0;
     }
 
@@ -387,6 +454,10 @@
         refs.transcriptNodes.set(key, node);
       } else {
         node._seq = entry.seq;
+        const isFlagged = state.live.flaggedSeqs.has(entry.seq);
+        node.classList.toggle('is-flagged', isFlagged);
+        node._flagBtn.setAttribute('aria-pressed', String(isFlagged));
+        node._flagBtn.textContent = isFlagged ? 'Flagged' : 'Flag';
         if (node._textEl.textContent !== entry.text) {
           node._textEl.textContent = entry.text;
         }
@@ -400,6 +471,8 @@
         }
         if (node._speakerPill.textContent !== entry.speaker) {
           node._speakerPill.textContent = entry.speaker;
+          node._copyBtn.setAttribute('aria-label', `Copy ${entry.speaker} turn`);
+          node._flagBtn.setAttribute('aria-label', `Flag ${entry.speaker} turn`);
         }
         node._livePill.hidden = Boolean(entry.is_final);
       }
@@ -423,23 +496,34 @@
     if (state.live.autoScroll) {
       viewport.scrollTop = viewport.scrollHeight;
     }
+    if (refs.jumpBtn && refs.jumpBtn.isConnected) {
+      const atBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 24;
+      refs.jumpBtn.hidden = state.live.autoScroll || atBottom;
+    }
   }
 
   function applyLiveSnapshot(payload) {
     if (!payload || typeof payload !== 'object') return;
     const nextMode = typeof payload.mode === 'string' ? payload.mode : state.live.mode;
-    const nextRecordId = payload.record_id || null;
-    if (nextRecordId && state.live.recordId && nextRecordId !== state.live.recordId) {
-      state.live.finals = [];
-      state.live.partials.clear();
-      state.live.flaggedSeqs.clear();
-      state.live.lastSeq = 0;
+    const hasRecordId = Object.prototype.hasOwnProperty.call(payload, 'record_id');
+    const nextRecordId = hasRecordId ? payload.record_id || null : state.live.recordId;
+    if (hasRecordId && nextRecordId !== state.live.recordId && (nextRecordId !== null || state.live.recordId !== null)) {
+      if (nextRecordId !== null && state.live.recordId !== null) {
+        state.live.finals = [];
+        state.live.partials.clear();
+        state.live.flaggedSeqs.clear();
+        state.live.lastSeq = 0;
+      }
     }
     state.live.mode = nextMode;
     state.live.recordId = nextRecordId;
 
-    const turns = Array.isArray(payload.turns) ? payload.turns : [];
-    for (const raw of turns) {
+    const rawEntries = Array.isArray(payload.entries)
+      ? payload.entries
+      : Array.isArray(payload.turns)
+        ? payload.turns
+        : [];
+    for (const raw of rawEntries) {
       const entry = {
         seq: Number(raw.seq || 0),
         speaker: String(raw.speaker || 'Me'),
@@ -462,8 +546,12 @@
         state.live.partials.set(entry.speaker, entry);
       }
     }
+    state.live.finals.sort((a, b) => a.seq - b.seq);
     if (state.live.finals.length > MAX_LIVE_TURNS) {
-      state.live.finals.splice(0, state.live.finals.length - MAX_LIVE_TURNS);
+      const evicted = state.live.finals.splice(0, state.live.finals.length - MAX_LIVE_TURNS);
+      for (const item of evicted) {
+        state.live.flaggedSeqs.delete(item.seq);
+      }
     }
     if (nextMode === 'idle') {
       state.live.partials.clear();
@@ -491,6 +579,27 @@
     if (Array.isArray(cfg.public_glossary)) {
       state.config.public_glossary = cfg.public_glossary.slice();
     }
+
+    const selectValues = {
+      'pill.trigger_mode': state.config.pill.trigger_mode,
+      'pill.position': state.config.pill.position,
+      'cleanup.model': state.config.cleanup.model,
+      'asr.model': state.config.asr.model,
+    };
+    for (const [key, val] of Object.entries(selectValues)) {
+      const sel = refs.selectInputs.get(key);
+      if (sel && sel.isConnected && typeof val === 'string') {
+        sel.value = val;
+      }
+    }
+    syncToggleControl('pill.enabled', 'Floating Pill Overlay', Boolean(state.config.pill.enabled));
+    syncToggleControl('cleanup.enabled', 'Dictation Cleanup', Boolean(state.config.cleanup.enabled));
+    syncToggleControl('meetings.enabled', 'Meeting Mode', Boolean(state.config.meetings.enabled));
+    if (refs.socketStatusPill && refs.socketStatusPill.isConnected) {
+      const enabled = Boolean(state.config.meetings.control_socket_enabled);
+      refs.socketStatusPill.className = enabled ? 'owo-pill owo-pill--happy' : 'owo-pill owo-pill--idle';
+      refs.socketStatusPill.textContent = enabled ? 'Enabled (0600)' : 'Disabled';
+    }
   }
 
   function renderActionsCard() {
@@ -508,22 +617,22 @@
     const startDict = el('button', 'owo-btn owo-btn-primary', 'Start Dictation');
     startDict.type = 'button';
     startDict.setAttribute('data-speak-action', 'dictation.start');
-    startDict.addEventListener('click', () => triggerSpeakAction('dictation.start', 'Started dictation'));
+    startDict.addEventListener('click', () => triggerSpeakAction('start_dictation', 'dictation', 'Started dictation'));
 
     const stopDict = el('button', 'owo-btn', 'Stop Dictation');
     stopDict.type = 'button';
     stopDict.setAttribute('data-speak-action', 'dictation.stop');
-    stopDict.addEventListener('click', () => triggerSpeakAction('dictation.stop', 'Stopped dictation'));
+    stopDict.addEventListener('click', () => triggerSpeakAction('stop_dictation', 'idle', 'Stopped dictation'));
 
     const startMtg = el('button', 'owo-btn owo-btn-primary', 'Start Meeting');
     startMtg.type = 'button';
     startMtg.setAttribute('data-speak-action', 'meeting.start');
-    startMtg.addEventListener('click', () => triggerSpeakAction('meeting.start', 'Started meeting capture'));
+    startMtg.addEventListener('click', () => triggerSpeakAction('meeting_start', 'meeting', 'Started meeting capture'));
 
     const stopMtg = el('button', 'owo-btn', 'Stop Meeting');
     stopMtg.type = 'button';
     stopMtg.setAttribute('data-speak-action', 'meeting.stop');
-    stopMtg.addEventListener('click', () => triggerSpeakAction('meeting.stop', 'Stopped meeting capture'));
+    stopMtg.addEventListener('click', () => triggerSpeakAction('meeting_stop', 'idle', 'Stopped meeting capture'));
 
     refs.actionButtons = {
       startDictation: startDict,
@@ -563,7 +672,7 @@
 
     const jumpBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', 'Jump to latest');
     jumpBtn.type = 'button';
-    jumpBtn.hidden = true;
+    jumpBtn.hidden = state.live.autoScroll;
     jumpBtn.addEventListener('click', () => {
       state.live.autoScroll = true;
       if (refs.transcriptViewport) {
@@ -596,16 +705,14 @@
     refs.transcriptNodes.clear();
     body.appendChild(viewport);
     card.appendChild(body);
-    patchTranscriptNodes();
     return card;
   }
 
   function makeSelectRow(id, label, subtitle, key, options, currentValue) {
     const row = el('div', 'owo-status-row');
     const info = el('div', 'owo-stack');
-    const labelEl = el('label', '', label);
+    const labelEl = el('label', 'owo-setting-label', label);
     labelEl.setAttribute('for', id);
-    labelEl.style.fontWeight = '600';
     info.appendChild(labelEl);
     info.appendChild(el('span', 'owo-muted', subtitle));
     row.appendChild(info);
@@ -626,6 +733,7 @@
     sel.addEventListener('change', () => {
       saveSpeakSetting(key, sel.value, label);
     });
+    refs.selectInputs.set(key, sel);
     row.appendChild(sel);
     return row;
   }
@@ -646,6 +754,7 @@
     btn.type = 'button';
     btn.setAttribute('data-speak-key', key);
     btn.setAttribute('aria-pressed', String(currentBool));
+    btn.setAttribute('aria-label', `${currentBool ? 'Disable' : 'Enable'} ${label}`);
     btn.addEventListener('click', () => {
       const parts = key.split('.');
       const nextBool = !(state.config[parts[0]] && state.config[parts[0]][parts[1]]);
@@ -738,9 +847,8 @@
 
     const glossaryRow = el('div', 'owo-status-row');
     const glossaryInfo = el('div', 'owo-stack');
-    const glossaryLabel = el('label', '', 'Public Glossary');
+    const glossaryLabel = el('label', 'owo-setting-label', 'Public Glossary');
     glossaryLabel.setAttribute('for', 'speak-public-glossary');
-    glossaryLabel.style.fontWeight = '600';
     glossaryInfo.appendChild(glossaryLabel);
     glossaryInfo.appendChild(el('span', 'owo-muted', 'Comma-separated public terms for speech recognition'));
     glossaryRow.appendChild(glossaryInfo);
@@ -840,27 +948,31 @@
     return details;
   }
 
+  function switchSection(nextSection, focusSource) {
+    state.section = nextSection;
+    renderAll();
+    if (focusSource === 'tab') {
+      const activeTab = refs.main && refs.main.querySelector(`[role="tab"][data-section="${nextSection}"]`);
+      if (activeTab) activeTab.focus();
+    } else if (focusSource === 'nav') {
+      const activeNav = refs.nav && refs.nav.querySelector(`[data-nav-section="${nextSection}"]`);
+      if (activeNav) activeNav.focus();
+    }
+  }
+
   function renderSidebar() {
     if (!refs.nav) return;
     refs.nav.textContent = '';
     refs.nav.appendChild(el('div', 'owo-nav-heading', 'OwO Speak'));
 
-    const sections = [
-      { id: 'overview', label: 'Overview' },
-      { id: 'transcript', label: 'Live Transcript' },
-      { id: 'settings', label: 'Settings' },
-      { id: 'permissions', label: 'Permissions' },
-    ];
-    for (const sec of sections) {
+    for (const sec of SECTIONS) {
       const btn = el('button', sec.id === state.section ? 'owo-nav-item is-active' : 'owo-nav-item', sec.label);
       btn.type = 'button';
+      btn.setAttribute('data-nav-section', sec.id);
       if (sec.id === state.section) {
         btn.setAttribute('aria-current', 'page');
       }
-      btn.addEventListener('click', () => {
-        state.section = sec.id;
-        renderAll();
-      });
+      btn.addEventListener('click', () => switchSection(sec.id, 'nav'));
       refs.nav.appendChild(btn);
     }
   }
@@ -870,24 +982,25 @@
     tabs.setAttribute('role', 'tablist');
     tabs.setAttribute('aria-label', 'OwO Speak views');
 
-    const items = [
-      { id: 'overview', label: 'Overview' },
-      { id: 'transcript', label: 'Live Transcript' },
-      { id: 'settings', label: 'Settings' },
-      { id: 'permissions', label: 'Permissions' },
-    ];
-    for (const item of items) {
+    SECTIONS.forEach((item, idx) => {
       const btn = el('button', 'owo-segment', item.label);
       btn.type = 'button';
       btn.setAttribute('role', 'tab');
+      btn.setAttribute('data-section', item.id);
+      btn.setAttribute('aria-controls', 'owo-main');
       btn.setAttribute('aria-selected', String(state.section === item.id));
       btn.classList.toggle('is-active', state.section === item.id);
-      btn.addEventListener('click', () => {
-        state.section = item.id;
-        renderAll();
+      btn.addEventListener('click', () => switchSection(item.id, 'tab'));
+      btn.addEventListener('keydown', (evt) => {
+        if (evt.key === 'ArrowRight' || evt.key === 'ArrowLeft') {
+          evt.preventDefault();
+          const delta = evt.key === 'ArrowRight' ? 1 : -1;
+          const next = SECTIONS[(idx + delta + SECTIONS.length) % SECTIONS.length];
+          switchSection(next.id, 'tab');
+        }
       });
       tabs.appendChild(btn);
-    }
+    });
     return tabs;
   }
 
@@ -895,6 +1008,9 @@
     const drawer = refs.consoleDrawer;
     if (!drawer) return;
     drawer.hidden = !state.consoleOpen;
+    if (refs.consoleToggleBtn) {
+      refs.consoleToggleBtn.setAttribute('aria-expanded', String(state.consoleOpen));
+    }
     if (!state.consoleOpen) return;
 
     drawer.textContent = '';
@@ -905,6 +1021,8 @@
     clearBtn.addEventListener('click', () => {
       state.consoleLines = [];
       renderConsole();
+      const restored = drawer.querySelector('button');
+      if (restored) restored.focus();
     });
     header.appendChild(clearBtn);
     drawer.appendChild(header);
@@ -912,6 +1030,19 @@
   }
 
   function renderAll() {
+    refs.modeBadge = null;
+    refs.actionButtons = {};
+    refs.transcriptViewport = null;
+    refs.transcriptEmpty = null;
+    refs.transcriptNodes.clear();
+    refs.jumpBtn = null;
+    refs.permPills.clear();
+    refs.selectInputs.clear();
+    refs.toggleStatePills.clear();
+    refs.toggleButtons.clear();
+    refs.glossaryInput = null;
+    refs.socketStatusPill = null;
+
     renderSidebar();
     if (!refs.main) return;
     refs.main.textContent = '';
@@ -936,22 +1067,47 @@
     }
 
     refs.main.appendChild(stack);
+    patchTranscriptNodes();
     renderConsole();
   }
 
   async function pollSpeakLive() {
-    if (!window.OwOUI || window.OwOUI.transport() === 'offline') {
+    if (!hasLiveBackend() || state.live.pollInFlight || state.live.pollDisabled) {
       return;
     }
+    state.live.pollInFlight = true;
     try {
-      const res = await window.OwOUI.call('/api/svc/speak/live.poll', {
-        since_seq: state.live.lastSeq,
+      const raw = await window.OwOUI.call('/api/svc/speak/live_snapshot', {
+        after_seq: state.live.lastSeq,
       });
-      if (res && typeof res === 'object') {
-        applyLiveSnapshot(res);
+      if (raw && raw.approval_required) {
+        state.live.pollDisabled = true;
+        return;
       }
-    } catch (_err) {
-      /* Standalone static server has no live backend; stay silent. */
+      const payload = unwrapRpcPayload(raw);
+      if (payload && typeof payload === 'object') {
+        applyLiveSnapshot(payload);
+      }
+    } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      if (msg.includes('401') || msg.includes('403')) {
+        state.live.pollDisabled = true;
+      }
+    } finally {
+      state.live.pollInFlight = false;
+    }
+  }
+
+  function hydrateTokenFromHash() {
+    if (!window.OwOUI || !window.location || !window.location.hash) return;
+    const params = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const token = params.get('t');
+    if (token) {
+      try {
+        window.OwOUI.setToken(token);
+      } catch (_err) {
+        /* Ignore malformed hash tokens; OwOUI.call will fail closed. */
+      }
     }
   }
 
@@ -959,8 +1115,11 @@
     refs.nav = document.getElementById('owo-nav');
     refs.main = document.getElementById('owo-main');
     refs.consoleDrawer = document.getElementById('owo-console-drawer');
+    refs.consoleToggleBtn = document.getElementById('owo-console-toggle-btn');
     refs.productBadge = document.getElementById('owo-product-badge');
     refs.transportPill = document.getElementById('owo-transport-pill');
+
+    hydrateTokenFromHash();
 
     const themeSelect = document.getElementById('owo-theme-select');
     const urlTheme = new URLSearchParams(window.location.search).get('theme');
@@ -972,7 +1131,7 @@
         themeSelect.addEventListener('change', () => {
           const next = window.OwOUI.applyTheme(themeSelect.value);
           logConsole(`Switched theme to ${next}`);
-          window.OwOUI.toast(`Theme switched to ${next}`, 'info', 1800);
+          window.OwOUI.toast(`Theme switched to ${next}`, 'ok', 1800);
         });
       }
       if (refs.transportPill) {
@@ -980,9 +1139,8 @@
       }
     }
 
-    const consoleBtn = document.getElementById('owo-console-toggle-btn');
-    if (consoleBtn) {
-      consoleBtn.addEventListener('click', () => {
+    if (refs.consoleToggleBtn) {
+      refs.consoleToggleBtn.addEventListener('click', () => {
         state.consoleOpen = !state.consoleOpen;
         renderConsole();
       });
@@ -991,6 +1149,7 @@
     const refreshBtn = document.getElementById('owo-refresh-btn');
     if (refreshBtn) {
       refreshBtn.addEventListener('click', () => {
+        state.live.pollDisabled = false;
         pollSpeakLive();
         logConsole('Refreshed OwO Speak state');
       });

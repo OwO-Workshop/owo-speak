@@ -765,7 +765,8 @@ fn build_inline_css() -> String {
          .owo-table th { color: var(--owo-text-muted, #8c8f96); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }\n\
          .owo-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--owo-bg-surface, #121417); border: 1px solid var(--owo-border-subtle, #262930); color: var(--owo-text-secondary, #b8b6b0); }\n\
          .owo-badge-ok { color: var(--owo-text-primary, #eceae4); background: rgb(var(--owo-status-running-rgb, 86 211 100) / 0.14); border-color: rgb(var(--owo-status-running-rgb, 86 211 100) / 0.45); }\n\
-         .owo-badge-alert { color: var(--owo-text-primary, #eceae4); background: rgb(var(--owo-status-error-rgb, 255 106 92) / 0.14); border-color: rgb(var(--owo-status-error-rgb, 255 106 92) / 0.45); }\n",
+         .owo-badge-alert { color: var(--owo-text-primary, #eceae4); background: rgb(var(--owo-status-error-rgb, 255 106 92) / 0.14); border-color: rgb(var(--owo-status-error-rgb, 255 106 92) / 0.45); }\n\
+         @media (max-width: 700px) { .owo-shell { grid-template-rows: auto auto minmax(0, 1fr); } .owo-topbar { height: auto; flex-wrap: wrap; padding: 8px 12px; gap: 8px; } .owo-topbar-actions { flex-wrap: wrap; flex-shrink: 1; min-width: 0; max-width: 100%; justify-content: flex-end; margin-left: auto; } }\n",
     );
     css
 }
@@ -1215,6 +1216,14 @@ mod tests {
             (
                 "ui-kit/fonts/sub-JetBrainsMono-400.woff2",
                 "ui-kit/fonts/sub-JetBrainsMono-400.woff2",
+            ),
+            (
+                "ui-kit/fonts/OFL-SpaceGrotesk.txt",
+                "ui-kit/fonts/OFL-SpaceGrotesk.txt",
+            ),
+            (
+                "ui-kit/fonts/OFL-JetBrainsMono.txt",
+                "ui-kit/fonts/OFL-JetBrainsMono.txt",
             ),
         ];
         for (bundle_rel, spec_rel) in parity_pairs {
