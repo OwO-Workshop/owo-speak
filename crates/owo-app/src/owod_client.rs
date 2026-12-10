@@ -17,13 +17,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use owo_ctl::{
     BackoffConfig, ClientIdentity, CommandInvokeParams, ConfigChangedParams, CtlClient, CtlError,
     DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams, HealthReportParams, HelloParams,
-    HelloResult, HubDrainingParams, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES, MIN_PROTOCOL_VERSION,
-    PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PollInterest,
-    ProtocolVersion, ReadinessState, ReconnectMachine, RegisterParams, ServiceHealthStatus,
-    StatePublishParams, SubsystemHealth, SummaryState, ThemeSetParams, UnsupportedVersionData,
-    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
-    UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready,
-    write_frame,
+    HubDrainingParams, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES, MIN_PROTOCOL_VERSION, PING_INTERVAL_MS,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PollInterest, ProtocolVersion, ReadinessState,
+    ReconnectMachine, RegisterParams, ServiceHealthStatus, StatePublishParams, SubsystemHealth,
+    SummaryState, ThemeSetParams, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
+    UpdatePrepareResult, UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame, resolve_socket_path,
+    wait_ready, write_frame,
 };
 use owo_store::{
     ControlEvent, ControlLiveState, ControlPipeMessage, ServiceRpcHandler, ServiceRpcRequest,
@@ -760,9 +759,6 @@ fn run_worker(
             }
             Err(err) => {
                 session.clear_negotiated();
-                if let Ok(mut guard) = negotiated.lock() {
-                    *guard = None;
-                }
                 if is_security_halt_error(&err) {
                     eprintln!(
                         "owo-speak: halting owod.sock connection fail-closed due to security error: {err}"
@@ -844,28 +840,6 @@ fn wait_interruptible(
     false
 }
 
-/// Validates `HelloResult` fail-closed against the client's supported `owo-ctl` SemVer 2.0.0 range.
-pub fn validate_negotiated_hello(
-    hello_res: &HelloResult,
-    client_version: ProtocolVersion,
-    client_min: ProtocolVersion,
-) -> Result<ProtocolVersion, CtlError> {
-    hello_res.validate()?;
-    let negotiated = hello_res.negotiated_protocol_version;
-    if client_min > client_version
-        || negotiated.major != client_version.major
-        || negotiated < client_min
-        || negotiated > client_version
-    {
-        return Err(CtlError::UnsupportedVersion(UnsupportedVersionData::new(
-            hello_res.server_protocol_version.to_string(),
-            hello_res.server_min_protocol_version.to_string(),
-            client_version.to_string(),
-        )));
-    }
-    Ok(negotiated)
-}
-
 fn connect_and_register(
     cfg: &WorkerConfig,
     session: &mut SessionState,
@@ -891,8 +865,7 @@ fn connect_and_register(
         capabilities: capabilities.clone(),
     };
     let hello_res = client.handshake(&hello)?;
-    let negotiated = validate_negotiated_hello(&hello_res, PROTOCOL_VERSION, MIN_PROTOCOL_VERSION)?;
-    session.negotiated_protocol_semver = Some(negotiated);
+    session.negotiated_protocol_semver = Some(hello_res.negotiated_protocol_version);
     session.hub_capabilities = hello_res.capabilities;
 
     let direct_socket_path = cfg.direct_socket_path.as_ref().and_then(|p| {

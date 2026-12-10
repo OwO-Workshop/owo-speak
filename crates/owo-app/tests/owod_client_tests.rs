@@ -13,17 +13,15 @@ use owo_app::owod_client::{
     ConfigHashTracker, OwodClientConfig, OwodClientHandle, OwodClientState, SPEAK_SERVICE_ID,
     SPEAK_STATE_KEY, build_metadata_event, build_speak_ability_manifest, build_state_publish,
     is_security_halt_error, readiness_from_live_state, summary_state_from_live_state,
-    validate_negotiated_hello,
 };
 use owo_ctl::{
     BackoffConfig, ConfigChangedParams, CtlError, CtlServerSession, CtlUnixListener, Envelope,
-    ErrorCode, EventEmitParams, HealthReportParams, HelloResult, HelloSnapshot, HubDrainingParams,
+    ErrorCode, EventEmitParams, HealthReportParams, HelloSnapshot, HubDrainingParams,
     HubDrainingReason, HubHandoffMode, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PeerAuthPolicy, ProtocolCompat, ProtocolVersion, ReadinessState,
-    RegisterParams, RegisterResult, ServerConfig, ServiceHealthStatus, StatePublishParams,
-    SummaryState, ThemePreset, ThemeSetParams, UpdateDrainParams, UpdateDrainResult,
-    UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, darwin_user_temp_dir,
-    read_frame, write_frame,
+    PROTOCOL_VERSION, PeerAuthPolicy, ProtocolVersion, ReadinessState, RegisterParams,
+    RegisterResult, ServerConfig, ServiceHealthStatus, StatePublishParams, SummaryState,
+    ThemePreset, ThemeSetParams, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
+    UpdatePrepareResult, UpdateReadinessParams, darwin_user_temp_dir, read_frame, write_frame,
 };
 use owo_store::{
     ConfigReloadResponse, ControlEvent, ControlLiveState, ControlPipeMessage, LiveSessionMode,
@@ -1060,73 +1058,6 @@ fn state_publish_summary_mapping_and_secret_pii_guard_fail_closed() -> TestResul
     Ok(())
 }
 
-fn sample_hello_result(
-    negotiated: ProtocolVersion,
-    server: ProtocolVersion,
-    server_min: ProtocolVersion,
-) -> HelloResult {
-    HelloResult {
-        protocol: PROTOCOL_NAME.to_owned(),
-        negotiated_protocol_version: negotiated,
-        server_protocol_version: server,
-        server_min_protocol_version: server_min,
-        protocol_compat: Some(ProtocolCompat::Current),
-        daemon_version: "0.3.2".to_owned(),
-        session_id: "ses_0123456789abcdef".to_owned(),
-        max_frame_bytes: MAX_FRAME_BYTES as u32,
-        ping_interval_ms: 15_000,
-        idle_timeout_ms: 45_000,
-        capabilities: vec!["abilities".to_owned(), "state".to_owned()],
-        snapshot: HelloSnapshot {
-            theme_preset: ThemePreset::OwoBrass,
-            config_rev: 1,
-        },
-    }
-}
-
-#[test]
-fn validate_negotiated_hello_enforces_semver_bounds_fail_closed() -> TestResult {
-    let v2_0_0 = ProtocolVersion::new(2, 0, 0);
-    let v2_1_0 = ProtocolVersion::new(2, 1, 0);
-    let v1_0_0 = ProtocolVersion::new(1, 0, 0);
-    let v3_0_0 = ProtocolVersion::new(3, 0, 0);
-
-    let exact = sample_hello_result(v2_0_0, v2_0_0, v2_0_0);
-    assert_eq!(validate_negotiated_hello(&exact, v2_0_0, v2_0_0)?, v2_0_0);
-
-    let minor_ahead_server = sample_hello_result(v2_0_0, v2_1_0, v2_0_0);
-    assert_eq!(
-        validate_negotiated_hello(&minor_ahead_server, v2_0_0, v2_0_0)?,
-        v2_0_0
-    );
-
-    let major_v1 = sample_hello_result(v1_0_0, v1_0_0, v1_0_0);
-    assert!(matches!(
-        validate_negotiated_hello(&major_v1, v2_0_0, v2_0_0),
-        Err(CtlError::UnsupportedVersion(_))
-    ));
-
-    let major_v3 = sample_hello_result(v3_0_0, v3_0_0, v3_0_0);
-    assert!(matches!(
-        validate_negotiated_hello(&major_v3, v2_0_0, v2_0_0),
-        Err(CtlError::UnsupportedVersion(_))
-    ));
-
-    let below_min = sample_hello_result(v2_0_0, v2_1_0, v2_0_0);
-    assert!(matches!(
-        validate_negotiated_hello(&below_min, v2_1_0, v2_1_0),
-        Err(CtlError::UnsupportedVersion(_))
-    ));
-
-    let above_client = sample_hello_result(v2_1_0, v2_1_0, v2_0_0);
-    assert!(matches!(
-        validate_negotiated_hello(&above_client, v2_0_0, v2_0_0),
-        Err(CtlError::UnsupportedVersion(_))
-    ));
-
-    Ok(())
-}
-
 #[test]
 fn owod_client_negotiates_semver_2_0_0_and_minor_version_recording_session_state() -> TestResult {
     let dir = ShortTempDir::new("semver-ok")?;
@@ -1195,11 +1126,7 @@ fn owod_client_negotiates_semver_2_0_0_and_minor_version_recording_session_state
         .recv_timeout(Duration::from_secs(5))
         .map_err(|e| format!("server did not complete handshake: {e}"))?;
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while handle.state() != OwodClientState::Connected && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(handle.state(), OwodClientState::Connected);
+    assert!(wait_for_state(&handle, OwodClientState::Connected));
     assert_eq!(handle.negotiated_protocol_semver(), Some(PROTOCOL_VERSION));
     assert_eq!(
         handle.hub_capabilities(),
@@ -1207,113 +1134,87 @@ fn owod_client_negotiates_semver_2_0_0_and_minor_version_recording_session_state
     );
 
     done_tx.send(())?;
-    handle.shutdown();
     let (client_ver, client_min) = server
         .join()
         .map_err(|_| "server panicked")?
         .map_err(|e| format!("server failed: {e}"))?;
+    assert!(wait_for_state(&handle, OwodClientState::Disconnected));
+    assert_eq!(handle.negotiated_protocol_semver(), None);
+    assert!(handle.hub_capabilities().is_empty());
+
+    handle.shutdown();
     assert_eq!(client_ver, PROTOCOL_VERSION);
     assert_eq!(client_min, MIN_PROTOCOL_VERSION);
     Ok(())
 }
 
+fn malformed_hello_payload(
+    negotiated: Option<&str>,
+    server: &str,
+    server_min: &str,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::from_iter([
+        ("protocol".to_owned(), serde_json::json!(PROTOCOL_NAME)),
+        (
+            "server_protocol_version".to_owned(),
+            serde_json::json!(server),
+        ),
+        (
+            "server_min_protocol_version".to_owned(),
+            serde_json::json!(server_min),
+        ),
+        ("daemon_version".to_owned(), serde_json::json!("0.3.2")),
+        (
+            "session_id".to_owned(),
+            serde_json::json!("ses_0123456789abcdef"),
+        ),
+        (
+            "max_frame_bytes".to_owned(),
+            serde_json::json!(MAX_FRAME_BYTES),
+        ),
+        ("ping_interval_ms".to_owned(), serde_json::json!(15_000)),
+        ("idle_timeout_ms".to_owned(), serde_json::json!(45_000)),
+        ("capabilities".to_owned(), serde_json::json!([])),
+        (
+            "snapshot".to_owned(),
+            serde_json::json!({ "theme_preset": "owo-brass", "config_rev": 1 }),
+        ),
+    ]);
+    if let Some(neg) = negotiated {
+        map.insert(
+            "negotiated_protocol_version".to_owned(),
+            serde_json::json!(neg),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
 #[test]
 fn owod_client_rejects_malformed_and_incompatible_hello_semver_fail_closed() -> TestResult {
-    let cases: [(&str, serde_json::Value); 6] = [
+    let cases = [
         (
             "major_1",
-            serde_json::json!({
-                "protocol": PROTOCOL_NAME,
-                "negotiated_protocol_version": "1.0.0",
-                "server_protocol_version": "1.0.0",
-                "server_min_protocol_version": "1.0.0",
-                "daemon_version": "0.1.0",
-                "session_id": "ses_0123456789abcdef",
-                "max_frame_bytes": MAX_FRAME_BYTES,
-                "ping_interval_ms": 15_000,
-                "idle_timeout_ms": 45_000,
-                "capabilities": [],
-                "snapshot": { "theme_preset": "owo-brass", "config_rev": 1 }
-            }),
+            malformed_hello_payload(Some("1.0.0"), "1.0.0", "1.0.0"),
         ),
         (
             "major_3",
-            serde_json::json!({
-                "protocol": PROTOCOL_NAME,
-                "negotiated_protocol_version": "3.0.0",
-                "server_protocol_version": "3.0.0",
-                "server_min_protocol_version": "3.0.0",
-                "daemon_version": "3.0.0",
-                "session_id": "ses_0123456789abcdef",
-                "max_frame_bytes": MAX_FRAME_BYTES,
-                "ping_interval_ms": 15_000,
-                "idle_timeout_ms": 45_000,
-                "capabilities": [],
-                "snapshot": { "theme_preset": "owo-brass", "config_rev": 1 }
-            }),
+            malformed_hello_payload(Some("3.0.0"), "3.0.0", "3.0.0"),
         ),
         (
             "short_2_0",
-            serde_json::json!({
-                "protocol": PROTOCOL_NAME,
-                "negotiated_protocol_version": "2.0",
-                "server_protocol_version": "2.0.0",
-                "server_min_protocol_version": "2.0.0",
-                "daemon_version": "0.3.2",
-                "session_id": "ses_0123456789abcdef",
-                "max_frame_bytes": MAX_FRAME_BYTES,
-                "ping_interval_ms": 15_000,
-                "idle_timeout_ms": 45_000,
-                "capabilities": [],
-                "snapshot": { "theme_preset": "owo-brass", "config_rev": 1 }
-            }),
+            malformed_hello_payload(Some("2.0"), "2.0.0", "2.0.0"),
         ),
         (
             "prerelease",
-            serde_json::json!({
-                "protocol": PROTOCOL_NAME,
-                "negotiated_protocol_version": "2.0.0-alpha",
-                "server_protocol_version": "2.0.0",
-                "server_min_protocol_version": "2.0.0",
-                "daemon_version": "0.3.2",
-                "session_id": "ses_0123456789abcdef",
-                "max_frame_bytes": MAX_FRAME_BYTES,
-                "ping_interval_ms": 15_000,
-                "idle_timeout_ms": 45_000,
-                "capabilities": [],
-                "snapshot": { "theme_preset": "owo-brass", "config_rev": 1 }
-            }),
+            malformed_hello_payload(Some("2.0.0-alpha"), "2.0.0", "2.0.0"),
         ),
         (
             "major_999",
-            serde_json::json!({
-                "protocol": PROTOCOL_NAME,
-                "negotiated_protocol_version": "999.0.0",
-                "server_protocol_version": "999.0.0",
-                "server_min_protocol_version": "999.0.0",
-                "daemon_version": "9.9.9",
-                "session_id": "ses_0123456789abcdef",
-                "max_frame_bytes": MAX_FRAME_BYTES,
-                "ping_interval_ms": 15_000,
-                "idle_timeout_ms": 45_000,
-                "capabilities": [],
-                "snapshot": { "theme_preset": "owo-brass", "config_rev": 1 }
-            }),
+            malformed_hello_payload(Some("999.0.0"), "999.0.0", "999.0.0"),
         ),
         (
             "missing_field",
-            serde_json::json!({
-                "protocol": PROTOCOL_NAME,
-                "server_protocol_version": "2.0.0",
-                "server_min_protocol_version": "2.0.0",
-                "daemon_version": "0.3.2",
-                "session_id": "ses_0123456789abcdef",
-                "max_frame_bytes": MAX_FRAME_BYTES,
-                "ping_interval_ms": 15_000,
-                "idle_timeout_ms": 45_000,
-                "capabilities": [],
-                "snapshot": { "theme_preset": "owo-brass", "config_rev": 1 }
-            }),
+            malformed_hello_payload(None, "2.0.0", "2.0.0"),
         ),
     ];
 
@@ -1343,10 +1244,9 @@ fn owod_client_rejects_malformed_and_incompatible_hello_semver_fail_closed() -> 
                 MAX_FRAME_BYTES,
             )
             .map_err(|e| format!("{label}: write hello res failed: {e}"))?;
-            let follow = read_frame(&mut stream, MAX_FRAME_BYTES);
-            if let Ok(Envelope::Req { method, .. }) = follow {
+            if let Ok(other) = read_frame(&mut stream, MAX_FRAME_BYTES) {
                 return Err(format!(
-                    "{label}: client unexpectedly sent '{method}' after invalid hello"
+                    "{label}: client unexpectedly sent {other:?} after invalid hello"
                 ));
             }
         }
