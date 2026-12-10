@@ -112,9 +112,9 @@ pub use macos_sys::{
 };
 pub use metal_waveform::{
     MetalWaveformRenderer, OWO_PILL_FRAGMENT_FN, OWO_PILL_MSL_SOURCE, OWO_PILL_VERTEX_FN,
-    OwoPillUniforms, SPIN_UP_ANIMATION_DURATION_SECS, ShaderCompileOutcome, SharedHudRenderState,
-    UNIFORM_RING_SLOTS, UNIFORM_SLOT_STRIDE_BYTES, to_ca_frame_rate_range,
-    verify_shader_runtime_compilation, verify_shader_xcrun_compilation,
+    OwoPillUniforms, ShaderCompileOutcome, SharedHudRenderState, UNIFORM_RING_SLOTS,
+    UNIFORM_SLOT_STRIDE_BYTES, to_ca_frame_rate_range, verify_shader_runtime_compilation,
+    verify_shader_xcrun_compilation,
 };
 pub use repo::{
     ACTIVE_PANE_MAX_AGE_SECS, ActivePaneBeacon, MAX_ACTIVE_PANE_BYTES, MAX_REPO_SLASH_COMMANDS,
