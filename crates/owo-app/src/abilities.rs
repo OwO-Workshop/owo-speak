@@ -134,6 +134,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 risk_tier: RiskTier::Write,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.stop_dictation".to_owned(),
@@ -150,6 +154,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 risk_tier: RiskTier::Write,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.meeting_start".to_owned(),
@@ -165,6 +173,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 risk_tier: RiskTier::Write,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.meeting_stop".to_owned(),
@@ -180,6 +192,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 risk_tier: RiskTier::Write,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.meeting_dismiss_prompt".to_owned(),
@@ -189,6 +205,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Write,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.transcript_copy_last".to_owned(),
@@ -205,6 +225,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 risk_tier: RiskTier::Write,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.transcript_flag_last".to_owned(),
@@ -221,6 +245,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 risk_tier: RiskTier::Write,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.permissions_status".to_owned(),
@@ -238,6 +266,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 risk_tier: RiskTier::ReadOnly,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.permissions_request".to_owned(),
@@ -266,6 +298,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 risk_tier: RiskTier::Privileged,
                 requires_approval: true,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.permissions_open_settings".to_owned(),
@@ -293,6 +329,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 risk_tier: RiskTier::Write,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.theme_set".to_owned(),
@@ -321,6 +361,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 risk_tier: RiskTier::Write,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             // --- Status & diagnostics ---
             CommandSpec {
@@ -331,6 +375,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::ReadOnly,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.health".to_owned(),
@@ -353,6 +401,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 risk_tier: RiskTier::ReadOnly,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.version".to_owned(),
@@ -361,17 +413,22 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 input_schema: empty_input_schema(),
                 output_schema: json_object(json!({
                     "type": "object",
-                    "required": ["product", "service_id", "version", "protocol", "protocol_version"],
+                    "required": ["product", "service_id", "version", "protocol", "protocol_version", "protocol_semver"],
                     "properties": {
                         "product": { "type": "string" },
                         "service_id": { "type": "string" },
                         "version": { "type": "string" },
                         "protocol": { "type": "string" },
-                        "protocol_version": { "type": "integer" }
+                        "protocol_version": { "type": "integer" },
+                        "protocol_semver": { "type": "string" }
                     }
                 })),
                 risk_tier: RiskTier::ReadOnly,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.doctor".to_owned(),
@@ -390,6 +447,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::ReadOnly,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.models_status".to_owned(),
@@ -409,6 +470,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 risk_tier: RiskTier::ReadOnly,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             // --- Config, vault & feedback actions ---
             CommandSpec {
@@ -419,6 +484,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::ReadOnly,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.config_set".to_owned(),
@@ -465,6 +534,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Write,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.security_config_set".to_owned(),
@@ -487,6 +560,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
                 requires_approval: true,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.dictionary_list".to_owned(),
@@ -496,6 +573,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::ReadOnly,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.dictionary_add".to_owned(),
@@ -514,6 +595,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Write,
                 requires_approval: true,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.dictionary_remove".to_owned(),
@@ -530,6 +615,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Write,
                 requires_approval: true,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.snippets_list".to_owned(),
@@ -539,6 +628,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::ReadOnly,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.snippets_add".to_owned(),
@@ -556,6 +649,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Write,
                 requires_approval: true,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.snippets_remove".to_owned(),
@@ -572,6 +669,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Write,
                 requires_approval: true,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.feedback_summary".to_owned(),
@@ -581,6 +682,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::ReadOnly,
                 requires_approval: false,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.feedback_purge".to_owned(),
@@ -590,6 +695,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
                 requires_approval: true,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.transcripts_list".to_owned(),
@@ -606,6 +715,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
                 requires_approval: true,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.transcripts_get".to_owned(),
@@ -622,6 +735,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
                 requires_approval: true,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
             CommandSpec {
                 name: "speak.transcripts_export".to_owned(),
@@ -640,6 +757,10 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
                 requires_approval: true,
+                async_job: false,
+                idempotent: false,
+                deprecated: false,
+                since_version: None,
             },
         ],
         events: vec![
@@ -677,6 +798,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
             path: None,
             title: "OwO Speak".to_owned(),
             description: "Dictation, meeting mode, vault, and settings".to_owned(),
+            route_params: Vec::new(),
         }],
     }
 }
@@ -1660,7 +1782,8 @@ fn cmd_version() -> Value {
         "service_id": SPEAK_SERVICE_ID,
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": owo_ctl::PROTOCOL_NAME,
-        "protocol_version": owo_ctl::PROTOCOL_VERSION
+        "protocol_version": owo_ctl::PROTOCOL_VERSION.major,
+        "protocol_semver": owo_ctl::PROTOCOL_VERSION_STR
     })
 }
 

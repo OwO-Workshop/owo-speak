@@ -14,13 +14,13 @@ use owo_core::{
     TranscriptSegment, atomic_write_private,
 };
 use owo_store::{
-    CONTROL_PROTOCOL_VERSION, ControlErrorBody, ControlPipeMessage, ControlRequest,
-    ControlResponse, ControlSocketClient, ControlSocketServer, DictationActionResponse,
-    DictionaryResponse, MAX_CONTROL_REQUEST_BYTES, MeetingActionResponse, PeerCredentials,
-    PermissionOpenSettingsResponse, PermissionRequestAction, PermissionRequestResponse,
-    PermissionsStatusResponse, ServicePermissionKind, ServiceRpcRequest, ServiceRpcResponse,
-    ServiceSettingsPane, SettingsResponse, SnippetsResponse, StatusResponse, StoreError,
-    StoredTranscript, ThemeSetResponse, TranscriptAppContext, TranscriptCopyResponse,
+    CONTROL_PROTOCOL_SEMVER, CONTROL_PROTOCOL_VERSION, ControlErrorBody, ControlPipeMessage,
+    ControlRequest, ControlResponse, ControlSocketClient, ControlSocketServer,
+    DictationActionResponse, DictionaryResponse, MAX_CONTROL_REQUEST_BYTES, MeetingActionResponse,
+    PeerCredentials, PermissionOpenSettingsResponse, PermissionRequestAction,
+    PermissionRequestResponse, PermissionsStatusResponse, ServicePermissionKind, ServiceRpcRequest,
+    ServiceRpcResponse, ServiceSettingsPane, SettingsResponse, SnippetsResponse, StatusResponse,
+    StoreError, StoredTranscript, ThemeSetResponse, TranscriptAppContext, TranscriptCopyResponse,
     TranscriptFlagResponse, TranscriptPage, TranscriptStore, TranscriptViewResponse,
     check_peer_audit_token, check_peer_euid, save_dictionary_encrypted, save_snippets_encrypted,
     verify_peer_credentials,
@@ -386,6 +386,7 @@ fn control_socket_end_to_end_read_only_queries_and_error_handling()
             data: StatusResponse {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 protocol_version: CONTROL_PROTOCOL_VERSION,
+                protocol_semver: Some(CONTROL_PROTOCOL_SEMVER.to_owned()),
                 standalone: true,
                 transcript_count: 2,
                 encrypted: true,
@@ -733,6 +734,7 @@ fn control_socket_v2_queries_live_state_pipe_and_bounded_watch_events()
     match status_resp {
         ControlResponse::Ok { ok: true, data } => {
             assert_eq!(data.protocol_version, 2);
+            assert_eq!(data.protocol_semver.as_deref(), Some("2.0.0"));
             assert_eq!(data.live_state.as_deref(), Some("listening"));
             assert_eq!(data.active_profile.as_deref(), Some("ide_code"));
             assert_eq!(data.asr_flavor.as_deref(), Some("coreml-parakeet-ane"));
@@ -1406,5 +1408,40 @@ fn control_socket_live_snapshot_cursor_polling_and_bounded_ring()
     assert_eq!(store.list(0, 10)?.total, 0);
 
     handle.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn status_response_serializes_protocol_semver_and_deserializes_legacy_payload()
+-> Result<(), Box<dyn std::error::Error>> {
+    let status = StatusResponse {
+        version: "0.3.2".to_owned(),
+        protocol_version: CONTROL_PROTOCOL_VERSION,
+        protocol_semver: Some(CONTROL_PROTOCOL_SEMVER.to_owned()),
+        standalone: true,
+        transcript_count: 3,
+        encrypted: true,
+        latest_updated_at_unix_ms: 42,
+        live_state: None,
+        active_profile: None,
+        asr_flavor: None,
+        cleanup_backend: None,
+        active_repo: None,
+    };
+    let encoded = serde_json::to_value(&status)?;
+    assert_eq!(encoded["protocol_version"], 2);
+    assert_eq!(encoded["protocol_semver"], "2.0.0");
+
+    let legacy_json = serde_json::json!({
+        "version": "0.3.2",
+        "protocol_version": 2,
+        "standalone": true,
+        "transcript_count": 0,
+        "encrypted": true,
+        "latest_updated_at_unix_ms": 0
+    });
+    let decoded: StatusResponse = serde_json::from_value(legacy_json)?;
+    assert_eq!(decoded.protocol_version, 2);
+    assert_eq!(decoded.protocol_semver, None);
     Ok(())
 }

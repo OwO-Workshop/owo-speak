@@ -1,5 +1,7 @@
 {
   "schema_version": 1,
+  "protocol_version": "2.0.0",
+  "min_protocol_version": "2.0.0",
   "service_id": "speak",
   "display_name": "OwO Speak",
   "binary_path": "Contents/MacOS/owo-ui",
@@ -13,7 +15,7 @@
     "bundle_dir": "Contents/Resources/ui",
     "icon": "owo-speak"
   },
-  "default_policy_tier": "off",
+  "default_policy_tier": "deny",
   "purge_metadata": {
     "runtime_dir": "speak",
     "bundle_id": "dev.constdecimalserrno.owo-speak",

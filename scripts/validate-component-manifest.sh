@@ -132,7 +132,21 @@ def check_sync(root_dir: Path, manifest: dict) -> list[str]:
         uninstall_path, r'^KEYCHAIN_ACCOUNT_FEEDBACK="([^"]+)"$', "KEYCHAIN_ACCOUNT_FEEDBACK"
     )
 
+    owo_ctl_lib = root_dir / ".owo-spec" / "crates" / "owo-ctl" / "src" / "lib.rs"
+    owo_ctl_protocol_version = extract_regex(
+        owo_ctl_lib,
+        r'^pub const PROTOCOL_VERSION_STR:\s*&str\s*=\s*"([^"]+)";',
+        "PROTOCOL_VERSION_STR",
+    )
+    owo_ctl_min_protocol_version = extract_regex(
+        owo_ctl_lib,
+        r'^pub const MIN_PROTOCOL_VERSION_STR:\s*&str\s*=\s*"([^"]+)";',
+        "MIN_PROTOCOL_VERSION_STR",
+    )
+
     checks = [
+        ("protocol_version vs owo-ctl", manifest.get("protocol_version"), owo_ctl_protocol_version),
+        ("min_protocol_version vs owo-ctl", manifest.get("min_protocol_version"), owo_ctl_min_protocol_version),
         ("service_id", manifest.get("service_id"), "speak"),
         ("display_name vs Info.plist", manifest.get("display_name"), plist_display_name),
         ("binary_path vs Info.plist", manifest.get("binary_path"), f"Contents/MacOS/{plist_exec}"),
@@ -140,7 +154,7 @@ def check_sync(root_dir: Path, manifest: dict) -> list[str]:
         ("config_file", manifest.get("config_file"), "speak.toml"),
         ("config_schema_path", manifest.get("config_schema_path"), "speak.schema.json"),
         ("ui_surface.surface", manifest.get("ui_surface", {}).get("surface"), "speak"),
-        ("default_policy_tier", manifest.get("default_policy_tier"), "off"),
+        ("default_policy_tier", manifest.get("default_policy_tier"), "deny"),
         ("purge_metadata.runtime_dir", manifest.get("purge_metadata", {}).get("runtime_dir"), "speak"),
         ("purge_metadata.bundle_id vs Info.plist", manifest.get("purge_metadata", {}).get("bundle_id"), plist_bundle_id),
         ("purge_metadata.bundle_id vs uninstall.sh", manifest.get("purge_metadata", {}).get("bundle_id"), uninstall_bundle_id),
@@ -374,10 +388,23 @@ def run_self_test(root_dir: Path, schema: dict, manifest: dict) -> list[str]:
         ("path traversal direct_socket", {**manifest, "direct_socket": "~/../control.sock"}),
         ("invalid policy tier", {**manifest, "default_policy_tier": "admin"}),
         ("wrong schema_version", {**manifest, "schema_version": 2}),
+        ("malformed protocol_version short", {**manifest, "protocol_version": "2.0"}),
+        ("malformed protocol_version prerelease", {**manifest, "protocol_version": "2.0.0-alpha"}),
+        ("non-string protocol_version", {**manifest, "protocol_version": 2}),
+        ("malformed min_protocol_version", {**manifest, "min_protocol_version": "02.0.0"}),
     ]
     for label, bad_doc in negative_schema_cases:
         if not validate_schema(schema, schema, bad_doc):
             errors.append(f"self-test failed: schema validator accepted invalid case {label!r}")
+
+    drifted_proto = copy.deepcopy(manifest)
+    drifted_proto["protocol_version"] = "1.0.0"
+    if not check_sync(root_dir, drifted_proto):
+        errors.append("self-test failed: sync checker accepted drifted protocol_version")
+
+    missing_proto = {k: v for k, v in manifest.items() if k != "protocol_version"}
+    if not check_sync(root_dir, missing_proto):
+        errors.append("self-test failed: sync checker accepted missing protocol_version")
 
     drifted_kc = copy.deepcopy(manifest)
     drifted_kc["purge_metadata"]["keychain_service"] = "dev.example.wrong"

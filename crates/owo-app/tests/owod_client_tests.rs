@@ -13,14 +13,17 @@ use owo_app::owod_client::{
     ConfigHashTracker, OwodClientConfig, OwodClientHandle, OwodClientState, SPEAK_SERVICE_ID,
     SPEAK_STATE_KEY, build_metadata_event, build_speak_ability_manifest, build_state_publish,
     is_security_halt_error, readiness_from_live_state, summary_state_from_live_state,
+    validate_negotiated_hello,
 };
 use owo_ctl::{
     BackoffConfig, ConfigChangedParams, CtlError, CtlServerSession, CtlUnixListener, Envelope,
-    ErrorCode, EventEmitParams, HealthReportParams, HelloSnapshot, HubDrainingParams,
-    HubDrainingReason, HubHandoffMode, MAX_FRAME_BYTES, PeerAuthPolicy, ReadinessState,
+    ErrorCode, EventEmitParams, HealthReportParams, HelloResult, HelloSnapshot, HubDrainingParams,
+    HubDrainingReason, HubHandoffMode, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
+    PROTOCOL_VERSION, PeerAuthPolicy, ProtocolCompat, ProtocolVersion, ReadinessState,
     RegisterParams, RegisterResult, ServerConfig, ServiceHealthStatus, StatePublishParams,
     SummaryState, ThemePreset, ThemeSetParams, UpdateDrainParams, UpdateDrainResult,
     UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, darwin_user_temp_dir,
+    read_frame, write_frame,
 };
 use owo_store::{
     ConfigReloadResponse, ControlEvent, ControlLiveState, ControlPipeMessage, LiveSessionMode,
@@ -1054,5 +1057,332 @@ fn state_publish_summary_mapping_and_secret_pii_guard_fail_closed() -> TestResul
     };
     assert!(build_state_publish(&oversized_state).is_err());
 
+    Ok(())
+}
+
+fn sample_hello_result(
+    negotiated: ProtocolVersion,
+    server: ProtocolVersion,
+    server_min: ProtocolVersion,
+) -> HelloResult {
+    HelloResult {
+        protocol: PROTOCOL_NAME.to_owned(),
+        negotiated_protocol_version: negotiated,
+        server_protocol_version: server,
+        server_min_protocol_version: server_min,
+        protocol_compat: Some(ProtocolCompat::Current),
+        daemon_version: "0.3.2".to_owned(),
+        session_id: "ses_0123456789abcdef".to_owned(),
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        ping_interval_ms: 15_000,
+        idle_timeout_ms: 45_000,
+        capabilities: vec!["abilities".to_owned(), "state".to_owned()],
+        snapshot: HelloSnapshot {
+            theme_preset: ThemePreset::OwoBrass,
+            config_rev: 1,
+        },
+    }
+}
+
+#[test]
+fn validate_negotiated_hello_enforces_semver_bounds_fail_closed() -> TestResult {
+    let v2_0_0 = ProtocolVersion::new(2, 0, 0);
+    let v2_1_0 = ProtocolVersion::new(2, 1, 0);
+    let v1_0_0 = ProtocolVersion::new(1, 0, 0);
+    let v3_0_0 = ProtocolVersion::new(3, 0, 0);
+
+    let exact = sample_hello_result(v2_0_0, v2_0_0, v2_0_0);
+    assert_eq!(validate_negotiated_hello(&exact, v2_0_0, v2_0_0)?, v2_0_0);
+
+    let minor_ahead_server = sample_hello_result(v2_0_0, v2_1_0, v2_0_0);
+    assert_eq!(
+        validate_negotiated_hello(&minor_ahead_server, v2_0_0, v2_0_0)?,
+        v2_0_0
+    );
+
+    let major_v1 = sample_hello_result(v1_0_0, v1_0_0, v1_0_0);
+    assert!(matches!(
+        validate_negotiated_hello(&major_v1, v2_0_0, v2_0_0),
+        Err(CtlError::UnsupportedVersion(_))
+    ));
+
+    let major_v3 = sample_hello_result(v3_0_0, v3_0_0, v3_0_0);
+    assert!(matches!(
+        validate_negotiated_hello(&major_v3, v2_0_0, v2_0_0),
+        Err(CtlError::UnsupportedVersion(_))
+    ));
+
+    let below_min = sample_hello_result(v2_0_0, v2_1_0, v2_0_0);
+    assert!(matches!(
+        validate_negotiated_hello(&below_min, v2_1_0, v2_1_0),
+        Err(CtlError::UnsupportedVersion(_))
+    ));
+
+    let above_client = sample_hello_result(v2_1_0, v2_1_0, v2_0_0);
+    assert!(matches!(
+        validate_negotiated_hello(&above_client, v2_0_0, v2_0_0),
+        Err(CtlError::UnsupportedVersion(_))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn owod_client_negotiates_semver_2_0_0_and_minor_version_recording_session_state() -> TestResult {
+    let dir = ShortTempDir::new("semver-ok")?;
+    let sock_path = dir.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(
+        move || -> Result<(ProtocolVersion, ProtocolVersion), String> {
+            let (stream, peer) = listener.accept_verified().map_err(|e| e.to_string())?;
+            let mut session = CtlServerSession::new(stream, peer);
+            let server_cfg = ServerConfig {
+                protocol_version: ProtocolVersion::new(2, 1, 0),
+                min_protocol_version: ProtocolVersion::new(2, 0, 0),
+                capabilities: vec!["abilities".to_owned(), "state".to_owned()],
+                ..ServerConfig::default()
+            };
+            let snapshot = HelloSnapshot {
+                theme_preset: ThemePreset::OwoBrass,
+                config_rev: 1,
+            };
+            let hello = session
+                .accept_hello(&server_cfg, "ses_abcdef0123456789".to_owned(), snapshot)
+                .map_err(|e| e.to_string())?;
+            let env = session.recv_envelope().map_err(|e| e.to_string())?;
+            let reg_id = match env {
+                Envelope::Req { id, method, .. } if method == "register" => id,
+                other => return Err(format!("expected register, got {other:?}")),
+            };
+            let reg_res = RegisterResult {
+                registered: true,
+                service_id: SPEAK_SERVICE_ID.to_owned(),
+                registry_rev: 1,
+            };
+            let reg_map = to_map(&reg_res).map_err(|e| e.to_string())?;
+            session
+                .send_response_ok(reg_id, reg_map)
+                .map_err(|e| e.to_string())?;
+            ready_tx.send(()).map_err(|e| e.to_string())?;
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|e| e.to_string())?;
+            Ok((hello.protocol_version, hello.min_protocol_version))
+        },
+    );
+
+    let cfg = OwodClientConfig {
+        socket_path: Some(sock_path),
+        direct_socket_path: None,
+        service_version: "0.3.2".to_owned(),
+        heartbeat_interval: Duration::from_secs(10),
+        io_timeout: Duration::from_secs(2),
+        backoff: BackoffConfig {
+            initial_ms: 20,
+            max_ms: 50,
+            jitter_pct: 0,
+        },
+        auth_policy: PeerAuthPolicy::default(),
+        rpc_handler: None,
+        command_handler: None,
+        connection_sink: None,
+    };
+    let handle = OwodClientHandle::start(cfg)?;
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("server did not complete handshake: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.state() != OwodClientState::Connected && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(handle.state(), OwodClientState::Connected);
+    assert_eq!(handle.negotiated_protocol_semver(), Some(PROTOCOL_VERSION));
+    assert_eq!(
+        handle.hub_capabilities(),
+        vec!["abilities".to_owned(), "state".to_owned()]
+    );
+
+    done_tx.send(())?;
+    handle.shutdown();
+    let (client_ver, client_min) = server
+        .join()
+        .map_err(|_| "server panicked")?
+        .map_err(|e| format!("server failed: {e}"))?;
+    assert_eq!(client_ver, PROTOCOL_VERSION);
+    assert_eq!(client_min, MIN_PROTOCOL_VERSION);
+    Ok(())
+}
+
+#[test]
+fn owod_client_rejects_malformed_and_incompatible_hello_semver_fail_closed() -> TestResult {
+    let cases: [(&str, serde_json::Value); 6] = [
+        (
+            "major_1",
+            serde_json::json!({
+                "protocol": PROTOCOL_NAME,
+                "negotiated_protocol_version": "1.0.0",
+                "server_protocol_version": "1.0.0",
+                "server_min_protocol_version": "1.0.0",
+                "daemon_version": "0.1.0",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": MAX_FRAME_BYTES,
+                "ping_interval_ms": 15_000,
+                "idle_timeout_ms": 45_000,
+                "capabilities": [],
+                "snapshot": { "theme_preset": "owo-brass", "config_rev": 1 }
+            }),
+        ),
+        (
+            "major_3",
+            serde_json::json!({
+                "protocol": PROTOCOL_NAME,
+                "negotiated_protocol_version": "3.0.0",
+                "server_protocol_version": "3.0.0",
+                "server_min_protocol_version": "3.0.0",
+                "daemon_version": "3.0.0",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": MAX_FRAME_BYTES,
+                "ping_interval_ms": 15_000,
+                "idle_timeout_ms": 45_000,
+                "capabilities": [],
+                "snapshot": { "theme_preset": "owo-brass", "config_rev": 1 }
+            }),
+        ),
+        (
+            "short_2_0",
+            serde_json::json!({
+                "protocol": PROTOCOL_NAME,
+                "negotiated_protocol_version": "2.0",
+                "server_protocol_version": "2.0.0",
+                "server_min_protocol_version": "2.0.0",
+                "daemon_version": "0.3.2",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": MAX_FRAME_BYTES,
+                "ping_interval_ms": 15_000,
+                "idle_timeout_ms": 45_000,
+                "capabilities": [],
+                "snapshot": { "theme_preset": "owo-brass", "config_rev": 1 }
+            }),
+        ),
+        (
+            "prerelease",
+            serde_json::json!({
+                "protocol": PROTOCOL_NAME,
+                "negotiated_protocol_version": "2.0.0-alpha",
+                "server_protocol_version": "2.0.0",
+                "server_min_protocol_version": "2.0.0",
+                "daemon_version": "0.3.2",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": MAX_FRAME_BYTES,
+                "ping_interval_ms": 15_000,
+                "idle_timeout_ms": 45_000,
+                "capabilities": [],
+                "snapshot": { "theme_preset": "owo-brass", "config_rev": 1 }
+            }),
+        ),
+        (
+            "major_999",
+            serde_json::json!({
+                "protocol": PROTOCOL_NAME,
+                "negotiated_protocol_version": "999.0.0",
+                "server_protocol_version": "999.0.0",
+                "server_min_protocol_version": "999.0.0",
+                "daemon_version": "9.9.9",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": MAX_FRAME_BYTES,
+                "ping_interval_ms": 15_000,
+                "idle_timeout_ms": 45_000,
+                "capabilities": [],
+                "snapshot": { "theme_preset": "owo-brass", "config_rev": 1 }
+            }),
+        ),
+        (
+            "missing_field",
+            serde_json::json!({
+                "protocol": PROTOCOL_NAME,
+                "server_protocol_version": "2.0.0",
+                "server_min_protocol_version": "2.0.0",
+                "daemon_version": "0.3.2",
+                "session_id": "ses_0123456789abcdef",
+                "max_frame_bytes": MAX_FRAME_BYTES,
+                "ping_interval_ms": 15_000,
+                "idle_timeout_ms": 45_000,
+                "capabilities": [],
+                "snapshot": { "theme_preset": "owo-brass", "config_rev": 1 }
+            }),
+        ),
+    ];
+
+    let dir = ShortTempDir::new("semver-bad")?;
+    let sock_path = dir.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let (all_seen_tx, all_seen_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(move || -> Result<(), String> {
+        for (label, payload) in cases {
+            let (mut stream, _peer) = listener
+                .accept_verified()
+                .map_err(|e| format!("{label}: accept failed: {e}"))?;
+            let env = read_frame(&mut stream, MAX_FRAME_BYTES)
+                .map_err(|e| format!("{label}: read hello failed: {e}"))?;
+            let id = match env {
+                Envelope::Req { id, method, .. } if method == "hello" => id,
+                other => return Err(format!("{label}: expected hello, got {other:?}")),
+            };
+            let result = payload
+                .as_object()
+                .cloned()
+                .ok_or_else(|| format!("{label}: payload not object"))?;
+            write_frame(
+                &mut stream,
+                &Envelope::ResOk { id, result },
+                MAX_FRAME_BYTES,
+            )
+            .map_err(|e| format!("{label}: write hello res failed: {e}"))?;
+            let follow = read_frame(&mut stream, MAX_FRAME_BYTES);
+            if let Ok(Envelope::Req { method, .. }) = follow {
+                return Err(format!(
+                    "{label}: client unexpectedly sent '{method}' after invalid hello"
+                ));
+            }
+        }
+        all_seen_tx.send(()).map_err(|e| e.to_string())?;
+        Ok(())
+    });
+
+    let cfg = OwodClientConfig {
+        socket_path: Some(sock_path),
+        direct_socket_path: None,
+        service_version: "0.3.2".to_owned(),
+        heartbeat_interval: Duration::from_secs(10),
+        io_timeout: Duration::from_secs(2),
+        backoff: BackoffConfig {
+            initial_ms: 15,
+            max_ms: 30,
+            jitter_pct: 0,
+        },
+        auth_policy: PeerAuthPolicy::default(),
+        rpc_handler: None,
+        command_handler: None,
+        connection_sink: None,
+    };
+    let handle = OwodClientHandle::start(cfg)?;
+    all_seen_rx
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|e| format!("mock hub did not exercise all malformed cases: {e}"))?;
+
+    assert_ne!(handle.state(), OwodClientState::Connected);
+    assert_eq!(handle.negotiated_protocol_semver(), None);
+    assert!(handle.hub_capabilities().is_empty());
+
+    handle.shutdown();
+    server
+        .join()
+        .map_err(|_| "mock hub panicked")?
+        .map_err(|e| format!("mock hub failed: {e}"))?;
     Ok(())
 }

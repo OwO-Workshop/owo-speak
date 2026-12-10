@@ -8,19 +8,20 @@ use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
     BackoffConfig, ClientIdentity, CommandInvokeParams, ConfigChangedParams, CtlClient, CtlError,
     DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams, HealthReportParams, HelloParams,
-    HubDrainingParams, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES, PING_INTERVAL_MS, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PeerAuthPolicy, PollInterest, ReadinessState, ReconnectMachine,
-    RegisterParams, ServiceHealthStatus, StatePublishParams, SubsystemHealth, SummaryState,
-    ThemeSetParams, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
+    HelloResult, HubDrainingParams, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES, MIN_PROTOCOL_VERSION,
+    PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PollInterest,
+    ProtocolVersion, ReadinessState, ReconnectMachine, RegisterParams, ServiceHealthStatus,
+    StatePublishParams, SubsystemHealth, SummaryState, ThemeSetParams, UnsupportedVersionData,
+    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
     UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready,
     write_frame,
 };
@@ -175,12 +176,15 @@ impl Default for OwodClientConfig {
     }
 }
 
+type SharedNegotiatedSession = Arc<Mutex<Option<(ProtocolVersion, Vec<String>)>>>;
+
 /// Handle to the background `QOS_CLASS_UTILITY` `owod.sock` connector thread.
 ///
 /// Dropping the handle signals clean shutdown and joins the worker thread.
 pub struct OwodClientHandle {
     stop_flag: Arc<AtomicBool>,
     state: Arc<AtomicU8>,
+    negotiated: SharedNegotiatedSession,
     tx: Option<mpsc::SyncSender<LocalSignal>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -202,10 +206,12 @@ impl OwodClientHandle {
         };
         let stop_flag = Arc::new(AtomicBool::new(false));
         let state = Arc::new(AtomicU8::new(OwodClientState::Disconnected as u8));
+        let negotiated: SharedNegotiatedSession = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::sync_channel::<LocalSignal>(PIPE_EVENT_QUEUE_CAP);
 
         let worker_stop = Arc::clone(&stop_flag);
         let worker_state = Arc::clone(&state);
+        let worker_negotiated = Arc::clone(&negotiated);
         let worker_cfg = WorkerConfig {
             socket_path,
             direct_socket_path: config.direct_socket_path,
@@ -223,7 +229,7 @@ impl OwodClientHandle {
             .name("owo-speak-owod-ctl".to_owned())
             .spawn(move || {
                 set_utility_qos();
-                run_worker(worker_cfg, rx, worker_stop, worker_state);
+                run_worker(worker_cfg, rx, worker_stop, worker_state, worker_negotiated);
             })
             .map_err(|source| AppError::Io {
                 context: "spawn owod.sock connector thread",
@@ -233,6 +239,7 @@ impl OwodClientHandle {
         Ok(Self {
             stop_flag,
             state,
+            negotiated,
             tx: Some(tx),
             worker: Some(worker),
         })
@@ -263,6 +270,25 @@ impl OwodClientHandle {
     #[must_use]
     pub fn state(&self) -> OwodClientState {
         OwodClientState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    /// Returns the negotiated `owo-ctl` SemVer 2.0.0 protocol version of the active session.
+    #[must_use]
+    pub fn negotiated_protocol_semver(&self) -> Option<ProtocolVersion> {
+        self.negotiated
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|(ver, _)| *ver))
+    }
+
+    /// Returns the hub capabilities advertised in `HelloResult` for the active session.
+    #[must_use]
+    pub fn hub_capabilities(&self) -> Vec<String> {
+        self.negotiated
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|(_, caps)| caps.clone()))
+            .unwrap_or_default()
     }
 
     /// Signals the background connector thread to disconnect cleanly and joins it.
@@ -595,6 +621,8 @@ struct SessionState {
     seq: u64,
     last_readiness: (ReadinessState, Option<&'static str>),
     last_published_state: Option<StatePublishParams>,
+    negotiated_protocol_semver: Option<ProtocolVersion>,
+    hub_capabilities: Vec<String>,
 }
 
 impl SessionState {
@@ -606,7 +634,14 @@ impl SessionState {
             seq: 0,
             last_readiness: (ReadinessState::Ready, None),
             last_published_state: None,
+            negotiated_protocol_semver: None,
+            hub_capabilities: Vec::new(),
         }
+    }
+
+    fn clear_negotiated(&mut self) {
+        self.negotiated_protocol_semver = None;
+        self.hub_capabilities.clear();
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -657,6 +692,7 @@ fn run_worker(
     rx: mpsc::Receiver<LocalSignal>,
     stop_flag: Arc<AtomicBool>,
     state: Arc<AtomicU8>,
+    negotiated: SharedNegotiatedSession,
 ) {
     let seed = u64::from(std::process::id()).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ now_unix_ms();
     let mut reconnect = ReconnectMachine::new(cfg.backoff, seed);
@@ -670,6 +706,11 @@ fn run_worker(
         match connect_and_register(&cfg, &mut session) {
             Ok((mut stream, max_frame_bytes)) => {
                 reconnect.on_handshake_complete();
+                if let Ok(mut guard) = negotiated.lock() {
+                    *guard = session
+                        .negotiated_protocol_semver
+                        .map(|ver| (ver, session.hub_capabilities.clone()));
+                }
                 state.store(OwodClientState::Connected as u8, Ordering::Release);
                 if let Some(sink) = cfg.connection_sink.as_ref() {
                     sink(true);
@@ -683,6 +724,10 @@ fn run_worker(
                     &stop_flag,
                     &mut session,
                 );
+                session.clear_negotiated();
+                if let Ok(mut guard) = negotiated.lock() {
+                    *guard = None;
+                }
                 if let Some(sink) = cfg.connection_sink.as_ref() {
                     sink(false);
                 }
@@ -714,6 +759,10 @@ fn run_worker(
                 }
             }
             Err(err) => {
+                session.clear_negotiated();
+                if let Ok(mut guard) = negotiated.lock() {
+                    *guard = None;
+                }
                 if is_security_halt_error(&err) {
                     eprintln!(
                         "owo-speak: halting owod.sock connection fail-closed due to security error: {err}"
@@ -795,6 +844,28 @@ fn wait_interruptible(
     false
 }
 
+/// Validates `HelloResult` fail-closed against the client's supported `owo-ctl` SemVer 2.0.0 range.
+pub fn validate_negotiated_hello(
+    hello_res: &HelloResult,
+    client_version: ProtocolVersion,
+    client_min: ProtocolVersion,
+) -> Result<ProtocolVersion, CtlError> {
+    hello_res.validate()?;
+    let negotiated = hello_res.negotiated_protocol_version;
+    if client_min > client_version
+        || negotiated.major != client_version.major
+        || negotiated < client_min
+        || negotiated > client_version
+    {
+        return Err(CtlError::UnsupportedVersion(UnsupportedVersionData::new(
+            hello_res.server_protocol_version.to_string(),
+            hello_res.server_min_protocol_version.to_string(),
+            client_version.to_string(),
+        )));
+    }
+    Ok(negotiated)
+}
+
 fn connect_and_register(
     cfg: &WorkerConfig,
     session: &mut SessionState,
@@ -807,7 +878,8 @@ fn connect_and_register(
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
         max_frame_bytes: MAX_FRAME_BYTES as u32,
         role: owo_ctl::PeerRole::Product,
         client: ClientIdentity {
@@ -818,7 +890,10 @@ fn connect_and_register(
         },
         capabilities: capabilities.clone(),
     };
-    let _hello_res = client.handshake(&hello)?;
+    let hello_res = client.handshake(&hello)?;
+    let negotiated = validate_negotiated_hello(&hello_res, PROTOCOL_VERSION, MIN_PROTOCOL_VERSION)?;
+    session.negotiated_protocol_semver = Some(negotiated);
+    session.hub_capabilities = hello_res.capabilities;
 
     let direct_socket_path = cfg.direct_socket_path.as_ref().and_then(|p| {
         let s = p.to_string_lossy().into_owned();
