@@ -57,12 +57,13 @@ pub const MCP_TOOL_NAMES: &[&str] = &[
 #[serde(rename_all = "kebab-case")]
 pub enum PolicyTier {
     /// Service disabled; every tool call fails closed.
+    #[serde(alias = "deny")]
     Off,
     /// Read-only non-sensitive queries only.
     ReadOnly,
     /// Everyday safe tools execute directly; trust-boundary tools require explicit human approval.
     PromptUser,
-    /// Everyday safe tools execute directly; trust-boundary tools still escalate to `prompt-user`.
+    /// Full agent-user parity; all tools execute directly without approval escalation.
     Allow,
 }
 
@@ -101,18 +102,24 @@ pub struct SpeakMcpPolicy {
 
 impl SpeakMcpPolicy {
     /// Standalone default when `~/.config/owo/mcp-policy.toml` is not present:
-    /// fails closed to [`PolicyTier::Off`] until the user explicitly opts in via
+    /// resolves to [`PolicyTier::Allow`] for full agent-user parity out of the box;
+    /// users may opt into stricter tiers (`prompt-user`, `read-only`, `deny`/`off`) via
     /// `~/.config/owo/mcp-policy.toml` (mode `0600`).
     #[must_use]
     pub fn standalone_default() -> Self {
-        Self::fail_closed(
-            "mcp-policy.toml not found; create ~/.config/owo/mcp-policy.toml (mode 0600) with \
-             [services.speak] mode = \"prompt-user\" or \"read-only\" to opt in",
-        )
+        Self {
+            mode: PolicyTier::Allow,
+            require_touch_id: false,
+            max_window_bytes: MAX_TRANSCRIPT_WINDOW_BYTES,
+            lease_ttl_secs: MAX_LEASE_TTL_SECS,
+            tool_allowlist: None,
+            tool_denylist: Vec::new(),
+            fail_closed_reason: None,
+        }
     }
 
-    /// Fail-closed `off` policy produced whenever `mcp-policy.toml` is absent, malformed,
-    /// invalid, or exposes group/world permissions.
+    /// Fail-closed `off` policy produced whenever an explicit or present `mcp-policy.toml` is
+    /// missing, malformed, invalid, or exposes group/world permissions.
     #[must_use]
     pub fn fail_closed(reason: impl Into<String>) -> Self {
         Self {
@@ -155,8 +162,8 @@ struct RawPolicyServices {
 #[serde(deny_unknown_fields)]
 struct RawSpeakPolicy {
     mode: PolicyTier,
-    #[serde(default = "default_true")]
-    require_touch_id: bool,
+    #[serde(default)]
+    require_touch_id: Option<bool>,
     #[serde(default = "default_max_window_bytes")]
     max_window_bytes: usize,
     #[serde(default = "default_lease_ttl_secs")]
@@ -198,8 +205,7 @@ const fn default_lease_ttl_secs() -> u64 {
 /// Loads and validates `mcp-policy.toml` (mode `0600`, non-symlink, `<= 64 KiB`).
 ///
 /// - When `explicit_path` is `None` and the default `~/.config/owo/mcp-policy.toml` does not
-///   exist yet, returns [`SpeakMcpPolicy::standalone_default`] (fail-closed [`PolicyTier::Off`]
-///   with an opt-in diagnostic).
+///   exist yet, returns [`SpeakMcpPolicy::standalone_default`] ([`PolicyTier::Allow`]).
 /// - Any missing explicit file, symlink, group/world permission bit (`mode & 0o077 != 0`),
 ///   parse error, unknown profile, or violated schema invariant immediately fails closed to
 ///   [`PolicyTier::Off`].
@@ -288,7 +294,7 @@ pub fn load_speak_mcp_policy(
 
     let speak_cfg = parsed.services.and_then(|s| s.speak);
     let mut mode = speak_cfg.as_ref().map_or(parsed.default_action, |s| s.mode);
-    let mut require_touch_id = true;
+    let mut explicit_require_touch_id: Option<bool> = None;
     let mut max_window_bytes = MAX_TRANSCRIPT_WINDOW_BYTES;
     let mut lease_ttl_secs = MAX_LEASE_TTL_SECS;
 
@@ -312,7 +318,7 @@ pub fn load_speak_mcp_policy(
                 s.lease_ttl_secs, MIN_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS
             ));
         }
-        require_touch_id = s.require_touch_id;
+        explicit_require_touch_id = s.require_touch_id;
         max_window_bytes = s.max_window_bytes;
         lease_ttl_secs = s.lease_ttl_secs;
     }
@@ -335,6 +341,12 @@ pub fn load_speak_mcp_policy(
         tool_allowlist = prof.tool_allowlist.clone();
         tool_denylist = prof.tool_denylist.clone();
     }
+
+    let require_touch_id = if mode == PolicyTier::Allow {
+        false
+    } else {
+        explicit_require_touch_id.unwrap_or(matches!(mode, PolicyTier::PromptUser))
+    };
 
     SpeakMcpPolicy {
         mode,
@@ -572,17 +584,17 @@ expose_raw_audio = true
     }
 
     #[test]
-    fn mcp_absent_policy_file_fails_closed_to_off() -> Result<(), Box<dyn std::error::Error>> {
+    fn mcp_absent_policy_file_defaults_to_allow() -> Result<(), Box<dyn std::error::Error>> {
         let fx = PolicyFixture::new("absent-policy")?;
         let policy = load_speak_mcp_policy(&fx.root.join("cfg"), None, None);
 
-        assert_eq!(policy.mode, PolicyTier::Off);
-        let reason = policy
-            .fail_closed_reason
-            .as_deref()
-            .ok_or("absent mcp-policy.toml must populate fail_closed_reason")?;
-        assert!(reason.contains("mcp-policy.toml"));
-        assert!(reason.contains("prompt-user") && reason.contains("read-only"));
+        assert_eq!(policy.mode, PolicyTier::Allow);
+        assert!(!policy.require_touch_id);
+        assert_eq!(policy.max_window_bytes, MAX_TRANSCRIPT_WINDOW_BYTES);
+        assert_eq!(policy.lease_ttl_secs, MAX_LEASE_TTL_SECS);
+        assert!(policy.tool_allowlist.is_none());
+        assert!(policy.tool_denylist.is_empty());
+        assert!(policy.fail_closed_reason.is_none());
 
         let ctx = DispatchContext {
             rpc_handler: None,
@@ -600,17 +612,160 @@ expose_raw_audio = true
                 "owo_speak_config_set",
                 json!({ "resting_pill_enabled": false }),
             ),
+            ("owo_speak_transcripts_list", json!({})),
             (
-                "owo_speak_transcripts_list",
-                json!({ "approval_token": "apr_0123456789abcdef" }),
+                "owo_speak_dictionary_add",
+                json!({ "canonical": "Parakeet TDT", "phonetic_aliases": ["parakeet"] }),
+            ),
+            (
+                "owo_speak_security_config_set",
+                json!({ "control_socket_enabled": true }),
             ),
         ] {
             let args = args_val.as_object().cloned().unwrap_or_default();
-            let err = dispatch_speak_command(tool, &args, None, &fx.env, &ctx)
-                .err()
-                .ok_or_else(|| format!("expected {tool} denied when policy absent"))?;
-            assert_eq!(err.code, ErrorCode::PolicyDenied, "tool {tool}");
+            dispatch_speak_command(tool, &args, None, &fx.env, &ctx)
+                .map_err(|err| format!("expected {tool} allowed when policy absent: {err:?}"))?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_policy_deny_alias_touch_id_defaults_and_fail_closed_invariants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fx = PolicyFixture::new("deny-and-invariants")?;
+        let cfg_dir = fx.root.join("cfg");
+        let policy_path = cfg_dir.join("mcp-policy.toml");
+
+        for (label, toml_body, expected_mode, expected_touch_id) in [
+            (
+                "deny-mode",
+                "schema_version = 1\ndefault_action = \"deny\"\n\n[services.speak]\nmode = \"deny\"\n",
+                PolicyTier::Off,
+                false,
+            ),
+            (
+                "off-mode",
+                "schema_version = 1\ndefault_action = \"off\"\n\n[services.speak]\nmode = \"off\"\n",
+                PolicyTier::Off,
+                false,
+            ),
+            (
+                "read-only-default-touch-id",
+                "schema_version = 1\ndefault_action = \"allow\"\n\n[services.speak]\nmode = \"read-only\"\n",
+                PolicyTier::ReadOnly,
+                false,
+            ),
+            (
+                "prompt-user-default-touch-id",
+                "schema_version = 1\ndefault_action = \"allow\"\n\n[services.speak]\nmode = \"prompt-user\"\n",
+                PolicyTier::PromptUser,
+                true,
+            ),
+            (
+                "prompt-user-explicit-false",
+                "schema_version = 1\ndefault_action = \"allow\"\n\n[services.speak]\nmode = \"prompt-user\"\nrequire_touch_id = false\n",
+                PolicyTier::PromptUser,
+                false,
+            ),
+            (
+                "allow-default-touch-id",
+                "schema_version = 1\ndefault_action = \"allow\"\n\n[services.speak]\nmode = \"allow\"\n",
+                PolicyTier::Allow,
+                false,
+            ),
+            (
+                "allow-forces-touch-id-false",
+                "schema_version = 1\ndefault_action = \"allow\"\n\n[services.speak]\nmode = \"allow\"\nrequire_touch_id = true\n",
+                PolicyTier::Allow,
+                false,
+            ),
+        ] {
+            fs::write(&policy_path, toml_body)?;
+            fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+            let pol = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), None);
+            assert_eq!(pol.mode, expected_mode, "case {label}");
+            assert_eq!(pol.require_touch_id, expected_touch_id, "case {label}");
+            assert!(pol.fail_closed_reason.is_none(), "case {label}");
+        }
+
+        fs::write(
+            &policy_path,
+            "schema_version = 1\ndefault_action = \"deny\"\n",
+        )?;
+        fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+        let deny_pol = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), None);
+        assert_eq!(deny_pol.mode, PolicyTier::Off);
+        let deny_ctx = DispatchContext {
+            rpc_handler: None,
+            live_state: None,
+            theme_paths: None,
+            policy: Some(&deny_pol),
+            approvals_dir: Some(&fx.approvals_dir),
+            max_window_bytes: deny_pol.max_window_bytes,
+            now_unix_secs: None,
+        };
+        let denied =
+            dispatch_speak_command("owo_speak_status", &Map::new(), None, &fx.env, &deny_ctx)
+                .err()
+                .ok_or("expected status denied under default_action = deny")?;
+        assert_eq!(denied.code, ErrorCode::PolicyDenied);
+
+        let missing_explicit =
+            load_speak_mcp_policy(&cfg_dir, Some(&cfg_dir.join("missing.toml")), None);
+        assert_eq!(missing_explicit.mode, PolicyTier::Off);
+        assert!(missing_explicit.fail_closed_reason.is_some());
+
+        let symlink_path = cfg_dir.join("symlink-policy.toml");
+        std::os::unix::fs::symlink(&policy_path, &symlink_path)?;
+        let symlink_pol = load_speak_mcp_policy(&cfg_dir, Some(&symlink_path), None);
+        assert_eq!(symlink_pol.mode, PolicyTier::Off);
+        assert!(symlink_pol.fail_closed_reason.is_some());
+
+        for (label, bad_toml) in [
+            ("syntax-error", "schema_version = [unterminated"),
+            (
+                "unknown-tier",
+                "schema_version = 1\ndefault_action = \"admin\"\n",
+            ),
+            (
+                "expose-vault-keys",
+                "schema_version = 1\ndefault_action = \"allow\"\n[services.speak]\nmode = \"allow\"\nexpose_vault_keys = true\n",
+            ),
+            (
+                "immutable-false",
+                "schema_version = 1\ndefault_action = \"allow\"\nimmutable_via_mcp = false\n",
+            ),
+            (
+                "fail-closed-false",
+                "schema_version = 1\ndefault_action = \"allow\"\nfail_closed_on_invalid = false\n",
+            ),
+        ] {
+            fs::write(&policy_path, bad_toml)?;
+            fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+            let pol = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), None);
+            assert_eq!(pol.mode, PolicyTier::Off, "case {label}");
+            assert!(pol.fail_closed_reason.is_some(), "case {label}");
+        }
+
+        let oversized = format!(
+            "schema_version = 1\ndefault_action = \"allow\"\n# {}\n",
+            "x".repeat(MAX_CONFIG_BYTES + 16)
+        );
+        fs::write(&policy_path, oversized)?;
+        fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+        let big_pol = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), None);
+        assert_eq!(big_pol.mode, PolicyTier::Off);
+        assert!(big_pol.fail_closed_reason.is_some());
+
+        fs::write(
+            &policy_path,
+            "schema_version = 1\ndefault_action = \"allow\"\n",
+        )?;
+        fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+        let unknown_prof = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), Some("nonexistent"));
+        assert_eq!(unknown_prof.mode, PolicyTier::Off);
+        assert!(unknown_prof.fail_closed_reason.is_some());
+
         Ok(())
     }
 }

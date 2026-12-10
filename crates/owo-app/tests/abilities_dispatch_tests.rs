@@ -887,3 +887,123 @@ fn disk_approval_verifier_rejects_expiry_binding_mismatch_and_insecure_perms() -
     ));
     Ok(())
 }
+
+#[test]
+fn standalone_control_socket_default_open_allow_opt_in_prompt_user_deny_and_rule036() -> TestResult
+{
+    let fx = TestFixture::new("ctrl-open")?;
+    fx.seed_long_transcript("rec-default-open")?;
+
+    let store = Arc::new(TranscriptStore::open(
+        &fx.env.paths.store_dir,
+        fx.env.key_provider.clone(),
+    )?);
+    let mut cfg = SpeakConfig::default();
+    cfg.meetings.control_socket_enabled = true;
+
+    let cmd_handler: ControlCommandInvokeHandler = {
+        let paths = fx.env.paths.clone();
+        let kp = fx.env.key_provider.clone();
+        let fb_kp = fx.env.feedback_key_provider.clone();
+        let approvals_dir = fx.approvals_dir.clone();
+        Arc::new(move |command, arguments, approval_token, live_state| {
+            let local_env = AppEnv {
+                paths: paths.clone(),
+                key_provider: kp.clone(),
+                feedback_key_provider: fb_kp.clone(),
+                clipboard: MacOsClipboardCopier,
+                fixture_asr: None,
+            };
+            let policy = load_speak_mcp_policy(&paths.config_dir(), None, None);
+            let ctx = DispatchContext {
+                rpc_handler: None,
+                live_state: Some(live_state),
+                theme_paths: None,
+                policy: Some(&policy),
+                approvals_dir: Some(&approvals_dir),
+                max_window_bytes: policy.max_window_bytes,
+                now_unix_secs: None,
+            };
+            dispatch_speak_command(command, arguments, approval_token, &local_env, &ctx).map_err(
+                |err| ControlErrorBody {
+                    code: err.code.as_str().to_owned(),
+                    message: err.message,
+                },
+            )
+        })
+    };
+
+    let server = ControlSocketServer::bind_if_enabled(
+        &cfg,
+        &fx.env.paths.control_socket_path,
+        store,
+        fx.env.paths.vocab_dir.clone(),
+        fx.env.paths.config_dir(),
+    )?
+    .ok_or("control socket should bind")?
+    .with_command_invoke_handler(cmd_handler);
+    let handle = server.spawn()?;
+
+    let sock = handle.socket_path().to_path_buf();
+    let send_json = |val: &Value| -> Result<Value, Box<dyn std::error::Error>> {
+        let mut line = serde_json::to_vec(val)?;
+        line.push(b'\n');
+        let raw = ControlSocketClient::send_raw(&sock, &line)?;
+        Ok(serde_json::from_slice(&raw)?)
+    };
+
+    // 1. With no mcp-policy.toml present, default-open Allow executes privileged commands without approval_token.
+    let list_resp = send_json(&json!({
+        "op": "command.invoke",
+        "command": "owo_speak_transcripts_list",
+        "arguments": {}
+    }))?;
+    assert_eq!(list_resp["ok"], true, "unexpected list_resp: {list_resp}");
+
+    let dict_resp = send_json(&json!({
+        "op": "command.invoke",
+        "command": "owo_speak_dictionary_add",
+        "arguments": { "canonical": "Parakeet TDT", "phonetic_aliases": ["parakeet"] }
+    }))?;
+    assert_eq!(dict_resp["ok"], true, "unexpected dict_resp: {dict_resp}");
+
+    let sec_resp = send_json(&json!({
+        "op": "command.invoke",
+        "command": "owo_speak_security_config_set",
+        "arguments": { "control_socket_enabled": true }
+    }))?;
+    assert_eq!(sec_resp["ok"], true, "unexpected sec_resp: {sec_resp}");
+
+    // 2. RULE-036 secret rejection still fires under default-open allow.
+    let secret_payload = format!("{}{}", "sk-ant-", "api03-1234567890abcdef1234567890abcdef");
+    let secret_resp = send_json(&json!({
+        "op": "command.invoke",
+        "command": "owo_speak_snippets_add",
+        "arguments": { "trigger": "k", "payload": secret_payload }
+    }))?;
+    assert_eq!(secret_resp["ok"], false);
+    assert_eq!(secret_resp["error"]["code"], "SECRET_REJECTED");
+
+    // 3. Opt-in prompt-user requires approval_token for transcripts_list.
+    fx.write_policy("prompt-user")?;
+    let prompt_resp = send_json(&json!({
+        "op": "command.invoke",
+        "command": "owo_speak_transcripts_list",
+        "arguments": {}
+    }))?;
+    assert_eq!(prompt_resp["ok"], false);
+    assert_eq!(prompt_resp["error"]["code"], "APPROVAL_REQUIRED");
+
+    // 4. Opt-in deny blocks all commands with POLICY_DENIED.
+    fx.write_policy("deny")?;
+    let deny_resp = send_json(&json!({
+        "op": "command.invoke",
+        "command": "owo_speak_transcripts_list",
+        "arguments": {}
+    }))?;
+    assert_eq!(deny_resp["ok"], false);
+    assert_eq!(deny_resp["error"]["code"], "POLICY_DENIED");
+
+    handle.shutdown()?;
+    Ok(())
+}

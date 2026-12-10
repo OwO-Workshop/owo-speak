@@ -15,7 +15,7 @@
     "bundle_dir": "Contents/Resources/ui",
     "icon": "owo-speak"
   },
-  "default_policy_tier": "deny",
+  "default_policy_tier": "allow",
   "purge_metadata": {
     "runtime_dir": "speak",
     "bundle_id": "dev.constdecimalserrno.owo-speak",

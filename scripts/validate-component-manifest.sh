@@ -154,7 +154,7 @@ def check_sync(root_dir: Path, manifest: dict) -> list[str]:
         ("config_file", manifest.get("config_file"), "speak.toml"),
         ("config_schema_path", manifest.get("config_schema_path"), "speak.schema.json"),
         ("ui_surface.surface", manifest.get("ui_surface", {}).get("surface"), "speak"),
-        ("default_policy_tier", manifest.get("default_policy_tier"), "deny"),
+        ("default_policy_tier", manifest.get("default_policy_tier"), "allow"),
         ("purge_metadata.runtime_dir", manifest.get("purge_metadata", {}).get("runtime_dir"), "speak"),
         ("purge_metadata.bundle_id vs Info.plist", manifest.get("purge_metadata", {}).get("bundle_id"), plist_bundle_id),
         ("purge_metadata.bundle_id vs uninstall.sh", manifest.get("purge_metadata", {}).get("bundle_id"), uninstall_bundle_id),

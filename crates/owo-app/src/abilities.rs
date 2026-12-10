@@ -1492,7 +1492,7 @@ fn enforce_standalone_policy(
         PolicyTier::ReadOnly | PolicyTier::PromptUser | PolicyTier::Allow => {}
     }
 
-    if spec.requires_approval {
+    if policy.mode == PolicyTier::PromptUser && spec.requires_approval {
         let now_secs = ctx.now_unix_secs.unwrap_or_else(now_unix_secs);
         let default_dir = default_approvals_dir();
         let approvals_dir = ctx.approvals_dir.or(default_dir.as_deref());
