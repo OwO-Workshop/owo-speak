@@ -3,7 +3,7 @@
     "crates/owo-app/src/ui_webview.rs"
   ],
   "max_duplicate_ui_loc": 0,
-  "max_live_app_file_loc": 8806,
+  "max_live_app_file_loc": 1928,
   "max_abilities_file_loc": 4540,
   "max_commands_file_loc": 3415,
   "max_control_socket_file_loc": 3046,
