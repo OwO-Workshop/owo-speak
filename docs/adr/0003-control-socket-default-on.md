@@ -22,7 +22,7 @@ With the menu bar removed (`#98`), `control.sock` becomes the sole headless cont
    - Mandatory `getpeereid(2)` same-UID peer authentication before reading any request byte.
    - Bounded `16 KiB` request frames, `2 s` socket I/O timeouts, `deny_unknown_fields` on every request schema, and zero shell/arbitrary command verbs.
    - `permissions.request` executes in-process inside `OwO Speak.app` (bridged over stdin/stdout pipes from the sibling `owo-speak control-socket serve` helper) so macOS TCC prompts are always raised by Speak itself, never by a web page.
-   - External MCP agent access (`owo_speak_*`) remains independently gated by `~/.config/owo/mcp-policy.toml` (default `off`).
+   - External MCP agent access (`owo_speak_*`) remains independently gated by `~/.config/owo/mcp-policy.toml` (default `allow`; opt-in `prompt-user`/`read-only`/`deny`).
 
 ## Consequences
 
