@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-CEILING=684
+CEILING=683
 FILES=(
   crates/owo-audio/src/meter.rs
   crates/owo-audio/src/pipeline.rs
@@ -40,7 +40,6 @@ FILES=(
   crates/owo-app/src/bin/owo_ui.rs
   crates/owo-app/src/lib.rs
   crates/owo-app/src/mcp.rs
-  crates/owo-app/src/ui_webview.rs
   crates/owo-asr/tests/backend_features_tests.rs
   crates/owo-asr/tests/model_path_tests.rs
   crates/owo-audio/src/auhal.rs

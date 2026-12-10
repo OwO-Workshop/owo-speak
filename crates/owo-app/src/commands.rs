@@ -448,8 +448,7 @@ where
     K: KeyProvider + Clone,
     C: ClipboardCopier,
 {
-    let snapshot = crate::ui_webview::SpeakWebViewSnapshot::collect(env, theme, None, None)?;
-    let html = crate::ui_webview::render_speak_webview_html(&snapshot);
+    let html = crate::ui_export::render_ui_export_html(env, theme)?;
     match out_path {
         None => Ok(html),
         Some(dest_file) => {
