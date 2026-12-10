@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>OwO Speak Camera Extension</string>
+	<key>CFBundleExecutable</key>
+	<string>OwOCameraExtension</string>
+	<key>CFBundleIdentifier</key>
+	<string>dev.constdecimalserrno.owo-speak.camera-extension</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>OwO Speak Camera Extension</string>
+	<key>CFBundlePackageType</key>
+	<string>SYSX</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.3.2</string>
+	<key>CFBundleVersion</key>
+	<string>5</string>
+	<key>CMIOExtension</key>
+	<dict>
+		<key>CMIOExtensionMachServiceName</key>
+		<string>dev.constdecimalserrno.owo-speak.camera-extension</string>
+	</dict>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>NSCameraUsageDescription</key>
+	<string>OwO Speak Camera Extension reads your selected physical camera locally on-device to composite the live transcription disclosure badge. Video never leaves your Mac and zero network access is enabled.</string>
+</dict>
+</plist>

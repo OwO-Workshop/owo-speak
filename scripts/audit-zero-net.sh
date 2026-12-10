@@ -4,9 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_BUNDLE="${1:-$ROOT_DIR/target/bundle/OwO Speak.app}"
 XPC_BUNDLE="$APP_BUNDLE/Contents/XPCServices/dev.constdecimalserrno.owo-speak.core.xpc"
+CAM_EXT_BUNDLE="$APP_BUNDLE/Contents/Library/SystemExtensions/dev.constdecimalserrno.owo-speak.camera-extension.systemextension"
 UI_BIN="$APP_BUNDLE/Contents/MacOS/owo-ui"
 CLI_BIN="$APP_BUNDLE/Contents/MacOS/owo-speak"
 XPC_BIN="$XPC_BUNDLE/Contents/MacOS/owo-core-xpc"
+CAM_EXT_BIN="$CAM_EXT_BUNDLE/Contents/MacOS/OwOCameraExtension"
 
 fail() {
   echo "AUDIT FAILURE: $1" >&2
@@ -25,9 +27,21 @@ fi
 if [ ! -x "$XPC_BIN" ]; then
   fail "owo-core-xpc binary not found at: $XPC_BIN"
 fi
+if [ ! -x "$CAM_EXT_BIN" ]; then
+  fail "OwOCameraExtension binary not found at: $CAM_EXT_BIN"
+fi
+if [ ! -f "$CAM_EXT_BUNDLE/Contents/Info.plist" ]; then
+  fail "owo-camera-extension Info.plist not found at: $CAM_EXT_BUNDLE/Contents/Info.plist"
+fi
+plutil -lint "$CAM_EXT_BUNDLE/Contents/Info.plist" >/dev/null
+APP_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")"
+CAM_EXT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$CAM_EXT_BUNDLE/Contents/Info.plist")"
+if [ "$CAM_EXT_VER" != "$APP_VER" ]; then
+  fail "owo-camera-extension version ($CAM_EXT_VER) does not match OwO Speak.app ($APP_VER)"
+fi
 
 echo "==> [1/6] Verifying single-architecture Apple Silicon (arm64) binaries"
-for bin in "$UI_BIN" "$CLI_BIN" "$XPC_BIN"; do
+for bin in "$UI_BIN" "$CLI_BIN" "$XPC_BIN" "$CAM_EXT_BIN"; do
   archs="$(lipo -archs "$bin")"
   if [ "$archs" != "arm64" ]; then
     fail "Expected single-arch arm64 for $bin, got: $archs"
@@ -75,12 +89,16 @@ audit_entitlements() {
 }
 
 audit_entitlements "$XPC_BUNDLE" "yes" "owo-core.xpc"
+audit_entitlements "$CAM_EXT_BUNDLE" "yes" "owo-camera-extension.systemextension"
+if ! codesign -dv --entitlements :- "$CAM_EXT_BUNDLE" 2>/dev/null | grep -A1 "com.apple.security.device.camera" | grep -q "<true/>"; then
+  fail "owo-camera-extension.systemextension MUST have com.apple.security.device.camera = true"
+fi
 audit_entitlements "$CLI_BIN" "no" "owo-speak"
 audit_entitlements "$APP_BUNDLE" "no" "OwO Speak.app (owo-ui)"
 
 echo "==> [3/6] Verifying otool -L has ZERO dynamic linkage to networking libraries"
 BANNED_LIBS_REGEX='(CFNetwork|Network\.framework|libcurl|libssl|libcrypto|WebKit)'
-for bin in "$UI_BIN" "$CLI_BIN" "$XPC_BIN"; do
+for bin in "$UI_BIN" "$CLI_BIN" "$XPC_BIN" "$CAM_EXT_BIN"; do
   linked="$(otool -L "$bin")"
   if printf '%s\n' "$linked" | grep -E "$BANNED_LIBS_REGEX"; then
     fail "Banned network library linked in $bin"
@@ -89,7 +107,7 @@ done
 
 echo "==> [4/6] Verifying nm -u has ZERO imported network/socket symbols"
 STRICT_SYMS_REGEX='(^|[[:space:]])(_socket$|_connect$|_sendto$|_recvfrom$|_getaddrinfo$|_CFStream|_NSURLSession|_nw_connection)'
-for bin in "$UI_BIN" "$XPC_BIN"; do
+for bin in "$UI_BIN" "$XPC_BIN" "$CAM_EXT_BIN"; do
   if nm -u "$bin" | grep -E "$STRICT_SYMS_REGEX"; then
     fail "Banned network/socket symbol imported in $bin"
   fi
@@ -105,4 +123,4 @@ else
   echo "    (cargo-deny not installed in PATH; skipped local ban check)"
 fi
 
-echo "==> ZERO-NETWORK AUDIT PASSED for owo-ui, owo-speak, and owo-core.xpc"
+echo "==> ZERO-NETWORK AUDIT PASSED for owo-ui, owo-speak, owo-core.xpc, and owo-camera-extension.systemextension"
