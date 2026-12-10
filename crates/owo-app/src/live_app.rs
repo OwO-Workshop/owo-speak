@@ -3657,11 +3657,7 @@ fn run_pipeline_worker_loop(
                     {
                         eprintln!("owo-ui: meeting stop at shutdown failed: {err}");
                     }
-                    if let Some(publisher) = camera_publisher.as_mut()
-                        && let Err(err) = publisher.publish_off(current_unix_ms())
-                    {
-                        eprintln!("owo-ui: camera disclosure off at shutdown failed: {err}");
-                    }
+                    drop(camera_publisher.take());
                     feedback_worker.shutdown();
                     break;
                 }
@@ -8463,41 +8459,27 @@ mod tests {
             upstream_camera_id: Some("cam-live-1".to_owned()),
         };
 
-        sync_camera_disclosure(&mut publisher, &cfg, true, false, 1_000);
-        let p1: owo_macos::CameraDisclosurePayload =
-            serde_json::from_slice(&std::fs::read(&state_path).map_err(|source| AppError::Io {
-                context: "read dictating state",
+        let read_state = || -> AppResult<owo_macos::CameraDisclosureState> {
+            let bytes = std::fs::read(&state_path).map_err(|source| AppError::Io {
+                context: "read camera state",
                 source,
-            })?)
-            .map_err(|err| AppError::Config {
-                context: "parse dictating state",
-                message: err.to_string(),
             })?;
-        assert_eq!(p1.state, owo_macos::CameraDisclosureState::Dictating);
+            let payload: owo_macos::CameraDisclosurePayload = serde_json::from_slice(&bytes)
+                .map_err(|err| AppError::Config {
+                    context: "parse camera state",
+                    message: err.to_string(),
+                })?;
+            Ok(payload.state)
+        };
+
+        sync_camera_disclosure(&mut publisher, &cfg, true, false, 1_000);
+        assert_eq!(read_state()?, owo_macos::CameraDisclosureState::Dictating);
 
         sync_camera_disclosure(&mut publisher, &cfg, true, true, 1_100);
-        let p2: owo_macos::CameraDisclosurePayload =
-            serde_json::from_slice(&std::fs::read(&state_path).map_err(|source| AppError::Io {
-                context: "read recording state",
-                source,
-            })?)
-            .map_err(|err| AppError::Config {
-                context: "parse recording state",
-                message: err.to_string(),
-            })?;
-        assert_eq!(p2.state, owo_macos::CameraDisclosureState::Recording);
+        assert_eq!(read_state()?, owo_macos::CameraDisclosureState::Recording);
 
         drop(publisher);
-        let p3: owo_macos::CameraDisclosurePayload =
-            serde_json::from_slice(&std::fs::read(&state_path).map_err(|source| AppError::Io {
-                context: "read shutdown off state",
-                source,
-            })?)
-            .map_err(|err| AppError::Config {
-                context: "parse shutdown off state",
-                message: err.to_string(),
-            })?;
-        assert_eq!(p3.state, owo_macos::CameraDisclosureState::Off);
+        assert_eq!(read_state()?, owo_macos::CameraDisclosureState::Off);
         assert_eq!(notifier.0.load(std::sync::atomic::Ordering::Relaxed), 3);
 
         std::fs::remove_dir_all(&base).map_err(|source| AppError::Io {

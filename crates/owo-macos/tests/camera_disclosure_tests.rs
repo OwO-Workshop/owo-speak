@@ -246,6 +246,11 @@ fn publisher_refreshes_heartbeat_while_active_and_stops_when_off()
     assert_eq!(payload.updated_unix_ms, heartbeat_ts);
     assert_eq!(payload.upstream_camera_id, None);
 
+    assert!(publisher.sync(&cfg, true, false, heartbeat_ts - 500)?);
+    assert_eq!(notifier.take().len(), 1);
+    let (_, backstep_payload) = read_payload(&state_path)?;
+    assert_eq!(backstep_payload.updated_unix_ms, heartbeat_ts - 500);
+
     assert!(publisher.sync(&cfg, false, false, heartbeat_ts + 200)?);
     assert_eq!(notifier.take().len(), 1);
     assert!(!publisher.sync(&cfg, false, false, heartbeat_ts + 10_000)?);
@@ -310,24 +315,24 @@ fn publisher_drop_writes_off_when_active() -> Result<(), Box<dyn std::error::Err
 
 #[test]
 fn publisher_rejects_symlink_target_and_tmp_paths() -> Result<(), Box<dyn std::error::Error>> {
-    assert!(matches!(
-        CameraDisclosurePublisher::with_notifier(
-            PathBuf::from("/tmp/camera-state.json"),
-            RecordingNotifier::default(),
-        ),
-        Err(OwoError::UnsafePath { .. })
-    ));
-    assert!(matches!(
-        CameraDisclosurePublisher::with_notifier(
-            PathBuf::from("/private/tmp/camera-state.json"),
-            RecordingNotifier::default(),
-        ),
-        Err(OwoError::UnsafePath { .. })
-    ));
-    assert!(matches!(
-        CameraDisclosurePublisher::with_notifier(PathBuf::from("/"), RecordingNotifier::default(),),
-        Err(OwoError::UnsafePath { .. })
-    ));
+    for bad in [
+        "/tmp/camera-state.json",
+        "/private/tmp/camera-state.json",
+        "/var/tmp/camera-state.json",
+        "/private/var/tmp/camera-state.json",
+        "relative/camera-state.json",
+        "/opt/owo/camera-state.json/",
+        "/opt/owo/./camera-state.json",
+        "/",
+    ] {
+        assert!(matches!(
+            CameraDisclosurePublisher::with_notifier(
+                PathBuf::from(bad),
+                RecordingNotifier::default(),
+            ),
+            Err(OwoError::UnsafePath { .. })
+        ));
+    }
 
     let dir = TestDir::new("symlink")?;
     let victim = dir.path().join("victim.txt");
@@ -345,13 +350,23 @@ fn publisher_rejects_symlink_target_and_tmp_paths() -> Result<(), Box<dyn std::e
         return Err("symlink target must be rejected".into());
     };
     assert!(matches!(err, OwoError::SymlinkRejected { .. }));
+    assert!(!publisher.sync(&cfg, true, false, 30_100)?);
+    assert!(matches!(
+        publisher.sync(
+            &cfg,
+            true,
+            false,
+            30_000 + DEFAULT_CAMERA_HEARTBEAT_INTERVAL_MS
+        ),
+        Err(OwoError::SymlinkRejected { .. })
+    ));
     assert_eq!(fs::read(&victim)?, b"untouched");
     Ok(())
 }
 
 #[test]
 fn resolve_camera_state_path_uses_default_or_non_empty_override() {
-    let support = Path::new("/Users/example/Library/Application Support/owo/speak");
+    let support = Path::new("/opt/owo-test/speak");
     assert_eq!(
         resolve_camera_state_path(support, None),
         support.join(CAMERA_STATE_FILENAME)

@@ -5,11 +5,11 @@
 //! `CMIOExtension` wakes immediately without disk polling.
 
 use std::ffi::OsStr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2_core_foundation::{CFNotificationCenter, CFString};
-use owo_core::{CameraConfig, OwoError, OwoResult, StagedPrivateFile};
+use owo_core::{CameraConfig, OwoError, OwoResult, atomic_write_private};
 use serde::{Deserialize, Serialize};
 
 /// Canonical camera disclosure state JSON schema version (`1`).
@@ -129,20 +129,19 @@ impl DarwinNotifier for SystemDarwinNotifier {
 pub struct CameraDisclosurePublisher<N: DarwinNotifier = SystemDarwinNotifier> {
     dir: PathBuf,
     filename: PathBuf,
-    ttl_ms: u64,
-    heartbeat_interval_ms: u64,
-    pid: u32,
     notifier: N,
     last_state: Option<CameraDisclosureState>,
     last_upstream_camera_id: Option<String>,
     last_published_unix_ms: Option<u64>,
+    last_failed_attempt_unix_ms: Option<u64>,
 }
 
 impl CameraDisclosurePublisher<SystemDarwinNotifier> {
     /// Creates a publisher targeting `state_path` with [`SystemDarwinNotifier`].
     ///
-    /// Fails closed with [`OwoError::UnsafePath`] if `state_path` is inside `/tmp` or
-    /// `/private/tmp`, or lacks a valid parent directory and single normal filename.
+    /// Fails closed with [`OwoError::UnsafePath`] if `state_path` is relative, inside `/tmp`,
+    /// `/private/tmp`, `/var/tmp`, or `/private/var/tmp`, contains `.`/`..`, ends with `/`, or
+    /// lacks a valid parent directory and filename.
     pub fn new(state_path: PathBuf) -> OwoResult<Self> {
         Self::with_notifier(state_path, SystemDarwinNotifier)
     }
@@ -155,20 +154,19 @@ impl<N: DarwinNotifier> CameraDisclosurePublisher<N> {
         Ok(Self {
             dir,
             filename,
-            ttl_ms: DEFAULT_CAMERA_STATE_TTL_MS,
-            heartbeat_interval_ms: DEFAULT_CAMERA_HEARTBEAT_INTERVAL_MS,
-            pid: std::process::id(),
             notifier,
             last_state: None,
             last_upstream_camera_id: None,
             last_published_unix_ms: None,
+            last_failed_attempt_unix_ms: None,
         })
     }
 
     /// Synchronizes disclosure state with live config and dictation/meeting flags at `now_unix_ms`.
     ///
     /// Returns `Ok(true)` when a new payload was atomically written and notified, or `Ok(false)`
-    /// when no write was needed (disabled and already idle, or heartbeat not yet due).
+    /// when no write was needed (disabled and idle, heartbeat not yet due, or retry throttled
+    /// after a recent write error).
     pub fn sync(
         &mut self,
         config: &CameraConfig,
@@ -186,12 +184,18 @@ impl<N: DarwinNotifier> CameraDisclosurePublisher<N> {
             return Ok(false);
         }
 
+        if let Some(failed_at) = self.last_failed_attempt_unix_ms
+            && !interval_elapsed(failed_at, now_unix_ms, DEFAULT_CAMERA_HEARTBEAT_INTERVAL_MS)
+        {
+            return Ok(false);
+        }
+
         let state_changed = self.last_state != Some(next_state);
         let upstream_changed = self.last_upstream_camera_id != next_upstream;
         let heartbeat_due = next_state != CameraDisclosureState::Off
-            && self
-                .last_published_unix_ms
-                .is_none_or(|prev| now_unix_ms.saturating_sub(prev) >= self.heartbeat_interval_ms);
+            && self.last_published_unix_ms.is_none_or(|prev| {
+                interval_elapsed(prev, now_unix_ms, DEFAULT_CAMERA_HEARTBEAT_INTERVAL_MS)
+            });
 
         let should_write = if next_state == CameraDisclosureState::Off {
             state_changed || (config.enabled && upstream_changed)
@@ -203,12 +207,19 @@ impl<N: DarwinNotifier> CameraDisclosurePublisher<N> {
             return Ok(false);
         }
 
-        self.write_payload(next_state, next_upstream, now_unix_ms)?;
-        Ok(true)
+        match self.write_payload(next_state, next_upstream, now_unix_ms) {
+            Ok(()) => {
+                self.last_failed_attempt_unix_ms = None;
+                Ok(true)
+            }
+            Err(err) => {
+                self.last_failed_attempt_unix_ms = Some(now_unix_ms);
+                Err(err)
+            }
+        }
     }
 
-    /// Writes fail-closed [`CameraDisclosureState::Off`] if an active state was previously published.
-    pub fn publish_off(&mut self, now_unix_ms: u64) -> OwoResult<bool> {
+    fn publish_off(&mut self, now_unix_ms: u64) -> OwoResult<bool> {
         if !matches!(
             self.last_state,
             Some(CameraDisclosureState::Dictating | CameraDisclosureState::Recording)
@@ -230,16 +241,15 @@ impl<N: DarwinNotifier> CameraDisclosurePublisher<N> {
             schema_version: CAMERA_STATE_SCHEMA_VERSION,
             state,
             updated_unix_ms: now_unix_ms,
-            ttl_ms: self.ttl_ms,
-            pid: self.pid,
+            ttl_ms: DEFAULT_CAMERA_STATE_TTL_MS,
+            pid: std::process::id(),
             upstream_camera_id: upstream_camera_id.clone(),
         };
         let bytes = serde_json::to_vec(&payload).map_err(|err| OwoError::InvalidDomainValue {
             field: "camera_disclosure",
             reason: format!("failed to serialize camera disclosure payload: {err}"),
         })?;
-        let staged = StagedPrivateFile::create(&self.dir)?;
-        let _ = staged.commit(&self.filename, &bytes)?;
+        let _ = atomic_write_private(&self.dir, &self.filename, &bytes)?;
         self.notifier.post(CAMERA_STATE_DARWIN_NOTIFICATION);
         self.last_state = Some(state);
         self.last_upstream_camera_id = upstream_camera_id;
@@ -256,25 +266,44 @@ impl<N: DarwinNotifier> Drop for CameraDisclosurePublisher<N> {
     }
 }
 
-/// Splits `state_path` into its parent directory and single normal filename, rejecting `/tmp`,
-/// `/private/tmp`, traversal components, or missing filenames.
+/// Returns `true` when `now_unix_ms` is at least `interval_ms` past `prev_unix_ms`, or when the
+/// wall clock stepped backwards (`now_unix_ms < prev_unix_ms`) so active heartbeats never stall.
+const fn interval_elapsed(prev_unix_ms: u64, now_unix_ms: u64, interval_ms: u64) -> bool {
+    now_unix_ms < prev_unix_ms || now_unix_ms - prev_unix_ms >= interval_ms
+}
+
+/// Splits `state_path` into its parent directory and single normal filename, requiring an absolute
+/// path outside `/tmp`, `/private/tmp`, `/var/tmp`, and `/private/var/tmp`, with no `.`/`..`
+/// components and no trailing slash.
 fn split_safe_state_path(state_path: &Path) -> OwoResult<(PathBuf, PathBuf)> {
-    if state_path.as_os_str().is_empty() {
+    if state_path.as_os_str().is_empty() || !state_path.is_absolute() {
         return Err(OwoError::UnsafePath {
-            reason: "camera state path must not be empty".to_owned(),
+            reason: "camera state path must be a non-empty absolute path".to_owned(),
         });
     }
-    if state_path.starts_with("/tmp") || state_path.starts_with("/private/tmp") {
+    if state_path.as_os_str().as_encoded_bytes().ends_with(b"/") {
         return Err(OwoError::UnsafePath {
-            reason: "camera state path must not reside in /tmp or /private/tmp".to_owned(),
+            reason: "camera state path must not end with `/`".to_owned(),
+        });
+    }
+    const FORBIDDEN_TMP_PREFIXES: &[&str] =
+        &["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"];
+    if FORBIDDEN_TMP_PREFIXES
+        .iter()
+        .any(|prefix| state_path.starts_with(prefix))
+    {
+        return Err(OwoError::UnsafePath {
+            reason: "camera state path must not reside in a shared temp directory".to_owned(),
         });
     }
     if state_path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
+        .as_os_str()
+        .as_encoded_bytes()
+        .split(|&b| b == b'/')
+        .any(|seg| seg == b"." || seg == b"..")
     {
         return Err(OwoError::UnsafePath {
-            reason: "camera state path must not contain `..`".to_owned(),
+            reason: "camera state path must not contain `.` or `..`".to_owned(),
         });
     }
     let parent = state_path
