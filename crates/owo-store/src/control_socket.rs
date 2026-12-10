@@ -123,7 +123,6 @@ pub use crate::control_socket_rpc::{
     ServiceSettingsPane, ThemeSetResponse, TranscriptCopyResponse, TranscriptFlagResponse,
     UpdateDrainRpcResponse,
 };
-use crate::control_socket_rpc::{validate_lifecycle_close_windows, validate_lifecycle_quit};
 
 /// Callback executing live Service RPC actions inside the OwO Speak desktop runtime.
 pub type ServiceRpcHandler =
@@ -1209,11 +1208,15 @@ fn dispatch_parsed_request<K: KeyProvider>(
             dispatch_service_rpc(ServiceRpcRequest::ThemeSet { preset }, service_rpc_handler)
         }
         ControlRequest::LifecycleCloseWindows { surface, all } => {
-            if let Err(msg) = validate_lifecycle_close_windows(surface.as_deref(), all) {
-                return encode_error_line("invalid_params", msg);
+            let params = owo_ctl::LifecycleCloseWindowsParams { surface, all };
+            if let Err(err) = params.validate() {
+                return encode_error_line("invalid_params", err.to_string());
             }
             dispatch_service_rpc(
-                ServiceRpcRequest::LifecycleCloseWindows { surface, all },
+                ServiceRpcRequest::LifecycleCloseWindows {
+                    surface: params.surface,
+                    all: params.all,
+                },
                 service_rpc_handler,
             )
         }
@@ -1221,13 +1224,17 @@ fn dispatch_parsed_request<K: KeyProvider>(
             reason,
             deadline_ms,
         } => {
-            if let Err(msg) = validate_lifecycle_quit(reason.as_deref(), deadline_ms) {
-                return encode_error_line("invalid_params", msg);
+            let params = owo_ctl::LifecycleQuitParams {
+                reason,
+                deadline_ms,
+            };
+            if let Err(err) = params.validate() {
+                return encode_error_line("invalid_params", err.to_string());
             }
             dispatch_service_rpc(
                 ServiceRpcRequest::LifecycleQuit {
-                    reason,
-                    deadline_ms,
+                    reason: params.reason,
+                    deadline_ms: params.deadline_ms,
                 },
                 service_rpc_handler,
             )

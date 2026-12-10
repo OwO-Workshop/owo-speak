@@ -91,6 +91,11 @@ fn accept_hello_and_register(
     };
     let hello = session.accept_hello(&server_cfg, "ses_0123456789abcdef".to_owned(), snapshot)?;
     assert_eq!(hello.client.service_id.as_deref(), Some(SPEAK_SERVICE_ID));
+    assert!(
+        hello.capabilities.iter().any(|c| c == CAPABILITY_LIFECYCLE),
+        "hello.capabilities must advertise '{CAPABILITY_LIFECYCLE}', got {:?}",
+        hello.capabilities
+    );
 
     let env = session.recv_envelope()?;
     let (reg_id, reg_params) = match env {

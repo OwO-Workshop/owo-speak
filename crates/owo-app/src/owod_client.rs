@@ -755,7 +755,6 @@ fn run_worker(
                         return;
                     }
                     SessionOutcome::Draining => {
-                        stop_flag.store(true, Ordering::Release);
                         state.store(OwodClientState::Draining as u8, Ordering::Release);
                         return;
                     }

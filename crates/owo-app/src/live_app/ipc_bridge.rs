@@ -504,7 +504,7 @@ pub(super) fn handle_service_rpc_request(
                 rpc_ok(ServiceRpcResponse::LifecycleCloseWindows(
                     LifecycleCloseWindowsRpcResponse {
                         closed_count,
-                        hidden: Some(true),
+                        hidden: targets_speak.then_some(true),
                     },
                 )),
                 cmds,
@@ -975,7 +975,7 @@ mod lifecycle_tests {
                 ok: true,
                 data: ServiceRpcResponse::LifecycleCloseWindows(LifecycleCloseWindowsRpcResponse {
                     closed_count: 0,
-                    hidden: Some(true),
+                    hidden: None,
                 }),
             }
         );
