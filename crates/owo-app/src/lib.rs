@@ -33,10 +33,10 @@ pub mod owod_client;
 pub mod settings_launcher;
 /// Pure live transcript feed state (copy-last, delivery and status lines) for `OwO Speak.app`.
 pub mod transcript_feed;
+/// Zero-network offline HTML exporter packaging `bundle/ui/` assets + JSON state snapshot.
+pub mod ui_export;
 /// Thin non-sandboxed, zero-network macOS GUI host (`owo-ui`).
 pub mod ui_host;
-/// Zero-network offline single-file HTML WebView exporter (`owo-speak ui-export`).
-pub mod ui_webview;
 /// Bounded RIFF/WAVE reader & writer for headless audio dictation and meeting fixtures.
 pub mod wav;
 
@@ -82,13 +82,10 @@ pub use transcript_feed::{
     MAX_FEED_ENTRIES, TranscriptEntry, TranscriptFeedModel, ready_delivery_line,
     trigger_display_label,
 };
+pub use ui_export::render_ui_export_html;
 pub use ui_host::{
     UiHostConfig, UiHostController, UiSmokeReport, parse_trigger_key, resolve_trigger_from_env,
     resolve_trigger_with_override,
-};
-pub use ui_webview::{
-    EMBEDDED_OWO_UI_CSS, EMBEDDED_OWO_UI_JS, EMBEDDED_THEMES_CSS, EMBEDDED_TOKENS_CSS,
-    SpeakWebViewSnapshot, render_speak_webview_html,
 };
 pub use wav::{DecodedWav, MAX_WAV_BYTES, decode_wav_bytes, encode_wav_pcm16, read_wav_mono_f32};
 

@@ -1238,11 +1238,10 @@ fn parity_live_runtime_headless_dictation_meetings_snapshot_and_copy() -> TestRe
     assert_eq!(mtg_res["record_id"], "mtg-param-1");
     assert_eq!(mtg_res["title"], "Design Sync");
 
-    // G13: ui_webview uses speak.* commands instead of stale /api/* routes
-    let snapshot = owo_app::ui_webview::SpeakWebViewSnapshot::collect(&fx.env, None, None, None)?;
-    let html = owo_app::ui_webview::render_speak_webview_html(&snapshot);
-    assert!(html.contains("speak.feedback_purge"));
-    assert!(html.contains("speak.transcripts_get"));
+    // G13: ui-export packages canonical bundle/ui assets with zero stale /api/* routes
+    let html = owo_app::render_ui_export_html(&fx.env, None)?;
+    assert!(html.contains("owo-speak-state"));
+    assert!(html.contains("Content-Security-Policy"));
     assert!(!html.contains("/api/feedback/purge"));
     assert!(!html.contains("/api/transcripts/get"));
 

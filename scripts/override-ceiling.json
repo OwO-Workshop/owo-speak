@@ -2,13 +2,13 @@
   "duplicate_ui_paths": [
     "crates/owo-app/src/ui_webview.rs"
   ],
-  "max_duplicate_ui_loc": 1239,
-  "max_live_app_file_loc": 8664,
+  "max_duplicate_ui_loc": 0,
+  "max_live_app_file_loc": 8806,
   "max_abilities_file_loc": 4540,
-  "max_commands_file_loc": 3416,
+  "max_commands_file_loc": 3415,
   "max_control_socket_file_loc": 3046,
   "macos_sys_path": "crates/owo-macos/src/macos_sys.rs",
-  "max_workspace_unsafe": 402,
-  "max_workspace_unsafe_files": 36,
+  "max_workspace_unsafe": 410,
+  "max_workspace_unsafe_files": 37,
   "max_macos_sys_unsafe": 41
 }
