@@ -826,7 +826,7 @@ fn build_inline_js() -> String {
           window.OwOUI.toast('Offline snapshot: connect via owo-ui://speak or owo mcp --service speak to execute.', 'info', 3200);
           return;
         }
-        window.OwOUI.call('/api/feedback/purge', { approved: true }).then(function () {
+        window.OwOUI.call('speak.feedback_purge', {}).then(function () {
           window.OwOUI.toast('Feedback vault crypto-shredded.', 'success', 2600);
         }).catch(function (err) {
           window.OwOUI.toast(String(err), 'error', 3600);
@@ -855,7 +855,7 @@ fn build_inline_js() -> String {
           window.OwOUI.toast('Offline snapshot: open via owo-ui://speak or owo speak transcripts_get.', 'info', 3200);
           return;
         }
-        window.OwOUI.call('/api/transcripts/get', { id: id }).then(function () {
+        window.OwOUI.call('speak.transcripts_get', { id: id }).then(function () {
           window.OwOUI.toast('Transcript window loaded.', 'success', 2200);
         }).catch(function (err) {
           window.OwOUI.toast(String(err), 'error', 3600);

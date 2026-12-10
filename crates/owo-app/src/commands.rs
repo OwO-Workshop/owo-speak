@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_asr::{
@@ -49,12 +49,13 @@ use owo_meeting::{
 };
 use owo_store::{
     ControlCommandInvokeHandler, ControlErrorBody, ControlPipeRpcRequest, ControlResponse,
-    ControlSocketHandle, ControlSocketServer, FeedbackStore, MAX_CONTROL_REQUEST_BYTES,
-    RpcResponseSink, ServiceRpcHandler, ServiceRpcRequest, ServiceRpcResponse, StoredTranscript,
-    TranscriptStore, default_app_support_dir, default_config_dir, default_control_socket_path,
-    default_transcript_store_dir, default_vault_dir, load_dictionary, load_snippets,
-    render_transcript_markdown, save_dictionary_encrypted, save_snippets_encrypted,
-    validate_non_tmp_dir, validate_transcript_id,
+    ControlSocketHandle, ControlSocketServer, FeedbackStore, LiveSnapshotProvider,
+    MAX_CONTROL_REQUEST_BYTES, RpcResponseSink, ServiceRpcHandler, ServiceRpcRequest,
+    ServiceRpcResponse, StoredTranscript, TranscriptStore, default_app_support_dir,
+    default_config_dir, default_control_socket_path, default_transcript_store_dir,
+    default_vault_dir, load_dictionary, load_snippets, render_transcript_markdown,
+    save_dictionary_encrypted, save_snippets_encrypted, validate_non_tmp_dir,
+    validate_transcript_id,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -75,6 +76,12 @@ use crate::wav::read_wav_mono_f32;
 pub trait ClipboardCopier {
     /// Copies `text` to the clipboard using transient/concealed markers.
     fn copy_text(&self, text: &str) -> AppResult<()>;
+}
+
+impl<C: ClipboardCopier + ?Sized> ClipboardCopier for &C {
+    fn copy_text(&self, text: &str) -> AppResult<()> {
+        (**self).copy_text(text)
+    }
 }
 
 /// Production macOS clipboard copier backed by `owo_macos::RealPasteboardBackend`.
@@ -656,11 +663,13 @@ where
     };
 
     let owod_rpc = rpc_handler.clone();
+    let live_snapshot_cell: Arc<OnceLock<LiveSnapshotProvider>> = Arc::new(OnceLock::new());
     let dispatch_with_env = {
         let paths = env.paths.clone();
         let kp = env.key_provider.clone();
         let fb_kp = env.feedback_key_provider.clone();
         let rpc = rpc_handler.clone();
+        let live_snapshot_cell = Arc::clone(&live_snapshot_cell);
         Arc::new(
             move |command: &str,
                   arguments: &serde_json::Map<String, serde_json::Value>,
@@ -684,6 +693,7 @@ where
                 let ctx = DispatchContext {
                     rpc_handler: rpc.as_ref(),
                     live_state: Some(live_state),
+                    live_snapshot: live_snapshot_cell.get(),
                     theme_paths: theme_paths.as_ref(),
                     policy: local_policy.as_ref(),
                     approvals_dir: approvals_dir.as_deref(),
@@ -732,6 +742,12 @@ where
                 .to_owned(),
         );
     };
+    if live_snapshot_cell
+        .set(handle.live_snapshot_provider())
+        .is_err()
+    {
+        eprintln!("owo-speak: live_snapshot_cell already initialized");
+    }
     let owod_connection_sink = bridge.as_ref().map(|b| {
         let notify_bridge = Arc::clone(b);
         let sink: crate::owod_client::OwodConnectionSink =

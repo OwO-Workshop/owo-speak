@@ -18,24 +18,32 @@ pub const MIN_LEASE_TTL_SECS: u64 = 60;
 /// Maximum allowed RAM-only transcript lease TTL in seconds (`10 minutes`).
 pub const MAX_LEASE_TTL_SECS: u64 = 600;
 
-/// All 30 canonical `owo_speak_*` MCP wire tool names (1:1 parity with [`crate::abilities::SPEAK_COMMAND_NAMES`]).
+/// All canonical `owo_speak_*` MCP wire tool names (1:1 parity with [`crate::abilities::SPEAK_COMMAND_NAMES`]).
 pub const MCP_TOOL_NAMES: &[&str] = &[
     "owo_speak_start_dictation",
     "owo_speak_stop_dictation",
+    "owo_speak_cancel_dictation",
     "owo_speak_meeting_start",
     "owo_speak_meeting_stop",
     "owo_speak_meeting_dismiss_prompt",
     "owo_speak_transcript_copy_last",
+    "owo_speak_transcripts_copy",
     "owo_speak_transcript_flag_last",
     "owo_speak_permissions_status",
     "owo_speak_permissions_request",
     "owo_speak_permissions_open_settings",
     "owo_speak_theme_set",
+    "owo_speak_live_snapshot",
+    "owo_speak_get_latest_dictation",
     "owo_speak_status",
     "owo_speak_health",
     "owo_speak_version",
     "owo_speak_doctor",
     "owo_speak_models_status",
+    "owo_speak_models_list",
+    "owo_speak_models_verify",
+    "owo_speak_models_download",
+    "owo_speak_models_import",
     "owo_speak_config_get",
     "owo_speak_config_set",
     "owo_speak_security_config_set",
@@ -46,10 +54,23 @@ pub const MCP_TOOL_NAMES: &[&str] = &[
     "owo_speak_snippets_add",
     "owo_speak_snippets_remove",
     "owo_speak_feedback_summary",
+    "owo_speak_feedback_list",
+    "owo_speak_feedback_show",
+    "owo_speak_feedback_flag",
+    "owo_speak_feedback_label",
+    "owo_speak_feedback_review",
+    "owo_speak_feedback_clusters",
+    "owo_speak_feedback_export",
+    "owo_speak_feedback_promote",
+    "owo_speak_feedback_prune",
     "owo_speak_feedback_purge",
+    "owo_speak_dict_suggestions_list",
+    "owo_speak_dict_suggestions_approve",
+    "owo_speak_dict_suggestions_reject",
     "owo_speak_transcripts_list",
     "owo_speak_transcripts_get",
     "owo_speak_transcripts_export",
+    "owo_speak_eval",
 ];
 
 /// Fail-closed capability tier matching `.owo-spec/schemas/v1/mcp-policy.schema.json`.
@@ -547,6 +568,7 @@ tool_denylist = ["owo_speak_doctor"]
         let ctx = DispatchContext {
             rpc_handler: None,
             live_state: None,
+            live_snapshot: None,
             theme_paths: None,
             policy: Some(&pol),
             approvals_dir: Some(&fx.approvals_dir),
@@ -613,6 +635,7 @@ expose_raw_audio = true
         let ctx = DispatchContext {
             rpc_handler: None,
             live_state: None,
+            live_snapshot: None,
             theme_paths: None,
             policy: Some(&policy),
             approvals_dir: Some(&fx.approvals_dir),
@@ -724,6 +747,7 @@ expose_raw_audio = true
         let deny_ctx = DispatchContext {
             rpc_handler: None,
             live_state: None,
+            live_snapshot: None,
             theme_paths: None,
             policy: Some(&deny_pol),
             approvals_dir: Some(&fx.approvals_dir),

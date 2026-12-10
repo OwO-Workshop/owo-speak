@@ -180,13 +180,17 @@ fn mock_live_rpc(recorded: Arc<Mutex<Vec<ServiceRpcRequest>>>) -> ServiceRpcHand
             g.push(req.clone());
         }
         let resp = match req {
-            ServiceRpcRequest::DictationStart => {
+            ServiceRpcRequest::DictationStart { command_mode } => {
                 ServiceRpcResponse::Dictation(DictationActionResponse {
                     active: true,
-                    state: "listening".to_owned(),
+                    state: if command_mode {
+                        "command_mode".to_owned()
+                    } else {
+                        "listening".to_owned()
+                    },
                 })
             }
-            ServiceRpcRequest::DictationStop => {
+            ServiceRpcRequest::DictationStop | ServiceRpcRequest::DictationCancel => {
                 ServiceRpcResponse::Dictation(DictationActionResponse {
                     active: false,
                     state: "idle".to_owned(),
@@ -338,8 +342,20 @@ fn ability_manifest_validates_against_owo_ctl_schemas_and_matches_mcp_catalog() 
             "missing event {required_topic}"
         );
     }
-    assert_eq!(manifest.surfaces.len(), 1);
+    assert_eq!(manifest.surfaces.len(), 2);
     assert_eq!(manifest.surfaces[0].surface, "speak");
+    assert_eq!(manifest.surfaces[0].path, None);
+    assert_eq!(manifest.surfaces[1].surface, "speak");
+    assert_eq!(manifest.surfaces[1].path.as_deref(), Some("meeting"));
+
+    for ((cmd, manifest_spec), wire) in SPEAK_COMMAND_NAMES
+        .iter()
+        .zip(manifest.commands.iter())
+        .zip(MCP_TOOL_NAMES.iter())
+    {
+        assert_eq!(manifest_spec.name.as_str(), *cmd);
+        assert_eq!(mcp_wire_name(cmd).as_deref(), Some(*wire));
+    }
 
     Ok(())
 }
@@ -596,7 +612,9 @@ fn owod_command_invoke_dispatches_live_rpc_and_local_store_actions_and_blocks_se
     server_res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
     let rpcs = recorded_rpcs.lock().map_err(|_| "mutex poisoned")?;
-    assert!(rpcs.contains(&ServiceRpcRequest::DictationStart));
+    assert!(rpcs.contains(&ServiceRpcRequest::DictationStart {
+        command_mode: false,
+    }));
     assert!(rpcs.contains(&ServiceRpcRequest::PermissionsRequest {
         permission: ServicePermissionKind::Microphone,
     }));
@@ -630,6 +648,7 @@ fn spawn_standalone_control_socket(
             let ctx = DispatchContext {
                 rpc_handler: None,
                 live_state: Some(live_state),
+                live_snapshot: None,
                 theme_paths: None,
                 policy: Some(&policy),
                 approvals_dir: Some(&approvals_dir),
@@ -961,5 +980,647 @@ fn standalone_control_socket_default_open_allow_opt_in_prompt_user_deny_and_rule
     assert_eq!(deny_resp["error"]["code"], "POLICY_DENIED");
 
     handle.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn parity_config_get_and_set_round_trip_includes_runtime_camera_and_meeting_detection() -> TestResult
+{
+    let fx = TestFixture::new("parity-cfg")?;
+    let ctx = DispatchContext::for_owod(None, None, MAX_TRANSCRIPT_WINDOW_BYTES);
+    let custom_store_dir = fx.root.join("custom-store");
+    fs::create_dir_all(&custom_store_dir)?;
+    fs::set_permissions(&custom_store_dir, Permissions::from_mode(PRIVATE_DIR_MODE))?;
+    let adapter_path = fx.root.join("adapter.safetensors");
+    fs::write(&adapter_path, b"dummy")?;
+
+    let set_args = json!({
+        "camera_enabled": true,
+        "upstream_camera_id": "cam-studio-1",
+        "meetings_enabled": false,
+        "capture_others_via_process_tap": false,
+        "meeting_detection_mode": "prompt",
+        "meeting_detection_auto_stop": false,
+        "meeting_detection_start_debounce_secs": 10,
+        "meeting_detection_stop_grace_secs": 45,
+        "meeting_detection_prompt_timeout_secs": 60,
+        "meeting_detection_dismiss_cooldown_secs": 300,
+        "meeting_detection_extra_bundle_ids": ["us.zoom.xos"],
+        "meeting_detection_excluded_bundle_ids": ["com.apple.FaceTime"],
+        "dictation_enabled": false,
+        "agent_multiline_shift_return": true,
+        "command_enabled": false,
+        "hotkeys_mode": "register_event_hot_key",
+        "lora_adapter_path": adapter_path.display().to_string(),
+        "model_cache_dir": fx.env.paths.models_dir.display().to_string(),
+        "per_app_style_overrides": { "com.tinyspeck.slackmacgap": "very_casual" },
+        "feedback_dict_learning": "auto",
+        "feedback_dict_promote_threshold": 4,
+        "feedback_watch_post_paste_edits": false,
+        "feedback_edit_sample_delays_secs": [3, 12],
+        "feedback_retention_days": 30,
+        "feedback_max_traces": 250,
+        "feedback_max_disk_mb": 50,
+        "feedback_excluded_bundles": ["com.1password.1password"]
+    });
+    let set_map = set_args.as_object().cloned().ok_or("expected object")?;
+    let set_out = dispatch_speak_command("speak.config_set", &set_map, None, &fx.env, &ctx)
+        .map_err(|e| format!("config_set failed: {e:?}"))?;
+    assert_eq!(set_out["status"], "updated");
+
+    let sec_args = json!({
+        "transcript_store_dir": custom_store_dir.display().to_string(),
+        "feedback_enabled": true
+    });
+    let sec_map = sec_args.as_object().cloned().ok_or("expected object")?;
+    let sec_out =
+        dispatch_speak_command("speak.security_config_set", &sec_map, None, &fx.env, &ctx)
+            .map_err(|e| format!("security_config_set failed: {e:?}"))?;
+    assert_eq!(sec_out["status"], "updated");
+
+    let got = dispatch_speak_command("speak.config_get", &Map::new(), None, &fx.env, &ctx)
+        .map_err(|e| format!("config_get failed: {e:?}"))?;
+    assert_eq!(got["camera"]["enabled"], true);
+    assert_eq!(got["camera"]["upstream_camera_id"], "cam-studio-1");
+    assert_eq!(got["meetings"]["enabled"], false);
+    assert_eq!(got["meetings"]["capture_others_via_process_tap"], false);
+    assert_eq!(got["runtime"]["meeting_detection"]["mode"], "prompt");
+    assert_eq!(got["runtime"]["meeting_detection"]["auto_stop"], false);
+    assert_eq!(
+        got["runtime"]["meeting_detection"]["start_debounce_secs"],
+        10
+    );
+    assert_eq!(got["runtime"]["meeting_detection"]["stop_grace_secs"], 45);
+    assert_eq!(
+        got["runtime"]["meeting_detection"]["prompt_timeout_secs"],
+        60
+    );
+    assert_eq!(
+        got["runtime"]["meeting_detection"]["dismiss_cooldown_secs"],
+        300
+    );
+    assert_eq!(
+        got["runtime"]["meeting_detection"]["extra_bundle_ids"],
+        json!(["us.zoom.xos"])
+    );
+    assert_eq!(
+        got["runtime"]["meeting_detection"]["excluded_bundle_ids"],
+        json!(["com.apple.FaceTime"])
+    );
+    assert_eq!(got["runtime"]["dictation"]["enabled"], false);
+    assert_eq!(
+        got["runtime"]["dictation"]["agent_multiline_shift_return"],
+        true
+    );
+    assert_eq!(got["runtime"]["command"]["enabled"], false);
+    assert_eq!(got["runtime"]["hotkeys"]["mode"], "register_event_hot_key");
+    assert_eq!(
+        got["runtime"]["style"]["per_app_overrides"]["com.tinyspeck.slackmacgap"],
+        "very_casual"
+    );
+    assert_eq!(got["runtime"]["feedback"]["enabled"], true);
+    assert_eq!(got["runtime"]["feedback"]["dict_learning"], "auto");
+    assert_eq!(got["runtime"]["feedback"]["dict_promote_threshold"], 4);
+    assert_eq!(got["runtime"]["feedback"]["watch_post_paste_edits"], false);
+    assert_eq!(
+        got["runtime"]["feedback"]["edit_sample_delays_secs"],
+        json!([3, 12])
+    );
+    assert_eq!(got["runtime"]["feedback"]["retention_days"], 30);
+    assert_eq!(got["runtime"]["feedback"]["max_traces"], 250);
+    assert_eq!(got["runtime"]["feedback"]["max_disk_mb"], 50);
+    assert_eq!(
+        got["runtime"]["feedback"]["excluded_bundles"],
+        json!(["com.1password.1password"])
+    );
+    assert!(got["runtime"]["lora_adapter_path"].is_string());
+    assert!(got["runtime"]["transcript_store_dir"].is_string());
+
+    // Confirm speak.toml on disk still parses strictly as SpeakConfig without unknown-field errors.
+    let raw_toml = fs::read(&fx.env.paths.config_path)?;
+    let parsed_disk = SpeakConfig::from_toml_bytes(&raw_toml)?;
+    assert!(parsed_disk.camera.enabled);
+    Ok(())
+}
+
+#[test]
+fn parity_live_runtime_headless_dictation_meetings_snapshot_and_copy() -> TestResult {
+    let fx = TestFixture::new("parity-live")?;
+    fx.seed_long_transcript("rec-copy-1")?;
+
+    let recorded = Arc::new(Mutex::new(Vec::<ServiceRpcRequest>::new()));
+    let rpc = mock_live_rpc(Arc::clone(&recorded));
+    let snapshot_provider: owo_store::LiveSnapshotProvider = Arc::new(|after_seq| {
+        let mut buf = owo_store::LiveTranscriptBuffer::default();
+        buf.set_session(
+            owo_store::LiveSessionMode::Meeting,
+            Some("mtg-live".to_owned()),
+            true,
+        );
+        buf.push(100, SpeakerLabel::Me, "first turn", true);
+        buf.push(200, SpeakerLabel::Others, "second turn", true);
+        Ok(buf.snapshot(after_seq))
+    });
+
+    let ctx = DispatchContext {
+        rpc_handler: Some(&rpc),
+        live_state: None,
+        live_snapshot: Some(&snapshot_provider),
+        theme_paths: None,
+        policy: None,
+        approvals_dir: None,
+        max_window_bytes: 1024,
+        now_unix_secs: None,
+    };
+
+    // G2: Command Mode start
+    let cmd_mode_args = json!({ "command_mode": true })
+        .as_object()
+        .cloned()
+        .ok_or("expected object")?;
+    let start_res =
+        dispatch_speak_command("speak.start_dictation", &cmd_mode_args, None, &fx.env, &ctx)
+            .map_err(|e| format!("start_dictation(command_mode) failed: {e:?}"))?;
+    assert_eq!(start_res["state"], "command_mode");
+
+    // G1: Cancel dictation
+    let cancel_res =
+        dispatch_speak_command("speak.cancel_dictation", &Map::new(), None, &fx.env, &ctx)
+            .map_err(|e| format!("cancel_dictation failed: {e:?}"))?;
+    assert_eq!(cancel_res["active"], false);
+    assert_eq!(cancel_res["state"], "idle");
+
+    let rpcs = recorded.lock().map_err(|_| "mutex poisoned")?;
+    assert!(rpcs.contains(&ServiceRpcRequest::DictationStart { command_mode: true }));
+    assert!(rpcs.contains(&ServiceRpcRequest::DictationCancel));
+    drop(rpcs);
+
+    // G3: Headless fixture dictation
+    let fixture_args = json!({
+        "fixture": "um hello world",
+        "id": "dict-headless-1",
+        "no_save": false
+    })
+    .as_object()
+    .cloned()
+    .ok_or("expected object")?;
+    let headless_res =
+        dispatch_speak_command("speak.start_dictation", &fixture_args, None, &fx.env, &ctx)
+            .map_err(|e| format!("headless start_dictation failed: {e:?}"))?;
+    assert_eq!(headless_res["headless"], true);
+    assert_eq!(headless_res["saved"], true);
+
+    // G5: live_snapshot & get_latest_dictation
+    let snap_all = dispatch_speak_command(
+        "speak.live_snapshot",
+        json!({ "after_seq": 0 }).as_object().ok_or("obj")?,
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("live_snapshot(0) failed: {e:?}"))?;
+    assert_eq!(snap_all["entries"].as_array().map(Vec::len), Some(2));
+    let snap_after = dispatch_speak_command(
+        "speak.live_snapshot",
+        json!({ "after_seq": 1 }).as_object().ok_or("obj")?,
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("live_snapshot(1) failed: {e:?}"))?;
+    assert_eq!(snap_after["entries"].as_array().map(Vec::len), Some(1));
+
+    let latest = dispatch_speak_command(
+        "speak.get_latest_dictation",
+        &Map::new(),
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("get_latest_dictation failed: {e:?}"))?;
+    assert_eq!(latest["found"], true);
+    assert_eq!(latest["max_window_bytes"], 1024);
+
+    // G6: transcripts_copy & transcript_copy_last with explicit id
+    let copy_args = json!({ "id": "rec-copy-1" })
+        .as_object()
+        .cloned()
+        .ok_or("expected object")?;
+    let copy1 = dispatch_speak_command("speak.transcripts_copy", &copy_args, None, &fx.env, &ctx)
+        .map_err(|e| format!("transcripts_copy failed: {e:?}"))?;
+    assert_eq!(copy1["copied"], true);
+    assert_eq!(copy1["record_id"], "rec-copy-1");
+    let copy2 = dispatch_speak_command(
+        "speak.transcript_copy_last",
+        &copy_args,
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("transcript_copy_last(id) failed: {e:?}"))?;
+    assert_eq!(copy2["copied"], true);
+    assert_eq!(copy2["record_id"], "rec-copy-1");
+
+    // G4: Parameterized meeting_start (headless marker when no live RPC)
+    let no_rpc_ctx = DispatchContext::for_owod(None, None, MAX_TRANSCRIPT_WINDOW_BYTES);
+    let mtg_args = json!({
+        "per_app": ["us.zoom.xos"],
+        "title": "Design Sync",
+        "id": "mtg-param-1"
+    })
+    .as_object()
+    .cloned()
+    .ok_or("expected object")?;
+    let mtg_res =
+        dispatch_speak_command("speak.meeting_start", &mtg_args, None, &fx.env, &no_rpc_ctx)
+            .map_err(|e| format!("meeting_start failed: {e:?}"))?;
+    assert_eq!(mtg_res["active"], true);
+    assert_eq!(mtg_res["record_id"], "mtg-param-1");
+    assert_eq!(mtg_res["title"], "Design Sync");
+
+    // G13: ui_webview uses speak.* commands instead of stale /api/* routes
+    let snapshot = owo_app::ui_webview::SpeakWebViewSnapshot::collect(&fx.env, None, None, None)?;
+    let html = owo_app::ui_webview::render_speak_webview_html(&snapshot);
+    assert!(html.contains("speak.feedback_purge"));
+    assert!(html.contains("speak.transcripts_get"));
+    assert!(!html.contains("/api/feedback/purge"));
+    assert!(!html.contains("/api/transcripts/get"));
+
+    Ok(())
+}
+
+#[test]
+fn parity_feedback_vault_dict_suggestions_eval_and_models_dispatch() -> TestResult {
+    let fx = TestFixture::new("parity-fb")?;
+    let ctx = DispatchContext::for_owod(None, None, MAX_TRANSCRIPT_WINDOW_BYTES);
+
+    // Seed a feedback trace and a dictionary suggestion candidate.
+    let fb_store = owo_store::FeedbackStore::open(
+        fx.env.paths.feedback_dir(),
+        fx.env.feedback_key_provider.clone(),
+    )?;
+    let trace = owo_store::FeedbackTrace {
+        payload_version: owo_store::FEEDBACK_SCHEMA_VERSION,
+        trace_id: "fb-trace-1".to_owned(),
+        created_at_unix_ms: 1_700_000_000_000,
+        app_bundle_id: "com.apple.Notes".to_owned(),
+        app_name: "Notes".to_owned(),
+        raw_asr: "um deploy parakeets".to_owned(),
+        progressive_clauses: Vec::new(),
+        cleanup_input: Some("um deploy parakeets".to_owned()),
+        cleanup_output: Some("Deploy parakeets.".to_owned()),
+        final_text: "Deploy parakeets.".to_owned(),
+        execution_path: "clean_fast_path".to_owned(),
+        guard_violations: Vec::new(),
+        latencies_ms: owo_store::StageLatenciesMs::default(),
+        injection_outcome: owo_store::InjectionOutcomeKind::PastedAndRestored,
+        post_paste: None,
+        flagged: false,
+        flag_note: None,
+        has_audio: false,
+        gold_label: None,
+        label_tags: Vec::new(),
+    };
+    let fb_settings = owo_core::FeedbackSettings {
+        enabled: true,
+        ..Default::default()
+    };
+    let sec_ctx = owo_store::FeedbackSecurityContext {
+        is_secure_field: false,
+        focused_subrole: None,
+        bundle_id: "com.apple.Notes".to_owned(),
+        contains_hydrated_snippet: false,
+    };
+    let _ = fb_store.save_trace(&trace, &sec_ctx, &fb_settings, 1_700_000_000_000)?;
+    let mut cands = fb_store.load_dict_candidates()?;
+    cands.candidates.push(owo_dictation::DictCandidateRecord {
+        canonical: "Parakeet".to_owned(),
+        misrecognized_aliases: vec!["parakeets".to_owned()],
+        occurrences: 3,
+        first_seen_unix_ms: 1_700_000_000_000,
+        last_seen_unix_ms: 1_700_000_000_000,
+        best_score: 0.92,
+        promoted: false,
+        dismissed: false,
+    });
+    cands.candidates.push(owo_dictation::DictCandidateRecord {
+        canonical: "TypoTerm".to_owned(),
+        misrecognized_aliases: vec!["typoo".to_owned()],
+        occurrences: 2,
+        first_seen_unix_ms: 1_700_000_000_000,
+        last_seen_unix_ms: 1_700_000_000_000,
+        best_score: 0.88,
+        promoted: false,
+        dismissed: false,
+    });
+    fb_store.save_dict_candidates(&cands)?;
+
+    // G8: Feedback list, flag, label, show, review, clusters, export, promote, prune
+    let list_res = dispatch_speak_command("speak.feedback_list", &Map::new(), None, &fx.env, &ctx)
+        .map_err(|e| format!("feedback_list failed: {e:?}"))?;
+    assert_eq!(list_res["count"], 1);
+
+    let flag_res = dispatch_speak_command(
+        "speak.feedback_flag",
+        json!({ "id": "fb-trace-1", "note": "wrong word" })
+            .as_object()
+            .ok_or("obj")?,
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("feedback_flag failed: {e:?}"))?;
+    assert_eq!(flag_res["flagged"], true);
+
+    let label_res = dispatch_speak_command(
+        "speak.feedback_label",
+        json!({ "id": "fb-trace-1", "gold": "Deploy Parakeet.", "tags": ["vocab"] })
+            .as_object()
+            .ok_or("obj")?,
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("feedback_label failed: {e:?}"))?;
+    assert_eq!(label_res["status"], "labeled");
+
+    let show_res = dispatch_speak_command(
+        "speak.feedback_show",
+        json!({ "id": "fb-trace-1" }).as_object().ok_or("obj")?,
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("feedback_show failed: {e:?}"))?;
+    assert_eq!(show_res["id"], "fb-trace-1");
+
+    let _review = dispatch_speak_command(
+        "speak.feedback_review",
+        json!({ "since": "all" }).as_object().ok_or("obj")?,
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("feedback_review failed: {e:?}"))?;
+
+    let _clusters = dispatch_speak_command(
+        "speak.feedback_clusters",
+        json!({ "since": "all" }).as_object().ok_or("obj")?,
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("feedback_clusters failed: {e:?}"))?;
+
+    let export_res = dispatch_speak_command(
+        "speak.feedback_export",
+        json!({ "format": "eval-jsonl", "since": "all" })
+            .as_object()
+            .ok_or("obj")?,
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("feedback_export failed: {e:?}"))?;
+    assert_eq!(export_res["status"], "exported_inline");
+
+    let promote_res = dispatch_speak_command(
+        "speak.feedback_promote",
+        json!({ "id": "fb-trace-1", "sanitize": true })
+            .as_object()
+            .ok_or("obj")?,
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("feedback_promote failed: {e:?}"))?;
+    assert_eq!(promote_res["status"], "promoted");
+
+    let _prune = dispatch_speak_command("speak.feedback_prune", &Map::new(), None, &fx.env, &ctx)
+        .map_err(|e| format!("feedback_prune failed: {e:?}"))?;
+
+    // G8: dict-suggestions list, approve, reject
+    let sugg_list = dispatch_speak_command(
+        "speak.dict_suggestions_list",
+        &Map::new(),
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("dict_suggestions_list failed: {e:?}"))?;
+    assert_eq!(sugg_list["count"], 2);
+
+    let approve_res = dispatch_speak_command(
+        "speak.dict_suggestions_approve",
+        json!({ "term": "Parakeet" }).as_object().ok_or("obj")?,
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("dict_suggestions_approve failed: {e:?}"))?;
+    assert_eq!(approve_res["status"], "approved");
+
+    let reject_res = dispatch_speak_command(
+        "speak.dict_suggestions_reject",
+        json!({ "term": "TypoTerm" }).as_object().ok_or("obj")?,
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("dict_suggestions_reject failed: {e:?}"))?;
+    assert_eq!(reject_res["status"], "rejected");
+
+    // G12: speak.eval (S1 deterministic)
+    let eval_res = dispatch_speak_command(
+        "speak.eval",
+        json!({ "suite": "s1", "backend": "deterministic" })
+            .as_object()
+            .ok_or("obj")?,
+        None,
+        &fx.env,
+        &ctx,
+    )
+    .map_err(|e| format!("speak.eval failed: {e:?}"))?;
+    assert!(eval_res.contains_key("total_cases") || eval_res.contains_key("passed"));
+
+    // G11: Verify models_download & models_import require approval under prompt-user policy.
+    fx.write_policy("prompt-user")?;
+    let pol = load_speak_mcp_policy(&fx.env.paths.config_dir(), None, None);
+    let prompt_ctx = DispatchContext {
+        rpc_handler: None,
+        live_state: None,
+        live_snapshot: None,
+        theme_paths: None,
+        policy: Some(&pol),
+        approvals_dir: Some(&fx.approvals_dir),
+        max_window_bytes: pol.max_window_bytes,
+        now_unix_secs: None,
+    };
+    let dl_err = dispatch_speak_command(
+        "speak.models_download",
+        json!({ "id": "parakeet-tdt-0.6b-v2" })
+            .as_object()
+            .ok_or("obj")?,
+        None,
+        &fx.env,
+        &prompt_ctx,
+    )
+    .err()
+    .ok_or("expected ApprovalRequired for models_download")?;
+    assert_eq!(dl_err.code, ErrorCode::ApprovalRequired);
+
+    let imp_err = dispatch_speak_command(
+        "speak.models_import",
+        json!({ "source_path": fx.root.join("model.bin").display().to_string(), "id": "parakeet-tdt-0.6b-v2" })
+            .as_object()
+            .ok_or("obj")?,
+        None,
+        &fx.env,
+        &prompt_ctx,
+    )
+    .err()
+    .ok_or("expected ApprovalRequired for models_import")?;
+    assert_eq!(imp_err.code, ErrorCode::ApprovalRequired);
+
+    Ok(())
+}
+
+#[test]
+fn tier4_fuzz_malformed_inputs_return_typed_errors_without_panics() -> TestResult {
+    let fx = TestFixture::new("parity-fuzz")?;
+    let ctx = DispatchContext::for_owod(None, None, MAX_TRANSCRIPT_WINDOW_BYTES);
+    let secret_note = format!("{}{}", "sk-ant-", "api03-1234567890abcdef1234567890abcdef");
+    let oversized_per_app: Vec<String> = (0..65).map(|i| format!("com.example.app{i}")).collect();
+
+    let cases: &[(&str, Value, ErrorCode)] = &[
+        (
+            "speak.models_import",
+            json!({ "source_path": "../../../etc/passwd", "id": "parakeet-tdt-0.6b-v2" }),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "speak.models_download",
+            json!({ "id": "../evil", "dest": "/tmp/evil" }),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "speak.meeting_start",
+            json!({ "ch0_wav": "../../secret.wav" }),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "speak.start_dictation",
+            json!({ "input_wav": "../traversal.wav" }),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "speak.live_snapshot",
+            json!({ "after_seq": -1 }),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "speak.meeting_start",
+            json!({ "per_app": oversized_per_app }),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "speak.config_set",
+            json!({ "meeting_detection_extra_bundle_ids": ["bad bundle id with spaces!"] }),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "speak.feedback_flag",
+            json!({ "id": "fb-1", "note": secret_note }),
+            ErrorCode::SecretRejected,
+        ),
+        (
+            "speak.transcripts_copy",
+            json!({ "id": "../escape" }),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "speak.models_download",
+            json!({ "id": "--flag-injection" }),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "speak.feedback_list",
+            json!({ "flagged_only": "true" }),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "speak.feedback_label",
+            json!({ "id": "fb-1", "tags": vec!["t"; 33] }),
+            ErrorCode::InvalidParams,
+        ),
+    ];
+
+    for (cmd, args_val, expected_code) in cases {
+        let args = args_val.as_object().cloned().ok_or("expected object")?;
+        let err = dispatch_speak_command(cmd, &args, None, &fx.env, &ctx)
+            .err()
+            .ok_or_else(|| format!("expected error for fuzz case {cmd} {args_val}"))?;
+        assert_eq!(
+            err.code, *expected_code,
+            "unexpected code for {cmd} {args_val}: {err:?}"
+        );
+    }
+
+    // Wire backwards-compatibility: command_mode=false omits field on JSON wire.
+    let wire = serde_json::to_string(&ServiceRpcRequest::DictationStart {
+        command_mode: false,
+    })?;
+    assert_eq!(wire, r#"{"tool":"dictation.start"}"#);
+
+    // Read-only policy denies speak.eval with record_history=true; prompt-user gates live_snapshot & transcripts_copy.
+    fx.write_policy("read-only")?;
+    let ro_pol = load_speak_mcp_policy(&fx.env.paths.config_dir(), None, None);
+    let ro_ctx = DispatchContext {
+        rpc_handler: None,
+        live_state: None,
+        live_snapshot: None,
+        theme_paths: None,
+        policy: Some(&ro_pol),
+        approvals_dir: Some(&fx.approvals_dir),
+        max_window_bytes: ro_pol.max_window_bytes,
+        now_unix_secs: None,
+    };
+    let eval_ro_err = dispatch_speak_command(
+        "speak.eval",
+        json!({ "suite": "s1", "record_history": true })
+            .as_object()
+            .ok_or("obj")?,
+        None,
+        &fx.env,
+        &ro_ctx,
+    )
+    .err()
+    .ok_or("expected PolicyDenied for eval record_history under read-only")?;
+    assert_eq!(eval_ro_err.code, ErrorCode::PolicyDenied);
+
+    fx.write_policy("prompt-user")?;
+    let pu_pol = load_speak_mcp_policy(&fx.env.paths.config_dir(), None, None);
+    let pu_ctx = DispatchContext {
+        rpc_handler: None,
+        live_state: None,
+        live_snapshot: None,
+        theme_paths: None,
+        policy: Some(&pu_pol),
+        approvals_dir: Some(&fx.approvals_dir),
+        max_window_bytes: pu_pol.max_window_bytes,
+        now_unix_secs: None,
+    };
+    for (cmd, args_val) in [
+        ("speak.live_snapshot", json!({ "after_seq": 0 })),
+        ("speak.transcripts_copy", json!({ "id": "rec-1" })),
+        ("speak.transcript_copy_last", json!({ "id": "rec-1" })),
+    ] {
+        let args = args_val.as_object().cloned().ok_or("obj")?;
+        let err = dispatch_speak_command(cmd, &args, None, &fx.env, &pu_ctx)
+            .err()
+            .ok_or_else(|| format!("expected ApprovalRequired for {cmd} under prompt-user"))?;
+        assert_eq!(err.code, ErrorCode::ApprovalRequired);
+    }
+
     Ok(())
 }
