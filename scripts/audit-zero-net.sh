@@ -50,6 +50,13 @@ done
 
 echo "==> [2/6] Verifying codesign signatures, Hardened Runtime, App Sandbox, and zero network entitlements"
 codesign --verify --deep --strict "$APP_BUNDLE"
+codesign --verify --strict "$CAM_EXT_BUNDLE"
+
+plist_bool_true() {
+  local ent_xml="$1"
+  local key="$2"
+  printf '%s\n' "$ent_xml" | python3 -c 'import plistlib, sys; d = plistlib.loads(sys.stdin.buffer.read()); sys.exit(0 if d.get(sys.argv[1]) is True else 1)' "$key" 2>/dev/null
+}
 
 audit_entitlements() {
   local target_path="$1"
@@ -63,13 +70,13 @@ audit_entitlements() {
   fi
 
   local ent_xml
-  ent_xml="$(codesign -dv --entitlements :- "$target_path" 2>/dev/null || true)"
+  ent_xml="$(codesign -dv --entitlements - --xml "$target_path" 2>/dev/null || true)"
   if [ -z "$ent_xml" ]; then
     fail "$label has empty entitlements"
   fi
 
   if [ "$require_sandbox" = "yes" ]; then
-    if ! printf '%s\n' "$ent_xml" | grep -A1 "com.apple.security.app-sandbox" | grep -q "<true/>"; then
+    if ! plist_bool_true "$ent_xml" "com.apple.security.app-sandbox"; then
       fail "$label MUST have com.apple.security.app-sandbox = true"
     fi
   fi
@@ -90,7 +97,8 @@ audit_entitlements() {
 
 audit_entitlements "$XPC_BUNDLE" "yes" "owo-core.xpc"
 audit_entitlements "$CAM_EXT_BUNDLE" "yes" "owo-camera-extension.systemextension"
-if ! codesign -dv --entitlements :- "$CAM_EXT_BUNDLE" 2>/dev/null | grep -A1 "com.apple.security.device.camera" | grep -q "<true/>"; then
+CAM_EXT_ENT="$(codesign -dv --entitlements - --xml "$CAM_EXT_BUNDLE" 2>/dev/null || true)"
+if ! plist_bool_true "$CAM_EXT_ENT" "com.apple.security.device.camera"; then
   fail "owo-camera-extension.systemextension MUST have com.apple.security.device.camera = true"
 fi
 audit_entitlements "$CLI_BIN" "no" "owo-speak"
@@ -108,7 +116,8 @@ done
 echo "==> [4/6] Verifying nm -u has ZERO imported network/socket symbols"
 STRICT_SYMS_REGEX='(^|[[:space:]])(_socket$|_connect$|_sendto$|_recvfrom$|_getaddrinfo$|_CFStream|_NSURLSession|_nw_connection)'
 for bin in "$UI_BIN" "$XPC_BIN" "$CAM_EXT_BIN"; do
-  if nm -u "$bin" | grep -E "$STRICT_SYMS_REGEX"; then
+  syms="$(nm -u "$bin")"
+  if printf '%s\n' "$syms" | grep -E "$STRICT_SYMS_REGEX"; then
     fail "Banned network/socket symbol imported in $bin"
   fi
 done
