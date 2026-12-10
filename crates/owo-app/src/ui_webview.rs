@@ -34,6 +34,9 @@ pub const EMBEDDED_THEMES_CSS: &str = include_str!("../../../.owo-spec/themes/th
 pub const EMBEDDED_OWO_UI_CSS: &str = include_str!("../../../.owo-spec/ui-kit/owo-ui.css");
 /// Embedded `.owo-spec/ui-kit/owo-ui.js` strict-CSP runtime (`window.OwOUI`).
 pub const EMBEDDED_OWO_UI_JS: &str = include_str!("../../../.owo-spec/ui-kit/owo-ui.js");
+/// Embedded `.owo-spec/assets/product-icons/svg/owo-speak.svg` canonical product icon.
+pub const EMBEDDED_OWO_SPEAK_SVG: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-speak.svg");
 
 /// Collected local-only snapshot rendered into the offline `owo ui speak` WebView bundle.
 #[derive(Debug, Clone)]
@@ -152,6 +155,7 @@ pub fn render_speak_webview_html(snapshot: &SpeakWebViewSnapshot) -> String {
     let script_block = build_inline_js();
     let style_sha = sha256_base64(style_block.as_bytes());
     let script_sha = sha256_base64(script_block.as_bytes());
+    let icon_uri = embedded_speak_svg_data_uri();
 
     let csp = format!(
         "default-src 'self'; script-src 'self' 'sha256-{script_sha}'; style-src 'self' 'sha256-{style_sha}'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -180,12 +184,16 @@ pub fn render_speak_webview_html(snapshot: &SpeakWebViewSnapshot) -> String {
         "  <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">"
     );
     let _ = writeln!(html, "  <title>OwO Speak — Local Control Surface</title>");
+    let _ = writeln!(
+        html,
+        "  <link rel=\"icon\" type=\"image/svg+xml\" href=\"{icon_uri}\">"
+    );
     let _ = writeln!(html, "  <style>{style_block}</style>");
     let _ = writeln!(html, "</head>");
     let _ = writeln!(html, "<body>");
     let _ = writeln!(html, "<div class=\"owo-shell\">");
 
-    render_topbar(&mut html, snapshot);
+    render_topbar(&mut html, snapshot, &icon_uri);
     render_sidebar(&mut html, snapshot);
 
     let _ = writeln!(html, "  <main class=\"owo-main\" id=\"owo-speak-main\">");
@@ -206,16 +214,22 @@ pub fn render_speak_webview_html(snapshot: &SpeakWebViewSnapshot) -> String {
     html
 }
 
-/// Writes the header: product title, the zero-network badge and the doctor's health badge.
+/// Writes the header: status badges, theme selector, and canonical top-right `.owo-product-badge`.
 #[expect(
     clippy::let_underscore_must_use,
     reason = "fmt::Write for String is infallible"
 )]
-fn render_topbar(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
-    let health_badge = if snapshot.doctor.healthy {
-        "<span class=\"owo-badge owo-badge-ok\">Healthy</span>"
+fn render_topbar(html: &mut String, snapshot: &SpeakWebViewSnapshot, icon_uri: &str) {
+    let (health_badge, badge_state) = if snapshot.doctor.healthy {
+        (
+            "<span class=\"owo-badge owo-badge-ok\">Healthy</span>",
+            "happy",
+        )
     } else {
-        "<span class=\"owo-badge owo-badge-alert\">Attention</span>"
+        (
+            "<span class=\"owo-badge owo-badge-alert\">Attention</span>",
+            "alert",
+        )
     };
 
     let _ = writeln!(html, "  <header class=\"owo-topbar\">");
@@ -234,7 +248,7 @@ fn render_topbar(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
     );
     let _ = writeln!(
         html,
-        "      <select id=\"owo-theme-select\" class=\"owo-select\" aria-label=\"OwO Line Theme Preset\">"
+        "      <select id=\"owo-theme-select\" class=\"owo-select owo-select--inline\" aria-label=\"OwO Line Theme Preset\">"
     );
     for preset in SHARED_THEME_PRESETS {
         let selected = if *preset == snapshot.theme_preset {
@@ -249,6 +263,23 @@ fn render_topbar(html: &mut String, snapshot: &SpeakWebViewSnapshot) {
         );
     }
     let _ = writeln!(html, "      </select>");
+    let _ = writeln!(
+        html,
+        "      <div class=\"owo-product-badge\" data-owo-state=\"{badge_state}\">"
+    );
+    let _ = writeln!(
+        html,
+        "        <img class=\"owo-product-badge-icon\" src=\"{icon_uri}\" alt=\"\" decoding=\"async\" width=\"24\" height=\"24\">"
+    );
+    let _ = writeln!(
+        html,
+        "        <span class=\"owo-product-badge-title\">OwO Speak</span>"
+    );
+    let _ = writeln!(
+        html,
+        "        <span class=\"owo-product-badge-dot\" aria-hidden=\"true\"></span>"
+    );
+    let _ = writeln!(html, "      </div>");
     let _ = writeln!(html, "    </div>");
     let _ = writeln!(html, "  </header>");
 }
@@ -733,8 +764,8 @@ fn build_inline_css() -> String {
          .owo-table th, .owo-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--owo-border-subtle, #262930); }\n\
          .owo-table th { color: var(--owo-text-muted, #8c8f96); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }\n\
          .owo-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--owo-bg-surface, #121417); border: 1px solid var(--owo-border-subtle, #262930); color: var(--owo-text-secondary, #b8b6b0); }\n\
-         .owo-badge-ok { color: var(--owo-status-running, #56d364); border-color: rgb(var(--owo-status-running-rgb, 86 211 100) / 0.45); }\n\
-         .owo-badge-alert { color: var(--owo-status-error, #ff6a5c); border-color: rgb(var(--owo-status-error-rgb, 255 106 92) / 0.45); }\n",
+         .owo-badge-ok { color: var(--owo-text-primary, #eceae4); background: rgb(var(--owo-status-running-rgb, 86 211 100) / 0.14); border-color: rgb(var(--owo-status-running-rgb, 86 211 100) / 0.45); }\n\
+         .owo-badge-alert { color: var(--owo-text-primary, #eceae4); background: rgb(var(--owo-status-error-rgb, 255 106 92) / 0.14); border-color: rgb(var(--owo-status-error-rgb, 255 106 92) / 0.45); }\n",
     );
     css
 }
@@ -879,6 +910,14 @@ fn escape_html(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Base64 `data:image/svg+xml` URI for the embedded canonical `owo-speak.svg` icon.
+fn embedded_speak_svg_data_uri() -> String {
+    format!(
+        "data:image/svg+xml;base64,{}",
+        base64_encode(EMBEDDED_OWO_SPEAK_SVG)
+    )
 }
 
 /// Standard base64 of the SHA-256 digest of `bytes`, the form a CSP hash source takes.
@@ -1038,5 +1077,154 @@ mod tests {
         assert!(html.contains("Q4 &lt;Architecture&gt; Review"));
         assert!(!html.contains("<secret>"));
         assert!(!html.contains("<Architecture>"));
+    }
+
+    #[test]
+    fn webview_renders_canonical_top_right_product_badge_and_owo_speak_svg()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let html = render_speak_webview_html(&sample_snapshot());
+
+        assert!(
+            html.contains("rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml;base64,"),
+            "offline webview must embed canonical owo-speak.svg favicon"
+        );
+        assert!(
+            !html.contains("owo-control.svg"),
+            "offline webview must not reference owo-control.svg"
+        );
+        assert!(
+            html.contains("--owo-accent-text"),
+            "offline webview must embed Wave 0 UI-KIT-01 tokens/themes"
+        );
+
+        let actions_pos = html
+            .find("class=\"owo-topbar-actions\"")
+            .ok_or("missing .owo-topbar-actions")?;
+        let badge_pos = html
+            .find("class=\"owo-product-badge\"")
+            .ok_or("missing canonical .owo-product-badge")?;
+        let header_end = html.find("</header>").ok_or("missing closing </header>")?;
+        assert!(
+            actions_pos < badge_pos && badge_pos < header_end,
+            ".owo-product-badge must be rendered inside .owo-topbar-actions in the header"
+        );
+        let badge_slice = &html[badge_pos..header_end];
+        assert!(
+            badge_slice.contains("class=\"owo-product-badge-icon\""),
+            ".owo-product-badge must include .owo-product-badge-icon"
+        );
+        assert!(
+            badge_slice.contains("data:image/svg+xml;base64,"),
+            ".owo-product-badge icon must embed owo-speak.svg"
+        );
+        assert!(
+            badge_slice.contains("<span class=\"owo-product-badge-title\">OwO Speak</span>"),
+            ".owo-product-badge must display OwO Speak title"
+        );
+
+        let tokens_pos = html
+            .find("--owo-anodized")
+            .ok_or("missing embedded tokens.css")?;
+        let themes_pos = html
+            .find("[data-owo-theme=")
+            .ok_or("missing embedded themes.css")?;
+        let uikit_pos = html
+            .find(".owo-product-badge")
+            .ok_or("missing embedded owo-ui.css")?;
+        assert!(
+            tokens_pos < themes_pos && themes_pos < uikit_pos,
+            "CSS cascade order must be tokens.css -> themes.css -> owo-ui.css"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bundle_ui_index_and_assets_have_zero_missing_refs_and_match_spec()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()?;
+        let bundle_ui = root.join("bundle/ui");
+        let spec_dir = root.join(".owo-spec");
+        let index_html = std::fs::read_to_string(bundle_ui.join("index.html"))?;
+
+        assert!(
+            !index_html.contains("owo-control.svg"),
+            "bundle/ui/index.html must not reference owo-control.svg"
+        );
+        assert!(
+            !index_html.contains("OwO Control"),
+            "bundle/ui/index.html must identify as OwO Speak, not OwO Control"
+        );
+        assert!(
+            index_html.contains("<title>OwO Speak</title>"),
+            "bundle/ui/index.html must set <title>OwO Speak</title>"
+        );
+        assert!(
+            index_html.contains("href=\"./icons/owo-speak.svg\""),
+            "bundle/ui/index.html must use relative ./icons/owo-speak.svg favicon"
+        );
+        assert!(
+            index_html.contains("class=\"owo-product-badge\""),
+            "bundle/ui/index.html must include canonical .owo-product-badge"
+        );
+
+        for forbidden in ["href=\"/", "src=\"/", "content=\"dark\""] {
+            assert!(
+                !index_html.contains(forbidden),
+                "bundle/ui/index.html must not contain `{forbidden}`"
+            );
+        }
+
+        let mut linked_count = 0usize;
+        for attr in ["href=\"./", "src=\"./"] {
+            let mut rest = index_html.as_str();
+            while let Some(idx) = rest.find(attr) {
+                let after = &rest[idx + attr.len()..];
+                let end = after
+                    .find('"')
+                    .ok_or("unterminated relative asset attribute")?;
+                let rel_path = &after[..end];
+                let full_path = bundle_ui.join(rel_path);
+                assert!(
+                    full_path.is_file(),
+                    "bundle/ui/index.html references missing asset: ./{rel_path}"
+                );
+                linked_count += 1;
+                rest = &after[end + 1..];
+            }
+        }
+        assert!(
+            linked_count >= 7,
+            "expected at least 7 relative asset links in bundle/ui/index.html, found {linked_count}"
+        );
+
+        let parity_pairs = [
+            (
+                "icons/owo-speak.svg",
+                "assets/product-icons/svg/owo-speak.svg",
+            ),
+            ("tokens/tokens.css", "tokens/tokens.css"),
+            ("themes/themes.css", "themes/themes.css"),
+            ("ui-kit/owo-ui.css", "ui-kit/owo-ui.css"),
+            ("ui-kit/owo-ui.js", "ui-kit/owo-ui.js"),
+            (
+                "ui-kit/fonts/sub-SpaceGrotesk-700.woff2",
+                "ui-kit/fonts/sub-SpaceGrotesk-700.woff2",
+            ),
+            (
+                "ui-kit/fonts/sub-JetBrainsMono-400.woff2",
+                "ui-kit/fonts/sub-JetBrainsMono-400.woff2",
+            ),
+        ];
+        for (bundle_rel, spec_rel) in parity_pairs {
+            let bundle_bytes = std::fs::read(bundle_ui.join(bundle_rel))?;
+            let spec_bytes = std::fs::read(spec_dir.join(spec_rel))?;
+            assert_eq!(
+                bundle_bytes, spec_bytes,
+                "bundle/ui/{bundle_rel} must match .owo-spec/{spec_rel} byte-for-byte"
+            );
+        }
+        Ok(())
     }
 }

@@ -1331,7 +1331,7 @@ preset = "nord_custom"
         });
         assert_eq!(midnight.preset_id, "midnight");
         assert_eq!(midnight.surface, OwOColor::rgb(0x0B, 0x0E, 0x14));
-        assert_eq!(midnight.accent, OwOColor::rgb(0x3B, 0x82, 0xF6));
+        assert_eq!(midnight.accent, OwOColor::rgb(0x60, 0xA5, 0xFA));
 
         fs::remove_dir_all(&dir)?;
         Ok(())

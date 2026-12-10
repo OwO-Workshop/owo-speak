@@ -3,31 +3,47 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <title>OwO Control — OwO Speak</title>
-  <link rel="icon" type="image/svg+xml" href="/icons/owo-control.svg">
-  <link rel="stylesheet" href="/tokens/tokens.css">
-  <link rel="stylesheet" href="/themes/themes.css">
-  <link rel="stylesheet" href="/ui-kit/owo-ui.css">
-  <link rel="stylesheet" href="/app.css">
-  <script src="/ui-kit/owo-ui.js" defer></script>
-  <script src="/app.js" defer></script>
+  <meta name="color-scheme" content="dark light">
+  <title>OwO Speak</title>
+  <link rel="icon" type="image/svg+xml" href="./icons/owo-speak.svg">
+  <link rel="stylesheet" href="./tokens/tokens.css">
+  <link rel="stylesheet" href="./themes/themes.css">
+  <link rel="stylesheet" href="./ui-kit/owo-ui.css">
+  <link rel="stylesheet" href="./app.css">
+  <script src="./ui-kit/owo-ui.js" defer></script>
+  <script src="./app.js" defer></script>
 </head>
 <body>
   <div class="owo-shell">
     <header class="owo-topbar">
       <div class="owo-topbar-title">
-        <img class="owo-brand-icon" src="/icons/owo-control.svg" alt="OwO Control" width="24" height="24">
-        <span class="owo-display">OwO Control</span>
+        <span class="owo-display">OwO Speak</span>
         <span id="owo-transport-pill" class="owo-pill owo-pill--idle">local</span>
       </div>
-      <div class="owo-topbar-actions">
+      <div id="owo-topbar-actions" class="owo-topbar-actions">
+        <label class="owo-sr-only" for="owo-theme-select">Theme</label>
+        <select id="owo-theme-select" class="owo-select owo-select--inline" aria-label="OwO Line Theme Preset">
+          <option value="owo_brass" selected>OwO Brass</option>
+          <option value="midnight">Midnight</option>
+          <option value="nord">Nord</option>
+          <option value="gruvbox">Gruvbox</option>
+          <option value="catppuccin">Catppuccin</option>
+          <option value="tokyo_night">Tokyo Night</option>
+          <option value="monochrome_dark">Monochrome Dark</option>
+          <option value="slate_light">Slate Light</option>
+          <option value="monochrome_light">Monochrome Light</option>
+        </select>
         <button id="owo-console-toggle-btn" type="button" class="owo-btn owo-btn-ghost">Console</button>
         <button id="owo-refresh-btn" type="button" class="owo-btn">Refresh</button>
         <button id="owo-close-btn" type="button" class="owo-btn owo-btn-ghost">Close UI</button>
+        <div id="owo-product-badge" class="owo-product-badge" data-owo-state="idle">
+          <img class="owo-product-badge-icon" src="./icons/owo-speak.svg" alt="" decoding="async" width="24" height="24">
+          <span class="owo-product-badge-title">OwO Speak</span>
+          <span class="owo-product-badge-dot" aria-hidden="true"></span>
+        </div>
       </div>
     </header>
-    <nav id="owo-nav" class="owo-sidebar" aria-label="OwO Control Surfaces"></nav>
+    <nav id="owo-nav" class="owo-sidebar" aria-label="OwO Speak Sections"></nav>
     <main id="owo-main" class="owo-main"></main>
     <aside id="owo-console-drawer" class="owo-console-drawer" hidden></aside>
   </div>
