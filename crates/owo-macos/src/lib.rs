@@ -85,14 +85,15 @@ pub use hud::{
     DEFAULT_PILL_EDGE_INSET_PT, DEFAULT_PILL_HEIGHT_PT, DEFAULT_PILL_INNER_PADDING_PT,
     DEFAULT_PILL_RESIZE_DURATION_SECS, DEFAULT_PILL_SEGMENT_GAP_PT, DEFAULT_PILL_WIDTH_PT,
     DEFAULT_PREFERRED_FRAME_LATENCY, DEFAULT_RESTING_PILL_HEIGHT_PT, DEFAULT_RESTING_PILL_WIDTH_PT,
-    DEFAULT_WAVEFORM_ATTACK_ALPHA, DEFAULT_WAVEFORM_RELEASE_ALPHA, DisplayLinkBackend,
-    DisplayRefreshProfile, HudAction, HudConfig, HudDisplayLinkController, HudEvent, HudState,
-    HudStateMachine, HudTheme, HudTransition, OwOColor, OwOPillPanel, OwOPillWindow, OwOTokens,
-    PROMOTION_MAX_FPS, PROMOTION_MIN_FPS, PROMOTION_PREFERRED_FPS, PillActionCallback, PillLayout,
-    Point, Rect, ScreenCandidate, ScreenGeometry, SharedMeterBuffer, Size, WaveformSmoother,
-    WaveformSnapshot, active_screen_geometry, anchor_pill_frame, anchor_pill_frame_for_state,
-    clamp_unit, configure_accessory_activation_policy, detect_preferred_backdrop,
-    pill_size_for_state, pixel_align, select_active_screen,
+    DEFAULT_SPIN_UP_MIN_NS, DEFAULT_WAVEFORM_ATTACK_ALPHA, DEFAULT_WAVEFORM_RELEASE_ALPHA,
+    DisplayLinkBackend, DisplayRefreshProfile, HudAction, HudConfig, HudDisplayLinkController,
+    HudEvent, HudState, HudStateMachine, HudTheme, HudTransition, OwOColor, OwOPillPanel,
+    OwOPillWindow, OwOTokens, PROMOTION_MAX_FPS, PROMOTION_MIN_FPS, PROMOTION_PREFERRED_FPS,
+    PillActionCallback, PillLayout, Point, Rect, ScreenCandidate, ScreenGeometry,
+    SharedMeterBuffer, Size, WaveformSmoother, WaveformSnapshot, active_screen_geometry,
+    anchor_pill_frame, anchor_pill_frame_for_state, clamp_unit,
+    configure_accessory_activation_policy, detect_preferred_backdrop, pill_size_for_state,
+    pixel_align, select_active_screen,
 };
 pub use injection::{
     DEFAULT_MODIFIER_SETTLE_MS, DEFAULT_RESTORE_DELAY_MS, DEFAULT_UNICODE_PACE_MS, DirectAxBackend,
@@ -111,9 +112,9 @@ pub use macos_sys::{
 };
 pub use metal_waveform::{
     MetalWaveformRenderer, OWO_PILL_FRAGMENT_FN, OWO_PILL_MSL_SOURCE, OWO_PILL_VERTEX_FN,
-    OwoPillUniforms, ShaderCompileOutcome, SharedHudRenderState, UNIFORM_RING_SLOTS,
-    UNIFORM_SLOT_STRIDE_BYTES, to_ca_frame_rate_range, verify_shader_runtime_compilation,
-    verify_shader_xcrun_compilation,
+    OwoPillUniforms, SPIN_UP_ANIMATION_DURATION_SECS, ShaderCompileOutcome, SharedHudRenderState,
+    UNIFORM_RING_SLOTS, UNIFORM_SLOT_STRIDE_BYTES, to_ca_frame_rate_range,
+    verify_shader_runtime_compilation, verify_shader_xcrun_compilation,
 };
 pub use repo::{
     ACTIVE_PANE_MAX_AGE_SECS, ActivePaneBeacon, MAX_ACTIVE_PANE_BYTES, MAX_REPO_SLASH_COMMANDS,

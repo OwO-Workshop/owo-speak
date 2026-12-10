@@ -85,11 +85,11 @@ vertex VertexOut owo_pill_vertex(uint vid [[vertex_id]]) {
 /// as premultiplied RGBA.
 ///
 /// Modes follow `HudState::shader_mode`: 0 Hidden and 8 Resting draw nothing; 9 Starting draws
-/// a converging warmup shimmer; 10 MeetingDetected draws a calm breathing indicator; 2 Processing
-/// a high-contrast amber traveling wave; 4 Committed draws a procedural SDF checkmark with a green
-/// bloom driven by `pulse`; 5 Error a fast alert wave; 6 Sleeping a low idle breath; Listening /
-/// CommandListening / MeetingRecording draw live bands plus a ready-to-speak pop driven by `peak`
-/// when transitioning from Starting.
+/// an ease-out spin-up bar-rise shimmer driven by `pulse`; 10 MeetingDetected draws a calm
+/// breathing indicator; 2 Processing a high-contrast amber traveling wave; 4 Committed draws a
+/// procedural SDF checkmark with a green bloom driven by `pulse`; 5 Error a fast alert wave;
+/// 6 Sleeping a low idle breath; Listening / CommandListening / MeetingRecording draw live bands
+/// plus a ready-to-speak pop driven by `peak` when transitioning from Starting.
 fragment float4 owo_pill_fragment(
     VertexOut in [[stage_in]],
     constant OwoPillUniforms& u [[buffer(0)]]
@@ -157,9 +157,11 @@ fragment float4 owo_pill_fragment(
         float h;
         float bar_energy = b;
         if (u.mode == 9u) {
-            float converge = 0.5f + 0.5f * sin(u.time_sec * 4.2f - abs(norm_i) * 3.2f);
-            h = mix(0.036f, 0.145f, converge * (0.55f + 0.45f * u.pulse)) * arch;
-            bar_energy = converge * 0.65f;
+            float rise = clamp(u.pulse, 0.0f, 1.0f);
+            float ease = rise * (2.0f - rise);
+            float converge = 0.5f + 0.5f * sin(u.time_sec * 6.0f - abs(norm_i) * 3.2f);
+            h = mix(0.024f, mix(0.055f, 0.185f, converge), ease) * arch;
+            bar_energy = mix(0.25f, 0.85f, ease * (0.55f + 0.45f * converge));
         } else if (u.mode == 10u) {
             float calm = 0.5f + 0.5f * sin(u.time_sec * 2.2f - abs(norm_i) * 1.8f);
             h = mix(0.042f, 0.145f, calm * (0.60f + 0.40f * u.pulse)) * arch;

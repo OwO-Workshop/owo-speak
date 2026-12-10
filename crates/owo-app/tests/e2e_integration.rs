@@ -756,6 +756,9 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
         3_050_000_000,
     );
     assert!(mic_cmds.contains(&DesktopCommand::SyncUi));
+    assert_eq!(coord.hud_state(), HudState::Starting);
+    let spin_done_cmds = coord.on_tick(3_300_000_000);
+    assert!(spin_done_cmds.contains(&DesktopCommand::SyncUi));
     assert_eq!(coord.hud_state(), HudState::Listening);
 
     let release_cmds = coord.on_tap_event(RawTapEvent::KeyUp {
@@ -820,12 +823,14 @@ fn e2e_live_desktop_coordinator_orchestrates_hotkeys_hud_meetings_and_retries()
         WorkerEvent::MicrophoneActive { session_id: 1 },
         1_040_000_000,
     );
+    assert_eq!(fn_coord.hud_state(), HudState::Starting);
+    let _ = fn_coord.on_tick(1_300_000_000);
     assert_eq!(fn_coord.hud_state(), HudState::Listening);
 
     let fn_cmd_upgrade = fn_coord.on_tap_event(RawTapEvent::FlagsChanged {
         keycode: KVK_FUNCTION,
         flags: ModifierFlags::SECONDARY_FN.union(ModifierFlags::COMMAND),
-        timestamp_ns: 1_100_000_000,
+        timestamp_ns: 1_350_000_000,
     });
     assert!(fn_cmd_upgrade.contains(&DesktopCommand::UpgradeToCommandMode { session_id: 1 }));
     assert_eq!(fn_coord.hud_state(), HudState::CommandListening);
@@ -1365,8 +1370,10 @@ fn e2e_fn_default_precedence_edge_cases_health_check_and_tcc_promotion() -> Test
         WorkerEvent::MicrophoneActive { session_id: 1 },
         1_050_000_000,
     );
-    assert_eq!(coord.hud_state(), HudState::Listening);
+    assert_eq!(coord.hud_state(), HudState::Starting);
     let _ = coord.on_tick(1_000_000_000 + DEFAULT_HOLD_THRESHOLD_NS);
+    let _ = coord.on_tick(1_300_000_000);
+    assert_eq!(coord.hud_state(), HudState::Listening);
     let _ = coord.on_worker_event(
         WorkerEvent::DictationPartial {
             session_id: 1,

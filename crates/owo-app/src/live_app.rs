@@ -1471,7 +1471,7 @@ impl LiveDesktopCoordinator {
                 self.feed
                     .set_delivery("Command Mode active — speak rewrite instruction…".to_owned());
                 self.refresh_feed_status();
-                if self.hud_sm.state() != HudState::Starting {
+                if self.hud_sm.state() != HudState::Starting || self.hud_sm.has_pending_ready() {
                     let _ = self.hud_sm.handle_event(HudEvent::StartCommandListening {
                         timestamp_ns: now_ns,
                     });
@@ -1544,6 +1544,7 @@ impl LiveDesktopCoordinator {
         if defer_hud_hide_for_double_tap {
             // Keep the pill smoothly visible across the double-tap window so Tap 1 -> Tap 2
             // never strobes the HUD off and back on; `on_tick` returns to idle if no Tap 2 arrives.
+            self.hud_sm.clear_pending_ready();
             self.pending_short_tap_hide_deadline_ns =
                 Some(now_ns.saturating_add(self.hotkey_sm.config().double_tap_window_ns));
         } else {
@@ -7131,11 +7132,14 @@ mod tests {
             WorkerEvent::MicrophoneActive { session_id: 1 },
             1_050_000_000,
         );
+        assert_eq!(coord.hud_state(), HudState::Starting);
+        let promoted = coord.on_tick(1_300_000_000);
+        assert!(promoted.contains(&DesktopCommand::SyncUi));
         assert_eq!(coord.hud_state(), HudState::Listening);
 
         assert!(
             coord
-                .on_hud_action(HudAction::StartDictation, 1_100_000_000)
+                .on_hud_action(HudAction::StartDictation, 1_350_000_000)
                 .is_empty()
         );
         assert_eq!(coord.hud_state(), HudState::Listening);
@@ -7311,6 +7315,8 @@ mod tests {
             WorkerEvent::MicrophoneActive { session_id: 1 },
             1_050_000_000,
         );
+        assert_eq!(coord.hud_state(), HudState::Starting);
+        let _ = coord.on_tick(1_300_000_000);
         assert_eq!(coord.hud_state(), HudState::Listening);
         let cancel_listening = coord.on_tap_event(esc_event(1_400_000_000));
         assert_eq!(
@@ -7423,9 +7429,11 @@ mod tests {
             WorkerEvent::MicrophoneActive { session_id: 1 },
             1_100_000_000,
         );
+        assert_eq!(coord.hud_state(), HudState::Starting);
+        let _ = coord.on_tick(1_300_000_000);
         assert_eq!(coord.hud_state(), HudState::CommandListening);
 
-        let _ = coord.on_hud_action(HudAction::Cancel, 1_200_000_000);
+        let _ = coord.on_hud_action(HudAction::Cancel, 1_400_000_000);
         assert_eq!(coord.hud_state(), HudState::Resting);
 
         let _ = coord.on_hud_action(HudAction::StartDictation, 2_000_000_000);
@@ -7456,6 +7464,79 @@ mod tests {
                 .on_hud_action(HudAction::Commit, 2_200_000_000)
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn spin_up_holds_visual_cue_while_capturing_immediately_and_handles_upgrade_and_double_tap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut coord = LiveDesktopCoordinator::new(
+            &UiHostConfig::default(),
+            true,
+            AccessibilityStatus::Trusted,
+        )?;
+        let t0 = 1_000_000_000u64;
+
+        let started = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: t0,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::SECONDARY_FN,
+        });
+        assert!(started.contains(&DesktopCommand::StartDictation {
+            session_id: 1,
+            command_mode: false,
+        }));
+        assert_eq!(coord.hud_state(), HudState::Starting);
+
+        let _ = coord.on_worker_event(
+            WorkerEvent::MicrophoneActive { session_id: 1 },
+            t0 + 5_000_000,
+        );
+        assert_eq!(coord.hud_state(), HudState::Starting);
+
+        let upgrade = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: t0 + 100_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::SECONDARY_FN.union(owo_macos::ModifierFlags::COMMAND),
+        });
+        assert!(upgrade.contains(&DesktopCommand::UpgradeToCommandMode { session_id: 1 }));
+        assert_eq!(coord.hud_state(), HudState::Starting);
+
+        let _ = coord.on_tick(t0 + 299_000_000);
+        assert_eq!(coord.hud_state(), HudState::Starting);
+        let promoted = coord.on_tick(t0 + 300_000_000);
+        assert!(promoted.contains(&DesktopCommand::SyncUi));
+        assert_eq!(coord.hud_state(), HudState::CommandListening);
+
+        let _ = coord.on_tap_event(RawTapEvent::KeyDown {
+            timestamp_ns: t0 + 400_000_000,
+            keycode: KVK_ESCAPE,
+            flags: owo_macos::ModifierFlags::empty(),
+        });
+        assert_eq!(coord.hud_state(), HudState::Resting);
+
+        let tap1_t0 = t0 + 2_000_000_000;
+        let _ = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: tap1_t0,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::SECONDARY_FN,
+        });
+        let _ = coord.on_worker_event(
+            WorkerEvent::MicrophoneActive { session_id: 2 },
+            tap1_t0 + 5_000_000,
+        );
+        let _ = coord.on_tap_event(RawTapEvent::FlagsChanged {
+            timestamp_ns: tap1_t0 + 80_000_000,
+            keycode: owo_macos::KVK_FUNCTION,
+            flags: owo_macos::ModifierFlags::empty(),
+        });
+        assert_eq!(coord.hud_state(), HudState::Starting);
+
+        let _ = coord.on_tick(tap1_t0 + 310_000_000);
+        assert_eq!(coord.hud_state(), HudState::Starting);
+
+        let _ = coord.on_tick(tap1_t0 + 80_000_000 + owo_macos::DEFAULT_DOUBLE_TAP_WINDOW_NS);
+        assert_eq!(coord.hud_state(), HudState::Resting);
         Ok(())
     }
 
