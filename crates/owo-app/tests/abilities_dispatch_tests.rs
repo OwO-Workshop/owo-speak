@@ -14,12 +14,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use owo_app::abilities::{
     DiskApprovalToken, DispatchContext, SPEAK_COMMAND_NAMES, SPEAK_SERVICE_ID,
-    build_speak_ability_manifest, canonical_arguments_sha256_hex, dispatch_speak_command,
-    find_command_spec, mcp_wire_name, verify_and_consume_disk_approval, write_disk_approval_token,
+    TRUST_BOUNDARY_COMMAND_NAMES, build_speak_ability_manifest,
+    build_speak_ability_manifest_for_policy, canonical_arguments_sha256_hex,
+    dispatch_speak_command, find_command_spec, find_command_spec_for_policy, mcp_wire_name,
+    verify_and_consume_disk_approval, write_disk_approval_token,
 };
 use owo_app::commands::{AppEnv, AppPaths, ClipboardCopier, MacOsClipboardCopier};
 use owo_app::error::AppResult;
-use owo_app::mcp::{MAX_TRANSCRIPT_WINDOW_BYTES, MCP_TOOL_NAMES, load_speak_mcp_policy};
+use owo_app::mcp::{
+    MAX_TRANSCRIPT_WINDOW_BYTES, MCP_TOOL_NAMES, PolicyTier, load_speak_mcp_policy,
+};
 use owo_app::owod_client::{CommandInvokeHandler, OwodClientConfig, OwodClientHandle};
 use owo_core::{
     InMemoryKeyProvider, KeyProvider, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, SessionMode,
@@ -303,28 +307,21 @@ fn ability_manifest_validates_against_owo_ctl_schemas_and_matches_mcp_catalog() 
         );
     }
 
-    // Verify all trust-boundary commands require approval and declare write/privileged risk tier.
-    for required_approval_cmd in [
-        "speak.transcripts_list",
-        "speak.transcripts_get",
-        "speak.transcripts_export",
-        "speak.dictionary_add",
-        "speak.dictionary_remove",
-        "speak.snippets_add",
-        "speak.snippets_remove",
-        "speak.feedback_purge",
-        "speak.security_config_set",
-        "speak.permissions_request",
-    ] {
-        let spec = find_command_spec(required_approval_cmd)
-            .ok_or_else(|| format!("missing {required_approval_cmd}"))?;
+    // Under default-open Allow, zero commands hardcode requires_approval: true; trust-boundary
+    // commands retain Write/Privileged risk tiers for opt-in prompt-user/read-only enforcement.
+    for spec in &manifest.commands {
         assert!(
-            spec.requires_approval,
-            "{required_approval_cmd} must require approval"
+            !spec.requires_approval,
+            "{} must advertise requires_approval == false under default-open Allow",
+            spec.name
         );
+    }
+    for trust_boundary_cmd in TRUST_BOUNDARY_COMMAND_NAMES {
+        let spec = find_command_spec(trust_boundary_cmd)
+            .ok_or_else(|| format!("missing {trust_boundary_cmd}"))?;
         assert!(
             matches!(spec.risk_tier, RiskTier::Privileged | RiskTier::Write),
-            "{required_approval_cmd} has unexpected risk_tier {:?}",
+            "{trust_boundary_cmd} has unexpected risk_tier {:?}",
             spec.risk_tier
         );
     }
@@ -1621,5 +1618,527 @@ fn tier4_fuzz_malformed_inputs_return_typed_errors_without_panics() -> TestResul
         assert_eq!(err.code, ErrorCode::ApprovalRequired);
     }
 
+    Ok(())
+}
+
+#[test]
+fn policy_driven_requires_approval_tracks_allow_prompt_user_per_action_and_deny() -> TestResult {
+    let fx = TestFixture::new("perm06-unit")?;
+    let cfg_dir = fx.env.paths.config_dir();
+    let policy_path = cfg_dir.join("mcp-policy.toml");
+    let trust_set: HashSet<&str> = TRUST_BOUNDARY_COMMAND_NAMES.iter().copied().collect();
+    assert_eq!(
+        TRUST_BOUNDARY_COMMAND_NAMES.len(),
+        21,
+        "expected exactly 21 trust-boundary commands"
+    );
+
+    // 1. Absent mcp-policy.toml resolves to Allow: all 51 commands advertise requires_approval == false.
+    let absent_pol = load_speak_mcp_policy(&cfg_dir, None, None);
+    assert_eq!(absent_pol.mode, PolicyTier::Allow);
+    let absent_manifest = build_speak_ability_manifest_for_policy(&absent_pol);
+    assert_eq!(absent_manifest.commands.len(), SPEAK_COMMAND_NAMES.len());
+    for spec in &absent_manifest.commands {
+        assert!(
+            !spec.requires_approval,
+            "{} must be false under absent policy",
+            spec.name
+        );
+    }
+
+    // 2. Explicit mode = "allow": all 21 trust-boundary commands advertise requires_approval == false.
+    fx.write_policy("allow")?;
+    let allow_pol = load_speak_mcp_policy(&cfg_dir, None, None);
+    let allow_manifest = build_speak_ability_manifest_for_policy(&allow_pol);
+    for cmd in TRUST_BOUNDARY_COMMAND_NAMES {
+        let spec = find_command_spec_for_policy(cmd, &allow_pol)
+            .ok_or_else(|| format!("missing {cmd}"))?;
+        assert!(!spec.requires_approval, "{cmd} must be false under allow");
+    }
+    assert!(allow_manifest.commands.iter().all(|c| !c.requires_approval));
+
+    // 3. Opt-in mode = "prompt-user": all 21 trust-boundary commands advertise true; other 30 stay false.
+    fx.write_policy("prompt-user")?;
+    let prompt_pol = load_speak_mcp_policy(&cfg_dir, None, None);
+    let prompt_manifest = build_speak_ability_manifest_for_policy(&prompt_pol);
+    let mut prompt_true_count = 0usize;
+    for spec in &prompt_manifest.commands {
+        let expected = trust_set.contains(spec.name.as_str());
+        assert_eq!(
+            spec.requires_approval, expected,
+            "{} mismatch under prompt-user",
+            spec.name
+        );
+        if spec.requires_approval {
+            prompt_true_count += 1;
+        }
+    }
+    assert_eq!(prompt_true_count, 21);
+
+    // 4. Default allow + per-action prompt-user rules (both top-level actions and services.speak.actions).
+    fs::write(
+        &policy_path,
+        r#"
+schema_version = 1
+default_action = "allow"
+
+[actions]
+owo_speak_transcripts_get = "prompt-user"
+owo_print_pause_print = "deny"
+
+[services.speak]
+mode = "allow"
+
+[services.speak.actions]
+dictionary_add = "prompt-user"
+"#,
+    )?;
+    fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+    let per_action_pol = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), None);
+    assert_eq!(per_action_pol.mode, PolicyTier::Allow);
+    for spec in build_speak_ability_manifest_for_policy(&per_action_pol).commands {
+        let expected = matches!(
+            spec.name.as_str(),
+            "speak.transcripts_get" | "speak.dictionary_add"
+        );
+        assert_eq!(
+            spec.requires_approval, expected,
+            "{} mismatch under per-action prompt-user",
+            spec.name
+        );
+    }
+
+    let per_action_ctx = DispatchContext {
+        rpc_handler: None,
+        live_state: None,
+        live_snapshot: None,
+        theme_paths: None,
+        policy: Some(&per_action_pol),
+        approvals_dir: Some(&fx.approvals_dir),
+        max_window_bytes: per_action_pol.max_window_bytes,
+        now_unix_secs: Some(5_000),
+    };
+    let dict_args = to_map(&json!({ "canonical": "Parakeet" }))?;
+    let err = dispatch_speak_command(
+        "speak.dictionary_add",
+        &dict_args,
+        None,
+        &fx.env,
+        &per_action_ctx,
+    )
+    .err()
+    .ok_or("expected ApprovalRequired for per-action dictionary_add")?;
+    assert_eq!(err.code, ErrorCode::ApprovalRequired);
+
+    // Mint approval token for per-action prompt-user rule and confirm execution succeeds.
+    let tok_id = "apr_1234567890abcdef1234567890abcdef".to_owned();
+    let _ = write_disk_approval_token(
+        &fx.approvals_dir,
+        &DiskApprovalToken {
+            id: tok_id.clone(),
+            command: "speak.dictionary_add".to_owned(),
+            args_hash: canonical_arguments_sha256_hex(&dict_args),
+            status: "approved".to_owned(),
+            created_at_unix_secs: 4_900,
+            expires_at_unix_secs: 5_500,
+            consumed_at_unix_secs: None,
+        },
+    )?;
+    dispatch_speak_command(
+        "speak.dictionary_add",
+        &dict_args,
+        Some(&tok_id),
+        &fx.env,
+        &per_action_ctx,
+    )
+    .map_err(|e| format!("approved per-action dictionary_add failed: {e:?}"))?;
+
+    // Non-targeted trust-boundary command executes without approval under mode = "allow".
+    dispatch_speak_command(
+        "speak.transcripts_list",
+        &Map::new(),
+        None,
+        &fx.env,
+        &per_action_ctx,
+    )
+    .map_err(|e| format!("untargeted transcripts_list should succeed: {e:?}"))?;
+
+    // 5. Precedence: stricter wins between top-level actions and services.speak.actions;
+    //    profile.actions overrides both; tool_denylist overrides everything.
+    fs::write(
+        &policy_path,
+        r#"
+schema_version = 1
+default_action = "prompt-user"
+
+[actions]
+owo_speak_transcripts_get = "allow"
+owo_speak_dictionary_add = "deny"
+
+[services.speak]
+mode = "prompt-user"
+
+[services.speak.actions]
+transcripts_get = "prompt-user"
+dictionary_add = "allow"
+transcripts_list = "allow"
+
+[profiles.ci]
+tool_denylist = ["owo_speak_feedback_purge"]
+
+[profiles.ci.actions]
+owo_speak_transcripts_get = "allow"
+"#,
+    )?;
+    fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+    let base_prec = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), None);
+    assert!(
+        find_command_spec_for_policy("speak.transcripts_get", &base_prec)
+            .ok_or("missing transcripts_get")?
+            .requires_approval,
+        "stricter prompt-user must win over allow"
+    );
+    assert!(
+        !find_command_spec_for_policy("speak.transcripts_list", &base_prec)
+            .ok_or("missing transcripts_list")?
+            .requires_approval,
+        "explicit action allow must clear requires_approval under prompt-user"
+    );
+    assert!(
+        !find_command_spec_for_policy("speak.dictionary_add", &base_prec)
+            .ok_or("missing dictionary_add")?
+            .requires_approval,
+        "denied action must not advertise requires_approval"
+    );
+    let base_ctx = DispatchContext {
+        rpc_handler: None,
+        live_state: None,
+        live_snapshot: None,
+        theme_paths: None,
+        policy: Some(&base_prec),
+        approvals_dir: Some(&fx.approvals_dir),
+        max_window_bytes: base_prec.max_window_bytes,
+        now_unix_secs: None,
+    };
+    let denied =
+        dispatch_speak_command("speak.dictionary_add", &dict_args, None, &fx.env, &base_ctx)
+            .err()
+            .ok_or("expected PolicyDenied for stricter deny")?;
+    assert_eq!(denied.code, ErrorCode::PolicyDenied);
+
+    let ci_prec = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), Some("ci"));
+    assert!(
+        !find_command_spec_for_policy("speak.transcripts_get", &ci_prec)
+            .ok_or("missing transcripts_get")?
+            .requires_approval,
+        "profile.actions allow must override top-level/service prompt-user"
+    );
+    assert!(
+        !find_command_spec_for_policy("speak.feedback_purge", &ci_prec)
+            .ok_or("missing feedback_purge")?
+            .requires_approval,
+        "tool_denylist must clear requires_approval"
+    );
+
+    // 6. Malformed action keys fail closed; empty tool_allowlist does not block;
+    //    require_touch_id is preserved when per-action prompt-user rules exist under allow;
+    //    transcript_copy_last with explicit id enforces transcripts_copy per-action rules.
+    for (label, bad_policy) in [
+        (
+            "top-level-dotted-key",
+            "schema_version = 1\n[actions]\n\"speak.dictionary_add\" = \"deny\"\n",
+        ),
+        (
+            "top-level-uppercase-key",
+            "schema_version = 1\n[actions]\nowo_speak_DictAdd = \"prompt-user\"\n",
+        ),
+        (
+            "service-action-invalid-key",
+            "schema_version = 1\n[services.speak.actions]\n\"1bad\" = \"deny\"\n",
+        ),
+        (
+            "profile-action-invalid-key",
+            "schema_version = 1\n[profiles.ci.actions]\n\"owo-speak-status\" = \"deny\"\n",
+        ),
+    ] {
+        fs::write(&policy_path, bad_policy)?;
+        fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+        let profile = if label.starts_with("profile-") {
+            Some("ci")
+        } else {
+            None
+        };
+        let bad = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), profile);
+        assert_eq!(bad.mode, PolicyTier::Off, "case {label} must fail closed");
+        assert!(bad.fail_closed_reason.is_some(), "case {label}");
+    }
+
+    fs::write(
+        &policy_path,
+        r#"
+schema_version = 1
+default_action = "allow"
+
+[services.speak]
+mode = "allow"
+require_touch_id = true
+
+[services.speak.actions]
+transcripts_copy = "prompt-user"
+
+[profiles.empty_allow]
+tool_allowlist = []
+"#,
+    )?;
+    fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+    let touch_pol = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), Some("empty_allow"));
+    assert_eq!(touch_pol.mode, PolicyTier::Allow);
+    assert!(
+        touch_pol.require_touch_id,
+        "require_touch_id must be honored when per-action prompt-user rules exist under allow"
+    );
+    assert!(
+        !touch_pol.is_blocked_by_lists("speak.status"),
+        "empty tool_allowlist = [] must not block tools"
+    );
+    let touch_ctx = DispatchContext {
+        rpc_handler: None,
+        live_state: None,
+        live_snapshot: None,
+        theme_paths: None,
+        policy: Some(&touch_pol),
+        approvals_dir: Some(&fx.approvals_dir),
+        max_window_bytes: touch_pol.max_window_bytes,
+        now_unix_secs: None,
+    };
+    let copy_args = to_map(&json!({ "id": "rec-1" }))?;
+    let copy_err = dispatch_speak_command(
+        "speak.transcript_copy_last",
+        &copy_args,
+        None,
+        &fx.env,
+        &touch_ctx,
+    )
+    .err()
+    .ok_or("expected ApprovalRequired for transcript_copy_last with id when transcripts_copy is prompt-user")?;
+    assert_eq!(copy_err.code, ErrorCode::ApprovalRequired);
+    assert_eq!(
+        copy_err
+            .data
+            .as_ref()
+            .and_then(|d| d.get("require_touch_id")),
+        Some(&json!(true))
+    );
+
+    fs::write(
+        &policy_path,
+        "schema_version = 1\ndefault_action = \"allow\"\n\n[services.speak.actions]\ntranscripts_copy = \"deny\"\n",
+    )?;
+    fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+    let deny_copy_pol = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), None);
+    let deny_copy_ctx = DispatchContext {
+        rpc_handler: None,
+        live_state: None,
+        live_snapshot: None,
+        theme_paths: None,
+        policy: Some(&deny_copy_pol),
+        approvals_dir: Some(&fx.approvals_dir),
+        max_window_bytes: deny_copy_pol.max_window_bytes,
+        now_unix_secs: None,
+    };
+    let copy_denied = dispatch_speak_command(
+        "speak.transcript_copy_last",
+        &copy_args,
+        None,
+        &fx.env,
+        &deny_copy_ctx,
+    )
+    .err()
+    .ok_or(
+        "expected PolicyDenied for transcript_copy_last with id when transcripts_copy is deny",
+    )?;
+    assert_eq!(copy_denied.code, ErrorCode::PolicyDenied);
+
+    // 7. Read-only and deny tiers keep blocked commands denied with requires_approval == false.
+    for tier in ["read-only", "deny", "off"] {
+        fx.write_policy(tier)?;
+        let pol = load_speak_mcp_policy(&cfg_dir, None, None);
+        assert!(
+            build_speak_ability_manifest_for_policy(&pol)
+                .commands
+                .iter()
+                .all(|c| !c.requires_approval),
+            "requires_approval must be false under {tier}"
+        );
+        let ctx = DispatchContext {
+            rpc_handler: None,
+            live_state: None,
+            live_snapshot: None,
+            theme_paths: None,
+            policy: Some(&pol),
+            approvals_dir: Some(&fx.approvals_dir),
+            max_window_bytes: pol.max_window_bytes,
+            now_unix_secs: None,
+        };
+        let blocked =
+            dispatch_speak_command("speak.dictionary_add", &dict_args, None, &fx.env, &ctx)
+                .err()
+                .ok_or_else(|| format!("expected PolicyDenied under {tier}"))?;
+        assert_eq!(blocked.code, ErrorCode::PolicyDenied);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn control_socket_reflects_policy_driven_requires_approval_across_absent_prompt_user_and_deny()
+-> TestResult {
+    let fx = TestFixture::new("perm06-ctrl")?;
+    fx.seed_long_transcript("rec-perm06")?;
+    let cfg_dir = fx.env.paths.config_dir();
+    let policy_path = cfg_dir.join("mcp-policy.toml");
+
+    let handle = spawn_standalone_control_socket(&fx)?;
+    let sock = handle.socket_path().to_path_buf();
+    let send_json = |val: &Value| send_control_json(&sock, val);
+
+    // 1. Absent mcp-policy.toml: manifest advertises requires_approval == false for all 21
+    //    trust-boundary abilities and control.sock executes them without approval prompts.
+    let absent_pol = load_speak_mcp_policy(&cfg_dir, None, None);
+    let absent_manifest = build_speak_ability_manifest_for_policy(&absent_pol);
+    assert!(
+        absent_manifest
+            .commands
+            .iter()
+            .all(|c| !c.requires_approval)
+    );
+
+    for (cmd, args) in [
+        ("speak.transcripts_list", json!({})),
+        ("speak.transcripts_get", json!({ "id": "rec-perm06" })),
+        (
+            "speak.dictionary_add",
+            json!({ "canonical": "Parakeet", "phonetic_aliases": ["pair a keet"] }),
+        ),
+        (
+            "speak.security_config_set",
+            json!({ "control_socket_enabled": true }),
+        ),
+    ] {
+        let resp = send_json(&json!({
+            "op": "command.invoke",
+            "command": cmd,
+            "arguments": args
+        }))?;
+        assert_eq!(
+            resp["ok"], true,
+            "expected {cmd} allowed over control.sock with absent policy: {resp}"
+        );
+    }
+
+    // 2. Opt-in prompt-user fixture: manifest advertises requires_approval == true for all 21
+    //    trust-boundary abilities and control.sock enforces apr_<hex> approval gating.
+    fx.write_policy("prompt-user")?;
+    let prompt_pol = load_speak_mcp_policy(&cfg_dir, None, None);
+    for cmd in TRUST_BOUNDARY_COMMAND_NAMES {
+        let spec = find_command_spec_for_policy(cmd, &prompt_pol)
+            .ok_or_else(|| format!("missing {cmd}"))?;
+        assert!(
+            spec.requires_approval,
+            "{cmd} must be true under prompt-user"
+        );
+    }
+
+    let denied = send_json(&json!({
+        "op": "command.invoke",
+        "command": "speak.transcripts_get",
+        "arguments": { "id": "rec-perm06" }
+    }))?;
+    assert_eq!(denied["ok"], false);
+    assert_eq!(denied["error"]["code"], "APPROVAL_REQUIRED");
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let args_map = to_map(&json!({ "id": "rec-perm06" }))?;
+    let token_id = "apr_0123456789abcdef0123456789abcdef".to_owned();
+    let _ = write_disk_approval_token(
+        &fx.approvals_dir,
+        &DiskApprovalToken {
+            id: token_id.clone(),
+            command: "speak.transcripts_get".to_owned(),
+            args_hash: canonical_arguments_sha256_hex(&args_map),
+            status: "approved".to_owned(),
+            created_at_unix_secs: now,
+            expires_at_unix_secs: now.saturating_add(600),
+            consumed_at_unix_secs: None,
+        },
+    )?;
+    let approved = send_json(&json!({
+        "op": "command.invoke",
+        "command": "speak.transcripts_get",
+        "arguments": { "id": "rec-perm06" },
+        "approval_token": token_id
+    }))?;
+    assert_eq!(
+        approved["ok"], true,
+        "approved transcripts_get failed: {approved}"
+    );
+
+    // 3. Opt-in per-action prompt-user rule under default allow.
+    fs::write(
+        &policy_path,
+        "schema_version = 1\ndefault_action = \"allow\"\n\n[services.speak]\nmode = \"allow\"\n\n[services.speak.actions]\ndictionary_add = \"prompt-user\"\n",
+    )?;
+    fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+    let pa_pol = load_speak_mcp_policy(&cfg_dir, None, None);
+    assert!(
+        find_command_spec_for_policy("speak.dictionary_add", &pa_pol)
+            .ok_or("missing dictionary_add")?
+            .requires_approval
+    );
+    assert!(
+        !find_command_spec_for_policy("speak.transcripts_list", &pa_pol)
+            .ok_or("missing transcripts_list")?
+            .requires_approval
+    );
+    let pa_gated = send_json(&json!({
+        "op": "command.invoke",
+        "command": "speak.dictionary_add",
+        "arguments": { "canonical": "Qwen" }
+    }))?;
+    assert_eq!(pa_gated["ok"], false);
+    assert_eq!(pa_gated["error"]["code"], "APPROVAL_REQUIRED");
+    let pa_open = send_json(&json!({
+        "op": "command.invoke",
+        "command": "speak.transcripts_list",
+        "arguments": {}
+    }))?;
+    assert_eq!(pa_open["ok"], true);
+
+    // 4. Opt-in read-only and deny tiers keep blocked commands denied over control.sock.
+    fx.write_policy("read-only")?;
+    let ro_ok = send_json(&json!({
+        "op": "command.invoke",
+        "command": "speak.version",
+        "arguments": {}
+    }))?;
+    assert_eq!(ro_ok["ok"], true);
+    let ro_denied = send_json(&json!({
+        "op": "command.invoke",
+        "command": "speak.dictionary_add",
+        "arguments": { "canonical": "Blocked" }
+    }))?;
+    assert_eq!(ro_denied["ok"], false);
+    assert_eq!(ro_denied["error"]["code"], "POLICY_DENIED");
+
+    fx.write_policy("deny")?;
+    let deny_resp = send_json(&json!({
+        "op": "command.invoke",
+        "command": "speak.version",
+        "arguments": {}
+    }))?;
+    assert_eq!(deny_resp["ok"], false);
+    assert_eq!(deny_resp["error"]["code"], "POLICY_DENIED");
+
+    handle.shutdown()?;
     Ok(())
 }

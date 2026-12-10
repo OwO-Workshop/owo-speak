@@ -161,13 +161,12 @@ pub(super) fn open_output_schema() -> Map<String, Value> {
     }))
 }
 
-/// Builds OwO Speak's complete `owo-ctl/v1` [`AbilityManifest`] advertised during `register`
-/// and used as the single source of truth for `owo speak <action>`, `owo mcp --service speak`,
-/// and `control.sock`.
+/// Builds OwO Speak's complete `owo-ctl/v1` [`AbilityManifest`] with `requires_approval`
+/// computed dynamically from `policy` (`false` under default-open `Allow`, `true` only for
+/// trust-boundary commands under opt-in `PromptUser` or explicit per-action `prompt-user` rules).
 #[must_use]
-pub fn build_speak_ability_manifest() -> AbilityManifest {
-    AbilityManifest {
-        commands: vec![
+pub fn build_speak_ability_manifest_for_policy(policy: &SpeakMcpPolicy) -> AbilityManifest {
+    let mut commands = vec![
             // --- Live runtime actions ---
             CommandSpec {
                 name: "speak.start_dictation".to_owned(),
@@ -348,7 +347,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                     }
                 })),
                 risk_tier: RiskTier::Privileged,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -428,7 +427,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                     }
                 })),
                 risk_tier: RiskTier::Privileged,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -510,7 +509,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -523,7 +522,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 input_schema: empty_input_schema(),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -685,7 +684,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Write,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -708,7 +707,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Write,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -762,7 +761,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -797,7 +796,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Write,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -817,7 +816,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Write,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -851,7 +850,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Write,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -871,7 +870,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Write,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -927,7 +926,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -990,7 +989,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -1010,7 +1009,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -1032,7 +1031,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -1055,7 +1054,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -1081,7 +1080,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 input_schema: empty_input_schema(),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -1114,7 +1113,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Write,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -1154,7 +1153,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -1174,7 +1173,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -1196,7 +1195,7 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 })),
                 output_schema: open_output_schema(),
                 risk_tier: RiskTier::Privileged,
-                requires_approval: true,
+                requires_approval: false,
                 async_job: false,
                 idempotent: false,
                 deprecated: false,
@@ -1226,7 +1225,15 @@ pub fn build_speak_ability_manifest() -> AbilityManifest {
                 deprecated: false,
                 since_version: None,
             },
-        ],
+        ];
+    for spec in &mut commands {
+        spec.requires_approval = policy.requires_approval(
+            &spec.name,
+            TRUST_BOUNDARY_COMMAND_NAMES.contains(&spec.name.as_str()),
+        );
+    }
+    AbilityManifest {
+        commands,
         events: vec![
             EventSpec {
                 topic: "speak.dictation.state".to_owned(),
@@ -1301,14 +1308,4 @@ pub fn mcp_wire_name(command: &str) -> Option<String> {
         .strip_prefix("speak.")
         .filter(|a| !a.is_empty() && !a.contains('.'))
         .map(|action| format!("{SPEAK_MCP_PREFIX}{action}"))
-}
-
-/// Looks up a [`CommandSpec`] by either `speak.<action>` or `owo_speak_<action>`.
-#[must_use]
-pub fn find_command_spec(name: &str) -> Option<CommandSpec> {
-    let canonical = canonical_command_name(name)?;
-    build_speak_ability_manifest()
-        .commands
-        .into_iter()
-        .find(|spec| spec.name == canonical)
 }
