@@ -15,18 +15,20 @@ use owo_app::owod_client::{
     is_security_halt_error, readiness_from_live_state, summary_state_from_live_state,
 };
 use owo_ctl::{
-    BackoffConfig, ConfigChangedParams, CtlError, CtlServerSession, CtlUnixListener, Envelope,
-    ErrorCode, EventEmitParams, HealthReportParams, HelloSnapshot, HubDrainingParams,
-    HubDrainingReason, HubHandoffMode, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PeerAuthPolicy, ProtocolVersion, ReadinessState, RegisterParams,
-    RegisterResult, ServerConfig, ServiceHealthStatus, StatePublishParams, SummaryState,
-    ThemePreset, ThemeSetParams, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
-    UpdatePrepareResult, UpdateReadinessParams, darwin_user_temp_dir, read_frame, write_frame,
+    BackoffConfig, CAPABILITY_LIFECYCLE, ConfigChangedParams, CtlError, CtlServerSession,
+    CtlUnixListener, Envelope, ErrorCode, EventEmitParams, HealthReportParams, HelloSnapshot,
+    HubDrainingParams, HubDrainingReason, HubHandoffMode, LifecycleCloseWindowsParams,
+    LifecycleCloseWindowsResult, LifecycleQuitParams, LifecycleQuitResult, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, ProtocolVersion,
+    ReadinessState, RegisterParams, RegisterResult, ServerConfig, ServiceHealthStatus,
+    StatePublishParams, SummaryState, ThemePreset, ThemeSetParams, UpdateDrainParams,
+    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
+    darwin_user_temp_dir, read_frame, write_frame,
 };
 use owo_store::{
-    ConfigReloadResponse, ControlEvent, ControlLiveState, ControlPipeMessage, LiveSessionMode,
-    ServiceRpcHandler, ServiceRpcRequest, ServiceRpcResponse, ThemeSetResponse,
-    UpdateDrainRpcResponse,
+    ConfigReloadResponse, ControlEvent, ControlLiveState, ControlPipeMessage,
+    LifecycleCloseWindowsRpcResponse, LifecycleQuitRpcResponse, LiveSessionMode, ServiceRpcHandler,
+    ServiceRpcRequest, ServiceRpcResponse, ThemeSetResponse, UpdateDrainRpcResponse,
 };
 use serde_json::{Map, Value};
 
@@ -1398,6 +1400,233 @@ fn owod_logging_changed_and_state_delta_reload_live() -> TestResult {
     let server_res = done_rx.recv_timeout(Duration::from_secs(5))?;
     client.shutdown();
     server.join().map_err(|_| "mock hub panicked")?;
+    server_res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    Ok(())
+}
+
+#[test]
+fn lifecycle_close_windows_advertises_capability_hides_hud_and_keeps_session_alive() -> TestResult {
+    let dir = ShortTempDir::new("lcw")?;
+    let sock_path = dir.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let recorded_rpcs: Arc<Mutex<Vec<ServiceRpcRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let rpcs_for_handler = Arc::clone(&recorded_rpcs);
+    let rpc_handler: ServiceRpcHandler = Arc::new(move |req| {
+        if let Ok(mut guard) = rpcs_for_handler.lock() {
+            guard.push(req.clone());
+        }
+        match req {
+            ServiceRpcRequest::LifecycleCloseWindows { .. } => Ok(
+                ServiceRpcResponse::LifecycleCloseWindows(LifecycleCloseWindowsRpcResponse {
+                    closed_count: 1,
+                    hidden: Some(true),
+                }),
+            ),
+            _ => Err(owo_store::ControlErrorBody {
+                code: "unsupported".to_owned(),
+                message: "unexpected rpc".to_owned(),
+            }),
+        }
+    });
+
+    let (done_tx, done_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+
+    let server_thread = thread::spawn(move || {
+        let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let (mut session, reg) = accept_hello_and_register(&listener)?;
+            assert!(
+                reg.capabilities.iter().any(|c| c == CAPABILITY_LIFECYCLE),
+                "register.capabilities must advertise '{CAPABILITY_LIFECYCLE}', got {:?}",
+                reg.capabilities
+            );
+            let _ = recv_notify_matching(&mut session, "health.report")?;
+            let _ = recv_notify_matching(&mut session, "update.readiness")?;
+
+            let close_id = session.send_request(
+                "lifecycle.close_windows",
+                to_map(&LifecycleCloseWindowsParams {
+                    surface: None,
+                    all: Some(true),
+                })?,
+            )?;
+            let close_res: LifecycleCloseWindowsResult = loop {
+                match session.recv_envelope()? {
+                    Envelope::ResOk { id, result } if id == close_id => {
+                        break serde_json::from_value(Value::Object(result))?;
+                    }
+                    Envelope::Notify { .. } => continue,
+                    other => {
+                        return Err(
+                            format!("expected ResOk for close_windows, got {other:?}").into()
+                        );
+                    }
+                }
+            };
+            close_res.validate()?;
+            assert_eq!(close_res.closed_count, 1);
+            assert_eq!(close_res.hidden, Some(true));
+
+            let bad_id = session.send_request("lifecycle.close_windows", Map::new())?;
+            loop {
+                match session.recv_envelope()? {
+                    Envelope::ResErr { id, error } if id == bad_id => {
+                        assert_eq!(error.code, ErrorCode::InvalidParams);
+                        break;
+                    }
+                    Envelope::Notify { .. } => continue,
+                    other => {
+                        return Err(
+                            format!("expected ResErr for invalid params, got {other:?}").into()
+                        );
+                    }
+                }
+            }
+
+            session.send_ping(42)?;
+            loop {
+                match session.recv_envelope()? {
+                    Envelope::Pong { ts_ms } => {
+                        assert_eq!(ts_ms, 42);
+                        break;
+                    }
+                    Envelope::Notify { .. } => continue,
+                    other => return Err(format!("expected Pong, got {other:?}").into()),
+                }
+            }
+            Ok(())
+        })();
+        if done_tx.send(res.map_err(|e| e.to_string())).is_err() {
+            eprintln!("test receiver dropped before server finished");
+        }
+    });
+
+    let client = OwodClientHandle::start(OwodClientConfig {
+        socket_path: Some(sock_path),
+        rpc_handler: Some(rpc_handler),
+        ..OwodClientConfig::default()
+    })?;
+
+    let server_res = done_rx.recv_timeout(Duration::from_secs(5))?;
+    assert_ne!(
+        client.state(),
+        OwodClientState::Draining,
+        "lifecycle.close_windows must not drain or exit the owod.sock session"
+    );
+    client.shutdown();
+    server_thread.join().map_err(|_| "mock hub panicked")?;
+    server_res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    let seen = recorded_rpcs.lock().map_err(|_| "lock poisoned")?;
+    assert_eq!(
+        *seen,
+        vec![ServiceRpcRequest::LifecycleCloseWindows {
+            surface: None,
+            all: Some(true),
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn lifecycle_quit_flushes_ack_before_teardown_and_exit() -> TestResult {
+    let dir = ShortTempDir::new("lq")?;
+    let sock_path = dir.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let (ack_seen_tx, ack_seen_rx) = mpsc::sync_channel::<()>(1);
+    let ack_seen_rx = Mutex::new(ack_seen_rx);
+    let (quit_rpc_tx, quit_rpc_rx) = mpsc::sync_channel::<ServiceRpcRequest>(1);
+    let rpc_handler: ServiceRpcHandler = Arc::new(move |req| match req {
+        ServiceRpcRequest::LifecycleQuit { .. } => {
+            ack_seen_rx
+                .lock()
+                .map_err(|_| owo_store::ControlErrorBody {
+                    code: "lock_poisoned".to_owned(),
+                    message: "ack barrier lock poisoned".to_owned(),
+                })?
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| owo_store::ControlErrorBody {
+                    code: "ack_order_violation".to_owned(),
+                    message: "lifecycle.quit triggered teardown before flushing ACK".to_owned(),
+                })?;
+            if quit_rpc_tx.send(req).is_err() {
+                eprintln!("quit_rpc_tx receiver dropped");
+            }
+            Ok(ServiceRpcResponse::LifecycleQuit(
+                LifecycleQuitRpcResponse {
+                    accepted: true,
+                    exiting: true,
+                },
+            ))
+        }
+        _ => Err(owo_store::ControlErrorBody {
+            code: "unsupported".to_owned(),
+            message: "unexpected rpc".to_owned(),
+        }),
+    });
+
+    let (done_tx, done_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+
+    let server_thread = thread::spawn(move || {
+        let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let (mut session, _reg) = accept_hello_and_register(&listener)?;
+            let _ = recv_notify_matching(&mut session, "health.report")?;
+            let _ = recv_notify_matching(&mut session, "update.readiness")?;
+
+            let quit_id = session.send_request(
+                "lifecycle.quit",
+                to_map(&LifecycleQuitParams {
+                    reason: Some("fleet_quit".to_owned()),
+                    deadline_ms: Some(5_000),
+                })?,
+            )?;
+            let quit_res: LifecycleQuitResult = loop {
+                match session.recv_envelope()? {
+                    Envelope::ResOk { id, result } if id == quit_id => {
+                        break serde_json::from_value(Value::Object(result))?;
+                    }
+                    Envelope::Notify { .. } => continue,
+                    other => {
+                        return Err(
+                            format!("expected ResOk for lifecycle.quit, got {other:?}").into()
+                        );
+                    }
+                }
+            };
+            quit_res.validate()?;
+            assert!(quit_res.accepted);
+            assert!(quit_res.exiting);
+
+            ack_seen_tx
+                .send(())
+                .map_err(|_| "failed to release ack barrier")?;
+            Ok(())
+        })();
+        if done_tx.send(res.map_err(|e| e.to_string())).is_err() {
+            eprintln!("test receiver dropped before server finished");
+        }
+    });
+
+    let client = OwodClientHandle::start(OwodClientConfig {
+        socket_path: Some(sock_path),
+        rpc_handler: Some(rpc_handler),
+        ..OwodClientConfig::default()
+    })?;
+
+    let server_res = done_rx.recv_timeout(Duration::from_secs(5))?;
+    let relayed = quit_rpc_rx.recv_timeout(Duration::from_secs(5))?;
+    assert_eq!(
+        relayed,
+        ServiceRpcRequest::LifecycleQuit {
+            reason: Some("fleet_quit".to_owned()),
+            deadline_ms: Some(5_000),
+        }
+    );
+    assert!(wait_for_state(&client, OwodClientState::Draining));
+
+    client.shutdown();
+    server_thread.join().map_err(|_| "mock hub panicked")?;
     server_res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     Ok(())
 }
