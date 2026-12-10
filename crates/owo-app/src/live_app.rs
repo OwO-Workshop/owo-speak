@@ -58,18 +58,19 @@ use owo_dictation::{
 };
 use owo_llm::{LifecycleConfig, LlmError, RamState};
 use owo_macos::{
-    AccessibilityStatus, AudioCaptureTccStatus, CarbonHotKeyHandle, ContextExtractError,
-    ContextExtractor, ContextExtractorConfig, ContextWorker, DaemonStatus, DictationDisplayState,
-    EditOutcome, EditWatchConfig, EventTapHandle, ExtractedContext, FnConflictStatus,
-    FocusMismatch, FocusProbeBackend, FocusSnapshot, HotkeyAction, HotkeyState, HotkeyStateMachine,
-    HotkeySummary, HudAction, HudEvent, HudState, HudStateMachine, InjectionConfig,
-    InjectionResult, KVK_ESCAPE, MacOsError, MetalWaveformRenderer, MicrophoneTccStatus,
-    OwOPillWindow, PasteboardBackend, PostPasteEditWatcher, RawTapEvent, RealAxEditProbeBackend,
-    RealContextBackend, RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend,
-    RealPasteboardBackend, Rect, RepoContext, RepoSymbol, ScreenGeometry, SharedMeterBuffer,
-    SystemSettingsPane, TccPermissionsState, TextInjector, ThemePaths, ThemeWatcher, ThreadSleeper,
-    TransientMarkers, TriggerKey, UnifiedTheme, accessibility_status, active_screen_geometry,
-    check_fn_conflict, configure_accessory_activation_policy, is_terminal_bundle,
+    AccessibilityStatus, AudioCaptureTccStatus, CameraDisclosurePublisher, CarbonHotKeyHandle,
+    ContextExtractError, ContextExtractor, ContextExtractorConfig, ContextWorker, DaemonStatus,
+    DarwinNotifier, DictationDisplayState, EditOutcome, EditWatchConfig, EventTapHandle,
+    ExtractedContext, FnConflictStatus, FocusMismatch, FocusProbeBackend, FocusSnapshot,
+    HotkeyAction, HotkeyState, HotkeyStateMachine, HotkeySummary, HudAction, HudEvent, HudState,
+    HudStateMachine, InjectionConfig, InjectionResult, KVK_ESCAPE, MacOsError,
+    MetalWaveformRenderer, MicrophoneTccStatus, OwOPillWindow, PasteboardBackend,
+    PostPasteEditWatcher, RawTapEvent, RealAxEditProbeBackend, RealContextBackend,
+    RealDirectAxBackend, RealFocusProbeBackend, RealKeyEventBackend, RealPasteboardBackend, Rect,
+    RepoContext, RepoSymbol, ScreenGeometry, SharedMeterBuffer, SystemSettingsPane,
+    TccPermissionsState, TextInjector, ThemePaths, ThemeWatcher, ThreadSleeper, TransientMarkers,
+    TriggerKey, UnifiedTheme, accessibility_status, active_screen_geometry, check_fn_conflict,
+    configure_accessory_activation_policy, current_unix_ms, is_terminal_bundle,
     microphone_authorization_status, open_system_settings_pane, request_accessibility_trust_prompt,
     request_microphone_access_prompt, request_post_event_access_prompt, resolve_theme_for_preset,
     verify_focus_same_app,
@@ -3377,6 +3378,16 @@ fn run_pipeline_worker_loop(
     let mut active_meeting: Option<LiveMeetingSession> = None;
     let mut active_meeting_id: Option<String> = None;
     let mut last_lifecycle_poll = Instant::now();
+    let mut camera_publisher = CameraDisclosurePublisher::new(paths.camera_state_path())
+        .inspect_err(|err| eprintln!("owo-ui: camera disclosure publisher unavailable: {err}"))
+        .ok();
+    sync_camera_disclosure(
+        &mut camera_publisher,
+        &worker_state.speak_config.camera,
+        false,
+        false,
+        current_unix_ms(),
+    );
 
     loop {
         let next_cmd = if active_dictation.is_some() || active_meeting.is_some() {
@@ -3646,6 +3657,7 @@ fn run_pipeline_worker_loop(
                     {
                         eprintln!("owo-ui: meeting stop at shutdown failed: {err}");
                     }
+                    drop(camera_publisher.take());
                     feedback_worker.shutdown();
                     break;
                 }
@@ -3761,9 +3773,33 @@ fn run_pipeline_worker_loop(
             }
         }
 
+        sync_camera_disclosure(
+            &mut camera_publisher,
+            &worker_state.speak_config.camera,
+            active_dictation.is_some(),
+            active_meeting.is_some(),
+            current_unix_ms(),
+        );
+
         if active_dictation.is_some() || active_meeting.is_some() {
             thread::sleep(AUDIO_POLL_SLEEP);
         }
+    }
+}
+
+/// Synchronizes the virtual camera disclosure state publisher from live worker state, logging
+/// errors without interrupting audio capture.
+fn sync_camera_disclosure<N: DarwinNotifier>(
+    publisher: &mut Option<CameraDisclosurePublisher<N>>,
+    config: &owo_core::CameraConfig,
+    is_dictating: bool,
+    is_recording: bool,
+    now_unix_ms: u64,
+) {
+    if let Some(pub_state) = publisher.as_mut()
+        && let Err(err) = pub_state.sync(config, is_dictating, is_recording, now_unix_ms)
+    {
+        eprintln!("owo-ui: camera disclosure state sync failed: {err}");
     }
 }
 
@@ -8370,6 +8406,86 @@ mod tests {
             }
         ));
         assert_eq!(cmds_off, vec![DesktopCommand::SetOwodConnected(false)]);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_camera_disclosure_sync_tracks_dictation_meeting_precedence_and_shutdown()
+    -> AppResult<()> {
+        #[derive(Clone, Default)]
+        struct CountNotifier(Arc<std::sync::atomic::AtomicUsize>);
+        impl DarwinNotifier for CountNotifier {
+            fn post(&self, _name: &str) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(manifest_dir.as_path());
+        let base = workspace_root
+            .join("target/test-tmp")
+            .join(format!("owo-app-cam-{}", std::process::id()));
+        if let Err(err) = std::fs::remove_dir_all(&base)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(AppError::Io {
+                context: "clean prior test dir",
+                source: err,
+            });
+        }
+        std::fs::create_dir_all(&base).map_err(|source| AppError::Io {
+            context: "create test dir",
+            source,
+        })?;
+        std::fs::set_permissions(
+            &base,
+            std::os::unix::fs::PermissionsExt::from_mode(owo_core::PRIVATE_DIR_MODE),
+        )
+        .map_err(|source| AppError::Io {
+            context: "chmod test dir",
+            source,
+        })?;
+        let state_path = base.join("camera-state.json");
+        let notifier = CountNotifier::default();
+        let mut publisher = Some(CameraDisclosurePublisher::with_notifier(
+            state_path.clone(),
+            notifier.clone(),
+        )?);
+        let cfg = owo_core::CameraConfig {
+            enabled: true,
+            upstream_camera_id: Some("cam-live-1".to_owned()),
+        };
+
+        let read_state = || -> AppResult<owo_macos::CameraDisclosureState> {
+            let bytes = std::fs::read(&state_path).map_err(|source| AppError::Io {
+                context: "read camera state",
+                source,
+            })?;
+            let payload: owo_macos::CameraDisclosurePayload = serde_json::from_slice(&bytes)
+                .map_err(|err| AppError::Config {
+                    context: "parse camera state",
+                    message: err.to_string(),
+                })?;
+            Ok(payload.state)
+        };
+
+        sync_camera_disclosure(&mut publisher, &cfg, true, false, 1_000);
+        assert_eq!(read_state()?, owo_macos::CameraDisclosureState::Dictating);
+
+        sync_camera_disclosure(&mut publisher, &cfg, true, true, 1_100);
+        assert_eq!(read_state()?, owo_macos::CameraDisclosureState::Recording);
+
+        drop(publisher);
+        assert_eq!(read_state()?, owo_macos::CameraDisclosureState::Off);
+        assert_eq!(notifier.0.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+        std::fs::remove_dir_all(&base).map_err(|source| AppError::Io {
+            context: "remove test dir",
+            source,
+        })?;
         Ok(())
     }
 }

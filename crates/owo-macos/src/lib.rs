@@ -19,6 +19,8 @@
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("OwO Speak targets Apple Silicon macOS (aarch64-apple-darwin) exclusively.");
 
+/// Fail-closed, status-only disclosure state publisher for the OwO Speak virtual camera extension.
+pub mod camera_disclosure;
 /// Screenshot-free `AXUIElement` context extractor and background worker.
 pub mod context;
 /// Wispr-style local post-paste macOS Accessibility edit watcher state machine.
@@ -46,6 +48,13 @@ pub mod status;
 /// Standalone-first Unified OwO Theme Loader (`owo.toml` + `themes.json` + hot-reload).
 pub mod theme;
 
+pub use camera_disclosure::{
+    CAMERA_STATE_DARWIN_NOTIFICATION, CAMERA_STATE_ENV_VAR, CAMERA_STATE_FILENAME,
+    CAMERA_STATE_SCHEMA_VERSION, CameraDisclosurePayload, CameraDisclosurePublisher,
+    CameraDisclosureState, DEFAULT_CAMERA_HEARTBEAT_INTERVAL_MS, DEFAULT_CAMERA_STATE_TTL_MS,
+    DarwinNotifier, SystemDarwinNotifier, current_unix_ms, resolve_camera_state_path,
+    resolve_disclosure_state,
+};
 pub use context::{
     AX_MESSAGING_TIMEOUT_SECS, AxQueryError, ContextExtractError, ContextExtractor,
     ContextExtractorConfig, ContextWorker, ExtractedContext, FrontmostApp, RawAxSnapshot,

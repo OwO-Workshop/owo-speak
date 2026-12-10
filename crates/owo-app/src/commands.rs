@@ -40,8 +40,9 @@ use owo_eval::schema::{
 };
 use owo_llm::{CleanupBackend, CleanupRequest, DeterministicCleanupBackend};
 use owo_macos::{
-    AccessibilityStatus, FnConflictStatus, PasteboardBackend, RealPasteboardBackend,
-    TransientMarkers, TriggerKey, accessibility_status, check_fn_conflict,
+    AccessibilityStatus, CAMERA_STATE_ENV_VAR, FnConflictStatus, PasteboardBackend,
+    RealPasteboardBackend, TransientMarkers, TriggerKey, accessibility_status, check_fn_conflict,
+    resolve_camera_state_path,
 };
 use owo_meeting::{
     FixtureAudioChunk, FixtureMicSource, FixtureTapSource, MeetingConfig, MeetingSession, TapMode,
@@ -138,6 +139,16 @@ impl AppPaths {
     #[must_use]
     pub fn feedback_dir(&self) -> PathBuf {
         self.app_support_dir.join("feedback")
+    }
+
+    /// Resolves the camera disclosure state JSON path, honoring `OWO_SPEAK_CAMERA_STATE_PATH`
+    /// when set and non-empty, otherwise `<app_support_dir>/camera-state.json`.
+    #[must_use]
+    pub fn camera_state_path(&self) -> PathBuf {
+        resolve_camera_state_path(
+            &self.app_support_dir,
+            std::env::var_os(CAMERA_STATE_ENV_VAR).as_deref(),
+        )
     }
 
     /// Resolves the parent directory containing `speak.toml` (`~/.config/owo`).

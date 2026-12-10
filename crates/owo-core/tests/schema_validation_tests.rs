@@ -5,10 +5,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use owo_core::{
-    AsrModel, CleanupBackendKind, CleanupModel, ComputeUnits, MAX_PUBLIC_GLOSSARY_ITEMS,
-    MAX_PUBLIC_GLOSSARY_TERM_CHARS, OwoError, PillPosition, SPEAK_CONFIG_SCHEMA_VERSION,
-    SpeakConfig, SpotterModel, TriggerMode, VAULT_CIPHER, VAULT_ENVELOPE_FORMAT,
-    VAULT_KEYCHAIN_ACCESSIBILITY,
+    AsrModel, CameraConfig, CleanupBackendKind, CleanupModel, ComputeUnits, MAX_CAMERA_ID_CHARS,
+    MAX_PUBLIC_GLOSSARY_ITEMS, MAX_PUBLIC_GLOSSARY_TERM_CHARS, OwoError, PillPosition,
+    SPEAK_CONFIG_SCHEMA_VERSION, SpeakConfig, SpotterModel, TriggerMode, VAULT_CIPHER,
+    VAULT_ENVELOPE_FORMAT, VAULT_KEYCHAIN_ACCESSIBILITY,
 };
 use serde_json::Value;
 
@@ -493,4 +493,82 @@ fn top_level_mux_control_socket_enabled_aligns_with_canonical_schema()
     let reparsed = SpeakConfig::from_toml_str(&serialized)?;
     assert_eq!(reparsed, disabled);
     Ok(())
+}
+
+#[test]
+fn camera_config_defaults_parse_roundtrip_and_validate() -> Result<(), Box<dyn std::error::Error>> {
+    let default_cfg = SpeakConfig::default();
+    assert_eq!(
+        default_cfg.camera,
+        CameraConfig {
+            enabled: false,
+            upstream_camera_id: None,
+        }
+    );
+    assert!(default_cfg.camera.is_default());
+
+    let parsed = SpeakConfig::from_toml_str(
+        "schema_version = 1\n\n[camera]\nenabled = true\nupstream_camera_id = \"0x1420000005ac8514\"\n",
+    )?;
+    assert!(parsed.camera.enabled);
+    assert_eq!(
+        parsed.camera.upstream_camera_id.as_deref(),
+        Some("0x1420000005ac8514")
+    );
+    assert!(!parsed.camera.is_default());
+
+    let serialized = toml::to_string_pretty(&parsed)?;
+    assert!(serialized.contains("[camera]"));
+    let roundtrip = SpeakConfig::from_toml_str(&serialized)?;
+    assert_eq!(roundtrip, parsed);
+
+    let enabled_only =
+        SpeakConfig::from_toml_str("schema_version = 1\n\n[camera]\nenabled = true\n")?;
+    assert!(enabled_only.camera.enabled);
+    assert_eq!(enabled_only.camera.upstream_camera_id, None);
+    Ok(())
+}
+
+#[test]
+fn camera_config_rejects_invalid_upstream_camera_id_and_unknown_fields() {
+    assert!(matches!(
+        SpeakConfig::from_toml_str("schema_version = 1\n\n[camera]\nupstream_camera_id = \"\"\n"),
+        Err(OwoError::ConfigValidation {
+            field: "camera.upstream_camera_id",
+            ..
+        })
+    ));
+    assert!(matches!(
+        SpeakConfig::from_toml_str(
+            "schema_version = 1\n\n[camera]\nupstream_camera_id = \"   \"\n"
+        ),
+        Err(OwoError::ConfigValidation {
+            field: "camera.upstream_camera_id",
+            ..
+        })
+    ));
+    assert!(matches!(
+        SpeakConfig::from_toml_str(
+            "schema_version = 1\n\n[camera]\nupstream_camera_id = \"cam\\n1\"\n"
+        ),
+        Err(OwoError::ConfigValidation {
+            field: "camera.upstream_camera_id",
+            ..
+        })
+    ));
+    let overlong = format!(
+        "schema_version = 1\n\n[camera]\nupstream_camera_id = \"{}\"\n",
+        "c".repeat(MAX_CAMERA_ID_CHARS + 1)
+    );
+    assert!(matches!(
+        SpeakConfig::from_toml_str(&overlong),
+        Err(OwoError::ConfigValidation {
+            field: "camera.upstream_camera_id",
+            ..
+        })
+    ));
+    assert!(matches!(
+        SpeakConfig::from_toml_str("schema_version = 1\n\n[camera]\nunknown_flag = true\n"),
+        Err(OwoError::ConfigParse { .. })
+    ));
 }
