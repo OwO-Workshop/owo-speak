@@ -101,14 +101,6 @@ pub const TRUST_BOUNDARY_COMMAND_NAMES: &[&str] = &[
     "speak.transcripts_export",
 ];
 
-/// Returns `true` when `name` (`speak.<action>` or `owo_speak_<action>`) is one of the 21
-/// trust-boundary commands gated under opt-in `prompt-user` policy.
-#[must_use]
-pub fn is_trust_boundary_command(name: &str) -> bool {
-    canonical_command_name(name)
-        .is_some_and(|canonical| TRUST_BOUNDARY_COMMAND_NAMES.contains(&canonical.as_str()))
-}
-
 /// Builds OwO Speak's complete `owo-ctl/v1` [`AbilityManifest`] under default-open
 /// [`SpeakMcpPolicy::standalone_default`] (`PolicyTier::Allow`, zero hardcoded approval prompts).
 #[must_use]
@@ -508,6 +500,9 @@ fn enforce_standalone_policy(
     policy: &SpeakMcpPolicy,
     ctx: &DispatchContext<'_>,
 ) -> Result<(), ErrorObject> {
+    if let Some(reason) = &policy.fail_closed_reason {
+        return Err(ErrorObject::new(ErrorCode::PolicyDenied, reason.clone()));
+    }
     if policy
         .tool_denylist
         .iter()
@@ -519,12 +514,42 @@ fn enforce_standalone_policy(
         ));
     }
     if let Some(allowlist) = &policy.tool_allowlist
+        && !allowlist.is_empty()
         && !allowlist.iter().any(|t| t == wire_name || t == &spec.name)
     {
         return Err(ErrorObject::new(
             ErrorCode::PolicyDenied,
             "tool not present in active mcp-policy.toml tool_allowlist",
         ));
+    }
+
+    if spec.name == "speak.transcript_copy_last"
+        && arguments
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        if policy.is_blocked_by_lists("speak.transcripts_copy")
+            || policy.action_decision("speak.transcripts_copy") == Some(ActionDecision::Deny)
+        {
+            return Err(ErrorObject::new(
+                ErrorCode::PolicyDenied,
+                "Copying a specific transcript by ID is denied by mcp-policy.toml rules on speak.transcripts_copy.",
+            ));
+        }
+        if policy.requires_approval("speak.transcripts_copy", true) {
+            let mut err = ErrorObject::new(
+                ErrorCode::ApprovalRequired,
+                "Copying a specific transcript by ID requires approval via speak.transcripts_copy.",
+            );
+            err.data = Some(json_object(build_approval_required_data(
+                "speak.transcripts_copy",
+                "owo_speak_transcripts_copy",
+                arguments,
+                policy,
+            )));
+            return Err(err);
+        }
     }
 
     if let Some(decision) = policy.action_decision(&spec.name) {

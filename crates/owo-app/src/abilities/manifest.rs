@@ -1227,8 +1227,10 @@ pub fn build_speak_ability_manifest_for_policy(policy: &SpeakMcpPolicy) -> Abili
             },
         ];
     for spec in &mut commands {
-        spec.requires_approval =
-            policy.requires_approval(&spec.name, is_trust_boundary_command(&spec.name));
+        spec.requires_approval = policy.requires_approval(
+            &spec.name,
+            TRUST_BOUNDARY_COMMAND_NAMES.contains(&spec.name.as_str()),
+        );
     }
     AbilityManifest {
         commands,

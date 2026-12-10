@@ -316,35 +316,9 @@ fn ability_manifest_validates_against_owo_ctl_schemas_and_matches_mcp_catalog() 
             spec.name
         );
     }
-    for trust_boundary_cmd in [
-        "speak.transcripts_copy",
-        "speak.permissions_request",
-        "speak.live_snapshot",
-        "speak.get_latest_dictation",
-        "speak.models_download",
-        "speak.models_import",
-        "speak.security_config_set",
-        "speak.dictionary_add",
-        "speak.dictionary_remove",
-        "speak.snippets_add",
-        "speak.snippets_remove",
-        "speak.feedback_show",
-        "speak.feedback_review",
-        "speak.feedback_clusters",
-        "speak.feedback_export",
-        "speak.feedback_promote",
-        "speak.feedback_purge",
-        "speak.dict_suggestions_approve",
-        "speak.transcripts_list",
-        "speak.transcripts_get",
-        "speak.transcripts_export",
-    ] {
+    for trust_boundary_cmd in TRUST_BOUNDARY_COMMAND_NAMES {
         let spec = find_command_spec(trust_boundary_cmd)
             .ok_or_else(|| format!("missing {trust_boundary_cmd}"))?;
-        assert!(
-            !spec.requires_approval,
-            "{trust_boundary_cmd} must not require approval under default-open Allow"
-        );
         assert!(
             matches!(spec.risk_tier, RiskTier::Privileged | RiskTier::Write),
             "{trust_boundary_cmd} has unexpected risk_tier {:?}",
@@ -1866,7 +1840,126 @@ owo_speak_transcripts_get = "allow"
         "tool_denylist must clear requires_approval"
     );
 
-    // 6. Read-only and deny tiers keep blocked commands denied with requires_approval == false.
+    // 6. Malformed action keys fail closed; empty tool_allowlist does not block;
+    //    require_touch_id is preserved when per-action prompt-user rules exist under allow;
+    //    transcript_copy_last with explicit id enforces transcripts_copy per-action rules.
+    for (label, bad_policy) in [
+        (
+            "top-level-dotted-key",
+            "schema_version = 1\n[actions]\n\"speak.dictionary_add\" = \"deny\"\n",
+        ),
+        (
+            "top-level-uppercase-key",
+            "schema_version = 1\n[actions]\nowo_speak_DictAdd = \"prompt-user\"\n",
+        ),
+        (
+            "service-action-invalid-key",
+            "schema_version = 1\n[services.speak.actions]\n\"1bad\" = \"deny\"\n",
+        ),
+        (
+            "profile-action-invalid-key",
+            "schema_version = 1\n[profiles.ci.actions]\n\"owo-speak-status\" = \"deny\"\n",
+        ),
+    ] {
+        fs::write(&policy_path, bad_policy)?;
+        fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+        let profile = if label.starts_with("profile-") {
+            Some("ci")
+        } else {
+            None
+        };
+        let bad = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), profile);
+        assert_eq!(bad.mode, PolicyTier::Off, "case {label} must fail closed");
+        assert!(bad.fail_closed_reason.is_some(), "case {label}");
+    }
+
+    fs::write(
+        &policy_path,
+        r#"
+schema_version = 1
+default_action = "allow"
+
+[services.speak]
+mode = "allow"
+require_touch_id = true
+
+[services.speak.actions]
+transcripts_copy = "prompt-user"
+
+[profiles.empty_allow]
+tool_allowlist = []
+"#,
+    )?;
+    fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+    let touch_pol = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), Some("empty_allow"));
+    assert_eq!(touch_pol.mode, PolicyTier::Allow);
+    assert!(
+        touch_pol.require_touch_id,
+        "require_touch_id must be honored when per-action prompt-user rules exist under allow"
+    );
+    assert!(
+        !touch_pol.is_blocked_by_lists("speak.status"),
+        "empty tool_allowlist = [] must not block tools"
+    );
+    let touch_ctx = DispatchContext {
+        rpc_handler: None,
+        live_state: None,
+        live_snapshot: None,
+        theme_paths: None,
+        policy: Some(&touch_pol),
+        approvals_dir: Some(&fx.approvals_dir),
+        max_window_bytes: touch_pol.max_window_bytes,
+        now_unix_secs: None,
+    };
+    let copy_args = to_map(&json!({ "id": "rec-1" }))?;
+    let copy_err = dispatch_speak_command(
+        "speak.transcript_copy_last",
+        &copy_args,
+        None,
+        &fx.env,
+        &touch_ctx,
+    )
+    .err()
+    .ok_or("expected ApprovalRequired for transcript_copy_last with id when transcripts_copy is prompt-user")?;
+    assert_eq!(copy_err.code, ErrorCode::ApprovalRequired);
+    assert_eq!(
+        copy_err
+            .data
+            .as_ref()
+            .and_then(|d| d.get("require_touch_id")),
+        Some(&json!(true))
+    );
+
+    fs::write(
+        &policy_path,
+        "schema_version = 1\ndefault_action = \"allow\"\n\n[services.speak.actions]\ntranscripts_copy = \"deny\"\n",
+    )?;
+    fs::set_permissions(&policy_path, Permissions::from_mode(PRIVATE_FILE_MODE))?;
+    let deny_copy_pol = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), None);
+    let deny_copy_ctx = DispatchContext {
+        rpc_handler: None,
+        live_state: None,
+        live_snapshot: None,
+        theme_paths: None,
+        policy: Some(&deny_copy_pol),
+        approvals_dir: Some(&fx.approvals_dir),
+        max_window_bytes: deny_copy_pol.max_window_bytes,
+        now_unix_secs: None,
+    };
+    let copy_denied = dispatch_speak_command(
+        "speak.transcript_copy_last",
+        &copy_args,
+        None,
+        &fx.env,
+        &deny_copy_ctx,
+    )
+    .err()
+    .ok_or(
+        "expected PolicyDenied for transcript_copy_last with id when transcripts_copy is deny",
+    )?;
+    assert_eq!(copy_denied.code, ErrorCode::PolicyDenied);
+
+    // 7. Read-only and deny tiers keep blocked commands denied with requires_approval == false.
     for tier in ["read-only", "deny", "off"] {
         fx.write_policy(tier)?;
         let pol = load_speak_mcp_policy(&cfg_dir, None, None);

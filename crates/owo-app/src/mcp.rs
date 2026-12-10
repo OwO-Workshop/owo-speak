@@ -184,20 +184,24 @@ impl SpeakMcpPolicy {
     }
 
     /// Returns `true` when `canonical_name` (`speak.<action>`) is blocked by `tool_denylist` or
-    /// omitted from an active `tool_allowlist`.
+    /// omitted from a non-empty active `tool_allowlist`.
     #[must_use]
     pub fn is_blocked_by_lists(&self, canonical_name: &str) -> bool {
-        let wire_name = canonical_name
-            .strip_prefix("speak.")
-            .filter(|a| !a.is_empty() && !a.contains('.'))
-            .map(|a| format!("owo_speak_{a}"));
+        let non_empty_allowlist = self
+            .tool_allowlist
+            .as_deref()
+            .filter(|list| !list.is_empty());
+        if self.tool_denylist.is_empty() && non_empty_allowlist.is_none() {
+            return false;
+        }
+        let wire_name = crate::abilities::mcp_wire_name(canonical_name);
         let matches = |entry: &str| {
             entry == canonical_name || wire_name.as_deref().is_some_and(|wire| entry == wire)
         };
         if self.tool_denylist.iter().any(|t| matches(t)) {
             return true;
         }
-        if let Some(allowlist) = &self.tool_allowlist
+        if let Some(allowlist) = non_empty_allowlist
             && !allowlist.iter().any(|t| matches(t))
         {
             return true;
@@ -213,12 +217,13 @@ impl SpeakMcpPolicy {
 
     /// Computes policy-driven `requires_approval` for canonical `speak.<action>`.
     ///
-    /// Resolves to `false` under default-open [`PolicyTier::Allow`], `read-only`, `off`/`deny`,
-    /// or list-blocked commands; resolves to `true` only under opt-in [`PolicyTier::PromptUser`]
-    /// for trust-boundary commands or an explicit per-action `prompt-user` rule.
+    /// Resolves to `false` under fail-closed state, default-open [`PolicyTier::Allow`],
+    /// `read-only`, `off`/`deny`, or list-blocked commands; resolves to `true` only under opt-in
+    /// [`PolicyTier::PromptUser`] for trust-boundary commands or an explicit per-action
+    /// `prompt-user` rule.
     #[must_use]
     pub fn requires_approval(&self, canonical_name: &str, trust_boundary: bool) -> bool {
-        if self.is_blocked_by_lists(canonical_name) {
+        if self.fail_closed_reason.is_some() || self.is_blocked_by_lists(canonical_name) {
             return false;
         }
         if let Some(decision) = self.action_decision(canonical_name) {
@@ -306,6 +311,48 @@ const fn default_max_window_bytes() -> usize {
 
 const fn default_lease_ttl_secs() -> u64 {
     MAX_LEASE_TTL_SECS
+}
+
+fn is_valid_wire_tool_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("owo_") else {
+        return false;
+    };
+    let Some((service, action)) = rest.split_once('_') else {
+        return false;
+    };
+    !service.is_empty()
+        && service
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && !action.is_empty()
+        && action
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn is_valid_service_action_key(action: &str) -> bool {
+    let bytes = action.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn apply_wire_action_overrides(
+    raw: &BTreeMap<String, ActionDecision>,
+    scope: &str,
+    out: &mut BTreeMap<String, ActionDecision>,
+) -> Result<(), String> {
+    for (wire_key, decision) in raw {
+        if !is_valid_wire_tool_key(wire_key) {
+            return Err(format!("invalid action key `{wire_key}` in {scope}"));
+        }
+        if let Some(action) = wire_key.strip_prefix("owo_speak_") {
+            out.insert(format!("speak.{action}"), *decision);
+        }
+    }
+    Ok(())
 }
 
 /// Loads and validates `mcp-policy.toml` (mode `0600`, non-symlink, `<= 64 KiB`).
@@ -413,15 +460,10 @@ pub fn load_speak_mcp_policy(
     let mut lease_ttl_secs = MAX_LEASE_TTL_SECS;
 
     let mut action_overrides: BTreeMap<String, ActionDecision> = BTreeMap::new();
-    for (wire_key, decision) in &parsed.actions {
-        if let Some(action) = wire_key.strip_prefix("owo_speak_") {
-            if action.is_empty() || action.contains('.') {
-                return SpeakMcpPolicy::fail_closed(format!(
-                    "invalid speak action key `{wire_key}` in top-level actions"
-                ));
-            }
-            action_overrides.insert(format!("speak.{action}"), *decision);
-        }
+    if let Err(reason) =
+        apply_wire_action_overrides(&parsed.actions, "top-level actions", &mut action_overrides)
+    {
+        return SpeakMcpPolicy::fail_closed(reason);
     }
 
     if let Some(s) = speak_cfg {
@@ -445,7 +487,7 @@ pub fn load_speak_mcp_policy(
             ));
         }
         for (action, decision) in &s.actions {
-            if action.is_empty() || action.contains('.') {
+            if !is_valid_service_action_key(action) {
                 return SpeakMcpPolicy::fail_closed(format!(
                     "invalid services.speak.actions key `{action}`"
                 ));
@@ -476,21 +518,21 @@ pub fn load_speak_mcp_policy(
         if let Some(tier) = prof.services.as_ref().and_then(|s| s.speak) {
             mode = tier;
         }
-        for (wire_key, decision) in &prof.actions {
-            if let Some(action) = wire_key.strip_prefix("owo_speak_") {
-                if action.is_empty() || action.contains('.') {
-                    return SpeakMcpPolicy::fail_closed(format!(
-                        "invalid speak action key `{wire_key}` in profile `{profile_name}`"
-                    ));
-                }
-                action_overrides.insert(format!("speak.{action}"), *decision);
-            }
+        if let Err(reason) = apply_wire_action_overrides(
+            &prof.actions,
+            &format!("profile `{profile_name}` actions"),
+            &mut action_overrides,
+        ) {
+            return SpeakMcpPolicy::fail_closed(reason);
         }
         tool_allowlist = prof.tool_allowlist.clone();
         tool_denylist = prof.tool_denylist.clone();
     }
 
-    let require_touch_id = if mode == PolicyTier::Allow {
+    let has_prompt_action = action_overrides
+        .values()
+        .any(|&d| d == ActionDecision::PromptUser);
+    let require_touch_id = if mode == PolicyTier::Allow && !has_prompt_action {
         false
     } else {
         explicit_require_touch_id.unwrap_or(matches!(mode, PolicyTier::PromptUser))
