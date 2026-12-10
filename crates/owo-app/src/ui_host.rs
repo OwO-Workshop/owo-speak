@@ -173,3 +173,28 @@ impl UiHostController {
         self.shmem_ring.zeroize_payloads();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_trigger_key_supports_cmd_o_and_fn_variants() {
+        assert_eq!(parse_trigger_key("⌘O"), Some(TriggerKey::CommandO));
+        assert_eq!(parse_trigger_key("cmd+o"), Some(TriggerKey::CommandO));
+        assert_eq!(parse_trigger_key("fn"), Some(TriggerKey::Fn));
+        assert_eq!(
+            parse_trigger_key("right-option"),
+            Some(TriggerKey::RightOption)
+        );
+        assert_eq!(parse_trigger_key("unknown-key"), None);
+    }
+
+    #[test]
+    fn ui_host_config_respects_env_override_precedence() {
+        let mut speak_cfg = SpeakConfig::default();
+        speak_cfg.runtime.hotkeys.dictation_shortcut = "fn".to_owned();
+        let cfg = UiHostConfig::from_speak_config_with_env(&speak_cfg, Some("⌘O"));
+        assert_eq!(cfg.hotkey.trigger, TriggerKey::CommandO);
+    }
+}

@@ -1,4 +1,4 @@
-/* OwO Speak standalone UI runtime (strict-CSP pure DOM, zero innerHTML). */
+/* OwO Speak standalone & embedded UI runtime (strict-CSP pure DOM, zero innerHTML). */
 (function initOwOSpeakApp() {
   'use strict';
 
@@ -6,16 +6,29 @@
   const MAX_LIVE_TURNS = 200;
 
   const SECTIONS = [
+    { id: 'transcript', label: 'Transcript' },
     { id: 'overview', label: 'Overview' },
-    { id: 'transcript', label: 'Live Transcript' },
     { id: 'settings', label: 'Settings' },
     { id: 'permissions', label: 'Permissions' },
   ];
 
   const SPEAK_TRIGGER_MODES = [
+    { value: 'cmd-o-double-tap', label: '⌘O (double-tap)' },
     { value: 'fn-hold-or-double-tap', label: 'Fn (hold or double-tap)' },
     { value: 'pad-talk-key', label: 'OwO Pad talk key' },
     { value: 'custom', label: 'Custom shortcut' },
+  ];
+
+  const SPEAK_INPUT_DEVICES = [
+    { value: 'default', label: 'System Default Microphone' },
+    { value: 'built-in', label: 'Built-in Microphone' },
+    { value: 'usb-mic', label: 'USB / External Microphone' },
+  ];
+
+  const SPEAK_OUTPUT_DEVICES = [
+    { value: 'system-default', label: 'ScreenCaptureKit (System Audio)' },
+    { value: 'built-in-out', label: 'Built-in Output' },
+    { value: 'external-out', label: 'External Headphones' },
   ];
 
   const SPEAK_PILL_POSITIONS = [
@@ -26,7 +39,16 @@
 
   const SPEAK_ASR_MODELS = [
     { value: 'parakeet-tdt-0.6b-ane', label: 'Parakeet TDT 0.6B (ANE)' },
-    { value: 'whisper-large-v3-turbo-mlx', label: 'Whisper Large v3 Turbo (MLX)' },
+    { value: 'whisper-large-v3-turbo-mlx', label: 'Whisper Large v3 Turbo (Metal)' },
+  ];
+
+  const SPEAK_ASR_LANGUAGES = [
+    { value: 'en', label: 'English (en)' },
+    { value: 'auto', label: 'Auto-detect' },
+    { value: 'es', label: 'Spanish (es)' },
+    { value: 'fr', label: 'French (fr)' },
+    { value: 'de', label: 'German (de)' },
+    { value: 'ja', label: 'Japanese (ja)' },
   ];
 
   const SPEAK_CLEANUP_MODELS = [
@@ -35,9 +57,24 @@
   ];
 
   const SPEAK_PERMISSIONS = [
-    { id: 'microphone', label: 'Microphone' },
-    { id: 'accessibility', label: 'Accessibility' },
-    { id: 'audio_capture', label: 'System Audio' },
+    {
+      id: 'microphone',
+      label: 'Microphone Access (Me stream)',
+      detail: 'Captures local microphone audio for dictation and Me turns',
+      pane: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
+    },
+    {
+      id: 'audio_capture',
+      label: 'Screen & System Audio Recording (Others)',
+      detail: 'Captures remote meeting audio via ScreenCaptureKit',
+      pane: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+    },
+    {
+      id: 'accessibility',
+      label: 'Accessibility (Global Hotkey)',
+      detail: 'Enables global ⌘O double-tap hotkey and transient auto-paste',
+      pane: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
+    },
   ];
 
   const TCC_LABELS = {
@@ -60,14 +97,21 @@
   };
 
   const state = {
-    section: 'overview',
+    section: 'transcript',
     consoleOpen: false,
-    consoleLines: ['OwO Speak standalone UI initialized (zero-network local mode).'],
+    consoleLines: ['OwO Speak UI initialized (zero-network local mode).'],
     config: {
       pill: {
-        trigger_mode: 'fn-hold-or-double-tap',
+        trigger_mode: 'cmd-o-double-tap',
         enabled: true,
         position: 'bottom-center',
+      },
+      audio: {
+        input_device: 'default',
+        output_device: 'system-default',
+      },
+      dictation: {
+        auto_paste: true,
       },
       cleanup: {
         enabled: true,
@@ -75,6 +119,7 @@
       },
       asr: {
         model: 'parakeet-tdt-0.6b-ane',
+        language: 'en',
       },
       meetings: {
         enabled: true,
@@ -84,8 +129,8 @@
     },
     permissions: {
       microphone: 'granted',
-      accessibility: 'not_trusted',
       audio_capture: 'unverified_until_capture',
+      accessibility: 'not_trusted',
     },
     live: {
       mode: 'idle',
@@ -93,6 +138,7 @@
       finals: [],
       partials: new Map(),
       flaggedSeqs: new Set(),
+      speakerFilter: 'all',
       flaggedOnly: false,
       autoScroll: true,
       lastSeq: 0,
@@ -110,6 +156,8 @@
     productBadge: null,
     transportPill: null,
     modeBadge: null,
+    subnavStatus: null,
+    sessionTag: null,
     actionButtons: {},
     transcriptViewport: null,
     transcriptEmpty: null,
@@ -174,6 +222,10 @@
     return spaced.charAt(0).toUpperCase() + spaced.slice(1);
   }
 
+  function isPermissionHealthy(raw) {
+    return raw === 'granted' || raw === 'trusted' || raw === 'active_audio_detected';
+  }
+
   function permissionPillClass(raw) {
     switch (raw) {
       case 'granted':
@@ -193,13 +245,17 @@
     }
   }
 
-  function speakerPillClass(speaker) {
-    const s = String(speaker || '').toLowerCase();
-    if (s === 'me' || s === 'you') return 'owo-speaker-pill owo-speaker-pill--me';
-    if (s.includes('2') || s === 's2') return 'owo-speaker-pill owo-speaker-pill--s2';
-    if (s.includes('3') || s === 's3') return 'owo-speaker-pill owo-speaker-pill--s3';
-    if (s.includes('4') || s === 's4') return 'owo-speaker-pill owo-speaker-pill--s4';
-    return 'owo-speaker-pill owo-speaker-pill--s1';
+  function isMeSpeaker(speaker) {
+    const s = String(speaker || '').trim().toLowerCase();
+    return s === 'me' || s === 'you';
+  }
+
+  function speakerDotClass(speaker) {
+    const s = String(speaker || '').trim().toLowerCase();
+    if (s === 'me' || s === 'you') return 'owo-speaker-dot owo-speaker-dot--me';
+    if (s.includes('3') || s === 's3') return 'owo-speaker-dot owo-speaker-dot--s3';
+    if (s.includes('4') || s === 's4') return 'owo-speaker-dot owo-speaker-dot--s4';
+    return 'owo-speaker-dot owo-speaker-dot--other';
   }
 
   function formatTranscriptTime(ms) {
@@ -210,6 +266,11 @@
     const mins = Math.floor(totalSec / 60);
     const secs = totalSec % 60;
     return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+
+  function lookupLabel(options, value, fallback) {
+    const found = options.find((item) => item.value === value);
+    return found ? found.label : fallback || String(value || '');
   }
 
   function setConfigPath(key, rawValue) {
@@ -226,6 +287,29 @@
     state.config[section][field] = rawValue;
   }
 
+  function updateSubnavStatus() {
+    const badge = refs.subnavStatus;
+    if (!badge || !badge.isConnected) return;
+
+    if (state.section === 'permissions') {
+      const healthyCount = SPEAK_PERMISSIONS.filter((p) => isPermissionHealthy(state.permissions[p.id])).length;
+      const allOk = healthyCount === SPEAK_PERMISSIONS.length;
+      badge.className = allOk ? 'owo-pill owo-pill--happy owo-subnav-status' : 'owo-pill owo-pill--working owo-subnav-status';
+      badge.textContent = allOk ? 'All Granted' : `${healthyCount}/${SPEAK_PERMISSIONS.length} Granted`;
+      return;
+    }
+
+    if (state.section === 'settings') {
+      badge.className = 'owo-pill owo-pill--idle owo-subnav-status';
+      badge.textContent = 'Local ANE / Metal';
+      return;
+    }
+
+    const active = state.live.mode !== 'idle';
+    badge.className = active ? 'owo-pill owo-pill--happy owo-subnav-status' : 'owo-pill owo-pill--idle owo-subnav-status';
+    badge.textContent = active ? 'LIVE · LOCAL' : 'IDLE · LOCAL';
+  }
+
   function updateProductBadgeState() {
     if (!refs.productBadge) return;
     const nextState = state.live.mode === 'idle' ? 'idle' : 'working';
@@ -237,7 +321,7 @@
     if (refs.modeBadge && refs.modeBadge.isConnected) {
       refs.modeBadge.textContent = MODE_LABELS[mode] || 'Idle';
       refs.modeBadge.className =
-        mode === 'idle' ? 'owo-pill owo-pill--idle' : 'owo-pill owo-pill--working';
+        mode === 'idle' ? 'owo-pill owo-pill--idle' : 'owo-pill owo-pill--happy';
     }
     if (refs.actionButtons.startDictation && refs.actionButtons.startDictation.isConnected) {
       refs.actionButtons.startDictation.disabled = mode !== 'idle';
@@ -252,6 +336,7 @@
       refs.actionButtons.stopMeeting.disabled = mode !== 'meeting';
     }
     updateProductBadgeState();
+    updateSubnavStatus();
   }
 
   function updatePermissionBadges() {
@@ -263,6 +348,7 @@
       pill.textContent = humanizeTccStatus(raw);
       pill.setAttribute('data-tcc-raw', raw);
     }
+    updateSubnavStatus();
   }
 
   function syncToggleControl(key, label, value) {
@@ -339,6 +425,28 @@
     }
   }
 
+  async function openPermissionSettings(perm) {
+    if (hasLiveBackend()) {
+      try {
+        await window.OwOUI.call('/api/svc/speak/open_permission_settings', {
+          permission: perm.id,
+          pane: perm.pane,
+        });
+        logConsole(`Opened System Settings for ${perm.label}`);
+        if (window.OwOUI) {
+          window.OwOUI.toast(`Opened ${perm.label} settings`, 'ok', 1800);
+        }
+        return;
+      } catch (err) {
+        logConsole(`Open System Settings fallback (${perm.id}): ${err.message || err}`);
+      }
+    }
+    logConsole(`System Settings pane: ${perm.pane}`);
+    if (window.OwOUI) {
+      window.OwOUI.toast(`Open System Settings → ${perm.label}`, 'ok', 2200);
+    }
+  }
+
   function buildTurnNode(turnKey, entry) {
     const turn = el('article', 'owo-transcript-turn');
     turn.setAttribute('data-turn-key', turnKey);
@@ -347,22 +455,31 @@
 
     const head = el('div', 'owo-transcript-turn-head');
     const meta = el('div', 'owo-transcript-turn-meta');
-    const speakerPill = el('span', speakerPillClass(entry.speaker), entry.speaker);
-    const timeEl = el('span', 'owo-transcript-time', formatTranscriptTime(entry.timestamp_ms));
+
+    const speakerWrap = el('span', 'owo-speaker-label');
+    const speakerDot = el('span', speakerDotClass(entry.speaker));
+    speakerDot.setAttribute('aria-hidden', 'true');
+    const speakerName = el('span', 'owo-speaker-name', entry.speaker);
+    speakerWrap.appendChild(speakerDot);
+    speakerWrap.appendChild(speakerName);
+
     const livePill = el('span', 'owo-pill owo-pill--thinking', 'live');
     livePill.hidden = Boolean(entry.is_final);
-    meta.appendChild(speakerPill);
-    meta.appendChild(timeEl);
+
+    meta.appendChild(speakerWrap);
     meta.appendChild(livePill);
     head.appendChild(meta);
 
     const actions = el('div', 'owo-transcript-turn-actions');
+    const timeEl = el('span', 'owo-transcript-time', formatTranscriptTime(entry.timestamp_ms));
+    actions.appendChild(timeEl);
+
     const copyBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', 'Copy');
     copyBtn.type = 'button';
     copyBtn.setAttribute('aria-label', `Copy ${entry.speaker} turn`);
     copyBtn.addEventListener('click', () => {
       const currentText = turn._textEl ? turn._textEl.textContent : '';
-      const speaker = turn._speakerPill ? turn._speakerPill.textContent : 'speaker';
+      const speaker = turn._speakerName ? turn._speakerName.textContent : 'speaker';
       if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
         if (window.OwOUI) {
           window.OwOUI.toast('Clipboard unavailable in this context', 'warn', 2000);
@@ -402,6 +519,7 @@
         patchTranscriptNodes();
       }
     });
+
     actions.appendChild(copyBtn);
     actions.appendChild(flagBtn);
     head.appendChild(actions);
@@ -411,7 +529,8 @@
     turn.appendChild(textEl);
 
     turn._seq = entry.seq;
-    turn._speakerPill = speakerPill;
+    turn._speakerDot = speakerDot;
+    turn._speakerName = speakerName;
     turn._timeEl = timeEl;
     turn._livePill = livePill;
     turn._textEl = textEl;
@@ -426,10 +545,19 @@
       combined.push(partial);
     }
     combined.sort((a, b) => (a.seq || 0) - (b.seq || 0));
-    if (!state.live.flaggedOnly) {
-      return combined;
-    }
-    return combined.filter((item) => state.live.flaggedSeqs.has(item.seq));
+
+    return combined.filter((item) => {
+      if (state.live.speakerFilter === 'me' && !isMeSpeaker(item.speaker)) {
+        return false;
+      }
+      if (state.live.speakerFilter === 'others' && isMeSpeaker(item.speaker)) {
+        return false;
+      }
+      if (state.live.flaggedOnly && !state.live.flaggedSeqs.has(item.seq)) {
+        return false;
+      }
+      return true;
+    });
   }
 
   function patchTranscriptNodes() {
@@ -465,12 +593,12 @@
         if (node._timeEl.textContent !== nextTime) {
           node._timeEl.textContent = nextTime;
         }
-        const nextSpeakerClass = speakerPillClass(entry.speaker);
-        if (node._speakerPill.className !== nextSpeakerClass) {
-          node._speakerPill.className = nextSpeakerClass;
+        const nextDotClass = speakerDotClass(entry.speaker);
+        if (node._speakerDot.className !== nextDotClass) {
+          node._speakerDot.className = nextDotClass;
         }
-        if (node._speakerPill.textContent !== entry.speaker) {
-          node._speakerPill.textContent = entry.speaker;
+        if (node._speakerName.textContent !== entry.speaker) {
+          node._speakerName.textContent = entry.speaker;
           node._copyBtn.setAttribute('aria-label', `Copy ${entry.speaker} turn`);
           node._flagBtn.setAttribute('aria-label', `Flag ${entry.speaker} turn`);
         }
@@ -517,6 +645,9 @@
     }
     state.live.mode = nextMode;
     state.live.recordId = nextRecordId;
+    if (refs.sessionTag && refs.sessionTag.isConnected) {
+      refs.sessionTag.textContent = nextRecordId ? `${nextRecordId}.owoe` : 'Dual-stream · local';
+    }
 
     const rawEntries = Array.isArray(payload.entries)
       ? payload.entries
@@ -573,6 +704,8 @@
   function applyConfigSnapshot(cfg) {
     if (!cfg || typeof cfg !== 'object') return;
     if (cfg.pill) Object.assign(state.config.pill, cfg.pill);
+    if (cfg.audio) Object.assign(state.config.audio, cfg.audio);
+    if (cfg.dictation) Object.assign(state.config.dictation, cfg.dictation);
     if (cfg.cleanup) Object.assign(state.config.cleanup, cfg.cleanup);
     if (cfg.asr) Object.assign(state.config.asr, cfg.asr);
     if (cfg.meetings) Object.assign(state.config.meetings, cfg.meetings);
@@ -583,8 +716,11 @@
     const selectValues = {
       'pill.trigger_mode': state.config.pill.trigger_mode,
       'pill.position': state.config.pill.position,
+      'audio.input_device': state.config.audio.input_device,
+      'audio.output_device': state.config.audio.output_device,
       'cleanup.model': state.config.cleanup.model,
       'asr.model': state.config.asr.model,
+      'asr.language': state.config.asr.language,
     };
     for (const [key, val] of Object.entries(selectValues)) {
       const sel = refs.selectInputs.get(key);
@@ -592,6 +728,7 @@
         sel.value = val;
       }
     }
+    syncToggleControl('dictation.auto_paste', 'Auto-Paste Dictation', Boolean(state.config.dictation.auto_paste));
     syncToggleControl('pill.enabled', 'Floating Pill Overlay', Boolean(state.config.pill.enabled));
     syncToggleControl('cleanup.enabled', 'Dictation Cleanup', Boolean(state.config.cleanup.enabled));
     syncToggleControl('meetings.enabled', 'Meeting Mode', Boolean(state.config.meetings.enabled));
@@ -602,34 +739,43 @@
     }
   }
 
-  function renderActionsCard() {
+  function renderLiveTranscriptCard() {
     const card = el('article', 'owo-card');
     const head = el('div', 'owo-card-header');
-    head.appendChild(el('h2', '', 'Live Actions'));
-    const modeBadge = el('span', 'owo-pill owo-pill--idle', MODE_LABELS[state.live.mode] || 'Idle');
-    refs.modeBadge = modeBadge;
-    head.appendChild(modeBadge);
+    head.appendChild(el('span', 'owo-section-kicker', 'Live Transcript'));
+    const sessionTag = el(
+      'span',
+      'owo-mono owo-muted',
+      state.live.recordId ? `${state.live.recordId}.owoe` : 'Dual-stream · local'
+    );
+    refs.sessionTag = sessionTag;
+    head.appendChild(sessionTag);
     card.appendChild(head);
 
     const body = el('div', 'owo-card-body');
-    const row = el('div', 'owo-actions-grid');
+    const toolbar = el('div', 'owo-transcript-toolbar');
 
-    const startDict = el('button', 'owo-btn owo-btn-primary', 'Start Dictation');
+    const streamGroup = el('div', 'owo-transcript-controls-group');
+    const modeBadge = el('span', 'owo-pill owo-pill--idle', MODE_LABELS[state.live.mode] || 'Idle');
+    refs.modeBadge = modeBadge;
+    streamGroup.appendChild(modeBadge);
+
+    const startDict = el('button', 'owo-btn owo-btn-primary owo-btn-sm', 'Dictate');
     startDict.type = 'button';
     startDict.setAttribute('data-speak-action', 'dictation.start');
     startDict.addEventListener('click', () => triggerSpeakAction('start_dictation', 'dictation', 'Started dictation'));
 
-    const stopDict = el('button', 'owo-btn', 'Stop Dictation');
+    const stopDict = el('button', 'owo-btn owo-btn-sm', 'Stop');
     stopDict.type = 'button';
     stopDict.setAttribute('data-speak-action', 'dictation.stop');
     stopDict.addEventListener('click', () => triggerSpeakAction('stop_dictation', 'idle', 'Stopped dictation'));
 
-    const startMtg = el('button', 'owo-btn owo-btn-primary', 'Start Meeting');
+    const startMtg = el('button', 'owo-btn owo-btn-sm', 'Meeting');
     startMtg.type = 'button';
     startMtg.setAttribute('data-speak-action', 'meeting.start');
     startMtg.addEventListener('click', () => triggerSpeakAction('meeting_start', 'meeting', 'Started meeting capture'));
 
-    const stopMtg = el('button', 'owo-btn', 'Stop Meeting');
+    const stopMtg = el('button', 'owo-btn owo-btn-sm', 'End Meeting');
     stopMtg.type = 'button';
     stopMtg.setAttribute('data-speak-action', 'meeting.stop');
     stopMtg.addEventListener('click', () => triggerSpeakAction('meeting_stop', 'idle', 'Stopped meeting capture'));
@@ -641,27 +787,36 @@
       stopMeeting: stopMtg,
     };
 
-    row.appendChild(startDict);
-    row.appendChild(stopDict);
-    row.appendChild(startMtg);
-    row.appendChild(stopMtg);
-    body.appendChild(row);
-    card.appendChild(body);
-    updateActionButtons();
-    return card;
-  }
+    streamGroup.appendChild(startDict);
+    streamGroup.appendChild(stopDict);
+    streamGroup.appendChild(startMtg);
+    streamGroup.appendChild(stopMtg);
 
-  function renderLiveTranscriptCard() {
-    const card = el('article', 'owo-card');
-    const head = el('div', 'owo-card-header');
-    head.appendChild(el('h2', '', 'Live Transcript'));
-    head.appendChild(el('span', 'owo-mono owo-muted', '500 ms diffed stream'));
-    card.appendChild(head);
+    const filterGroup = el('div', 'owo-transcript-controls-group');
+    const speakerFilters = [
+      { id: 'all', label: 'All' },
+      { id: 'me', label: 'Me' },
+      { id: 'others', label: 'Others' },
+    ];
+    for (const f of speakerFilters) {
+      const chip = el('button', 'owo-filter-chip', f.label);
+      chip.type = 'button';
+      chip.setAttribute('data-speaker-filter', f.id);
+      chip.classList.toggle('is-active', state.live.speakerFilter === f.id);
+      chip.setAttribute('aria-pressed', String(state.live.speakerFilter === f.id));
+      chip.addEventListener('click', () => {
+        state.live.speakerFilter = f.id;
+        for (const sibling of filterGroup.querySelectorAll('[data-speaker-filter]')) {
+          const active = sibling.getAttribute('data-speaker-filter') === f.id;
+          sibling.classList.toggle('is-active', active);
+          sibling.setAttribute('aria-pressed', String(active));
+        }
+        patchTranscriptNodes();
+      });
+      filterGroup.appendChild(chip);
+    }
 
-    const body = el('div', 'owo-card-body');
-    const toolbar = el('div', 'owo-transcript-toolbar');
-
-    const filterBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', 'Flagged only');
+    const filterBtn = el('button', 'owo-filter-chip', 'Flagged');
     filterBtn.type = 'button';
     filterBtn.setAttribute('aria-pressed', String(state.live.flaggedOnly));
     filterBtn.addEventListener('click', () => {
@@ -669,6 +824,7 @@
       filterBtn.setAttribute('aria-pressed', String(state.live.flaggedOnly));
       patchTranscriptNodes();
     });
+    filterGroup.appendChild(filterBtn);
 
     const jumpBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', 'Jump to latest');
     jumpBtn.type = 'button';
@@ -681,12 +837,13 @@
       jumpBtn.hidden = true;
     });
     refs.jumpBtn = jumpBtn;
+    filterGroup.appendChild(jumpBtn);
 
-    toolbar.appendChild(filterBtn);
-    toolbar.appendChild(jumpBtn);
+    toolbar.appendChild(streamGroup);
+    toolbar.appendChild(filterGroup);
     body.appendChild(toolbar);
 
-    const empty = el('p', 'owo-muted', 'No live transcript turns yet. Start dictation or a meeting to stream turns.');
+    const empty = el('p', 'owo-muted', 'No live transcript turns yet. Press ⌘O twice or start a meeting to stream turns.');
     refs.transcriptEmpty = empty;
     body.appendChild(empty);
 
@@ -706,6 +863,105 @@
     body.appendChild(viewport);
     card.appendChild(body);
     return card;
+  }
+
+  function renderOverviewView(stack) {
+    const active = state.live.mode !== 'idle';
+    const grid = el('div', 'owo-overview-grid');
+
+    const micCard = el('article', 'owo-card');
+    const micHead = el('div', 'owo-card-header');
+    micHead.appendChild(el('span', 'owo-section-kicker', 'Mic Stream (Me)'));
+    micHead.appendChild(el('span', active ? 'owo-pill owo-pill--happy' : 'owo-pill owo-pill--idle', active ? 'Active' : 'Standby'));
+    micCard.appendChild(micHead);
+    const micBody = el('div', 'owo-card-body');
+    const micRow = el('div', 'owo-kv-row');
+    micRow.appendChild(el('span', 'owo-kv-key', 'Input'));
+    micRow.appendChild(el('span', 'owo-kv-val', lookupLabel(SPEAK_INPUT_DEVICES, state.config.audio.input_device)));
+    micBody.appendChild(micRow);
+    const micTrack = el('div', 'owo-meter-track');
+    const micFill = el('div', 'owo-meter-fill');
+    micFill.style.width = active ? '62%' : '12%';
+    micTrack.appendChild(micFill);
+    micBody.appendChild(micTrack);
+    micCard.appendChild(micBody);
+
+    const sysCard = el('article', 'owo-card');
+    const sysHead = el('div', 'owo-card-header');
+    sysHead.appendChild(el('span', 'owo-section-kicker', 'System Tap (Others)'));
+    sysHead.appendChild(
+      el(
+        'span',
+        state.live.mode === 'meeting' ? 'owo-pill owo-pill--thinking' : 'owo-pill owo-pill--idle',
+        state.live.mode === 'meeting' ? 'Capturing' : 'Ready'
+      )
+    );
+    sysCard.appendChild(sysHead);
+    const sysBody = el('div', 'owo-card-body');
+    const sysRow = el('div', 'owo-kv-row');
+    sysRow.appendChild(el('span', 'owo-kv-key', 'Source'));
+    sysRow.appendChild(el('span', 'owo-kv-val', lookupLabel(SPEAK_OUTPUT_DEVICES, state.config.audio.output_device)));
+    sysBody.appendChild(sysRow);
+    const sysTrack = el('div', 'owo-meter-track');
+    const sysFill = el('div', 'owo-meter-fill owo-meter-fill--system');
+    sysFill.style.width = state.live.mode === 'meeting' ? '48%' : '8%';
+    sysTrack.appendChild(sysFill);
+    sysBody.appendChild(sysTrack);
+    sysCard.appendChild(sysBody);
+
+    grid.appendChild(micCard);
+    grid.appendChild(sysCard);
+    stack.appendChild(grid);
+
+    const engineCard = el('article', 'owo-card');
+    const engineHead = el('div', 'owo-card-header');
+    engineHead.appendChild(el('span', 'owo-section-kicker', 'Local Speech Engine'));
+    engineHead.appendChild(el('span', 'owo-pill owo-pill--happy', 'Apple Silicon · Zero-Network'));
+    engineCard.appendChild(engineHead);
+
+    const engineBody = el('div', 'owo-card-body');
+    const engineList = el('div', 'owo-status-list');
+    const telemetryPairs = [
+      ['STT Model', lookupLabel(SPEAK_ASR_MODELS, state.config.asr.model)],
+      ['Cleanup LLM', state.config.cleanup.enabled ? `${lookupLabel(SPEAK_CLEANUP_MODELS, state.config.cleanup.model)} (Metal)` : 'Disabled'],
+      ['Dictation Hotkey', lookupLabel(SPEAK_TRIGGER_MODES, state.config.pill.trigger_mode)],
+      ['Language / Auto-Paste', `${lookupLabel(SPEAK_ASR_LANGUAGES, state.config.asr.language)} · ${state.config.dictation.auto_paste ? 'Auto-Paste On' : 'Manual Paste'}`],
+    ];
+    for (const [k, v] of telemetryPairs) {
+      const row = el('div', 'owo-kv-row');
+      row.appendChild(el('span', 'owo-kv-key', k));
+      row.appendChild(el('span', 'owo-kv-val', v));
+      engineList.appendChild(row);
+    }
+    engineBody.appendChild(engineList);
+    engineCard.appendChild(engineBody);
+    stack.appendChild(engineCard);
+
+    const summaryCard = el('article', 'owo-card');
+    const summaryHead = el('div', 'owo-card-header');
+    summaryHead.appendChild(el('span', 'owo-section-kicker', 'Recent Session'));
+    const modeBadge = el('span', 'owo-pill owo-pill--idle', MODE_LABELS[state.live.mode] || 'Idle');
+    refs.modeBadge = modeBadge;
+    summaryHead.appendChild(modeBadge);
+    summaryCard.appendChild(summaryHead);
+
+    const summaryBody = el('div', 'owo-card-body');
+    const summaryList = el('div', 'owo-status-list');
+    const totalTurns = state.live.finals.length + state.live.partials.size;
+    const summaryPairs = [
+      ['Session Record', state.live.recordId || 'None active'],
+      ['Captured Turns', `${totalTurns} turns (${state.live.flaggedSeqs.size} flagged)`],
+      ['Encrypted Vault', 'AES-256-GCM (.owoe · 0600)'],
+    ];
+    for (const [k, v] of summaryPairs) {
+      const row = el('div', 'owo-kv-row');
+      row.appendChild(el('span', 'owo-kv-key', k));
+      row.appendChild(el('span', 'owo-kv-val', v));
+      summaryList.appendChild(row);
+    }
+    summaryBody.appendChild(summaryList);
+    summaryCard.appendChild(summaryBody);
+    stack.appendChild(summaryCard);
   }
 
   function makeSelectRow(id, label, subtitle, key, options, currentValue) {
@@ -770,24 +1026,72 @@
     const cfg = state.config;
     const card = el('article', 'owo-card');
     const head = el('div', 'owo-card-header');
-    head.appendChild(el('h2', '', 'OwO Speak Settings'));
+    head.appendChild(el('span', 'owo-section-kicker', 'Audio, Dictation & Model Config'));
     head.appendChild(el('span', 'owo-pill owo-pill--happy', '0600 atomic'));
     card.appendChild(head);
 
     const body = el('div', 'owo-card-body');
     body.appendChild(
-      el('p', 'owo-muted', 'Changes write to ~/.config/owo/speak.toml and hot-reload without interrupting active edits.')
+      el('p', 'owo-muted', 'Changes write atomically to ~/.config/owo/speak.toml and hot-reload locally.')
     );
 
     const list = el('div', 'owo-status-list');
     list.appendChild(
       makeSelectRow(
         'speak-trigger-mode',
-        'Dictation Trigger Mode',
-        'Shortcut that starts and stops voice dictation',
+        'Dictation Shortcut',
+        'Global trigger that starts and stops voice dictation (⌘O double-tap default)',
         'pill.trigger_mode',
         SPEAK_TRIGGER_MODES,
         cfg.pill.trigger_mode
+      )
+    );
+    list.appendChild(
+      makeSelectRow(
+        'speak-input-device',
+        'Audio Input Device (Me)',
+        'Microphone used for dictation and local speaker capture',
+        'audio.input_device',
+        SPEAK_INPUT_DEVICES,
+        cfg.audio.input_device
+      )
+    );
+    list.appendChild(
+      makeSelectRow(
+        'speak-output-device',
+        'Audio Output / System Tap (Others)',
+        'System audio source captured during dual-stream meetings',
+        'audio.output_device',
+        SPEAK_OUTPUT_DEVICES,
+        cfg.audio.output_device
+      )
+    );
+    list.appendChild(
+      makeSelectRow(
+        'speak-asr-model',
+        'STT Model',
+        'Local Apple Silicon speech-to-text engine',
+        'asr.model',
+        SPEAK_ASR_MODELS,
+        cfg.asr.model
+      )
+    );
+    list.appendChild(
+      makeSelectRow(
+        'speak-asr-language',
+        'STT Language',
+        'Primary recognition language for local transcription',
+        'asr.language',
+        SPEAK_ASR_LANGUAGES,
+        cfg.asr.language
+      )
+    );
+    list.appendChild(
+      makeToggleRow(
+        'Auto-Paste Dictation',
+        'Automatically insert cleaned dictation at the active cursor via transient paste',
+        'dictation.auto_paste',
+        Boolean(cfg.dictation.auto_paste)
       )
     );
     list.appendChild(
@@ -824,16 +1128,6 @@
         'cleanup.model',
         SPEAK_CLEANUP_MODELS,
         cfg.cleanup.model
-      )
-    );
-    list.appendChild(
-      makeSelectRow(
-        'speak-asr-model',
-        'Speech Recognition Model',
-        'Local Apple Silicon speech-to-text engine',
-        'asr.model',
-        SPEAK_ASR_MODELS,
-        cfg.asr.model
       )
     );
     list.appendChild(
@@ -894,7 +1188,7 @@
   function renderPermissionsCard() {
     const card = el('article', 'owo-card');
     const head = el('div', 'owo-card-header');
-    head.appendChild(el('h2', '', 'macOS Permissions (TCC)'));
+    head.appendChild(el('span', 'owo-section-kicker', 'macOS TCC Permissions'));
     head.appendChild(el('span', 'owo-muted', 'Local privacy checks'));
     card.appendChild(head);
 
@@ -906,15 +1200,25 @@
       const row = el('div', 'owo-status-row');
       const info = el('div', 'owo-stack');
       info.appendChild(el('strong', '', perm.label));
-      info.appendChild(el('span', 'owo-muted', `Required for local ${perm.label.toLowerCase()} capture`));
+      info.appendChild(el('span', 'owo-muted', perm.detail));
       row.appendChild(info);
 
+      const controls = el('div', 'owo-row');
       const raw = state.permissions[perm.id] || 'unknown';
       const pill = el('span', permissionPillClass(raw), humanizeTccStatus(raw));
       pill.setAttribute('data-tcc-id', perm.id);
       pill.setAttribute('data-tcc-raw', raw);
       refs.permPills.set(perm.id, pill);
-      row.appendChild(pill);
+      controls.appendChild(pill);
+
+      const openBtn = el('button', 'owo-btn owo-btn-ghost owo-btn-sm', 'System Settings');
+      openBtn.type = 'button';
+      openBtn.setAttribute('data-open-settings', perm.id);
+      openBtn.setAttribute('aria-label', `Open System Settings for ${perm.label}`);
+      openBtn.addEventListener('click', () => openPermissionSettings(perm));
+      controls.appendChild(openBtn);
+
+      row.appendChild(controls);
       list.appendChild(row);
     }
 
@@ -963,18 +1267,35 @@
   function renderSidebar() {
     if (!refs.nav) return;
     refs.nav.textContent = '';
+    refs.nav.setAttribute('role', 'tablist');
     refs.nav.appendChild(el('div', 'owo-nav-heading', 'OwO Speak'));
 
-    for (const sec of SECTIONS) {
-      const btn = el('button', sec.id === state.section ? 'owo-nav-item is-active' : 'owo-nav-item', sec.label);
+    SECTIONS.forEach((sec, idx) => {
+      const active = sec.id === state.section;
+      const btn = el('button', active ? 'owo-nav-item is-active' : 'owo-nav-item', sec.label);
       btn.type = 'button';
+      btn.setAttribute('role', 'tab');
       btn.setAttribute('data-nav-section', sec.id);
-      if (sec.id === state.section) {
+      btn.setAttribute('aria-selected', String(active));
+      if (active) {
         btn.setAttribute('aria-current', 'page');
       }
       btn.addEventListener('click', () => switchSection(sec.id, 'nav'));
+      btn.addEventListener('keydown', (evt) => {
+        if (evt.key === 'ArrowRight' || evt.key === 'ArrowLeft') {
+          evt.preventDefault();
+          const delta = evt.key === 'ArrowRight' ? 1 : -1;
+          const next = SECTIONS[(idx + delta + SECTIONS.length) % SECTIONS.length];
+          switchSection(next.id, 'nav');
+        }
+      });
       refs.nav.appendChild(btn);
-    }
+    });
+
+    const subnavStatus = el('span', 'owo-pill owo-pill--idle owo-subnav-status', 'IDLE · LOCAL');
+    refs.subnavStatus = subnavStatus;
+    refs.nav.appendChild(subnavStatus);
+    updateSubnavStatus();
   }
 
   function renderSegmentedTabs() {
@@ -1031,6 +1352,8 @@
 
   function renderAll() {
     refs.modeBadge = null;
+    refs.subnavStatus = null;
+    refs.sessionTag = null;
     refs.actionButtons = {};
     refs.transcriptViewport = null;
     refs.transcriptEmpty = null;
@@ -1050,15 +1373,10 @@
     const stack = el('div', 'owo-stack');
     stack.appendChild(renderSegmentedTabs());
 
-    if (state.section === 'overview') {
-      stack.appendChild(renderActionsCard());
+    if (state.section === 'transcript') {
       stack.appendChild(renderLiveTranscriptCard());
-      stack.appendChild(renderSettingsCard());
-      stack.appendChild(renderPermissionsCard());
-      stack.appendChild(renderSocketStatusCollapsible());
-    } else if (state.section === 'transcript') {
-      stack.appendChild(renderActionsCard());
-      stack.appendChild(renderLiveTranscriptCard());
+    } else if (state.section === 'overview') {
+      renderOverviewView(stack);
     } else if (state.section === 'settings') {
       stack.appendChild(renderSettingsCard());
       stack.appendChild(renderSocketStatusCollapsible());
@@ -1121,6 +1439,10 @@
     refs.transportPill = document.getElementById('owo-transport-pill');
 
     hydrateTokenFromHash();
+
+    if (window.OwOUI && typeof window.OwOUI.syncEmbeddedMode === 'function') {
+      window.OwOUI.syncEmbeddedMode();
+    }
 
     const themeSelect = document.getElementById('owo-theme-select');
     const urlTheme = new URLSearchParams(window.location.search).get('theme');
