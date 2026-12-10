@@ -196,5 +196,7 @@ mod tests {
         speak_cfg.runtime.hotkeys.dictation_shortcut = "fn".to_owned();
         let cfg = UiHostConfig::from_speak_config_with_env(&speak_cfg, Some("⌘O"));
         assert_eq!(cfg.hotkey.trigger, TriggerKey::CommandO);
+        let fallback = UiHostConfig::from_speak_config_with_env(&speak_cfg, None);
+        assert_eq!(fallback.hotkey.trigger, TriggerKey::Fn);
     }
 }

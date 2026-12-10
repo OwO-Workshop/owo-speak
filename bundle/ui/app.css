@@ -29,15 +29,23 @@ html[data-owo-embedded="true"] .owo-segmented {
 }
 
 html[data-owo-embedded="true"] .owo-sidebar {
-  height: var(--owo-subnav-height, 32px);
-  min-height: var(--owo-subnav-height, 32px);
-  max-height: var(--owo-subnav-height, 32px);
-  padding: 0 12px;
-  gap: 4px;
+  flex-wrap: nowrap;
+  gap: 6px;
   background: var(--bg-panel, var(--owo-bg-panel));
-  border-right: 0;
   border-bottom: 1px solid var(--border-subtle, var(--owo-border-subtle));
   box-shadow: none;
+}
+
+.owo-nav-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+html[data-owo-embedded="true"] .owo-nav-tabs {
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
 }
 
 html[data-owo-embedded="true"] .owo-sidebar .owo-nav-item {
@@ -72,10 +80,13 @@ html[data-owo-embedded="true"] .owo-main {
 }
 
 .owo-subnav-status {
-  margin-left: auto;
   font-family: var(--owo-font-mono);
   font-size: 11px;
   letter-spacing: 0.02em;
+}
+
+html[data-owo-embedded="true"] .owo-subnav-status {
+  margin-left: auto;
 }
 
 /* ---------- Shared Section Layout ---------- */
@@ -86,6 +97,7 @@ html[data-owo-embedded="true"] .owo-main {
 }
 
 .owo-section-kicker {
+  margin: 0;
   font-family: var(--owo-font-mono);
   font-size: 11px;
   font-weight: 600;
@@ -153,13 +165,6 @@ html[data-owo-embedded="true"] .owo-main {
   padding: 4px 10px;
   min-height: 26px;
   font-size: 12px;
-}
-
-.owo-actions-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
 }
 
 /* ---------- Tab 1: Calm Borderless Transcript ---------- */
@@ -322,13 +327,23 @@ html[data-owo-embedded="true"] .owo-main {
 }
 
 .owo-meter-fill {
+  width: 12%;
   height: 100%;
   border-radius: 999px;
   background: var(--accent, var(--owo-accent-primary));
 }
 
+.owo-meter-fill--active {
+  width: 62%;
+}
+
 .owo-meter-fill--system {
+  width: 8%;
   background: var(--owo-state-thinking);
+}
+
+.owo-meter-fill--system.owo-meter-fill--capturing {
+  width: 48%;
 }
 
 .owo-kv-row {
@@ -347,9 +362,7 @@ html[data-owo-embedded="true"] .owo-main {
   color: var(--text-secondary, var(--owo-text-secondary));
 }
 
-.owo-kv-val {
-  font-family: var(--owo-font-mono);
-  font-size: 12px;
+.owo-kv-row > .owo-kv-val {
   color: var(--text-primary, var(--owo-text-primary));
 }
 
@@ -448,10 +461,6 @@ html[data-owo-embedded="true"] .owo-main {
     grid-template-rows: auto auto minmax(0, 1fr);
   }
 
-  html[data-owo-embedded="true"] .owo-shell {
-    grid-template-rows: var(--owo-subnav-height, 32px) minmax(0, 1fr);
-  }
-
   .owo-shell,
   .owo-topbar,
   .owo-sidebar,
@@ -465,6 +474,14 @@ html[data-owo-embedded="true"] .owo-main {
 
   .owo-sidebar {
     overflow-x: auto;
+  }
+
+  .owo-nav-tabs {
+    flex-direction: row;
+  }
+
+  .owo-subnav-status {
+    margin-left: auto;
   }
 
   .owo-topbar {

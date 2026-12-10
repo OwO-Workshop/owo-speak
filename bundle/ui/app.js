@@ -13,22 +13,15 @@
   ];
 
   const SPEAK_TRIGGER_MODES = [
-    { value: 'cmd-o-double-tap', label: '⌘O (double-tap)' },
     { value: 'fn-hold-or-double-tap', label: 'Fn (hold or double-tap)' },
+    { value: 'custom', label: '⌘O (double-tap / custom)' },
     { value: 'pad-talk-key', label: 'OwO Pad talk key' },
-    { value: 'custom', label: 'Custom shortcut' },
   ];
 
   const SPEAK_INPUT_DEVICES = [
-    { value: 'default', label: 'System Default Microphone' },
+    { value: 'system-default', label: 'System Default Microphone' },
     { value: 'built-in', label: 'Built-in Microphone' },
     { value: 'usb-mic', label: 'USB / External Microphone' },
-  ];
-
-  const SPEAK_OUTPUT_DEVICES = [
-    { value: 'system-default', label: 'ScreenCaptureKit (System Audio)' },
-    { value: 'built-in-out', label: 'Built-in Output' },
-    { value: 'external-out', label: 'External Headphones' },
   ];
 
   const SPEAK_PILL_POSITIONS = [
@@ -61,19 +54,16 @@
       id: 'microphone',
       label: 'Microphone Access (Me stream)',
       detail: 'Captures local microphone audio for dictation and Me turns',
-      pane: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
     },
     {
       id: 'audio_capture',
       label: 'Screen & System Audio Recording (Others)',
-      detail: 'Captures remote meeting audio via ScreenCaptureKit',
-      pane: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+      detail: 'Captures remote meeting audio via Core Audio Process Taps',
     },
     {
       id: 'accessibility',
       label: 'Accessibility (Global Hotkey)',
       detail: 'Enables global ⌘O double-tap hotkey and transient auto-paste',
-      pane: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
     },
   ];
 
@@ -102,16 +92,12 @@
     consoleLines: ['OwO Speak UI initialized (zero-network local mode).'],
     config: {
       pill: {
-        trigger_mode: 'cmd-o-double-tap',
+        trigger_mode: 'fn-hold-or-double-tap',
         enabled: true,
         position: 'bottom-center',
       },
       audio: {
-        input_device: 'default',
-        output_device: 'system-default',
-      },
-      dictation: {
-        auto_paste: true,
+        input_device: 'system-default',
       },
       cleanup: {
         enabled: true,
@@ -123,6 +109,7 @@
       },
       meetings: {
         enabled: true,
+        capture_others_via_process_tap: true,
         control_socket_enabled: true,
       },
       public_glossary: ['OwO', 'CoreML', 'Parakeet'],
@@ -227,11 +214,10 @@
   }
 
   function permissionPillClass(raw) {
+    if (isPermissionHealthy(raw)) {
+      return 'owo-pill owo-pill--happy';
+    }
     switch (raw) {
-      case 'granted':
-      case 'trusted':
-      case 'active_audio_detected':
-        return 'owo-pill owo-pill--happy';
       case 'denied':
       case 'not_trusted':
       case 'tap_unavailable':
@@ -251,10 +237,10 @@
   }
 
   function speakerDotClass(speaker) {
+    if (isMeSpeaker(speaker)) return 'owo-speaker-dot owo-speaker-dot--me';
     const s = String(speaker || '').trim().toLowerCase();
-    if (s === 'me' || s === 'you') return 'owo-speaker-dot owo-speaker-dot--me';
-    if (s.includes('3') || s === 's3') return 'owo-speaker-dot owo-speaker-dot--s3';
-    if (s.includes('4') || s === 's4') return 'owo-speaker-dot owo-speaker-dot--s4';
+    if (s.includes('3')) return 'owo-speaker-dot owo-speaker-dot--s3';
+    if (s.includes('4')) return 'owo-speaker-dot owo-speaker-dot--s4';
     return 'owo-speaker-dot owo-speaker-dot--other';
   }
 
@@ -285,6 +271,17 @@
       state.config[section] = {};
     }
     state.config[section][field] = rawValue;
+  }
+
+  function bindTabArrowNav(btn, idx, focusSource) {
+    btn.addEventListener('keydown', (evt) => {
+      if (evt.key === 'ArrowRight' || evt.key === 'ArrowLeft') {
+        evt.preventDefault();
+        const delta = evt.key === 'ArrowRight' ? 1 : -1;
+        const next = SECTIONS[(idx + delta + SECTIONS.length) % SECTIONS.length];
+        switchSection(next.id, focusSource);
+      }
+    });
   }
 
   function updateSubnavStatus() {
@@ -428,20 +425,25 @@
   async function openPermissionSettings(perm) {
     if (hasLiveBackend()) {
       try {
-        await window.OwOUI.call('/api/svc/speak/open_permission_settings', {
+        const raw = await window.OwOUI.call('/api/svc/speak/permissions_open_settings', {
           permission: perm.id,
-          pane: perm.pane,
         });
+        if (raw && (raw.isError === true || raw.is_error === true)) {
+          throw new Error(`permissions_open_settings returned an error for ${perm.id}`);
+        }
         logConsole(`Opened System Settings for ${perm.label}`);
         if (window.OwOUI) {
           window.OwOUI.toast(`Opened ${perm.label} settings`, 'ok', 1800);
         }
-        return;
       } catch (err) {
-        logConsole(`Open System Settings fallback (${perm.id}): ${err.message || err}`);
+        logConsole(`Failed to open System Settings (${perm.id}): ${err.message || err}`);
+        if (window.OwOUI) {
+          window.OwOUI.toast(`Failed to open ${perm.label} settings`, 'error', 2400);
+        }
       }
+      return;
     }
-    logConsole(`System Settings pane: ${perm.pane}`);
+    logConsole(`System Settings request (offline): ${perm.id}`);
     if (window.OwOUI) {
       window.OwOUI.toast(`Open System Settings → ${perm.label}`, 'ok', 2200);
     }
@@ -687,6 +689,10 @@
     if (nextMode === 'idle') {
       state.live.partials.clear();
     }
+    if (state.section === 'overview') {
+      renderAll();
+      return;
+    }
     updateActionButtons();
     patchTranscriptNodes();
   }
@@ -705,7 +711,6 @@
     if (!cfg || typeof cfg !== 'object') return;
     if (cfg.pill) Object.assign(state.config.pill, cfg.pill);
     if (cfg.audio) Object.assign(state.config.audio, cfg.audio);
-    if (cfg.dictation) Object.assign(state.config.dictation, cfg.dictation);
     if (cfg.cleanup) Object.assign(state.config.cleanup, cfg.cleanup);
     if (cfg.asr) Object.assign(state.config.asr, cfg.asr);
     if (cfg.meetings) Object.assign(state.config.meetings, cfg.meetings);
@@ -713,11 +718,15 @@
       state.config.public_glossary = cfg.public_glossary.slice();
     }
 
+    if (state.section === 'overview') {
+      renderAll();
+      return;
+    }
+
     const selectValues = {
       'pill.trigger_mode': state.config.pill.trigger_mode,
       'pill.position': state.config.pill.position,
       'audio.input_device': state.config.audio.input_device,
-      'audio.output_device': state.config.audio.output_device,
       'cleanup.model': state.config.cleanup.model,
       'asr.model': state.config.asr.model,
       'asr.language': state.config.asr.language,
@@ -728,10 +737,14 @@
         sel.value = val;
       }
     }
-    syncToggleControl('dictation.auto_paste', 'Auto-Paste Dictation', Boolean(state.config.dictation.auto_paste));
     syncToggleControl('pill.enabled', 'Floating Pill Overlay', Boolean(state.config.pill.enabled));
     syncToggleControl('cleanup.enabled', 'Dictation Cleanup', Boolean(state.config.cleanup.enabled));
     syncToggleControl('meetings.enabled', 'Meeting Mode', Boolean(state.config.meetings.enabled));
+    syncToggleControl(
+      'meetings.capture_others_via_process_tap',
+      'System Audio Capture (Others)',
+      Boolean(state.config.meetings.capture_others_via_process_tap)
+    );
     if (refs.socketStatusPill && refs.socketStatusPill.isConnected) {
       const enabled = Boolean(state.config.meetings.control_socket_enabled);
       refs.socketStatusPill.className = enabled ? 'owo-pill owo-pill--happy' : 'owo-pill owo-pill--idle';
@@ -742,7 +755,7 @@
   function renderLiveTranscriptCard() {
     const card = el('article', 'owo-card');
     const head = el('div', 'owo-card-header');
-    head.appendChild(el('span', 'owo-section-kicker', 'Live Transcript'));
+    head.appendChild(el('h2', 'owo-section-kicker', 'Live Transcript'));
     const sessionTag = el(
       'span',
       'owo-mono owo-muted',
@@ -865,103 +878,77 @@
     return card;
   }
 
+  function makeKvCard(title, pillClass, pillText, pairs, meterClass) {
+    const card = el('article', 'owo-card');
+    const head = el('div', 'owo-card-header');
+    head.appendChild(el('h2', 'owo-section-kicker', title));
+    const pill = el('span', pillClass, pillText);
+    head.appendChild(pill);
+    card.appendChild(head);
+
+    const body = el('div', 'owo-card-body');
+    const list = el('div', 'owo-status-list');
+    for (const [k, v] of pairs) {
+      const row = el('div', 'owo-kv-row');
+      row.appendChild(el('span', 'owo-kv-key', k));
+      row.appendChild(el('span', 'owo-kv-val', v));
+      list.appendChild(row);
+    }
+    body.appendChild(list);
+
+    if (meterClass) {
+      const track = el('div', 'owo-meter-track');
+      track.appendChild(el('div', meterClass));
+      body.appendChild(track);
+    }
+
+    card.appendChild(body);
+    return { card, pill };
+  }
+
   function renderOverviewView(stack) {
     const active = state.live.mode !== 'idle';
+    const capturingOthers = state.live.mode === 'meeting' && Boolean(state.config.meetings.capture_others_via_process_tap);
     const grid = el('div', 'owo-overview-grid');
 
-    const micCard = el('article', 'owo-card');
-    const micHead = el('div', 'owo-card-header');
-    micHead.appendChild(el('span', 'owo-section-kicker', 'Mic Stream (Me)'));
-    micHead.appendChild(el('span', active ? 'owo-pill owo-pill--happy' : 'owo-pill owo-pill--idle', active ? 'Active' : 'Standby'));
-    micCard.appendChild(micHead);
-    const micBody = el('div', 'owo-card-body');
-    const micRow = el('div', 'owo-kv-row');
-    micRow.appendChild(el('span', 'owo-kv-key', 'Input'));
-    micRow.appendChild(el('span', 'owo-kv-val', lookupLabel(SPEAK_INPUT_DEVICES, state.config.audio.input_device)));
-    micBody.appendChild(micRow);
-    const micTrack = el('div', 'owo-meter-track');
-    const micFill = el('div', 'owo-meter-fill');
-    micFill.style.width = active ? '62%' : '12%';
-    micTrack.appendChild(micFill);
-    micBody.appendChild(micTrack);
-    micCard.appendChild(micBody);
+    const micCard = makeKvCard(
+      'Mic Stream (Me)',
+      active ? 'owo-pill owo-pill--happy' : 'owo-pill owo-pill--idle',
+      active ? 'Active' : 'Standby',
+      [['Input', lookupLabel(SPEAK_INPUT_DEVICES, state.config.audio.input_device)]],
+      active ? 'owo-meter-fill owo-meter-fill--active' : 'owo-meter-fill'
+    ).card;
 
-    const sysCard = el('article', 'owo-card');
-    const sysHead = el('div', 'owo-card-header');
-    sysHead.appendChild(el('span', 'owo-section-kicker', 'System Tap (Others)'));
-    sysHead.appendChild(
-      el(
-        'span',
-        state.live.mode === 'meeting' ? 'owo-pill owo-pill--thinking' : 'owo-pill owo-pill--idle',
-        state.live.mode === 'meeting' ? 'Capturing' : 'Ready'
-      )
-    );
-    sysCard.appendChild(sysHead);
-    const sysBody = el('div', 'owo-card-body');
-    const sysRow = el('div', 'owo-kv-row');
-    sysRow.appendChild(el('span', 'owo-kv-key', 'Source'));
-    sysRow.appendChild(el('span', 'owo-kv-val', lookupLabel(SPEAK_OUTPUT_DEVICES, state.config.audio.output_device)));
-    sysBody.appendChild(sysRow);
-    const sysTrack = el('div', 'owo-meter-track');
-    const sysFill = el('div', 'owo-meter-fill owo-meter-fill--system');
-    sysFill.style.width = state.live.mode === 'meeting' ? '48%' : '8%';
-    sysTrack.appendChild(sysFill);
-    sysBody.appendChild(sysTrack);
-    sysCard.appendChild(sysBody);
+    const sysCard = makeKvCard(
+      'System Tap (Others)',
+      capturingOthers ? 'owo-pill owo-pill--thinking' : 'owo-pill owo-pill--idle',
+      capturingOthers ? 'Capturing' : 'Ready',
+      [['Source', state.config.meetings.capture_others_via_process_tap ? 'Core Audio Process Tap' : 'Disabled']],
+      capturingOthers ? 'owo-meter-fill owo-meter-fill--system owo-meter-fill--capturing' : 'owo-meter-fill owo-meter-fill--system'
+    ).card;
 
     grid.appendChild(micCard);
     grid.appendChild(sysCard);
     stack.appendChild(grid);
 
-    const engineCard = el('article', 'owo-card');
-    const engineHead = el('div', 'owo-card-header');
-    engineHead.appendChild(el('span', 'owo-section-kicker', 'Local Speech Engine'));
-    engineHead.appendChild(el('span', 'owo-pill owo-pill--happy', 'Apple Silicon · Zero-Network'));
-    engineCard.appendChild(engineHead);
+    const autoPasteOk = isPermissionHealthy(state.permissions.accessibility);
+    stack.appendChild(
+      makeKvCard('Local Speech Engine', 'owo-pill owo-pill--happy', 'Apple Silicon · Zero-Network', [
+        ['STT Model', lookupLabel(SPEAK_ASR_MODELS, state.config.asr.model)],
+        ['Cleanup LLM', state.config.cleanup.enabled ? `${lookupLabel(SPEAK_CLEANUP_MODELS, state.config.cleanup.model)} (Metal)` : 'Disabled'],
+        ['Dictation Hotkey', lookupLabel(SPEAK_TRIGGER_MODES, state.config.pill.trigger_mode)],
+        ['Language / Auto-Paste', `${lookupLabel(SPEAK_ASR_LANGUAGES, state.config.asr.language)} · ${autoPasteOk ? 'Auto-Paste Ready' : 'Needs Accessibility'}`],
+      ]).card
+    );
 
-    const engineBody = el('div', 'owo-card-body');
-    const engineList = el('div', 'owo-status-list');
-    const telemetryPairs = [
-      ['STT Model', lookupLabel(SPEAK_ASR_MODELS, state.config.asr.model)],
-      ['Cleanup LLM', state.config.cleanup.enabled ? `${lookupLabel(SPEAK_CLEANUP_MODELS, state.config.cleanup.model)} (Metal)` : 'Disabled'],
-      ['Dictation Hotkey', lookupLabel(SPEAK_TRIGGER_MODES, state.config.pill.trigger_mode)],
-      ['Language / Auto-Paste', `${lookupLabel(SPEAK_ASR_LANGUAGES, state.config.asr.language)} · ${state.config.dictation.auto_paste ? 'Auto-Paste On' : 'Manual Paste'}`],
-    ];
-    for (const [k, v] of telemetryPairs) {
-      const row = el('div', 'owo-kv-row');
-      row.appendChild(el('span', 'owo-kv-key', k));
-      row.appendChild(el('span', 'owo-kv-val', v));
-      engineList.appendChild(row);
-    }
-    engineBody.appendChild(engineList);
-    engineCard.appendChild(engineBody);
-    stack.appendChild(engineCard);
-
-    const summaryCard = el('article', 'owo-card');
-    const summaryHead = el('div', 'owo-card-header');
-    summaryHead.appendChild(el('span', 'owo-section-kicker', 'Recent Session'));
-    const modeBadge = el('span', 'owo-pill owo-pill--idle', MODE_LABELS[state.live.mode] || 'Idle');
-    refs.modeBadge = modeBadge;
-    summaryHead.appendChild(modeBadge);
-    summaryCard.appendChild(summaryHead);
-
-    const summaryBody = el('div', 'owo-card-body');
-    const summaryList = el('div', 'owo-status-list');
     const totalTurns = state.live.finals.length + state.live.partials.size;
-    const summaryPairs = [
+    const summary = makeKvCard('Recent Session', 'owo-pill owo-pill--idle', MODE_LABELS[state.live.mode] || 'Idle', [
       ['Session Record', state.live.recordId || 'None active'],
       ['Captured Turns', `${totalTurns} turns (${state.live.flaggedSeqs.size} flagged)`],
       ['Encrypted Vault', 'AES-256-GCM (.owoe · 0600)'],
-    ];
-    for (const [k, v] of summaryPairs) {
-      const row = el('div', 'owo-kv-row');
-      row.appendChild(el('span', 'owo-kv-key', k));
-      row.appendChild(el('span', 'owo-kv-val', v));
-      summaryList.appendChild(row);
-    }
-    summaryBody.appendChild(summaryList);
-    summaryCard.appendChild(summaryBody);
-    stack.appendChild(summaryCard);
+    ]);
+    refs.modeBadge = summary.pill;
+    stack.appendChild(summary.card);
   }
 
   function makeSelectRow(id, label, subtitle, key, options, currentValue) {
@@ -1026,7 +1013,7 @@
     const cfg = state.config;
     const card = el('article', 'owo-card');
     const head = el('div', 'owo-card-header');
-    head.appendChild(el('span', 'owo-section-kicker', 'Audio, Dictation & Model Config'));
+    head.appendChild(el('h2', 'owo-section-kicker', 'Audio, Dictation & Model Config'));
     head.appendChild(el('span', 'owo-pill owo-pill--happy', '0600 atomic'));
     card.appendChild(head);
 
@@ -1040,7 +1027,7 @@
       makeSelectRow(
         'speak-trigger-mode',
         'Dictation Shortcut',
-        'Global trigger that starts and stops voice dictation (⌘O double-tap default)',
+        'Global trigger that starts and stops voice dictation (Fn or ⌘O double-tap)',
         'pill.trigger_mode',
         SPEAK_TRIGGER_MODES,
         cfg.pill.trigger_mode
@@ -1057,13 +1044,11 @@
       )
     );
     list.appendChild(
-      makeSelectRow(
-        'speak-output-device',
-        'Audio Output / System Tap (Others)',
-        'System audio source captured during dual-stream meetings',
-        'audio.output_device',
-        SPEAK_OUTPUT_DEVICES,
-        cfg.audio.output_device
+      makeToggleRow(
+        'System Audio Capture (Others)',
+        'Capture remote meeting audio via macOS Core Audio Process Taps',
+        'meetings.capture_others_via_process_tap',
+        Boolean(cfg.meetings.capture_others_via_process_tap)
       )
     );
     list.appendChild(
@@ -1086,14 +1071,24 @@
         cfg.asr.language
       )
     );
-    list.appendChild(
-      makeToggleRow(
-        'Auto-Paste Dictation',
-        'Automatically insert cleaned dictation at the active cursor via transient paste',
-        'dictation.auto_paste',
-        Boolean(cfg.dictation.auto_paste)
+
+    const autoPasteRow = el('div', 'owo-status-row');
+    const autoPasteInfo = el('div', 'owo-stack');
+    autoPasteInfo.appendChild(el('strong', '', 'Auto-Paste Dictation'));
+    autoPasteInfo.appendChild(
+      el('span', 'owo-muted', 'Transient paste & clipboard restore at active cursor via Accessibility')
+    );
+    autoPasteRow.appendChild(autoPasteInfo);
+    const autoPasteReady = isPermissionHealthy(state.permissions.accessibility);
+    autoPasteRow.appendChild(
+      el(
+        'span',
+        autoPasteReady ? 'owo-pill owo-pill--happy' : 'owo-pill owo-pill--working',
+        autoPasteReady ? 'Ready' : 'Grant Accessibility'
       )
     );
+    list.appendChild(autoPasteRow);
+
     list.appendChild(
       makeToggleRow(
         'Floating Pill Overlay',
@@ -1188,7 +1183,7 @@
   function renderPermissionsCard() {
     const card = el('article', 'owo-card');
     const head = el('div', 'owo-card-header');
-    head.appendChild(el('span', 'owo-section-kicker', 'macOS TCC Permissions'));
+    head.appendChild(el('h2', 'owo-section-kicker', 'macOS TCC Permissions'));
     head.appendChild(el('span', 'owo-muted', 'Local privacy checks'));
     card.appendChild(head);
 
@@ -1267,8 +1262,11 @@
   function renderSidebar() {
     if (!refs.nav) return;
     refs.nav.textContent = '';
-    refs.nav.setAttribute('role', 'tablist');
     refs.nav.appendChild(el('div', 'owo-nav-heading', 'OwO Speak'));
+
+    const tablist = el('div', 'owo-nav-tabs');
+    tablist.setAttribute('role', 'tablist');
+    tablist.setAttribute('aria-label', 'OwO Speak sections');
 
     SECTIONS.forEach((sec, idx) => {
       const active = sec.id === state.section;
@@ -1276,21 +1274,14 @@
       btn.type = 'button';
       btn.setAttribute('role', 'tab');
       btn.setAttribute('data-nav-section', sec.id);
+      btn.setAttribute('aria-controls', 'owo-main');
       btn.setAttribute('aria-selected', String(active));
-      if (active) {
-        btn.setAttribute('aria-current', 'page');
-      }
+      btn.tabIndex = active ? 0 : -1;
       btn.addEventListener('click', () => switchSection(sec.id, 'nav'));
-      btn.addEventListener('keydown', (evt) => {
-        if (evt.key === 'ArrowRight' || evt.key === 'ArrowLeft') {
-          evt.preventDefault();
-          const delta = evt.key === 'ArrowRight' ? 1 : -1;
-          const next = SECTIONS[(idx + delta + SECTIONS.length) % SECTIONS.length];
-          switchSection(next.id, 'nav');
-        }
-      });
-      refs.nav.appendChild(btn);
+      bindTabArrowNav(btn, idx, 'nav');
+      tablist.appendChild(btn);
     });
+    refs.nav.appendChild(tablist);
 
     const subnavStatus = el('span', 'owo-pill owo-pill--idle owo-subnav-status', 'IDLE · LOCAL');
     refs.subnavStatus = subnavStatus;
@@ -1304,22 +1295,17 @@
     tabs.setAttribute('aria-label', 'OwO Speak views');
 
     SECTIONS.forEach((item, idx) => {
+      const active = state.section === item.id;
       const btn = el('button', 'owo-segment', item.label);
       btn.type = 'button';
       btn.setAttribute('role', 'tab');
       btn.setAttribute('data-section', item.id);
       btn.setAttribute('aria-controls', 'owo-main');
-      btn.setAttribute('aria-selected', String(state.section === item.id));
-      btn.classList.toggle('is-active', state.section === item.id);
+      btn.setAttribute('aria-selected', String(active));
+      btn.tabIndex = active ? 0 : -1;
+      btn.classList.toggle('is-active', active);
       btn.addEventListener('click', () => switchSection(item.id, 'tab'));
-      btn.addEventListener('keydown', (evt) => {
-        if (evt.key === 'ArrowRight' || evt.key === 'ArrowLeft') {
-          evt.preventDefault();
-          const delta = evt.key === 'ArrowRight' ? 1 : -1;
-          const next = SECTIONS[(idx + delta + SECTIONS.length) % SECTIONS.length];
-          switchSection(next.id, 'tab');
-        }
-      });
+      bindTabArrowNav(btn, idx, 'tab');
       tabs.appendChild(btn);
     });
     return tabs;
