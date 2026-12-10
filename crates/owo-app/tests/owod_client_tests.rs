@@ -1120,6 +1120,7 @@ fn owod_client_negotiates_semver_2_0_0_and_minor_version_recording_session_state
         rpc_handler: None,
         command_handler: None,
         connection_sink: None,
+        logging_level_sink: None,
     };
     let handle = OwodClientHandle::start(cfg)?;
     ready_rx
@@ -1269,6 +1270,7 @@ fn owod_client_rejects_malformed_and_incompatible_hello_semver_fail_closed() -> 
         rpc_handler: None,
         command_handler: None,
         connection_sink: None,
+        logging_level_sink: None,
     };
     let handle = OwodClientHandle::start(cfg)?;
     all_seen_rx
@@ -1284,5 +1286,114 @@ fn owod_client_rejects_malformed_and_incompatible_hello_semver_fail_closed() -> 
         .join()
         .map_err(|_| "mock hub panicked")?
         .map_err(|e| format!("mock hub failed: {e}"))?;
+    Ok(())
+}
+
+#[test]
+fn owod_logging_changed_and_state_delta_reload_live() -> TestResult {
+    let dir = ShortTempDir::new("log-reload")?;
+    let sock_path = dir.path().join("owod.sock");
+    let listener = CtlUnixListener::bind(&sock_path)?;
+
+    let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
+    let server = thread::spawn(move || {
+        let res = (|| -> Result<(), String> {
+            let (mut session, _reg) =
+                accept_hello_and_register(&listener).map_err(|e| format!("{e}"))?;
+            let _ =
+                recv_notify_matching(&mut session, "health.report").map_err(|e| format!("{e}"))?;
+
+            let mut ev_params = Map::new();
+            ev_params.insert(
+                "topic".to_owned(),
+                Value::String("logging.changed".to_owned()),
+            );
+            ev_params.insert(
+                "source_service".to_owned(),
+                Value::String("control".to_owned()),
+            );
+            ev_params.insert(
+                "payload".to_owned(),
+                serde_json::json!({
+                    "level": "warn",
+                    "services": { "speak": "debug" },
+                    "blake3": "a".repeat(64)
+                }),
+            );
+            session
+                .send_notify("event.emit", Some(1), None, ev_params)
+                .map_err(|e| format!("send logging.changed: {e}"))?;
+
+            let mut delta_params = Map::new();
+            delta_params.insert("service_id".to_owned(), Value::String("control".to_owned()));
+            delta_params.insert("key".to_owned(), Value::String("logging".to_owned()));
+            delta_params.insert(
+                "payload".to_owned(),
+                serde_json::json!({
+                    "level": "error",
+                    "services": {}
+                }),
+            );
+            session
+                .send_notify("state.delta", Some(2), None, delta_params)
+                .map_err(|e| format!("send state.delta: {e}"))?;
+
+            thread::sleep(Duration::from_millis(150));
+            Ok(())
+        })();
+        if done_tx.send(res).is_err() {
+            eprintln!("test receiver dropped before server finished");
+        }
+    });
+
+    let (lvl_tx, lvl_rx) = mpsc::channel::<owo_ctl::LogLevel>();
+    let (rpc_tx, rpc_rx) = mpsc::channel::<ServiceRpcRequest>();
+    let rpc_handler: ServiceRpcHandler = Arc::new(move |req| {
+        if rpc_tx.send(req).is_err() {
+            eprintln!("rpc_tx receiver dropped");
+        }
+        Ok(ServiceRpcResponse::ConfigReload(
+            owo_store::ConfigReloadResponse {
+                file: "owo.toml".to_owned(),
+                reloaded: true,
+            },
+        ))
+    });
+
+    let client = OwodClientHandle::start(OwodClientConfig {
+        socket_path: Some(sock_path),
+        rpc_handler: Some(rpc_handler),
+        logging_level_sink: Some(Arc::new(move |lvl| {
+            if lvl_tx.send(lvl).is_err() {
+                eprintln!("lvl_tx receiver dropped");
+            }
+        })),
+        backoff: BackoffConfig {
+            initial_ms: 20,
+            max_ms: 50,
+            jitter_pct: 0,
+        },
+        ..OwodClientConfig::default()
+    })?;
+
+    assert_eq!(
+        lvl_rx.recv_timeout(Duration::from_secs(5))?,
+        owo_ctl::LogLevel::Debug
+    );
+    assert_eq!(
+        lvl_rx.recv_timeout(Duration::from_secs(5))?,
+        owo_ctl::LogLevel::Error
+    );
+
+    let first_rpc = rpc_rx.recv_timeout(Duration::from_secs(5))?;
+    assert!(matches!(
+        first_rpc,
+        ServiceRpcRequest::ConfigReload { ref file, .. } if file == "owo.toml"
+    ));
+
+    let server_res = done_rx.recv_timeout(Duration::from_secs(5))?;
+    client.shutdown();
+    server.join().map_err(|_| "mock hub panicked")?;
+    server_res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     Ok(())
 }

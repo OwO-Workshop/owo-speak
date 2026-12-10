@@ -416,8 +416,7 @@ impl<'de> Deserialize<'de> for Envelope {
             }
             "res" => match obj.get("ok") {
                 Some(Value::Bool(true)) => {
-                    let raw: RawResOk =
-                        serde_json::from_value(value).map_err(de::Error::custom)?;
+                    let raw: RawResOk = serde_json::from_value(value).map_err(de::Error::custom)?;
                     Self::ResOk {
                         id: raw.id,
                         result: raw.result,
@@ -2275,7 +2274,6 @@ impl StateDeltaParams {
     }
 }
 
-
 /// Validates an opaque job or artifact identifier (`^[a-z0-9][a-z0-9_-]{0,63}$`).
 #[must_use]
 pub fn is_valid_job_id(s: &str) -> bool {
@@ -2313,7 +2311,10 @@ pub fn is_valid_mime_type(s: &str) -> bool {
             && p.bytes().all(|b| {
                 b.is_ascii_lowercase()
                     || b.is_ascii_digit()
-                    || matches!(b, b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-')
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                    )
             })
     };
     valid_part(major) && valid_part(minor)
@@ -2360,8 +2361,7 @@ pub fn verify_approval_peer_scope(
     owner_audit_token_hash: &str,
     caller_audit_token_hash: &str,
 ) -> Result<(), CtlError> {
-    if !is_valid_sha256_hex(owner_audit_token_hash)
-        || !is_valid_sha256_hex(caller_audit_token_hash)
+    if !is_valid_sha256_hex(owner_audit_token_hash) || !is_valid_sha256_hex(caller_audit_token_hash)
     {
         return Err(CtlError::Remote(ErrorObject::new(
             ErrorCode::PolicyDenied,
@@ -2687,7 +2687,9 @@ fn validate_job_progress_fields(
     error: Option<&ErrorObject>,
 ) -> Result<(), CtlError> {
     if !is_valid_job_id(job_id) {
-        return Err(CtlError::InvalidParams(format!("invalid job_id '{job_id}'")));
+        return Err(CtlError::InvalidParams(format!(
+            "invalid job_id '{job_id}'"
+        )));
     }
     if let Some(pct) = progress_pct
         && pct > 100

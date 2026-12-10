@@ -299,14 +299,22 @@ impl WarmAudioPipeline {
     /// Stops capture; a stop error is logged.
     pub(super) fn stop(&mut self) {
         if let Err(err) = self.supervisor.stop() {
-            eprintln!("owo-ui: stopping audio capture failed: {err}");
+            crate::logging::log_warn(
+                "speak::audio",
+                "audio.stop_failed",
+                format!("stopping audio capture failed: {err}"),
+            );
         }
     }
 
     /// Ends the dictation's capture (the mic stays warm in always-warm mode); an error is logged.
     pub(super) fn end_capture(&mut self) {
         if let Err(err) = self.supervisor.end_dictation() {
-            eprintln!("owo-ui: ending dictation capture failed: {err}");
+            crate::logging::log_warn(
+                "speak::audio",
+                "audio.end_dictation_failed",
+                format!("ending dictation capture failed: {err}"),
+            );
         }
     }
 }
@@ -494,7 +502,11 @@ pub(super) fn sync_camera_disclosure<N: DarwinNotifier>(
     if let Some(pub_state) = publisher.as_mut()
         && let Err(err) = pub_state.sync(config, is_dictating, is_recording, now_unix_ms)
     {
-        eprintln!("owo-ui: camera disclosure state sync failed: {err}");
+        crate::logging::log_warn(
+            "speak::audio",
+            "camera.disclosure_sync_failed",
+            format!("camera disclosure state sync failed: {err}"),
+        );
     }
 }
 
@@ -565,7 +577,11 @@ pub(super) fn begin_live_dictation(
         let snap = match warm.dsp.snapshot_preroll(preroll_ms) {
             Ok(snap) => Some(snap),
             Err(err) => {
-                eprintln!("owo-ui: preroll snapshot failed: {err}");
+                crate::logging::log_warn(
+                    "speak::audio",
+                    "audio.preroll_snapshot_failed",
+                    format!("preroll snapshot failed: {err}"),
+                );
                 None
             }
         };
@@ -794,7 +810,11 @@ pub(super) fn finish_live_dictation(
         AUDIO_POLL_SLEEP,
         || {
             if let Err(err) = run.audio.supervisor.end_dictation() {
-                eprintln!("owo-ui: ending dictation capture failed: {err}");
+                crate::logging::log_warn(
+                    "speak::audio",
+                    "audio.end_dictation_failed",
+                    format!("ending dictation capture failed: {err}"),
+                );
             }
         },
         |step| {
@@ -817,7 +837,11 @@ pub(super) fn finish_live_dictation(
         &run.audio.dsp.transfer_stats(),
     );
     if mic_dropped > 0 {
-        eprintln!("owo-ui: dictation mic dropped {mic_dropped} samples");
+        crate::logging::log_warn(
+            "speak::audio",
+            "audio.mic_samples_dropped",
+            format!("dictation mic dropped {mic_dropped} samples"),
+        );
         send_while_running(
             event_tx,
             WorkerEvent::MicAudioDropped {
@@ -1092,7 +1116,11 @@ pub(super) fn finish_live_dictation(
         injection_cfg,
     );
     if let Err(err) = &injector {
-        eprintln!("owo-ui: text injector unavailable: {err}");
+        crate::logging::log_warn(
+            "speak::audio",
+            "injector.unavailable",
+            format!("text injector unavailable: {err}"),
+        );
         delivery = format!("Saved locally (paste unavailable: {err})");
     }
     if let Ok(mut injector) = injector {
@@ -1105,7 +1133,11 @@ pub(super) fn finish_live_dictation(
                 if let Err(err) =
                     injector.undo_last_injection(prev.is_terminal, prev.char_count, &focus)
                 {
-                    eprintln!("owo-ui: undoing the previous injection failed: {err}");
+                    crate::logging::log_warn(
+                        "speak::audio",
+                        "injector.undo_failed",
+                        format!("undoing the previous injection failed: {err}"),
+                    );
                 }
             }
             let inject_res = match run_if_not_cancelled(session_id, cancel_token, || {
@@ -1189,8 +1221,10 @@ pub(super) fn finish_live_dictation(
                                                 &focus,
                                             )
                                     {
-                                        eprintln!(
-                                            "owo-ui: undoing the previous injection failed: {err}"
+                                        crate::logging::log_warn(
+                                            "speak::audio",
+                                            "injector.undo_failed",
+                                            format!("undoing the previous injection failed: {err}"),
                                         );
                                     }
                                     let retry_res =
@@ -1504,14 +1538,22 @@ pub(super) fn load_recent_transcript_entries(
     let (store, page) = match listed {
         Ok(listed) => listed,
         Err(err) => {
-            eprintln!("owo-ui: loading recent transcripts failed: {err}");
+            crate::logging::log_warn(
+                "speak::audio",
+                "store.load_recent_failed",
+                format!("loading recent transcripts failed: {err}"),
+            );
             return Vec::new();
         }
     };
     let mut entries = Vec::with_capacity(page.transcripts.len());
     for summary in page.transcripts {
         let loaded = store.load(&summary.id).inspect_err(|err| {
-            eprintln!("owo-ui: loading transcript {} failed: {err}", summary.id)
+            crate::logging::log_warn(
+                "speak::audio",
+                "store.load_transcript_failed",
+                format!("loading transcript {} failed: {err}", summary.id),
+            );
         });
         if let Ok(Some(stored)) = loaded {
             let text = stored.clean_text.trim().to_owned();
@@ -1595,7 +1637,11 @@ pub(super) fn copy_for_user(text: &str, delivery: &str) -> String {
     match pb.write_transient_string(text, USER_COPY_MARKERS) {
         Ok(_) => delivery.to_owned(),
         Err(err) => {
-            eprintln!("owo-ui: clipboard write failed: {err}");
+            crate::logging::log_warn(
+                "speak::audio",
+                "clipboard.write_failed",
+                format!("clipboard write failed: {err}"),
+            );
             format!("Clipboard write failed: {err}")
         }
     }

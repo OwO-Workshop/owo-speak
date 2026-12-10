@@ -110,7 +110,13 @@ impl FeedbackRecorderWorker {
             .spawn(move || {
                 run_feedback_worker_loop(rx);
             })
-            .inspect_err(|err| eprintln!("owo-ui: feedback thread did not start: {err}"))
+            .inspect_err(|err| {
+                crate::logging::log_warn(
+                    "speak::worker",
+                    "feedback.thread_spawn_failed",
+                    format!("feedback thread did not start: {err}"),
+                );
+            })
             .ok();
         Self { tx, join }
     }
@@ -118,7 +124,11 @@ impl FeedbackRecorderWorker {
     /// Queues `job`; a stopped worker drops it and that is logged.
     pub(super) fn send(&self, job: FeedbackJob) {
         if self.tx.send(job).is_err() {
-            eprintln!("owo-ui: feedback worker is not running, feedback job dropped");
+            crate::logging::log_warn(
+                "speak::worker",
+                "feedback.job_dropped",
+                "feedback worker is not running, feedback job dropped",
+            );
         }
     }
 
@@ -126,10 +136,18 @@ impl FeedbackRecorderWorker {
     pub(super) fn shutdown(&mut self) {
         if let Some(join) = self.join.take() {
             if self.tx.send(FeedbackJob::Shutdown).is_err() {
-                eprintln!("owo-ui: feedback worker already stopped before shutdown");
+                crate::logging::log_debug(
+                    "speak::worker",
+                    "feedback.already_stopped",
+                    "feedback worker already stopped before shutdown",
+                );
             }
             if join.join().is_err() {
-                eprintln!("owo-ui: feedback worker panicked");
+                crate::logging::log_error(
+                    "speak::worker",
+                    "feedback.worker_panicked",
+                    "feedback worker panicked",
+                );
             }
         }
     }
@@ -170,7 +188,11 @@ pub(super) fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
                 ) {
                     Ok(store) => store,
                     Err(err) => {
-                        eprintln!("owo-ui: feedback vault did not open, trace not saved: {err}");
+                        crate::logging::log_warn(
+                            "speak::worker",
+                            "feedback.vault_open_failed",
+                            format!("feedback vault did not open, trace not saved: {err}"),
+                        );
                         continue;
                     }
                 };
@@ -183,7 +205,11 @@ pub(super) fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
                     Ok(SaveTraceOutcome::Saved) => {}
                     Ok(_) => continue,
                     Err(err) => {
-                        eprintln!("owo-ui: saving the feedback trace failed: {err}");
+                        crate::logging::log_warn(
+                            "speak::worker",
+                            "feedback.trace_save_failed",
+                            format!("saving the feedback trace failed: {err}"),
+                        );
                         continue;
                     }
                 }
@@ -198,7 +224,11 @@ pub(super) fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
                         paste_completed_unix_ms,
                     )
                 {
-                    eprintln!("owo-ui: saving feedback audio failed: {err}");
+                    crate::logging::log_warn(
+                        "speak::worker",
+                        "feedback.audio_save_failed",
+                        format!("saving feedback audio failed: {err}"),
+                    );
                 }
 
                 if should_watch && let Some(focus_snap) = focus {
@@ -231,7 +261,11 @@ pub(super) fn run_feedback_worker_loop(rx: mpsc::Receiver<FeedbackJob>) {
                                 );
                             });
                         if let Err(err) = spawned {
-                            eprintln!("owo-ui: post-paste edit watch did not start: {err}");
+                            crate::logging::log_warn(
+                                "speak::worker",
+                                "feedback.post_paste_watch_failed",
+                                format!("post-paste edit watch did not start: {err}"),
+                            );
                         }
                     }
                 }
@@ -275,7 +309,7 @@ pub(super) fn flag_feedback_event<K: KeyProvider>(
         Ok(trace_id) => WorkerEvent::FeedbackFlagged { trace_id },
         Err(err) => {
             let reason = format!("flagging the dictation failed: {err}");
-            eprintln!("owo-ui: {reason}");
+            crate::logging::log_warn("speak::worker", "feedback.flag_failed", &reason);
             WorkerEvent::TranscriptActionFailed { reason }
         }
     }
@@ -295,7 +329,11 @@ pub(super) fn apply_post_paste_outcome(
     let store = match FeedbackStore::open(feedback_dir, KeychainKeyProvider::default_feedback()) {
         Ok(store) => store,
         Err(err) => {
-            eprintln!("owo-ui: feedback vault did not open, edit outcome not saved: {err}");
+            crate::logging::log_warn(
+                "speak::worker",
+                "feedback.vault_open_failed",
+                format!("feedback vault did not open, edit outcome not saved: {err}"),
+            );
             return;
         }
     };
@@ -360,7 +398,11 @@ pub(super) fn apply_post_paste_outcome(
     };
 
     if let Err(err) = store.attach_post_paste_edit(trace_id, record) {
-        eprintln!("owo-ui: saving the post-paste edit outcome failed: {err}");
+        crate::logging::log_warn(
+            "speak::worker",
+            "feedback.post_paste_save_failed",
+            format!("saving the post-paste edit outcome failed: {err}"),
+        );
     }
 
     if let Some(edited) = maybe_edited {
@@ -374,7 +416,11 @@ pub(super) fn apply_post_paste_outcome(
                 &vocab_kp,
                 now_unix_ms(),
             ) {
-                eprintln!("owo-ui: learning dictionary corrections failed: {err}");
+                crate::logging::log_warn(
+                    "speak::worker",
+                    "feedback.dictionary_learn_failed",
+                    format!("learning dictionary corrections failed: {err}"),
+                );
             }
         }
     }
@@ -478,7 +524,11 @@ impl LivePipelineWorker {
             self.cancel_token.cancel(session_id);
         }
         if self.cmd_tx.send(cmd).is_err() {
-            eprintln!("owo-ui: live pipeline worker is not running, command dropped");
+            crate::logging::log_warn(
+                "speak::worker",
+                "worker.command_dropped",
+                "live pipeline worker is not running, command dropped",
+            );
         }
     }
 
@@ -491,10 +541,18 @@ impl LivePipelineWorker {
     pub(super) fn shutdown(&mut self) {
         if let Some(join) = self.join.take() {
             if self.cmd_tx.send(WorkerCommand::Shutdown).is_err() {
-                eprintln!("owo-ui: live pipeline worker already stopped before shutdown");
+                crate::logging::log_debug(
+                    "speak::worker",
+                    "worker.already_stopped",
+                    "live pipeline worker already stopped before shutdown",
+                );
             }
             if join.join().is_err() {
-                eprintln!("owo-ui: live pipeline worker panicked");
+                crate::logging::log_error(
+                    "speak::worker",
+                    "worker.panicked",
+                    "live pipeline worker panicked",
+                );
             }
         }
     }
@@ -583,23 +641,31 @@ impl PersistentWorkerState {
             Ok((asr, _)) => Some(SharedAsrBackend::new(Box::new(asr))),
             Err(reason) => {
                 // Retried at the next dictation start, which fails with this reason if it persists.
-                eprintln!("owo-ui: live ASR unavailable at startup: {reason}");
+                crate::logging::log_warn(
+                    "speak::worker",
+                    "startup.asr_unavailable",
+                    format!("live ASR unavailable at startup: {reason}"),
+                );
                 None
             }
         };
-        eprintln!(
-            "owo-ui: active backends — asr={} cleanup={}{}",
-            backend_status.asr_flavor.label(),
-            backend_status.cleanup_backend,
-            backend_status
-                .lora_adapter
-                .as_ref()
-                .map(|p| format!(" lora={}", p.display()))
-                .unwrap_or_default()
+        crate::logging::log_info(
+            "speak::worker",
+            "startup.backends_ready",
+            format!(
+                "active backends — asr={} cleanup={} lora_active={}",
+                backend_status.asr_flavor.label(),
+                backend_status.cleanup_backend,
+                backend_status.lora_adapter.is_some()
+            ),
         );
         let warm_audio = WarmAudioPipeline::open_always_warm(speak_config.audio.vad_aggressiveness)
             .inspect_err(|reason| {
-                eprintln!("owo-ui: warm microphone unavailable at startup: {reason}")
+                crate::logging::log_warn(
+                    "speak::worker",
+                    "startup.warm_mic_unavailable",
+                    format!("warm microphone unavailable at startup: {reason}"),
+                );
             })
             .ok();
         Self {
@@ -717,7 +783,11 @@ impl PersistentWorkerState {
         if let Some(engine) = self.engine.as_mut()
             && let Err(err) = engine.ensure_active()
         {
-            eprintln!("owo-ui: waking the dictation engine failed: {err}");
+            crate::logging::log_warn(
+                "speak::worker",
+                "engine.wake_failed",
+                format!("waking the dictation engine failed: {err}"),
+            );
         }
     }
 
@@ -752,7 +822,11 @@ impl PersistentWorkerState {
             Ok(_) => self.ram_transition_failing = false,
             Err(reason) => {
                 if !self.ram_transition_failing {
-                    eprintln!("owo-ui: engine {reason}");
+                    crate::logging::log_warn(
+                        "speak::worker",
+                        "engine.ram_transition_failed",
+                        format!("engine {reason}"),
+                    );
                 }
                 self.ram_transition_failing = true;
             }
@@ -763,7 +837,11 @@ impl PersistentWorkerState {
 /// Loads `speak.toml`, falling back to the defaults (and logging why) when it cannot be read.
 pub fn load_speak_config_or_default(config_path: &Path) -> SpeakConfig {
     load_speak_config(config_path).unwrap_or_else(|err| {
-        eprintln!("owo-ui: speak.toml unreadable, using defaults: {err}");
+        crate::logging::log_warn(
+            "speak::worker",
+            "config.speak_unreadable",
+            format!("speak.toml unreadable, using defaults: {err}"),
+        );
         SpeakConfig::default()
     })
 }
@@ -970,7 +1048,7 @@ pub(super) fn build_persistent_engine(
         Err(err) => {
             // Fail closed: no in-process ASR/cleanup fallback when the XPC is unreachable.
             let reason = xpc_unavailable(&err);
-            eprintln!("owo-ui: {reason}");
+            crate::logging::log_warn("speak::worker", "xpc.unavailable", &reason);
             let status = RuntimeBackendStatus {
                 asr_flavor: LiveAsrFlavor::Unavailable,
                 cleanup_backend: "unavailable".to_owned(),
@@ -986,14 +1064,22 @@ pub(super) fn build_persistent_engine(
     let store = match TranscriptStore::open(&paths.store_dir, key_provider.clone()) {
         Ok(s) => s,
         Err(err) => {
-            eprintln!("owo-ui: failed to open encrypted transcript store: {err}");
+            crate::logging::log_error(
+                "speak::worker",
+                "store.open_failed",
+                format!("failed to open encrypted transcript store: {err}"),
+            );
             return (None, status);
         }
     };
     let pipeline = match build_dictation_pipeline_with_config(paths, key_provider, speak_config) {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("owo-ui: failed to initialize dictation pipeline: {err}");
+            crate::logging::log_error(
+                "speak::worker",
+                "pipeline.init_failed",
+                format!("failed to initialize dictation pipeline: {err}"),
+            );
             return (None, status);
         }
     };
@@ -1255,7 +1341,11 @@ pub(super) fn format_clause_with_engine(
             reply.clean_text.trim().to_owned()
         }
         Err(err) => {
-            eprintln!("owo-ui: live clause cleanup failed, showing the raw clause: {err}");
+            crate::logging::log_warn(
+                "speak::worker",
+                "dictation.clause_cleanup_failed",
+                format!("live clause cleanup failed, showing the raw clause: {err}"),
+            );
             trimmed.to_owned()
         }
     }
@@ -1286,11 +1376,23 @@ pub(super) fn run_pipeline_worker_loop(
 ) {
     let context_worker =
         ContextExtractor::new(RealContextBackend, ContextExtractorConfig::default())
-            .inspect_err(|err| eprintln!("owo-ui: context extractor unavailable: {err}"))
+            .inspect_err(|err| {
+                crate::logging::log_warn(
+                    "speak::worker",
+                    "context.extractor_unavailable",
+                    format!("context extractor unavailable: {err}"),
+                );
+            })
             .ok()
             .and_then(|ex| {
                 ContextWorker::spawn(ex)
-                    .inspect_err(|err| eprintln!("owo-ui: context worker did not start: {err}"))
+                    .inspect_err(|err| {
+                        crate::logging::log_warn(
+                            "speak::worker",
+                            "context.worker_spawn_failed",
+                            format!("context worker did not start: {err}"),
+                        );
+                    })
                     .ok()
             });
 
@@ -1318,7 +1420,13 @@ pub(super) fn run_pipeline_worker_loop(
     let mut active_meeting_id: Option<String> = None;
     let mut last_lifecycle_poll = Instant::now();
     let mut camera_publisher = CameraDisclosurePublisher::new(paths.camera_state_path())
-        .inspect_err(|err| eprintln!("owo-ui: camera disclosure publisher unavailable: {err}"))
+        .inspect_err(|err| {
+            crate::logging::log_warn(
+                "speak::worker",
+                "camera.publisher_unavailable",
+                format!("camera disclosure publisher unavailable: {err}"),
+            );
+        })
         .ok();
     sync_camera_disclosure(
         &mut camera_publisher,
@@ -1436,7 +1544,11 @@ pub(super) fn run_pipeline_worker_loop(
                             );
                         }
                         Err(DictationStartError::Failed(reason)) => {
-                            eprintln!("owo-ui: dictation start failed: {reason}");
+                            crate::logging::log_error(
+                                "speak::worker",
+                                "dictation.start_failed",
+                                format!("dictation start failed: {reason}"),
+                            );
                             send_while_running(
                                 &event_tx,
                                 WorkerEvent::DictationFailed { session_id, reason },
@@ -1511,7 +1623,11 @@ pub(super) fn run_pipeline_worker_loop(
                                 );
                             }
                             Err(reason) => {
-                                eprintln!("owo-ui: meeting start failed: {reason}");
+                                crate::logging::log_error(
+                                    "speak::worker",
+                                    "meeting.start_failed",
+                                    format!("meeting start failed: {reason}"),
+                                );
                                 send_while_running(
                                     &event_tx,
                                     WorkerEvent::MeetingFailed { reason },
@@ -1539,8 +1655,10 @@ pub(super) fn run_pipeline_worker_loop(
                                 }
                                 let dropped_samples = session.stats().ch1_dropped_samples;
                                 if dropped_samples > 0 {
-                                    eprintln!(
-                                        "owo-ui: meeting tap dropped {dropped_samples} samples"
+                                    crate::logging::log_warn(
+                                        "speak::worker",
+                                        "meeting.tap_samples_dropped",
+                                        format!("meeting tap dropped {dropped_samples} samples"),
                                     );
                                 }
                                 send_while_running(
@@ -1555,7 +1673,11 @@ pub(super) fn run_pipeline_worker_loop(
                                 let reason = format!(
                                     "meeting stop failed, the record may be incomplete: {err}"
                                 );
-                                eprintln!("owo-ui: {reason}");
+                                crate::logging::log_error(
+                                    "speak::worker",
+                                    "meeting.stop_failed",
+                                    &reason,
+                                );
                                 send_while_running(
                                     &event_tx,
                                     WorkerEvent::MeetingFailed { reason },
@@ -1569,7 +1691,11 @@ pub(super) fn run_pipeline_worker_loop(
                         && let Err(err) = copy_transcript_to_pasteboard(&paths, &id)
                     {
                         let reason = format!("copying the transcript failed: {err}");
-                        eprintln!("owo-ui: {reason}");
+                        crate::logging::log_warn(
+                            "speak::worker",
+                            "transcript.copy_failed",
+                            &reason,
+                        );
                         send_while_running(
                             &event_tx,
                             WorkerEvent::TranscriptActionFailed { reason },
@@ -1594,7 +1720,11 @@ pub(super) fn run_pipeline_worker_loop(
                     if let Some(mut session) = active_meeting.take()
                         && let Err(err) = session.stop()
                     {
-                        eprintln!("owo-ui: meeting stop at shutdown failed: {err}");
+                        crate::logging::log_warn(
+                            "speak::worker",
+                            "meeting.shutdown_stop_failed",
+                            format!("meeting stop at shutdown failed: {err}"),
+                        );
                     }
                     drop(camera_publisher.take());
                     feedback_worker.shutdown();
@@ -1664,7 +1794,11 @@ pub(super) fn run_pipeline_worker_loop(
         if let Some(reason) = drain_failure
             && let Some(run) = active_dictation.take()
         {
-            eprintln!("owo-ui: live dictation failed: {reason}");
+            crate::logging::log_error(
+                "speak::worker",
+                "dictation.run_failed",
+                format!("live dictation failed: {reason}"),
+            );
             let session_id = run.session_id;
             worker_state.recycle_dictation_run(run);
             shared_meter.clear();
@@ -1701,12 +1835,16 @@ pub(super) fn run_pipeline_worker_loop(
                 }
                 Err(err) => {
                     if let Err(stop_err) = session.stop() {
-                        eprintln!("owo-ui: meeting stop after a failed step failed: {stop_err}");
+                        crate::logging::log_warn(
+                            "speak::worker",
+                            "meeting.stop_after_error_failed",
+                            format!("meeting stop after a failed step failed: {stop_err}"),
+                        );
                     }
                     active_meeting = None;
                     active_meeting_id = None;
                     let reason = format!("meeting recording failed: {err}");
-                    eprintln!("owo-ui: {reason}");
+                    crate::logging::log_error("speak::worker", "meeting.recording_failed", &reason);
                     send_while_running(&event_tx, WorkerEvent::MeetingFailed { reason });
                 }
             }

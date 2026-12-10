@@ -636,7 +636,7 @@ impl PipeRpcBridge {
             .and_then(|()| stdout.write_all(b"\n"))
             .and_then(|()| stdout.flush())
         {
-            eprintln!("owo-speak: failed to notify owo-ui of owod connection state: {err}");
+            crate::logging::log_warn("speak::commands", "owod.notify_failed", format!("{err}"));
         }
     }
 
@@ -762,7 +762,7 @@ where
         .set(handle.live_snapshot_provider())
         .is_err()
     {
-        eprintln!("owo-speak: live_snapshot_cell already initialized");
+        crate::logging::log_warn("speak::commands", "control_socket.snapshot_init", "re-init");
     }
     let owod_connection_sink = bridge.as_ref().map(|b| {
         let notify_bridge = Arc::clone(b);
@@ -779,7 +779,7 @@ where
     }) {
         Ok(client) => Some(client),
         Err(err) => {
-            eprintln!("owo-speak: owod.sock client disabled (standalone mode active): {err}");
+            crate::logging::log_info("speak::commands", "owod.standalone_mode", format!("{err}"));
             None
         }
     };
@@ -810,7 +810,7 @@ where
                         }
                         Ok(None) => {}
                         Err(err) => {
-                            eprintln!("owo-speak: control.sock live-state line dropped: {err}");
+                            crate::logging::log_warn("speak::cmd", "pipe.drop", format!("{err}"));
                         }
                     }
                 } else {
@@ -877,10 +877,7 @@ pub fn load_speak_config(config_path: &Path) -> AppResult<SpeakConfig> {
                     && !text.contains("schema_version")
                     && let Ok(migrated) = SpeakConfig::migrate_legacy_toml(text)
                 {
-                    eprintln!(
-                        "owo-speak: deprecated pre-v1 speak.toml at {}; migrated in-memory to schema_version = 1 (re-save to persist canonical format)",
-                        config_path.display()
-                    );
+                    crate::logging::log_warn("speak::commands", "config.legacy", "migrated");
                     migrated
                 } else {
                     return Err(AppError::Config {
@@ -996,7 +993,7 @@ fn start_control_socket_with_feedback_and_rpc<
                 server.with_feedback_store(Arc::new(fb_store), config.runtime.feedback.enabled);
         }
         Err(err) => {
-            eprintln!("owo-speak: feedback vault did not open, feedback summary is off: {err}")
+            crate::logging::log_warn("speak::commands", "feedback.vault_off", format!("{err}"));
         }
     }
     if let Some(handler) = service_rpc_handler {

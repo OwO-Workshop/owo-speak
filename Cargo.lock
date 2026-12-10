@@ -895,6 +895,7 @@ dependencies = [
  "flate2",
  "libc",
  "owo-core",
+ "owo-ctl",
  "owo-dictation",
  "secrecy",
  "serde",
