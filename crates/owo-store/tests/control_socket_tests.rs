@@ -1067,6 +1067,20 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
             ServiceRpcRequest::OwodStatus { connected } => Ok(ServiceRpcResponse::OwodStatus(
                 owo_store::OwodStatusResponse { connected },
             )),
+            ServiceRpcRequest::LifecycleCloseWindows { .. } => {
+                Ok(ServiceRpcResponse::LifecycleCloseWindows(
+                    owo_store::LifecycleCloseWindowsRpcResponse {
+                        closed_count: 1,
+                        hidden: Some(true),
+                    },
+                ))
+            }
+            ServiceRpcRequest::LifecycleQuit { .. } => Ok(ServiceRpcResponse::LifecycleQuit(
+                owo_store::LifecycleQuitRpcResponse {
+                    accepted: true,
+                    exiting: true,
+                },
+            )),
         }
     }))
     .with_rpc_response_sink(Arc::new(move |id, _resp| {
@@ -1481,5 +1495,110 @@ fn status_response_serializes_protocol_semver_and_deserializes_legacy_payload()
     let decoded: StatusResponse = serde_json::from_value(legacy_json)?;
     assert_eq!(decoded.protocol_version, 2);
     assert_eq!(decoded.protocol_semver, None);
+    Ok(())
+}
+
+#[test]
+fn control_socket_lifecycle_close_windows_and_quit_validate_and_dispatch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = ShortTestDir::new("lc")?;
+    let store = Arc::new(TranscriptStore::open(
+        fixture.path().join("t"),
+        InMemoryKeyProvider::new(),
+    )?);
+    let cfg = SpeakConfig::default();
+
+    let server = ControlSocketServer::bind_if_enabled(
+        &cfg,
+        fixture.path().join("run/control.sock"),
+        store,
+        fixture.path().join("vault"),
+        fixture.path().join("cfg"),
+    )?
+    .ok_or("expected control.sock bound")?
+    .with_service_rpc_handler(Arc::new(|req| match req {
+        ServiceRpcRequest::LifecycleCloseWindows { .. } => {
+            Ok(ServiceRpcResponse::LifecycleCloseWindows(
+                owo_store::LifecycleCloseWindowsRpcResponse {
+                    closed_count: 1,
+                    hidden: Some(true),
+                },
+            ))
+        }
+        ServiceRpcRequest::LifecycleQuit { .. } => Ok(ServiceRpcResponse::LifecycleQuit(
+            owo_store::LifecycleQuitRpcResponse {
+                accepted: true,
+                exiting: true,
+            },
+        )),
+        _ => Err(ControlErrorBody {
+            code: "unsupported".to_owned(),
+            message: "unexpected rpc".to_owned(),
+        }),
+    }));
+
+    let handle = server.spawn()?;
+    let sock = handle.socket_path().to_path_buf();
+
+    let close_raw = request(
+        &sock,
+        &ControlRequest::LifecycleCloseWindows {
+            surface: None,
+            all: Some(true),
+        },
+    )?;
+    let ControlResponse::Ok { ok: true, data } = serde_json::from_slice::<
+        ControlResponse<owo_store::LifecycleCloseWindowsRpcResponse>,
+    >(&close_raw)?
+    else {
+        return Err("expected ok lifecycle.close_windows response".into());
+    };
+    assert_eq!(data.closed_count, 1);
+    assert_eq!(data.hidden, Some(true));
+
+    let bad_close_raw = request(
+        &sock,
+        &ControlRequest::LifecycleCloseWindows {
+            surface: None,
+            all: None,
+        },
+    )?;
+    let ControlResponse::Err { ok: false, error } =
+        serde_json::from_slice::<ControlResponse<serde_json::Value>>(&bad_close_raw)?
+    else {
+        return Err("expected invalid_params error for empty lifecycle.close_windows".into());
+    };
+    assert_eq!(error.code, "invalid_params");
+
+    let bad_quit_raw = request(
+        &sock,
+        &ControlRequest::LifecycleQuit {
+            reason: None,
+            deadline_ms: Some(100),
+        },
+    )?;
+    let ControlResponse::Err { ok: false, error } =
+        serde_json::from_slice::<ControlResponse<serde_json::Value>>(&bad_quit_raw)?
+    else {
+        return Err("expected invalid_params error for out-of-range deadline_ms".into());
+    };
+    assert_eq!(error.code, "invalid_params");
+
+    let quit_raw = request(
+        &sock,
+        &ControlRequest::LifecycleQuit {
+            reason: Some("standalone_quit".to_owned()),
+            deadline_ms: Some(5_000),
+        },
+    )?;
+    let ControlResponse::Ok { ok: true, data } =
+        serde_json::from_slice::<ControlResponse<owo_store::LifecycleQuitRpcResponse>>(&quit_raw)?
+    else {
+        return Err("expected ok lifecycle.quit response".into());
+    };
+    assert!(data.accepted);
+    assert!(data.exiting);
+
+    handle.shutdown()?;
     Ok(())
 }

@@ -15,14 +15,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    BackoffConfig, ClientIdentity, CommandInvokeParams, ConfigChangedParams, CtlClient, CtlError,
-    DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams, HealthReportParams, HelloParams,
-    HubDrainingParams, MAX_FRAME_BYTES, MAX_SUN_PATH_BYTES, MIN_PROTOCOL_VERSION, PING_INTERVAL_MS,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PollInterest, ProtocolVersion, ReadinessState,
-    ReconnectMachine, RegisterParams, ServiceHealthStatus, StatePublishParams, SubsystemHealth,
-    SummaryState, ThemeSetParams, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
-    UpdatePrepareResult, UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame, resolve_socket_path,
-    wait_ready, write_frame,
+    BackoffConfig, CAPABILITY_LIFECYCLE, ClientIdentity, CommandInvokeParams, ConfigChangedParams,
+    CtlClient, CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventEmitParams,
+    HealthReportParams, HelloParams, HubDrainingParams, LifecycleCloseWindowsParams,
+    LifecycleCloseWindowsResult, LifecycleQuitParams, LifecycleQuitResult, MAX_FRAME_BYTES,
+    MAX_SUN_PATH_BYTES, MIN_PROTOCOL_VERSION, PING_INTERVAL_MS, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PeerAuthPolicy, PollInterest, ProtocolVersion, ReadinessState, ReconnectMachine,
+    RegisterParams, ServiceHealthStatus, StatePublishParams, SubsystemHealth, SummaryState,
+    ThemeSetParams, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
+    UpdateReadinessParams, WRITE_TIMEOUT_MS, read_frame, resolve_socket_path, wait_ready,
+    write_frame,
 };
 use owo_store::{
     ControlEvent, ControlLiveState, ControlPipeMessage, ServiceRpcHandler, ServiceRpcRequest,
@@ -41,7 +43,7 @@ use crate::logging::{
 };
 
 /// Capabilities advertised by Speak in both `hello` and `register`.
-const SPEAK_CAPABILITIES: [&str; 8] = [
+const SPEAK_CAPABILITIES: [&str; 9] = [
     "abilities",
     "command.invoke",
     "health",
@@ -50,6 +52,7 @@ const SPEAK_CAPABILITIES: [&str; 8] = [
     "theme",
     "config",
     "update",
+    CAPABILITY_LIFECYCLE,
 ];
 
 /// Retained `StateTable` key published by OwO Speak (`state.schema.json#/$defs/stateKey`).
@@ -1573,6 +1576,126 @@ fn handle_inbound_req(
                     "speak::owod_client",
                     "owod.drain_reply_failed",
                     format!("best-effort update.drain reply failed: {err}"),
+                );
+            }
+            return Some(SessionOutcome::Draining);
+        }
+        "lifecycle.close_windows" => {
+            let parsed = match serde_json::from_value::<LifecycleCloseWindowsParams>(Value::Object(
+                params,
+            )) {
+                Ok(p) => match p.validate() {
+                    Ok(()) => p,
+                    Err(err) => {
+                        if send_res_err(stream, max_frame_bytes, id, err.to_error_object()).is_err()
+                        {
+                            return Some(SessionOutcome::Disconnected);
+                        }
+                        return None;
+                    }
+                },
+                Err(err) => {
+                    let obj = ErrorObject::new(
+                        ErrorCode::InvalidParams,
+                        format!("invalid lifecycle.close_windows params: {err}"),
+                    );
+                    if send_res_err(stream, max_frame_bytes, id, obj).is_err() {
+                        return Some(SessionOutcome::Disconnected);
+                    }
+                    return None;
+                }
+            };
+            let result = if let Some(handler) = cfg.rpc_handler.as_ref() {
+                match handler(ServiceRpcRequest::LifecycleCloseWindows {
+                    surface: parsed.surface,
+                    all: parsed.all,
+                }) {
+                    Ok(ServiceRpcResponse::LifecycleCloseWindows(resp)) => {
+                        LifecycleCloseWindowsResult {
+                            closed_count: resp.closed_count,
+                            hidden: resp.hidden,
+                        }
+                    }
+                    Ok(_) => {
+                        let err = ErrorObject::new(
+                            ErrorCode::InternalError,
+                            "unexpected ServiceRpcResponse variant for lifecycle.close_windows",
+                        );
+                        if send_res_err(stream, max_frame_bytes, id, err).is_err() {
+                            return Some(SessionOutcome::Disconnected);
+                        }
+                        return None;
+                    }
+                    Err(err) => {
+                        let obj = ErrorObject::new(
+                            ErrorCode::Unavailable,
+                            format!(
+                                "failed to relay lifecycle.close_windows to owo-ui: {} ({})",
+                                err.message, err.code
+                            ),
+                        )
+                        .with_retryable(true);
+                        if send_res_err(stream, max_frame_bytes, id, obj).is_err() {
+                            return Some(SessionOutcome::Disconnected);
+                        }
+                        return None;
+                    }
+                }
+            } else {
+                LifecycleCloseWindowsResult {
+                    closed_count: 0,
+                    hidden: Some(true),
+                }
+            };
+            if send_res_ok(stream, max_frame_bytes, id, &result).is_err() {
+                return Some(SessionOutcome::Disconnected);
+            }
+        }
+        "lifecycle.quit" => {
+            let parsed = match serde_json::from_value::<LifecycleQuitParams>(Value::Object(params))
+            {
+                Ok(p) => match p.validate() {
+                    Ok(()) => p,
+                    Err(err) => {
+                        if send_res_err(stream, max_frame_bytes, id, err.to_error_object()).is_err()
+                        {
+                            return Some(SessionOutcome::Disconnected);
+                        }
+                        return None;
+                    }
+                },
+                Err(err) => {
+                    let obj = ErrorObject::new(
+                        ErrorCode::InvalidParams,
+                        format!("invalid lifecycle.quit params: {err}"),
+                    );
+                    if send_res_err(stream, max_frame_bytes, id, obj).is_err() {
+                        return Some(SessionOutcome::Disconnected);
+                    }
+                    return None;
+                }
+            };
+            let ack = LifecycleQuitResult::ack();
+            if let Err(err) = send_res_ok(stream, max_frame_bytes, id, &ack) {
+                log_warn(
+                    "speak::owod_client",
+                    "owod.lifecycle_quit_ack_failed",
+                    format!("failed to flush lifecycle.quit ACK before teardown: {err}"),
+                );
+            }
+            if let Some(handler) = cfg.rpc_handler.as_ref()
+                && let Err(err) = handler(ServiceRpcRequest::LifecycleQuit {
+                    reason: parsed.reason,
+                    deadline_ms: parsed.deadline_ms,
+                })
+            {
+                log_warn(
+                    "speak::owod_client",
+                    "owod.lifecycle_quit_relay_failed",
+                    format!(
+                        "failed to relay lifecycle.quit to owo-ui: {} ({})",
+                        err.message, err.code
+                    ),
                 );
             }
             return Some(SessionOutcome::Draining);

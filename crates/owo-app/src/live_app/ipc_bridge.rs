@@ -492,6 +492,46 @@ pub(super) fn handle_service_rpc_request(
             })),
             vec![DesktopCommand::SetOwodConnected(connected)],
         ),
+        ServiceRpcRequest::LifecycleCloseWindows { surface, all } => {
+            let targets_speak =
+                all == Some(true) || surface.as_deref() == Some(crate::abilities::SPEAK_SERVICE_ID);
+            let (closed_count, cmds) = if targets_speak {
+                coordinator.dismiss_hud()
+            } else {
+                (0, Vec::new())
+            };
+            (
+                rpc_ok(ServiceRpcResponse::LifecycleCloseWindows(
+                    LifecycleCloseWindowsRpcResponse {
+                        closed_count,
+                        hidden: targets_speak.then_some(true),
+                    },
+                )),
+                cmds,
+            )
+        }
+        ServiceRpcRequest::LifecycleQuit {
+            reason: _,
+            deadline_ms: _,
+        } => {
+            let mut cmds = Vec::new();
+            if coordinator.daemon_status().dictation.is_active() {
+                cmds.extend(coordinator.stop_dictation(now_ns));
+            }
+            if coordinator.daemon_status().meeting.active {
+                cmds.extend(coordinator.stop_meeting());
+            }
+            cmds.push(DesktopCommand::DrainAndExit);
+            (
+                rpc_ok(ServiceRpcResponse::LifecycleQuit(
+                    LifecycleQuitRpcResponse {
+                        accepted: true,
+                        exiting: true,
+                    },
+                )),
+                cmds,
+            )
+        }
     }
 }
 
@@ -883,5 +923,134 @@ impl PendingExit {
     /// Returns `true` once all active sessions have finished draining or the drain deadline elapsed.
     pub(super) const fn ready_to_terminate(self, session_active: bool, now_ns: u64) -> bool {
         !session_active || now_ns >= self.deadline_ns
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    struct StaticPermissionBackend;
+
+    impl PermissionBackend for StaticPermissionBackend {
+        fn microphone_status(&self) -> MicrophoneTccStatus {
+            MicrophoneTccStatus::Granted
+        }
+        fn request_microphone(&self) -> MicrophoneTccStatus {
+            MicrophoneTccStatus::Granted
+        }
+        fn accessibility_status(&self) -> AccessibilityStatus {
+            AccessibilityStatus::Trusted
+        }
+        fn request_accessibility(&self) -> AccessibilityStatus {
+            AccessibilityStatus::Trusted
+        }
+        fn open_system_settings(&self, _pane: SystemSettingsPane) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn service_rpc_lifecycle_close_windows_and_quit_dispatch_expected_commands() -> AppResult<()> {
+        let mut coord = LiveDesktopCoordinator::new(
+            &UiHostConfig::default(),
+            true,
+            AccessibilityStatus::Trusted,
+        )?;
+        let perms = StaticPermissionBackend;
+        assert_eq!(coord.hud_state(), HudState::Resting);
+
+        let (other_resp, other_cmds) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::LifecycleCloseWindows {
+                surface: Some("mux".to_owned()),
+                all: None,
+            },
+            1_000,
+            &perms,
+        );
+        assert_eq!(
+            other_resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::LifecycleCloseWindows(LifecycleCloseWindowsRpcResponse {
+                    closed_count: 0,
+                    hidden: None,
+                }),
+            }
+        );
+        assert!(other_cmds.is_empty());
+        assert_eq!(coord.hud_state(), HudState::Resting);
+
+        let (close_resp, close_cmds) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::LifecycleCloseWindows {
+                surface: None,
+                all: Some(true),
+            },
+            2_000,
+            &perms,
+        );
+        assert_eq!(
+            close_resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::LifecycleCloseWindows(LifecycleCloseWindowsRpcResponse {
+                    closed_count: 1,
+                    hidden: Some(true),
+                }),
+            }
+        );
+        assert_eq!(close_cmds, vec![DesktopCommand::SyncUi]);
+        assert_eq!(coord.hud_state(), HudState::Hidden);
+
+        let (second_resp, second_cmds) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::LifecycleCloseWindows {
+                surface: Some("speak".to_owned()),
+                all: Some(false),
+            },
+            3_000,
+            &perms,
+        );
+        assert_eq!(
+            second_resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::LifecycleCloseWindows(LifecycleCloseWindowsRpcResponse {
+                    closed_count: 0,
+                    hidden: Some(true),
+                }),
+            }
+        );
+        assert!(second_cmds.is_empty());
+
+        let _ = coord.start_dictation(4_000);
+        let (quit_resp, quit_cmds) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::LifecycleQuit {
+                reason: Some("fleet_quit".to_owned()),
+                deadline_ms: Some(5_000),
+            },
+            5_000,
+            &perms,
+        );
+        assert_eq!(
+            quit_resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::LifecycleQuit(LifecycleQuitRpcResponse {
+                    accepted: true,
+                    exiting: true,
+                }),
+            }
+        );
+        assert!(
+            quit_cmds
+                .iter()
+                .any(|c| matches!(c, DesktopCommand::CommitDictation { .. }))
+        );
+        assert_eq!(quit_cmds.last(), Some(&DesktopCommand::DrainAndExit));
+        Ok(())
     }
 }

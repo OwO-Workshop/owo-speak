@@ -284,6 +284,19 @@ impl LiveDesktopCoordinator {
         self.hud_sm.state()
     }
 
+    /// Orders out the floating OwO Pill HUD without terminating the app or active sessions.
+    ///
+    /// Returns `(closed_count, cmds)` where `closed_count` is `1` when the pill was visible
+    /// and ordered out, or `0` when already hidden.
+    pub fn dismiss_hud(&mut self) -> (u64, Vec<DesktopCommand>) {
+        let transition = self.hud_sm.handle_event(HudEvent::Hide);
+        if transition.previous.is_visible() {
+            (1, vec![DesktopCommand::SyncUi])
+        } else {
+            (0, Vec::new())
+        }
+    }
+
     /// Current headless daemon status snapshot.
     #[must_use]
     pub const fn daemon_status(&self) -> &DaemonStatus {
