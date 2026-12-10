@@ -603,13 +603,9 @@ fn owod_command_invoke_dispatches_live_rpc_and_local_store_actions_and_blocks_se
     Ok(())
 }
 
-#[test]
-fn standalone_control_socket_command_invoke_enforces_policy_and_single_use_approvals() -> TestResult
-{
-    let fx = TestFixture::new("ctrl-cmd")?;
-    fx.write_policy("prompt-user")?;
-    fx.seed_long_transcript("rec-standalone")?;
-
+fn spawn_standalone_control_socket(
+    fx: &TestFixture,
+) -> Result<owo_store::ControlSocketHandle, Box<dyn std::error::Error>> {
     let store = Arc::new(TranscriptStore::open(
         &fx.env.paths.store_dir,
         fx.env.key_provider.clone(),
@@ -658,15 +654,29 @@ fn standalone_control_socket_command_invoke_enforces_policy_and_single_use_appro
     )?
     .ok_or("control socket should bind")?
     .with_command_invoke_handler(cmd_handler);
-    let handle = server.spawn()?;
+    Ok(server.spawn()?)
+}
 
+fn send_control_json(
+    sock: &std::path::Path,
+    val: &Value,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut line = serde_json::to_vec(val)?;
+    line.push(b'\n');
+    let raw = ControlSocketClient::send_raw(sock, &line)?;
+    Ok(serde_json::from_slice(&raw)?)
+}
+
+#[test]
+fn standalone_control_socket_command_invoke_enforces_policy_and_single_use_approvals() -> TestResult
+{
+    let fx = TestFixture::new("ctrl-cmd")?;
+    fx.write_policy("prompt-user")?;
+    fx.seed_long_transcript("rec-standalone")?;
+
+    let handle = spawn_standalone_control_socket(&fx)?;
     let sock = handle.socket_path().to_path_buf();
-    let send_json = |val: &Value| -> Result<Value, Box<dyn std::error::Error>> {
-        let mut line = serde_json::to_vec(val)?;
-        line.push(b'\n');
-        let raw = ControlSocketClient::send_raw(&sock, &line)?;
-        Ok(serde_json::from_slice(&raw)?)
-    };
+    let send_json = |val: &Value| send_control_json(&sock, val);
 
     // 1. Read-only command succeeds without approval.
     let ver = send_json(&json!({
@@ -894,63 +904,9 @@ fn standalone_control_socket_default_open_allow_opt_in_prompt_user_deny_and_rule
     let fx = TestFixture::new("ctrl-open")?;
     fx.seed_long_transcript("rec-default-open")?;
 
-    let store = Arc::new(TranscriptStore::open(
-        &fx.env.paths.store_dir,
-        fx.env.key_provider.clone(),
-    )?);
-    let mut cfg = SpeakConfig::default();
-    cfg.meetings.control_socket_enabled = true;
-
-    let cmd_handler: ControlCommandInvokeHandler = {
-        let paths = fx.env.paths.clone();
-        let kp = fx.env.key_provider.clone();
-        let fb_kp = fx.env.feedback_key_provider.clone();
-        let approvals_dir = fx.approvals_dir.clone();
-        Arc::new(move |command, arguments, approval_token, live_state| {
-            let local_env = AppEnv {
-                paths: paths.clone(),
-                key_provider: kp.clone(),
-                feedback_key_provider: fb_kp.clone(),
-                clipboard: MacOsClipboardCopier,
-                fixture_asr: None,
-            };
-            let policy = load_speak_mcp_policy(&paths.config_dir(), None, None);
-            let ctx = DispatchContext {
-                rpc_handler: None,
-                live_state: Some(live_state),
-                theme_paths: None,
-                policy: Some(&policy),
-                approvals_dir: Some(&approvals_dir),
-                max_window_bytes: policy.max_window_bytes,
-                now_unix_secs: None,
-            };
-            dispatch_speak_command(command, arguments, approval_token, &local_env, &ctx).map_err(
-                |err| ControlErrorBody {
-                    code: err.code.as_str().to_owned(),
-                    message: err.message,
-                },
-            )
-        })
-    };
-
-    let server = ControlSocketServer::bind_if_enabled(
-        &cfg,
-        &fx.env.paths.control_socket_path,
-        store,
-        fx.env.paths.vocab_dir.clone(),
-        fx.env.paths.config_dir(),
-    )?
-    .ok_or("control socket should bind")?
-    .with_command_invoke_handler(cmd_handler);
-    let handle = server.spawn()?;
-
+    let handle = spawn_standalone_control_socket(&fx)?;
     let sock = handle.socket_path().to_path_buf();
-    let send_json = |val: &Value| -> Result<Value, Box<dyn std::error::Error>> {
-        let mut line = serde_json::to_vec(val)?;
-        line.push(b'\n');
-        let raw = ControlSocketClient::send_raw(&sock, &line)?;
-        Ok(serde_json::from_slice(&raw)?)
-    };
+    let send_json = |val: &Value| send_control_json(&sock, val);
 
     // 1. With no mcp-policy.toml present, default-open Allow executes privileged commands without approval_token.
     let list_resp = send_json(&json!({

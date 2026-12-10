@@ -95,8 +95,8 @@ pub struct SpeakMcpPolicy {
     pub tool_allowlist: Option<Vec<String>>,
     /// Explicit denylist of wire tool names (always wins over allowlist).
     pub tool_denylist: Vec<String>,
-    /// Optional fail-closed diagnostic reason when a policy file is absent or failed validation
-    /// or permissions.
+    /// Optional fail-closed diagnostic reason when an explicit policy file is missing or a present
+    /// policy file failed validation or permissions.
     pub fail_closed_reason: Option<String>,
 }
 
@@ -139,6 +139,7 @@ impl SpeakMcpPolicy {
 #[serde(deny_unknown_fields)]
 struct RawMcpPolicyFile {
     schema_version: u16,
+    #[serde(default = "default_allow")]
     default_action: PolicyTier,
     #[serde(default = "default_true")]
     fail_closed_on_invalid: bool,
@@ -161,7 +162,8 @@ struct RawPolicyServices {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSpeakPolicy {
-    mode: PolicyTier,
+    #[serde(default)]
+    mode: Option<PolicyTier>,
     #[serde(default)]
     require_touch_id: Option<bool>,
     #[serde(default = "default_max_window_bytes")]
@@ -188,6 +190,10 @@ struct RawPolicyProfile {
 struct RawProfileServices {
     #[serde(default)]
     speak: Option<PolicyTier>,
+}
+
+const fn default_allow() -> PolicyTier {
+    PolicyTier::Allow
 }
 
 const fn default_true() -> bool {
@@ -222,6 +228,11 @@ pub fn load_speak_mcp_policy(
     let meta = match fs::symlink_metadata(&policy_path) {
         Ok(m) => m,
         Err(err) if err.kind() == ErrorKind::NotFound && !required_to_exist => {
+            if let Some(profile_name) = profile {
+                return SpeakMcpPolicy::fail_closed(format!(
+                    "unknown mcp-policy.toml profile `{profile_name}` (mcp-policy.toml not found)"
+                ));
+            }
             return SpeakMcpPolicy::standalone_default();
         }
         Err(err) => {
@@ -293,7 +304,10 @@ pub fn load_speak_mcp_policy(
     }
 
     let speak_cfg = parsed.services.and_then(|s| s.speak);
-    let mut mode = speak_cfg.as_ref().map_or(parsed.default_action, |s| s.mode);
+    let mut mode = speak_cfg
+        .as_ref()
+        .and_then(|s| s.mode)
+        .unwrap_or(parsed.default_action);
     let mut explicit_require_touch_id: Option<bool> = None;
     let mut max_window_bytes = MAX_TRANSCRIPT_WINDOW_BYTES;
     let mut lease_ttl_secs = MAX_LEASE_TTL_SECS;
@@ -638,6 +652,18 @@ expose_raw_audio = true
 
         for (label, toml_body, expected_mode, expected_touch_id) in [
             (
+                "minimal-schema-only-defaults-allow",
+                "schema_version = 1\n",
+                PolicyTier::Allow,
+                false,
+            ),
+            (
+                "omitted-speak-mode-inherits-default-action",
+                "schema_version = 1\n\n[services.speak]\nmax_window_bytes = 8192\n",
+                PolicyTier::Allow,
+                false,
+            ),
+            (
                 "deny-mode",
                 "schema_version = 1\ndefault_action = \"deny\"\n\n[services.speak]\nmode = \"deny\"\n",
                 PolicyTier::Off,
@@ -765,6 +791,11 @@ expose_raw_audio = true
         let unknown_prof = load_speak_mcp_policy(&cfg_dir, Some(&policy_path), Some("nonexistent"));
         assert_eq!(unknown_prof.mode, PolicyTier::Off);
         assert!(unknown_prof.fail_closed_reason.is_some());
+
+        let absent_with_profile =
+            load_speak_mcp_policy(&fx.root.join("cfg-empty"), None, Some("restricted"));
+        assert_eq!(absent_with_profile.mode, PolicyTier::Off);
+        assert!(absent_with_profile.fail_closed_reason.is_some());
 
         Ok(())
     }
