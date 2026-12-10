@@ -925,7 +925,9 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
     .spawn()?;
     let raw_unavail = request(
         unattached_handle.socket_path(),
-        &ControlRequest::DictationStart,
+        &ControlRequest::DictationStart {
+            command_mode: false,
+        },
     )?;
     let resp_unavail: ControlResponse<serde_json::Value> = serde_json::from_slice(&raw_unavail)?;
     assert!(matches!(
@@ -957,13 +959,17 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
             })?
             .push(req.clone());
         match req {
-            ServiceRpcRequest::DictationStart => {
+            ServiceRpcRequest::DictationStart { command_mode } => {
                 Ok(ServiceRpcResponse::Dictation(DictationActionResponse {
                     active: true,
-                    state: "listening".to_owned(),
+                    state: if command_mode {
+                        "command_mode".to_owned()
+                    } else {
+                        "listening".to_owned()
+                    },
                 }))
             }
-            ServiceRpcRequest::DictationStop => {
+            ServiceRpcRequest::DictationStop | ServiceRpcRequest::DictationCancel => {
                 Ok(ServiceRpcResponse::Dictation(DictationActionResponse {
                     active: false,
                     state: "idle".to_owned(),
@@ -1072,7 +1078,12 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
     let handle = server.spawn()?;
     let sock = handle.socket_path().to_path_buf();
 
-    let raw = request(&sock, &ControlRequest::DictationStart)?;
+    let raw = request(
+        &sock,
+        &ControlRequest::DictationStart {
+            command_mode: false,
+        },
+    )?;
     let resp: ControlResponse<DictationActionResponse> = serde_json::from_slice(&raw)?;
     assert_eq!(
         resp,
@@ -1081,6 +1092,33 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
             data: DictationActionResponse {
                 active: true,
                 state: "listening".to_owned(),
+            },
+        }
+    );
+    let raw = request(
+        &sock,
+        &ControlRequest::DictationStart { command_mode: true },
+    )?;
+    let resp: ControlResponse<DictationActionResponse> = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        resp,
+        ControlResponse::Ok {
+            ok: true,
+            data: DictationActionResponse {
+                active: true,
+                state: "command_mode".to_owned(),
+            },
+        }
+    );
+    let raw = request(&sock, &ControlRequest::DictationCancel)?;
+    let resp: ControlResponse<DictationActionResponse> = serde_json::from_slice(&raw)?;
+    assert_eq!(
+        resp,
+        ControlResponse::Ok {
+            ok: true,
+            data: DictationActionResponse {
+                active: false,
+                state: "idle".to_owned(),
             },
         }
     );
@@ -1281,7 +1319,7 @@ fn control_socket_service_rpc_verbs_end_to_end() -> Result<(), Box<dyn std::erro
         seen_sink.lock().map_err(|_| "lock poisoned")?.as_slice(),
         &[7]
     );
-    assert_eq!(seen_rpc.lock().map_err(|_| "lock poisoned")?.len(), 13);
+    assert_eq!(seen_rpc.lock().map_err(|_| "lock poisoned")?.len(), 15);
 
     handle.shutdown()?;
     Ok(())

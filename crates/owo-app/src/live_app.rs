@@ -1038,8 +1038,27 @@ impl LiveDesktopCoordinator {
 
     /// Starts a hands-free dictation session (called by Service RPC `dictation.start`).
     pub fn start_dictation(&mut self, now_ns: u64) -> Vec<DesktopCommand> {
+        self.start_dictation_with_mode(false, now_ns)
+    }
+
+    /// Starts a hands-free dictation or Command Mode session (called by Service RPC `dictation.start`).
+    pub fn start_dictation_with_mode(
+        &mut self,
+        command_mode: bool,
+        now_ns: u64,
+    ) -> Vec<DesktopCommand> {
         let mut out = Vec::new();
-        self.start_dictation_transition(false, now_ns, &mut out);
+        self.start_dictation_transition(command_mode, now_ns, &mut out);
+        out
+    }
+
+    /// Cancels the active dictation session without pasting (called by Service RPC `dictation.cancel`).
+    pub fn cancel_dictation(&mut self, now_ns: u64) -> Vec<DesktopCommand> {
+        let mut out = Vec::new();
+        if let Ok(fresh) = HotkeyStateMachine::new(self.hotkey_sm.config()) {
+            self.hotkey_sm = fresh;
+        }
+        self.cancel_dictation_transition(now_ns, false, &mut out);
         out
     }
 
@@ -5063,8 +5082,8 @@ fn handle_service_rpc_request(
     perms: &dyn PermissionBackend,
 ) -> (ControlResponse<ServiceRpcResponse>, Vec<DesktopCommand>) {
     match request {
-        ServiceRpcRequest::DictationStart => {
-            let cmds = coordinator.start_dictation(now_ns);
+        ServiceRpcRequest::DictationStart { command_mode } => {
+            let cmds = coordinator.start_dictation_with_mode(command_mode, now_ns);
             let dictation = coordinator.daemon_status().dictation;
             (
                 rpc_ok(ServiceRpcResponse::Dictation(DictationActionResponse {
@@ -5076,6 +5095,17 @@ fn handle_service_rpc_request(
         }
         ServiceRpcRequest::DictationStop => {
             let cmds = coordinator.stop_dictation(now_ns);
+            let dictation = coordinator.daemon_status().dictation;
+            (
+                rpc_ok(ServiceRpcResponse::Dictation(DictationActionResponse {
+                    active: dictation.is_active(),
+                    state: dictation_state_slug(dictation),
+                })),
+                cmds,
+            )
+        }
+        ServiceRpcRequest::DictationCancel => {
+            let cmds = coordinator.cancel_dictation(now_ns);
             let dictation = coordinator.daemon_status().dictation;
             (
                 rpc_ok(ServiceRpcResponse::Dictation(DictationActionResponse {
@@ -7664,6 +7694,62 @@ mod tests {
     }
 
     #[test]
+    fn service_rpc_dictation_command_mode_and_cancel_transitions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut coord = LiveDesktopCoordinator::new(
+            &UiHostConfig::default(),
+            false,
+            AccessibilityStatus::NotTrusted,
+        )?;
+        let perms = MockPermissionBackend::new(
+            MicrophoneTccStatus::NotDetermined,
+            AccessibilityStatus::NotTrusted,
+        );
+
+        let (resp, cmds) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::DictationStart { command_mode: true },
+            100,
+            &perms,
+        );
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::Dictation(DictationActionResponse {
+                    active: true,
+                    ref state
+                })
+            } if state == "command_mode"
+        ));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            DesktopCommand::StartDictation {
+                command_mode: true,
+                ..
+            }
+        )));
+
+        let (resp, cmds) =
+            handle_service_rpc_request(&mut coord, ServiceRpcRequest::DictationCancel, 200, &perms);
+        assert!(matches!(
+            resp,
+            ControlResponse::Ok {
+                ok: true,
+                data: ServiceRpcResponse::Dictation(DictationActionResponse {
+                    active: false,
+                    ref state
+                })
+            } if state == "idle"
+        ));
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, DesktopCommand::CancelDictation { .. }))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn service_rpc_dispatch_covers_dictation_meeting_transcript_and_permissions()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut coord = LiveDesktopCoordinator::new(
@@ -7676,8 +7762,14 @@ mod tests {
             AccessibilityStatus::NotTrusted,
         );
 
-        let (resp, cmds) =
-            handle_service_rpc_request(&mut coord, ServiceRpcRequest::DictationStart, 100, &perms);
+        let (resp, cmds) = handle_service_rpc_request(
+            &mut coord,
+            ServiceRpcRequest::DictationStart {
+                command_mode: false,
+            },
+            100,
+            &perms,
+        );
         assert!(matches!(
             resp,
             ControlResponse::Ok {

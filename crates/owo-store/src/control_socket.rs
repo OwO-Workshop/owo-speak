@@ -154,12 +154,19 @@ pub enum PermissionRequestAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", deny_unknown_fields)]
 pub enum ServiceRpcRequest {
-    /// Start hands-free dictation capture.
+    /// Start hands-free dictation capture (or Command Mode when `command_mode` is `true`).
     #[serde(rename = "dictation.start")]
-    DictationStart,
+    DictationStart {
+        /// When `true`, start or upgrade directly into Command Mode.
+        #[serde(default)]
+        command_mode: bool,
+    },
     /// Stop/commit active dictation capture.
     #[serde(rename = "dictation.stop")]
     DictationStop,
+    /// Cancel active dictation capture without pasting and zeroize audio/transcript buffers.
+    #[serde(rename = "dictation.cancel")]
+    DictationCancel,
     /// Start dual-channel Meeting Mode capture.
     #[serde(rename = "meeting.start")]
     MeetingStart,
@@ -390,6 +397,9 @@ pub type ControlCommandInvokeHandler = Arc<
 /// Callback delivering an `RpcResponse` frame received over the `owo-ui -> owo-speak` stdin pipe.
 pub type RpcResponseSink = Arc<dyn Fn(u64, ControlResponse<ServiceRpcResponse>) + Send + Sync>;
 
+/// Callback returning the bounded in-memory live transcript snapshot after `after_seq`.
+pub type LiveSnapshotProvider = Arc<dyn Fn(u64) -> StoreResult<LiveSnapshotResponse> + Send + Sync>;
+
 /// JSONL message written by `owo-speak control-socket serve` to stdout for `owo-ui` to execute.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -439,12 +449,19 @@ pub enum ControlRequest {
         #[serde(default)]
         after_seq: u64,
     },
-    /// Service RPC: start dictation capture.
+    /// Service RPC: start dictation capture (or Command Mode when `command_mode` is `true`).
     #[serde(rename = "dictation.start")]
-    DictationStart,
+    DictationStart {
+        /// When `true`, start or upgrade directly into Command Mode.
+        #[serde(default)]
+        command_mode: bool,
+    },
     /// Service RPC: stop/commit active dictation capture.
     #[serde(rename = "dictation.stop")]
     DictationStop,
+    /// Service RPC: cancel active dictation capture without pasting.
+    #[serde(rename = "dictation.cancel")]
+    DictationCancel,
     /// Service RPC: start Meeting Mode capture.
     #[serde(rename = "meeting.start")]
     MeetingStart,
@@ -1385,11 +1402,15 @@ fn dispatch_parsed_request<K: KeyProvider>(
                 entries: Vec::new(),
             }),
         },
-        ControlRequest::DictationStart => {
-            dispatch_service_rpc(ServiceRpcRequest::DictationStart, service_rpc_handler)
-        }
+        ControlRequest::DictationStart { command_mode } => dispatch_service_rpc(
+            ServiceRpcRequest::DictationStart { command_mode },
+            service_rpc_handler,
+        ),
         ControlRequest::DictationStop => {
             dispatch_service_rpc(ServiceRpcRequest::DictationStop, service_rpc_handler)
+        }
+        ControlRequest::DictationCancel => {
+            dispatch_service_rpc(ServiceRpcRequest::DictationCancel, service_rpc_handler)
         }
         ControlRequest::MeetingStart => {
             dispatch_service_rpc(ServiceRpcRequest::MeetingStart, service_rpc_handler)
@@ -1974,6 +1995,33 @@ impl ControlSocketHandle {
     ) -> u64 {
         self.runtime
             .push_live_transcript(timestamp_ms, speaker, text, is_final)
+    }
+
+    /// Returns a bounded in-memory live transcript snapshot after `after_seq`.
+    pub fn live_snapshot(&self, after_seq: u64) -> StoreResult<LiveSnapshotResponse> {
+        let guard = self
+            .runtime
+            .live_transcript
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned {
+                context: "control socket live transcript buffer",
+            })?;
+        Ok(guard.snapshot(after_seq))
+    }
+
+    /// Returns a thread-safe [`LiveSnapshotProvider`] backed by this server's live transcript ring.
+    #[must_use]
+    pub fn live_snapshot_provider(&self) -> LiveSnapshotProvider {
+        let runtime = Arc::clone(&self.runtime);
+        Arc::new(move |after_seq| {
+            let guard = runtime
+                .live_transcript
+                .lock()
+                .map_err(|_| StoreError::LockPoisoned {
+                    context: "control socket live transcript buffer",
+                })?;
+            Ok(guard.snapshot(after_seq))
+        })
     }
 
     /// Parses one JSONL line from the `owo-ui -> owo-speak control-socket serve` stdin pipe
