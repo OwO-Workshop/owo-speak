@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{MacOsError, MacOsResult};
 use crate::theme::UnifiedTheme;
 
+/// Default minimum visible duration (`300 ms`) for the `Starting` spin-up ready animation.
+pub const DEFAULT_SPIN_UP_MIN_NS: u64 = 300_000_000;
 /// Default commit-confirmation flash duration (`600 ms`) before returning to idle.
 pub const DEFAULT_COMMIT_FLASH_NS: u64 = 600_000_000;
 /// Default alert error display duration (`2_500 ms`) before returning to idle.
@@ -371,6 +373,8 @@ pub struct HudConfig {
     pub bottom_margin_pt: f64,
     /// Minimum horizontal inset from visible screen edges (points).
     pub edge_inset_pt: f64,
+    /// Minimum visible duration of the `Starting` spin-up animation (`0` transitions immediately).
+    pub spin_up_min_ns: u64,
     /// Duration of the `Committed` Status Green flash (`0` disables flash and returns to idle immediately).
     pub commit_flash_ns: u64,
     /// Duration of the `Error` Alert Coral banner before auto-dismissing (`0` = manual dismiss).
@@ -387,6 +391,7 @@ impl Default for HudConfig {
             resting_pill_enabled: true,
             bottom_margin_pt: DEFAULT_PILL_BOTTOM_MARGIN_PT,
             edge_inset_pt: DEFAULT_PILL_EDGE_INSET_PT,
+            spin_up_min_ns: DEFAULT_SPIN_UP_MIN_NS,
             commit_flash_ns: DEFAULT_COMMIT_FLASH_NS,
             error_display_ns: DEFAULT_ERROR_DISPLAY_NS,
         }
@@ -485,6 +490,7 @@ pub struct HudStateMachine {
     state: HudState,
     state_entered_ns: u64,
     auto_hide_deadline_ns: Option<u64>,
+    pending_ready_state: Option<HudState>,
 }
 
 impl HudStateMachine {
@@ -497,7 +503,20 @@ impl HudStateMachine {
             state: config.idle_state(),
             state_entered_ns: 0,
             auto_hide_deadline_ns: None,
+            pending_ready_state: None,
         })
+    }
+
+    /// Returns `true` when the audio pipeline is ready and waiting for the `Starting` spin-up
+    /// minimum dwell to finish before promoting to `Listening` or `CommandListening`.
+    pub const fn has_pending_ready(&self) -> bool {
+        self.pending_ready_state.is_some()
+    }
+
+    /// Clears any deferred `Starting -> Listening | CommandListening` promotion without changing
+    /// the current visual state (used when a short tap cancels across a double-tap window).
+    pub fn clear_pending_ready(&mut self) {
+        self.pending_ready_state = None;
     }
 
     /// Returns the current [`HudState`].
@@ -530,10 +549,10 @@ impl HudStateMachine {
                 self.enter(HudState::Starting, timestamp_ns, None);
             }
             HudEvent::StartListening { timestamp_ns } => {
-                self.enter(HudState::Listening, timestamp_ns, None);
+                self.transition_to_listening(HudState::Listening, timestamp_ns);
             }
             HudEvent::StartCommandListening { timestamp_ns } => {
-                self.enter(HudState::CommandListening, timestamp_ns, None);
+                self.transition_to_listening(HudState::CommandListening, timestamp_ns);
             }
             HudEvent::StartProcessing { timestamp_ns } => {
                 self.enter(HudState::Processing, timestamp_ns, None);
@@ -610,10 +629,19 @@ impl HudStateMachine {
         }
     }
 
-    /// Advances monotonic timers (e.g., `600 ms` `Committed` flash or `Error` auto-dismiss).
+    /// Advances monotonic timers (`Starting` spin-up promotion, `600 ms` `Committed` flash,
+    /// and `Error` auto-dismiss).
     pub fn tick(&mut self, now_ns: u64) -> HudTransition {
         let previous = self.state;
-        if let Some(deadline_ns) = self.auto_hide_deadline_ns
+        if self.state == HudState::Starting
+            && let Some(next_ready) = self.pending_ready_state
+            && now_ns
+                >= self
+                    .state_entered_ns
+                    .saturating_add(self.config.spin_up_min_ns)
+        {
+            self.enter(next_ready, now_ns, None);
+        } else if let Some(deadline_ns) = self.auto_hide_deadline_ns
             && now_ns >= deadline_ns
         {
             self.enter(self.config.idle_state(), now_ns, None);
@@ -627,10 +655,25 @@ impl HudStateMachine {
         }
     }
 
+    fn transition_to_listening(&mut self, target: HudState, timestamp_ns: u64) {
+        if self.state == HudState::Starting
+            && self.config.spin_up_min_ns > 0
+            && timestamp_ns
+                < self
+                    .state_entered_ns
+                    .saturating_add(self.config.spin_up_min_ns)
+        {
+            self.pending_ready_state = Some(target);
+            return;
+        }
+        self.enter(target, timestamp_ns, None);
+    }
+
     fn enter(&mut self, next: HudState, timestamp_ns: u64, deadline_ns: Option<u64>) {
         self.state = next;
         self.state_entered_ns = timestamp_ns;
         self.auto_hide_deadline_ns = deadline_ns;
+        self.pending_ready_state = None;
     }
 }
 
@@ -2353,43 +2396,43 @@ mod tests {
             ),
             (
                 HudEvent::StartListening {
-                    timestamp_ns: 2_000_000,
+                    timestamp_ns: 1_800_000 + DEFAULT_SPIN_UP_MIN_NS,
                 },
                 HudState::Listening,
             ),
             (
                 HudEvent::StartCommandListening {
-                    timestamp_ns: 3_000_000,
+                    timestamp_ns: 400_000_000,
                 },
                 HudState::CommandListening,
             ),
             (
                 HudEvent::StartProcessing {
-                    timestamp_ns: 4_000_000,
+                    timestamp_ns: 500_000_000,
                 },
                 HudState::Processing,
             ),
             (
                 HudEvent::StartMeeting {
-                    timestamp_ns: 5_000_000,
+                    timestamp_ns: 600_000_000,
                 },
                 HudState::MeetingRecording,
             ),
             (
                 HudEvent::CommitSuccess {
-                    timestamp_ns: 6_000_000,
+                    timestamp_ns: 700_000_000,
                 },
                 HudState::Committed,
             ),
             (
                 HudEvent::ShowError {
-                    timestamp_ns: 7_000_000,
+                    timestamp_ns: 800_000_000,
                 },
                 HudState::Error,
             ),
             (
                 HudEvent::EnterSleep {
-                    timestamp_ns: 8_000_000,
+                    timestamp_ns: 900_000_000,
                 },
                 HudState::Sleeping,
             ),
@@ -2541,6 +2584,81 @@ mod tests {
         let collapsed = sm.handle_event(HudEvent::ReturnToIdle);
         assert_eq!(collapsed.current, HudState::Resting);
         assert!(collapsed.display_link_paused);
+        Ok(())
+    }
+
+    #[test]
+    fn spin_up_enforces_minimum_visible_duration_and_handles_early_cancel() -> MacOsResult<()> {
+        let mut sm = HudStateMachine::new(HudConfig::default())?;
+        let t0 = 1_000_000_000u64;
+
+        let start = sm.handle_event(HudEvent::StartWarmup { timestamp_ns: t0 });
+        assert_eq!(start.current, HudState::Starting);
+        assert!(!start.display_link_paused);
+
+        let immediate_ready = sm.handle_event(HudEvent::StartListening {
+            timestamp_ns: t0 + 5_000_000,
+        });
+        assert_eq!(immediate_ready.current, HudState::Starting);
+        assert!(!immediate_ready.display_link_paused);
+
+        let mid = sm.tick(t0 + 299_999_999);
+        assert_eq!(mid.current, HudState::Starting);
+
+        let promoted = sm.tick(t0 + 300_000_000);
+        assert_eq!(promoted.previous, HudState::Starting);
+        assert_eq!(promoted.current, HudState::Listening);
+        assert!(!promoted.display_link_paused);
+
+        let proc = sm.handle_event(HudEvent::StartProcessing {
+            timestamp_ns: t0 + 900_000_000,
+        });
+        assert_eq!(proc.current, HudState::Processing);
+
+        let committed = sm.handle_event(HudEvent::CommitSuccess {
+            timestamp_ns: t0 + 1_100_000_000,
+        });
+        assert_eq!(committed.current, HudState::Committed);
+
+        let idle = sm.tick(t0 + 1_100_000_000 + DEFAULT_COMMIT_FLASH_NS);
+        assert_eq!(idle.current, HudState::Resting);
+        assert!(idle.display_link_paused);
+
+        let _ = sm.handle_event(HudEvent::StartWarmup {
+            timestamp_ns: t0 + 2_000_000_000,
+        });
+        let _ = sm.handle_event(HudEvent::StartListening {
+            timestamp_ns: t0 + 2_005_000_000,
+        });
+        assert_eq!(sm.state(), HudState::Starting);
+        let cancelled = sm.handle_event(HudEvent::ButtonClicked {
+            action: HudAction::Cancel,
+            timestamp_ns: t0 + 2_050_000_000,
+        });
+        assert_eq!(cancelled.current, HudState::Resting);
+        assert!(cancelled.display_link_paused);
+        let after_deadline = sm.tick(t0 + 2_500_000_000);
+        assert_eq!(after_deadline.current, HudState::Resting);
+
+        let _ = sm.handle_event(HudEvent::StartWarmup {
+            timestamp_ns: t0 + 3_000_000_000,
+        });
+        let cold_ready = sm.handle_event(HudEvent::StartListening {
+            timestamp_ns: t0 + 3_350_000_000,
+        });
+        assert_eq!(cold_ready.previous, HudState::Starting);
+        assert_eq!(cold_ready.current, HudState::Listening);
+
+        let mut zero_spin = HudStateMachine::new(HudConfig {
+            spin_up_min_ns: 0,
+            ..HudConfig::default()
+        })?;
+        let _ = zero_spin.handle_event(HudEvent::StartWarmup { timestamp_ns: t0 });
+        let instant = zero_spin.handle_event(HudEvent::StartListening {
+            timestamp_ns: t0 + 1_000,
+        });
+        assert_eq!(instant.current, HudState::Listening);
+        assert!(!zero_spin.has_pending_ready());
         Ok(())
     }
 }

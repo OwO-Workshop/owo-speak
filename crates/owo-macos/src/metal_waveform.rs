@@ -53,6 +53,8 @@ pub const UNIFORM_RING_SLOTS: usize = 3;
 /// Byte stride between uniform slots: Metal's constant-buffer offset alignment (`256`), which
 /// also covers the 96-byte [`OwoPillUniforms`].
 pub const UNIFORM_SLOT_STRIDE_BYTES: usize = 256;
+/// Duration (seconds) of the `Starting` spin-up bar-rise entrance envelope (`300 ms`).
+pub const SPIN_UP_ANIMATION_DURATION_SECS: f32 = 0.30;
 /// Duration (seconds) of the ready-to-speak visual pop upon entering Listening from Starting.
 pub const READY_BURST_DURATION_SECS: f32 = 0.30;
 /// Duration (seconds) of the Committed SDF checkmark draw-on and green bloom envelope.
@@ -612,6 +614,7 @@ impl OwOMetalDisplayLinkDelegate {
 }
 
 /// Applies state-entry transition envelopes to `uniforms` without altering the locked 96-byte ABI:
+/// - `Starting`: drives `pulse` from `0.0` to `1.0` over `300 ms` for the spin-up bar-rise cue.
 /// - `Listening` / `CommandListening`: drives `peak` as a `300 ms` ready-to-speak burst when
 ///   transitioning from `Starting` (and `0.0` otherwise so audio peaks do not trigger the burst).
 /// - `Committed`: drives `pulse` from `0.0` to `1.0` over `600 ms` for the SDF checkmark animation.
@@ -627,6 +630,9 @@ pub(crate) fn apply_state_transition_uniforms(
         0.0
     };
     match state {
+        HudState::Starting => {
+            uniforms.pulse = clamp_unit(elapsed / SPIN_UP_ANIMATION_DURATION_SECS);
+        }
         HudState::Listening | HudState::CommandListening => {
             let ready_burst = if entered_from_starting {
                 clamp_unit(1.0 - elapsed / READY_BURST_DURATION_SECS)
@@ -1174,6 +1180,20 @@ mod tests {
             COMMIT_ANIMATION_DURATION_SECS,
         );
         assert!((done_u.pulse - 1.0).abs() < 1e-5);
+
+        let mut spin_u = OwoPillUniforms::from_frame(
+            HudState::Starting,
+            WaveformSnapshot::default(),
+            [240.0, 72.0],
+            2.0,
+            2.0,
+        );
+        apply_state_transition_uniforms(&mut spin_u, HudState::Starting, false, 0.0);
+        assert_eq!(spin_u.pulse, 0.0);
+        apply_state_transition_uniforms(&mut spin_u, HudState::Starting, false, 0.15);
+        assert!((spin_u.pulse - 0.5).abs() < 1e-5);
+        apply_state_transition_uniforms(&mut spin_u, HudState::Starting, false, 0.30);
+        assert!((spin_u.pulse - 1.0).abs() < 1e-5);
     }
 
     #[test]
