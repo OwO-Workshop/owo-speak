@@ -8,7 +8,7 @@
   "max_commands_file_loc": 1043,
   "max_control_socket_file_loc": 3046,
   "macos_sys_path": "crates/owo-macos/src/macos_sys.rs",
-  "max_workspace_unsafe": 410,
+  "max_workspace_unsafe": 398,
   "max_workspace_unsafe_files": 37,
-  "max_macos_sys_unsafe": 41
+  "max_macos_sys_unsafe": 29
 }
