@@ -15,7 +15,11 @@ FILES=(
   crates/owo-asr/src/coreml_ane.rs
   crates/owo-asr/swift/coreml_ane_shim.swift
   crates/owo-asr/swift/apple_speech_shim.swift
-  crates/owo-app/src/commands.rs
+  crates/owo-app/src/commands/dictation_io.rs
+  crates/owo-app/src/commands/doctor.rs
+  crates/owo-app/src/commands/eval.rs
+  crates/owo-app/src/commands/mod.rs
+  crates/owo-app/src/commands/tests.rs
   crates/owo-asr/src/session.rs
   crates/owo-asr/tests/progressive_session_tests.rs
   crates/owo-store/tests/control_socket_tests.rs
