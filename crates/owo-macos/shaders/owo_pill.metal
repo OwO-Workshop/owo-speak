@@ -139,11 +139,13 @@ fragment float4 owo_pill_fragment(
     if (u.mode == 9u) {
         float progress = clamp(u.pulse, 0.0f, 1.0f);
         float ease = progress * (2.0f - progress);
-        float scale = mix(0.84f, 1.0f, ease) + 0.03f * sin(progress * 3.14159265f);
+        float arc = sin(progress * 3.14159265f);
+        float scale = mix(0.84f, 1.0f, ease) + 0.03f * arc;
         float2 cp = p / scale;
         float c_aa = aa / scale;
+        float r = length(cp);
 
-        float ring_d = abs(length(cp) - 0.285f) - 0.032f;
+        float ring_d = abs(r - 0.285f) - 0.032f;
 
         float2 ap = abs(cp);
         float ticks_d = min(
@@ -162,7 +164,7 @@ fragment float4 owo_pill_fragment(
         float2 sweep_tip = float2(sin(sweep_angle), cos(sweep_angle)) * 0.182f;
         float sweep_d = sd_segment(cp, float2(0.0f), sweep_tip) - 0.019f;
 
-        float pivot_d = length(cp) - 0.034f;
+        float pivot_d = r - 0.034f;
         float hands_d = min(min(hour_d, sweep_d), pivot_d);
         float clock_d = min(ring_d, min(ticks_d, hands_d));
 
@@ -170,7 +172,7 @@ fragment float4 owo_pill_fragment(
         float ticks_fill = 1.0f - smoothstep(-c_aa, c_aa, ticks_d);
         float hands_fill = 1.0f - smoothstep(-c_aa, c_aa, hands_d);
 
-        float bloom_env = 0.35f + 0.65f * sin(progress * 3.14159265f);
+        float bloom_env = 0.35f + 0.65f * arc;
         float clock_glow = exp(-max(clock_d, 0.0f) * 16.0f) * (0.24f + 0.30f * bloom_env);
         float radial_bloom = exp(-dot(cp, cp) * 6.5f) * 0.16f * bloom_env;
 
@@ -180,7 +182,7 @@ fragment float4 owo_pill_fragment(
         float3 tick_color = mix(accent, secondary, 0.20f);
         float3 hand_color = mix(accent, secondary, 0.62f);
 
-        float fg_fill = clamp(max(max(ring_fill, ticks_fill * 0.68f), hands_fill), 0.0f, 1.0f);
+        float fg_fill = max(max(ring_fill, ticks_fill * 0.68f), hands_fill);
         float3 fg_color = mix(ring_color, tick_color, ticks_fill * (1.0f - ring_fill));
         fg_color = mix(fg_color, hand_color, hands_fill);
 

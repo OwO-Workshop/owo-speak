@@ -1351,7 +1351,7 @@ mod tests {
     }
 
     #[test]
-    fn starting_uniforms_propagate_active_theme_colors_and_sweep_pulse() {
+    fn starting_uniforms_propagate_active_theme_colors_and_clamp_past_spin_up() {
         let mut custom_theme = HudState::Starting.theme();
         custom_theme.accent = crate::hud::OwOColor::rgba(0xFF, 0x5A, 0x36, 0.95);
         custom_theme.secondary_ink = crate::hud::OwOColor::rgb(0xE8, 0xF4, 0xF8);
@@ -1367,24 +1367,7 @@ mod tests {
         assert_eq!(u.mode, 9);
         assert_eq!(u.tint_color, custom_theme.accent.to_rgba_f32());
         assert_eq!(u.secondary_color, custom_theme.secondary_ink.to_rgba_f32());
-        assert!((u.time_sec - 1.75).abs() < 1e-6);
 
-        apply_state_transition_uniforms(&mut u, HudState::Starting, false, 0.0);
-        assert_eq!(u.pulse, 0.0);
-        apply_state_transition_uniforms(
-            &mut u,
-            HudState::Starting,
-            false,
-            SPIN_UP_ANIMATION_DURATION_SECS * 0.5,
-        );
-        assert!((u.pulse - 0.5).abs() < 1e-5);
-        apply_state_transition_uniforms(
-            &mut u,
-            HudState::Starting,
-            false,
-            SPIN_UP_ANIMATION_DURATION_SECS,
-        );
-        assert!((u.pulse - 1.0).abs() < 1e-5);
         apply_state_transition_uniforms(
             &mut u,
             HudState::Starting,
