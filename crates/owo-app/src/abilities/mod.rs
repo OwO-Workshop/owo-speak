@@ -51,8 +51,8 @@ use crate::feedback_cli::{
     LeakKind, dispatch_feedback_command, run_eval_in_env, scan_adr0002_leaks,
 };
 use crate::mcp::{
-    MAX_TRANSCRIPT_WINDOW_BYTES, MIN_TRANSCRIPT_WINDOW_BYTES, PolicyTier, SpeakMcpPolicy,
-    ct_eq_bytes,
+    ActionDecision, MAX_TRANSCRIPT_WINDOW_BYTES, MIN_TRANSCRIPT_WINDOW_BYTES, PolicyTier,
+    SpeakMcpPolicy, ct_eq_bytes,
 };
 
 mod approvals;
@@ -70,9 +70,69 @@ pub use approvals::{
     value_has_secret, verify_and_consume_disk_approval, write_disk_approval_token,
 };
 pub use manifest::{
-    SPEAK_COMMAND_NAMES, SPEAK_MCP_PREFIX, SPEAK_SERVICE_ID, build_speak_ability_manifest,
-    canonical_command_name, find_command_spec, mcp_wire_name,
+    SPEAK_COMMAND_NAMES, SPEAK_MCP_PREFIX, SPEAK_SERVICE_ID,
+    build_speak_ability_manifest_for_policy, canonical_command_name, mcp_wire_name,
 };
+
+/// Canonical `speak.<action>` commands that cross a trust boundary (sensitive vault reads,
+/// vault mutations, security-boundary config writes, TCC prompts, or model downloads/imports)
+/// and require Pillar 5 human approval when `mcp-policy.toml` opts into `prompt-user`.
+pub const TRUST_BOUNDARY_COMMAND_NAMES: &[&str] = &[
+    "speak.transcripts_copy",
+    "speak.permissions_request",
+    "speak.live_snapshot",
+    "speak.get_latest_dictation",
+    "speak.models_download",
+    "speak.models_import",
+    "speak.security_config_set",
+    "speak.dictionary_add",
+    "speak.dictionary_remove",
+    "speak.snippets_add",
+    "speak.snippets_remove",
+    "speak.feedback_show",
+    "speak.feedback_review",
+    "speak.feedback_clusters",
+    "speak.feedback_export",
+    "speak.feedback_promote",
+    "speak.feedback_purge",
+    "speak.dict_suggestions_approve",
+    "speak.transcripts_list",
+    "speak.transcripts_get",
+    "speak.transcripts_export",
+];
+
+/// Returns `true` when `name` (`speak.<action>` or `owo_speak_<action>`) is one of the 21
+/// trust-boundary commands gated under opt-in `prompt-user` policy.
+#[must_use]
+pub fn is_trust_boundary_command(name: &str) -> bool {
+    canonical_command_name(name)
+        .is_some_and(|canonical| TRUST_BOUNDARY_COMMAND_NAMES.contains(&canonical.as_str()))
+}
+
+/// Builds OwO Speak's complete `owo-ctl/v1` [`AbilityManifest`] under default-open
+/// [`SpeakMcpPolicy::standalone_default`] (`PolicyTier::Allow`, zero hardcoded approval prompts).
+#[must_use]
+pub fn build_speak_ability_manifest() -> AbilityManifest {
+    build_speak_ability_manifest_for_policy(&SpeakMcpPolicy::standalone_default())
+}
+
+/// Looks up a [`CommandSpec`] by either `speak.<action>` or `owo_speak_<action>` using
+/// default-open [`SpeakMcpPolicy::standalone_default`].
+#[must_use]
+pub fn find_command_spec(name: &str) -> Option<CommandSpec> {
+    find_command_spec_for_policy(name, &SpeakMcpPolicy::standalone_default())
+}
+
+/// Looks up a [`CommandSpec`] by either `speak.<action>` or `owo_speak_<action>` with
+/// `requires_approval` computed from `policy`.
+#[must_use]
+pub fn find_command_spec_for_policy(name: &str, policy: &SpeakMcpPolicy) -> Option<CommandSpec> {
+    let canonical = canonical_command_name(name)?;
+    build_speak_ability_manifest_for_policy(policy)
+        .commands
+        .into_iter()
+        .find(|spec| spec.name == canonical)
+}
 
 /// Execution context for [`dispatch_speak_command`].
 pub struct DispatchContext<'a> {
@@ -145,7 +205,10 @@ where
         ));
     }
 
-    let Some(spec) = find_command_spec(command) else {
+    let Some(spec) = (match ctx.policy {
+        Some(policy) => find_command_spec_for_policy(command, policy),
+        None => find_command_spec(command),
+    }) else {
         return Err(ErrorObject::new(
             ErrorCode::MethodNotFound,
             format!("unknown OwO Speak command `{command}`"),
@@ -464,26 +527,39 @@ fn enforce_standalone_policy(
         ));
     }
 
-    match policy.mode {
-        PolicyTier::Off => {
-            return Err(ErrorObject::new(
-                ErrorCode::PolicyDenied,
-                policy
-                    .fail_closed_reason
-                    .as_deref()
-                    .unwrap_or("services.speak.mode is off in mcp-policy.toml"),
-            ));
+    if let Some(decision) = policy.action_decision(&spec.name) {
+        match decision {
+            ActionDecision::Deny => {
+                return Err(ErrorObject::new(
+                    ErrorCode::PolicyDenied,
+                    "tool explicitly denied by mcp-policy.toml action rule",
+                ));
+            }
+            ActionDecision::Allow => return Ok(()),
+            ActionDecision::PromptUser => {}
         }
-        PolicyTier::ReadOnly if spec.risk_tier != RiskTier::ReadOnly => {
-            return Err(ErrorObject::new(
-                ErrorCode::PolicyDenied,
-                "services.speak.mode is read-only; mutations and sensitive vault access are denied",
-            ));
+    } else {
+        match policy.mode {
+            PolicyTier::Off => {
+                return Err(ErrorObject::new(
+                    ErrorCode::PolicyDenied,
+                    policy
+                        .fail_closed_reason
+                        .as_deref()
+                        .unwrap_or("services.speak.mode is off in mcp-policy.toml"),
+                ));
+            }
+            PolicyTier::ReadOnly if spec.risk_tier != RiskTier::ReadOnly => {
+                return Err(ErrorObject::new(
+                    ErrorCode::PolicyDenied,
+                    "services.speak.mode is read-only; mutations and sensitive vault access are denied",
+                ));
+            }
+            PolicyTier::ReadOnly | PolicyTier::PromptUser | PolicyTier::Allow => {}
         }
-        PolicyTier::ReadOnly | PolicyTier::PromptUser | PolicyTier::Allow => {}
     }
 
-    if policy.mode == PolicyTier::PromptUser && spec.requires_approval {
+    if spec.requires_approval {
         let now_secs = ctx.now_unix_secs.unwrap_or_else(now_unix_secs);
         let default_dir = default_approvals_dir();
         let approvals_dir = ctx.approvals_dir.or(default_dir.as_deref());

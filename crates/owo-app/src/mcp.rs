@@ -1,6 +1,7 @@
 //! Fail-closed `mcp-policy.toml` trust-boundary policy loader and canonical `owo_speak_*` wire
 //! tool name list for `owo mcp --service speak` (Pillar 5 100% Agent-User Action Parity).
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
@@ -101,6 +102,30 @@ impl PolicyTier {
     }
 }
 
+/// Per-action permission override matching `.owo-spec/schemas/v1/mcp-policy.schema.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ActionDecision {
+    /// Execute directly without approval escalation.
+    Allow,
+    /// Require explicit human confirmation via Pillar 5 Micro-Approval Card.
+    PromptUser,
+    /// Block the action with `PolicyDenied`.
+    Deny,
+}
+
+impl ActionDecision {
+    /// Returns the stricter of two per-action decisions (`Deny > PromptUser > Allow`).
+    #[must_use]
+    pub const fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Deny, _) | (_, Self::Deny) => Self::Deny,
+            (Self::PromptUser, _) | (_, Self::PromptUser) => Self::PromptUser,
+            (Self::Allow, Self::Allow) => Self::Allow,
+        }
+    }
+}
+
 /// Resolved fail-closed MCP policy for `OwO Speak`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpeakMcpPolicy {
@@ -116,6 +141,8 @@ pub struct SpeakMcpPolicy {
     pub tool_allowlist: Option<Vec<String>>,
     /// Explicit denylist of wire tool names (always wins over allowlist).
     pub tool_denylist: Vec<String>,
+    /// Resolved per-action overrides keyed by canonical `speak.<action>` name.
+    pub action_overrides: BTreeMap<String, ActionDecision>,
     /// Optional fail-closed diagnostic reason when an explicit policy file is missing or a present
     /// policy file failed validation or permissions.
     pub fail_closed_reason: Option<String>,
@@ -135,6 +162,7 @@ impl SpeakMcpPolicy {
             lease_ttl_secs: MAX_LEASE_TTL_SECS,
             tool_allowlist: None,
             tool_denylist: Vec::new(),
+            action_overrides: BTreeMap::new(),
             fail_closed_reason: None,
         }
     }
@@ -150,8 +178,53 @@ impl SpeakMcpPolicy {
             lease_ttl_secs: MAX_LEASE_TTL_SECS,
             tool_allowlist: None,
             tool_denylist: Vec::new(),
+            action_overrides: BTreeMap::new(),
             fail_closed_reason: Some(reason.into()),
         }
+    }
+
+    /// Returns `true` when `canonical_name` (`speak.<action>`) is blocked by `tool_denylist` or
+    /// omitted from an active `tool_allowlist`.
+    #[must_use]
+    pub fn is_blocked_by_lists(&self, canonical_name: &str) -> bool {
+        let wire_name = canonical_name
+            .strip_prefix("speak.")
+            .filter(|a| !a.is_empty() && !a.contains('.'))
+            .map(|a| format!("owo_speak_{a}"));
+        let matches = |entry: &str| {
+            entry == canonical_name || wire_name.as_deref().is_some_and(|wire| entry == wire)
+        };
+        if self.tool_denylist.iter().any(|t| matches(t)) {
+            return true;
+        }
+        if let Some(allowlist) = &self.tool_allowlist
+            && !allowlist.iter().any(|t| matches(t))
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Returns any explicit per-action override for canonical `speak.<action>`.
+    #[must_use]
+    pub fn action_decision(&self, canonical_name: &str) -> Option<ActionDecision> {
+        self.action_overrides.get(canonical_name).copied()
+    }
+
+    /// Computes policy-driven `requires_approval` for canonical `speak.<action>`.
+    ///
+    /// Resolves to `false` under default-open [`PolicyTier::Allow`], `read-only`, `off`/`deny`,
+    /// or list-blocked commands; resolves to `true` only under opt-in [`PolicyTier::PromptUser`]
+    /// for trust-boundary commands or an explicit per-action `prompt-user` rule.
+    #[must_use]
+    pub fn requires_approval(&self, canonical_name: &str, trust_boundary: bool) -> bool {
+        if self.is_blocked_by_lists(canonical_name) {
+            return false;
+        }
+        if let Some(decision) = self.action_decision(canonical_name) {
+            return decision == ActionDecision::PromptUser;
+        }
+        self.mode == PolicyTier::PromptUser && trust_boundary
     }
 }
 
@@ -169,7 +242,9 @@ struct RawMcpPolicyFile {
     #[serde(default)]
     services: Option<RawPolicyServices>,
     #[serde(default)]
-    profiles: Option<std::collections::BTreeMap<String, RawPolicyProfile>>,
+    actions: BTreeMap<String, ActionDecision>,
+    #[serde(default)]
+    profiles: Option<BTreeMap<String, RawPolicyProfile>>,
     #[serde(default)]
     audit: Option<toml::Value>,
 }
@@ -186,6 +261,8 @@ struct RawSpeakPolicy {
     #[serde(default)]
     mode: Option<PolicyTier>,
     #[serde(default)]
+    actions: BTreeMap<String, ActionDecision>,
+    #[serde(default)]
     require_touch_id: Option<bool>,
     #[serde(default = "default_max_window_bytes")]
     max_window_bytes: usize,
@@ -201,6 +278,8 @@ struct RawSpeakPolicy {
 struct RawPolicyProfile {
     #[serde(default)]
     services: Option<RawProfileServices>,
+    #[serde(default)]
+    actions: BTreeMap<String, ActionDecision>,
     #[serde(default)]
     tool_allowlist: Option<Vec<String>>,
     #[serde(default)]
@@ -333,6 +412,18 @@ pub fn load_speak_mcp_policy(
     let mut max_window_bytes = MAX_TRANSCRIPT_WINDOW_BYTES;
     let mut lease_ttl_secs = MAX_LEASE_TTL_SECS;
 
+    let mut action_overrides: BTreeMap<String, ActionDecision> = BTreeMap::new();
+    for (wire_key, decision) in &parsed.actions {
+        if let Some(action) = wire_key.strip_prefix("owo_speak_") {
+            if action.is_empty() || action.contains('.') {
+                return SpeakMcpPolicy::fail_closed(format!(
+                    "invalid speak action key `{wire_key}` in top-level actions"
+                ));
+            }
+            action_overrides.insert(format!("speak.{action}"), *decision);
+        }
+    }
+
     if let Some(s) = speak_cfg {
         if s.expose_raw_audio || s.expose_vault_keys {
             return SpeakMcpPolicy::fail_closed(
@@ -352,6 +443,18 @@ pub fn load_speak_mcp_policy(
                 "services.speak.lease_ttl_secs {} outside {}..={}",
                 s.lease_ttl_secs, MIN_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS
             ));
+        }
+        for (action, decision) in &s.actions {
+            if action.is_empty() || action.contains('.') {
+                return SpeakMcpPolicy::fail_closed(format!(
+                    "invalid services.speak.actions key `{action}`"
+                ));
+            }
+            let canonical = format!("speak.{action}");
+            let merged = action_overrides
+                .get(&canonical)
+                .map_or(*decision, |prev| prev.stricter(*decision));
+            action_overrides.insert(canonical, merged);
         }
         explicit_require_touch_id = s.require_touch_id;
         max_window_bytes = s.max_window_bytes;
@@ -373,6 +476,16 @@ pub fn load_speak_mcp_policy(
         if let Some(tier) = prof.services.as_ref().and_then(|s| s.speak) {
             mode = tier;
         }
+        for (wire_key, decision) in &prof.actions {
+            if let Some(action) = wire_key.strip_prefix("owo_speak_") {
+                if action.is_empty() || action.contains('.') {
+                    return SpeakMcpPolicy::fail_closed(format!(
+                        "invalid speak action key `{wire_key}` in profile `{profile_name}`"
+                    ));
+                }
+                action_overrides.insert(format!("speak.{action}"), *decision);
+            }
+        }
         tool_allowlist = prof.tool_allowlist.clone();
         tool_denylist = prof.tool_denylist.clone();
     }
@@ -390,6 +503,7 @@ pub fn load_speak_mcp_policy(
         lease_ttl_secs,
         tool_allowlist,
         tool_denylist,
+        action_overrides,
         fail_closed_reason: None,
     }
 }
