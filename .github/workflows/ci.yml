@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build (default)
+        run: swift build -Xswiftc -warnings-as-errors
+
+      - name: Test (default)
+        run: swift test -Xswiftc -warnings-as-errors
+
+      - name: Build & Test (NATIVE_MINIMAL_ONLY)
+        run: swift test -Xswiftc -DNATIVE_MINIMAL_ONLY -Xswiftc -warnings-as-errors
+
+      - name: ADR-0002 Path Leak & Zone B1 Network Guard
+        run: |
+          if git ls-files -z | xargs -0 grep -nE '(/Users/[A-Za-z0-9._-]+|/Volumes/[A-Za-z0-9._-]+|/opt/homebrew/)' -- ':!Tests/**'; then
+            echo "ADR-0002 violation: hardcoded personal/machine/prefix path detected"
+            exit 1
+          fi
+          if git grep -nE '(URLSession|NWConnection|CFStreamCreatePairWithSocketToHost)' -- Sources/; then
+            echo "Zone B1 violation: network client usage detected in Sources/"
+            exit 1
+          fi
