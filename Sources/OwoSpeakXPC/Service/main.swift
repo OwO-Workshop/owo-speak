@@ -9,7 +9,10 @@ do {
     let delegate = SpeakXPCServiceDelegate(worker: worker)
     let listener = NSXPCListener.service()
     listener.delegate = delegate
-    listener.resume()
+    // Keep `delegate` strongly retained because `NSXPCListener.delegate` is weak.
+    withExtendedLifetime(delegate) {
+        listener.resume()
+    }
 } catch {
     FileHandle.standardError.write(Data("owo-core-xpc startup failed: \(error)\n".utf8))
     exit(1)

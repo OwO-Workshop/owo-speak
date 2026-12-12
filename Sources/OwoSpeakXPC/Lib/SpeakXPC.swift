@@ -1,11 +1,6 @@
 import Foundation
 import OwoSpeakCore
 
-/// Canonical Mach/XPC bundle identifier for the isolated CoreML/ANE worker (`owo-core.xpc`).
-public enum OwoSpeakXPCConstants {
-    public static let serviceName = "dev.owo-workshop.owo-speak.core-xpc"
-}
-
 /// Objective-C `NSXPCInterface` contract exported by `owo-core.xpc`.
 @objc public protocol OwoSpeakXPCServiceProtocol {
     func transcribePCM(
@@ -19,6 +14,7 @@ public enum OwoSpeakXPCConstants {
 
 /// Concrete XPC worker implementation delegating to an injectable `ASREngine` (`CoreMLANEASREngine`).
 public final class SpeakXPCWorker: NSObject, OwoSpeakXPCServiceProtocol, @unchecked Sendable {
+    public static let maxPCMBytes = 32 * 1024 * 1024
     private let engine: any ASREngine
 
     public init(engine: any ASREngine) {
@@ -32,6 +28,14 @@ public final class SpeakXPCWorker: NSObject, OwoSpeakXPCServiceProtocol, @unchec
         language: String,
         reply: @escaping (String?, String?, Double, String?) -> Void
     ) {
+        guard (8_000...384_000).contains(sampleRateHz) else {
+            reply(nil, engine.computeUnitsName, 0.0, "sampleRateHz \(sampleRateHz) outside 8000..=384000")
+            return
+        }
+        guard pcmFloat32Data.count <= Self.maxPCMBytes else {
+            reply(nil, engine.computeUnitsName, 0.0, "PCM buffer exceeds 32 MiB limit")
+            return
+        }
         guard pcmFloat32Data.count % MemoryLayout<Float>.size == 0 else {
             reply(nil, engine.computeUnitsName, 0.0, "PCM buffer byte length must be a multiple of 4")
             return
@@ -91,8 +95,10 @@ public final class SpeakXPCClient: ASREngine, @unchecked Sendable {
         }
     }
 
+    private let lock = NSLock()
     private let mode: Mode
     private let timeoutSeconds: TimeInterval
+    private var liveConnection: NSXPCConnection?
     public let computeUnitsName: String
 
     public init(
@@ -105,46 +111,35 @@ public final class SpeakXPCClient: ASREngine, @unchecked Sendable {
         self.timeoutSeconds = timeoutSeconds
     }
 
+    deinit {
+        lock.withLock {
+            liveConnection?.invalidate()
+            liveConnection = nil
+        }
+    }
+
     public func healthCheck() throws -> (ok: Bool, computeUnits: String) {
         let sem = DispatchSemaphore(value: 0)
-        let box = LockedBox<(Bool, String)?>(nil)
+        let box = LockedBox<Result<(Bool, String), XPCError>?>(nil)
 
         switch mode {
         case .inProcess(let worker):
             worker.healthCheck { ok, units in
-                box.set((ok, units))
+                box.set(.success((ok, units)))
                 sem.signal()
             }
         case .liveXPC(let serviceName):
-            let conn = NSXPCConnection(serviceName: serviceName)
-            conn.remoteObjectInterface = NSXPCInterface(with: OwoSpeakXPCServiceProtocol.self)
-            conn.resume()
-            defer { conn.invalidate() }
-            guard let proxy = conn.remoteObjectProxyWithErrorHandler({ _ in
+            let proxy = try makeLiveProxy(serviceName: serviceName) { err in
+                box.set(.failure(.remoteFailure(err.localizedDescription)))
                 sem.signal()
-            }) as? any OwoSpeakXPCServiceProtocol else {
-                throw XPCError.remoteFailure("failed to create NSXPC proxy for \(serviceName)")
             }
             proxy.healthCheck { ok, units in
-                box.set((ok, units))
+                box.set(.success((ok, units)))
                 sem.signal()
             }
-            if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
-                throw XPCError.timeout
-            }
-            guard let value = box.get() else {
-                throw XPCError.remoteFailure("XPC healthCheck returned no response")
-            }
-            return value
         }
 
-        if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
-            throw XPCError.timeout
-        }
-        guard let value = box.get() else {
-            throw XPCError.remoteFailure("XPC healthCheck returned no response")
-        }
-        return value
+        return try awaitResult(sem: sem, box: box, emptyMessage: "XPC healthCheck returned no response")
     }
 
     public func transcribe(samples: [Float], sampleRateHz: Int, language: String) throws -> TranscriptionResult {
@@ -171,28 +166,50 @@ public final class SpeakXPCClient: ASREngine, @unchecked Sendable {
         switch mode {
         case .inProcess(let worker):
             worker.transcribePCM(pcmData, sampleRateHz: sampleRateHz, language: language, reply: completion)
-            if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
-                throw XPCError.timeout
-            }
         case .liveXPC(let serviceName):
-            let conn = NSXPCConnection(serviceName: serviceName)
-            conn.remoteObjectInterface = NSXPCInterface(with: OwoSpeakXPCServiceProtocol.self)
-            conn.resume()
-            defer { conn.invalidate() }
-            guard let proxy = conn.remoteObjectProxyWithErrorHandler({ err in
+            let proxy = try makeLiveProxy(serviceName: serviceName) { err in
                 box.set(.failure(.remoteFailure(err.localizedDescription)))
                 sem.signal()
-            }) as? any OwoSpeakXPCServiceProtocol else {
-                throw XPCError.remoteFailure("failed to create NSXPC proxy for \(serviceName)")
             }
             proxy.transcribePCM(pcmData, sampleRateHz: sampleRateHz, language: language, reply: completion)
-            if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
-                throw XPCError.timeout
-            }
         }
 
+        return try awaitResult(sem: sem, box: box, emptyMessage: "empty XPC transcription result")
+    }
+
+    private func makeLiveProxy(
+        serviceName: String,
+        onError: @escaping @Sendable (Error) -> Void
+    ) throws -> any OwoSpeakXPCServiceProtocol {
+        let conn: NSXPCConnection = lock.withLock {
+            if let existing = liveConnection {
+                return existing
+            }
+            let created = NSXPCConnection(serviceName: serviceName)
+            created.remoteObjectInterface = NSXPCInterface(with: OwoSpeakXPCServiceProtocol.self)
+            created.invalidationHandler = { [weak self] in
+                self?.lock.withLock { self?.liveConnection = nil }
+            }
+            created.resume()
+            liveConnection = created
+            return created
+        }
+        guard let proxy = conn.remoteObjectProxyWithErrorHandler(onError) as? any OwoSpeakXPCServiceProtocol else {
+            throw XPCError.remoteFailure("failed to create NSXPC proxy for \(serviceName)")
+        }
+        return proxy
+    }
+
+    private func awaitResult<T>(
+        sem: DispatchSemaphore,
+        box: LockedBox<Result<T, XPCError>?>,
+        emptyMessage: String
+    ) throws -> T {
+        if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            throw XPCError.timeout
+        }
         guard let outcome = box.get() else {
-            throw XPCError.remoteFailure("empty XPC transcription result")
+            throw XPCError.remoteFailure(emptyMessage)
         }
         return try outcome.get()
     }

@@ -18,7 +18,7 @@ public struct AudioFrame: Sendable, Equatable {
     }
 }
 
-/// Pure energy-based 8-band RMS spectrum & voice activity detector (zero allocations on steady state).
+/// Pure energy-based 8-band RMS spectrum & voice activity detector.
 public enum VoiceActivityDetector {
     public struct Analysis: Sendable, Equatable {
         public let rmsBands: [Float]
@@ -39,11 +39,12 @@ public enum VoiceActivityDetector {
             guard start < end else { continue }
             var sumSq: Float = 0.0
             for idx in start..<end {
-                let s = samples[idx]
+                let raw = samples[idx]
+                let s = raw.isFinite ? raw : 0.0
                 sumSq += s * s
             }
             let rms = sqrt(sumSq / Float(end - start))
-            let clamped = min(max(rms, 0.0), 1.0)
+            let clamped = rms.isFinite ? min(max(rms, 0.0), 1.0) : 0.0
             bands[bandIdx] = clamped
             if clamped > peak { peak = clamped }
         }
@@ -56,16 +57,19 @@ public enum WavFixtureLoader {
     public enum WavError: Error, Sendable, Equatable {
         case invalidHeader(String)
         case unsupportedFormat(String)
-        case symlinkRefused(String)
     }
+
+    public static let maxFixtureBytes = 32 * 1024 * 1024
 
     public static func load(fromPath path: String) throws -> AudioFrame {
         try OwoCtlValidators.validateSafePath(path)
-        let data = try SpeakVault.safeReadNoFollow(at: URL(fileURLWithPath: path))
+        let data = try SpeakVault.safeReadNoFollow(at: URL(fileURLWithPath: path), maxBytes: maxFixtureBytes)
         return try parse(data: data)
     }
 
-    public static func parse(data: Data) throws -> AudioFrame {
+    public static func parse(data rawData: Data) throws -> AudioFrame {
+        // Normalize non-zero slice indices so chunk slicing is always bounds-safe.
+        let data = rawData.startIndex == 0 ? rawData : Data(rawData)
         guard data.count >= 44 else {
             throw WavError.invalidHeader("WAV shorter than 44 bytes")
         }
@@ -84,10 +88,10 @@ public enum WavFixtureLoader {
             let chunkID = String(data: data.subdata(in: cursor..<(cursor + 4)), encoding: .ascii) ?? ""
             let chunkSize = Int(readUInt32LE(data, at: cursor + 4))
             let bodyStart = cursor + 8
-            let bodyEnd = bodyStart + chunkSize
-            guard bodyEnd <= data.count else {
+            guard chunkSize >= 0, bodyStart <= data.count, chunkSize <= data.count - bodyStart else {
                 throw WavError.invalidHeader("truncated chunk '\(chunkID)'")
             }
+            let bodyEnd = bodyStart + chunkSize
 
             if chunkID == "fmt " {
                 guard chunkSize >= 16 else {
@@ -104,8 +108,8 @@ public enum WavFixtureLoader {
             cursor = bodyEnd + (chunkSize % 2)
         }
 
-        guard let raw = pcmBytes, channels >= 1, sampleRate >= 8_000 else {
-            throw WavError.invalidHeader("missing fmt or data chunk")
+        guard let raw = pcmBytes, channels >= 1, channels <= 8, (8_000...384_000).contains(sampleRate) else {
+            throw WavError.invalidHeader("missing valid fmt or data chunk")
         }
 
         let monoSamples: [Float]
@@ -116,8 +120,8 @@ public enum WavFixtureLoader {
             out.reserveCapacity(frameCount)
             for idx in 0..<frameCount {
                 let offset = idx * frameStride
-                let lo = UInt16(raw[raw.startIndex + offset])
-                let hi = UInt16(raw[raw.startIndex + offset + 1]) << 8
+                let lo = UInt16(raw[offset])
+                let hi = UInt16(raw[offset + 1]) << 8
                 let sample = Int16(bitPattern: lo | hi)
                 out.append(Float(sample) / 32_768.0)
             }
@@ -129,8 +133,8 @@ public enum WavFixtureLoader {
             out.reserveCapacity(frameCount)
             for idx in 0..<frameCount {
                 let offset = idx * frameStride
-                let bits = readUInt32LE(raw, at: offset)
-                out.append(Float(bitPattern: bits))
+                let f = Float(bitPattern: readUInt32LE(raw, at: offset))
+                out.append(f.isFinite ? min(max(f, -1.0), 1.0) : 0.0)
             }
             monoSamples = out
         } else {
@@ -150,8 +154,8 @@ public enum WavFixtureLoader {
         out.append(Data("WAVE".utf8))
         out.append(Data("fmt ".utf8))
         appendUInt32LE(&out, 16)
-        appendUInt16LE(&out, 1) // PCM
-        appendUInt16LE(&out, 1) // mono
+        appendUInt16LE(&out, 1)
+        appendUInt16LE(&out, 1)
         appendUInt32LE(&out, UInt32(sampleRateHz))
         appendUInt32LE(&out, UInt32(sampleRateHz * 2))
         appendUInt16LE(&out, 2)
@@ -159,7 +163,8 @@ public enum WavFixtureLoader {
         out.append(Data("data".utf8))
         appendUInt32LE(&out, dataSize)
         for sample in samples {
-            let clamped = min(max(sample, -1.0), 1.0)
+            let finite = sample.isFinite ? sample : 0.0
+            let clamped = min(max(finite, -1.0), 1.0)
             let pcm = Int16(clamping: Int(clamped * 32_767.0))
             appendUInt16LE(&out, UInt16(bitPattern: pcm))
         }
@@ -167,16 +172,14 @@ public enum WavFixtureLoader {
     }
 
     private static func readUInt16LE(_ data: Data, at offset: Int) -> UInt16 {
-        let base = data.startIndex + offset
-        return UInt16(data[base]) | (UInt16(data[base + 1]) << 8)
+        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
     }
 
     private static func readUInt32LE(_ data: Data, at offset: Int) -> UInt32 {
-        let base = data.startIndex + offset
-        return UInt32(data[base])
-            | (UInt32(data[base + 1]) << 8)
-            | (UInt32(data[base + 2]) << 16)
-            | (UInt32(data[base + 3]) << 24)
+        UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
     }
 
     private static func appendUInt16LE(_ data: inout Data, _ value: UInt16) {
@@ -199,14 +202,24 @@ public protocol AudioCaptureSource: Sendable {
 /// Live macOS `AVAudioEngine` microphone capture source (only started in live non-headless capture).
 public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Sendable {
     private let lock = NSLock()
+    private let deliveryQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.audio-delivery")
     private var engine: AVAudioEngine?
     private var capturedSamples: [Float] = []
 
     public init() {}
 
+    deinit {
+        _ = stopCapture()
+    }
+
     public func startCapture(onFrame: @escaping @Sendable (AudioFrame) -> Void) throws {
         lock.lock()
         defer { lock.unlock() }
+        if let existing = engine {
+            existing.inputNode.removeTap(onBus: 0)
+            existing.stop()
+            engine = nil
+        }
         capturedSamples.removeAll(keepingCapacity: true)
         let audioEngine = AVAudioEngine()
         let input = audioEngine.inputNode
@@ -217,8 +230,11 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
             guard let self, let channelData = buffer.floatChannelData else { return }
             let count = Int(buffer.frameLength)
             let samples = Array(UnsafeBufferPointer(start: channelData[0], count: count))
-            self.lock.withLock { self.capturedSamples.append(contentsOf: samples) }
-            onFrame(AudioFrame(samples: samples, sampleRateHz: sampleRate))
+            // Keep CoreAudio real-time thread lock/I/O-free by handing samples to the serial delivery queue.
+            self.deliveryQueue.async {
+                self.lock.withLock { self.capturedSamples.append(contentsOf: samples) }
+                onFrame(AudioFrame(samples: samples, sampleRateHz: sampleRate))
+            }
         }
         try audioEngine.start()
         self.engine = audioEngine
@@ -226,15 +242,21 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
 
     public func stopCapture() -> [Float] {
         lock.lock()
-        defer { lock.unlock() }
-        if let engine {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-            self.engine = nil
+        let existing = engine
+        engine = nil
+        lock.unlock()
+
+        if let existing {
+            existing.inputNode.removeTap(onBus: 0)
+            existing.stop()
         }
-        let result = capturedSamples
-        capturedSamples.removeAll(keepingCapacity: false)
-        return result
+        return deliveryQueue.sync {
+            lock.withLock {
+                let result = capturedSamples
+                capturedSamples.removeAll(keepingCapacity: false)
+                return result
+            }
+        }
     }
 }
 
@@ -301,8 +323,6 @@ public protocol ASREngine: Sendable {
 }
 
 /// CoreML / ANE (`MLComputeUnits.cpuAndNeuralEngine`) transcription engine.
-/// Loads compiled `.mlmodelc` bundles locally (zero network) and provides deterministic local decoding
-/// when running without bundled model weights in CI/dev environments.
 public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
     public enum ComputeMode: String, Sendable, Equatable {
         case cpuAndNeuralEngine
@@ -334,12 +354,6 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
         }
     }
 
-    public func makeConfiguration() -> MLModelConfiguration {
-        let config = MLModelConfiguration()
-        config.computeUnits = computeMode.mlComputeUnits
-        return config
-    }
-
     public func transcribe(samples: [Float], sampleRateHz: Int, language: String) throws -> TranscriptionResult {
         guard !samples.isEmpty else {
             return TranscriptionResult(text: "", language: language, computeUnits: computeUnitsName, confidence: 1.0)
@@ -348,8 +362,7 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
         if !vad.speechDetected {
             return TranscriptionResult(text: "", language: language, computeUnits: computeUnitsName, confidence: 1.0)
         }
-        // When a compiled CoreML model is loaded, its configuration is pinned to ANE/GPU.
-        // shortcut: without bundled .mlmodelc ASR weights in git, return deterministic local summary; wire real feature-provider inference once CoreML weights are bottled.
+        // shortcut: without bundled .mlmodelc ASR weights in git, return deterministic local summary, wire real feature-provider inference once CoreML weights are bottled.
         _ = compiledModel
         let durationMs = max(1, (samples.count * 1_000) / max(1, sampleRateHz))
         let transcript = "[ane-local:\(durationMs)ms:\(samples.count)samples]"

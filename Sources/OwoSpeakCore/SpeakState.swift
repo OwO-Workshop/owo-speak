@@ -3,14 +3,11 @@ import Foundation
 
 /// Typed error codes emitted by `OwO Speak` state transitions and RPC handlers.
 public enum SpeakErrorCode: String, Sendable, Equatable, Codable {
-    case invalidStateTransition = "invalid_state_transition"
     case hardMuteUnavailable = "hard_mute_unavailable"
     case overlayLeaseInvalid = "overlay_lease_invalid"
     case audioCaptureFailed = "audio_capture_failed"
     case asrFailed = "asr_failed"
     case vaultFailed = "vault_failed"
-    case invalidInput = "invalid_input"
-    case xpcUnavailable = "xpc_unavailable"
 }
 
 /// Skin-agnostic state machine emitted to `SpeakSkin` renderers (`v2-master.md` §3.2).
@@ -70,7 +67,7 @@ public enum SpeakState: Sendable, Equatable {
             break
         case .listening(let rmsBands, let elapsedMs, let activeTarget):
             payload["rms_bands"] = .array(Self.normalizedBands(rmsBands).map { .double(Double($0)) })
-            payload["elapsed_ms"] = .int(Int64(elapsedMs))
+            payload["elapsed_ms"] = JSONValue.fromUInt64(elapsedMs)
             if let activeTarget {
                 payload["active_target"] = .string(activeTarget)
             }
@@ -120,7 +117,8 @@ public final class ManualSpeakClock: SpeakClock, @unchecked Sendable {
     @discardableResult
     public func advance(byMs delta: UInt64) -> UInt64 {
         lock.withLock {
-            currentMs = currentMs.addingReportingOverflow(delta).partialValue
+            let (next, overflow) = currentMs.addingReportingOverflow(delta)
+            currentMs = overflow ? UInt64.max : next
             return currentMs
         }
     }

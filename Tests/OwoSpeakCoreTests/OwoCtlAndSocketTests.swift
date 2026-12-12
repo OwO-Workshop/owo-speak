@@ -4,12 +4,18 @@ import OwoSpeakCore
 import XCTest
 
 final class OwoCtlAndSocketTests: XCTestCase {
-    func testWireCodecRoundTripAndFailClosedGuards() throws {
-        let req = WireEnvelope.req(id: 7, method: "hello", params: ["protocol": .string("owo-ctl")])
+    func testWireCodecRoundTripHighBitUInt64AndFailClosedGuards() throws {
+        let highID: UInt64 = UInt64(Int64.max) + 42
+        let req = WireEnvelope.req(id: highID, method: "hello", params: ["protocol": .string("owo-ctl")])
         let frame = try OwoCtlCodec.encodeFrame(req)
         XCTAssertEqual(try OwoCtlCodec.decodeFrame(frame), req)
 
-        // Reject bit 30 (reserved CBOR header).
+        // Reject negative seq on notify fail-closed.
+        XCTAssertThrowsError(try OwoCtlCodec.decodePayload(
+            Data("{\"type\":\"notify\",\"method\":\"speak.state\",\"seq\":-5,\"params\":{}}".utf8)
+        ))
+
+        // Reject bit 30 (reserved CBOR header) even if masked len is small or large.
         XCTAssertThrowsError(try OwoCtlCodec.validateFrameLength(OwoCtlConstants.cborReservedBit | 32)) { err in
             guard case OwoCtlError.invalidFrame = err else {
                 return XCTFail("expected invalidFrame for bit 30, got \(err)")
@@ -39,20 +45,32 @@ final class OwoCtlAndSocketTests: XCTestCase {
         }
     }
 
-    func testAbilityManifestV2AndComponentManifestADR0002Compliance() throws {
+    func testAbilityManifestV2MCPPrefixAndComponentManifestADR0002Compliance() throws {
         let manifest = SpeakController.buildAbilityManifest()
-        try manifest.validate()
+        // Enforce every registered command carries the `speak.` prefix so `owo mcp` never drops any tool.
+        try manifest.validate(forServiceID: OwoCtlConstants.speakServiceID)
         let names = Set(manifest.commands.map(\.name))
-        XCTAssertTrue(names.contains("dictation.start"))
-        XCTAssertTrue(names.contains("dictation.stop"))
-        XCTAssertTrue(names.contains("dictation.list"))
-        XCTAssertTrue(names.contains("dictation.read"))
-        XCTAssertTrue(names.contains("dictation.write"))
-        XCTAssertTrue(names.contains("dictation.delete"))
-        XCTAssertTrue(names.contains("meeting.start"))
-        XCTAssertTrue(names.contains("meeting.stop"))
+        XCTAssertTrue(names.contains("speak.dictation_start"))
+        XCTAssertTrue(names.contains("speak.dictation_stop"))
+        XCTAssertTrue(names.contains("speak.dictation_list"))
+        XCTAssertTrue(names.contains("speak.dictation_read"))
+        XCTAssertTrue(names.contains("speak.dictation_write"))
+        XCTAssertTrue(names.contains("speak.dictation_delete"))
+        XCTAssertTrue(names.contains("speak.meeting_start"))
+        XCTAssertTrue(names.contains("speak.meeting_stop"))
         XCTAssertTrue(names.contains("speak.capture"))
         XCTAssertTrue(names.contains("speak.inject"))
+
+        // Verify speak.capture and speak.inject publish non-empty input_schema properties.
+        let capSpec = try XCTUnwrap(manifest.commands.first { $0.name == "speak.capture" })
+        let capProps = try XCTUnwrap(capSpec.inputSchema["properties"]?.objectValue)
+        XCTAssertNotNil(capProps["out_path"])
+        XCTAssertNotNil(capProps["include_layout_rects"])
+
+        let injSpec = try XCTUnwrap(manifest.commands.first { $0.name == "speak.inject" })
+        let injProps = try XCTUnwrap(injSpec.inputSchema["properties"]?.objectValue)
+        XCTAssertNotNil(injProps["events"])
+
         XCTAssertEqual(manifest.surfaces.first?.surface, "speak")
         XCTAssertEqual(manifest.surfaces.first?.supportsCapture, true)
         XCTAssertEqual(manifest.surfaces.first?.supportsInject, true)
@@ -75,9 +93,35 @@ final class OwoCtlAndSocketTests: XCTestCase {
         let obj = try XCTUnwrap(parsed.objectValue)
         XCTAssertEqual(obj["schema_version"]?.intValue, 2)
         XCTAssertEqual(obj["service_id"]?.stringValue, "speak")
+        XCTAssertEqual(obj["display_name"]?.stringValue, "OwO Speak")
         XCTAssertTrue(OwoCtlValidators.isValidServiceID(try XCTUnwrap(obj["service_id"]?.stringValue)))
         let props = try XCTUnwrap(obj["settings_meta"]?.objectValue?["properties"]?.objectValue)
         XCTAssertEqual(props["speak.encrypt"]?.objectValue?["default"]?.boolValue, false)
+    }
+
+    func testAll15InjectEventVariantsRoundTrip() throws {
+        let events: [InjectEvent] = [
+            .keyDown(key: "fn", modifiers: ["cmd"]),
+            .keyUp(key: "fn", modifiers: []),
+            .keyTap(key: "o", modifiers: ["cmd"], count: 2),
+            .keyHold(key: "fn", modifiers: [], durationMs: 500),
+            .text("hello"),
+            .pointerClick(x: 10, y: 20, button: "left", count: 1, targetId: "cancel_button"),
+            .pointerDown(x: 10, y: 20, button: "left", targetId: nil),
+            .pointerMove(x: 12, y: 22),
+            .pointerUp(x: 12, y: 22, button: "left"),
+            .pointerHold(x: 10, y: 20, durationMs: 600, button: "left", targetId: "cancel_button"),
+            .scroll(x: 10, y: 20, dx: 0, dy: -5),
+            .dropFiles(x: 10, y: 20, paths: ["/tmp/sample.wav"], targetId: nil),
+            .audioFixture(path: "/tmp/sample.wav"),
+            .hardwareKey(keyId: "k1", pressed: true),
+            .advanceMs(250),
+        ]
+        let batch = InjectBatchParams(surface: "speak", events: events)
+        try batch.validate()
+        let encoded = try JSONEncoder().encode(batch)
+        let decoded = try JSONDecoder().decode(InjectBatchParams.self, from: encoded)
+        XCTAssertEqual(decoded, batch)
     }
 
     func testAuditTokenValidationRejectsZeroAndInvalidTokens() throws {
@@ -101,7 +145,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertNoThrow(try PeerVerifier.validateAuditToken(valid, expectedEuid: 501, expectedEgid: 20, expectedPid: 4242))
     }
 
-    func testRealUnixSocketRoundTripWithLocalPeerTokenAndPermissions() throws {
+    func testRealUnixSocketRoundTripOddRequestIDsInterleavedPingAndPermissions() throws {
         let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("owo-sp-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
@@ -110,7 +154,6 @@ final class OwoCtlAndSocketTests: XCTestCase {
         let server = try UnixSocketOwoCtlServer(socketPath: sockPath)
         defer { server.close() }
 
-        // Verify 0700 parent dir and 0600 socket file on disk.
         var dirStat = Darwin.stat()
         XCTAssertEqual(Darwin.lstat(tmpDir.path, &dirStat), 0)
         XCTAssertEqual(dirStat.st_mode & 0o777, 0o700)
@@ -118,7 +161,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertEqual(Darwin.lstat(sockPath, &sockStat), 0)
         XCTAssertEqual(sockStat.st_mode & 0o777, 0o600)
 
-        let serverDone = expectation(description: "server handled hello + register + state.publish + service.call")
+        let serverDone = expectation(description: "server handled odd-ID hello + register + interleaved ping + state.publish + service.call")
         let serverError = LockedErrorBox()
 
         DispatchQueue.global().async {
@@ -129,10 +172,10 @@ final class OwoCtlAndSocketTests: XCTestCase {
                     throw OwoCtlError.peerAuthFailed("unexpected peer identity")
                 }
 
-                // 1. hello
+                // 1. hello (must have odd id == 1)
                 let env1 = try UnixSocketFraming.readEnvelope(fd: clientFD)
-                guard case .req(let id1, let m1, _) = env1, m1 == "hello" else {
-                    throw OwoCtlError.invalidFrame("expected hello")
+                guard case .req(let id1, let m1, _) = env1, m1 == "hello", id1 == 1 else {
+                    throw OwoCtlError.invalidFrame("expected hello with odd id 1")
                 }
                 let helloRes: [String: JSONValue] = [
                     "protocol": .string("owo-ctl"),
@@ -146,13 +189,18 @@ final class OwoCtlAndSocketTests: XCTestCase {
                 ]
                 try UnixSocketFraming.writeEnvelope(fd: clientFD, envelope: .resOk(id: id1, result: helloRes))
 
-                // 2. register
+                // 2. register (must have odd id == 3); inject an interleaved ping before replying!
                 let env2 = try UnixSocketFraming.readEnvelope(fd: clientFD)
-                guard case .req(let id2, let m2, let p2) = env2, m2 == "register" else {
-                    throw OwoCtlError.invalidFrame("expected register")
+                guard case .req(let id2, let m2, let p2) = env2, m2 == "register", id2 == 3 else {
+                    throw OwoCtlError.invalidFrame("expected register with odd id 3")
                 }
                 guard p2["service_id"]?.stringValue == "speak" else {
                     throw OwoCtlError.invalidParams("expected service_id=speak")
+                }
+                try UnixSocketFraming.writeEnvelope(fd: clientFD, envelope: .ping(tsMs: 777))
+                let pong = try UnixSocketFraming.readEnvelope(fd: clientFD)
+                guard case .pong(let ts) = pong, ts == 777 else {
+                    throw OwoCtlError.invalidFrame("expected pong 777 to interleaved ping")
                 }
                 try UnixSocketFraming.writeEnvelope(fd: clientFD, envelope: .resOk(id: id2, result: [
                     "registered": .bool(true),
@@ -160,17 +208,17 @@ final class OwoCtlAndSocketTests: XCTestCase {
                     "registry_rev": .int(1),
                 ]))
 
-                // 3. state.publish
+                // 3. state.publish (odd id == 5)
                 let env3 = try UnixSocketFraming.readEnvelope(fd: clientFD)
-                guard case .req(let id3, let m3, _) = env3, m3 == "state.publish" else {
-                    throw OwoCtlError.invalidFrame("expected state.publish")
+                guard case .req(let id3, let m3, _) = env3, m3 == "state.publish", id3 == 5 else {
+                    throw OwoCtlError.invalidFrame("expected state.publish with odd id 5")
                 }
                 try UnixSocketFraming.writeEnvelope(fd: clientFD, envelope: .resOk(id: id3, result: ["ok": .bool(true)]))
 
-                // 4. service.call (hw Tier 3 overlay lease)
+                // 4. service.call (hw Tier 3 overlay lease, odd id == 7)
                 let env4 = try UnixSocketFraming.readEnvelope(fd: clientFD)
-                guard case .req(let id4, let m4, let p4) = env4, m4 == "service.call" else {
-                    throw OwoCtlError.invalidFrame("expected service.call")
+                guard case .req(let id4, let m4, let p4) = env4, m4 == "service.call", id4 == 7 else {
+                    throw OwoCtlError.invalidFrame("expected service.call with odd id 7")
                 }
                 guard p4["service_id"]?.stringValue == "hw",
                       p4["action"]?.stringValue == "surface_lease_acquire"
@@ -179,6 +227,9 @@ final class OwoCtlAndSocketTests: XCTestCase {
                 }
                 try UnixSocketFraming.writeEnvelope(fd: clientFD, envelope: .resOk(id: id4, result: [
                     "lease_id": .string("lease-real-sock-1"),
+                    "tier": .int(3),
+                    "layer": .string("overlay"),
+                    "audio_policy": .string("Mute"),
                     "ttl_ms": .int(30_000),
                 ]))
             } catch {

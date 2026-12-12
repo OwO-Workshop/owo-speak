@@ -42,7 +42,6 @@ public enum OwoeVaultError: Error, Sendable, Equatable, CustomStringConvertible 
 public protocol KeyStore: Sendable {
     func getOrCreateMasterKey() throws -> Data
     func loadMasterKey() throws -> Data?
-    func deleteMasterKey() throws
 }
 
 /// Deterministic in-memory `KeyStore` for unit and integration tests.
@@ -70,10 +69,6 @@ public final class InMemoryKeyStore: KeyStore, @unchecked Sendable {
 
     public func loadMasterKey() throws -> Data? {
         lock.withLock { keyData }
-    }
-
-    public func deleteMasterKey() throws {
-        lock.withLock { keyData = nil }
     }
 }
 
@@ -104,10 +99,8 @@ public final class DataProtectionKeychainKeyStore: KeyStore {
             kSecValueData: generated,
         ]
         let status = SecItemAdd(query as CFDictionary, nil)
-        if status == errSecDuplicateItem {
-            if let existing = try loadMasterKey() {
-                return existing
-            }
+        if status == errSecDuplicateItem, let existing = try loadMasterKey() {
+            return existing
         }
         guard status == errSecSuccess else {
             throw OwoeVaultError.keychainError(status: status)
@@ -137,33 +130,9 @@ public final class DataProtectionKeychainKeyStore: KeyStore {
         }
         return data
     }
-
-    public func deleteMasterKey() throws {
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-            kSecUseDataProtectionKeychain: true,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw OwoeVaultError.keychainError(status: status)
-        }
-    }
 }
 
 /// Wire-compatible `owoe-v1` `AES-256-GCM` authenticated container (`OwO-Workshop/owo-speak` `crypto.rs` parity).
-///
-/// Layout:
-/// - `[0..<4]`: `"OWOE"` magic (legacy `"OWOT"` rejected fail-closed)
-/// - `[4..<6]`: `format_version` (`u16 BE`, value `1`)
-/// - `[6]`: `alg_id` (`u8`, value `1` = AES-256-GCM)
-/// - `[7]`: `key_id` (`u8`, value `1`)
-/// - `[8..<20]`: 12-byte random GCM nonce
-/// - `[20..<N-16]`: ciphertext
-/// - `[N-16..<N]`: 16-byte GCM authentication tag
-///
-/// AAD: `"OWOE-AAD"` || `format_version (u16 BE)` || `alg_id (u8)` || `key_id (u8)` || `len(record_id) (u32 BE)` || `record_id`
 public enum OwoeCipher {
     public static let magic = Data("OWOE".utf8)
     public static let legacyOWOTMagic = Data("OWOT".utf8)
@@ -355,42 +324,53 @@ public final class SpeakVault: @unchecked Sendable {
     @discardableResult
     public func writeRecord(_ record: SpeakRecord) throws -> URL {
         try validateFilenameID(record.id)
-        let encrypt = lock.withLock { encryptEnabled }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let plaintext = try encoder.encode(record)
+        return try lock.withLock {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let plaintext = try encoder.encode(record)
 
-        let (payload, ext): (Data, String)
-        if encrypt {
-            let key = try keyStore.getOrCreateMasterKey()
-            let aadID = "\(record.kind.rawValue):\(record.id)"
-            payload = try OwoeCipher.encrypt(plaintext: plaintext, recordID: aadID, keyData: key)
-            ext = "owoe"
-        } else {
-            payload = plaintext
-            ext = "json"
+            let (payload, ext): (Data, String)
+            if encryptEnabled {
+                let key = try keyStore.getOrCreateMasterKey()
+                let aadID = "\(record.kind.rawValue):\(record.id)"
+                payload = try OwoeCipher.encrypt(plaintext: plaintext, recordID: aadID, keyData: key)
+                ext = "owoe"
+            } else {
+                payload = plaintext
+                ext = "json"
+            }
+
+            let dir = try subdirectory(for: record.kind)
+            let targetURL = dir.appendingPathComponent("\(record.id).\(ext)", isDirectory: false)
+            try Self.atomicWrite0600(data: payload, to: targetURL, ensureSecureParent: true)
+
+            let otherExt = encryptEnabled ? "json" : "owoe"
+            let sibling = dir.appendingPathComponent("\(record.id).\(otherExt)", isDirectory: false)
+            var st = Darwin.stat()
+            if Darwin.lstat(sibling.path, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFLNK {
+                    throw OwoeVaultError.symlinkRefused(sibling.path)
+                }
+                try FileManager.default.removeItem(at: sibling)
+            }
+            return targetURL
         }
-
-        let dir = try subdirectory(for: record.kind)
-        let targetURL = dir.appendingPathComponent("\(record.id).\(ext)", isDirectory: false)
-        try Self.atomicWrite0600(data: payload, to: targetURL)
-
-        // Remove stale sibling format if mode toggled between .json and .owoe.
-        let otherExt = encrypt ? "json" : "owoe"
-        let sibling = dir.appendingPathComponent("\(record.id).\(otherExt)", isDirectory: false)
-        if FileManager.default.fileExists(atPath: sibling.path) {
-            try? FileManager.default.removeItem(at: sibling)
-        }
-        return targetURL
     }
 
     public func readRecord(id: String, kind: SpeakRecord.Kind) throws -> SpeakRecord {
         try validateFilenameID(id)
+        return try lock.withLock {
+            try readRecordLocked(id: id, kind: kind)
+        }
+    }
+
+    private func readRecordLocked(id: String, kind: SpeakRecord.Kind) throws -> SpeakRecord {
         let dir = try subdirectory(for: kind)
         let owoeURL = dir.appendingPathComponent("\(id).owoe", isDirectory: false)
         let jsonURL = dir.appendingPathComponent("\(id).json", isDirectory: false)
 
-        if FileManager.default.fileExists(atPath: owoeURL.path) {
+        // Open directly with O_NOFOLLOW (never pre-check with stat/fileExists so broken symlinks fail closed).
+        do {
             let data = try Self.safeReadNoFollow(at: owoeURL)
             guard let key = try keyStore.loadMasterKey() else {
                 throw OwoeVaultError.authenticationFailed
@@ -401,67 +381,59 @@ public final class SpeakVault: @unchecked Sendable {
                 keyData: key
             )
             return try JSONDecoder().decode(SpeakRecord.self, from: plaintext)
+        } catch OwoeVaultError.ioError(_, let code) where code == ENOENT {
+            // Fall through to .json when no .owoe record exists.
         }
 
-        if FileManager.default.fileExists(atPath: jsonURL.path) {
+        do {
             let data = try Self.safeReadNoFollow(at: jsonURL)
             return try JSONDecoder().decode(SpeakRecord.self, from: data)
+        } catch OwoeVaultError.ioError(_, let code) where code == ENOENT {
+            throw OwoeVaultError.recordNotFound(id)
         }
-
-        throw OwoeVaultError.recordNotFound(id)
     }
 
     public func listRecords(kind: SpeakRecord.Kind) throws -> [SpeakRecord] {
-        let dir = try subdirectory(for: kind)
-        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
-        var seen = Set<String>()
-        var records: [SpeakRecord] = []
-        for name in names {
-            let base: String
-            if name.hasSuffix(".owoe") {
-                base = String(name.dropLast(5))
-            } else if name.hasSuffix(".json") {
-                base = String(name.dropLast(5))
-            } else {
-                continue
+        try lock.withLock {
+            let dir = try subdirectory(for: kind)
+            let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
+            var seen = Set<String>()
+            var records: [SpeakRecord] = []
+            for name in names {
+                let base: String
+                if name.hasSuffix(".owoe") || name.hasSuffix(".json") {
+                    base = String(name.dropLast(5))
+                } else {
+                    continue
+                }
+                guard !seen.contains(base) else { continue }
+                seen.insert(base)
+                try validateFilenameID(base)
+                // Surface tamper, decryption, and symlink errors fail-closed instead of hiding them.
+                records.append(try readRecordLocked(id: base, kind: kind))
             }
-            guard !seen.contains(base) else { continue }
-            seen.insert(base)
-            if let rec = try? readRecord(id: base, kind: kind) {
-                records.append(rec)
-            }
+            return records.sorted { $0.createdAtMs < $1.createdAtMs }
         }
-        return records.sorted { $0.createdAtMs < $1.createdAtMs }
     }
 
     public func deleteRecord(id: String, kind: SpeakRecord.Kind) throws -> Bool {
         try validateFilenameID(id)
-        let dir = try subdirectory(for: kind)
-        var removed = false
-        for ext in ["owoe", "json"] {
-            let url = dir.appendingPathComponent("\(id).\(ext)", isDirectory: false)
-            var st = Darwin.stat()
-            if Darwin.lstat(url.path, &st) == 0 {
-                if (st.st_mode & S_IFMT) == S_IFLNK {
-                    throw OwoeVaultError.symlinkRefused(url.path)
+        return try lock.withLock {
+            let dir = try subdirectory(for: kind)
+            var removed = false
+            for ext in ["owoe", "json"] {
+                let url = dir.appendingPathComponent("\(id).\(ext)", isDirectory: false)
+                var st = Darwin.stat()
+                if Darwin.lstat(url.path, &st) == 0 {
+                    if (st.st_mode & S_IFMT) == S_IFLNK {
+                        throw OwoeVaultError.symlinkRefused(url.path)
+                    }
+                    try FileManager.default.removeItem(at: url)
+                    removed = true
                 }
-                try FileManager.default.removeItem(at: url)
-                removed = true
             }
+            return removed
         }
-        return removed
-    }
-
-    public func filePath(id: String, kind: SpeakRecord.Kind) throws -> URL? {
-        try validateFilenameID(id)
-        let dir = try subdirectory(for: kind)
-        for ext in ["owoe", "json"] {
-            let url = dir.appendingPathComponent("\(id).\(ext)", isDirectory: false)
-            if FileManager.default.fileExists(atPath: url.path) {
-                return url
-            }
-        }
-        return nil
     }
 
     private func subdirectory(for kind: SpeakRecord.Kind) throws -> URL {
@@ -489,31 +461,41 @@ public final class SpeakVault: @unchecked Sendable {
     }
 
     /// Atomic `0600` file writer refusing symlinks on both destination and temp files.
-    public static func atomicWrite0600(data: Data, to destination: URL) throws {
+    public static func atomicWrite0600(data: Data, to destination: URL, ensureSecureParent: Bool = true) throws {
         let parent = destination.deletingLastPathComponent()
-        try SocketPathResolver.ensureSecureDirectory(parent.path)
+        if ensureSecureParent {
+            try SocketPathResolver.ensureSecureDirectory(parent.path)
+        } else {
+            try SocketPathResolver.refuseSymlinksOnAncestors(destination.path)
+        }
 
         var existing = Darwin.stat()
         if Darwin.lstat(destination.path, &existing) == 0, (existing.st_mode & S_IFMT) == S_IFLNK {
             throw OwoeVaultError.symlinkRefused(destination.path)
         }
 
-        let tmpName = ".tmp-\(destination.lastPathComponent)-\(UUID().uuidString.lowercased())"
-        let tmpURL = parent.appendingPathComponent(tmpName, isDirectory: false)
+        // Keep temp filename strictly under NAME_MAX regardless of destination basename length.
+        let tmpURL = parent.appendingPathComponent(".tmp-\(UUID().uuidString.lowercased())", isDirectory: false)
         let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             throw OwoeVaultError.ioError(context: "open tmp \(tmpURL.path)", code: errno)
         }
 
+        var closed = false
         do {
             guard Darwin.fchmod(fd, 0o600) == 0 else {
                 throw OwoeVaultError.ioError(context: "fchmod 0600 \(tmpURL.path)", code: errno)
             }
             try UnixSocketFraming.writeAll(fd: fd, data: data)
-            _ = Darwin.fsync(fd)
-            _ = Darwin.close(fd)
+            guard Darwin.fsync(fd) == 0 else {
+                throw OwoeVaultError.ioError(context: "fsync \(tmpURL.path)", code: errno)
+            }
+            closed = true
+            guard Darwin.close(fd) == 0 else {
+                throw OwoeVaultError.ioError(context: "close \(tmpURL.path)", code: errno)
+            }
         } catch {
-            _ = Darwin.close(fd)
+            if !closed { _ = Darwin.close(fd) }
             _ = Darwin.unlink(tmpURL.path)
             throw error
         }
@@ -525,7 +507,12 @@ public final class SpeakVault: @unchecked Sendable {
         }
     }
 
-    public static func safeReadNoFollow(at url: URL) throws -> Data {
+    public static func safeReadNoFollow(at url: URL, maxBytes: Int = 64 * 1024 * 1024) throws -> Data {
+        do {
+            try SocketPathResolver.refuseSymlinksOnAncestors(url.path)
+        } catch OwoCtlError.symlinkRefused(let p) {
+            throw OwoeVaultError.symlinkRefused(p)
+        }
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
             if errno == ELOOP {
@@ -542,11 +529,26 @@ public final class SpeakVault: @unchecked Sendable {
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             throw OwoeVaultError.symlinkRefused(url.path)
         }
-        let size = Int(st.st_size)
-        guard size >= 0, size <= 64 * 1024 * 1024 else {
+        guard st.st_size >= 0, st.st_size <= Int64(maxBytes) else {
             throw OwoeVaultError.ioError(context: "file size out of range", code: EFBIG)
         }
-        if size == 0 { return Data() }
-        return try UnixSocketFraming.readExact(fd: fd, count: size)
+
+        var result = Data(capacity: Int(st.st_size))
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let n = chunk.withUnsafeMutableBytes { buf in
+                Darwin.read(fd, buf.baseAddress, buf.count)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw OwoeVaultError.ioError(context: "read \(url.path)", code: errno)
+            }
+            if n == 0 { break }
+            if result.count + n > maxBytes {
+                throw OwoeVaultError.ioError(context: "file grew beyond limit", code: EFBIG)
+            }
+            result.append(contentsOf: chunk.prefix(n))
+        }
+        return result
     }
 }

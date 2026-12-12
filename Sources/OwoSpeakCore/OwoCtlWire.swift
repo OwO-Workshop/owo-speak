@@ -7,7 +7,6 @@ public enum OwoCtlConstants {
     public static let minProtocolVersion = "2.0.0"
     public static let maxSunPathBytes = 103
     public static let maxFrameBytes = 262_144
-    public static let minNegotiatedFrameBytes = 4_096
     public static let maxStatePayloadBytes = 4_096
     public static let maxJSONDepth = 64
     public static let frameHeaderLen = 4
@@ -18,6 +17,8 @@ public enum OwoCtlConstants {
     public static let speakVersion = "2.0.0"
     public static let maxOverlayTTLMs: UInt64 = 60_000
     public static let defaultOverlayTTLMs: UInt64 = 30_000
+    public static let maxCapturePixelDimension = 8_192
+    public static let maxCaptureTotalPixels = 16_777_216
 }
 
 /// Typed `owo-ctl` v2 protocol and transport errors.
@@ -65,6 +66,14 @@ public enum OwoCtlValidators {
         guard !bytes.isEmpty, bytes.count <= 32 else { return false }
         guard isLowerOrDigit(bytes[0]) else { return false }
         return bytes.dropFirst().allSatisfy { isLowerOrDigit($0) || $0 == UInt8(ascii: "-") }
+    }
+
+    /// Validates concrete single-host `host_id` (rejects wildcard `"all"`).
+    public static func validateOptionalConcreteHostID(_ hostID: String?) throws {
+        guard let hostID else { return }
+        guard hostID != "all", isValidServiceID(hostID) else {
+            throw OwoCtlError.invalidParams("invalid concrete host_id '\(hostID)'")
+        }
     }
 
     /// Validates `^[a-z0-9][a-z0-9-]{0,31}\.[a-z][a-z0-9_]{0,63}$`.
@@ -130,15 +139,28 @@ public enum OwoCtlValidators {
         }
     }
 
-    /// Fail-closed artifact/capture path validation: rejects empty, NUL/control bytes,
-    /// `..` path traversal, and remote URL schemes.
-    public static func validateSafePath(_ path: String) throws {
+    public static func validatePrintableField(_ value: String, field: String, maxLen: Int) throws {
+        let bytes = Array(value.utf8)
+        guard !bytes.isEmpty, bytes.count <= maxLen else {
+            throw OwoCtlError.invalidParams("\(field) length must be 1..=\(maxLen) bytes")
+        }
+        if bytes.contains(where: { $0 < 0x20 || $0 == 0x7F }) {
+            throw OwoCtlError.invalidParams("\(field) must not contain control bytes")
+        }
+    }
+
+    /// Fail-closed path validation: rejects empty, NUL/control bytes, `..` traversal,
+    /// trailing `/`, and URL schemes.
+    public static func validateSafePath(_ path: String, maxBytes: Int = 1_024) throws {
         let bytes = Array(path.utf8)
-        guard !bytes.isEmpty, bytes.count <= 4096 else {
-            throw OwoCtlError.invalidPath(path: path, reason: "path length must be 1..=4096 bytes")
+        guard !bytes.isEmpty, bytes.count <= maxBytes else {
+            throw OwoCtlError.invalidPath(path: path, reason: "path length must be 1..=\(maxBytes) bytes")
         }
         if bytes.contains(where: { $0 == 0 || $0 < 0x20 || $0 == 0x7F }) {
             throw OwoCtlError.invalidPath(path: path, reason: "path contains NUL or control bytes")
+        }
+        if path.count > 1 && path.hasSuffix("/") {
+            throw OwoCtlError.invalidPath(path: path, reason: "trailing slash is disallowed")
         }
         let lower = path.lowercased()
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("file://") {
@@ -174,7 +196,12 @@ public struct WireErrorObject: Sendable, Equatable, Codable {
 
     public init(code: String, message: String, retryable: Bool? = nil) {
         self.code = code
-        self.message = message
+        // Cap error messages to 1024 UTF-8 bytes per `owo-ctl/src/error.rs`.
+        if message.utf8.count > 1_024 {
+            self.message = String(message.prefix(1_020)) + "..."
+        } else {
+            self.message = message
+        }
         self.retryable = retryable
     }
 }
@@ -222,14 +249,14 @@ public enum WireEnvelope: Sendable, Equatable {
         case .req(let id, let method, let params):
             return [
                 "type": .string("req"),
-                "id": .int(Int64(bitPattern: id)),
+                "id": JSONValue.fromUInt64(id),
                 "method": .string(method),
                 "params": .object(params),
             ]
         case .resOk(let id, let result):
             return [
                 "type": .string("res"),
-                "id": .int(Int64(bitPattern: id)),
+                "id": JSONValue.fromUInt64(id),
                 "ok": .bool(true),
                 "result": .object(result),
             ]
@@ -243,7 +270,7 @@ public enum WireEnvelope: Sendable, Equatable {
             }
             return [
                 "type": .string("res"),
-                "id": .int(Int64(bitPattern: id)),
+                "id": JSONValue.fromUInt64(id),
                 "ok": .bool(false),
                 "error": .object(errObj),
             ]
@@ -253,18 +280,18 @@ public enum WireEnvelope: Sendable, Equatable {
                 "method": .string(method),
                 "params": .object(params),
             ]
-            if let seq { obj["seq"] = .int(Int64(bitPattern: seq)) }
-            if let tsMs { obj["ts_ms"] = .int(Int64(bitPattern: tsMs)) }
+            if let seq { obj["seq"] = JSONValue.fromUInt64(seq) }
+            if let tsMs { obj["ts_ms"] = JSONValue.fromUInt64(tsMs) }
             return obj
         case .ping(let tsMs):
             return [
                 "type": .string("ping"),
-                "ts_ms": .int(Int64(bitPattern: tsMs)),
+                "ts_ms": JSONValue.fromUInt64(tsMs),
             ]
         case .pong(let tsMs):
             return [
                 "type": .string("pong"),
-                "ts_ms": .int(Int64(bitPattern: tsMs)),
+                "ts_ms": JSONValue.fromUInt64(tsMs),
             ]
         }
     }
@@ -276,15 +303,15 @@ public enum WireEnvelope: Sendable, Equatable {
         let env: WireEnvelope
         switch kind {
         case "req":
-            guard let id = obj["id"]?.intValue, id >= 1,
+            guard let id = obj["id"]?.uint64Value, id >= 1,
                   let method = obj["method"]?.stringValue,
                   let params = obj["params"]?.objectValue
             else {
                 throw OwoCtlError.invalidFrame("malformed req envelope")
             }
-            env = .req(id: UInt64(id), method: method, params: params)
+            env = .req(id: id, method: method, params: params)
         case "res":
-            guard let id = obj["id"]?.intValue, id >= 1,
+            guard let id = obj["id"]?.uint64Value, id >= 1,
                   let ok = obj["ok"]?.boolValue
             else {
                 throw OwoCtlError.invalidFrame("malformed res envelope")
@@ -293,7 +320,7 @@ public enum WireEnvelope: Sendable, Equatable {
                 guard let result = obj["result"]?.objectValue else {
                     throw OwoCtlError.invalidFrame("res ok=true missing result object")
                 }
-                env = .resOk(id: UInt64(id), result: result)
+                env = .resOk(id: id, result: result)
             } else {
                 guard let errObj = obj["error"]?.objectValue,
                       let code = errObj["code"]?.stringValue,
@@ -302,7 +329,7 @@ public enum WireEnvelope: Sendable, Equatable {
                     throw OwoCtlError.invalidFrame("res ok=false missing valid error object")
                 }
                 env = .resErr(
-                    id: UInt64(id),
+                    id: id,
                     error: WireErrorObject(code: code, message: message, retryable: errObj["retryable"]?.boolValue)
                 )
             }
@@ -312,19 +339,31 @@ public enum WireEnvelope: Sendable, Equatable {
             else {
                 throw OwoCtlError.invalidFrame("malformed notify envelope")
             }
-            let seq = obj["seq"]?.intValue.flatMap { $0 >= 0 ? UInt64($0) : nil }
-            let tsMs = obj["ts_ms"]?.intValue.flatMap { $0 >= 0 ? UInt64($0) : nil }
+            var seq: UInt64? = nil
+            if let rawSeq = obj["seq"], rawSeq != .null {
+                guard let parsed = rawSeq.uint64Value else {
+                    throw OwoCtlError.invalidFrame("notify.seq must be an unsigned integer")
+                }
+                seq = parsed
+            }
+            var tsMs: UInt64? = nil
+            if let rawTs = obj["ts_ms"], rawTs != .null {
+                guard let parsed = rawTs.uint64Value else {
+                    throw OwoCtlError.invalidFrame("notify.ts_ms must be an unsigned integer")
+                }
+                tsMs = parsed
+            }
             env = .notify(method: method, seq: seq, tsMs: tsMs, params: params)
         case "ping":
-            guard let ts = obj["ts_ms"]?.intValue, ts >= 0 else {
-                throw OwoCtlError.invalidFrame("ping missing ts_ms")
+            guard let ts = obj["ts_ms"]?.uint64Value else {
+                throw OwoCtlError.invalidFrame("ping missing unsigned ts_ms")
             }
-            env = .ping(tsMs: UInt64(ts))
+            env = .ping(tsMs: ts)
         case "pong":
-            guard let ts = obj["ts_ms"]?.intValue, ts >= 0 else {
-                throw OwoCtlError.invalidFrame("pong missing ts_ms")
+            guard let ts = obj["ts_ms"]?.uint64Value else {
+                throw OwoCtlError.invalidFrame("pong missing unsigned ts_ms")
             }
-            env = .pong(tsMs: UInt64(ts))
+            env = .pong(tsMs: ts)
         default:
             throw OwoCtlError.invalidFrame("unknown envelope type '\(kind)'")
         }
@@ -335,7 +374,6 @@ public enum WireEnvelope: Sendable, Equatable {
 
 /// Sans-IO `u32 BE` length-prefixed UTF-8 JSON codec matching `owo-ctl/src/codec.rs`.
 public enum OwoCtlCodec {
-    /// Iterative O(n) JSON nesting depth check outside string literals.
     public static func checkJSONDepth(_ raw: Data, maxDepth: Int = OwoCtlConstants.maxJSONDepth) throws {
         var depth = 0
         var inString = false
@@ -374,15 +412,15 @@ public enum OwoCtlCodec {
         maxFrameBytes: Int = OwoCtlConstants.maxFrameBytes
     ) throws -> Int {
         let cap = min(maxFrameBytes, OwoCtlConstants.maxFrameBytes)
-        let maskedLen = Int(declaredWord & OwoCtlConstants.frameLenMask)
-        if maskedLen > cap {
-            throw OwoCtlError.frameTooLarge(length: Int(declaredWord), max: cap)
-        }
         if (declaredWord & OwoCtlConstants.cborReservedBit) != 0 {
             throw OwoCtlError.invalidFrame("reserved CBOR frame header bit 30 is set")
         }
         if (declaredWord & OwoCtlConstants.inbandFrameBit) != 0 {
             throw OwoCtlError.invalidFrame("unexpected inband binary frame (bit 31 = 1) on JSON control decoder")
+        }
+        let maskedLen = Int(declaredWord & OwoCtlConstants.frameLenMask)
+        if maskedLen > cap {
+            throw OwoCtlError.frameTooLarge(length: maskedLen, max: cap)
         }
         if maskedLen == 0 {
             throw OwoCtlError.invalidFrame("zero-length frame is forbidden")
@@ -471,8 +509,7 @@ public struct ClientIdentity: Sendable, Equatable, Codable {
 
     enum CodingKeys: String, CodingKey {
         case serviceId = "service_id"
-        case pid
-        case version
+        case pid, version
         case instanceId = "instance_id"
     }
 
@@ -499,10 +536,7 @@ public struct HelloParams: Sendable, Equatable, Codable {
         case protocolVersion = "protocol_version"
         case minProtocolVersion = "min_protocol_version"
         case maxFrameBytes = "max_frame_bytes"
-        case role
-        case client
-        case capabilities
-        case features
+        case role, client, capabilities, features
     }
 
     public init(
@@ -556,8 +590,7 @@ public struct CommandSpec: Sendable, Equatable, Codable {
     public let idempotent: Bool
 
     enum CodingKeys: String, CodingKey {
-        case name
-        case description
+        case name, description
         case inputSchema = "input_schema"
         case outputSchema = "output_schema"
         case riskTier = "risk_tier"
@@ -603,10 +636,7 @@ public struct SurfaceSpec: Sendable, Equatable, Codable {
     public let supportsInject: Bool
 
     enum CodingKeys: String, CodingKey {
-        case surface
-        case path
-        case title
-        case description
+        case surface, path, title, description
         case supportsCapture = "supports_capture"
         case supportsInject = "supports_inject"
     }
@@ -671,9 +701,7 @@ public struct AbilityManifest: Sendable, Equatable, Codable {
     public let macroLayers: [MacroLayerSpec]
 
     enum CodingKeys: String, CodingKey {
-        case commands
-        case events
-        case surfaces
+        case commands, events, surfaces
         case macroLayers = "macro_layers"
     }
 
@@ -689,13 +717,18 @@ public struct AbilityManifest: Sendable, Equatable, Codable {
         self.macroLayers = macroLayers
     }
 
-    public func validate() throws {
+    /// Validates manifest schema limits and ensures every command belongs to `serviceID` when supplied
+    /// (enforcing `owo-cli/src/mcp.rs` anti-spoofing rule `svc == service_id`).
+    public func validate(forServiceID serviceID: String? = nil) throws {
         guard commands.count <= 256 else {
             throw OwoCtlError.invalidParams("abilities.commands exceeds 256")
         }
         for cmd in commands {
             guard OwoCtlValidators.isValidCommandName(cmd.name) else {
                 throw OwoCtlError.invalidParams("invalid command name '\(cmd.name)'")
+            }
+            if let serviceID, !cmd.name.hasPrefix("\(serviceID).") {
+                throw OwoCtlError.invalidParams("command '\(cmd.name)' does not match service_id '\(serviceID)'")
             }
             guard !cmd.description.isEmpty, cmd.description.count <= 512 else {
                 throw OwoCtlError.invalidParams("invalid command description for '\(cmd.name)'")
@@ -735,11 +768,9 @@ public struct RegisterParams: Sendable, Equatable, Codable {
 
     enum CodingKeys: String, CodingKey {
         case serviceId = "service_id"
-        case version
-        case pid
+        case version, pid
         case hostId = "host_id"
-        case capabilities
-        case abilities
+        case capabilities, abilities
     }
 
     public init(
@@ -765,7 +796,8 @@ public struct RegisterParams: Sendable, Equatable, Codable {
         guard pid >= 1 else {
             throw OwoCtlError.invalidParams("register.pid must be >= 1")
         }
-        try abilities.validate()
+        try OwoCtlValidators.validateOptionalConcreteHostID(hostId)
+        try abilities.validate(forServiceID: serviceId)
     }
 }
 
@@ -817,10 +849,22 @@ public struct StatePublishParams: Sendable, Equatable, Codable {
         guard OwoCtlValidators.isValidStateKey(key) else {
             throw OwoCtlError.invalidParams("invalid state key '\(key)'")
         }
+        try OwoCtlValidators.validateOptionalConcreteHostID(hostId)
         let encoded = try JSONEncoder().encode(payload)
         if encoded.count > OwoCtlConstants.maxStatePayloadBytes {
             throw OwoCtlError.frameTooLarge(length: encoded.count, max: OwoCtlConstants.maxStatePayloadBytes)
         }
+    }
+}
+
+/// Propagation metadata carried across nested `service.call` invocations (`CHARTER.md` §3, §6).
+public struct CallContext: Sendable, Equatable {
+    public let callStack: [String]
+    public let deadlineUnixMs: UInt64?
+
+    public init(callStack: [String] = [], deadlineUnixMs: UInt64? = nil) {
+        self.callStack = callStack
+        self.deadlineUnixMs = deadlineUnixMs
     }
 }
 
@@ -830,13 +874,20 @@ public struct ServiceCallParams: Sendable, Equatable, Codable {
     public let arguments: [String: JSONValue]
     public let timeoutMs: UInt64?
     public let callStack: [String]?
+    public let deadlineUnixMs: UInt64?
+    public let idempotencyKey: String?
+    public let targetHost: String?
+    public let approvalToken: String?
 
     enum CodingKeys: String, CodingKey {
         case serviceId = "service_id"
-        case action
-        case arguments
+        case action, arguments
         case timeoutMs = "timeout_ms"
         case callStack = "call_stack"
+        case deadlineUnixMs = "deadline_unix_ms"
+        case idempotencyKey = "idempotency_key"
+        case targetHost = "target_host"
+        case approvalToken = "approval_token"
     }
 
     public init(
@@ -844,13 +895,34 @@ public struct ServiceCallParams: Sendable, Equatable, Codable {
         action: String,
         arguments: [String: JSONValue] = [:],
         timeoutMs: UInt64? = 2_000,
-        callStack: [String]? = nil
+        callStack: [String]? = nil,
+        deadlineUnixMs: UInt64? = nil,
+        idempotencyKey: String? = nil,
+        targetHost: String? = nil,
+        approvalToken: String? = nil
     ) {
         self.serviceId = serviceId
         self.action = action
         self.arguments = arguments
         self.timeoutMs = timeoutMs
         self.callStack = callStack
+        self.deadlineUnixMs = deadlineUnixMs
+        self.idempotencyKey = idempotencyKey
+        self.targetHost = targetHost
+        self.approvalToken = approvalToken
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        serviceId = try c.decode(String.self, forKey: .serviceId)
+        action = try c.decode(String.self, forKey: .action)
+        arguments = try c.decodeIfPresent([String: JSONValue].self, forKey: .arguments) ?? [:]
+        timeoutMs = try c.decodeIfPresent(UInt64.self, forKey: .timeoutMs)
+        callStack = try c.decodeIfPresent([String].self, forKey: .callStack)
+        deadlineUnixMs = try c.decodeIfPresent(UInt64.self, forKey: .deadlineUnixMs)
+        idempotencyKey = try c.decodeIfPresent(String.self, forKey: .idempotencyKey)
+        targetHost = try c.decodeIfPresent(String.self, forKey: .targetHost)
+        approvalToken = try c.decodeIfPresent(String.self, forKey: .approvalToken)
     }
 }
 
@@ -893,9 +965,7 @@ public struct CaptureRequest: Sendable, Equatable, Codable {
     enum CodingKeys: String, CodingKey {
         case surface
         case outPath = "out_path"
-        case width
-        case height
-        case scale
+        case width, height, scale
         case includeLayoutRects = "include_layout_rects"
         case includeLayoutAlias = "include_layout"
         case hostId = "host_id"
@@ -945,22 +1015,40 @@ public struct CaptureRequest: Sendable, Equatable, Codable {
         try c.encodeIfPresent(hostId, forKey: .hostId)
     }
 
-    public func validate() throws {
-        if let surface, !OwoCtlValidators.isValidSurfaceID(surface) {
-            throw OwoCtlError.invalidParams("invalid surface id '\(surface)'")
+    public func validate(expectedSurface: String? = "speak") throws {
+        if let surface {
+            guard OwoCtlValidators.isValidSurfaceID(surface) else {
+                throw OwoCtlError.invalidParams("invalid surface id '\(surface)'")
+            }
+            if let expectedSurface, surface != expectedSurface {
+                throw OwoCtlError.invalidParams("surface '\(surface)' does not match '\(expectedSurface)'")
+            }
         }
         if let outPath {
             try OwoCtlValidators.validateSafePath(outPath)
         }
-        if let width, !(1...16_384).contains(width) {
-            throw OwoCtlError.invalidParams("capture width \(width) outside 1..=16384")
+        let resolvedW = width ?? 320
+        let resolvedH = height ?? 64
+        let resolvedScale = scale ?? 2.0
+        guard (1...UInt32(OwoCtlConstants.maxCapturePixelDimension)).contains(resolvedW) else {
+            throw OwoCtlError.invalidParams("capture width \(resolvedW) outside 1..=\(OwoCtlConstants.maxCapturePixelDimension)")
         }
-        if let height, !(1...16_384).contains(height) {
-            throw OwoCtlError.invalidParams("capture height \(height) outside 1..=16384")
+        guard (1...UInt32(OwoCtlConstants.maxCapturePixelDimension)).contains(resolvedH) else {
+            throw OwoCtlError.invalidParams("capture height \(resolvedH) outside 1..=\(OwoCtlConstants.maxCapturePixelDimension)")
         }
-        if let scale, !scale.isFinite || scale <= 0.0 || scale > 8.0 {
-            throw OwoCtlError.invalidParams("capture scale \(scale) outside (0.0, 8.0]")
+        guard resolvedScale.isFinite, resolvedScale > 0.0, resolvedScale <= 8.0 else {
+            throw OwoCtlError.invalidParams("capture scale \(resolvedScale) outside (0.0, 8.0]")
         }
+        let pixelW = Int((Double(resolvedW) * resolvedScale).rounded())
+        let pixelH = Int((Double(resolvedH) * resolvedScale).rounded())
+        guard pixelW >= 1, pixelH >= 1,
+              pixelW <= OwoCtlConstants.maxCapturePixelDimension,
+              pixelH <= OwoCtlConstants.maxCapturePixelDimension,
+              pixelW * pixelH <= OwoCtlConstants.maxCaptureTotalPixels
+        else {
+            throw OwoCtlError.invalidParams("capture pixel dimensions \(pixelW)x\(pixelH) exceed hard memory cap")
+        }
+        try OwoCtlValidators.validateOptionalConcreteHostID(hostId)
     }
 }
 
@@ -977,11 +1065,7 @@ public struct CaptureResult: Sendable, Equatable, Codable {
 
     enum CodingKeys: String, CodingKey {
         case pngPath = "png_path"
-        case width
-        case height
-        case scale
-        case sha256
-        case skin
+        case width, height, scale, sha256, skin
         case displayMode = "display_mode"
         case renderMs = "render_ms"
         case layoutRects = "layout_rects"
@@ -1010,7 +1094,7 @@ public struct CaptureResult: Sendable, Equatable, Codable {
     }
 }
 
-/// In-process UI/audio/clock input event matching `owo-ctl/src/model.rs` `InjectEvent`.
+/// Complete 15-variant in-process UI/audio/clock input event matching `owo-ctl/src/model.rs`.
 public enum InjectEvent: Sendable, Equatable, Codable {
     case keyDown(key: String, modifiers: [String])
     case keyUp(key: String, modifiers: [String])
@@ -1018,6 +1102,12 @@ public enum InjectEvent: Sendable, Equatable, Codable {
     case keyHold(key: String, modifiers: [String], durationMs: UInt64)
     case text(String)
     case pointerClick(x: Double, y: Double, button: String?, count: UInt8, targetId: String?)
+    case pointerDown(x: Double, y: Double, button: String?, targetId: String?)
+    case pointerMove(x: Double, y: Double)
+    case pointerUp(x: Double, y: Double, button: String?)
+    case pointerHold(x: Double, y: Double, durationMs: UInt64, button: String?, targetId: String?)
+    case scroll(x: Double, y: Double, dx: Double, dy: Double)
+    case dropFiles(x: Double, y: Double, paths: [String], targetId: String?)
     case audioFixture(path: String)
     case hardwareKey(keyId: String, pressed: Bool)
     case advanceMs(UInt64)
@@ -1025,7 +1115,7 @@ public enum InjectEvent: Sendable, Equatable, Codable {
     enum CodingKeys: String, CodingKey {
         case kind, key, modifiers, count
         case durationMs = "duration_ms"
-        case text, x, y, button
+        case text, x, y, dx, dy, button, paths
         case targetId = "target_id"
         case path
         case keyId = "key_id"
@@ -1066,6 +1156,46 @@ public enum InjectEvent: Sendable, Equatable, Codable {
                 y: try c.decode(Double.self, forKey: .y),
                 button: try c.decodeIfPresent(String.self, forKey: .button),
                 count: try c.decodeIfPresent(UInt8.self, forKey: .count) ?? 1,
+                targetId: try c.decodeIfPresent(String.self, forKey: .targetId)
+            )
+        case "pointer_down":
+            self = .pointerDown(
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y),
+                button: try c.decodeIfPresent(String.self, forKey: .button),
+                targetId: try c.decodeIfPresent(String.self, forKey: .targetId)
+            )
+        case "pointer_move":
+            self = .pointerMove(
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y)
+            )
+        case "pointer_up":
+            self = .pointerUp(
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y),
+                button: try c.decodeIfPresent(String.self, forKey: .button)
+            )
+        case "pointer_hold":
+            self = .pointerHold(
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y),
+                durationMs: try c.decode(UInt64.self, forKey: .durationMs),
+                button: try c.decodeIfPresent(String.self, forKey: .button),
+                targetId: try c.decodeIfPresent(String.self, forKey: .targetId)
+            )
+        case "scroll":
+            self = .scroll(
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y),
+                dx: try c.decode(Double.self, forKey: .dx),
+                dy: try c.decode(Double.self, forKey: .dy)
+            )
+        case "drop_files":
+            self = .dropFiles(
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y),
+                paths: try c.decode([String].self, forKey: .paths),
                 targetId: try c.decodeIfPresent(String.self, forKey: .targetId)
             )
         case "audio_fixture":
@@ -1113,6 +1243,40 @@ public enum InjectEvent: Sendable, Equatable, Codable {
             try c.encodeIfPresent(button, forKey: .button)
             try c.encode(count, forKey: .count)
             try c.encodeIfPresent(targetId, forKey: .targetId)
+        case .pointerDown(let x, let y, let button, let targetId):
+            try c.encode("pointer_down", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+            try c.encodeIfPresent(button, forKey: .button)
+            try c.encodeIfPresent(targetId, forKey: .targetId)
+        case .pointerMove(let x, let y):
+            try c.encode("pointer_move", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+        case .pointerUp(let x, let y, let button):
+            try c.encode("pointer_up", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+            try c.encodeIfPresent(button, forKey: .button)
+        case .pointerHold(let x, let y, let durationMs, let button, let targetId):
+            try c.encode("pointer_hold", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+            try c.encode(durationMs, forKey: .durationMs)
+            try c.encodeIfPresent(button, forKey: .button)
+            try c.encodeIfPresent(targetId, forKey: .targetId)
+        case .scroll(let x, let y, let dx, let dy):
+            try c.encode("scroll", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+            try c.encode(dx, forKey: .dx)
+            try c.encode(dy, forKey: .dy)
+        case .dropFiles(let x, let y, let paths, let targetId):
+            try c.encode("drop_files", forKey: .kind)
+            try c.encode(x, forKey: .x)
+            try c.encode(y, forKey: .y)
+            try c.encode(paths, forKey: .paths)
+            try c.encodeIfPresent(targetId, forKey: .targetId)
         case .audioFixture(let path):
             try c.encode("audio_fixture", forKey: .kind)
             try c.encode(path, forKey: .path)
@@ -1128,25 +1292,56 @@ public enum InjectEvent: Sendable, Equatable, Codable {
 
     public func validate() throws {
         switch self {
-        case .keyDown(let key, _), .keyUp(let key, _):
-            guard !key.isEmpty, key.utf8.count <= 64 else {
-                throw OwoCtlError.invalidParams("invalid key '\(key)'")
+        case .keyDown(let key, let modifiers), .keyUp(let key, let modifiers):
+            try validateKeyInput(key: key, modifiers: modifiers)
+        case .keyTap(let key, let modifiers, let count):
+            guard (1...16).contains(count) else {
+                throw OwoCtlError.invalidParams("key_tap count must be 1..=16")
             }
-        case .keyTap(let key, _, let count):
-            guard !key.isEmpty, key.utf8.count <= 64, (1...16).contains(count) else {
-                throw OwoCtlError.invalidParams("invalid key_tap")
+            try validateKeyInput(key: key, modifiers: modifiers)
+        case .keyHold(let key, let modifiers, let durationMs):
+            guard (1...60_000).contains(durationMs) else {
+                throw OwoCtlError.invalidParams("key_hold duration_ms must be 1..=60000")
             }
-        case .keyHold(let key, _, let durationMs):
-            guard !key.isEmpty, key.utf8.count <= 64, (1...60_000).contains(durationMs) else {
-                throw OwoCtlError.invalidParams("invalid key_hold")
-            }
+            try validateKeyInput(key: key, modifiers: modifiers)
         case .text(let value):
             guard !value.isEmpty, value.utf8.count <= 4_096, !value.utf8.contains(0) else {
                 throw OwoCtlError.invalidParams("invalid inject text")
             }
-        case .pointerClick(let x, let y, _, let count, _):
-            guard x.isFinite, y.isFinite, (1...16).contains(count) else {
-                throw OwoCtlError.invalidParams("invalid pointer_click")
+        case .pointerClick(let x, let y, let button, let count, let targetId):
+            try validatePoint(x: x, y: y)
+            try validateButton(button)
+            try validateTargetID(targetId)
+            guard (1...16).contains(count) else {
+                throw OwoCtlError.invalidParams("pointer_click count must be 1..=16")
+            }
+        case .pointerDown(let x, let y, let button, let targetId):
+            try validatePoint(x: x, y: y)
+            try validateButton(button)
+            try validateTargetID(targetId)
+        case .pointerMove(let x, let y):
+            try validatePoint(x: x, y: y)
+        case .pointerUp(let x, let y, let button):
+            try validatePoint(x: x, y: y)
+            try validateButton(button)
+        case .pointerHold(let x, let y, let durationMs, let button, let targetId):
+            try validatePoint(x: x, y: y)
+            try validateButton(button)
+            try validateTargetID(targetId)
+            guard (1...60_000).contains(durationMs) else {
+                throw OwoCtlError.invalidParams("pointer_hold duration_ms must be 1..=60000")
+            }
+        case .scroll(let x, let y, let dx, let dy):
+            try validatePoint(x: x, y: y)
+            try validatePoint(x: dx, y: dy)
+        case .dropFiles(let x, let y, let paths, let targetId):
+            try validatePoint(x: x, y: y)
+            try validateTargetID(targetId)
+            guard (1...64).contains(paths.count) else {
+                throw OwoCtlError.invalidParams("drop_files paths count must be 1..=64")
+            }
+            for p in paths {
+                try OwoCtlValidators.validateSafePath(p)
             }
         case .audioFixture(let path):
             try OwoCtlValidators.validateSafePath(path)
@@ -1160,6 +1355,35 @@ public enum InjectEvent: Sendable, Equatable, Codable {
             }
         }
     }
+
+    private func validateKeyInput(key: String, modifiers: [String]) throws {
+        try OwoCtlValidators.validatePrintableField(key, field: "key", maxLen: 64)
+        guard modifiers.count <= 8 else {
+            throw OwoCtlError.invalidParams("key modifiers exceeds maxItems 8")
+        }
+        for m in modifiers {
+            try OwoCtlValidators.validatePrintableField(m, field: "key modifier", maxLen: 32)
+        }
+    }
+
+    private func validatePoint(x: Double, y: Double) throws {
+        guard x.isFinite, y.isFinite else {
+            throw OwoCtlError.invalidParams("pointer coordinates must be finite")
+        }
+    }
+
+    private func validateButton(_ button: String?) throws {
+        guard let button else { return }
+        guard button == "left" || button == "right" || button == "middle" else {
+            throw OwoCtlError.invalidParams("invalid pointer button '\(button)'")
+        }
+    }
+
+    private func validateTargetID(_ targetId: String?) throws {
+        if let targetId {
+            try OwoCtlValidators.validatePrintableField(targetId, field: "target_id", maxLen: 128)
+        }
+    }
 }
 
 public struct InjectBatchParams: Sendable, Equatable, Codable {
@@ -1171,9 +1395,14 @@ public struct InjectBatchParams: Sendable, Equatable, Codable {
         self.events = events
     }
 
-    public func validate() throws {
-        if let surface, !OwoCtlValidators.isValidSurfaceID(surface) {
-            throw OwoCtlError.invalidParams("invalid surface id '\(surface)'")
+    public func validate(expectedSurface: String? = "speak") throws {
+        if let surface {
+            guard OwoCtlValidators.isValidSurfaceID(surface) else {
+                throw OwoCtlError.invalidParams("invalid surface id '\(surface)'")
+            }
+            if let expectedSurface, surface != expectedSurface {
+                throw OwoCtlError.invalidParams("surface '\(surface)' does not match '\(expectedSurface)'")
+            }
         }
         guard (1...256).contains(events.count) else {
             throw OwoCtlError.invalidParams("inject events count must be 1..=256")
@@ -1190,7 +1419,10 @@ public struct AudioSetMuteCommand: Sendable, Equatable, Codable {
     public let muted: Bool
     public let reason: String?
 
-    public init(muted: Bool, reason: String?) {
+    public init(muted: Bool, reason: String?) throws {
+        if let reason {
+            try OwoCtlValidators.validatePrintableField(reason, field: "audio.reason", maxLen: 128)
+        }
         self.op = "set_mute"
         self.muted = muted
         self.reason = reason

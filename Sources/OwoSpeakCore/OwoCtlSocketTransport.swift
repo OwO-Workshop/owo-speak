@@ -26,7 +26,6 @@ public enum PeerVerifier {
     public static let pidIndex = 5
     public static let pidVersionIndex = 7
 
-    // Darwin `sys/un.h` constants.
     private static let solLocal: Int32 = 0
     private static let localPeerPID: Int32 = 0x002
     private static let localPeerToken: Int32 = 0x006
@@ -66,8 +65,6 @@ public enum PeerVerifier {
         }
     }
 
-    /// Strict peer verification for `AF_UNIX` streams.
-    /// Client callers may pass `allowLaunchdActivation: true` on a pre-verified `0600` user socket.
     public static func verifyPeer(fd: Int32, allowLaunchdActivation: Bool) throws -> VerifiedPeer {
         var peerUID: uid_t = 0
         var peerGID: gid_t = 0
@@ -104,10 +101,8 @@ public enum PeerVerifier {
             )
         } else if allowLaunchdActivation, peerUID == 0 {
             if peerPID == 1 {
-                // Cold launchd socket activation (SIP-protected PID 1 holding pre-verified 0600 socket).
                 try validateAuditToken(token, expectedEuid: 0, expectedEgid: peerGID, expectedPid: 1)
             } else {
-                // Warm launchd handoff to user-UID owod.
                 try validateAuditToken(token, expectedEuid: expectedUID, expectedEgid: nil, expectedPid: peerPID)
             }
         } else {
@@ -201,9 +196,29 @@ public enum SocketPathResolver {
         return String(bytes: bytes, encoding: .utf8)
     }
 
+    /// Refuses user/project symlinks on `path` and all existing ancestors (permitting standard macOS `/tmp` and `/var` root links).
+    public static func refuseSymlinksOnAncestors(_ path: String) throws {
+        var current = path
+        var visited = Set<String>()
+        while !current.isEmpty && current != "/" && !visited.contains(current) {
+            visited.insert(current)
+            var st = Darwin.stat()
+            if Darwin.lstat(current, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+                if current != "/tmp" && current != "/var" {
+                    throw OwoCtlError.symlinkRefused(current)
+                }
+            }
+            let parent = (current as NSString).deletingLastPathComponent
+            if parent == current { break }
+            current = parent
+        }
+    }
+
     /// Ensures `dirPath` exists as a user-owned, non-symlink `0700` directory.
     public static func ensureSecureDirectory(_ dirPath: String) throws {
         try OwoCtlValidators.validateSafePath(dirPath)
+        try refuseSymlinksOnAncestors(dirPath)
+
         var st = Darwin.stat()
         if Darwin.lstat(dirPath, &st) != 0 {
             if errno != ENOENT {
@@ -237,7 +252,7 @@ public enum SocketPathResolver {
                 reason: "directory is not owned by current effective user"
             )
         }
-        if (mode & 0o077) != 0 {
+        if (mode & 0o7077) != 0 {
             guard Darwin.fchmod(fd, 0o700) == 0 else {
                 throw OwoCtlError.ioError(context: "fchmod 0700 \(dirPath)", code: errno)
             }
@@ -247,6 +262,7 @@ public enum SocketPathResolver {
     /// Verifies parent directory (`0700`, non-symlink, user-owned) and socket file (`0600`, `S_IFSOCK`, non-symlink).
     public static func verifySocketFile(_ socketPath: String) throws {
         try validateSocketPath(socketPath)
+        try refuseSymlinksOnAncestors(socketPath)
         let parent = (socketPath as NSString).deletingLastPathComponent
         if !parent.isEmpty {
             try verifySecureDirectory(parent)
@@ -272,16 +288,17 @@ public enum SocketPathResolver {
                 reason: "socket is not owned by current effective user"
             )
         }
-        guard (mode & 0o077) == 0 else {
+        guard mode == 0o600 else {
             throw OwoCtlError.insecurePermissions(
                 path: socketPath,
                 mode: mode,
-                reason: "socket exposes group or world bits (must be 0600)"
+                reason: "socket must have exact mode 0600"
             )
         }
     }
 
     public static func verifySecureDirectory(_ dirPath: String) throws {
+        try refuseSymlinksOnAncestors(dirPath)
         var st = Darwin.stat()
         guard Darwin.lstat(dirPath, &st) == 0 else {
             throw OwoCtlError.ioError(context: "lstat \(dirPath)", code: errno)
@@ -302,11 +319,11 @@ public enum SocketPathResolver {
                 reason: "directory is not owned by current effective user"
             )
         }
-        guard (mode & 0o077) == 0 else {
+        guard (mode & 0o7077) == 0 else {
             throw OwoCtlError.insecurePermissions(
                 path: dirPath,
                 mode: mode,
-                reason: "directory exposes group or world bits (must be 0700)"
+                reason: "directory exposes special, group, or world permission bits (must be 0700)"
             )
         }
     }
@@ -315,11 +332,17 @@ public enum SocketPathResolver {
 /// Injectable transport boundary for `owod.sock` RPCs.
 public protocol OwoCtlTransport: Sendable {
     func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue]
-    func sendNotification(method: String, params: [String: JSONValue]) throws
 }
 
 /// Low-level `AF_UNIX` framed I/O helpers shared by client and test server.
 public enum UnixSocketFraming {
+    public static func setCloExec(fd: Int32) throws {
+        let flags = Darwin.fcntl(fd, F_GETFD)
+        guard flags >= 0, Darwin.fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == 0 else {
+            throw OwoCtlError.ioError(context: "fcntl(FD_CLOEXEC)", code: errno)
+        }
+    }
+
     public static func setNoSigPipe(fd: Int32) throws {
         var on: Int32 = 1
         let rc = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
@@ -328,11 +351,16 @@ public enum UnixSocketFraming {
         }
     }
 
-    public static func setTimeouts(fd: Int32, timeoutMs: Int) throws {
-        var tv = timeval(tv_sec: timeoutMs / 1000, tv_usec: Int32((timeoutMs % 1000) * 1000))
+    /// Sets socket read/write timeouts (`0` disables timeout for long-lived daemon read loops).
+    public static func setTimeouts(fd: Int32, readTimeoutMs: Int, writeTimeoutMs: Int) throws {
+        guard readTimeoutMs >= 0, writeTimeoutMs >= 0 else {
+            throw OwoCtlError.invalidParams("socket timeout must be >= 0")
+        }
+        var rtv = timeval(tv_sec: readTimeoutMs / 1000, tv_usec: Int32((readTimeoutMs % 1000) * 1000))
+        var wtv = timeval(tv_sec: writeTimeoutMs / 1000, tv_usec: Int32((writeTimeoutMs % 1000) * 1000))
         let len = socklen_t(MemoryLayout<timeval>.size)
-        guard Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, len) == 0,
-              Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, len) == 0
+        guard Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, len) == 0,
+              Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wtv, len) == 0
         else {
             throw OwoCtlError.ioError(context: "setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)", code: errno)
         }
@@ -357,6 +385,10 @@ public enum UnixSocketFraming {
     }
 
     public static func readExact(fd: Int32, count: Int) throws -> Data {
+        guard count >= 0 else {
+            throw OwoCtlError.invalidFrame("negative read length \(count)")
+        }
+        if count == 0 { return Data() }
         var data = Data(count: count)
         try data.withUnsafeMutableBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
@@ -376,8 +408,12 @@ public enum UnixSocketFraming {
         return data
     }
 
-    public static func writeEnvelope(fd: Int32, envelope: WireEnvelope) throws {
-        let frame = try OwoCtlCodec.encodeFrame(envelope)
+    public static func writeEnvelope(
+        fd: Int32,
+        envelope: WireEnvelope,
+        maxFrameBytes: Int = OwoCtlConstants.maxFrameBytes
+    ) throws {
+        let frame = try OwoCtlCodec.encodeFrame(envelope, maxFrameBytes: maxFrameBytes)
         try writeAll(fd: fd, data: frame)
     }
 
@@ -414,22 +450,32 @@ public enum UnixSocketFraming {
 }
 
 /// Real `0600` `AF_UNIX` client connected to `owod.sock` with mandatory `LOCAL_PEERTOKEN` verification.
+///
+/// Uses odd client request IDs (`1, 3, 5...`) per `owo-ctl/src/server.rs`, honors negotiated `max_frame_bytes`,
+/// and buffers interleaved `notify`/`req` frames (answering `ping` with `pong`) while awaiting replies.
 public final class UnixSocketOwoCtlTransport: OwoCtlTransport, @unchecked Sendable {
-    private let lock = NSLock()
+    private let stateLock = NSLock()
+    private let ioLock = NSLock()
     private var fd: Int32
     private var nextRequestID: UInt64 = 1
+    private var negotiatedMaxFrameBytes: Int = OwoCtlConstants.maxFrameBytes
+    private var pendingInbound: [WireEnvelope] = []
     public let peer: VerifiedPeer
     public let socketPath: String
 
     public init(socketPath: String, timeoutMs: Int = 2_000) throws {
+        guard timeoutMs >= 0 else {
+            throw OwoCtlError.invalidParams("timeoutMs must be >= 0")
+        }
         try SocketPathResolver.verifySocketFile(socketPath)
         let rawFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard rawFD >= 0 else {
             throw OwoCtlError.ioError(context: "socket(AF_UNIX)", code: errno)
         }
         do {
+            try UnixSocketFraming.setCloExec(fd: rawFD)
             try UnixSocketFraming.setNoSigPipe(fd: rawFD)
-            try UnixSocketFraming.setTimeouts(fd: rawFD, timeoutMs: timeoutMs)
+            try UnixSocketFraming.setTimeouts(fd: rawFD, readTimeoutMs: timeoutMs, writeTimeoutMs: max(timeoutMs, 2_000))
             var (addr, addrLen) = try UnixSocketFraming.makeUnixSockAddr(socketPath)
             let connectRc = withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
@@ -453,56 +499,75 @@ public final class UnixSocketOwoCtlTransport: OwoCtlTransport, @unchecked Sendab
     }
 
     public func close() {
-        lock.lock()
-        defer { lock.unlock() }
-        if fd >= 0 {
-            _ = Darwin.close(fd)
+        let toClose: Int32 = stateLock.withLock {
+            let cur = fd
             fd = -1
+            return cur
         }
+        if toClose >= 0 {
+            _ = Darwin.shutdown(toClose, SHUT_RDWR)
+            _ = Darwin.close(toClose)
+        }
+    }
+
+    public func setReadTimeoutMs(_ timeoutMs: Int) throws {
+        let curFD = stateLock.withLock { fd }
+        guard curFD >= 0 else {
+            throw OwoCtlError.ioError(context: "setReadTimeoutMs on closed socket", code: EBADF)
+        }
+        try UnixSocketFraming.setTimeouts(fd: curFD, readTimeoutMs: timeoutMs, writeTimeoutMs: 2_000)
     }
 
     public func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
-        lock.lock()
-        defer { lock.unlock() }
-        guard fd >= 0 else {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        let (curFD, reqID, maxBytes) = stateLock.withLock { () -> (Int32, UInt64, Int) in
+            let id = nextRequestID
+            // Odd client request IDs (`1, 3, 5...`) match `owo-ctl/src/server.rs` and avoid even hub IDs.
+            nextRequestID = id &+ 2
+            return (fd, id, negotiatedMaxFrameBytes)
+        }
+        guard curFD >= 0 else {
             throw OwoCtlError.ioError(context: "sendRequest on closed socket", code: EBADF)
         }
-        let reqID = nextRequestID
-        nextRequestID += 1
-        try UnixSocketFraming.writeEnvelope(fd: fd, envelope: .req(id: reqID, method: method, params: params))
-        let reply = try UnixSocketFraming.readEnvelope(fd: fd)
-        switch reply {
-        case .resOk(let id, let result):
-            guard id == reqID else {
+        try UnixSocketFraming.writeEnvelope(
+            fd: curFD,
+            envelope: .req(id: reqID, method: method, params: params),
+            maxFrameBytes: maxBytes
+        )
+
+        // Demux interleaved frames while waiting for our correlated response ID.
+        var skipped = 0
+        while skipped < 64 {
+            let reply = try UnixSocketFraming.readEnvelope(fd: curFD, maxFrameBytes: maxBytes)
+            switch reply {
+            case .resOk(let id, let result) where id == reqID:
+                return result
+            case .resErr(let id, let error) where id == reqID:
+                throw OwoCtlError.remoteError(code: error.code, message: error.message)
+            case .ping(let tsMs):
+                try UnixSocketFraming.writeEnvelope(fd: curFD, envelope: .pong(tsMs: tsMs), maxFrameBytes: maxBytes)
+                skipped += 1
+            case .notify, .req, .pong:
+                stateLock.withLock { pendingInbound.append(reply) }
+                skipped += 1
+            case .resOk(let id, _), .resErr(let id, _):
                 throw OwoCtlError.invalidFrame("mismatched response id \(id), expected \(reqID)")
             }
-            return result
-        case .resErr(let id, let error):
-            guard id == reqID else {
-                throw OwoCtlError.invalidFrame("mismatched error response id \(id), expected \(reqID)")
-            }
-            throw OwoCtlError.remoteError(code: error.code, message: error.message)
-        default:
-            throw OwoCtlError.invalidFrame("unexpected envelope while awaiting response to '\(method)'")
         }
-    }
-
-    public func sendNotification(method: String, params: [String: JSONValue]) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard fd >= 0 else {
-            throw OwoCtlError.ioError(context: "sendNotification on closed socket", code: EBADF)
-        }
-        try UnixSocketFraming.writeEnvelope(
-            fd: fd,
-            envelope: .notify(method: method, seq: nil, tsMs: nil, params: params)
-        )
+        throw OwoCtlError.invalidFrame("exceeded interleaved frame limit while awaiting response to '\(method)'")
     }
 
     public func handshakeHello(_ params: HelloParams = HelloParams()) throws -> HelloResult {
         let obj = try JSONValue.fromEncodable(params)
         let result = try sendRequest(method: "hello", params: obj)
-        return try JSONValue.object(result).decode(HelloResult.self)
+        let hello = try JSONValue.object(result).decode(HelloResult.self)
+        let negotiated = min(Int(hello.maxFrameBytes), OwoCtlConstants.maxFrameBytes)
+        guard negotiated >= 4_096 else {
+            throw OwoCtlError.invalidParams("negotiated max_frame_bytes \(negotiated) below 4096")
+        }
+        stateLock.withLock { negotiatedMaxFrameBytes = negotiated }
+        return hello
     }
 
     public func registerService(_ params: RegisterParams) throws -> RegisterResult {
@@ -518,32 +583,31 @@ public final class UnixSocketOwoCtlTransport: OwoCtlTransport, @unchecked Sendab
         _ = try sendRequest(method: "state.publish", params: obj)
     }
 
-    public func callService(_ params: ServiceCallParams) throws -> [String: JSONValue] {
-        let obj = try JSONValue.fromEncodable(params)
-        return try sendRequest(method: "service.call", params: obj)
-    }
-
     public func readEnvelope() throws -> WireEnvelope {
-        lock.lock()
-        defer { lock.unlock() }
-        guard fd >= 0 else {
+        if let queued = stateLock.withLock({ pendingInbound.isEmpty ? nil : pendingInbound.removeFirst() }) {
+            return queued
+        }
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        let (curFD, maxBytes) = stateLock.withLock { (fd, negotiatedMaxFrameBytes) }
+        guard curFD >= 0 else {
             throw OwoCtlError.ioError(context: "readEnvelope on closed socket", code: EBADF)
         }
-        return try UnixSocketFraming.readEnvelope(fd: fd)
+        return try UnixSocketFraming.readEnvelope(fd: curFD, maxFrameBytes: maxBytes)
     }
 
     public func writeEnvelope(_ envelope: WireEnvelope) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard fd >= 0 else {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        let (curFD, maxBytes) = stateLock.withLock { (fd, negotiatedMaxFrameBytes) }
+        guard curFD >= 0 else {
             throw OwoCtlError.ioError(context: "writeEnvelope on closed socket", code: EBADF)
         }
-        try UnixSocketFraming.writeEnvelope(fd: fd, envelope: envelope)
+        try UnixSocketFraming.writeEnvelope(fd: curFD, envelope: envelope, maxFrameBytes: maxBytes)
     }
 }
 
 /// Hardened `0700`/`0600` `AF_UNIX` server listener verifying `LOCAL_PEERTOKEN` on every accepted peer.
-/// Used by integration tests and local `owod` peer round-trip verification.
 public final class UnixSocketOwoCtlServer: @unchecked Sendable {
     private let lock = NSLock()
     private var listenerFD: Int32
@@ -557,8 +621,12 @@ public final class UnixSocketOwoCtlServer: @unchecked Sendable {
         }
         var existing = Darwin.stat()
         if Darwin.lstat(socketPath, &existing) == 0 {
-            if (existing.st_mode & S_IFMT) == S_IFLNK {
+            let kind = existing.st_mode & S_IFMT
+            if kind == S_IFLNK {
                 throw OwoCtlError.symlinkRefused(socketPath)
+            }
+            guard kind == S_IFSOCK else {
+                throw OwoCtlError.invalidPath(path: socketPath, reason: "refusing to unlink non-socket file")
             }
             _ = Darwin.unlink(socketPath)
         }
@@ -567,18 +635,19 @@ public final class UnixSocketOwoCtlServer: @unchecked Sendable {
         guard rawFD >= 0 else {
             throw OwoCtlError.ioError(context: "socket(AF_UNIX)", code: errno)
         }
+        var boundSocket = false
         do {
+            try UnixSocketFraming.setCloExec(fd: rawFD)
             var (addr, addrLen) = try UnixSocketFraming.makeUnixSockAddr(socketPath)
-            let prevMask = Darwin.umask(0o077)
             let bindRc = withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                     Darwin.bind(rawFD, sockPtr, addrLen)
                 }
             }
-            _ = Darwin.umask(prevMask)
             guard bindRc == 0 else {
                 throw OwoCtlError.ioError(context: "bind \(socketPath)", code: errno)
             }
+            boundSocket = true
             guard Darwin.chmod(socketPath, 0o600) == 0 else {
                 throw OwoCtlError.ioError(context: "chmod 0600 \(socketPath)", code: errno)
             }
@@ -590,6 +659,7 @@ public final class UnixSocketOwoCtlServer: @unchecked Sendable {
             self.socketPath = socketPath
         } catch {
             _ = Darwin.close(rawFD)
+            if boundSocket { _ = Darwin.unlink(socketPath) }
             throw error
         }
     }
@@ -608,8 +678,9 @@ public final class UnixSocketOwoCtlServer: @unchecked Sendable {
             throw OwoCtlError.ioError(context: "accept \(socketPath)", code: errno)
         }
         do {
+            try UnixSocketFraming.setCloExec(fd: clientFD)
             try UnixSocketFraming.setNoSigPipe(fd: clientFD)
-            try UnixSocketFraming.setTimeouts(fd: clientFD, timeoutMs: timeoutMs)
+            try UnixSocketFraming.setTimeouts(fd: clientFD, readTimeoutMs: timeoutMs, writeTimeoutMs: timeoutMs)
             // Server-side peer verification NEVER permits UID 0 / launchd bypass.
             let peer = try PeerVerifier.verifyPeer(fd: clientFD, allowLaunchdActivation: false)
             return (clientFD, peer)

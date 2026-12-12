@@ -5,6 +5,7 @@ public enum JSONValue: Sendable, Equatable, Hashable, Codable {
     case null
     case bool(Bool)
     case int(Int64)
+    case uint(UInt64)
     case double(Double)
     case string(String)
     case array([JSONValue])
@@ -18,6 +19,8 @@ public enum JSONValue: Sendable, Equatable, Hashable, Codable {
             self = .bool(boolVal)
         } else if let intVal = try? container.decode(Int64.self) {
             self = .int(intVal)
+        } else if let uintVal = try? container.decode(UInt64.self) {
+            self = .uint(uintVal)
         } else if let doubleVal = try? container.decode(Double.self) {
             self = .double(doubleVal)
         } else if let stringVal = try? container.decode(String.self) {
@@ -43,6 +46,8 @@ public enum JSONValue: Sendable, Equatable, Hashable, Codable {
             try container.encode(v)
         case .int(let v):
             try container.encode(v)
+        case .uint(let v):
+            try container.encode(v)
         case .double(let v):
             try container.encode(v)
         case .string(let v):
@@ -52,6 +57,13 @@ public enum JSONValue: Sendable, Equatable, Hashable, Codable {
         case .object(let v):
             try container.encode(v)
         }
+    }
+
+    public static func fromUInt64(_ value: UInt64) -> JSONValue {
+        if let signed = Int64(exactly: value) {
+            return .int(signed)
+        }
+        return .uint(value)
     }
 
     public var stringValue: String? {
@@ -65,25 +77,23 @@ public enum JSONValue: Sendable, Equatable, Hashable, Codable {
     }
 
     public var intValue: Int64? {
-        if case .int(let i) = self { return i }
-        return nil
+        switch self {
+        case .int(let i): return i
+        case .uint(let u): return Int64(exactly: u)
+        default: return nil
+        }
     }
 
-    public var doubleValue: Double? {
+    public var uint64Value: UInt64? {
         switch self {
-        case .double(let d): return d
-        case .int(let i): return Double(i)
+        case .uint(let u): return u
+        case .int(let i): return UInt64(exactly: i)
         default: return nil
         }
     }
 
     public var objectValue: [String: JSONValue]? {
         if case .object(let o) = self { return o }
-        return nil
-    }
-
-    public var arrayValue: [JSONValue]? {
-        if case .array(let a) = self { return a }
         return nil
     }
 

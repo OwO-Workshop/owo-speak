@@ -53,7 +53,16 @@ public struct ActiveOverlayLease: Sendable, Equatable {
         self.audioPolicy = audioPolicy
         self.acquiredAtMs = acquiredAtMs
         self.ttlMs = ttlMs
-        self.expiresAtMs = acquiredAtMs &+ ttlMs
+        let (sum, overflow) = acquiredAtMs.addingReportingOverflow(ttlMs)
+        self.expiresAtMs = overflow ? UInt64.max : sum
+    }
+
+    public func isValidContract() -> Bool {
+        !leaseId.isEmpty
+            && tier == 3
+            && layer == "overlay"
+            && audioPolicy == "Mute"
+            && (1...OwoCtlConstants.maxOverlayTTLMs).contains(ttlMs)
     }
 }
 
@@ -84,19 +93,21 @@ public protocol HardwareOverlayBroker: Sendable {
         config: OverlayLeaseConfig,
         title: String,
         activeTarget: String?,
-        nowMs: UInt64
+        nowMs: UInt64,
+        context: CallContext?
     ) throws -> ActiveOverlayLease
 
     func renewOverlayLease(
         leaseId: String,
         config: OverlayLeaseConfig,
-        nowMs: UInt64
+        nowMs: UInt64,
+        context: CallContext?
     ) throws -> ActiveOverlayLease
 
     func releaseOverlayLease(leaseId: String, owner: String) throws
 
-    func setMuxHardMute(muted: Bool, reason: String) throws
-    func setHardwareHardMute(muted: Bool, reason: String) throws
+    func setMuxHardMute(muted: Bool, reason: String, context: CallContext?) throws
+    func setHardwareHardMute(muted: Bool, reason: String, context: CallContext?) throws
     func publishAudioMuteState(muted: Bool, reason: String, leaseId: String?) throws
 }
 
@@ -112,45 +123,41 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
         config: OverlayLeaseConfig,
         title: String,
         activeTarget: String?,
-        nowMs: UInt64
+        nowMs: UInt64,
+        context: CallContext? = nil
     ) throws -> ActiveOverlayLease {
         var args: [String: JSONValue] = [
             "tier": .int(Int64(config.tier)),
             "layer": .string(config.layer),
             "owner": .string(config.owner),
-            "ttl_ms": .int(Int64(config.ttlMs)),
+            "ttl_ms": JSONValue.fromUInt64(config.ttlMs),
             "audio_policy": .string(config.audioPolicy),
             "title": .string(title),
         ]
         if let activeTarget {
             args["active_target"] = .string(activeTarget)
         }
-        let call = ServiceCallParams(serviceId: "hw", action: "surface_lease_acquire", arguments: args)
+        let call = ServiceCallParams(
+            serviceId: "hw",
+            action: "surface_lease_acquire",
+            arguments: args,
+            callStack: context?.callStack.isEmpty == false ? context?.callStack : nil,
+            deadlineUnixMs: context?.deadlineUnixMs
+        )
         let result: [String: JSONValue]
         do {
             result = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
         } catch {
             throw HardMuteError.leaseAcquisitionFailed(String(describing: error))
         }
-        let leaseId = result["lease_id"]?.stringValue ?? "lease-\(config.owner)-\(nowMs)"
-        let grantedTTL = result["ttl_ms"]?.intValue.map(UInt64.init) ?? config.ttlMs
-        guard (1...OwoCtlConstants.maxOverlayTTLMs).contains(grantedTTL) else {
-            throw HardMuteError.invalidTTL(grantedTTL)
-        }
-        return ActiveOverlayLease(
-            leaseId: leaseId,
-            tier: config.tier,
-            layer: config.layer,
-            audioPolicy: config.audioPolicy,
-            acquiredAtMs: nowMs,
-            ttlMs: grantedTTL
-        )
+        return try parseVerifiedLeaseReply(result, expectedLeaseId: nil, config: config, nowMs: nowMs)
     }
 
     public func renewOverlayLease(
         leaseId: String,
         config: OverlayLeaseConfig,
-        nowMs: UInt64
+        nowMs: UInt64,
+        context: CallContext? = nil
     ) throws -> ActiveOverlayLease {
         let call = ServiceCallParams(
             serviceId: "hw",
@@ -158,23 +165,74 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
             arguments: [
                 "lease_id": .string(leaseId),
                 "owner": .string(config.owner),
-                "ttl_ms": .int(Int64(config.ttlMs)),
+                "ttl_ms": JSONValue.fromUInt64(config.ttlMs),
                 "audio_policy": .string(config.audioPolicy),
-            ]
+            ],
+            callStack: context?.callStack.isEmpty == false ? context?.callStack : nil,
+            deadlineUnixMs: context?.deadlineUnixMs
         )
+        let result: [String: JSONValue]
         do {
-            _ = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
+            result = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
         } catch {
             throw HardMuteError.leaseAcquisitionFailed("renew failed: \(error)")
         }
-        return ActiveOverlayLease(
+        return try parseVerifiedLeaseReply(result, expectedLeaseId: leaseId, config: config, nowMs: nowMs)
+    }
+
+    private func parseVerifiedLeaseReply(
+        _ result: [String: JSONValue],
+        expectedLeaseId: String?,
+        config: OverlayLeaseConfig,
+        nowMs: UInt64
+    ) throws -> ActiveOverlayLease {
+        let leaseId: String
+        if let returned = result["lease_id"]?.stringValue, !returned.isEmpty {
+            if let expectedLeaseId, returned != expectedLeaseId {
+                throw HardMuteError.leaseAcquisitionFailed("mismatched renewed lease_id '\(returned)'")
+            }
+            leaseId = returned
+        } else if let expectedLeaseId {
+            leaseId = expectedLeaseId
+        } else {
+            throw HardMuteError.leaseAcquisitionFailed("broker reply missing non-empty lease_id")
+        }
+
+        // Fail closed on negative or out-of-range ttl_ms (never trap with unchecked UInt64(Int64)).
+        let grantedTTL: UInt64
+        if let rawTTL = result["ttl_ms"] {
+            guard let unsigned = rawTTL.uint64Value, (1...OwoCtlConstants.maxOverlayTTLMs).contains(unsigned) else {
+                throw HardMuteError.leaseAcquisitionFailed("broker returned invalid ttl_ms '\(rawTTL)'")
+            }
+            grantedTTL = unsigned
+        } else {
+            grantedTTL = config.ttlMs
+        }
+
+        let grantedTier: UInt8
+        if let rawTier = result["tier"] {
+            guard let t = rawTier.uint64Value, t == 3 else {
+                throw HardMuteError.leaseAcquisitionFailed("broker returned non-Tier-3 lease")
+            }
+            grantedTier = 3
+        } else {
+            grantedTier = config.tier
+        }
+
+        let grantedLayer = result["layer"]?.stringValue ?? config.layer
+        let grantedPolicy = result["audio_policy"]?.stringValue ?? config.audioPolicy
+        let lease = ActiveOverlayLease(
             leaseId: leaseId,
-            tier: config.tier,
-            layer: config.layer,
-            audioPolicy: config.audioPolicy,
+            tier: grantedTier,
+            layer: grantedLayer,
+            audioPolicy: grantedPolicy,
             acquiredAtMs: nowMs,
-            ttlMs: config.ttlMs
+            ttlMs: grantedTTL
         )
+        guard lease.isValidContract() else {
+            throw HardMuteError.leaseAcquisitionFailed("broker violated Tier 3 overlay / Mute / ttl<=60000 contract")
+        }
+        return lease
     }
 
     public func releaseOverlayLease(leaseId: String, owner: String) throws {
@@ -189,12 +247,14 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
         _ = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
     }
 
-    public func setMuxHardMute(muted: Bool, reason: String) throws {
-        let cmd = AudioSetMuteCommand(muted: muted, reason: reason)
+    public func setMuxHardMute(muted: Bool, reason: String, context: CallContext? = nil) throws {
+        let cmd = try AudioSetMuteCommand(muted: muted, reason: reason)
         let call = ServiceCallParams(
             serviceId: "mux",
             action: "audio_cmd",
-            arguments: try JSONValue.fromEncodable(cmd)
+            arguments: try JSONValue.fromEncodable(cmd),
+            callStack: context?.callStack.isEmpty == false ? context?.callStack : nil,
+            deadlineUnixMs: context?.deadlineUnixMs
         )
         do {
             _ = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
@@ -203,12 +263,14 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
         }
     }
 
-    public func setHardwareHardMute(muted: Bool, reason: String) throws {
-        let cmd = AudioSetMuteCommand(muted: muted, reason: reason)
+    public func setHardwareHardMute(muted: Bool, reason: String, context: CallContext? = nil) throws {
+        let cmd = try AudioSetMuteCommand(muted: muted, reason: reason)
         let call = ServiceCallParams(
             serviceId: "hw",
             action: "audio_cmd",
-            arguments: try JSONValue.fromEncodable(cmd)
+            arguments: try JSONValue.fromEncodable(cmd),
+            callStack: context?.callStack.isEmpty == false ? context?.callStack : nil,
+            deadlineUnixMs: context?.deadlineUnixMs
         )
         do {
             _ = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
@@ -238,13 +300,6 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
 }
 
 /// Fail-closed Tier 3 OLED overlay & cross-surface hard-mute coordinator.
-///
-/// Invariant:
-/// - `enterListening` acquires the Tier 3 `overlay` lease (`ttl_ms <= 60_000`, `audio_policy: Mute`)
-///   and enforces hard-mute on BOTH `OwO Mux` and `OwO Hardware` before returning.
-/// - If any step fails, any partially acquired lease or mute is cleanly rolled back and an error is thrown,
-///   making unmuted `Listening` unrepresentable.
-/// - `exitListening` and `deinit` guarantee idempotent release of the Tier 3 lease and hard-mute.
 public final class HardMuteCoordinator: @unchecked Sendable {
     public struct Snapshot: Sendable, Equatable {
         public let isMuted: Bool
@@ -280,27 +335,32 @@ public final class HardMuteCoordinator: @unchecked Sendable {
     }
 
     @discardableResult
-    public func enterListening(title: String = "OwO Speak Listening", activeTarget: String?) throws -> ActiveOverlayLease {
+    public func enterListening(
+        title: String = "OwO Speak Listening",
+        activeTarget: String?,
+        context: CallContext? = nil
+    ) throws -> ActiveOverlayLease {
         lock.lock()
         defer { lock.unlock() }
 
         let now = clock.nowMs()
-        if let existing = activeLease, muxMuted, hwMuted {
+        if let existing = activeLease, muxMuted, hwMuted, now < existing.expiresAtMs {
             return existing
         }
+        if activeLease != nil {
+            rollbackLocked(reason: "speak.listening.expired_reacquire")
+        }
 
-        // 1. Acquire Tier 3 OLED overlay lease with `audio_policy: Mute` and `ttl_ms <= 60_000`.
         let lease: ActiveOverlayLease
         do {
             lease = try broker.acquireOverlayLease(
                 config: config,
                 title: title,
                 activeTarget: activeTarget,
-                nowMs: now
+                nowMs: now,
+                context: context
             )
-            guard lease.tier == 3, lease.layer == "overlay", lease.audioPolicy == "Mute",
-                  (1...OwoCtlConstants.maxOverlayTTLMs).contains(lease.ttlMs)
-            else {
+            guard lease.isValidContract() else {
                 try? broker.releaseOverlayLease(leaseId: lease.leaseId, owner: config.owner)
                 throw HardMuteError.leaseAcquisitionFailed("broker violated Tier 3 overlay / Mute / ttl<=60000 contract")
             }
@@ -310,25 +370,22 @@ public final class HardMuteCoordinator: @unchecked Sendable {
             throw error
         }
 
-        // 2. Enforce fail-closed hard-mute on OwO Hardware audio sink.
         do {
-            try broker.setHardwareHardMute(muted: true, reason: "speak.listening")
+            try broker.setHardwareHardMute(muted: true, reason: "speak.listening", context: context)
             hwMuted = true
         } catch {
             rollbackLocked(reason: "speak.listening.hw_mute_rollback")
             throw error
         }
 
-        // 3. Enforce fail-closed hard-mute on OwO Mux audio sink.
         do {
-            try broker.setMuxHardMute(muted: true, reason: "speak.listening")
+            try broker.setMuxHardMute(muted: true, reason: "speak.listening", context: context)
             muxMuted = true
         } catch {
             rollbackLocked(reason: "speak.listening.mux_mute_rollback")
             throw error
         }
 
-        // 4. Publish immutable StateTable audio_mute projection (fail-closed if publish fails).
         do {
             try broker.publishAudioMuteState(muted: true, reason: "speak.listening", leaseId: lease.leaseId)
         } catch {
@@ -339,22 +396,35 @@ public final class HardMuteCoordinator: @unchecked Sendable {
         return lease
     }
 
-    /// Renews the active Tier 3 overlay lease if within `renewAheadMs` of expiration.
+    /// Renews the active Tier 3 overlay lease if within `renewAheadMs` of expiration (overflow-safe).
+    /// Fails closed and rolls back hard-mute if renewal fails or violates the Tier 3 contract.
     @discardableResult
-    public func renewIfNeeded() throws -> ActiveOverlayLease? {
+    public func renewIfNeeded(context: CallContext? = nil) throws -> ActiveOverlayLease? {
         lock.lock()
         defer { lock.unlock() }
         guard let lease = activeLease else { return nil }
         let now = clock.nowMs()
-        if now + config.renewAheadMs >= lease.expiresAtMs {
-            let renewed = try broker.renewOverlayLease(leaseId: lease.leaseId, config: config, nowMs: now)
+        let needsRenew = now >= lease.expiresAtMs || (lease.expiresAtMs - now) <= config.renewAheadMs
+        guard needsRenew else { return lease }
+
+        do {
+            let renewed = try broker.renewOverlayLease(
+                leaseId: lease.leaseId,
+                config: config,
+                nowMs: now,
+                context: context
+            )
+            guard renewed.isValidContract() else {
+                throw HardMuteError.leaseAcquisitionFailed("renewed lease violated Tier 3 contract")
+            }
             activeLease = renewed
             return renewed
+        } catch {
+            rollbackLocked(reason: "speak.listening.renew_failed")
+            throw error
         }
-        return lease
     }
 
-    /// Releases the Tier 3 overlay lease and clears hard-mute on Mux + Hardware idempotently.
     public func exitListening(reason: String) {
         lock.lock()
         defer { lock.unlock() }
@@ -364,11 +434,11 @@ public final class HardMuteCoordinator: @unchecked Sendable {
     private func rollbackLocked(reason: String) {
         let hadAny = (activeLease != nil) || muxMuted || hwMuted
         if muxMuted {
-            try? broker.setMuxHardMute(muted: false, reason: reason)
+            try? broker.setMuxHardMute(muted: false, reason: reason, context: nil)
             muxMuted = false
         }
         if hwMuted {
-            try? broker.setHardwareHardMute(muted: false, reason: reason)
+            try? broker.setHardwareHardMute(muted: false, reason: reason, context: nil)
             hwMuted = false
         }
         if let lease = activeLease {

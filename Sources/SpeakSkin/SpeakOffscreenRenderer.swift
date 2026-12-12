@@ -13,14 +13,12 @@ public enum SpeakOffscreenRenderer {
         case contextCreationFailed
         case imageCreationFailed
         case pngEncodingFailed
-        case invalidOutputPath(String)
 
         public var description: String {
             switch self {
             case .contextCreationFailed: return "failed to allocate offscreen RGBA8 CGContext"
             case .imageCreationFailed: return "failed to snapshot CGImage from offscreen context"
             case .pngEncodingFailed: return "failed to encode PNG via ImageIO"
-            case .invalidOutputPath(let msg): return "invalid capture output path: \(msg)"
             }
         }
     }
@@ -34,11 +32,18 @@ public enum SpeakOffscreenRenderer {
         scale: Double = 2.0
     ) throws -> (pngData: Data, layout: SpeakSkinLayout, renderMs: UInt64) {
         let startNs = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let pixelW = Int((Double(width) * scale).rounded())
+        let pixelH = Int((Double(height) * scale).rounded())
+        guard pixelW >= 1, pixelH >= 1,
+              pixelW <= OwoCtlConstants.maxCapturePixelDimension,
+              pixelH <= OwoCtlConstants.maxCapturePixelDimension,
+              pixelW * pixelH <= OwoCtlConstants.maxCaptureTotalPixels
+        else {
+            throw OwoCtlError.invalidParams("capture pixel dimensions \(pixelW)x\(pixelH) exceed hard memory cap")
+        }
+
         let layout = SpeakSkinLayout(width: width, height: height)
         let primitives = skin.renderPrimitives(state: state, layout: layout)
-
-        let pixelW = max(1, Int((Double(width) * scale).rounded()))
-        let pixelH = max(1, Int((Double(height) * scale).rounded()))
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
@@ -130,15 +135,15 @@ public enum SpeakOffscreenRenderer {
         }
     }
 
-    /// Executes `speak.capture`: validates request & path (zero `..`/symlinks), renders offscreen PNG,
-    /// writes atomically with `0600` permissions, and returns `CaptureResult` (`CHARTER.md` §9).
+    /// Executes `speak.capture`: validates request & confined `.png` path (zero `..`/symlinks),
+    /// renders offscreen PNG, writes atomically with `0600` permissions, and returns `CaptureResult`.
     public static func capture(
         request: CaptureRequest,
         skin: any SpeakSkin,
         state: SpeakState,
         capturesRoot: URL? = nil
     ) throws -> CaptureResult {
-        try request.validate()
+        try request.validate(expectedSurface: "speak")
         let width = request.width ?? SpeakSkinLayout.canonicalWidth
         let height = request.height ?? SpeakSkinLayout.canonicalHeight
         let scale = request.scale ?? 2.0
@@ -152,7 +157,8 @@ public enum SpeakOffscreenRenderer {
             scale: scale
         )
 
-        try SpeakVault.atomicWrite0600(data: pngData, to: outURL)
+        // Parent directory inside `capturesRoot` is already verified 0700; never chmod external directories.
+        try SpeakVault.atomicWrite0600(data: pngData, to: outURL, ensureSecureParent: true)
         let digest = SHA256.hash(data: pngData).map { String(format: "%02x", $0) }.joined()
 
         return CaptureResult(
@@ -168,49 +174,45 @@ public enum SpeakOffscreenRenderer {
         )
     }
 
-    /// Resolves and validates the capture destination, failing closed on `..` traversal or any symlink component.
+    /// Confines capture writes strictly inside `capturesRoot` (`~/.owo/global/captures/`),
+    /// enforcing `.png` extension and refusing `..` traversal or any symlink component.
     public static func resolveSafeOutputURL(requestedPath: String?, capturesRoot: URL?) throws -> URL {
-        let defaultRoot = capturesRoot ?? SocketPathResolver.resolveOWOHome()
+        let defaultRoot = (capturesRoot ?? SocketPathResolver.resolveOWOHome()
             .appendingPathComponent("global", isDirectory: true)
-            .appendingPathComponent("captures", isDirectory: true)
+            .appendingPathComponent("captures", isDirectory: true))
+            .standardizedFileURL
+        try SocketPathResolver.ensureSecureDirectory(defaultRoot.path)
+
+        let canonicalRoot = defaultRoot.resolvingSymlinksInPath().path
+        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : (canonicalRoot + "/")
 
         let candidate: URL
         if let requestedPath {
             try OwoCtlValidators.validateSafePath(requestedPath)
+            guard requestedPath.lowercased().hasSuffix(".png") else {
+                throw OwoCtlError.invalidPath(path: requestedPath, reason: "capture output must end with .png")
+            }
             if requestedPath.hasPrefix("/") {
-                candidate = URL(fileURLWithPath: requestedPath, isDirectory: false)
+                candidate = URL(fileURLWithPath: requestedPath, isDirectory: false).standardizedFileURL
             } else {
-                candidate = defaultRoot.appendingPathComponent(requestedPath, isDirectory: false)
+                candidate = defaultRoot.appendingPathComponent(requestedPath, isDirectory: false).standardizedFileURL
             }
         } else {
-            try SocketPathResolver.ensureSecureDirectory(defaultRoot.path)
             candidate = defaultRoot.appendingPathComponent("speak-\(UUID().uuidString.lowercased()).png", isDirectory: false)
         }
 
-        // Refuse symlinks on the target file and every existing ancestor component in its parent chain.
-        try refuseSymlinksOnPathAndExistingAncestors(candidate.path)
-        return candidate
-    }
+        try SocketPathResolver.refuseSymlinksOnAncestors(candidate.path)
 
-    private static func refuseSymlinksOnPathAndExistingAncestors(_ path: String) throws {
-        var current = path
-        var visited = Set<String>()
-        while !current.isEmpty && current != "/" && !visited.contains(current) {
-            visited.insert(current)
-            var st = Darwin.stat()
-            if Darwin.lstat(current, &st) == 0 {
-                if (st.st_mode & S_IFMT) == S_IFLNK {
-                    // Allow macOS standard system root links (`/var` -> `/private/var`, `/tmp` -> `/private/tmp`)
-                    // while strictly refusing user/capture symlinks.
-                    if current != "/tmp" && current != "/var" {
-                        throw OwoCtlError.symlinkRefused(current)
-                    }
-                }
-            }
-            let parent = (current as NSString).deletingLastPathComponent
-            if parent == current { break }
-            current = parent
+        // Ensure candidate stays strictly inside `capturesRoot` (prevents arbitrary file overwrite & chmod).
+        let candidateParentCanonical = candidate.deletingLastPathComponent().resolvingSymlinksInPath().path
+        let candidateCanonical = (candidateParentCanonical as NSString).appendingPathComponent(candidate.lastPathComponent)
+        guard candidateCanonical.hasPrefix(rootPrefix) else {
+            throw OwoCtlError.invalidPath(
+                path: candidate.path,
+                reason: "capture path must reside within captures root '\(canonicalRoot)'"
+            )
         }
+        return candidate
     }
 
     private static func cgColor(_ c: RGBA8Color) -> CGColor {

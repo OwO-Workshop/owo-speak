@@ -1,7 +1,8 @@
+import Darwin
 import Foundation
 import OwoSpeakCore
 
-/// Unified `owod` RPC dispatcher combining `SpeakController` (`dictation.*`, `meeting.*`, `speak.status`)
+/// Unified `owod` RPC dispatcher combining `SpeakController` (`speak.dictation_*`, `speak.meeting_*`, `speak.status`)
 /// with `SpeakSkin` (`speak.capture`, `speak.inject`, `speak.skin_set`) over a single `owod.sock` connection.
 public final class SpeakServiceDispatcher: @unchecked Sendable {
     public let controller: SpeakController
@@ -30,10 +31,21 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             do {
                 let result = try dispatchRequest(method: method, params: params)
                 return .resOk(id: id, result: result)
+            } catch let ctlErr as OwoCtlError {
+                let code: String
+                switch ctlErr {
+                case .invalidParams, .invalidPath, .symlinkRefused, .invalidFrame:
+                    code = "INVALID_PARAMS"
+                default:
+                    code = "INTERNAL_ERROR"
+                }
+                return .resErr(id: id, error: WireErrorObject(code: code, message: ctlErr.description, retryable: false))
+            } catch let muteErr as HardMuteError {
+                return .resErr(id: id, error: WireErrorObject(code: "UNAVAILABLE", message: muteErr.description, retryable: true))
             } catch {
                 return .resErr(
                     id: id,
-                    error: WireErrorObject(code: "INVALID_PARAMS", message: String(describing: error), retryable: false)
+                    error: WireErrorObject(code: "INTERNAL_ERROR", message: String(describing: error), retryable: false)
                 )
             }
         case .notify, .resOk, .resErr, .pong:
@@ -44,11 +56,14 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     public func dispatchRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
         let commandName: String
         let arguments: [String: JSONValue]
+        var callContext: CallContext?
 
         if method == "service.call" {
             let call = try JSONValue.object(params).decode(ServiceCallParams.self)
             commandName = "\(call.serviceId).\(call.action)"
             arguments = call.arguments
+            let stack = (call.callStack ?? []) + (call.callStack?.contains(OwoCtlConstants.speakServiceID) == true ? [] : [OwoCtlConstants.speakServiceID])
+            callContext = CallContext(callStack: stack, deadlineUnixMs: call.deadlineUnixMs)
         } else {
             commandName = method
             arguments = params
@@ -67,7 +82,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
 
         case "speak.inject":
             let batch = try JSONValue.object(arguments).decode(InjectBatchParams.self)
-            let report = try injector.inject(batch: batch)
+            let report = try injector.inject(batch: batch, context: callContext)
             return try JSONValue.fromEncodable(report)
 
         case "speak.skin_set":
@@ -83,24 +98,26 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             ]
 
         default:
-            return try controller.handleServiceCall(command: commandName, arguments: arguments)
+            return try controller.handleServiceCall(command: commandName, arguments: arguments, context: callContext)
         }
     }
 
-    /// Runs the blocking `owod.sock` serve loop until EOF or socket close (`maxRequests` optional for bounded tests).
+    /// Runs the `owod.sock` serve loop cleanly across idle `EAGAIN`/`EWOULDBLOCK` timeouts until EOF or `maxRequests`.
     public func serve(on transport: UnixSocketOwoCtlTransport, maxRequests: Int? = nil) throws {
         var handled = 0
-        while maxRequests == nil || handled < (maxRequests ?? 0) {
+        while maxRequests.map({ handled < $0 }) ?? true {
             let incoming: WireEnvelope
             do {
                 incoming = try transport.readEnvelope()
+            } catch OwoCtlError.ioError(_, let code) where code == EAGAIN || code == EWOULDBLOCK {
+                continue
             } catch OwoCtlError.ioError(_, let code) where code == ECONNRESET || code == EPIPE || code == EBADF {
                 break
             }
             if let reply = handleEnvelope(incoming) {
                 try transport.writeEnvelope(reply)
+                handled += 1
             }
-            handled += 1
         }
     }
 }

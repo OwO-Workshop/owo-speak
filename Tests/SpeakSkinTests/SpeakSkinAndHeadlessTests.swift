@@ -17,7 +17,6 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(biome.displayMode, "fun")
         XCTAssertTrue(biome.usesPixelAssets)
 
-        // Strict Layout Invariant: identical layout rects & hit-targets across both skins.
         let layoutA = SpeakSkinLayout()
         let layoutB = SpeakSkinLayout()
         XCTAssertEqual(layoutA.allRects, layoutB.allRects)
@@ -44,15 +43,13 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(registry.currentSkin.id, .nativeMinimal)
         XCTAssertFalse(registry.currentSkin.usesPixelAssets)
 
-        // When not enforced (unless compiled with -DNATIVE_MINIMAL_ONLY), pixel-biome resolves cleanly.
         let openGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: false, environment: [:])
         let expected: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
         XCTAssertEqual(openGuard.resolveSkinID("pixel-biome"), expected)
-        // Unknown skins always fall back safely to native-minimal.
         XCTAssertEqual(openGuard.resolveSkinID("corrupt-or-missing"), .nativeMinimal)
     }
 
-    func testRealOffscreenPNGCapture0600AndSymlinkPathRejection() throws {
+    func testRealOffscreenPNGCapture0600ConfinementPixelCapAndSymlinkRejection() throws {
         let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("owo-cap-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
@@ -72,9 +69,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(minimalCap.skin, "native-minimal")
         XCTAssertEqual(minimalCap.displayMode, "boring")
         XCTAssertTrue(OwoCtlValidators.isValidSHA256Hex(minimalCap.sha256))
-        XCTAssertEqual(minimalCap.layoutRects?.count, 12) // container + badge + 8 bars + label + cancel
+        XCTAssertEqual(minimalCap.layoutRects?.count, 12)
 
-        // Verify real PNG magic, IEND trailer, SHA-256 integrity, and 0600 POSIX mode.
         let pngBytes = try Data(contentsOf: URL(fileURLWithPath: minimalCap.pngPath))
         XCTAssertEqual(pngBytes.prefix(8), Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))
         XCTAssertTrue(pngBytes.range(of: Data("IEND".utf8)) != nil)
@@ -84,7 +80,6 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(Darwin.lstat(minimalCap.pngPath, &st), 0)
         XCTAssertEqual(st.st_mode & 0o777, 0o600)
 
-        // Pixel-biome produces visibly different PNG bytes with IDENTICAL layout_rects!
         let biomeCap = try SpeakOffscreenRenderer.capture(
             request: CaptureRequest(surface: "speak", includeLayoutRects: true),
             skin: PixelBiomeSkin(),
@@ -96,9 +91,33 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertNotEqual(biomeCap.sha256, minimalCap.sha256)
         XCTAssertEqual(biomeCap.layoutRects, minimalCap.layoutRects)
 
-        // Fail-closed: reject `..` path traversal and symlink output targets.
+        // Fail-closed: reject `..` traversal, external absolute paths, non-.png extensions, foreign surface, and OOM pixel sizes.
         XCTAssertThrowsError(try SpeakOffscreenRenderer.capture(
             request: CaptureRequest(outPath: "../escape.png"),
+            skin: NativeMinimalSkin(),
+            state: .idle,
+            capturesRoot: tmpDir
+        ))
+        XCTAssertThrowsError(try SpeakOffscreenRenderer.capture(
+            request: CaptureRequest(outPath: "/tmp/outside-captures-root.png"),
+            skin: NativeMinimalSkin(),
+            state: .idle,
+            capturesRoot: tmpDir
+        ))
+        XCTAssertThrowsError(try SpeakOffscreenRenderer.capture(
+            request: CaptureRequest(outPath: "not-a-png.txt"),
+            skin: NativeMinimalSkin(),
+            state: .idle,
+            capturesRoot: tmpDir
+        ))
+        XCTAssertThrowsError(try SpeakOffscreenRenderer.capture(
+            request: CaptureRequest(surface: "mux"),
+            skin: NativeMinimalSkin(),
+            state: .idle,
+            capturesRoot: tmpDir
+        ))
+        XCTAssertThrowsError(try SpeakOffscreenRenderer.capture(
+            request: CaptureRequest(width: 8_192, height: 8_192, scale: 4.0),
             skin: NativeMinimalSkin(),
             state: .idle,
             capturesRoot: tmpDir
@@ -125,7 +144,6 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
 
-        // Write a real 16-bit mono 16 kHz WAV fixture file.
         let samples = (0..<1_600).map { Float(sin(Double($0) * 0.12) * 0.55) }
         let wavData = WavFixtureLoader.encodePCM16(samples: samples, sampleRateHz: 16_000)
         let wavURL = tmpDir.appendingPathComponent("fixture.wav")
@@ -155,7 +173,12 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             manualClock: clock
         )
 
-        // Capture Idle frame before inject.
+        // Reject unknown target_id and foreign surface fail-closed.
+        XCTAssertThrowsError(try injector.inject(batch: InjectBatchParams(surface: "mux", events: [.advanceMs(10)])))
+        XCTAssertThrowsError(try injector.inject(batch: InjectBatchParams(events: [
+            .pointerClick(x: 0, y: 0, button: "left", count: 1, targetId: "nonexistent_target"),
+        ])))
+
         let idleCap = try SpeakOffscreenRenderer.capture(
             request: CaptureRequest(surface: "speak"),
             skin: skinRegistry.currentSkin,
@@ -163,7 +186,6 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             capturesRoot: tmpDir.appendingPathComponent("caps", isDirectory: true)
         )
 
-        // Inject WAV audio fixture + advance_ms -> enters Listening with hard-mute active.
         let listenReport = try injector.inject(batch: InjectBatchParams(events: [
             .audioFixture(path: wavURL.path),
             .advanceMs(1_500),
@@ -172,7 +194,6 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertTrue(listenReport.hardMuted)
         XCTAssertEqual(listenReport.endClockMs, 2_500)
 
-        // Capture Listening frame -> must visibly differ from Idle frame.
         let listeningCap = try SpeakOffscreenRenderer.capture(
             request: CaptureRequest(surface: "speak"),
             skin: skinRegistry.currentSkin,
@@ -181,14 +202,12 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         )
         XCTAssertNotEqual(listeningCap.sha256, idleCap.sha256)
 
-        // Click cancel_button via semantic target_id routed through SpeakSkinLayout hit-tester -> returns Idle & unmutes.
         let cancelReport = try injector.inject(batch: InjectBatchParams(events: [
             .pointerClick(x: 0, y: 0, button: "left", count: 1, targetId: "cancel_button"),
         ]))
         XCTAssertEqual(cancelReport.state, "idle")
         XCTAssertFalse(cancelReport.hardMuted)
 
-        // Drive full dictation via hardware_key k1 down -> wav -> k1 up -> Done & saved in vault.
         let hwReport = try injector.inject(batch: InjectBatchParams(events: [
             .hardwareKey(keyId: "k1", pressed: true),
             .audioFixture(path: wavURL.path),
@@ -249,7 +268,6 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 let (fd, _) = try server.acceptVerified()
                 defer { _ = Darwin.close(fd) }
 
-                // 1. Call speak.skin_set -> pixel-biome (or clamped to native-minimal under NATIVE_MINIMAL_ONLY).
                 try UnixSocketFraming.writeEnvelope(fd: fd, envelope: .req(
                     id: 10,
                     method: "service.call",
@@ -264,9 +282,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("skin_set failed")
                 }
 
-                // 2. Call speak.capture with include_layout_rects = true.
                 try UnixSocketFraming.writeEnvelope(fd: fd, envelope: .req(
-                    id: 11,
+                    id: 12,
                     method: "service.call",
                     params: [
                         "service_id": .string("speak"),
@@ -275,14 +292,13 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                     ]
                 ))
                 let res2 = try UnixSocketFraming.readEnvelope(fd: fd)
-                guard case .resOk(let id2, let capObj) = res2, id2 == 11,
+                guard case .resOk(let id2, let capObj) = res2, id2 == 12,
                       let pngPath = capObj["png_path"]?.stringValue
                 else {
                     throw OwoCtlError.invalidFrame("capture failed")
                 }
                 peerCapturedPath.set(pngPath)
 
-                // 3. Ping -> Pong.
                 try UnixSocketFraming.writeEnvelope(fd: fd, envelope: .ping(tsMs: 999))
                 let res3 = try UnixSocketFraming.readEnvelope(fd: fd)
                 guard case .pong(let ts) = res3, ts == 999 else {
@@ -318,7 +334,8 @@ private final class NoopOverlayBroker: HardwareOverlayBroker, @unchecked Sendabl
         config: OverlayLeaseConfig,
         title: String,
         activeTarget: String?,
-        nowMs: UInt64
+        nowMs: UInt64,
+        context: CallContext?
     ) throws -> ActiveOverlayLease {
         ActiveOverlayLease(
             leaseId: "noop-\(nowMs)",
@@ -330,7 +347,12 @@ private final class NoopOverlayBroker: HardwareOverlayBroker, @unchecked Sendabl
         )
     }
 
-    func renewOverlayLease(leaseId: String, config: OverlayLeaseConfig, nowMs: UInt64) throws -> ActiveOverlayLease {
+    func renewOverlayLease(
+        leaseId: String,
+        config: OverlayLeaseConfig,
+        nowMs: UInt64,
+        context: CallContext?
+    ) throws -> ActiveOverlayLease {
         ActiveOverlayLease(
             leaseId: leaseId,
             tier: config.tier,
@@ -342,7 +364,7 @@ private final class NoopOverlayBroker: HardwareOverlayBroker, @unchecked Sendabl
     }
 
     func releaseOverlayLease(leaseId: String, owner: String) throws {}
-    func setMuxHardMute(muted: Bool, reason: String) throws {}
-    func setHardwareHardMute(muted: Bool, reason: String) throws {}
+    func setMuxHardMute(muted: Bool, reason: String, context: CallContext?) throws {}
+    func setHardwareHardMute(muted: Bool, reason: String, context: CallContext?) throws {}
     func publishAudioMuteState(muted: Bool, reason: String, leaseId: String?) throws {}
 }
