@@ -319,6 +319,200 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let captured = try XCTUnwrap(peerCapturedPath.get())
         XCTAssertTrue(FileManager.default.fileExists(atPath: captured))
     }
+
+    func testCLIOptionsParsesWindowAndFlags() throws {
+        let defaultOpts = try SpeakCLIOptions.parse(["owo-speak"])
+        XCTAssertEqual(defaultOpts.mode, .headless)
+        XCTAssertEqual(defaultOpts.skin, "native-minimal")
+        XCTAssertEqual(defaultOpts.state, "idle")
+        XCTAssertFalse(defaultOpts.nativeMinimalOnly)
+        XCTAssertFalse(defaultOpts.useLiveAudio)
+
+        let windowOpts = try SpeakCLIOptions.parse([
+            "owo-speak",
+            "--window",
+            "--skin", "pixel-biome",
+            "--native-minimal-only",
+            "--live-audio",
+        ])
+        XCTAssertEqual(windowOpts.mode, .window)
+        XCTAssertEqual(windowOpts.skin, "pixel-biome")
+        XCTAssertTrue(windowOpts.nativeMinimalOnly)
+        XCTAssertTrue(windowOpts.useLiveAudio)
+
+        let captureOpts = try SpeakCLIOptions.parse([
+            "owo-speak",
+            "--self-capture", "/tmp/pill.png",
+            "--state", "listening",
+        ])
+        XCTAssertEqual(captureOpts.mode, .selfCapture)
+        XCTAssertEqual(captureOpts.outPath, "/tmp/pill.png")
+        XCTAssertEqual(captureOpts.state, "listening")
+
+        XCTAssertThrowsError(try SpeakCLIOptions.parse(["owo-speak", "--bogus"])) { err in
+            guard case SpeakCLIParseError.usage = err else {
+                return XCTFail("expected SpeakCLIParseError.usage, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try SpeakCLIOptions.parse(["owo-speak", "--window", "--skin"])) { err in
+            guard case SpeakCLIParseError.usage = err else {
+                return XCTFail("expected SpeakCLIParseError.usage, got \(err)")
+            }
+        }
+    }
+
+    @MainActor
+    func testPanelHostTopCenterFrameAndLiveTwoWaySync() async throws {
+        let layout = SpeakSkinLayout()
+        let frame = SpeakPanelHost.topCenterFrame(
+            for: layout,
+            in: NSRect(x: 100, y: 50, width: 1440, height: 875),
+            topMargin: 24
+        )
+        XCTAssertEqual(frame.origin.x, 660)
+        XCTAssertEqual(frame.origin.y, 837)
+        XCTAssertEqual(frame.size.width, 320)
+        XCTAssertEqual(frame.size.height, 64)
+
+        let clamped = SpeakPanelHost.topCenterFrame(
+            for: layout,
+            in: NSRect(x: 0, y: 0, width: 400, height: 80),
+            topMargin: 24
+        )
+        XCTAssertEqual(clamped.origin.y, 0)
+
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-panel-sync-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let hardMute = HardMuteCoordinator(broker: NoopOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(
+            rootDirectory: tmpDir.appendingPathComponent("vault", isDirectory: true),
+            encrypt: false,
+            keyStore: InMemoryKeyStore()
+        )
+        let audio = FixtureAudioCaptureSource()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: hardMute,
+            audioSource: audio,
+            asrEngine: try CoreMLANEASREngine(),
+            clock: clock
+        )
+        let skinRegistry = SpeakSkinRegistry(initialSkin: "native-minimal")
+        let injector = SpeakInputInjector(
+            controller: controller,
+            skinRegistry: skinRegistry,
+            fixtureAudio: audio,
+            manualClock: clock
+        )
+        let dispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: skinRegistry,
+            injector: injector
+        )
+
+        let panelHost = SpeakPanelHost(skin: skinRegistry.currentSkin, layout: layout)
+        panelHost.onCancelTap = {
+            controller.cancelDictation()
+        }
+        panelHost.onStatusTap = {
+            if controller.currentState.isListening {
+                _ = try? controller.stopDictation()
+            } else {
+                _ = try? controller.startDictation(activeTarget: "pill:status_badge")
+            }
+        }
+
+        let listeningApplied = expectation(description: "panelHost applied listening state")
+        let doneApplied = expectation(description: "panelHost applied done state")
+        let idleApplied = expectation(description: "panelHost applied idle state")
+        let skinApplied = expectation(description: "panelHost applied pixel-biome skin")
+
+        controller.onStateChange = { nextState in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    panelHost.apply(state: nextState)
+                    switch nextState {
+                    case .listening:
+                        listeningApplied.fulfill()
+                    case .done:
+                        doneApplied.fulfill()
+                    case .idle:
+                        idleApplied.fulfill()
+                    case .transcribing, .error:
+                        break
+                    }
+                }
+            }
+        }
+        dispatcher.onSkinChange = { nextSkin in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    panelHost.apply(skin: nextSkin)
+                    skinApplied.fulfill()
+                }
+            }
+        }
+
+        panelHost.onStatusTap()
+        await fulfillment(of: [listeningApplied], timeout: 2.0)
+        XCTAssertTrue(panelHost.appliedState.isListening)
+        XCTAssertTrue(controller.currentState.isListening)
+
+        _ = try dispatcher.dispatchRequest(
+            method: "service.call",
+            params: [
+                "service_id": .string("speak"),
+                "action": .string("skin_set"),
+                "arguments": .object(["skin": .string("pixel-biome")]),
+            ]
+        )
+        await fulfillment(of: [skinApplied], timeout: 2.0)
+        let expectedSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
+        XCTAssertEqual(panelHost.appliedSkinID, expectedSkin)
+
+        panelHost.onCancelTap()
+        await fulfillment(of: [idleApplied], timeout: 2.0)
+        XCTAssertEqual(panelHost.appliedState, .idle)
+        XCTAssertEqual(controller.currentState, .idle)
+
+        // Also exercise status tap -> listening -> audio RMS update -> status tap -> done.
+        let listeningAgain = expectation(description: "panelHost applied second listening state")
+        let rmsUpdated = expectation(description: "panelHost applied live audio RMS bands")
+        controller.onStateChange = { nextState in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    panelHost.apply(state: nextState)
+                    switch nextState {
+                    case .listening(let bands, _, _):
+                        if bands.contains(where: { $0 > 0.01 }) {
+                            rmsUpdated.fulfill()
+                        } else {
+                            listeningAgain.fulfill()
+                        }
+                    case .done:
+                        doneApplied.fulfill()
+                    case .idle, .transcribing, .error:
+                        break
+                    }
+                }
+            }
+        }
+        panelHost.onStatusTap()
+        await fulfillment(of: [listeningAgain], timeout: 2.0)
+        audio.feed(frame: AudioFrame(samples: [0.2, 0.4, -0.3, 0.5, 0.2, -0.4, 0.3, 0.6], sampleRateHz: 16_000))
+        await fulfillment(of: [rmsUpdated], timeout: 2.0)
+        panelHost.onStatusTap()
+        await fulfillment(of: [doneApplied], timeout: 2.0)
+        if case .done = panelHost.appliedState {
+            // expected
+        } else {
+            XCTFail("expected .done state on panelHost, got \(panelHost.appliedState)")
+        }
+    }
 }
 
 private final class LockedStringBox: @unchecked Sendable {

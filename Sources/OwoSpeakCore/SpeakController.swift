@@ -26,6 +26,7 @@ public final class SpeakController: @unchecked Sendable {
     public let asrEngine: any ASREngine
     public let clock: any SpeakClock
     private let statePublisher: (@Sendable (StatePublishParams) -> Void)?
+    private var _onStateChange: (@Sendable (SpeakState) -> Void)?
 
     private var state: SpeakState = .idle
     private var listeningStartedAtMs: UInt64?
@@ -41,7 +42,8 @@ public final class SpeakController: @unchecked Sendable {
         audioSource: any AudioCaptureSource,
         asrEngine: any ASREngine,
         clock: any SpeakClock = SystemUptimeClock(),
-        statePublisher: (@Sendable (StatePublishParams) -> Void)? = nil
+        statePublisher: (@Sendable (StatePublishParams) -> Void)? = nil,
+        onStateChange: (@Sendable (SpeakState) -> Void)? = nil
     ) {
         self.vault = vault
         self.hardMute = hardMute
@@ -49,6 +51,12 @@ public final class SpeakController: @unchecked Sendable {
         self.asrEngine = asrEngine
         self.clock = clock
         self.statePublisher = statePublisher
+        self._onStateChange = onStateChange
+    }
+
+    public var onStateChange: (@Sendable (SpeakState) -> Void)? {
+        get { stateLock.withLock { _onStateChange } }
+        set { stateLock.withLock { _onStateChange = newValue } }
     }
 
     deinit {
@@ -367,6 +375,7 @@ public final class SpeakController: @unchecked Sendable {
         }
         if let updated {
             publishStateProjection(updated.0, skin: updated.1, meetingID: updated.2)
+            emitStateChange(updated.0)
         }
     }
 
@@ -636,6 +645,7 @@ public final class SpeakController: @unchecked Sendable {
         }
         if let updated {
             publishStateProjection(updated.0, skin: updated.1, meetingID: updated.2)
+            emitStateChange(updated.0)
         }
     }
 
@@ -645,6 +655,12 @@ public final class SpeakController: @unchecked Sendable {
             return (activeSkinID, activeMeeting?.id)
         }
         publishStateProjection(nextState, skin: skin, meetingID: meetingID)
+        emitStateChange(nextState)
+    }
+
+    private func emitStateChange(_ nextState: SpeakState) {
+        let callback = stateLock.withLock { _onStateChange }
+        callback?(nextState)
     }
 
     private func publishStateProjection(_ nextState: SpeakState, skin: String, meetingID: String?) {
