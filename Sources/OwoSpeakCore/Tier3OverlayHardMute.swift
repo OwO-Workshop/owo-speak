@@ -412,6 +412,82 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
     }
 }
 
+/// Local-only standalone `HardwareOverlayBroker` used when `owod.sock` is unavailable (`ENOENT`/`ECONNREFUSED`).
+///
+/// Grants bounded local Tier 3 overlay leases and tracks local mute state without requiring `owod` or hardware I/O.
+public final class StandaloneHardwareOverlayBroker: HardwareOverlayBroker, @unchecked Sendable {
+    private let lock = NSLock()
+    private var nextSeq: UInt64 = 1
+    private var activeLeaseID: String?
+    private var isMuted = false
+
+    public init() {}
+
+    public func acquireOverlayLease(
+        config: OverlayLeaseConfig,
+        title: String,
+        activeTarget: String?,
+        nowMs: UInt64,
+        context: CallContext? = nil
+    ) throws -> ActiveOverlayLease {
+        _ = (title, activeTarget, context)
+        let leaseID: String = lock.withLock {
+            let seq = nextSeq
+            nextSeq &+= 1
+            let id = "standalone-\(nowMs)-\(seq)"
+            activeLeaseID = id
+            return id
+        }
+        return ActiveOverlayLease(
+            leaseId: leaseID,
+            tier: config.tier,
+            layer: config.layer,
+            audioPolicy: config.audioPolicy,
+            acquiredAtMs: nowMs,
+            ttlMs: config.ttlMs
+        )
+    }
+
+    public func renewOverlayLease(
+        leaseId: String,
+        config: OverlayLeaseConfig,
+        nowMs: UInt64,
+        context: CallContext? = nil
+    ) throws -> ActiveOverlayLease {
+        _ = context
+        return ActiveOverlayLease(
+            leaseId: leaseId,
+            tier: config.tier,
+            layer: config.layer,
+            audioPolicy: config.audioPolicy,
+            acquiredAtMs: nowMs,
+            ttlMs: config.ttlMs
+        )
+    }
+
+    public func releaseOverlayLease(leaseId: String, owner: String) throws {
+        _ = owner
+        lock.withLock {
+            if activeLeaseID == leaseId {
+                activeLeaseID = nil
+            }
+        }
+    }
+
+    public func setMuxHardMute(muted: Bool, reason: String, context: CallContext? = nil) throws {
+        _ = (reason, context)
+        lock.withLock { isMuted = muted }
+    }
+
+    public func setHardwareHardMute(muted: Bool, reason: String, context: CallContext? = nil) throws {
+        _ = (muted, reason, context)
+    }
+
+    public func publishAudioMuteState(muted: Bool, reason: String, leaseId: String?) throws {
+        _ = (muted, reason, leaseId)
+    }
+}
+
 /// Fail-closed Tier 3 OLED overlay & cross-surface hard-mute coordinator.
 public final class HardMuteCoordinator: @unchecked Sendable {
     public struct Snapshot: Sendable, Equatable {
@@ -422,7 +498,7 @@ public final class HardMuteCoordinator: @unchecked Sendable {
     private let lock = NSLock()
     private let broker: any HardwareOverlayBroker
     private let clock: any SpeakClock
-    private let config: OverlayLeaseConfig
+    private var config: OverlayLeaseConfig
     private var activeLease: ActiveOverlayLease?
     private var muxMuted = false
     private var hwMuted = false
@@ -439,6 +515,14 @@ public final class HardMuteCoordinator: @unchecked Sendable {
 
     deinit {
         exitListening(reason: "coordinator.deinit")
+    }
+
+    public var currentLeaseConfig: OverlayLeaseConfig {
+        lock.withLock { config }
+    }
+
+    public func updateLeaseConfig(_ newConfig: OverlayLeaseConfig) {
+        lock.withLock { config = newConfig }
     }
 
     public var snapshot: Snapshot {

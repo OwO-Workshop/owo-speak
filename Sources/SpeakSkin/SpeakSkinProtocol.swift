@@ -450,6 +450,7 @@ public struct PixelBiomeSkin: SpeakSkin {
 public final class SpeakSkinRegistry: @unchecked Sendable {
     private let lock = NSLock()
     public let skinGuard: SpeakSkinGuard
+    private var configNativeMinimalOnly: Bool = false
     private var activeSkinID: SpeakSkinID
 
     public init(initialSkin: String? = nil, skinGuard: SpeakSkinGuard = SpeakSkinGuard()) {
@@ -457,16 +458,44 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
         self.activeSkinID = skinGuard.resolveSkinID(initialSkin)
     }
 
+    public var isNativeMinimalOnlyEnforced: Bool {
+        lock.withLock { skinGuard.isEnforced || configNativeMinimalOnly }
+    }
+
     public var currentSkin: any SpeakSkin {
-        let id = lock.withLock { activeSkinID }
-        return Self.makeSkin(for: id, skinGuard: skinGuard)
+        let (id, effectiveGuard) = lock.withLock { () -> (SpeakSkinID, SpeakSkinGuard) in
+            let g = effectiveGuardLocked()
+            return (g.isEnforced ? .nativeMinimal : activeSkinID, g)
+        }
+        return Self.makeSkin(for: id, skinGuard: effectiveGuard)
+    }
+
+    @discardableResult
+    public func setConfigNativeMinimalOnly(_ enforced: Bool) -> any SpeakSkin {
+        let (id, effectiveGuard) = lock.withLock { () -> (SpeakSkinID, SpeakSkinGuard) in
+            configNativeMinimalOnly = enforced
+            let g = effectiveGuardLocked()
+            if g.isEnforced {
+                activeSkinID = .nativeMinimal
+            }
+            return (activeSkinID, g)
+        }
+        return Self.makeSkin(for: id, skinGuard: effectiveGuard)
     }
 
     @discardableResult
     public func selectSkin(_ requested: String) -> any SpeakSkin {
-        let resolved = skinGuard.resolveSkinID(requested)
-        lock.withLock { activeSkinID = resolved }
-        return Self.makeSkin(for: resolved, skinGuard: skinGuard)
+        let (resolved, effectiveGuard) = lock.withLock { () -> (SpeakSkinID, SpeakSkinGuard) in
+            let g = effectiveGuardLocked()
+            let id = g.resolveSkinID(requested)
+            activeSkinID = id
+            return (id, g)
+        }
+        return Self.makeSkin(for: resolved, skinGuard: effectiveGuard)
+    }
+
+    private func effectiveGuardLocked() -> SpeakSkinGuard {
+        SpeakSkinGuard(runtimeNativeMinimalOnly: skinGuard.runtimeNativeMinimalOnly || configNativeMinimalOnly, environment: [:])
     }
 
     public static func makeSkin(for id: SpeakSkinID, skinGuard: SpeakSkinGuard = SpeakSkinGuard()) -> any SpeakSkin {

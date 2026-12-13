@@ -4,7 +4,13 @@ import OwoSpeakXPC
 
 // Entry point for the isolated `owo-core.xpc` CoreML/ANE transcription worker.
 do {
-    let engine = try CoreMLANEASREngine(computeMode: .cpuAndNeuralEngine)
+    let runtimeConfig = (try? SpeakRuntimeConfig.loadLKG()) ?? .defaultConfig
+    let resolvedModel = CoreMLANEASREngine.resolveInstalledModelURL()
+    let engine = try CoreMLANEASREngine(
+        computeMode: runtimeConfig.computeMode,
+        modelURL: resolvedModel.url,
+        searchedModelPaths: resolvedModel.searchedPaths
+    )
     let worker = SpeakXPCWorker(engine: engine)
     let delegate = SpeakXPCServiceDelegate(worker: worker)
     let listener = NSXPCListener.service()

@@ -507,7 +507,11 @@ public final class SpeakVault: @unchecked Sendable {
         }
     }
 
-    public static func safeReadNoFollow(at url: URL, maxBytes: Int = 64 * 1024 * 1024) throws -> Data {
+    public static func safeReadNoFollow(
+        at url: URL,
+        maxBytes: Int = 64 * 1024 * 1024,
+        requirePrivateOwnerOnly: Bool = false
+    ) throws -> Data {
         do {
             try SocketPathResolver.refuseSymlinksOnAncestors(url.path)
         } catch OwoCtlError.symlinkRefused(let p) {
@@ -528,6 +532,24 @@ public final class SpeakVault: @unchecked Sendable {
         }
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             throw OwoeVaultError.symlinkRefused(url.path)
+        }
+        if requirePrivateOwnerOnly {
+            let expectedUID = Darwin.geteuid()
+            let mode = UInt32(st.st_mode & 0o7777)
+            guard st.st_uid == expectedUID else {
+                throw OwoCtlError.insecurePermissions(
+                    path: url.path,
+                    mode: mode,
+                    reason: "file is not owned by current effective user"
+                )
+            }
+            guard (mode & 0o7077) == 0 else {
+                throw OwoCtlError.insecurePermissions(
+                    path: url.path,
+                    mode: mode,
+                    reason: "file exposes special, group, or world permission bits (must be 0600)"
+                )
+            }
         }
         guard st.st_size >= 0, st.st_size <= Int64(maxBytes) else {
             throw OwoeVaultError.ioError(context: "file size out of range", code: EFBIG)

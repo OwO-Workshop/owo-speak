@@ -1,3 +1,4 @@
+import CoreML
 import Darwin
 import Foundation
 import OwoSpeakCore
@@ -18,7 +19,7 @@ final class HardMuteAndVaultTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
         let vault = try SpeakVault(rootDirectory: tmpRoot, encrypt: false, keyStore: InMemoryKeyStore())
         let audio = FixtureAudioCaptureSource()
-        let xpc = SpeakXPCClient(mode: .inProcess(SpeakXPCWorker(engine: try CoreMLANEASREngine())))
+        let xpc = SpeakXPCClient(mode: .inProcess(SpeakXPCWorker(engine: FixtureASREngine())))
         let controller = SpeakController(
             vault: vault,
             hardMute: coordinator,
@@ -92,7 +93,7 @@ final class HardMuteAndVaultTests: XCTestCase {
             vault: vault,
             hardMute: coordinator,
             audioSource: audio,
-            asrEngine: try CoreMLANEASREngine(),
+            asrEngine: FixtureASREngine(),
             clock: clock
         )
 
@@ -238,7 +239,7 @@ final class HardMuteAndVaultTests: XCTestCase {
         let coordinator = HardMuteCoordinator(broker: broker, clock: clock, config: try OverlayLeaseConfig())
         let vault = try SpeakVault(rootDirectory: tmpRoot, encrypt: true, keyStore: InMemoryKeyStore())
         let audio = FixtureAudioCaptureSource()
-        let worker = SpeakXPCWorker(engine: try CoreMLANEASREngine(computeMode: .cpuAndNeuralEngine))
+        let worker = SpeakXPCWorker(engine: FixtureASREngine(computeUnitsName: "cpuAndNeuralEngine"))
         let xpc = SpeakXPCClient(mode: .inProcess(worker))
 
         let health = try xpc.healthCheck()
@@ -381,6 +382,103 @@ final class HardMuteAndVaultTests: XCTestCase {
         XCTAssertEqual(ptr[3], 1.0, accuracy: 0.0001)
         XCTAssertEqual(ptr[4], -1.0, accuracy: 0.0001)
         XCTAssertThrowsError(try AppleOnDeviceASREngine.makePCMBuffer(samples: [0.1], sampleRateHz: 0))
+    }
+
+    func testCoreMLANEASREngineRealCompiledModelExecutionAndFailClosedMissingWeights() throws {
+        let speechSamples = (0..<1_600).map { Float(sin(Double($0) * 0.12) * 0.45) }
+
+        // 1. Missing model weights MUST fail closed with CoreMLASRError.modelNotLoaded (never emit "[ane-local:...]").
+        let unloaded = try CoreMLANEASREngine(
+            computeMode: .cpuAndNeuralEngine,
+            modelURL: nil,
+            searchedModelPaths: ["/nonexistent/models"]
+        )
+        XCTAssertFalse(unloaded.isModelLoaded)
+        XCTAssertNil(unloaded.activeMLComputeUnits)
+        XCTAssertThrowsError(try unloaded.transcribe(samples: speechSamples, sampleRateHz: 16_000, language: "en")) { err in
+            guard case CoreMLASRError.modelNotLoaded(let paths) = err else {
+                return XCTFail("expected CoreMLASRError.modelNotLoaded, got \(err)")
+            }
+            XCTAssertEqual(paths, ["/nonexistent/models"])
+        }
+
+        // Silence still returns empty transcript cleanly without throwing.
+        let silenceRes = try unloaded.transcribe(samples: [Float](repeating: 0.0, count: 64), sampleRateHz: 16_000, language: "en")
+        XCTAssertEqual(silenceRes.text, "")
+
+        // 2. Compile a genuine minimal CoreML .mlmodel -> .mlmodelc and verify real MLModel.prediction(from:)
+        //    with configured MLComputeUnits (.cpuAndNeuralEngine and .cpuAndGPU).
+        let tmpDir = makeTempDir("coreml-fixture")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let rawModelURL = tmpDir.appendingPathComponent("speak-asr.mlmodel")
+        try makeMinimalTranscriptMLModelProto(predictedText: "hello from coreml ane").write(to: rawModelURL)
+        let compiledTempURL = try MLModel.compileModel(at: rawModelURL)
+        let modelsDir = tmpDir.appendingPathComponent("products/speak/models", isDirectory: true)
+        try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        let installedModelURL = modelsDir.appendingPathComponent("speak-asr.mlmodelc", isDirectory: true)
+        try FileManager.default.moveItem(at: compiledTempURL, to: installedModelURL)
+
+        // 3. Verify ADR-0002-clean model resolution from $OWO_HOME/products/speak/models/.
+        let resolved = CoreMLANEASREngine.resolveInstalledModelURL(
+            environment: ["OWO_HOME": tmpDir.path],
+            bundleResourceURL: nil
+        )
+        XCTAssertEqual(resolved.url?.standardizedFileURL, installedModelURL.standardizedFileURL)
+
+        let aneEngine = try CoreMLANEASREngine(
+            computeMode: .cpuAndNeuralEngine,
+            modelURL: resolved.url,
+            searchedModelPaths: resolved.searchedPaths
+        )
+        XCTAssertTrue(aneEngine.isModelLoaded)
+        XCTAssertEqual(aneEngine.activeMLComputeUnits, .cpuAndNeuralEngine)
+
+        let aneResult = try aneEngine.transcribe(samples: speechSamples, sampleRateHz: 16_000, language: "en")
+        XCTAssertEqual(aneResult.text, "hello from coreml ane")
+        XCTAssertFalse(aneResult.text.contains("[ane-local:"))
+        XCTAssertEqual(aneResult.computeUnits, "cpuAndNeuralEngine")
+
+        // Hot-switch compute units to cpuAndGPU and re-verify MLModel configuration + execution.
+        try aneEngine.updateComputeMode(.cpuAndGPU)
+        XCTAssertEqual(aneEngine.activeMLComputeUnits, .cpuAndGPU)
+        let gpuResult = try aneEngine.transcribe(samples: speechSamples, sampleRateHz: 16_000, language: "en")
+        XCTAssertEqual(gpuResult.text, "hello from coreml ane")
+        XCTAssertEqual(gpuResult.computeUnits, "cpuAndGPU")
+    }
+
+    private func makeMinimalTranscriptMLModelProto(predictedText: String) -> Data {
+        func varint(_ v: UInt64) -> Data {
+            var val = v
+            var out = Data()
+            while val >= 0x80 {
+                out.append(UInt8((val & 0x7F) | 0x80))
+                val >>= 7
+            }
+            out.append(UInt8(val))
+            return out
+        }
+        func tag(_ field: UInt64, _ wire: UInt64) -> Data { varint((field << 3) | wire) }
+        func lenDelim(_ field: UInt64, _ data: Data) -> Data { tag(field, 2) + varint(UInt64(data.count)) + data }
+        func strField(_ field: UInt64, _ s: String) -> Data { lenDelim(field, Data(s.utf8)) }
+        func varintField(_ field: UInt64, _ v: UInt64) -> Data { tag(field, 0) + varint(v) }
+        func doubleField(_ field: UInt64, _ d: Double) -> Data {
+            var bits = d.bitPattern.littleEndian
+            return tag(field, 1) + Data(bytes: &bits, count: 8)
+        }
+
+        // CoreML Model spec v1: Float32 multiArray input "audio_samples" [4] -> String output "text" via GLMClassifier.
+        let arrayType = varintField(1, 4) + varintField(2, 65_568)
+        let inputDesc = strField(1, "audio_samples") + lenDelim(3, lenDelim(5, arrayType))
+        let outputDesc = strField(1, "text") + lenDelim(3, lenDelim(3, Data()))
+        let modelDesc = lenDelim(1, inputDesc) + lenDelim(10, outputDesc) + strField(11, "text")
+
+        let weightRow = doubleField(1, 0.0) + doubleField(1, 0.0) + doubleField(1, 0.0) + doubleField(1, 0.0)
+        let classLabels = strField(1, "silence") + strField(1, predictedText)
+        let glmClassifier = lenDelim(1, weightRow) + doubleField(2, 5.0) + lenDelim(100, classLabels)
+
+        return varintField(1, 1) + lenDelim(2, modelDesc) + lenDelim(400, glmClassifier)
     }
 
     private func makeTempDir(_ prefix: String) -> URL {
