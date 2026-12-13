@@ -9,13 +9,15 @@ import SpeakSkin
 @preconcurrency import Speech
 
 private func buildDaemonStack(_ opts: SpeakCLIOptions) throws -> SpeakDaemonStack {
-    let stack = try SpeakDaemonBootstrap.build(options: opts) { baseASR in
-        SpeakXPCClient(
-            mode: .inProcess(SpeakXPCWorker(engine: baseASR)),
-            computeUnitsName: baseASR.computeUnitsName,
-            timeoutSeconds: opts.useLiveAudio ? 15.0 : 5.0
-        )
-    }
+    let stack = try SpeakDaemonBootstrap.build(
+        options: opts,
+        onStatePublishError: { error in
+            logStderr("Warning: owo-speak state.publish failed: \(error)")
+        },
+        onStartupWarning: { message in
+            logStderr(message)
+        }
+    )
     stack.dispatcher.onConfigRefreshError = { error in
         logStderr("Warning: owo-speak failed to refresh config on config.changed: \(error)")
     }
@@ -34,7 +36,7 @@ private func runManifest() throws {
 }
 
 private func runDoctor(fix: Bool) {
-    let owoHome = SocketPathResolver.resolveOWOHome()
+    let owoHome = SpeakPathPolicy.resolveOWOHome()
     let speakRoot = owoHome
         .appendingPathComponent("products", isDirectory: true)
         .appendingPathComponent("speak", isDirectory: true)
@@ -42,10 +44,10 @@ private func runDoctor(fix: Bool) {
 
     do {
         if fix {
-            try SocketPathResolver.ensureSecureDirectory(speakRoot.path)
+            try SpeakPathPolicy.ensureSecureDirectory(speakRoot.path)
             print("OK: vault directory repaired/verified (\(speakRoot.path), mode 0700)")
         } else if FileManager.default.fileExists(atPath: speakRoot.path) {
-            try SocketPathResolver.verifySecureDirectory(speakRoot.path)
+            try SpeakPathPolicy.verifySecureDirectory(speakRoot.path)
             print("OK: vault directory verified (\(speakRoot.path), mode 0700)")
         } else {
             print("INFO: vault directory not initialized yet (\(speakRoot.path)); run with --fix to create")
@@ -58,9 +60,9 @@ private func runDoctor(fix: Bool) {
     }
 
     do {
-        let sockPath = try SocketPathResolver.resolveSocketPath()
+        let sockPath = try SpeakPathPolicy.resolveSocketPath()
         if FileManager.default.fileExists(atPath: sockPath) {
-            try SocketPathResolver.verifySocketFile(sockPath)
+            try SpeakPathPolicy.verifySocketFile(sockPath)
             print("OK: owod.sock verified (\(sockPath), mode 0600)")
         } else {
             print("INFO: owod.sock not running at \(sockPath) (standalone mode available)")
@@ -126,11 +128,15 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
     let stack = try buildDaemonStack(opts)
     defer { stack.close() }
 
-    if let inbound = stack.inboundTransport, let hello = stack.hello, let reg = stack.registration {
+    if let inbound = stack.inboundSession, let hello = stack.hello, let reg = stack.registration {
         print("owo-speak headless connected session=\(hello.sessionId) service=\(reg.serviceId) rev=\(reg.registryRev)")
         try stack.dispatcher.serve(on: inbound, pollIntervalMs: 50) {
             if stack.controller.currentState.isListening {
-                try? stack.controller.tick()
+                do {
+                    try stack.controller.tick()
+                } catch {
+                    logStderr("Error: owo-speak headless tick failed: \(error)")
+                }
             }
         }
     } else {
@@ -426,7 +432,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
 
         if opts.useLiveAudio {
             hotkeyCoordinator.installMonitors(clock: controller.clock, onAction: executeHotkeyAction)
-            logStderr("owo-speak live-audio: hotkeys armed (hold Right Option, press Option+Space, or click pill)")
+            logStderr("owo-speak live-audio: hotkeys armed (hold Fn, press ⌘O, or click pill)")
         }
 
         var didStop = false
@@ -447,7 +453,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             sigintSource.cancel()
             sigtermSource.cancel()
             panelHost.hide()
-            stack.inboundTransport?.close()
+            stack.inboundSession?.close()
             if app.isRunning {
                 app.stop(nil)
                 if let wakeup = NSEvent.otherEvent(
@@ -478,7 +484,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         sigtermSource.resume()
 
         panelHost.show()
-        if let inbound = stack.inboundTransport, let hello = stack.hello, let reg = stack.registration {
+        if let inbound = stack.inboundSession, let hello = stack.hello, let reg = stack.registration {
             print("owo-speak window connected session=\(hello.sessionId) service=\(reg.serviceId) rev=\(reg.registryRev)")
 
             serveGroup.enter()
@@ -487,7 +493,11 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 do {
                     try dispatcher.serve(on: inbound, pollIntervalMs: 50) {
                         if controller.currentState.isListening {
-                            try? controller.tick()
+                            do {
+                                try controller.tick()
+                            } catch {
+                                logStderr("Error: owo-speak window tick failed: \(error)")
+                            }
                         }
                     }
                 } catch {
@@ -508,7 +518,11 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
             timer.setEventHandler {
                 if controller.currentState.isListening {
-                    try? controller.tick()
+                    do {
+                        try controller.tick()
+                    } catch {
+                        logStderr("Error: owo-speak standalone tick failed: \(error)")
+                    }
                 }
             }
             timer.resume()
@@ -527,7 +541,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     if controller.currentState.isListening {
         controller.cancelDictation()
     }
-    stack.outboundTransport?.close()
+    stack.outboundSession?.close()
 
     if let err = serveError.get() {
         throw err

@@ -122,6 +122,109 @@ final class HardMuteAndVaultTests: XCTestCase {
         } else {
             XCTFail("expected overlayLeaseInvalid error state, got \(controller.currentState)")
         }
+
+        // 5. Fail-closed state.publish: OwoCtlHardwareOverlayBroker MUST NOT swallow state.publish errors with `try?`,
+        //    so HardMuteCoordinator.enterListening rolls back the Tier 3 lease and mute!
+        let trackingTransport = TrackingRPCTransport(failStatePublish: true)
+        let realBroker = OwoCtlHardwareOverlayBroker(transport: trackingTransport, stateTransport: trackingTransport)
+        let failClosedCoordinator = HardMuteCoordinator(
+            broker: realBroker,
+            clock: clock,
+            config: try OverlayLeaseConfig()
+        )
+        XCTAssertThrowsError(try failClosedCoordinator.enterListening(activeTarget: "Editor")) { err in
+            guard case HardMuteError.hardMuteEnforcementFailed(let target, _) = err else {
+                return XCTFail("expected HardMuteError.hardMuteEnforcementFailed(state_table), got \(err)")
+            }
+            XCTAssertEqual(target, "state_table")
+        }
+        XCTAssertFalse(failClosedCoordinator.snapshot.isMuted)
+        XCTAssertNil(failClosedCoordinator.snapshot.activeLease)
+        XCTAssertTrue(trackingTransport.calledActions.contains("lease_acquire"))
+        XCTAssertTrue(trackingTransport.calledActions.contains("lease_release"))
+    }
+
+    func testSpeakControllerOnAudioFramePublishesToShmOnlyZeroPerFrameStatePublish() throws {
+        let tmpRoot = makeTempDir("vault-shm-only")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let shmDir = tmpRoot.appendingPathComponent("shm", isDirectory: true)
+        let (shmSlot, shmFD) = try RmsShmSlot.createUnlinked(in: shmDir)
+        let readerSlot = try RmsShmSlot.mapFromFD(shmFD.fd, writable: false)
+        shmFD.close()
+
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let broker = MockHardwareOverlayBroker()
+        let coordinator = HardMuteCoordinator(broker: broker, clock: clock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(rootDirectory: tmpRoot, encrypt: false, keyStore: InMemoryKeyStore())
+        let audio = FixtureAudioCaptureSource()
+
+        let publishedStates = LockedStatePublishList()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: coordinator,
+            audioSource: audio,
+            asrEngine: FixtureASREngine(),
+            clock: clock,
+            rmsShmSlot: shmSlot,
+            statePublisher: { params in
+                publishedStates.append(params)
+            }
+        )
+
+        _ = try controller.startDictation(activeTarget: "OwO Mux")
+        let countAfterStart = publishedStates.items.count
+        XCTAssertEqual(countAfterStart, 1)
+        // StateTable payload MUST NOT contain "rms_bands".
+        XCTAssertNil(publishedStates.items[0].payload["rms_bands"])
+        XCTAssertEqual(publishedStates.items[0].payload["rms_stream_format"]?.stringValue, "rms.f32x32.v1")
+
+        // Feed 20 live audio frames and assert ZERO additional state.publish JSON RPCs!
+        let samples = (0..<1_600).map { Float(sin(Double($0) * 0.17) * 0.6) }
+        let expectedBands = VoiceActivityDetector.analyze(samples: samples).rmsBands
+        XCTAssertEqual(expectedBands.count, 32)
+        for _ in 0..<20 {
+            audio.feed(frame: AudioFrame(samples: samples, sampleRateHz: 16_000))
+        }
+        XCTAssertEqual(publishedStates.items.count, countAfterStart, "onAudioFrame must NOT emit per-frame state.publish JSON RPCs")
+
+        // Verify reader slot received identical 32 floats with zero heap allocations.
+        let outBuf = UnsafeMutableBufferPointer<Float>.allocate(capacity: 32)
+        defer { outBuf.deallocate() }
+        outBuf.initialize(repeating: 0.0)
+        let (seq, flags) = try readerSlot.readBands(into: outBuf)
+        XCTAssertEqual(seq % 2, 0)
+        XCTAssertGreaterThanOrEqual(seq, 40)
+        XCTAssertEqual(flags & RmsShmSlot.speechDetectedFlag, RmsShmSlot.speechDetectedFlag)
+        for idx in 0..<32 {
+            XCTAssertEqual(outBuf[idx], expectedBands[idx], accuracy: 1e-6)
+        }
+
+        // Stopping dictation resets shm bands to silence cleanly.
+        _ = try controller.stopDictation()
+        let (_, silenceFlags) = try readerSlot.readBands(into: outBuf)
+        XCTAssertEqual(silenceFlags, 0)
+        for idx in 0..<32 {
+            XCTAssertEqual(outBuf[idx], 0.0, accuracy: 1e-6)
+        }
+    }
+
+    func testAnonymousNSXPCConnectionLiveRoundTrip() throws {
+        let listener = NSXPCListener.anonymous()
+        let worker = SpeakXPCWorker(engine: FixtureASREngine(computeUnitsName: "cpuAndNeuralEngine", transcript: "live mach xpc ok"))
+        let delegate = SpeakXPCServiceDelegate(worker: worker)
+        listener.delegate = delegate
+        listener.resume()
+        defer { listener.invalidate() }
+
+        let client = SpeakXPCClient(mode: .anonymousEndpoint(listener.endpoint), timeoutSeconds: 5.0)
+        let health = try client.healthCheck()
+        XCTAssertTrue(health.ok)
+        XCTAssertEqual(health.computeUnits, "cpuAndNeuralEngine")
+
+        let samples = (0..<1_600).map { Float(sin(Double($0) * 0.2) * 0.5) }
+        let transcript = try client.transcribe(samples: samples, sampleRateHz: 16_000, language: "en")
+        XCTAssertEqual(transcript.text, "live mach xpc ok")
+        XCTAssertEqual(transcript.computeUnits, "cpuAndNeuralEngine")
     }
 
     func testHardMuteReleasesOnDeinit() throws {
@@ -493,10 +596,57 @@ final class HardMuteAndVaultTests: XCTestCase {
     }
 }
 
-private final class StubOwoCtlTransport: OwoCtlTransport {
+private final class StubOwoCtlTransport: OwoSpeakRPCTransport {
     let reply: [String: JSONValue]
     init(reply: [String: JSONValue]) { self.reply = reply }
     func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] { reply }
+}
+
+private final class TrackingRPCTransport: OwoSpeakRPCTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private let failStatePublish: Bool
+    private var _calledActions: [String] = []
+
+    init(failStatePublish: Bool) {
+        self.failStatePublish = failStatePublish
+    }
+
+    var calledActions: [String] { lock.withLock { _calledActions } }
+
+    func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
+        if method == "state.publish" {
+            if failStatePublish {
+                throw OwoCtlError.remoteError(ErrorObject(
+                    code: .unavailable,
+                    message: "StateTable rejected speak.audio_mute",
+                    retryable: true
+                ))
+            }
+            return ["ok": .bool(true)]
+        }
+        if method == "service.call", let action = params["action"]?.stringValue {
+            lock.withLock { _calledActions.append(action) }
+            if action == "lease_acquire" {
+                return [
+                    "lease_id": .string("lease-failclosed-1"),
+                    "tier": .int(3),
+                    "tier_name": .string("overlay"),
+                    "audio_policy": .string("mute"),
+                    "audio_muted": .bool(true),
+                    "ttl_ms": .int(30_000),
+                ]
+            }
+            return ["ok": .bool(true)]
+        }
+        return ["ok": .bool(true)]
+    }
+}
+
+private final class LockedStatePublishList: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _items: [StatePublishParams] = []
+    var items: [StatePublishParams] { lock.withLock { _items } }
+    func append(_ item: StatePublishParams) { lock.withLock { _items.append(item) } }
 }
 
 final class MockHardwareOverlayBroker: HardwareOverlayBroker, @unchecked Sendable {

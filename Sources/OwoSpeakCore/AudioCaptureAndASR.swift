@@ -21,37 +21,47 @@ public struct AudioFrame: Sendable, Equatable {
     public init(samples: [Float], sampleRateHz: Int, rmsBands: [Float], speechDetected: Bool) {
         self.samples = samples
         self.sampleRateHz = sampleRateHz
-        self.rmsBands = SpeakState.normalizedBands(rmsBands)
+        self.rmsBands = SpeakState.normalizedBands32(rmsBands)
         self.speechDetected = speechDetected
     }
 }
 
-/// Pure energy-based 8-band RMS spectrum & voice activity detector.
+/// Pure energy-based 32-band RMS spectrum (`rms.f32x32.v1`) & voice activity detector.
 public enum VoiceActivityDetector {
+    public static let defaultBandCount = OwoCtlConstants.rmsShmBandCount
+
     public struct Analysis: Sendable, Equatable {
         public let rmsBands: [Float]
         public let peakRMS: Float
         public let speechDetected: Bool
     }
 
-    public static func analyze(samples: [Float], threshold: Float = 0.015) -> Analysis {
+    public static func analyze(
+        samples: [Float],
+        threshold: Float = 0.015,
+        bandCount: Int = VoiceActivityDetector.defaultBandCount
+    ) -> Analysis {
+        let count = max(1, bandCount)
         guard !samples.isEmpty else {
-            return Analysis(rmsBands: [Float](repeating: 0.0, count: 8), peakRMS: 0.0, speechDetected: false)
+            return Analysis(rmsBands: [Float](repeating: 0.0, count: count), peakRMS: 0.0, speechDetected: false)
         }
-        var bands = [Float](repeating: 0.0, count: 8)
-        let chunkSize = max(1, samples.count / 8)
+        var bands = [Float](repeating: 0.0, count: count)
         var peak: Float = 0.0
-        for bandIdx in 0..<8 {
-            let start = bandIdx * chunkSize
-            let end = (bandIdx == 7) ? samples.count : min(samples.count, start + chunkSize)
-            guard start < end else { continue }
+        let total = samples.count
+        for bandIdx in 0..<count {
+            let start = (bandIdx * total) / count
+            let rawEnd = ((bandIdx + 1) * total) / count
+            let end = max(start + 1, rawEnd)
+            let clampedStart = min(start, total - 1)
+            let clampedEnd = min(end, total)
+            guard clampedStart < clampedEnd else { continue }
             var sumSq: Float = 0.0
-            for idx in start..<end {
+            for idx in clampedStart..<clampedEnd {
                 let raw = samples[idx]
                 let s = raw.isFinite ? raw : 0.0
                 sumSq += s * s
             }
-            let rms = sqrt(sumSq / Float(end - start))
+            let rms = sqrt(sumSq / Float(clampedEnd - clampedStart))
             let clamped = rms.isFinite ? min(max(rms, 0.0), 1.0) : 0.0
             bands[bandIdx] = clamped
             if clamped > peak { peak = clamped }
@@ -580,7 +590,7 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
             }
         }
 
-        let modelsDir = SocketPathResolver.resolveOWOHome(environment: environment)
+        let modelsDir = SpeakPathPolicy.resolveOWOHome(environment: environment)
             .appendingPathComponent("products", isDirectory: true)
             .appendingPathComponent("speak", isDirectory: true)
             .appendingPathComponent("models", isDirectory: true)
@@ -632,14 +642,14 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
 
     private static func loadCompiledModel(at url: URL, computeMode: ComputeMode) throws -> MLModel {
         try OwoCtlValidators.validateSafePath(url.path)
-        try SocketPathResolver.refuseSymlinksOnAncestors(url.path)
+        try SpeakPathPolicy.refuseSymlinksOnAncestors(url.path)
         let config = MLModelConfiguration()
         config.computeUnits = computeMode.mlComputeUnits
         return try MLModel(contentsOf: url, configuration: config)
     }
 
     private static func findModel(in directory: URL, preferredNames: [String]) -> URL? {
-        guard (try? SocketPathResolver.refuseSymlinksOnAncestors(directory.path)) != nil else {
+        guard (try? SpeakPathPolicy.refuseSymlinksOnAncestors(directory.path)) != nil else {
             return nil
         }
         for name in preferredNames {
@@ -663,7 +673,7 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
     private static func isVerifiedModelDirectory(_ url: URL) -> Bool {
         guard url.pathExtension == "mlmodelc" else { return false }
         guard (try? OwoCtlValidators.validateSafePath(url.path)) != nil else { return false }
-        guard (try? SocketPathResolver.refuseSymlinksOnAncestors(url.path)) != nil else { return false }
+        guard (try? SpeakPathPolicy.refuseSymlinksOnAncestors(url.path)) != nil else { return false }
         var st = Darwin.stat()
         guard Darwin.lstat(url.path, &st) == 0 else { return false }
         return (st.st_mode & S_IFMT) == S_IFDIR

@@ -1,123 +1,60 @@
 import Foundation
+@_exported import OwoCtlSwift
 
-/// Canonical `owo-ctl` v2 wire constants aligned with `owo-core-v2/crates/owo-ctl`.
+/// Canonical `OwO Speak` constants complementing `OwoCtlSwift`.
 public enum OwoCtlConstants {
-    public static let protocolName = "owo-ctl"
-    public static let protocolVersion = "2.0.0"
-    public static let minProtocolVersion = "2.0.0"
-    public static let maxSunPathBytes = 103
-    public static let maxFrameBytes = 262_144
+    public static let protocolName = PROTOCOL_NAME
+    public static let protocolVersion = ProtocolVersion.v2_0_0.description
+    public static let minProtocolVersion = ProtocolVersion.v2_0_0.description
+    public static let maxSunPathBytes = MAX_SUN_PATH_BYTES
+    public static let maxFrameBytes = MAX_FRAME_BYTES
     public static let maxStatePayloadBytes = 4_096
-    public static let maxJSONDepth = 64
-    public static let frameHeaderLen = 4
-    public static let cborReservedBit: UInt32 = 1 << 30
-    public static let inbandFrameBit: UInt32 = 1 << 31
-    public static let frameLenMask: UInt32 = 0x3FFF_FFFF
+    public static let maxJSONDepth = MAX_JSON_DEPTH
+    public static let frameHeaderLen = FRAME_HEADER_LEN
+    public static let cborReservedBit: UInt32 = CBOR_RESERVED_BIT
+    public static let inbandFrameBit: UInt32 = INBAND_FRAME_BIT
+    public static let frameLenMask: UInt32 = FRAME_LEN_MASK
     public static let speakServiceID = "speak"
     public static let speakVersion = "2.0.0"
     public static let maxOverlayTTLMs: UInt64 = 60_000
     public static let defaultOverlayTTLMs: UInt64 = 30_000
     public static let maxCapturePixelDimension = 8_192
     public static let maxCaptureTotalPixels = 16_777_216
+    public static let rmsShmFormat = "rms.f32x32.v1"
+    public static let rmsShmBandCount = 32
+    public static let rmsShmHeaderBytes = 16
+    public static let rmsShmTotalBytes = 4_096
+    public static let rmsShmPayloadBytes = rmsShmBandCount * MemoryLayout<Float>.size
+    public static let featureScmRights = "scm_rights"
 }
 
-/// Typed `owo-ctl` v2 protocol and transport errors.
-public enum OwoCtlError: Error, Sendable, Equatable, CustomStringConvertible {
-    case invalidFrame(String)
-    case frameTooLarge(length: Int, max: Int)
-    case jsonDepthExceeded(maxDepth: Int)
-    case invalidUTF8
-    case invalidParams(String)
-    case invalidPath(path: String, reason: String)
-    case symlinkRefused(String)
-    case insecurePermissions(path: String, mode: UInt32, reason: String)
-    case peerAuthFailed(String)
-    case peerUIDMismatch(peerUID: UInt32, expectedUID: UInt32)
-    case ioError(context: String, code: Int32)
-    case remoteError(code: String, message: String)
-
-    public var description: String {
-        switch self {
-        case .invalidFrame(let msg): return "invalid frame: \(msg)"
-        case .frameTooLarge(let len, let max): return "frame length \(len) exceeds max \(max)"
-        case .jsonDepthExceeded(let max): return "JSON nesting depth exceeds \(max)"
-        case .invalidUTF8: return "invalid UTF-8 wire payload"
-        case .invalidParams(let msg): return "invalid params: \(msg)"
-        case .invalidPath(let path, let reason): return "invalid path '\(path)': \(reason)"
-        case .symlinkRefused(let path): return "symlink refused at '\(path)'"
-        case .insecurePermissions(let path, let mode, let reason):
-            return "insecure permissions \(String(format: "0%o", mode)) on '\(path)': \(reason)"
-        case .peerAuthFailed(let msg): return "peer auth failed: \(msg)"
-        case .peerUIDMismatch(let peer, let expected):
-            return "peer UID \(peer) does not match expected UID \(expected)"
-        case .ioError(let context, let code):
-            return "I/O error in \(context): errno=\(code) (\(String(cString: strerror(code))))"
-        case .remoteError(let code, let message):
-            return "remote error [\(code)]: \(message)"
-        }
-    }
-}
-
-/// Wire validators matching `owo-core-v2/crates/owo-ctl/src/model.rs`.
+/// Speak-specific wire validators delegating core protocol rules to `OwoCtlSwift`.
 public enum OwoCtlValidators {
-    /// Validates `^[a-z0-9][a-z0-9-]{0,31}$` (bans `_` for MCP namespace safety).
     public static func isValidServiceID(_ s: String) -> Bool {
-        let bytes = Array(s.utf8)
-        guard !bytes.isEmpty, bytes.count <= 32 else { return false }
-        guard isLowerOrDigit(bytes[0]) else { return false }
-        return bytes.dropFirst().allSatisfy { isLowerOrDigit($0) || $0 == UInt8(ascii: "-") }
+        OwoCtlSwift.isValidServiceId(s)
     }
 
-    /// Validates concrete single-host `host_id` (rejects wildcard `"all"`).
     public static func validateOptionalConcreteHostID(_ hostID: String?) throws {
         guard let hostID else { return }
-        guard hostID != "all", isValidServiceID(hostID) else {
+        guard hostID != "all", OwoCtlSwift.isValidServiceId(hostID) else {
             throw OwoCtlError.invalidParams("invalid concrete host_id '\(hostID)'")
         }
     }
 
-    /// Validates `^[a-z0-9][a-z0-9-]{0,31}\.[a-z][a-z0-9_]{0,63}$`.
     public static func isValidCommandName(_ s: String) -> Bool {
-        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 2 else { return false }
-        let svc = String(parts[0])
-        let action = String(parts[1])
-        return isValidServiceID(svc) && action.utf8.count <= 64 && isLowerIdent(action)
+        OwoCtlSwift.isValidCommandName(s)
     }
 
-    /// Validates `^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_]*)*$` with length `2..=64`.
     public static func isValidMethodName(_ s: String) -> Bool {
-        let count = s.utf8.count
-        guard (2...64).contains(count) else { return false }
-        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
-        guard let first = parts.first else { return false }
-        let fb = Array(first.utf8)
-        guard !fb.isEmpty, isLower(fb[0]),
-              fb.dropFirst().allSatisfy({ isLowerOrDigit($0) || $0 == UInt8(ascii: "_") || $0 == UInt8(ascii: "-") })
-        else { return false }
-        return parts.dropFirst().allSatisfy { isLowerIdent(String($0)) }
+        OwoCtlSwift.isValidMethodName(s)
     }
 
-    /// Validates `^[a-z][a-z0-9-]{0,31}(\.[a-z][a-z0-9_]*){1,3}$` (`<= 64` bytes).
     public static func isValidEventTopic(_ s: String) -> Bool {
-        let count = s.utf8.count
-        guard count >= 3, count <= 64 else { return false }
-        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
-        guard (2...4).contains(parts.count), let first = parts.first else { return false }
-        let fb = Array(first.utf8)
-        guard !fb.isEmpty, fb.count <= 32, isLower(fb[0]),
-              fb.dropFirst().allSatisfy({ isLowerOrDigit($0) || $0 == UInt8(ascii: "-") })
-        else { return false }
-        return parts.dropFirst().allSatisfy { isLowerIdent(String($0)) }
+        OwoCtlSwift.isValidEventTopic(s)
     }
 
-    /// Validates `^[a-z0-9][a-z0-9_.-]{0,63}$`.
     public static func isValidStateKey(_ s: String) -> Bool {
-        let bytes = Array(s.utf8)
-        guard !bytes.isEmpty, bytes.count <= 64, isLowerOrDigit(bytes[0]) else { return false }
-        return bytes.dropFirst().allSatisfy {
-            isLowerOrDigit($0) || $0 == UInt8(ascii: "_") || $0 == UInt8(ascii: ".") || $0 == UInt8(ascii: "-")
-        }
+        OwoCtlSwift.isValidStateKey(s)
     }
 
     /// Validates `^[a-z0-9][a-z0-9_-]{0,31}$`.
@@ -173,645 +110,93 @@ public enum OwoCtlValidators {
         }
     }
 
-    private static func isLower(_ b: UInt8) -> Bool {
-        b >= UInt8(ascii: "a") && b <= UInt8(ascii: "z")
-    }
-
     private static func isLowerOrDigit(_ b: UInt8) -> Bool {
-        isLower(b) || (b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9"))
-    }
-
-    private static func isLowerIdent(_ s: String) -> Bool {
-        let bytes = Array(s.utf8)
-        guard !bytes.isEmpty, isLower(bytes[0]) else { return false }
-        return bytes.dropFirst().allSatisfy { isLowerOrDigit($0) || $0 == UInt8(ascii: "_") }
+        (b >= UInt8(ascii: "a") && b <= UInt8(ascii: "z"))
+            || (b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9"))
     }
 }
 
-/// Wire error object inside `res` (`ok: false`) envelopes.
-public struct WireErrorObject: Sendable, Equatable, Codable {
-    public let code: String
-    public let message: String
-    public let retryable: Bool?
+// MARK: - OwoCtlSwift Convenience Extensions
 
-    public init(code: String, message: String, retryable: Bool? = nil) {
-        self.code = code
-        // Cap error messages to 1024 UTF-8 bytes per `owo-ctl/src/error.rs`.
-        if message.utf8.count > 1_024 {
-            self.message = String(message.prefix(1_020)) + "..."
-        } else {
-            self.message = message
+public extension JSONValue {
+    static func fromUInt64(_ value: UInt64) -> JSONValue {
+        .uint(value)
+    }
+
+    var uint64Value: UInt64? {
+        uintValue
+    }
+
+    static func fromEncodable<T: Encodable>(_ value: T) throws -> [String: JSONValue] {
+        let data = try JSONEncoder().encode(value)
+        let decoded = try JSONDecoder().decode(JSONValue.self, from: data)
+        guard case .object(let map) = decoded else {
+            throw OwoCtlError.invalidParams("expected encoded JSON object")
         }
-        self.retryable = retryable
+        return map
+    }
+
+    func decode<T: Decodable>(_ type: T.Type) throws -> T {
+        let data = try encodeUTF8()
+        return try JSONDecoder().decode(type, from: data)
     }
 }
 
-/// Top-level `owo-ctl` v2 wire envelope matching `owo-core-v2/crates/owo-ctl/src/model.rs`.
-public enum WireEnvelope: Sendable, Equatable {
-    case req(id: UInt64, method: String, params: [String: JSONValue])
-    case resOk(id: UInt64, result: [String: JSONValue])
-    case resErr(id: UInt64, error: WireErrorObject)
-    case notify(method: String, seq: UInt64?, tsMs: UInt64?, params: [String: JSONValue])
-    case ping(tsMs: UInt64)
-    case pong(tsMs: UInt64)
-
-    public func validate() throws {
-        switch self {
-        case .req(let id, let method, _):
-            guard id >= 1 else {
-                throw OwoCtlError.invalidParams("req.id must be >= 1")
-            }
-            guard OwoCtlValidators.isValidMethodName(method) else {
-                throw OwoCtlError.invalidParams("invalid req.method '\(method)'")
-            }
-        case .resOk(let id, _):
-            guard id >= 1 else {
-                throw OwoCtlError.invalidParams("res.id must be >= 1")
-            }
-        case .resErr(let id, let error):
-            guard id >= 1 else {
-                throw OwoCtlError.invalidParams("res.id must be >= 1")
-            }
-            guard !error.code.isEmpty, !error.message.isEmpty else {
-                throw OwoCtlError.invalidParams("res.error requires non-empty code and message")
-            }
-        case .notify(let method, _, _, _):
-            guard OwoCtlValidators.isValidMethodName(method) else {
-                throw OwoCtlError.invalidParams("invalid notify.method '\(method)'")
-            }
-        case .ping, .pong:
-            break
-        }
-    }
-
-    public func toJSONObject() -> [String: JSONValue] {
-        switch self {
-        case .req(let id, let method, let params):
-            return [
-                "type": .string("req"),
-                "id": JSONValue.fromUInt64(id),
-                "method": .string(method),
-                "params": .object(params),
-            ]
-        case .resOk(let id, let result):
-            return [
-                "type": .string("res"),
-                "id": JSONValue.fromUInt64(id),
-                "ok": .bool(true),
-                "result": .object(result),
-            ]
-        case .resErr(let id, let error):
-            var errObj: [String: JSONValue] = [
-                "code": .string(error.code),
-                "message": .string(error.message),
-            ]
-            if let retryable = error.retryable {
-                errObj["retryable"] = .bool(retryable)
-            }
-            return [
-                "type": .string("res"),
-                "id": JSONValue.fromUInt64(id),
-                "ok": .bool(false),
-                "error": .object(errObj),
-            ]
-        case .notify(let method, let seq, let tsMs, let params):
-            var obj: [String: JSONValue] = [
-                "type": .string("notify"),
-                "method": .string(method),
-                "params": .object(params),
-            ]
-            if let seq { obj["seq"] = JSONValue.fromUInt64(seq) }
-            if let tsMs { obj["ts_ms"] = JSONValue.fromUInt64(tsMs) }
-            return obj
-        case .ping(let tsMs):
-            return [
-                "type": .string("ping"),
-                "ts_ms": JSONValue.fromUInt64(tsMs),
-            ]
-        case .pong(let tsMs):
-            return [
-                "type": .string("pong"),
-                "ts_ms": JSONValue.fromUInt64(tsMs),
-            ]
-        }
-    }
-
-    public static func fromJSONObject(_ obj: [String: JSONValue]) throws -> WireEnvelope {
-        guard let kind = obj["type"]?.stringValue else {
-            throw OwoCtlError.invalidFrame("envelope missing string field 'type'")
-        }
-        let env: WireEnvelope
-        switch kind {
-        case "req":
-            guard let id = obj["id"]?.uint64Value, id >= 1,
-                  let method = obj["method"]?.stringValue,
-                  let params = obj["params"]?.objectValue
-            else {
-                throw OwoCtlError.invalidFrame("malformed req envelope")
-            }
-            env = .req(id: id, method: method, params: params)
-        case "res":
-            guard let id = obj["id"]?.uint64Value, id >= 1,
-                  let ok = obj["ok"]?.boolValue
-            else {
-                throw OwoCtlError.invalidFrame("malformed res envelope")
-            }
-            if ok {
-                guard let result = obj["result"]?.objectValue else {
-                    throw OwoCtlError.invalidFrame("res ok=true missing result object")
-                }
-                env = .resOk(id: id, result: result)
-            } else {
-                guard let errObj = obj["error"]?.objectValue,
-                      let code = errObj["code"]?.stringValue,
-                      let message = errObj["message"]?.stringValue
-                else {
-                    throw OwoCtlError.invalidFrame("res ok=false missing valid error object")
-                }
-                env = .resErr(
-                    id: id,
-                    error: WireErrorObject(code: code, message: message, retryable: errObj["retryable"]?.boolValue)
-                )
-            }
-        case "notify":
-            guard let method = obj["method"]?.stringValue,
-                  let params = obj["params"]?.objectValue
-            else {
-                throw OwoCtlError.invalidFrame("malformed notify envelope")
-            }
-            var seq: UInt64? = nil
-            if let rawSeq = obj["seq"], rawSeq != .null {
-                guard let parsed = rawSeq.uint64Value else {
-                    throw OwoCtlError.invalidFrame("notify.seq must be an unsigned integer")
-                }
-                seq = parsed
-            }
-            var tsMs: UInt64? = nil
-            if let rawTs = obj["ts_ms"], rawTs != .null {
-                guard let parsed = rawTs.uint64Value else {
-                    throw OwoCtlError.invalidFrame("notify.ts_ms must be an unsigned integer")
-                }
-                tsMs = parsed
-            }
-            env = .notify(method: method, seq: seq, tsMs: tsMs, params: params)
-        case "ping":
-            guard let ts = obj["ts_ms"]?.uint64Value else {
-                throw OwoCtlError.invalidFrame("ping missing unsigned ts_ms")
-            }
-            env = .ping(tsMs: ts)
-        case "pong":
-            guard let ts = obj["ts_ms"]?.uint64Value else {
-                throw OwoCtlError.invalidFrame("pong missing unsigned ts_ms")
-            }
-            env = .pong(tsMs: ts)
-        default:
-            throw OwoCtlError.invalidFrame("unknown envelope type '\(kind)'")
-        }
-        try env.validate()
-        return env
-    }
-}
-
-/// Sans-IO `u32 BE` length-prefixed UTF-8 JSON codec matching `owo-ctl/src/codec.rs`.
-public enum OwoCtlCodec {
-    public static func checkJSONDepth(_ raw: Data, maxDepth: Int = OwoCtlConstants.maxJSONDepth) throws {
-        var depth = 0
-        var inString = false
-        var escaped = false
-
-        for byte in raw {
-            if inString {
-                if escaped {
-                    escaped = false
-                } else if byte == UInt8(ascii: "\\") {
-                    escaped = true
-                } else if byte == UInt8(ascii: "\"") {
-                    inString = false
-                }
-                continue
-            }
-            switch byte {
-            case UInt8(ascii: "\""):
-                inString = true
-            case UInt8(ascii: "{"), UInt8(ascii: "["):
-                depth += 1
-                if depth > maxDepth {
-                    throw OwoCtlError.jsonDepthExceeded(maxDepth: maxDepth)
-                }
-            case UInt8(ascii: "}"), UInt8(ascii: "]"):
-                if depth > 0 { depth -= 1 }
-            default:
-                break
-            }
-        }
-    }
-
-    /// Validates a 4-byte `u32 BE` JSON control frame header before allocating payload storage.
-    public static func validateFrameLength(
-        _ declaredWord: UInt32,
-        maxFrameBytes: Int = OwoCtlConstants.maxFrameBytes
-    ) throws -> Int {
-        let cap = min(maxFrameBytes, OwoCtlConstants.maxFrameBytes)
-        if (declaredWord & OwoCtlConstants.cborReservedBit) != 0 {
-            throw OwoCtlError.invalidFrame("reserved CBOR frame header bit 30 is set")
-        }
-        if (declaredWord & OwoCtlConstants.inbandFrameBit) != 0 {
-            throw OwoCtlError.invalidFrame("unexpected inband binary frame (bit 31 = 1) on JSON control decoder")
-        }
-        let maskedLen = Int(declaredWord & OwoCtlConstants.frameLenMask)
-        if maskedLen > cap {
-            throw OwoCtlError.frameTooLarge(length: maskedLen, max: cap)
-        }
-        if maskedLen == 0 {
-            throw OwoCtlError.invalidFrame("zero-length frame is forbidden")
-        }
-        return maskedLen
-    }
-
-    public static func encodeFrame(
-        _ envelope: WireEnvelope,
-        maxFrameBytes: Int = OwoCtlConstants.maxFrameBytes
-    ) throws -> Data {
-        try envelope.validate()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let payload = try encoder.encode(JSONValue.object(envelope.toJSONObject()))
-        let cap = min(maxFrameBytes, OwoCtlConstants.maxFrameBytes)
-        guard !payload.isEmpty else {
-            throw OwoCtlError.invalidFrame("serialized envelope cannot be empty")
-        }
-        guard payload.count <= cap else {
-            throw OwoCtlError.frameTooLarge(length: payload.count, max: cap)
-        }
-        var lenBE = UInt32(payload.count).bigEndian
-        var frame = Data(capacity: OwoCtlConstants.frameHeaderLen + payload.count)
-        withUnsafeBytes(of: &lenBE) { frame.append(contentsOf: $0) }
-        frame.append(payload)
-        return frame
-    }
-
-    public static func decodePayload(_ payload: Data) throws -> WireEnvelope {
-        guard !payload.isEmpty else {
-            throw OwoCtlError.invalidFrame("zero-length payload is forbidden")
-        }
-        if let last = payload.last, last == UInt8(ascii: "\n") || last == UInt8(ascii: "\r") {
-            throw OwoCtlError.invalidFrame("trailing CR/LF is forbidden on wire frames")
-        }
-        guard String(data: payload, encoding: .utf8) != nil else {
-            throw OwoCtlError.invalidUTF8
-        }
-        try checkJSONDepth(payload, maxDepth: OwoCtlConstants.maxJSONDepth)
-        let decoded: JSONValue
-        do {
-            decoded = try JSONDecoder().decode(JSONValue.self, from: payload)
-        } catch {
-            throw OwoCtlError.invalidFrame("malformed JSON envelope: \(error)")
-        }
-        guard case .object(let obj) = decoded else {
-            throw OwoCtlError.invalidFrame("envelope must be a JSON object")
-        }
-        return try WireEnvelope.fromJSONObject(obj)
-    }
-
-    public static func decodeFrame(
-        _ frameBytes: Data,
-        maxFrameBytes: Int = OwoCtlConstants.maxFrameBytes
-    ) throws -> WireEnvelope {
-        guard frameBytes.count >= OwoCtlConstants.frameHeaderLen else {
-            throw OwoCtlError.invalidFrame("frame shorter than 4-byte length prefix")
-        }
-        let b0 = UInt32(frameBytes[frameBytes.startIndex]) << 24
-        let b1 = UInt32(frameBytes[frameBytes.startIndex + 1]) << 16
-        let b2 = UInt32(frameBytes[frameBytes.startIndex + 2]) << 8
-        let b3 = UInt32(frameBytes[frameBytes.startIndex + 3])
-        let word = b0 | b1 | b2 | b3
-        let expectedLen = try validateFrameLength(word, maxFrameBytes: maxFrameBytes)
-        let payload = frameBytes.dropFirst(OwoCtlConstants.frameHeaderLen)
-        guard payload.count == expectedLen else {
-            throw OwoCtlError.invalidFrame("declared length \(expectedLen) does not match payload length \(payload.count)")
-        }
-        return try decodePayload(Data(payload))
-    }
-}
-
-// MARK: - Protocol DTOs (matching owo-ctl/src/model.rs)
-
-public enum PeerRole: String, Sendable, Equatable, Codable {
-    case product
-    case client
-}
-
-public struct ClientIdentity: Sendable, Equatable, Codable {
-    public let serviceId: String?
-    public let pid: UInt32
-    public let version: String
-    public let instanceId: String
-
-    enum CodingKeys: String, CodingKey {
-        case serviceId = "service_id"
-        case pid, version
-        case instanceId = "instance_id"
-    }
-
-    public init(serviceId: String?, pid: UInt32, version: String, instanceId: String) {
-        self.serviceId = serviceId
-        self.pid = pid
-        self.version = version
-        self.instanceId = instanceId
-    }
-}
-
-public struct HelloParams: Sendable, Equatable, Codable {
-    public let protocolName: String
-    public let protocolVersion: String
-    public let minProtocolVersion: String
-    public let maxFrameBytes: UInt32
-    public let role: PeerRole
-    public let client: ClientIdentity
-    public let capabilities: [String]
-    public let features: [String]
-
-    enum CodingKeys: String, CodingKey {
-        case protocolName = "protocol"
-        case protocolVersion = "protocol_version"
-        case minProtocolVersion = "min_protocol_version"
-        case maxFrameBytes = "max_frame_bytes"
-        case role, client, capabilities, features
-    }
-
-    public init(
-        serviceId: String = OwoCtlConstants.speakServiceID,
-        pid: UInt32 = UInt32(ProcessInfo.processInfo.processIdentifier),
-        version: String = OwoCtlConstants.speakVersion,
-        instanceId: String = UUID().uuidString.lowercased(),
-        capabilities: [String] = ["commands", "events", "state", "ui_surface"],
-        features: [String] = ["rpc_cancel"]
-    ) {
-        self.protocolName = OwoCtlConstants.protocolName
-        self.protocolVersion = OwoCtlConstants.protocolVersion
-        self.minProtocolVersion = OwoCtlConstants.minProtocolVersion
-        self.maxFrameBytes = UInt32(OwoCtlConstants.maxFrameBytes)
-        self.role = .product
-        self.client = ClientIdentity(serviceId: serviceId, pid: pid, version: version, instanceId: instanceId)
-        self.capabilities = capabilities
-        self.features = features
-    }
-}
-
-public struct HelloResult: Sendable, Equatable, Codable {
-    public let protocolName: String
-    public let negotiatedProtocolVersion: String
-    public let daemonVersion: String
-    public let sessionId: String
-    public let maxFrameBytes: UInt32
-    public let pingIntervalMs: UInt64
-    public let idleTimeoutMs: UInt64
-    public let hubEpoch: UInt64?
-
-    enum CodingKeys: String, CodingKey {
-        case protocolName = "protocol"
-        case negotiatedProtocolVersion = "negotiated_protocol_version"
-        case daemonVersion = "daemon_version"
-        case sessionId = "session_id"
-        case maxFrameBytes = "max_frame_bytes"
-        case pingIntervalMs = "ping_interval_ms"
-        case idleTimeoutMs = "idle_timeout_ms"
-        case hubEpoch = "hub_epoch"
-    }
-}
-
-public struct CommandSpec: Sendable, Equatable, Codable {
-    public let name: String
-    public let description: String
-    public let inputSchema: [String: JSONValue]
-    public let outputSchema: [String: JSONValue]
-    public let riskTier: String
-    public let requiresApproval: Bool
-    public let idempotent: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case name, description
-        case inputSchema = "input_schema"
-        case outputSchema = "output_schema"
-        case riskTier = "risk_tier"
-        case requiresApproval = "requires_approval"
-        case idempotent
-    }
-
-    public init(
-        name: String,
-        description: String,
-        inputSchema: [String: JSONValue] = ["type": .string("object"), "additionalProperties": .bool(false), "properties": .object([:])],
-        outputSchema: [String: JSONValue] = ["type": .string("object"), "properties": .object([:])],
-        riskTier: String = "write",
-        requiresApproval: Bool = false,
-        idempotent: Bool = false
-    ) {
-        self.name = name
-        self.description = description
-        self.inputSchema = inputSchema
-        self.outputSchema = outputSchema
-        self.riskTier = riskTier
-        self.requiresApproval = requiresApproval
-        self.idempotent = idempotent
-    }
-}
-
-public struct EventSpec: Sendable, Equatable, Codable {
-    public let topic: String
-    public let description: String
-
-    public init(topic: String, description: String) {
-        self.topic = topic
-        self.description = description
-    }
-}
-
-public struct SurfaceSpec: Sendable, Equatable, Codable {
-    public let surface: String
-    public let path: String?
-    public let title: String
-    public let description: String
-    public let supportsCapture: Bool
-    public let supportsInject: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case surface, path, title, description
-        case supportsCapture = "supports_capture"
-        case supportsInject = "supports_inject"
-    }
-
-    public init(
-        surface: String,
-        path: String? = nil,
-        title: String,
-        description: String,
-        supportsCapture: Bool = true,
-        supportsInject: Bool = true
-    ) {
-        self.surface = surface
-        self.path = path
-        self.title = title
-        self.description = description
-        self.supportsCapture = supportsCapture
-        self.supportsInject = supportsInject
-    }
-}
-
-public struct MacroLayerTrigger: Sendable, Equatable, Codable {
-    public let serviceId: String
-    public let key: String
-    public let summaryState: String?
-
-    enum CodingKeys: String, CodingKey {
-        case serviceId = "service_id"
-        case key
-        case summaryState = "summary_state"
-    }
-
-    public init(serviceId: String, key: String, summaryState: String? = nil) {
-        self.serviceId = serviceId
-        self.key = key
-        self.summaryState = summaryState
-    }
-}
-
-public struct MacroLayerSpec: Sendable, Equatable, Codable {
-    public let layerId: String
-    public let whenState: MacroLayerTrigger
-    public let ttlMs: UInt64?
-
-    enum CodingKeys: String, CodingKey {
-        case layerId = "layer_id"
-        case whenState = "when_state"
-        case ttlMs = "ttl_ms"
-    }
-
-    public init(layerId: String, whenState: MacroLayerTrigger, ttlMs: UInt64? = nil) {
-        self.layerId = layerId
-        self.whenState = whenState
-        self.ttlMs = ttlMs
-    }
-}
-
-public struct AbilityManifest: Sendable, Equatable, Codable {
-    public let commands: [CommandSpec]
-    public let events: [EventSpec]
-    public let surfaces: [SurfaceSpec]
-    public let macroLayers: [MacroLayerSpec]
-
-    enum CodingKeys: String, CodingKey {
-        case commands, events, surfaces
-        case macroLayers = "macro_layers"
-    }
-
-    public init(
-        commands: [CommandSpec],
-        events: [EventSpec],
-        surfaces: [SurfaceSpec],
-        macroLayers: [MacroLayerSpec]
-    ) {
-        self.commands = commands
-        self.events = events
-        self.surfaces = surfaces
-        self.macroLayers = macroLayers
-    }
-
-    /// Validates manifest schema limits and ensures every command belongs to `serviceID` when supplied
-    /// (enforcing `owo-cli/src/mcp.rs` anti-spoofing rule `svc == service_id`).
-    public func validate(forServiceID serviceID: String? = nil) throws {
-        guard commands.count <= 256 else {
-            throw OwoCtlError.invalidParams("abilities.commands exceeds 256")
-        }
-        for cmd in commands {
-            guard OwoCtlValidators.isValidCommandName(cmd.name) else {
-                throw OwoCtlError.invalidParams("invalid command name '\(cmd.name)'")
-            }
-            if let serviceID, !cmd.name.hasPrefix("\(serviceID).") {
-                throw OwoCtlError.invalidParams("command '\(cmd.name)' does not match service_id '\(serviceID)'")
-            }
-            guard !cmd.description.isEmpty, cmd.description.count <= 512 else {
-                throw OwoCtlError.invalidParams("invalid command description for '\(cmd.name)'")
-            }
-        }
-        for ev in events {
-            guard OwoCtlValidators.isValidEventTopic(ev.topic) else {
-                throw OwoCtlError.invalidParams("invalid event topic '\(ev.topic)'")
-            }
-        }
-        for surf in surfaces {
-            guard OwoCtlValidators.isValidSurfaceID(surf.surface) else {
-                throw OwoCtlError.invalidParams("invalid surface id '\(surf.surface)'")
-            }
-        }
-        for layer in macroLayers {
-            guard OwoCtlValidators.isValidStateKey(layer.layerId),
-                  OwoCtlValidators.isValidServiceID(layer.whenState.serviceId),
-                  OwoCtlValidators.isValidStateKey(layer.whenState.key)
-            else {
-                throw OwoCtlError.invalidParams("invalid macro_layer '\(layer.layerId)'")
-            }
-            if let ttl = layer.ttlMs, !(1...3_600_000).contains(ttl) {
-                throw OwoCtlError.invalidParams("invalid macro_layer ttl_ms \(ttl)")
-            }
+public extension AbilityManifest {
+    /// Validates `AbilityManifest` via `OwoCtlSwift` and enforces the `"\(serviceID)."` command namespace prefix.
+    func validate(forServiceID serviceID: String) throws {
+        try validate()
+        let requiredPrefix = "\(serviceID)."
+        for cmd in commands where !cmd.name.hasPrefix(requiredPrefix) {
+            throw OwoCtlError.invalidParams(
+                "command '\(cmd.name)' must start with '\(requiredPrefix)' for service '\(serviceID)'"
+            )
         }
     }
 }
 
-public struct RegisterParams: Sendable, Equatable, Codable {
-    public let serviceId: String
-    public let version: String
-    public let pid: UInt32
-    public let hostId: String?
-    public let capabilities: [String]
-    public let abilities: AbilityManifest
-
-    enum CodingKeys: String, CodingKey {
-        case serviceId = "service_id"
-        case version, pid
-        case hostId = "host_id"
-        case capabilities, abilities
-    }
-
-    public init(
-        serviceId: String = OwoCtlConstants.speakServiceID,
-        version: String = OwoCtlConstants.speakVersion,
-        pid: UInt32 = UInt32(ProcessInfo.processInfo.processIdentifier),
-        hostId: String? = "local",
-        capabilities: [String] = ["commands", "events", "state", "ui_surface"],
-        abilities: AbilityManifest
-    ) {
-        self.serviceId = serviceId
-        self.version = version
-        self.pid = pid
-        self.hostId = hostId
-        self.capabilities = capabilities
-        self.abilities = abilities
-    }
-
-    public func validate() throws {
-        guard OwoCtlValidators.isValidServiceID(serviceId) else {
-            throw OwoCtlError.invalidParams("invalid service_id '\(serviceId)'")
-        }
-        guard pid >= 1 else {
-            throw OwoCtlError.invalidParams("register.pid must be >= 1")
-        }
-        try OwoCtlValidators.validateOptionalConcreteHostID(hostId)
-        try abilities.validate(forServiceID: serviceId)
+public extension HelloParams {
+    static func speakDefault(
+        instanceId: String = "speak-\(UUID().uuidString.prefix(8).lowercased())",
+        pid: UInt32 = UInt32(max(1, ProcessInfo.processInfo.processIdentifier))
+    ) -> HelloParams {
+        HelloParams(
+            protocolName: PROTOCOL_NAME,
+            protocolVersion: .v2_0_0,
+            minProtocolVersion: .v2_0_0,
+            specVersion: "2.0.0",
+            maxFrameBytes: UInt32(MAX_FRAME_BYTES),
+            role: .product,
+            client: ClientIdentity(
+                serviceId: OwoCtlConstants.speakServiceID,
+                version: OwoCtlConstants.speakVersion,
+                pid: pid,
+                instanceId: instanceId
+            ),
+            capabilities: ["commands", "state", "events", "streams"],
+            features: [FEATURE_INBAND_STREAMS, FEATURE_RPC_CANCEL, OwoCtlConstants.featureScmRights],
+            requiredFeatures: []
+        )
     }
 }
 
-public struct RegisterResult: Sendable, Equatable, Codable {
-    public let registered: Bool
-    public let serviceId: String
-    public let registryRev: UInt64
-
-    enum CodingKeys: String, CodingKey {
-        case registered
-        case serviceId = "service_id"
-        case registryRev = "registry_rev"
+public extension RegisterParams {
+    static func speakDefault(
+        abilities: AbilityManifest,
+        pid: UInt32 = UInt32(max(1, ProcessInfo.processInfo.processIdentifier))
+    ) -> RegisterParams {
+        RegisterParams(
+            serviceId: OwoCtlConstants.speakServiceID,
+            version: OwoCtlConstants.speakVersion,
+            pid: pid,
+            hostId: "local",
+            capabilities: ["commands", "state", "events", "streams"],
+            abilities: abilities
+        )
     }
 }
+
+// MARK: - Speak-Specific Control-Plane DTOs (Not Present in OwoCtlSwift)
 
 public struct StatePublishParams: Sendable, Equatable, Codable {
     public let serviceId: String
@@ -850,9 +235,9 @@ public struct StatePublishParams: Sendable, Equatable, Codable {
             throw OwoCtlError.invalidParams("invalid state key '\(key)'")
         }
         try OwoCtlValidators.validateOptionalConcreteHostID(hostId)
-        let encoded = try JSONEncoder().encode(payload)
+        let encoded = try JSONValue.object(payload).encodeUTF8()
         if encoded.count > OwoCtlConstants.maxStatePayloadBytes {
-            throw OwoCtlError.frameTooLarge(length: encoded.count, max: OwoCtlConstants.maxStatePayloadBytes)
+            throw OwoCtlError.frameTooLarge(len: encoded.count, max: OwoCtlConstants.maxStatePayloadBytes)
         }
     }
 }
@@ -868,61 +253,150 @@ public struct CallContext: Sendable, Equatable {
     }
 }
 
-public struct ServiceCallParams: Sendable, Equatable, Codable {
+/// Negotiable `stream.open` transport modes matching `owo-ctl/src/stream.rs`.
+public enum SpeakStreamTransport: String, Sendable, Equatable, Codable {
+    case fd
+    case shm
+    case inband
+}
+
+/// Expected POSIX FD kind verified via `fstat(2)` on `SCM_RIGHTS` receipt.
+public enum SpeakStreamFdKind: String, Sendable, Equatable, Codable {
+    case socket
+    case shm
+    case blob
+}
+
+/// `stream.open` request parameters (accepting both `owod` `transports`/`purpose` and direct `kind`/`format`).
+public struct SpeakStreamOpenParams: Sendable, Equatable {
     public let serviceId: String
-    public let action: String
-    public let arguments: [String: JSONValue]
-    public let timeoutMs: UInt64?
-    public let callStack: [String]?
-    public let deadlineUnixMs: UInt64?
-    public let idempotencyKey: String?
-    public let targetHost: String?
-    public let approvalToken: String?
+    public let purpose: String
+    public let format: String
+    public let transports: [SpeakStreamTransport]
+    public let fdKind: SpeakStreamFdKind?
+    public let maxBytes: UInt64?
+    public let hostId: String?
+
+    public init(
+        serviceId: String = OwoCtlConstants.speakServiceID,
+        purpose: String = OwoCtlConstants.rmsShmFormat,
+        format: String = OwoCtlConstants.rmsShmFormat,
+        transports: [SpeakStreamTransport] = [.shm],
+        fdKind: SpeakStreamFdKind? = .shm,
+        maxBytes: UInt64? = UInt64(OwoCtlConstants.rmsShmTotalBytes),
+        hostId: String? = nil
+    ) {
+        self.serviceId = serviceId
+        self.purpose = purpose
+        self.format = format
+        self.transports = transports
+        self.fdKind = fdKind
+        self.maxBytes = maxBytes
+        self.hostId = hostId
+    }
+
+    public static func parse(from params: [String: JSONValue]) throws -> SpeakStreamOpenParams {
+        if params["unix_path"] != nil || params["direct_socket_path"] != nil {
+            throw OwoCtlError.invalidParams("legacy side-socket keys (unix_path/direct_socket_path) are forbidden")
+        }
+        let serviceId = params["service_id"]?.stringValue ?? OwoCtlConstants.speakServiceID
+        let format = params["format"]?.stringValue ?? params["purpose"]?.stringValue ?? OwoCtlConstants.rmsShmFormat
+        let purpose = params["purpose"]?.stringValue ?? format
+
+        var parsedTransports: [SpeakStreamTransport] = []
+        if let rawKind = params["kind"]?.stringValue {
+            guard let t = SpeakStreamTransport(rawValue: rawKind) else {
+                throw OwoCtlError.invalidParams("unsupported stream kind '\(rawKind)' (allowed: shm)")
+            }
+            parsedTransports = [t]
+        } else if let arr = params["transports"]?.arrayValue {
+            for item in arr {
+                guard let s = item.stringValue, let t = SpeakStreamTransport(rawValue: s) else {
+                    throw OwoCtlError.invalidParams("unsupported stream transport in transports[]")
+                }
+                if parsedTransports.contains(t) {
+                    throw OwoCtlError.invalidParams("duplicate stream transport '\(s)'")
+                }
+                parsedTransports.append(t)
+            }
+        } else {
+            parsedTransports = [.shm]
+        }
+
+        let fdKind: SpeakStreamFdKind?
+        if let rawFdKind = params["fd_kind"]?.stringValue {
+            guard let parsed = SpeakStreamFdKind(rawValue: rawFdKind) else {
+                throw OwoCtlError.invalidParams("unsupported fd_kind '\(rawFdKind)'")
+            }
+            fdKind = parsed
+        } else {
+            fdKind = parsedTransports.contains(.shm) ? .shm : nil
+        }
+
+        let maxBytes = params["max_bytes"]?.uint64Value
+        let hostId = params["host_id"]?.stringValue
+        let decoded = SpeakStreamOpenParams(
+            serviceId: serviceId,
+            purpose: purpose,
+            format: format,
+            transports: parsedTransports,
+            fdKind: fdKind,
+            maxBytes: maxBytes,
+            hostId: hostId
+        )
+        try decoded.validate()
+        return decoded
+    }
+
+    public func validate() throws {
+        guard OwoCtlValidators.isValidServiceID(serviceId) else {
+            throw OwoCtlError.invalidParams("invalid service_id '\(serviceId)'")
+        }
+        guard OwoCtlValidators.isValidStateKey(purpose) else {
+            throw OwoCtlError.invalidParams("invalid stream purpose '\(purpose)'")
+        }
+        guard !transports.isEmpty, transports.count <= 3 else {
+            throw OwoCtlError.invalidParams("stream.open transports length must be 1..=3")
+        }
+        try OwoCtlValidators.validateOptionalConcreteHostID(hostId)
+        if let maxBytes, maxBytes == 0 || maxBytes > UInt64(RmsShmSlot.maxShmBytes) {
+            throw OwoCtlError.invalidParams("stream.open max_bytes \(maxBytes) out of bounds")
+        }
+    }
+}
+
+/// `stream.open` result advertising the `rms.f32x32.v1` 4 KiB `shm` slot.
+public struct SpeakStreamOpenResult: Sendable, Equatable, Codable {
+    public let streamId: UInt32
+    public let transport: SpeakStreamTransport
+    public let kind: String
+    public let fdKind: SpeakStreamFdKind
+    public let format: String
+    public let shmBytes: UInt64
 
     enum CodingKeys: String, CodingKey {
-        case serviceId = "service_id"
-        case action, arguments
-        case timeoutMs = "timeout_ms"
-        case callStack = "call_stack"
-        case deadlineUnixMs = "deadline_unix_ms"
-        case idempotencyKey = "idempotency_key"
-        case targetHost = "target_host"
-        case approvalToken = "approval_token"
+        case streamId = "stream_id"
+        case transport
+        case kind
+        case fdKind = "fd_kind"
+        case format
+        case shmBytes = "shm_bytes"
     }
 
     public init(
-        serviceId: String,
-        action: String,
-        arguments: [String: JSONValue] = [:],
-        timeoutMs: UInt64? = 2_000,
-        callStack: [String]? = nil,
-        deadlineUnixMs: UInt64? = nil,
-        idempotencyKey: String? = nil,
-        targetHost: String? = nil,
-        approvalToken: String? = nil
+        streamId: UInt32,
+        transport: SpeakStreamTransport = .shm,
+        kind: String = "shm",
+        fdKind: SpeakStreamFdKind = .shm,
+        format: String = OwoCtlConstants.rmsShmFormat,
+        shmBytes: UInt64 = UInt64(OwoCtlConstants.rmsShmTotalBytes)
     ) {
-        self.serviceId = serviceId
-        self.action = action
-        self.arguments = arguments
-        self.timeoutMs = timeoutMs
-        self.callStack = callStack
-        self.deadlineUnixMs = deadlineUnixMs
-        self.idempotencyKey = idempotencyKey
-        self.targetHost = targetHost
-        self.approvalToken = approvalToken
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        serviceId = try c.decode(String.self, forKey: .serviceId)
-        action = try c.decode(String.self, forKey: .action)
-        arguments = try c.decodeIfPresent([String: JSONValue].self, forKey: .arguments) ?? [:]
-        timeoutMs = try c.decodeIfPresent(UInt64.self, forKey: .timeoutMs)
-        callStack = try c.decodeIfPresent([String].self, forKey: .callStack)
-        deadlineUnixMs = try c.decodeIfPresent(UInt64.self, forKey: .deadlineUnixMs)
-        idempotencyKey = try c.decodeIfPresent(String.self, forKey: .idempotencyKey)
-        targetHost = try c.decodeIfPresent(String.self, forKey: .targetHost)
-        approvalToken = try c.decodeIfPresent(String.self, forKey: .approvalToken)
+        self.streamId = streamId
+        self.transport = transport
+        self.kind = kind
+        self.fdKind = fdKind
+        self.format = format
+        self.shmBytes = shmBytes
     }
 }
 
@@ -1094,8 +568,8 @@ public struct CaptureResult: Sendable, Equatable, Codable {
     }
 }
 
-/// Complete 15-variant in-process UI/audio/clock input event matching `owo-ctl/src/model.rs`.
-public enum InjectEvent: Sendable, Equatable, Codable {
+/// Complete 15-variant in-process GUI/audio/clock input event matching `owo-ctl/src/model.rs`.
+public enum SpeakInjectEvent: Sendable, Equatable, Codable {
     case keyDown(key: String, modifiers: [String])
     case keyUp(key: String, modifiers: [String])
     case keyTap(key: String, modifiers: [String], count: UInt8)
@@ -1152,16 +626,16 @@ public enum InjectEvent: Sendable, Equatable, Codable {
             self = .text(try c.decode(String.self, forKey: .text))
         case "pointer_click":
             self = .pointerClick(
-                x: try c.decode(Double.self, forKey: .x),
-                y: try c.decode(Double.self, forKey: .y),
+                x: try c.decodeIfPresent(Double.self, forKey: .x) ?? 0.0,
+                y: try c.decodeIfPresent(Double.self, forKey: .y) ?? 0.0,
                 button: try c.decodeIfPresent(String.self, forKey: .button),
                 count: try c.decodeIfPresent(UInt8.self, forKey: .count) ?? 1,
                 targetId: try c.decodeIfPresent(String.self, forKey: .targetId)
             )
         case "pointer_down":
             self = .pointerDown(
-                x: try c.decode(Double.self, forKey: .x),
-                y: try c.decode(Double.self, forKey: .y),
+                x: try c.decodeIfPresent(Double.self, forKey: .x) ?? 0.0,
+                y: try c.decodeIfPresent(Double.self, forKey: .y) ?? 0.0,
                 button: try c.decodeIfPresent(String.self, forKey: .button),
                 targetId: try c.decodeIfPresent(String.self, forKey: .targetId)
             )
@@ -1172,14 +646,14 @@ public enum InjectEvent: Sendable, Equatable, Codable {
             )
         case "pointer_up":
             self = .pointerUp(
-                x: try c.decode(Double.self, forKey: .x),
-                y: try c.decode(Double.self, forKey: .y),
+                x: try c.decodeIfPresent(Double.self, forKey: .x) ?? 0.0,
+                y: try c.decodeIfPresent(Double.self, forKey: .y) ?? 0.0,
                 button: try c.decodeIfPresent(String.self, forKey: .button)
             )
         case "pointer_hold":
             self = .pointerHold(
-                x: try c.decode(Double.self, forKey: .x),
-                y: try c.decode(Double.self, forKey: .y),
+                x: try c.decodeIfPresent(Double.self, forKey: .x) ?? 0.0,
+                y: try c.decodeIfPresent(Double.self, forKey: .y) ?? 0.0,
                 durationMs: try c.decode(UInt64.self, forKey: .durationMs),
                 button: try c.decodeIfPresent(String.self, forKey: .button),
                 targetId: try c.decodeIfPresent(String.self, forKey: .targetId)
@@ -1188,13 +662,13 @@ public enum InjectEvent: Sendable, Equatable, Codable {
             self = .scroll(
                 x: try c.decode(Double.self, forKey: .x),
                 y: try c.decode(Double.self, forKey: .y),
-                dx: try c.decode(Double.self, forKey: .dx),
-                dy: try c.decode(Double.self, forKey: .dy)
+                dx: try c.decodeIfPresent(Double.self, forKey: .dx) ?? 0.0,
+                dy: try c.decodeIfPresent(Double.self, forKey: .dy) ?? 0.0
             )
         case "drop_files":
             self = .dropFiles(
-                x: try c.decode(Double.self, forKey: .x),
-                y: try c.decode(Double.self, forKey: .y),
+                x: try c.decodeIfPresent(Double.self, forKey: .x) ?? 0.0,
+                y: try c.decodeIfPresent(Double.self, forKey: .y) ?? 0.0,
                 paths: try c.decode([String].self, forKey: .paths),
                 targetId: try c.decodeIfPresent(String.self, forKey: .targetId)
             )
@@ -1208,7 +682,7 @@ public enum InjectEvent: Sendable, Equatable, Codable {
         case "advance_ms":
             self = .advanceMs(try c.decode(UInt64.self, forKey: .ms))
         default:
-            throw OwoCtlError.invalidParams("unsupported inject event kind '\(kind)'")
+            throw OwoCtlError.invalidParams("unknown inject event kind '\(kind)'")
         }
     }
 
@@ -1292,57 +766,57 @@ public enum InjectEvent: Sendable, Equatable, Codable {
 
     public func validate() throws {
         switch self {
-        case .keyDown(let key, let modifiers), .keyUp(let key, let modifiers):
-            try validateKeyInput(key: key, modifiers: modifiers)
-        case .keyTap(let key, let modifiers, let count):
+        case .keyDown(let key, let mods), .keyUp(let key, let mods):
+            try validateKey(key, modifiers: mods)
+        case .keyTap(let key, let mods, let count):
+            try validateKey(key, modifiers: mods)
             guard (1...16).contains(count) else {
                 throw OwoCtlError.invalidParams("key_tap count must be 1..=16")
             }
-            try validateKeyInput(key: key, modifiers: modifiers)
-        case .keyHold(let key, let modifiers, let durationMs):
+        case .keyHold(let key, let mods, let durationMs):
+            try validateKey(key, modifiers: mods)
             guard (1...60_000).contains(durationMs) else {
                 throw OwoCtlError.invalidParams("key_hold duration_ms must be 1..=60000")
             }
-            try validateKeyInput(key: key, modifiers: modifiers)
         case .text(let value):
-            guard !value.isEmpty, value.utf8.count <= 4_096, !value.utf8.contains(0) else {
-                throw OwoCtlError.invalidParams("invalid inject text")
+            guard !value.isEmpty, value.utf8.count <= 4_096 else {
+                throw OwoCtlError.invalidParams("text length must be 1..=4096 bytes")
             }
         case .pointerClick(let x, let y, let button, let count, let targetId):
-            try validatePoint(x: x, y: y)
+            try validateCoords(x: x, y: y)
             try validateButton(button)
             try validateTargetID(targetId)
-            guard (1...16).contains(count) else {
-                throw OwoCtlError.invalidParams("pointer_click count must be 1..=16")
+            guard (1...4).contains(count) else {
+                throw OwoCtlError.invalidParams("pointer_click count must be 1..=4")
             }
         case .pointerDown(let x, let y, let button, let targetId):
-            try validatePoint(x: x, y: y)
+            try validateCoords(x: x, y: y)
             try validateButton(button)
             try validateTargetID(targetId)
         case .pointerMove(let x, let y):
-            try validatePoint(x: x, y: y)
+            try validateCoords(x: x, y: y)
         case .pointerUp(let x, let y, let button):
-            try validatePoint(x: x, y: y)
+            try validateCoords(x: x, y: y)
             try validateButton(button)
         case .pointerHold(let x, let y, let durationMs, let button, let targetId):
-            try validatePoint(x: x, y: y)
+            try validateCoords(x: x, y: y)
             try validateButton(button)
             try validateTargetID(targetId)
             guard (1...60_000).contains(durationMs) else {
                 throw OwoCtlError.invalidParams("pointer_hold duration_ms must be 1..=60000")
             }
         case .scroll(let x, let y, let dx, let dy):
-            try validatePoint(x: x, y: y)
-            try validatePoint(x: dx, y: dy)
+            try validateCoords(x: x, y: y)
+            guard dx.isFinite, dy.isFinite else {
+                throw OwoCtlError.invalidParams("scroll deltas must be finite")
+            }
         case .dropFiles(let x, let y, let paths, let targetId):
-            try validatePoint(x: x, y: y)
+            try validateCoords(x: x, y: y)
             try validateTargetID(targetId)
-            guard (1...64).contains(paths.count) else {
-                throw OwoCtlError.invalidParams("drop_files paths count must be 1..=64")
+            guard (1...32).contains(paths.count) else {
+                throw OwoCtlError.invalidParams("drop_files paths must be 1..=32")
             }
-            for p in paths {
-                try OwoCtlValidators.validateSafePath(p)
-            }
+            for p in paths { try OwoCtlValidators.validateSafePath(p) }
         case .audioFixture(let path):
             try OwoCtlValidators.validateSafePath(path)
         case .hardwareKey(let keyId, _):
@@ -1351,31 +825,31 @@ public enum InjectEvent: Sendable, Equatable, Codable {
             }
         case .advanceMs(let ms):
             guard (1...3_600_000).contains(ms) else {
-                throw OwoCtlError.invalidParams("advance_ms \(ms) outside 1..=3600000")
+                throw OwoCtlError.invalidParams("advance_ms must be 1..=3600000")
             }
         }
     }
 
-    private func validateKeyInput(key: String, modifiers: [String]) throws {
-        try OwoCtlValidators.validatePrintableField(key, field: "key", maxLen: 64)
+    private func validateKey(_ key: String, modifiers: [String]) throws {
+        try OwoCtlValidators.validatePrintableField(key, field: "inject.key", maxLen: 64)
         guard modifiers.count <= 8 else {
-            throw OwoCtlError.invalidParams("key modifiers exceeds maxItems 8")
+            throw OwoCtlError.invalidParams("inject.modifiers count exceeds 8")
         }
-        for m in modifiers {
-            try OwoCtlValidators.validatePrintableField(m, field: "key modifier", maxLen: 32)
+        for mod in modifiers {
+            try OwoCtlValidators.validatePrintableField(mod, field: "inject.modifier", maxLen: 32)
         }
     }
 
-    private func validatePoint(x: Double, y: Double) throws {
-        guard x.isFinite, y.isFinite else {
-            throw OwoCtlError.invalidParams("pointer coordinates must be finite")
+    private func validateCoords(x: Double, y: Double) throws {
+        guard x.isFinite, y.isFinite, x >= 0.0, y >= 0.0 else {
+            throw OwoCtlError.invalidParams("pointer coordinates must be finite and >= 0")
         }
     }
 
     private func validateButton(_ button: String?) throws {
         guard let button else { return }
         guard button == "left" || button == "right" || button == "middle" else {
-            throw OwoCtlError.invalidParams("invalid pointer button '\(button)'")
+            throw OwoCtlError.invalidParams("unsupported pointer button '\(button)'")
         }
     }
 
@@ -1386,11 +860,11 @@ public enum InjectEvent: Sendable, Equatable, Codable {
     }
 }
 
-public struct InjectBatchParams: Sendable, Equatable, Codable {
+public struct SpeakInjectBatchParams: Sendable, Equatable, Codable {
     public let surface: String?
-    public let events: [InjectEvent]
+    public let events: [SpeakInjectEvent]
 
-    public init(surface: String? = "speak", events: [InjectEvent]) {
+    public init(surface: String? = "speak", events: [SpeakInjectEvent]) {
         self.surface = surface
         self.events = events
     }
@@ -1410,22 +884,6 @@ public struct InjectBatchParams: Sendable, Equatable, Codable {
         for ev in events {
             try ev.validate()
         }
-    }
-}
-
-/// Cross-surface `AudioCmd` DTO matching `owo-ctl/src/model.rs`.
-public struct AudioSetMuteCommand: Sendable, Equatable, Codable {
-    public let op: String
-    public let muted: Bool
-    public let reason: String?
-
-    public init(muted: Bool, reason: String?) throws {
-        if let reason {
-            try OwoCtlValidators.validatePrintableField(reason, field: "audio.reason", maxLen: 128)
-        }
-        self.op = "set_mute"
-        self.muted = muted
-        self.reason = reason
     }
 }
 
@@ -1517,7 +975,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public static func defaultLKGURL(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
-        SocketPathResolver.resolveOWOHome(environment: environment)
+        SpeakPathPolicy.resolveOWOHome(environment: environment)
             .appendingPathComponent("products", isDirectory: true)
             .appendingPathComponent("speak", isDirectory: true)
             .appendingPathComponent("lkg-config.json", isDirectory: false)

@@ -45,7 +45,7 @@ public final class SpeakInputInjector: @unchecked Sendable {
         self.layout = layout
     }
 
-    public func inject(batch: InjectBatchParams, context: CallContext? = nil) throws -> SpeakInjectReport {
+    public func inject(batch: SpeakInjectBatchParams, context: CallContext? = nil) throws -> SpeakInjectReport {
         try batch.validate(expectedSurface: "speak")
         var dispatched: [String] = []
         var lastRecordID: String?

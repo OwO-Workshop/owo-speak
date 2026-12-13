@@ -25,6 +25,7 @@ public final class SpeakController: @unchecked Sendable {
     public let audioSource: any AudioCaptureSource
     public let asrEngine: any ASREngine
     public let clock: any SpeakClock
+    public let rmsShmSlot: RmsShmSlot?
     private let statePublisher: (@Sendable (StatePublishParams) -> Void)?
     private var _onStateChange: (@Sendable (SpeakState) -> Void)?
     private var _onDictationDelivered: (@Sendable (SpeakRecord) -> Bool)?
@@ -38,6 +39,9 @@ public final class SpeakController: @unchecked Sendable {
     private var lastOledDrawMs: UInt64 = 0
     private var activeMeeting: MeetingSession?
     private var activeSkinID: String = "native-minimal"
+    private var attachedRmsStreams: [UInt32: RmsShmSlot] = [:]
+
+    public static let maxAttachedRmsStreams = 32
 
     public init(
         vault: SpeakVault,
@@ -45,6 +49,7 @@ public final class SpeakController: @unchecked Sendable {
         audioSource: any AudioCaptureSource,
         asrEngine: any ASREngine,
         clock: any SpeakClock = SystemUptimeClock(),
+        rmsShmSlot: RmsShmSlot? = nil,
         statePublisher: (@Sendable (StatePublishParams) -> Void)? = nil
     ) {
         self.vault = vault
@@ -52,7 +57,31 @@ public final class SpeakController: @unchecked Sendable {
         self.audioSource = audioSource
         self.asrEngine = asrEngine
         self.clock = clock
+        self.rmsShmSlot = rmsShmSlot
         self.statePublisher = statePublisher
+    }
+
+    /// Attaches a validated `stream.open` `shm` (`rms.f32x32.v1`) viewer slot to receive live 32-band RMS frames.
+    @discardableResult
+    public func attachRmsShmStream(streamID: UInt32, slot: RmsShmSlot) -> Bool {
+        stateLock.withLock {
+            guard attachedRmsStreams.count < Self.maxAttachedRmsStreams || attachedRmsStreams[streamID] != nil else {
+                return false
+            }
+            attachedRmsStreams[streamID] = slot
+            return true
+        }
+    }
+
+    /// Detaches a previously attached `stream.open` `shm` viewer slot.
+    public func detachRmsShmStream(streamID: UInt32) {
+        stateLock.withLock {
+            _ = attachedRmsStreams.removeValue(forKey: streamID)
+        }
+    }
+
+    public var attachedRmsStreamCount: Int {
+        stateLock.withLock { attachedRmsStreams.count }
     }
 
     public var onStateChange: (@Sendable (SpeakState) -> Void)? {
@@ -140,6 +169,11 @@ public final class SpeakController: @unchecked Sendable {
             ]),
         ]
 
+        let emptyObjectSchema: [String: JSONValue] = [
+            "type": .string("object"),
+            "additionalProperties": .bool(false),
+        ]
+
         let commands: [CommandSpec] = [
             CommandSpec(
                 name: "speak.dictation_start",
@@ -152,18 +186,22 @@ public final class SpeakController: @unchecked Sendable {
                         "language": .object(["type": .string("string")]),
                     ]),
                 ],
-                riskTier: "write"
+                outputSchema: [:],
+                riskTier: .write
             ),
             CommandSpec(
                 name: "speak.dictation_stop",
                 description: "Stop dictation, release Tier 3 hard-mute, transcribe locally, and persist record.",
                 inputSchema: stopInputSchema,
-                riskTier: "write"
+                outputSchema: [:],
+                riskTier: .write
             ),
             CommandSpec(
                 name: "speak.dictation_cancel",
                 description: "Cancel active dictation or meeting and release Tier 3 OLED lease and hard-mute.",
-                riskTier: "write",
+                inputSchema: emptyObjectSchema,
+                outputSchema: [:],
+                riskTier: .write,
                 idempotent: true
             ),
             CommandSpec(
@@ -178,19 +216,23 @@ public final class SpeakController: @unchecked Sendable {
                         "override_text": .object(["type": .string("string")]),
                     ]),
                 ],
-                riskTier: "write"
+                outputSchema: [:],
+                riskTier: .write
             ),
             CommandSpec(
                 name: "speak.dictation_list",
                 description: "List persisted local dictation transcripts.",
-                riskTier: "read_only",
+                inputSchema: emptyObjectSchema,
+                outputSchema: [:],
+                riskTier: .readOnly,
                 idempotent: true
             ),
             CommandSpec(
                 name: "speak.dictation_read",
                 description: "Read a persisted dictation transcript by ID.",
                 inputSchema: idInputSchema,
-                riskTier: "read_only",
+                outputSchema: [:],
+                riskTier: .readOnly,
                 idempotent: true
             ),
             CommandSpec(
@@ -206,13 +248,15 @@ public final class SpeakController: @unchecked Sendable {
                         "language": .object(["type": .string("string")]),
                     ]),
                 ],
-                riskTier: "write"
+                outputSchema: [:],
+                riskTier: .write
             ),
             CommandSpec(
                 name: "speak.dictation_delete",
                 description: "Delete a persisted dictation transcript by ID.",
                 inputSchema: idInputSchema,
-                riskTier: "write"
+                outputSchema: [:],
+                riskTier: .write
             ),
             CommandSpec(
                 name: "speak.meeting_start",
@@ -225,51 +269,62 @@ public final class SpeakController: @unchecked Sendable {
                         "language": .object(["type": .string("string")]),
                     ]),
                 ],
-                riskTier: "write"
+                outputSchema: [:],
+                riskTier: .write
             ),
             CommandSpec(
                 name: "speak.meeting_stop",
                 description: "Stop the active meeting session, transcribe audio, and save meeting transcript.",
                 inputSchema: stopInputSchema,
-                riskTier: "write"
+                outputSchema: [:],
+                riskTier: .write
             ),
             CommandSpec(
                 name: "speak.meeting_status",
                 description: "Return active meeting session metadata and current speak state.",
-                riskTier: "read_only",
+                inputSchema: emptyObjectSchema,
+                outputSchema: [:],
+                riskTier: .readOnly,
                 idempotent: true
             ),
             CommandSpec(
                 name: "speak.meeting_list",
                 description: "List persisted meeting transcripts.",
-                riskTier: "read_only",
+                inputSchema: emptyObjectSchema,
+                outputSchema: [:],
+                riskTier: .readOnly,
                 idempotent: true
             ),
             CommandSpec(
                 name: "speak.meeting_read",
                 description: "Read a persisted meeting transcript by ID.",
                 inputSchema: idInputSchema,
-                riskTier: "read_only",
+                outputSchema: [:],
+                riskTier: .readOnly,
                 idempotent: true
             ),
             CommandSpec(
                 name: "speak.status",
                 description: "Return current OwO Speak state, active skin, encryption toggle, and mute status.",
-                riskTier: "read_only",
+                inputSchema: emptyObjectSchema,
+                outputSchema: [:],
+                riskTier: .readOnly,
                 idempotent: true
             ),
             CommandSpec(
                 name: "speak.capture",
                 description: "Render the active SpeakSkin offscreen to an atomic 0600 PNG without Screen Recording TCC.",
                 inputSchema: captureInputSchema,
-                riskTier: "read_only",
+                outputSchema: [:],
+                riskTier: .readOnly,
                 idempotent: true
             ),
             CommandSpec(
                 name: "speak.inject",
                 description: "Inject deterministic in-process WAV, key, pointer, and clock events without Accessibility TCC.",
                 inputSchema: injectInputSchema,
-                riskTier: "write"
+                outputSchema: [:],
+                riskTier: .write
             ),
             CommandSpec(
                 name: "speak.skin_set",
@@ -280,7 +335,8 @@ public final class SpeakController: @unchecked Sendable {
                     "required": .array([.string("skin")]),
                     "properties": .object(["skin": .object(["type": .string("string")])]),
                 ],
-                riskTier: "write",
+                outputSchema: [:],
+                riskTier: .write,
                 idempotent: true
             ),
         ]
@@ -293,7 +349,6 @@ public final class SpeakController: @unchecked Sendable {
         let surfaces: [SurfaceSpec] = [
             SurfaceSpec(
                 surface: "speak",
-                path: "pill",
                 title: "OwO Speak",
                 description: "Floating Apple Silicon dictation overlay pill with pluggable SpeakSkin.",
                 supportsCapture: true,
@@ -304,7 +359,7 @@ public final class SpeakController: @unchecked Sendable {
         let macroLayers: [MacroLayerSpec] = [
             MacroLayerSpec(
                 layerId: "speak.listening",
-                whenState: MacroLayerTrigger(serviceId: "speak", key: "speak.status", summaryState: "working"),
+                whenState: MacroLayerTrigger(serviceId: "speak", key: "speak.status", summaryState: .working),
                 ttlMs: OwoCtlConstants.maxOverlayTTLMs
             ),
         ]
@@ -361,6 +416,7 @@ public final class SpeakController: @unchecked Sendable {
         defer { lifecycleLock.unlock() }
         _ = audioSource.stopCapture()
         hardMute.exitListening(reason: "dictation.cancel")
+        publishRmsSilence()
         stateLock.withLock {
             listeningStartedAtMs = nil
             listeningTarget = nil
@@ -450,7 +506,7 @@ public final class SpeakController: @unchecked Sendable {
             throw error
         }
 
-        let updated = stateLock.withLock { () -> (SpeakState, String, String?)? in
+        let updated = stateLock.withLock { () -> (SpeakState, (@Sendable (SpeakState) -> Void)?)? in
             guard case .listening(let bands, _, let target) = state, let start = listeningStartedAtMs else {
                 return nil
             }
@@ -458,10 +514,11 @@ public final class SpeakController: @unchecked Sendable {
             let elapsed = now >= start ? (now - start) : 0
             let next = SpeakState.listening(rmsBands: bands, elapsedMs: elapsed, activeTarget: target)
             state = next
-            return (next, activeSkinID, activeMeeting?.id)
+            return (next, _onStateChange)
         }
         if let updated {
-            publishStateUpdate(updated.0, skin: updated.1, meetingID: updated.2, emitChange: true)
+            // Keep StateTable free of periodic tick JSON churn; notify local UI & OLED only.
+            updated.1?(updated.0)
             maybeDrawActiveOverlay(state: updated.0, force: false)
         }
     }
@@ -692,6 +749,7 @@ public final class SpeakController: @unchecked Sendable {
     ) throws -> SpeakRecord {
         let samples = audioSource.stopCapture()
         let sourceSampleRate = audioSource.lastCapturedSampleRateHz
+        publishRmsSilence()
         maybeDrawActiveOverlay(state: .transcribing(progressHint: 0.5), force: true)
         hardMute.exitListening(reason: exitReason)
 
@@ -754,7 +812,7 @@ public final class SpeakController: @unchecked Sendable {
 
     private func onAudioFrame(_ frame: AudioFrame) {
         // Atomically check and update only while still in `.listening` (prevents TOCTOU overwrite of `.done`/`.idle`).
-        let updated = stateLock.withLock { () -> (SpeakState, String, String?)? in
+        let updated = stateLock.withLock { () -> (SpeakState, [RmsShmSlot], (@Sendable (SpeakState) -> Void)?)? in
             guard case .listening(_, _, let target) = state else { return nil }
             let start = listeningStartedAtMs ?? clock.nowMs()
             let now = clock.nowMs()
@@ -769,11 +827,31 @@ public final class SpeakController: @unchecked Sendable {
                 activeTarget: target
             )
             state = next
-            return (next, activeSkinID, activeMeeting?.id)
+            var slots: [RmsShmSlot] = []
+            if let primary = rmsShmSlot { slots.append(primary) }
+            if !attachedRmsStreams.isEmpty { slots.append(contentsOf: attachedRmsStreams.values) }
+            return (next, slots, _onStateChange)
         }
         if let updated {
-            publishStateUpdate(updated.0, skin: updated.1, meetingID: updated.2, emitChange: true)
+            // Publish 32-band Float RMS strictly via `rms.f32x32.v1` shm seqlock (zero per-frame JSON StateTable RPCs).
+            let flags: UInt32 = frame.speechDetected ? RmsShmSlot.speechDetectedFlag : 0
+            for slot in updated.1 where slot.writable {
+                _ = try? slot.writeBands(frame.rmsBands, flags: flags)
+            }
+            updated.2?(updated.0)
             maybeDrawActiveOverlay(state: updated.0, force: false)
+        }
+    }
+
+    private func publishRmsSilence() {
+        let slots: [RmsShmSlot] = stateLock.withLock {
+            var out: [RmsShmSlot] = []
+            if let primary = rmsShmSlot { out.append(primary) }
+            if !attachedRmsStreams.isEmpty { out.append(contentsOf: attachedRmsStreams.values) }
+            return out
+        }
+        for slot in slots where slot.writable {
+            _ = try? slot.writeSilence()
         }
     }
 

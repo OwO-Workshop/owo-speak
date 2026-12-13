@@ -18,10 +18,36 @@ public enum SpeakState: Sendable, Equatable {
     case done(charCount: Int, inserted: Bool)
     case error(code: SpeakErrorCode, plainMessage: String)
 
-    /// Clamps and normalizes RMS band slices to exactly 8 bands in `[0.0, 1.0]`.
+    /// Clamps and normalizes RMS band slices to 8 display bars in `[0.0, 1.0]`.
+    /// Downsamples wider spectra (e.g. 32-band `rms.f32x32.v1`) by taking per-bucket peak energy.
     public static func normalizedBands(_ input: [Float]) -> [Float] {
         var out = [Float](repeating: 0.0, count: 8)
+        guard !input.isEmpty else { return out }
+        if input.count > 8 {
+            for barIdx in 0..<8 {
+                let start = (barIdx * input.count) / 8
+                let end = max(start + 1, ((barIdx + 1) * input.count) / 8)
+                var peak: Float = 0.0
+                for idx in start..<min(end, input.count) {
+                    let v = input[idx]
+                    let clamped = v.isFinite ? min(max(v, 0.0), 1.0) : 0.0
+                    if clamped > peak { peak = clamped }
+                }
+                out[barIdx] = peak
+            }
+            return out
+        }
         for idx in 0..<min(8, input.count) {
+            let v = input[idx]
+            out[idx] = v.isFinite ? min(max(v, 0.0), 1.0) : 0.0
+        }
+        return out
+    }
+
+    /// Clamps and normalizes RMS band slices to exactly 32 bands (`rms.f32x32.v1`) in `[0.0, 1.0]`.
+    public static func normalizedBands32(_ input: [Float]) -> [Float] {
+        var out = [Float](repeating: 0.0, count: OwoCtlConstants.rmsShmBandCount)
+        for idx in 0..<min(OwoCtlConstants.rmsShmBandCount, input.count) {
             let v = input[idx]
             out[idx] = v.isFinite ? min(max(v, 0.0), 1.0) : 0.0
         }
@@ -65,8 +91,9 @@ public enum SpeakState: Sendable, Equatable {
         switch self {
         case .idle:
             break
-        case .listening(let rmsBands, let elapsedMs, let activeTarget):
-            payload["rms_bands"] = .array(Self.normalizedBands(rmsBands).map { .double(Double($0)) })
+        case .listening(_, let elapsedMs, let activeTarget):
+            // Live 32-band RMS streams exclusively over the `rms.f32x32.v1` shm slot (never JSON StateTable).
+            payload["rms_stream_format"] = .string(OwoCtlConstants.rmsShmFormat)
             payload["elapsed_ms"] = JSONValue.fromUInt64(elapsedMs)
             if let activeTarget {
                 payload["active_target"] = .string(activeTarget)
