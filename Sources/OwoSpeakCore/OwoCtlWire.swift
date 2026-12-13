@@ -1428,3 +1428,135 @@ public struct AudioSetMuteCommand: Sendable, Equatable, Codable {
         self.reason = reason
     }
 }
+
+/// Runtime product configuration hydrated from `owod` `config.get` (`owo-component.json:35-75`)
+/// and persisted atomically (`0600`) to `~/.owo/products/speak/lkg-config.json` for standalone fallback.
+public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
+    public static let minOverlayTTLMs: UInt64 = 1_000
+    public static let maxOverlayTTLMs: UInt64 = OwoCtlConstants.maxOverlayTTLMs
+    public static let defaultConfig = SpeakRuntimeConfig()
+
+    public let skin: String
+    public let encrypt: Bool
+    public let computeUnits: String
+    public let overlayTTLMs: UInt64
+    public let nativeMinimalOnly: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case skin = "speak.skin"
+        case encrypt = "speak.encrypt"
+        case computeUnits = "speak.compute_units"
+        case overlayTTLMs = "speak.overlay_ttl_ms"
+        case nativeMinimalOnly = "speak.native_minimal_only"
+    }
+
+    public init(
+        skin: String = "native-minimal",
+        encrypt: Bool = false,
+        computeUnits: String = CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue,
+        overlayTTLMs: UInt64 = OwoCtlConstants.defaultOverlayTTLMs,
+        nativeMinimalOnly: Bool = false
+    ) {
+        self.skin = Self.normalizeSkin(skin)
+        self.encrypt = encrypt
+        self.computeUnits = Self.normalizeComputeUnits(computeUnits)
+        self.overlayTTLMs = Self.clampOverlayTTL(overlayTTLMs)
+        self.nativeMinimalOnly = nativeMinimalOnly
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawSkin = try c.decodeIfPresent(String.self, forKey: .skin) ?? "native-minimal"
+        let rawEncrypt = try c.decodeIfPresent(Bool.self, forKey: .encrypt) ?? false
+        let rawUnits = try c.decodeIfPresent(String.self, forKey: .computeUnits)
+            ?? CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue
+        let rawTTL = try c.decodeIfPresent(UInt64.self, forKey: .overlayTTLMs) ?? OwoCtlConstants.defaultOverlayTTLMs
+        let rawMinimal = try c.decodeIfPresent(Bool.self, forKey: .nativeMinimalOnly) ?? false
+        self.init(
+            skin: rawSkin,
+            encrypt: rawEncrypt,
+            computeUnits: rawUnits,
+            overlayTTLMs: rawTTL,
+            nativeMinimalOnly: rawMinimal
+        )
+    }
+
+    public var computeMode: CoreMLANEASREngine.ComputeMode {
+        CoreMLANEASREngine.ComputeMode(rawValue: computeUnits) ?? .cpuAndNeuralEngine
+    }
+
+    /// Parses `owod` `config.get` responses supporting both wrapped `{"config": {...}}` and flat/nested `speak.*` maps.
+    public static func parse(
+        fromConfigResult result: [String: JSONValue],
+        defaults: SpeakRuntimeConfig = .defaultConfig
+    ) -> SpeakRuntimeConfig {
+        let root = result["config"]?.objectValue ?? result
+        let nestedSpeak = root["speak"]?.objectValue
+
+        func lookup(_ dottedKey: String, shortKey: String) -> JSONValue? {
+            if let flat = root[dottedKey] { return flat }
+            return nestedSpeak?[shortKey]
+        }
+
+        let skin = lookup("speak.skin", shortKey: "skin")?.stringValue ?? defaults.skin
+        let encrypt = lookup("speak.encrypt", shortKey: "encrypt")?.boolValue ?? defaults.encrypt
+        let computeUnits = lookup("speak.compute_units", shortKey: "compute_units")?.stringValue ?? defaults.computeUnits
+        let overlayTTL = lookup("speak.overlay_ttl_ms", shortKey: "overlay_ttl_ms")?.uint64Value ?? defaults.overlayTTLMs
+        let nativeMinimalOnly = lookup("speak.native_minimal_only", shortKey: "native_minimal_only")?.boolValue
+            ?? defaults.nativeMinimalOnly
+
+        return SpeakRuntimeConfig(
+            skin: skin,
+            encrypt: encrypt,
+            computeUnits: computeUnits,
+            overlayTTLMs: overlayTTL,
+            nativeMinimalOnly: nativeMinimalOnly
+        )
+    }
+
+    public static func defaultLKGURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        SocketPathResolver.resolveOWOHome(environment: environment)
+            .appendingPathComponent("products", isDirectory: true)
+            .appendingPathComponent("speak", isDirectory: true)
+            .appendingPathComponent("lkg-config.json", isDirectory: false)
+    }
+
+    /// Atomically persists validated config snapshot (`0600`, refusing symlinks).
+    public static func saveLKG(_ config: SpeakRuntimeConfig, to url: URL = defaultLKGURL()) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(config)
+        try SpeakVault.atomicWrite0600(data: data, to: url, ensureSecureParent: true)
+    }
+
+    /// Loads verified LKG snapshot (`O_NOFOLLOW`, owner-only `0600`). Returns `nil` only on `ENOENT`.
+    public static func loadLKG(from url: URL = defaultLKGURL()) throws -> SpeakRuntimeConfig? {
+        let data: Data
+        do {
+            data = try SpeakVault.safeReadNoFollow(at: url, maxBytes: 64 * 1024, requirePrivateOwnerOnly: true)
+        } catch OwoeVaultError.ioError(_, let code) where code == ENOENT {
+            return nil
+        }
+        return try JSONDecoder().decode(SpeakRuntimeConfig.self, from: data)
+    }
+
+    private static func normalizeSkin(_ raw: String) -> String {
+        switch raw {
+        case "native-minimal", "pixel-biome": return raw
+        default: return "native-minimal"
+        }
+    }
+
+    private static func normalizeComputeUnits(_ raw: String) -> String {
+        if let mode = CoreMLANEASREngine.ComputeMode(rawValue: raw) {
+            return mode.rawValue
+        }
+        return CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue
+    }
+
+    private static func clampOverlayTTL(_ raw: UInt64) -> UInt64 {
+        min(max(raw, minOverlayTTLMs), maxOverlayTTLMs)
+    }
+}

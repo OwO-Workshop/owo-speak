@@ -162,7 +162,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             vault: vault,
             hardMute: hardMute,
             audioSource: audio,
-            asrEngine: try CoreMLANEASREngine(),
+            asrEngine: FixtureASREngine(),
             clock: clock
         )
         let skinRegistry = SpeakSkinRegistry(initialSkin: "native-minimal")
@@ -242,7 +242,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             vault: vault,
             hardMute: hardMute,
             audioSource: audio,
-            asrEngine: try CoreMLANEASREngine(),
+            asrEngine: FixtureASREngine(),
             clock: clock
         )
         let skinRegistry = SpeakSkinRegistry(initialSkin: "native-minimal")
@@ -398,7 +398,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             vault: vault,
             hardMute: hardMute,
             audioSource: audio,
-            asrEngine: try CoreMLANEASREngine(),
+            asrEngine: FixtureASREngine(),
             clock: clock
         )
         let skinRegistry = SpeakSkinRegistry(initialSkin: "native-minimal")
@@ -672,6 +672,374 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             if case .text(_, _, _, _, let content, _, _, _) = $0 { return content == "COPIED!" }
             return false
         })
+    }
+
+    func testConfigHydrationAndLiveConfigChangedHotReloadOverRealUnixSocket() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-reload-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let sockPath = tmpDir.appendingPathComponent("owod.sock").path
+        let vaultRoot = tmpDir.appendingPathComponent("products/speak", isDirectory: true)
+        let lkgURL = vaultRoot.appendingPathComponent("lkg-config.json")
+
+        let server = try UnixSocketOwoCtlServer(socketPath: sockPath)
+        defer { server.close() }
+
+        let configState = LockedConfigSnapshot(
+            skin: "pixel-biome",
+            encrypt: true,
+            computeUnits: "cpuAndNeuralEngine",
+            overlayTTLMs: 20_000,
+            nativeMinimalOnly: false
+        )
+        let serverErr = LockedStringBox()
+        let serverDone = expectation(description: "mock owod handled startup hydration + config.changed hot reload")
+        let inboundReady = DispatchSemaphore(value: 0)
+        let outboundReady = DispatchSemaphore(value: 0)
+        let stopOutbound = DispatchSemaphore(value: 0)
+
+        // Connection 1 (inbound): hello -> config.get -> event.subscribe -> register -> push config.changed + events.event -> ping
+        // Connection 2 (outbound): hello -> serve config.get hot-reload requests
+        DispatchQueue.global().async {
+            do {
+                let (inFD, _) = try server.acceptVerified(timeoutMs: 5_000)
+                defer { _ = Darwin.close(inFD) }
+
+                // 1. inbound hello
+                let env1 = try UnixSocketFraming.readEnvelope(fd: inFD)
+                guard case .req(let id1, "hello", _) = env1 else {
+                    throw OwoCtlError.invalidFrame("expected inbound hello")
+                }
+                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .resOk(id: id1, result: [
+                    "protocol": .string("owo-ctl"),
+                    "negotiated_protocol_version": .string("2.0.0"),
+                    "daemon_version": .string("2.0.0"),
+                    "session_id": .string("ses-in"),
+                    "max_frame_bytes": .int(262_144),
+                    "ping_interval_ms": .int(0),
+                    "idle_timeout_ms": .int(45_000),
+                    "hub_epoch": .int(1),
+                ]))
+
+                // 2. inbound config.get (startup hydration)
+                let env2 = try UnixSocketFraming.readEnvelope(fd: inFD)
+                guard case .req(let id2, "config.get", _) = env2 else {
+                    throw OwoCtlError.invalidFrame("expected startup config.get")
+                }
+                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .resOk(id: id2, result: configState.wireResult()))
+
+                // 3. inbound event.subscribe (config.changed)
+                let env3 = try UnixSocketFraming.readEnvelope(fd: inFD)
+                guard case .req(let id3, "event.subscribe", let p3) = env3,
+                      case .array(let topics)? = p3["topics"],
+                      topics.compactMap(\.stringValue).contains("config.changed")
+                else {
+                    throw OwoCtlError.invalidFrame("expected event.subscribe for config.changed")
+                }
+                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .resOk(id: id3, result: [
+                    "subscribed": .array([.string("config.changed")]),
+                ]))
+
+                // 4. inbound register
+                let env4 = try UnixSocketFraming.readEnvelope(fd: inFD)
+                guard case .req(let id4, "register", _) = env4 else {
+                    throw OwoCtlError.invalidFrame("expected register")
+                }
+                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .resOk(id: id4, result: [
+                    "registered": .bool(true),
+                    "service_id": .string("speak"),
+                    "registry_rev": .int(1),
+                ]))
+
+                // Accept connection 2 (outbound)
+                let (outFD, _) = try server.acceptVerified(timeoutMs: 5_000)
+                let outGroup = DispatchGroup()
+                outGroup.enter()
+                DispatchQueue.global().async {
+                    defer {
+                        _ = Darwin.close(outFD)
+                        outGroup.leave()
+                    }
+                    do {
+                        let outHello = try UnixSocketFraming.readEnvelope(fd: outFD)
+                        guard case .req(let oid, "hello", _) = outHello else {
+                            throw OwoCtlError.invalidFrame("expected outbound hello")
+                        }
+                        try UnixSocketFraming.writeEnvelope(fd: outFD, envelope: .resOk(id: oid, result: [
+                            "protocol": .string("owo-ctl"),
+                            "negotiated_protocol_version": .string("2.0.0"),
+                            "daemon_version": .string("2.0.0"),
+                            "session_id": .string("ses-out"),
+                            "max_frame_bytes": .int(262_144),
+                            "ping_interval_ms": .int(0),
+                            "idle_timeout_ms": .int(45_000),
+                            "hub_epoch": .int(1),
+                        ]))
+                        outboundReady.signal()
+
+                        // Handle two config.get hot-reload requests from outbound transport.
+                        for _ in 0..<2 {
+                            let req = try UnixSocketFraming.readEnvelope(fd: outFD)
+                            guard case .req(let rid, "config.get", _) = req else {
+                                throw OwoCtlError.invalidFrame("expected outbound config.get, got \(req)")
+                            }
+                            try UnixSocketFraming.writeEnvelope(fd: outFD, envelope: .resOk(id: rid, result: configState.wireResult()))
+                        }
+                        _ = stopOutbound.wait(timeout: .now() + 5.0)
+                    } catch {
+                        serverErr.set("outbound: \(error)")
+                    }
+                }
+
+                _ = outboundReady.wait(timeout: .now() + 5.0)
+                inboundReady.signal()
+
+                func awaitStatus(reqID: UInt64) throws -> [String: JSONValue] {
+                    for _ in 0..<16 {
+                        let env = try UnixSocketFraming.readEnvelope(fd: inFD)
+                        switch env {
+                        case .resOk(let id, let result) where id == reqID:
+                            return result
+                        case .req(let pubID, "state.publish", _):
+                            try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .resOk(id: pubID, result: ["ok": .bool(true)]))
+                        default:
+                            throw OwoCtlError.invalidFrame("expected resOk(\(reqID)), got \(env)")
+                        }
+                    }
+                    throw OwoCtlError.invalidFrame("timed out awaiting resOk(\(reqID))")
+                }
+
+                // Mutate config #1: toggle encrypt=false, skin=native-minimal, overlay_ttl_ms=12000; push direct config.changed notify.
+                configState.update(skin: "native-minimal", encrypt: false, computeUnits: "cpuAndGPU", overlayTTLMs: 12_000, nativeMinimalOnly: false)
+                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .notify(
+                    method: "config.changed",
+                    seq: 1,
+                    tsMs: 1_000,
+                    params: ["changed_keys": .array([.string("speak.encrypt"), .string("speak.skin")])]
+                ))
+                // FIFO barrier: speak.status must observe hot-reloaded encrypt=false & skin=native-minimal.
+                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .req(
+                    id: 10,
+                    method: "service.call",
+                    params: ["service_id": .string("speak"), "action": .string("status"), "arguments": .object([:])]
+                ))
+                let status1 = try awaitStatus(reqID: 10)
+                guard status1["encrypt"]?.boolValue == false, status1["skin"]?.stringValue == "native-minimal" else {
+                    throw OwoCtlError.invalidFrame("unexpected status1 after config.changed: \(status1)")
+                }
+
+                // Mutate config #2: toggle encrypt=true, skin=pixel-biome; push events.event notify with topic=config.changed.
+                configState.update(skin: "pixel-biome", encrypt: true, computeUnits: "cpuAndNeuralEngine", overlayTTLMs: 25_000, nativeMinimalOnly: false)
+                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .notify(
+                    method: "events.event",
+                    seq: 2,
+                    tsMs: 2_000,
+                    params: [
+                        "topic": .string("config.changed"),
+                        "payload": .object(["changed_keys": .array([.string("speak.encrypt"), .string("speak.skin")])]),
+                    ]
+                ))
+                // FIFO barrier: speak.status must observe hot-reloaded encrypt=true.
+                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .req(
+                    id: 12,
+                    method: "service.call",
+                    params: ["service_id": .string("speak"), "action": .string("status"), "arguments": .object([:])]
+                ))
+                let status2 = try awaitStatus(reqID: 12)
+                guard status2["encrypt"]?.boolValue == true else {
+                    throw OwoCtlError.invalidFrame("unexpected status2 after events.event config.changed: \(status2)")
+                }
+
+                stopOutbound.signal()
+                outGroup.wait()
+            } catch {
+                serverErr.set("inbound: \(error)")
+            }
+            serverDone.fulfill()
+        }
+
+        let stack = try SpeakDaemonBootstrap.build(
+            options: SpeakCLIOptions(),
+            socketPath: sockPath,
+            vaultRoot: vaultRoot,
+            lkgConfigURL: lkgURL,
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path]
+        )
+        defer { stack.close() }
+
+        XCTAssertFalse(stack.isStandalone)
+        // Startup hydration applied speak.encrypt=true, speak.skin=pixel-biome (subject to compile-time guard), overlay_ttl_ms=20000.
+        XCTAssertTrue(stack.controller.vault.isEncryptionEnabled)
+        let expectedInitialSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
+        XCTAssertEqual(stack.skinRegistry.currentSkin.id, expectedInitialSkin)
+        XCTAssertEqual(stack.controller.hardMute.currentLeaseConfig.ttlMs, 20_000)
+
+        // Startup wrote 0600 LKG file.
+        var lkgStat = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(lkgURL.path, &lkgStat), 0)
+        XCTAssertEqual(lkgStat.st_mode & 0o777, 0o600)
+        let initialLKG = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        XCTAssertTrue(initialLKG.encrypt)
+        XCTAssertEqual(initialLKG.skin, "pixel-biome")
+
+        let skinChanges = LockedSkinIDList()
+        stack.dispatcher.onSkinChange = { skin in
+            skinChanges.append(skin.id)
+        }
+
+        _ = inboundReady.wait(timeout: .now() + 5.0)
+        let inbound = try XCTUnwrap(stack.inboundTransport)
+        // Serve 2 sync pings (the 2 interleaved config.changed notifications run before each pong).
+        try stack.dispatcher.serve(on: inbound, maxRequests: 2)
+
+        wait(for: [serverDone], timeout: 5.0)
+        XCTAssertNil(serverErr.get())
+
+        // After notify #1 (encrypt=false, native-minimal) and notify #2 (encrypt=true, pixel-biome):
+        XCTAssertEqual(skinChanges.items, [.nativeMinimal, expectedInitialSkin])
+        XCTAssertTrue(stack.controller.vault.isEncryptionEnabled)
+        XCTAssertEqual(stack.skinRegistry.currentSkin.id, expectedInitialSkin)
+        XCTAssertEqual(stack.controller.hardMute.currentLeaseConfig.ttlMs, 25_000)
+
+        let updatedLKG = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        XCTAssertTrue(updatedLKG.encrypt)
+        XCTAssertEqual(updatedLKG.overlayTTLMs, 25_000)
+        XCTAssertEqual(updatedLKG.skin, "pixel-biome")
+    }
+
+    func testStandaloneLKGFallbackAndFailClosedSocketTamperGuard() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-lkg-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let vaultRoot = tmpDir.appendingPathComponent("products/speak", isDirectory: true)
+        let lkgURL = vaultRoot.appendingPathComponent("lkg-config.json")
+        let missingSockPath = tmpDir.appendingPathComponent("run/owod.sock").path
+
+        // Seed verified 0600 LKG config.
+        let seeded = SpeakRuntimeConfig(
+            skin: "pixel-biome",
+            encrypt: true,
+            computeUnits: "cpuAndGPU",
+            overlayTTLMs: 18_000,
+            nativeMinimalOnly: false
+        )
+        try SpeakRuntimeConfig.saveLKG(seeded, to: lkgURL)
+
+        // 1. Missing owod.sock (ENOENT) -> standalone fallback loads verified 0600 LKG without failing!
+        let standalone = try SpeakDaemonBootstrap.build(
+            options: SpeakCLIOptions(),
+            socketPath: missingSockPath,
+            vaultRoot: vaultRoot,
+            lkgConfigURL: lkgURL,
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path]
+        )
+        defer { standalone.close() }
+
+        XCTAssertTrue(standalone.isStandalone)
+        XCTAssertNil(standalone.inboundTransport)
+        XCTAssertNil(standalone.outboundTransport)
+        XCTAssertTrue(standalone.controller.vault.isEncryptionEnabled)
+        let expectedSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
+        XCTAssertEqual(standalone.skinRegistry.currentSkin.id, expectedSkin)
+        XCTAssertEqual(standalone.controller.hardMute.currentLeaseConfig.ttlMs, 18_000)
+
+        // Standalone broker permits local dictation lifecycle cleanly without owod.
+        let lease = try standalone.controller.startDictation(activeTarget: "standalone:test")
+        XCTAssertEqual(lease.tier, 3)
+        XCTAssertEqual(lease.ttlMs, 18_000)
+        standalone.controller.cancelDictation()
+
+        // 2. Fail-closed tamper guard: symlinked owod.sock MUST throw OwoCtlError.symlinkRefused (NOT fallback).
+        let runDir = tmpDir.appendingPathComponent("run", isDirectory: true)
+        try FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let symlinkSock = runDir.appendingPathComponent("owod.sock").path
+        try FileManager.default.createSymbolicLink(atPath: symlinkSock, withDestinationPath: "/tmp/evil.sock")
+        XCTAssertThrowsError(try SpeakDaemonBootstrap.build(
+            options: SpeakCLIOptions(),
+            socketPath: symlinkSock,
+            vaultRoot: vaultRoot,
+            lkgConfigURL: lkgURL,
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path]
+        )) { err in
+            guard case OwoCtlError.symlinkRefused = err else {
+                return XCTFail("expected symlinkRefused for symlinked owod.sock, got \(err)")
+            }
+        }
+        try FileManager.default.removeItem(atPath: symlinkSock)
+
+        // 3. Fail-closed tamper guard: mode 0666 owod.sock MUST throw OwoCtlError.insecurePermissions (NOT fallback).
+        let badServer = try UnixSocketOwoCtlServer(socketPath: symlinkSock)
+        defer { badServer.close() }
+        XCTAssertEqual(Darwin.chmod(symlinkSock, 0o666), 0)
+        XCTAssertThrowsError(try SpeakDaemonBootstrap.build(
+            options: SpeakCLIOptions(),
+            socketPath: symlinkSock,
+            vaultRoot: vaultRoot,
+            lkgConfigURL: lkgURL,
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path]
+        )) { err in
+            guard case OwoCtlError.insecurePermissions = err else {
+                return XCTFail("expected insecurePermissions for 0666 owod.sock, got \(err)")
+            }
+        }
+    }
+}
+
+private final class LockedSkinIDList: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _items: [SpeakSkinID] = []
+    var items: [SpeakSkinID] { lock.withLock { _items } }
+    func append(_ id: SpeakSkinID) { lock.withLock { _items.append(id) } }
+}
+
+private final class LockedConfigSnapshot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var skin: String
+    private var encrypt: Bool
+    private var computeUnits: String
+    private var overlayTTLMs: UInt64
+    private var nativeMinimalOnly: Bool
+    private var rev: Int64 = 1
+
+    init(skin: String, encrypt: Bool, computeUnits: String, overlayTTLMs: UInt64, nativeMinimalOnly: Bool) {
+        self.skin = skin
+        self.encrypt = encrypt
+        self.computeUnits = computeUnits
+        self.overlayTTLMs = overlayTTLMs
+        self.nativeMinimalOnly = nativeMinimalOnly
+    }
+
+    func update(skin: String, encrypt: Bool, computeUnits: String, overlayTTLMs: UInt64, nativeMinimalOnly: Bool) {
+        lock.withLock {
+            self.skin = skin
+            self.encrypt = encrypt
+            self.computeUnits = computeUnits
+            self.overlayTTLMs = overlayTTLMs
+            self.nativeMinimalOnly = nativeMinimalOnly
+            self.rev += 1
+        }
+    }
+
+    func wireResult() -> [String: JSONValue] {
+        lock.withLock {
+            [
+                "config_rev": .int(rev),
+                "file": .string("config"),
+                "config": .object([
+                    "speak.skin": .string(skin),
+                    "speak.encrypt": .bool(encrypt),
+                    "speak.compute_units": .string(computeUnits),
+                    "speak.overlay_ttl_ms": JSONValue.fromUInt64(overlayTTLMs),
+                    "speak.native_minimal_only": .bool(nativeMinimalOnly),
+                ]),
+            ]
+        }
     }
 }
 

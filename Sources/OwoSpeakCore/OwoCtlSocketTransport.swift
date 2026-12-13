@@ -334,6 +334,36 @@ public protocol OwoCtlTransport: Sendable {
     func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue]
 }
 
+public extension OwoCtlTransport {
+    /// Fetches runtime product config from `owod` via `config.get`.
+    func fetchConfig(file: String? = "config") throws -> SpeakRuntimeConfig {
+        var params: [String: JSONValue] = [:]
+        if let file, !file.isEmpty {
+            try OwoCtlValidators.validatePrintableField(file, field: "config.file", maxLen: 64)
+            params["file"] = .string(file)
+        }
+        let result = try sendRequest(method: "config.get", params: params)
+        return SpeakRuntimeConfig.parse(fromConfigResult: result)
+    }
+
+    /// Subscribes this transport session to `owod` event topics via `event.subscribe`.
+    @discardableResult
+    func subscribeEvents(topics: [String]) throws -> [String: JSONValue] {
+        guard !topics.isEmpty, topics.count <= 64 else {
+            throw OwoCtlError.invalidParams("event.subscribe requires 1..=64 topics")
+        }
+        for topic in topics {
+            guard OwoCtlValidators.isValidEventTopic(topic) else {
+                throw OwoCtlError.invalidParams("invalid event.subscribe topic '\(topic)'")
+            }
+        }
+        return try sendRequest(
+            method: "event.subscribe",
+            params: ["topics": .array(topics.map { .string($0) })]
+        )
+    }
+}
+
 /// Low-level `AF_UNIX` framed I/O helpers shared by client and test server.
 public enum UnixSocketFraming {
     public static func setCloExec(fd: Int32) throws {
@@ -617,9 +647,40 @@ public final class UnixSocketOwoCtlTransport: OwoCtlTransport, @unchecked Sendab
         }
         ioLock.lock()
         defer { ioLock.unlock() }
+        // Re-check pendingInbound under ioLock in case a concurrent sendRequest buffered inbound frames.
+        if let queued = stateLock.withLock({ pendingInbound.isEmpty ? nil : pendingInbound.removeFirst() }) {
+            return queued
+        }
         let (curFD, maxBytes) = stateLock.withLock { (fd, negotiatedMaxFrameBytes) }
         guard curFD >= 0 else {
             throw OwoCtlError.ioError(context: "readEnvelope on closed socket", code: EBADF)
+        }
+        return try UnixSocketFraming.readEnvelope(fd: curFD, maxFrameBytes: maxBytes)
+    }
+
+    /// Reads one queued or immediately readable envelope under `ioLock`, returning `nil` if a concurrent
+    /// `sendRequest` already consumed the readable reply so `serve()` never stalls on `SO_RCVTIMEO`.
+    public func readEnvelopeIfReady() throws -> WireEnvelope? {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        if let queued = stateLock.withLock({ pendingInbound.isEmpty ? nil : pendingInbound.removeFirst() }) {
+            return queued
+        }
+        let (curFD, maxBytes) = stateLock.withLock { (fd, negotiatedMaxFrameBytes) }
+        guard curFD >= 0 else {
+            throw OwoCtlError.ioError(context: "readEnvelopeIfReady on closed socket", code: EBADF)
+        }
+        var pfd = Darwin.pollfd(fd: curFD, events: Int16(POLLIN), revents: 0)
+        let rc = Darwin.poll(&pfd, 1, 0)
+        if rc < 0 {
+            if errno == EINTR { return nil }
+            throw OwoCtlError.ioError(context: "poll", code: errno)
+        }
+        if rc == 0 {
+            return nil
+        }
+        if (pfd.revents & Int16(POLLNVAL)) != 0 {
+            throw OwoCtlError.ioError(context: "poll closed fd", code: EBADF)
         }
         return try UnixSocketFraming.readEnvelope(fd: curFD, maxFrameBytes: maxBytes)
     }

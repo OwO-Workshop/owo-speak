@@ -430,7 +430,66 @@ public protocol ASREngine: Sendable {
     func transcribe(samples: [Float], sampleRateHz: Int, language: String) throws -> TranscriptionResult
 }
 
-/// CoreML / ANE (`MLComputeUnits.cpuAndNeuralEngine`) transcription engine.
+/// Typed fail-closed errors returned by `CoreMLANEASREngine`.
+public enum CoreMLASRError: Error, Sendable, Equatable, CustomStringConvertible {
+    case invalidSampleRate(Int)
+    case modelNotLoaded(searchedPaths: [String])
+    case unsupportedModelInput(String)
+    case unsupportedModelOutput(String)
+    case predictionFailed(String)
+
+    public var description: String {
+        switch self {
+        case .invalidSampleRate(let rate):
+            return "Invalid audio sample rate \(rate) Hz (expected 8000..=384000)."
+        case .modelNotLoaded(let searched):
+            let locations = searched.isEmpty ? "$OWO_HOME/products/speak/models/" : searched.joined(separator: ", ")
+            return "No compiled CoreML ASR model (.mlmodelc) loaded. Install weights under \(locations) or use --live-audio."
+        case .unsupportedModelInput(let detail):
+            return "Unsupported CoreML ASR model input schema: \(detail)"
+        case .unsupportedModelOutput(let detail):
+            return "Unsupported CoreML ASR model output schema: \(detail)"
+        case .predictionFailed(let reason):
+            return "CoreML ASR prediction failed: \(reason)"
+        }
+    }
+}
+
+/// Explicit deterministic test/fixture `ASREngine` for weightless CI/headless tests.
+public final class FixtureASREngine: ASREngine, @unchecked Sendable {
+    public let computeUnitsName: String
+    private let transcript: String?
+
+    public init(computeUnitsName: String = "cpuAndNeuralEngine", transcript: String? = nil) {
+        self.computeUnitsName = computeUnitsName
+        self.transcript = transcript
+    }
+
+    public func transcribe(samples: [Float], sampleRateHz: Int, language: String) throws -> TranscriptionResult {
+        guard (8_000...384_000).contains(sampleRateHz) else {
+            throw CoreMLASRError.invalidSampleRate(sampleRateHz)
+        }
+        guard !samples.isEmpty else {
+            return TranscriptionResult(text: "", language: language, computeUnits: computeUnitsName, confidence: 1.0)
+        }
+        let vad = VoiceActivityDetector.analyze(samples: samples)
+        if !vad.speechDetected {
+            return TranscriptionResult(text: "", language: language, computeUnits: computeUnitsName, confidence: 1.0)
+        }
+        let resolved = transcript ?? "fixture transcript (\(samples.count) samples)"
+        return TranscriptionResult(
+            text: resolved,
+            language: language,
+            computeUnits: computeUnitsName,
+            confidence: 1.0
+        )
+    }
+}
+
+/// CoreML / ANE (`MLComputeUnits.cpuAndNeuralEngine` / `.cpuAndGPU`) transcription engine.
+///
+/// Runs real `MLModel.prediction(from:)` when a compiled `.mlmodelc` is installed and fails closed with
+/// `CoreMLASRError.modelNotLoaded` when weights are absent (never emitting synthetic stub transcripts).
 public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
     public enum ComputeMode: String, Sendable, Equatable {
         case cpuAndNeuralEngine
@@ -444,42 +503,302 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
         }
     }
 
-    public let computeMode: ComputeMode
+    private let lock = NSLock()
+    private var _computeMode: ComputeMode
     public let modelURL: URL?
-    private let compiledModel: MLModel?
+    public let searchedModelPaths: [String]
+    private var compiledModel: MLModel?
 
-    public var computeUnitsName: String { computeMode.rawValue }
+    public var computeMode: ComputeMode {
+        lock.withLock { _computeMode }
+    }
 
-    public init(computeMode: ComputeMode = .cpuAndNeuralEngine, modelURL: URL? = nil) throws {
-        self.computeMode = computeMode
+    public var computeUnitsName: String {
+        computeMode.rawValue
+    }
+
+    public var isModelLoaded: Bool {
+        lock.withLock { compiledModel != nil }
+    }
+
+    public var activeMLComputeUnits: MLComputeUnits? {
+        lock.withLock { compiledModel?.configuration.computeUnits }
+    }
+
+    public init(
+        computeMode: ComputeMode = .cpuAndNeuralEngine,
+        modelURL: URL? = nil,
+        searchedModelPaths: [String] = []
+    ) throws {
+        self._computeMode = computeMode
         self.modelURL = modelURL
+        self.searchedModelPaths = searchedModelPaths
         if let modelURL {
-            let config = MLModelConfiguration()
-            config.computeUnits = computeMode.mlComputeUnits
-            self.compiledModel = try MLModel(contentsOf: modelURL, configuration: config)
+            self.compiledModel = try Self.loadCompiledModel(at: modelURL, computeMode: computeMode)
         } else {
             self.compiledModel = nil
         }
     }
 
+    /// Updates `MLComputeUnits` (e.g. on `owod` `config.changed`) and reloads the `.mlmodelc` if loaded.
+    public func updateComputeMode(_ mode: ComputeMode) throws {
+        let shouldReload: Bool = lock.withLock {
+            if _computeMode == mode { return false }
+            _computeMode = mode
+            return modelURL != nil
+        }
+        guard shouldReload, let modelURL else { return }
+        let reloaded = try Self.loadCompiledModel(at: modelURL, computeMode: mode)
+        lock.withLock {
+            // Only swap if another concurrent update did not change mode again.
+            if _computeMode == mode {
+                compiledModel = reloaded
+            }
+        }
+    }
+
+    /// Resolves an installed `.mlmodelc` from `OWO_SPEAK_MODEL_PATH`, app bundle resources, or `$OWO_HOME/products/speak/models/`.
+    public static func resolveInstalledModelURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        bundleResourceURL: URL? = Bundle.main.resourceURL
+    ) -> (url: URL?, searchedPaths: [String]) {
+        var searched: [String] = []
+        let preferredNames = ["speak-asr.mlmodelc", "whisper.mlmodelc"]
+
+        if let explicit = environment["OWO_SPEAK_MODEL_PATH"], !explicit.isEmpty {
+            searched.append(explicit)
+            let url = URL(fileURLWithPath: explicit, isDirectory: true)
+            if isVerifiedModelDirectory(url) {
+                return (url, searched)
+            }
+        }
+
+        if let bundleResourceURL {
+            searched.append(bundleResourceURL.path)
+            if let found = findModel(in: bundleResourceURL, preferredNames: preferredNames) {
+                return (found, searched)
+            }
+        }
+
+        let modelsDir = SocketPathResolver.resolveOWOHome(environment: environment)
+            .appendingPathComponent("products", isDirectory: true)
+            .appendingPathComponent("speak", isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+        searched.append(modelsDir.path)
+        if let found = findModel(in: modelsDir, preferredNames: preferredNames) {
+            return (found, searched)
+        }
+
+        return (nil, searched)
+    }
+
     public func transcribe(samples: [Float], sampleRateHz: Int, language: String) throws -> TranscriptionResult {
+        guard (8_000...384_000).contains(sampleRateHz) else {
+            throw CoreMLASRError.invalidSampleRate(sampleRateHz)
+        }
+        let (mode, model) = lock.withLock { (_computeMode, compiledModel) }
         guard !samples.isEmpty else {
-            return TranscriptionResult(text: "", language: language, computeUnits: computeUnitsName, confidence: 1.0)
+            return TranscriptionResult(text: "", language: language, computeUnits: mode.rawValue, confidence: 1.0)
         }
         let vad = VoiceActivityDetector.analyze(samples: samples)
         if !vad.speechDetected {
-            return TranscriptionResult(text: "", language: language, computeUnits: computeUnitsName, confidence: 1.0)
+            return TranscriptionResult(text: "", language: language, computeUnits: mode.rawValue, confidence: 1.0)
         }
-        // shortcut: without bundled .mlmodelc ASR weights in git, return deterministic local summary, wire real feature-provider inference once CoreML weights are bottled.
-        _ = compiledModel
-        let durationMs = max(1, (samples.count * 1_000) / max(1, sampleRateHz))
-        let transcript = "[ane-local:\(durationMs)ms:\(samples.count)samples]"
-        return TranscriptionResult(
-            text: transcript,
-            language: language,
-            computeUnits: computeUnitsName,
-            confidence: 0.99
+        guard let model else {
+            throw CoreMLASRError.modelNotLoaded(searchedPaths: searchedModelPaths)
+        }
+
+        let inputProvider = try Self.makeInputFeatureProvider(
+            for: model.modelDescription,
+            samples: samples,
+            sampleRateHz: sampleRateHz,
+            language: language
         )
+        let output: any MLFeatureProvider
+        do {
+            output = try model.prediction(from: inputProvider)
+        } catch {
+            throw CoreMLASRError.predictionFailed(error.localizedDescription)
+        }
+
+        let (text, confidence) = try Self.extractTranscript(from: output, description: model.modelDescription)
+        return TranscriptionResult(
+            text: text,
+            language: language,
+            computeUnits: mode.rawValue,
+            confidence: confidence
+        )
+    }
+
+    private static func loadCompiledModel(at url: URL, computeMode: ComputeMode) throws -> MLModel {
+        try OwoCtlValidators.validateSafePath(url.path)
+        try SocketPathResolver.refuseSymlinksOnAncestors(url.path)
+        let config = MLModelConfiguration()
+        config.computeUnits = computeMode.mlComputeUnits
+        return try MLModel(contentsOf: url, configuration: config)
+    }
+
+    private static func findModel(in directory: URL, preferredNames: [String]) -> URL? {
+        guard (try? SocketPathResolver.refuseSymlinksOnAncestors(directory.path)) != nil else {
+            return nil
+        }
+        for name in preferredNames {
+            let candidate = directory.appendingPathComponent(name, isDirectory: true)
+            if isVerifiedModelDirectory(candidate) {
+                return candidate
+            }
+        }
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory.path).sorted() else {
+            return nil
+        }
+        for entry in entries where entry.hasSuffix(".mlmodelc") {
+            let candidate = directory.appendingPathComponent(entry, isDirectory: true)
+            if isVerifiedModelDirectory(candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private static func isVerifiedModelDirectory(_ url: URL) -> Bool {
+        guard url.pathExtension == "mlmodelc" else { return false }
+        guard (try? OwoCtlValidators.validateSafePath(url.path)) != nil else { return false }
+        guard (try? SocketPathResolver.refuseSymlinksOnAncestors(url.path)) != nil else { return false }
+        var st = Darwin.stat()
+        guard Darwin.lstat(url.path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    private static func makeInputFeatureProvider(
+        for description: MLModelDescription,
+        samples: [Float],
+        sampleRateHz: Int,
+        language: String
+    ) throws -> MLDictionaryFeatureProvider {
+        var features: [String: MLFeatureValue] = [:]
+        let inputs = description.inputDescriptionsByName
+        guard !inputs.isEmpty else {
+            throw CoreMLASRError.unsupportedModelInput("model declares zero input features")
+        }
+
+        for (name, desc) in inputs {
+            let lower = name.lowercased()
+            switch desc.type {
+            case .multiArray:
+                let array = try makeAudioMultiArray(constraint: desc.multiArrayConstraint, samples: samples)
+                features[name] = MLFeatureValue(multiArray: array)
+            case .string:
+                features[name] = MLFeatureValue(string: language)
+            case .int64:
+                let value: Int64 = lower.contains("rate") ? Int64(sampleRateHz) : Int64(samples.count)
+                features[name] = MLFeatureValue(int64: value)
+            case .double:
+                let value: Double = lower.contains("rate") ? Double(sampleRateHz) : Double(samples.count)
+                features[name] = MLFeatureValue(double: value)
+            default:
+                if !desc.isOptional {
+                    throw CoreMLASRError.unsupportedModelInput("unsupported required input '\(name)' of type \(desc.type.rawValue)")
+                }
+            }
+        }
+        do {
+            return try MLDictionaryFeatureProvider(dictionary: features)
+        } catch {
+            throw CoreMLASRError.unsupportedModelInput(error.localizedDescription)
+        }
+    }
+
+    private static func makeAudioMultiArray(
+        constraint: MLMultiArrayConstraint?,
+        samples: [Float]
+    ) throws -> MLMultiArray {
+        let dataType: MLMultiArrayDataType
+        switch constraint?.dataType {
+        case .double: dataType = .double
+        case .int32: dataType = .int32
+        default: dataType = .float32
+        }
+
+        let shape: [NSNumber]
+        if let rawShape = constraint?.shape, !rawShape.isEmpty {
+            shape = rawShape.map { dim in
+                dim.intValue > 0 ? dim : NSNumber(value: max(1, samples.count))
+            }
+        } else {
+            shape = [NSNumber(value: max(1, samples.count))]
+        }
+
+        let array: MLMultiArray
+        do {
+            array = try MLMultiArray(shape: shape, dataType: dataType)
+        } catch {
+            throw CoreMLASRError.unsupportedModelInput("failed to allocate MLMultiArray \(shape): \(error.localizedDescription)")
+        }
+
+        let total = array.count
+        let copyCount = min(total, samples.count)
+        for idx in 0..<total {
+            let sample: Float = idx < copyCount
+                ? (samples[idx].isFinite ? min(max(samples[idx], -1.0), 1.0) : 0.0)
+                : 0.0
+            switch dataType {
+            case .double:
+                array[idx] = NSNumber(value: Double(sample))
+            case .int32:
+                array[idx] = NSNumber(value: Int32(clamping: Int((sample * 32_767.0).rounded())))
+            default:
+                array[idx] = NSNumber(value: sample)
+            }
+        }
+        return array
+    }
+
+    private static func extractTranscript(
+        from output: any MLFeatureProvider,
+        description: MLModelDescription
+    ) throws -> (text: String, confidence: Double) {
+        let confidence: Double = {
+            if let conf = output.featureValue(for: "confidence") {
+                if conf.type == .double, conf.doubleValue.isFinite {
+                    return min(max(conf.doubleValue, 0.0), 1.0)
+                }
+            }
+            return 1.0
+        }()
+
+        var candidates: [String] = []
+        if let predicted = description.predictedFeatureName {
+            candidates.append(predicted)
+        }
+        candidates.append(contentsOf: ["text", "transcript", "transcription", "output", "tokens"])
+        candidates.append(contentsOf: output.featureNames.sorted())
+
+        var seen = Set<String>()
+        for key in candidates where seen.insert(key).inserted {
+            guard let feature = output.featureValue(for: key) else { continue }
+            switch feature.type {
+            case .string:
+                let text = feature.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (text, confidence)
+            case .multiArray:
+                guard let arr = feature.multiArrayValue else { continue }
+                var scalars: [UnicodeScalar] = []
+                scalars.reserveCapacity(arr.count)
+                for idx in 0..<arr.count {
+                    let code = arr[idx].intValue
+                    if code == 0 { break }
+                    if let scalar = UnicodeScalar(code), code >= 0x20 {
+                        scalars.append(scalar)
+                    }
+                }
+                let decoded = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
+                return (decoded, confidence)
+            default:
+                continue
+            }
+        }
+
+        throw CoreMLASRError.unsupportedModelOutput("no decodable string or token-array output in \(output.featureNames.sorted())")
     }
 }
 

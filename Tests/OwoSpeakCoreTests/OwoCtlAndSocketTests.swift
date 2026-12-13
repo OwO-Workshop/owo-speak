@@ -296,6 +296,102 @@ final class OwoCtlAndSocketTests: XCTestCase {
             }
         }
     }
+
+    func testConfigGetSubscribeEventsAndLKG0600Persistence() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-cfg-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let sockPath = tmpDir.appendingPathComponent("owod.sock").path
+
+        let server = try UnixSocketOwoCtlServer(socketPath: sockPath)
+        defer { server.close() }
+
+        let serverDone = expectation(description: "server handled config.get and event.subscribe")
+        let serverErr = LockedErrorBox()
+
+        DispatchQueue.global().async {
+            do {
+                let (fd, _) = try server.acceptVerified()
+                defer { _ = Darwin.close(fd) }
+
+                let req1 = try UnixSocketFraming.readEnvelope(fd: fd)
+                guard case .req(let id1, let m1, let p1) = req1,
+                      m1 == "config.get",
+                      p1["file"]?.stringValue == "config"
+                else {
+                    throw OwoCtlError.invalidFrame("expected config.get file=config")
+                }
+                try UnixSocketFraming.writeEnvelope(fd: fd, envelope: .resOk(id: id1, result: [
+                    "config_rev": .int(7),
+                    "file": .string("config"),
+                    "config": .object([
+                        "speak.skin": .string("pixel-biome"),
+                        "speak.encrypt": .bool(true),
+                        "speak.compute_units": .string("cpuAndGPU"),
+                        "speak.overlay_ttl_ms": .int(15_000),
+                        "speak.native_minimal_only": .bool(true),
+                    ]),
+                ]))
+
+                let req2 = try UnixSocketFraming.readEnvelope(fd: fd)
+                guard case .req(let id2, let m2, let p2) = req2,
+                      m2 == "event.subscribe",
+                      case .array(let topics)? = p2["topics"],
+                      topics.compactMap(\.stringValue) == ["config.changed"]
+                else {
+                    throw OwoCtlError.invalidFrame("expected event.subscribe topics=[config.changed]")
+                }
+                try UnixSocketFraming.writeEnvelope(fd: fd, envelope: .resOk(id: id2, result: [
+                    "subscribed": .array([.string("config.changed")]),
+                ]))
+            } catch {
+                serverErr.set(error)
+            }
+            serverDone.fulfill()
+        }
+
+        let client = try UnixSocketOwoCtlTransport(socketPath: sockPath)
+        defer { client.close() }
+
+        let cfg = try client.fetchConfig(file: "config")
+        XCTAssertEqual(cfg.skin, "pixel-biome")
+        XCTAssertTrue(cfg.encrypt)
+        XCTAssertEqual(cfg.computeUnits, "cpuAndGPU")
+        XCTAssertEqual(cfg.computeMode, .cpuAndGPU)
+        XCTAssertEqual(cfg.overlayTTLMs, 15_000)
+        XCTAssertTrue(cfg.nativeMinimalOnly)
+
+        let subRes = try client.subscribeEvents(topics: ["config.changed"])
+        XCTAssertNotNil(subRes["subscribed"])
+
+        wait(for: [serverDone], timeout: 5.0)
+        if let err = serverErr.get() {
+            XCTFail("server error: \(err)")
+        }
+
+        // Atomic 0600 LKG save/load and fail-closed symlink + insecure-mode guards.
+        let lkgURL = tmpDir.appendingPathComponent("speak-lkg/lkg-config.json")
+        XCTAssertNil(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        try SpeakRuntimeConfig.saveLKG(cfg, to: lkgURL)
+
+        var st = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(lkgURL.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+        XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: lkgURL), cfg)
+
+        // Insecure 0644 LKG file must be refused fail-closed.
+        XCTAssertEqual(Darwin.chmod(lkgURL.path, 0o644), 0)
+        XCTAssertThrowsError(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
+
+        // Symlinked LKG file must be refused fail-closed.
+        let linkLKG = tmpDir.appendingPathComponent("speak-lkg/link-lkg.json")
+        try FileManager.default.createSymbolicLink(atPath: linkLKG.path, withDestinationPath: lkgURL.path)
+        XCTAssertThrowsError(try SpeakRuntimeConfig.loadLKG(from: linkLKG)) { err in
+            guard case OwoeVaultError.symlinkRefused = err else {
+                return XCTFail("expected symlinkRefused for symlinked LKG, got \(err)")
+            }
+        }
+    }
 }
 
 private final class LockedErrorBox: @unchecked Sendable {

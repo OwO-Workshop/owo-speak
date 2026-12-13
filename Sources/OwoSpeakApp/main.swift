@@ -8,93 +8,18 @@ import OwoSpeakXPC
 import SpeakSkin
 @preconcurrency import Speech
 
-private struct SpeakDaemonStack {
-    let inboundTransport: UnixSocketOwoCtlTransport
-    let outboundTransport: UnixSocketOwoCtlTransport
-    let hello: HelloResult
-    let registration: RegisterResult
-    let controller: SpeakController
-    let skinRegistry: SpeakSkinRegistry
-    let dispatcher: SpeakServiceDispatcher
-}
-
 private func buildDaemonStack(_ opts: SpeakCLIOptions) throws -> SpeakDaemonStack {
-    let sockPath = try SocketPathResolver.resolveSocketPath()
-    let inboundTransport = try UnixSocketOwoCtlTransport(socketPath: sockPath)
-    do {
-        let hello = try inboundTransport.handshakeHello()
-        let manifest = SpeakController.buildAbilityManifest()
-        let reg = try inboundTransport.registerService(RegisterParams(abilities: manifest))
-
-        // Dedicated outbound transport prevents blocking/interleaving with the long-lived inbound serve() loop.
-        let outboundTransport = try UnixSocketOwoCtlTransport(socketPath: sockPath)
-        do {
-            _ = try outboundTransport.handshakeHello(HelloParams(instanceId: "speak-outbound-\(UUID().uuidString.prefix(8))"))
-
-            let clock = SystemUptimeClock()
-            let fixtureAudio = opts.useLiveAudio ? nil : FixtureAudioCaptureSource()
-            let audioSource: any AudioCaptureSource = opts.useLiveAudio
-                ? AVAudioEngineCaptureSource()
-                : (fixtureAudio ?? FixtureAudioCaptureSource())
-            let vault = try SpeakVault(encrypt: false)
-            // Route `hw` calls over outboundTransport and `state.publish` over the registered inboundTransport session.
-            let broker = OwoCtlHardwareOverlayBroker(transport: outboundTransport, stateTransport: inboundTransport)
-            let leaseCfg = try OverlayLeaseConfig()
-            let hardMute = HardMuteCoordinator(broker: broker, clock: clock, config: leaseCfg)
-            let asr: any ASREngine = opts.useLiveAudio
-                ? AppleOnDeviceASREngine()
-                : try CoreMLANEASREngine(computeMode: .cpuAndNeuralEngine)
-            let xpcClient = SpeakXPCClient(
-                mode: .inProcess(SpeakXPCWorker(engine: asr)),
-                computeUnitsName: asr.computeUnitsName,
-                timeoutSeconds: opts.useLiveAudio ? 15.0 : 5.0
-            )
-            let publishQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.state-publish")
-            let controller = SpeakController(
-                vault: vault,
-                hardMute: hardMute,
-                audioSource: audioSource,
-                asrEngine: xpcClient,
-                clock: clock,
-                statePublisher: { params in
-                    publishQueue.async {
-                        try? inboundTransport.publishState(params)
-                    }
-                }
-            )
-
-            let skinGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: opts.nativeMinimalOnly)
-            let skinRegistry = SpeakSkinRegistry(initialSkin: opts.skin, skinGuard: skinGuard)
-            controller.setActiveSkinID(skinRegistry.currentSkin.id.rawValue)
-
-            let injector = SpeakInputInjector(
-                controller: controller,
-                skinRegistry: skinRegistry,
-                fixtureAudio: fixtureAudio
-            )
-            let dispatcher = SpeakServiceDispatcher(
-                controller: controller,
-                skinRegistry: skinRegistry,
-                injector: injector
-            )
-
-            return SpeakDaemonStack(
-                inboundTransport: inboundTransport,
-                outboundTransport: outboundTransport,
-                hello: hello,
-                registration: reg,
-                controller: controller,
-                skinRegistry: skinRegistry,
-                dispatcher: dispatcher
-            )
-        } catch {
-            outboundTransport.close()
-            throw error
-        }
-    } catch {
-        inboundTransport.close()
-        throw error
+    let stack = try SpeakDaemonBootstrap.build(options: opts) { baseASR in
+        SpeakXPCClient(
+            mode: .inProcess(SpeakXPCWorker(engine: baseASR)),
+            computeUnitsName: baseASR.computeUnitsName,
+            timeoutSeconds: opts.useLiveAudio ? 15.0 : 5.0
+        )
     }
+    stack.dispatcher.onConfigRefreshError = { error in
+        logStderr("Warning: owo-speak failed to refresh config on config.changed: \(error)")
+    }
+    return stack
 }
 
 private func runManifest() throws {
@@ -199,15 +124,30 @@ private func runSelfCapture(_ opts: SpeakCLIOptions) throws {
 private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
     // Headless CLI daemon avoids initializing NSApplication/WindowServer so it works cleanly over SSH and LaunchAgents.
     let stack = try buildDaemonStack(opts)
-    defer {
-        stack.inboundTransport.close()
-        stack.outboundTransport.close()
-    }
-    print("owo-speak headless connected session=\(stack.hello.sessionId) service=\(stack.registration.serviceId) rev=\(stack.registration.registryRev)")
-    try stack.dispatcher.serve(on: stack.inboundTransport, pollIntervalMs: 50) {
-        if stack.controller.currentState.isListening {
-            try? stack.controller.tick()
+    defer { stack.close() }
+
+    if let inbound = stack.inboundTransport, let hello = stack.hello, let reg = stack.registration {
+        print("owo-speak headless connected session=\(hello.sessionId) service=\(reg.serviceId) rev=\(reg.registryRev)")
+        try stack.dispatcher.serve(on: inbound, pollIntervalMs: 50) {
+            if stack.controller.currentState.isListening {
+                try? stack.controller.tick()
+            }
         }
+    } else {
+        print("owo-speak headless standalone mode (owod.sock unavailable; using LKG config encrypt=\(stack.controller.vault.isEncryptionEnabled) skin=\(stack.skinRegistry.currentSkin.id.rawValue))")
+        let stopSem = DispatchSemaphore(value: 0)
+        let sigQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.standalone-signals")
+        let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
+        let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
+        signal(SIGINT, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+        sigintSource.setEventHandler { stopSem.signal() }
+        sigtermSource.setEventHandler { stopSem.signal() }
+        sigintSource.resume()
+        sigtermSource.resume()
+        stopSem.wait()
+        sigintSource.cancel()
+        sigtermSource.cancel()
     }
 }
 
@@ -492,10 +432,13 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         var didStop = false
         let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        var standaloneTickTimer: DispatchSourceTimer?
 
         let stopApp: @MainActor () -> Void = {
             guard !didStop else { return }
             didStop = true
+            standaloneTickTimer?.cancel()
+            standaloneTickTimer = nil
             doneAutoReset.cancel()
             controller.onStateChange = nil
             controller.onDictationDelivered = nil
@@ -504,7 +447,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             sigintSource.cancel()
             sigtermSource.cancel()
             panelHost.hide()
-            stack.inboundTransport.close()
+            stack.inboundTransport?.close()
             if app.isRunning {
                 app.stop(nil)
                 if let wakeup = NSEvent.otherEvent(
@@ -535,29 +478,42 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         sigtermSource.resume()
 
         panelHost.show()
-        print("owo-speak window connected session=\(stack.hello.sessionId) service=\(stack.registration.serviceId) rev=\(stack.registration.registryRev)")
+        if let inbound = stack.inboundTransport, let hello = stack.hello, let reg = stack.registration {
+            print("owo-speak window connected session=\(hello.sessionId) service=\(reg.serviceId) rev=\(reg.registryRev)")
 
-        serveGroup.enter()
-        let serveThread = Thread {
-            defer { serveGroup.leave() }
-            do {
-                try dispatcher.serve(on: stack.inboundTransport, pollIntervalMs: 50) {
-                    if controller.currentState.isListening {
-                        try? controller.tick()
+            serveGroup.enter()
+            let serveThread = Thread {
+                defer { serveGroup.leave() }
+                do {
+                    try dispatcher.serve(on: inbound, pollIntervalMs: 50) {
+                        if controller.currentState.isListening {
+                            try? controller.tick()
+                        }
+                    }
+                } catch {
+                    serveError.set(error)
+                    FileHandle.standardError.write(Data("Error: owo-speak window serve loop exited: \(error)\n".utf8))
+                }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        stopApp()
                     }
                 }
-            } catch {
-                serveError.set(error)
-                FileHandle.standardError.write(Data("Error: owo-speak window serve loop exited: \(error)\n".utf8))
             }
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    stopApp()
+            serveThread.name = "dev.owo-workshop.owo-speak.serve"
+            serveThread.start()
+        } else {
+            print("owo-speak window standalone mode (owod.sock unavailable; using LKG config encrypt=\(controller.vault.isEncryptionEnabled) skin=\(stack.skinRegistry.currentSkin.id.rawValue))")
+            let timer = DispatchSource.makeTimerSource(queue: actionQueue)
+            timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
+            timer.setEventHandler {
+                if controller.currentState.isListening {
+                    try? controller.tick()
                 }
             }
+            timer.resume()
+            standaloneTickTimer = timer
         }
-        serveThread.name = "dev.owo-workshop.owo-speak.serve"
-        serveThread.start()
 
         if !didStop {
             app.run()
@@ -571,7 +527,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     if controller.currentState.isListening {
         controller.cancelDictation()
     }
-    stack.outboundTransport.close()
+    stack.outboundTransport?.close()
 
     if let err = serveError.get() {
         throw err
