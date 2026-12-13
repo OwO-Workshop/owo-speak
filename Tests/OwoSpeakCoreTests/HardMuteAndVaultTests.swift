@@ -30,12 +30,13 @@ final class HardMuteAndVaultTests: XCTestCase {
         let lease = try controller.startDictation(activeTarget: "OwO Mux")
         XCTAssertEqual(lease.tier, 3)
         XCTAssertEqual(lease.layer, "overlay")
-        XCTAssertEqual(lease.audioPolicy, "Mute")
+        XCTAssertEqual(lease.audioPolicy, "mute")
         XCTAssertLessThanOrEqual(lease.ttlMs, 60_000)
         XCTAssertTrue(coordinator.snapshot.isMuted)
         XCTAssertTrue(broker.state.muxMuted)
         XCTAssertTrue(broker.state.hwMuted)
         XCTAssertEqual(broker.state.activeLeaseID, lease.leaseId)
+        XCTAssertGreaterThanOrEqual(broker.state.drawCallCount, 1)
         XCTAssertTrue(audio.isCapturing)
 
         clock.advance(byMs: 26_000)
@@ -267,11 +268,119 @@ final class HardMuteAndVaultTests: XCTestCase {
         let read = try controller.handleServiceCall(command: "speak.meeting_read", arguments: ["id": .string(mtgID)])
         XCTAssertEqual(read["active_target"]?.stringValue, "Standup")
 
-        // Cancelling an active meeting clears activeMeeting cleanly.
+        // Cancelling an active meeting clears activeMeeting cleanly, and dictation_stop/toggle fail closed during a meeting.
         _ = try controller.handleServiceCall(command: "speak.meeting_start", arguments: ["title": .string("CancelMe")])
+        XCTAssertThrowsError(try controller.handleServiceCall(command: "speak.dictation_stop", arguments: [:]))
+        XCTAssertThrowsError(try controller.handleServiceCall(command: "speak.dictation_toggle", arguments: [:]))
         _ = try controller.handleServiceCall(command: "speak.dictation_cancel", arguments: [:])
         let status = try controller.handleServiceCall(command: "speak.meeting_status", arguments: [:])
         XCTAssertEqual(status["active"]?.boolValue, false)
+
+        // speak.dictation_toggle starts when idle and stops+transcribes when listening, and is advertised in manifest.
+        let manifest = SpeakController.buildAbilityManifest()
+        XCTAssertTrue(manifest.commands.contains { $0.name == "speak.dictation_toggle" })
+        let toggledStart = try controller.handleServiceCall(command: "speak.dictation_toggle", arguments: ["active_target": .string("hw:k1")])
+        XCTAssertEqual(toggledStart["toggled_to"]?.stringValue, "listening")
+        XCTAssertEqual(toggledStart["audio_policy"]?.stringValue, "mute")
+        audio.feed(frame: AudioFrame(samples: pcm, sampleRateHz: 16_000))
+        clock.advance(byMs: 50)
+        try controller.tick()
+        XCTAssertGreaterThanOrEqual(broker.state.drawCallCount, 2)
+        let toggledStop = try controller.handleServiceCall(command: "speak.dictation_toggle", arguments: ["override_text": .string("k1 live dictation")])
+        XCTAssertEqual(toggledStop["toggled_to"]?.stringValue, "done")
+        XCTAssertEqual(toggledStop["text"]?.stringValue, "k1 live dictation")
+
+        // SpeakHardwareOledRenderer builds compact (< 2 KB) 600x450 RGB565 DrawCmd batches ending in Present.
+        let cmds = SpeakHardwareOledRenderer.render(state: .listening(
+            rmsBands: [0.2, 0.5, 0.9, 0.7, 0.4, 0.6, 0.8, 0.3],
+            elapsedMs: 1_200,
+            activeTarget: "OwO Mux"
+        ))
+        XCTAssertEqual(cmds.first?["op"]?.stringValue, "clear")
+        XCTAssertEqual(cmds.last?["op"]?.stringValue, "present")
+        let encodedCmds = try JSONEncoder().encode(cmds.map { JSONValue.object($0) })
+        XCTAssertLessThan(encodedCmds.count, 2_048)
+    }
+
+    func testSampleRatePropagationPCMBufferDeliveryHookAndDoneAutoReset() throws {
+        let tmpRoot = makeTempDir("vault-sr48k")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let broker = MockHardwareOverlayBroker()
+        let coordinator = HardMuteCoordinator(broker: broker, clock: clock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(rootDirectory: tmpRoot, encrypt: false, keyStore: InMemoryKeyStore())
+
+        // 1. Custom 48 kHz AudioCaptureSource propagates lastCapturedSampleRateHz to ASREngine even without onFrame callbacks.
+        let highRateSource = FixedRateAudioCaptureSource(
+            sampleRateHz: 48_000,
+            samples: (0..<4_800).map { Float(sin(Double($0) * 0.08) * 0.4) }
+        )
+        let spyASR = SpyASREngine(transcript: "hello from 48k mic")
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: coordinator,
+            audioSource: highRateSource,
+            asrEngine: spyASR,
+            clock: clock
+        )
+
+        let deliveredBox = LockedTextList()
+        controller.onDictationDelivered = { record in
+            deliveredBox.append(record.text)
+            return false // simulate clipboard-only fallback (no Accessibility auto-paste)
+        }
+
+        _ = try controller.startDictation(activeTarget: "live:mic")
+        let rec = try controller.stopDictation()
+        XCTAssertEqual(rec.text, "hello from 48k mic")
+        XCTAssertEqual(spyASR.lastSampleRateHz, 48_000)
+        XCTAssertEqual(spyASR.lastSampleCount, 4_800)
+        XCTAssertEqual(deliveredBox.items, ["hello from 48k mic"])
+        XCTAssertEqual(controller.currentState, .done(charCount: rec.text.count, inserted: false))
+
+        // 2. resetDoneToIdleIfNeeded transitions .done -> .idle and is a no-op while .listening.
+        XCTAssertTrue(controller.resetDoneToIdleIfNeeded())
+        XCTAssertEqual(controller.currentState, .idle)
+        XCTAssertFalse(controller.resetDoneToIdleIfNeeded())
+
+        _ = try controller.startDictation(activeTarget: "live:mic")
+        XCTAssertFalse(controller.resetDoneToIdleIfNeeded())
+        XCTAssertTrue(controller.currentState.isListening)
+        controller.cancelDictation()
+
+        // 3. FixtureAudioCaptureSource tracks lastCapturedSampleRateHz when fed 48 kHz frames.
+        let fixture = FixtureAudioCaptureSource()
+        let fixtureSpyASR = SpyASREngine(transcript: "fixture 48k")
+        let fixtureController = SpeakController(
+            vault: vault,
+            hardMute: coordinator,
+            audioSource: fixture,
+            asrEngine: fixtureSpyASR,
+            clock: clock
+        )
+        _ = try fixtureController.startDictation()
+        fixture.feed(frame: AudioFrame(samples: [0.3, -0.3, 0.4, -0.4], sampleRateHz: 48_000))
+        XCTAssertEqual(fixture.lastCapturedSampleRateHz, 48_000)
+        _ = try fixtureController.stopDictation()
+        XCTAssertEqual(fixtureSpyASR.lastSampleRateHz, 48_000)
+
+        // 4. AVAudioEngineCaptureSource default rate & AppleOnDeviceASREngine PCM buffer conversion (zero OS TCC).
+        let liveSource = AVAudioEngineCaptureSource()
+        XCTAssertEqual(liveSource.lastCapturedSampleRateHz, 16_000)
+        let pcmBuffer = try AppleOnDeviceASREngine.makePCMBuffer(
+            samples: [0.25, -0.5, Float.nan, 2.5, -2.5],
+            sampleRateHz: 48_000
+        )
+        XCTAssertEqual(pcmBuffer.frameLength, 5)
+        XCTAssertEqual(Int(pcmBuffer.format.sampleRate), 48_000)
+        XCTAssertEqual(pcmBuffer.format.channelCount, 1)
+        let ptr = try XCTUnwrap(pcmBuffer.floatChannelData?[0])
+        XCTAssertEqual(ptr[0], 0.25, accuracy: 0.0001)
+        XCTAssertEqual(ptr[1], -0.5, accuracy: 0.0001)
+        XCTAssertEqual(ptr[2], 0.0, accuracy: 0.0001)
+        XCTAssertEqual(ptr[3], 1.0, accuracy: 0.0001)
+        XCTAssertEqual(ptr[4], -1.0, accuracy: 0.0001)
+        XCTAssertThrowsError(try AppleOnDeviceASREngine.makePCMBuffer(samples: [0.1], sampleRateHz: 0))
     }
 
     private func makeTempDir(_ prefix: String) -> URL {
@@ -298,6 +407,7 @@ final class MockHardwareOverlayBroker: HardwareOverlayBroker, @unchecked Sendabl
         var muxMuted = false
         var hwMuted = false
         var renewCount = 0
+        var drawCallCount = 0
         var lastPublishedMuted: Bool?
     }
 
@@ -362,6 +472,14 @@ final class MockHardwareOverlayBroker: HardwareOverlayBroker, @unchecked Sendabl
         }
     }
 
+    func drawOverlay(leaseId: String, commands: [[String: JSONValue]]) throws {
+        lock.withLock {
+            if _state.activeLeaseID == leaseId, !commands.isEmpty {
+                _state.drawCallCount += 1
+            }
+        }
+    }
+
     func setMuxHardMute(muted: Bool, reason: String, context: CallContext?) throws {
         if muted && failMuxMute {
             throw HardMuteError.hardMuteEnforcementFailed(target: "mux", reason: "injected failure")
@@ -379,4 +497,47 @@ final class MockHardwareOverlayBroker: HardwareOverlayBroker, @unchecked Sendabl
     func publishAudioMuteState(muted: Bool, reason: String, leaseId: String?) throws {
         lock.withLock { _state.lastPublishedMuted = muted }
     }
+}
+
+private final class FixedRateAudioCaptureSource: AudioCaptureSource, @unchecked Sendable {
+    let lastCapturedSampleRateHz: Int
+    private let samples: [Float]
+
+    init(sampleRateHz: Int, samples: [Float]) {
+        self.lastCapturedSampleRateHz = sampleRateHz
+        self.samples = samples
+    }
+
+    func startCapture(onFrame: @escaping @Sendable (AudioFrame) -> Void) throws {}
+    func stopCapture() -> [Float] { samples }
+}
+
+private final class SpyASREngine: ASREngine, @unchecked Sendable {
+    let computeUnitsName = "spyANE"
+    private let lock = NSLock()
+    private let transcript: String
+    private var _lastSampleRateHz: Int = 0
+    private var _lastSampleCount: Int = 0
+
+    init(transcript: String) {
+        self.transcript = transcript
+    }
+
+    var lastSampleRateHz: Int { lock.withLock { _lastSampleRateHz } }
+    var lastSampleCount: Int { lock.withLock { _lastSampleCount } }
+
+    func transcribe(samples: [Float], sampleRateHz: Int, language: String) throws -> TranscriptionResult {
+        lock.withLock {
+            _lastSampleRateHz = sampleRateHz
+            _lastSampleCount = samples.count
+        }
+        return TranscriptionResult(text: transcript, language: language, computeUnits: computeUnitsName, confidence: 1.0)
+    }
+}
+
+private final class LockedTextList: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _items: [String] = []
+    var items: [String] { lock.withLock { _items } }
+    func append(_ value: String) { lock.withLock { _items.append(value) } }
 }

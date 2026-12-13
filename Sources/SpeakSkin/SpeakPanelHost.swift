@@ -145,8 +145,150 @@ private final class SpeakSkinCanvasView: NSView {
         guard let hit = layout.hitTest(x: Double(pt.x), y: Double(pt.y)) else { return }
         if hit.id == "cancel_button" {
             onCancelTap()
-        } else if hit.id == "status_badge" {
+        } else if hit.id == "status_badge" || hit.id == "pill_container" {
             onStatusTap()
+        }
+    }
+}
+
+/// Action emitted by `LiveHotkeyStateMachine` for global/local keyboard dictation triggers.
+public enum LiveHotkeyAction: Sendable, Equatable {
+    case none
+    case startDictation(trigger: String)
+    case stopDictation
+    case cancelDictation
+}
+
+/// Pure, testable push-to-talk (Right Option hold) and hands-free toggle (`Option+Space`) state machine.
+public struct LiveHotkeyStateMachine: Sendable, Equatable {
+    public static let rightOptionKeyCode: UInt16 = 61
+    public static let spaceKeyCode: UInt16 = 49
+    public static let defaultMinHoldDurationMs: UInt64 = 180
+    private static let relevantModifiers: NSEvent.ModifierFlags = [.option, .command, .control, .shift]
+
+    private enum Mode: Sendable, Equatable {
+        case idle
+        case holdRightOption(pressedAtMs: UInt64)
+        case handsFreeToggle
+    }
+
+    public let minHoldDurationMs: UInt64
+    private var mode: Mode = .idle
+
+    public init(minHoldDurationMs: UInt64 = LiveHotkeyStateMachine.defaultMinHoldDurationMs) {
+        self.minHoldDurationMs = minHoldDurationMs
+    }
+
+    public mutating func reset() {
+        mode = .idle
+    }
+
+    public mutating func syncExternalState(isListening: Bool) {
+        if isListening {
+            if mode == .idle {
+                mode = .handsFreeToggle
+            }
+        } else {
+            mode = .idle
+        }
+    }
+
+    public mutating func handleFlagsChanged(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        nowMs: UInt64
+    ) -> LiveHotkeyAction {
+        let masked = modifiers.intersection(Self.relevantModifiers)
+        // Check option release before keyCode so overlapping Left+Right Option release never wedges hold mode.
+        if !masked.contains(.option), case .holdRightOption(let pressedAtMs) = mode {
+            mode = .idle
+            let heldMs = nowMs >= pressedAtMs ? (nowMs - pressedAtMs) : 0
+            return heldMs < minHoldDurationMs ? .cancelDictation : .stopDictation
+        }
+        guard keyCode == Self.rightOptionKeyCode else { return .none }
+        if masked == .option, mode == .idle {
+            mode = .holdRightOption(pressedAtMs: nowMs)
+            return .startDictation(trigger: "hotkey:right_option_hold")
+        }
+        return .none
+    }
+
+    public mutating func handleKeyDown(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        isRepeat: Bool
+    ) -> LiveHotkeyAction {
+        let masked = modifiers.intersection(Self.relevantModifiers)
+        guard !isRepeat, keyCode == Self.spaceKeyCode, masked == .option else { return .none }
+        switch mode {
+        case .idle:
+            mode = .handsFreeToggle
+            return .startDictation(trigger: "hotkey:option_space")
+        case .holdRightOption:
+            // Promote to hands-free toggle so releasing Right Option does not stop the chord-started session.
+            mode = .handsFreeToggle
+            return .none
+        case .handsFreeToggle:
+            mode = .idle
+            return .stopDictation
+        }
+    }
+}
+
+/// Schedules an automatic `.done` -> `.idle` pill reset after `delaySeconds` (~1.8s),
+/// cancelling any pending timer whenever a newer state arrives.
+@MainActor
+public final class DoneAutoResetScheduler {
+    public typealias TimerFactory = @MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor () -> Void) -> @MainActor () -> Void
+
+    private let delaySeconds: TimeInterval
+    private let scheduleTimer: TimerFactory
+    private var generation: UInt64 = 0
+    private var cancelPending: (@MainActor () -> Void)?
+
+    public init(
+        delaySeconds: TimeInterval = 1.8,
+        scheduleTimer: @escaping TimerFactory = DoneAutoResetScheduler.defaultTimerFactory
+    ) {
+        self.delaySeconds = delaySeconds
+        self.scheduleTimer = scheduleTimer
+    }
+
+    public var hasPendingReset: Bool {
+        cancelPending != nil
+    }
+
+    public func handleStateChange(_ state: SpeakState, onReset: @escaping @MainActor () -> Void) {
+        cancel()
+        guard case .done = state else { return }
+        generation &+= 1
+        let expectedGeneration = generation
+        cancelPending = scheduleTimer(delaySeconds) { [weak self] in
+            guard let self, self.generation == expectedGeneration else { return }
+            self.cancelPending = nil
+            onReset()
+        }
+    }
+
+    public func cancel() {
+        generation &+= 1
+        let pending = cancelPending
+        cancelPending = nil
+        pending?()
+    }
+
+    public static func defaultTimerFactory(
+        delay: TimeInterval,
+        action: @escaping @MainActor () -> Void
+    ) -> @MainActor () -> Void {
+        let item = DispatchWorkItem {
+            MainActor.assumeIsolated {
+                action()
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        return {
+            item.cancel()
         }
     }
 }

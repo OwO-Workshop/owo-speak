@@ -221,15 +221,20 @@ final class OwoCtlAndSocketTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("expected service.call with odd id 7")
                 }
                 guard p4["service_id"]?.stringValue == "hw",
-                      p4["action"]?.stringValue == "surface_lease_acquire"
+                      p4["action"]?.stringValue == "lease_acquire",
+                      let args4 = p4["arguments"]?.objectValue,
+                      args4["owner_id"]?.stringValue == "speak",
+                      (args4["owner_pid"]?.intValue ?? 0) >= 1,
+                      args4["audio_policy"]?.stringValue == "mute"
                 else {
                     throw OwoCtlError.invalidParams("unexpected service.call")
                 }
                 try UnixSocketFraming.writeEnvelope(fd: clientFD, envelope: .resOk(id: id4, result: [
                     "lease_id": .string("lease-real-sock-1"),
                     "tier": .int(3),
-                    "layer": .string("overlay"),
-                    "audio_policy": .string("Mute"),
+                    "tier_name": .string("overlay"),
+                    "audio_policy": .string("mute"),
+                    "audio_muted": .bool(true),
                     "ttl_ms": .int(30_000),
                 ]))
             } catch {
@@ -253,7 +258,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertEqual(reg.serviceId, "speak")
 
         try client.publishState(StatePublishParams(
-            key: "status",
+            key: "speak.status",
             summaryState: "idle",
             payload: ["state": .string("idle")]
         ))
@@ -267,7 +272,8 @@ final class OwoCtlAndSocketTests: XCTestCase {
         )
         XCTAssertEqual(lease.leaseId, "lease-real-sock-1")
         XCTAssertEqual(lease.tier, 3)
-        XCTAssertEqual(lease.audioPolicy, "Mute")
+        XCTAssertEqual(lease.layer, "overlay")
+        XCTAssertEqual(lease.audioPolicy, "mute")
 
         wait(for: [serverDone], timeout: 5.0)
         if let err = serverError.get() {

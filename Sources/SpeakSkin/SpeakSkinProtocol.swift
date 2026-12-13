@@ -302,7 +302,7 @@ public struct NativeMinimalSkin: SpeakSkin {
         case .idle: return "Ready"
         case .listening(_, let elapsedMs, _): return String(format: "%.1fs", Double(elapsedMs) / 1000.0)
         case .transcribing: return "Transcribing"
-        case .done(let chars, _): return "\(chars) chars"
+        case .done(let chars, let inserted): return (!inserted && chars > 0) ? "Copied!" : "\(chars) chars"
         case .error(let code, _): return code.rawValue
         }
     }
@@ -440,7 +440,7 @@ public struct PixelBiomeSkin: SpeakSkin {
         case .idle: return "OWO"
         case .listening(_, let elapsedMs, _): return String(format: "REC %.1fs", Double(elapsedMs) / 1000.0)
         case .transcribing: return "ANE..."
-        case .done(let chars, _): return "OK \(chars)c"
+        case .done(let chars, let inserted): return (!inserted && chars > 0) ? "COPIED!" : "OK \(chars)c"
         case .error(let code, _): return "ERR \(code.rawValue)"
         }
     }

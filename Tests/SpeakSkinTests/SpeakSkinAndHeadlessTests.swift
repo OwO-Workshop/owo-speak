@@ -531,6 +531,148 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         await fulfillment(of: [convergedIdle], timeout: 2.0)
         XCTAssertEqual(panelHost.appliedState, .idle)
     }
+
+    func testLiveHotkeyStateMachineHoldToggleShortTapAndCancel() {
+        var machine = LiveHotkeyStateMachine(minHoldDurationMs: 180)
+
+        // 1. Right Option hold >= 180ms starts on press and stops on release.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [.option], nowMs: 1_000),
+            .startDictation(trigger: "hotkey:right_option_hold")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [], nowMs: 1_250),
+            .stopDictation
+        )
+
+        // 2. Short accidental Right Option tap (< 180ms) cancels cleanly instead of transcribing.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [.option], nowMs: 2_000),
+            .startDictation(trigger: "hotkey:right_option_hold")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [], nowMs: 2_090),
+            .cancelDictation
+        )
+
+        // 3. Overlapping Left Option + Right Option release still exits hold cleanly instead of wedging.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [.option], nowMs: 2_500),
+            .startDictation(trigger: "hotkey:right_option_hold")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: 58, modifiers: [], nowMs: 2_800),
+            .stopDictation
+        )
+
+        // 4. Option+Space toggles start/stop and ignores key repeats or extra modifiers.
+        XCTAssertEqual(
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option, .command], isRepeat: false),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
+            .startDictation(trigger: "hotkey:option_space")
+        )
+        XCTAssertEqual(
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: true),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
+            .stopDictation
+        )
+
+        // 5. Right Option + Space chord upgrades hold to hands-free toggle so releasing Right Option keeps listening.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [.option], nowMs: 4_000),
+            .startDictation(trigger: "hotkey:right_option_hold")
+        )
+        XCTAssertEqual(
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [], nowMs: 4_100),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
+            .stopDictation
+        )
+
+        // 6. External cancel resets active state cleanly; external pill start lets Option+Space stop it.
+        XCTAssertEqual(
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
+            .startDictation(trigger: "hotkey:option_space")
+        )
+        machine.reset()
+        XCTAssertEqual(
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
+            .startDictation(trigger: "hotkey:option_space")
+        )
+        machine.syncExternalState(isListening: false)
+        machine.syncExternalState(isListening: true)
+        XCTAssertEqual(
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
+            .stopDictation
+        )
+    }
+
+    @MainActor
+    func testDoneAutoResetSchedulerAndCopiedLabelRendering() {
+        var scheduledDelays: [TimeInterval] = []
+        var scheduledActions: [@MainActor () -> Void] = []
+        var cancelCount = 0
+
+        let scheduler = DoneAutoResetScheduler(delaySeconds: 1.8) { delay, action in
+            scheduledDelays.append(delay)
+            scheduledActions.append(action)
+            return {
+                cancelCount += 1
+            }
+        }
+
+        var resetCount = 0
+        scheduler.handleStateChange(.idle) { resetCount += 1 }
+        scheduler.handleStateChange(.listening(rmsBands: [], elapsedMs: 100, activeTarget: nil)) { resetCount += 1 }
+        XCTAssertFalse(scheduler.hasPendingReset)
+        XCTAssertTrue(scheduledDelays.isEmpty)
+
+        scheduler.handleStateChange(.done(charCount: 24, inserted: true)) { resetCount += 1 }
+        XCTAssertTrue(scheduler.hasPendingReset)
+        XCTAssertEqual(scheduledDelays, [1.8])
+        scheduledActions[0]()
+        XCTAssertEqual(resetCount, 1)
+        XCTAssertFalse(scheduler.hasPendingReset)
+
+        // Entering .done then starting .listening cancels the pending reset (even if stale timer fires).
+        scheduler.handleStateChange(.done(charCount: 10, inserted: false)) { resetCount += 1 }
+        XCTAssertTrue(scheduler.hasPendingReset)
+        scheduler.handleStateChange(.listening(rmsBands: [], elapsedMs: 0, activeTarget: nil)) { resetCount += 1 }
+        XCTAssertFalse(scheduler.hasPendingReset)
+        XCTAssertGreaterThanOrEqual(cancelCount, 1)
+        scheduledActions[1]()
+        XCTAssertEqual(resetCount, 1)
+
+        // Copied fallback label appears when inserted == false and charCount > 0.
+        let layout = SpeakSkinLayout()
+        let minimalCopied = NativeMinimalSkin().renderPrimitives(state: .done(charCount: 12, inserted: false), layout: layout)
+        XCTAssertTrue(minimalCopied.contains {
+            if case .text(_, _, _, _, let content, _, _, _) = $0 { return content == "Copied!" }
+            return false
+        })
+        let minimalInserted = NativeMinimalSkin().renderPrimitives(state: .done(charCount: 12, inserted: true), layout: layout)
+        XCTAssertTrue(minimalInserted.contains {
+            if case .text(_, _, _, _, let content, _, _, _) = $0 { return content == "12 chars" }
+            return false
+        })
+        let biomeCopied = PixelBiomeSkin().renderPrimitives(state: .done(charCount: 12, inserted: false), layout: layout)
+        XCTAssertTrue(biomeCopied.contains {
+            if case .text(_, _, _, _, let content, _, _, _) = $0 { return content == "COPIED!" }
+            return false
+        })
+    }
 }
 
 private final class LockedStringBox: @unchecked Sendable {

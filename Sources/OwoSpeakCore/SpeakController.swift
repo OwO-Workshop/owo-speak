@@ -27,12 +27,15 @@ public final class SpeakController: @unchecked Sendable {
     public let clock: any SpeakClock
     private let statePublisher: (@Sendable (StatePublishParams) -> Void)?
     private var _onStateChange: (@Sendable (SpeakState) -> Void)?
+    private var _onDictationDelivered: (@Sendable (SpeakRecord) -> Bool)?
 
     private var state: SpeakState = .idle
     private var listeningStartedAtMs: UInt64?
     private var listeningTarget: String?
     private var listeningLanguage: String = "en"
     private var capturedSampleRateHz: Int = 16_000
+    private var didReceiveFrameSampleRate: Bool = false
+    private var lastOledDrawMs: UInt64 = 0
     private var activeMeeting: MeetingSession?
     private var activeSkinID: String = "native-minimal"
 
@@ -55,6 +58,13 @@ public final class SpeakController: @unchecked Sendable {
     public var onStateChange: (@Sendable (SpeakState) -> Void)? {
         get { stateLock.withLock { _onStateChange } }
         set { stateLock.withLock { _onStateChange = newValue } }
+    }
+
+    /// Optional live delivery hook invoked when a non-empty dictation transcript finishes.
+    /// Returns `true` if inserted into the focused app, or `false` if only copied to clipboard.
+    public var onDictationDelivered: (@Sendable (SpeakRecord) -> Bool)? {
+        get { stateLock.withLock { _onDictationDelivered } }
+        set { stateLock.withLock { _onDictationDelivered = newValue } }
     }
 
     deinit {
@@ -155,6 +165,20 @@ public final class SpeakController: @unchecked Sendable {
                 description: "Cancel active dictation or meeting and release Tier 3 OLED lease and hard-mute.",
                 riskTier: "write",
                 idempotent: true
+            ),
+            CommandSpec(
+                name: "speak.dictation_toggle",
+                description: "Toggle local dictation: start if idle, or stop and transcribe if currently listening.",
+                inputSchema: [
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "properties": .object([
+                        "active_target": .object(["type": .string("string")]),
+                        "language": .object(["type": .string("string")]),
+                        "override_text": .object(["type": .string("string")]),
+                    ]),
+                ],
+                riskTier: "write"
             ),
             CommandSpec(
                 name: "speak.dictation_list",
@@ -280,7 +304,7 @@ public final class SpeakController: @unchecked Sendable {
         let macroLayers: [MacroLayerSpec] = [
             MacroLayerSpec(
                 layerId: "speak.listening",
-                whenState: MacroLayerTrigger(serviceId: "speak", key: "status", summaryState: "working"),
+                whenState: MacroLayerTrigger(serviceId: "speak", key: "speak.status", summaryState: "working"),
                 ttlMs: OwoCtlConstants.maxOverlayTTLMs
             ),
         ]
@@ -314,8 +338,12 @@ public final class SpeakController: @unchecked Sendable {
     public func stopDictation(overrideText: String? = nil) throws -> SpeakRecord {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
-        guard stateLock.withLock({ state.isListening }) else {
+        let (isListening, hasMeeting) = stateLock.withLock { (state.isListening, activeMeeting != nil) }
+        guard isListening else {
             throw OwoCtlError.invalidParams("cannot stop dictation when not in listening state")
+        }
+        guard !hasMeeting else {
+            throw OwoCtlError.invalidParams("cannot stop dictation while a meeting session is active; use speak.meeting_stop")
         }
         return try finishCaptureSessionLocked(
             kind: .dictation,
@@ -341,28 +369,64 @@ public final class SpeakController: @unchecked Sendable {
         transition(to: .idle)
     }
 
-    /// Atomically starts dictation if idle/non-listening, or stops and transcribes if currently listening.
-    public func toggleDictation(activeTarget: String? = nil) throws {
+    /// Transitions `.done` back to `.idle` if still in `.done` (safe no-op if a new session started).
+    @discardableResult
+    public func resetDoneToIdleIfNeeded() -> Bool {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
-        if stateLock.withLock({ state.isListening }) {
-            _ = try finishCaptureSessionLocked(
+        let isDone = stateLock.withLock {
+            if case .done = state { return true }
+            return false
+        }
+        guard isDone else { return false }
+        transition(to: .idle)
+        return true
+    }
+
+    /// Outcome returned by an atomic dictation toggle (`speak.dictation_toggle`).
+    public enum DictationToggleOutcome: Sendable, Equatable {
+        case started(ActiveOverlayLease)
+        case stopped(SpeakRecord)
+    }
+
+    /// Atomically starts dictation if idle/non-listening, or stops and transcribes if currently listening.
+    public func toggleDictation(activeTarget: String? = nil) throws {
+        _ = try toggleDictationWithOutcome(activeTarget: activeTarget)
+    }
+
+    /// Atomically toggles dictation and returns whether it started a lease or stopped with a transcript record.
+    public func toggleDictationWithOutcome(
+        activeTarget: String? = nil,
+        language: String = "en",
+        overrideText: String? = nil,
+        context: CallContext? = nil
+    ) throws -> DictationToggleOutcome {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        let (isListening, hasMeeting) = stateLock.withLock { (state.isListening, activeMeeting != nil) }
+        if isListening {
+            guard !hasMeeting else {
+                throw OwoCtlError.invalidParams("cannot toggle dictation while a meeting session is active; use speak.meeting_stop")
+            }
+            let rec = try finishCaptureSessionLocked(
                 kind: .dictation,
                 recordIDPrefix: "dict",
                 explicitID: nil,
                 explicitTarget: nil,
                 exitReason: "dictation.stop",
-                overrideText: nil,
+                overrideText: overrideText,
                 inserted: true
             )
+            return .stopped(rec)
         } else {
-            _ = try startCaptureSessionLocked(
+            let lease = try startCaptureSessionLocked(
                 title: "OwO Speak Dictation",
                 activeTarget: activeTarget,
-                language: "en",
+                language: language,
                 meeting: nil,
-                context: nil
+                context: context
             )
+            return .started(lease)
         }
     }
 
@@ -398,6 +462,7 @@ public final class SpeakController: @unchecked Sendable {
         }
         if let updated {
             publishStateUpdate(updated.0, skin: updated.1, meetingID: updated.2, emitChange: true)
+            maybeDrawActiveOverlay(state: updated.0, force: false)
         }
     }
 
@@ -469,6 +534,28 @@ public final class SpeakController: @unchecked Sendable {
         case "speak.dictation_cancel", "dictation.cancel":
             cancelDictation()
             return ["state": .string(currentState.kindName)]
+        case "speak.dictation_toggle", "dictation.toggle":
+            let outcome = try toggleDictationWithOutcome(
+                activeTarget: arguments["active_target"]?.stringValue,
+                language: arguments["language"]?.stringValue ?? "en",
+                overrideText: arguments["override_text"]?.stringValue,
+                context: context
+            )
+            switch outcome {
+            case .started(let lease):
+                return [
+                    "toggled_to": .string("listening"),
+                    "state": .string(currentState.kindName),
+                    "lease_id": .string(lease.leaseId),
+                    "ttl_ms": JSONValue.fromUInt64(lease.ttlMs),
+                    "audio_policy": .string(lease.audioPolicy),
+                ]
+            case .stopped(let rec):
+                var payload = try JSONValue.fromEncodable(rec)
+                payload["toggled_to"] = .string("done")
+                payload["state"] = .string(currentState.kindName)
+                return payload
+            }
         case "speak.dictation_list", "dictation.list":
             let recs = try vault.listRecords(kind: .dictation)
             return ["records": .array(try recs.map { .object(try JSONValue.fromEncodable($0)) })]
@@ -562,6 +649,7 @@ public final class SpeakController: @unchecked Sendable {
             listeningTarget = activeTarget
             listeningLanguage = language
             capturedSampleRateHz = 16_000
+            didReceiveFrameSampleRate = false
             activeMeeting = meeting
         }
 
@@ -580,7 +668,16 @@ public final class SpeakController: @unchecked Sendable {
             throw error
         }
 
-        transition(to: .listening(rmsBands: [Float](repeating: 0.0, count: 8), elapsedMs: 0, activeTarget: activeTarget))
+        let initialRate = audioSource.lastCapturedSampleRateHz
+        stateLock.withLock {
+            if initialRate >= 8_000 {
+                capturedSampleRateHz = initialRate
+            }
+            lastOledDrawMs = 0
+        }
+        let listeningState = SpeakState.listening(rmsBands: [Float](repeating: 0.0, count: 8), elapsedMs: 0, activeTarget: activeTarget)
+        transition(to: listeningState)
+        maybeDrawActiveOverlay(state: listeningState, force: true)
         return lease
     }
 
@@ -594,16 +691,20 @@ public final class SpeakController: @unchecked Sendable {
         inserted: Bool
     ) throws -> SpeakRecord {
         let samples = audioSource.stopCapture()
+        let sourceSampleRate = audioSource.lastCapturedSampleRateHz
+        maybeDrawActiveOverlay(state: .transcribing(progressHint: 0.5), force: true)
         hardMute.exitListening(reason: exitReason)
 
         let (startMs, target, lang, sampleRate) = stateLock.withLock { () -> (UInt64, String?, String, Int) in
             let s = listeningStartedAtMs ?? clock.nowMs()
             let t = explicitTarget ?? listeningTarget
             let l = listeningLanguage
-            let sr = capturedSampleRateHz
+            let resolvedRate = didReceiveFrameSampleRate
+                ? capturedSampleRateHz
+                : (sourceSampleRate >= 8_000 ? sourceSampleRate : capturedSampleRateHz)
             listeningStartedAtMs = nil
             if kind == .meeting { activeMeeting = nil }
-            return (s, t, l, sr)
+            return (s, t, l, resolvedRate)
         }
 
         transition(to: .transcribing(progressHint: 0.5))
@@ -643,7 +744,11 @@ public final class SpeakController: @unchecked Sendable {
             throw error
         }
 
-        transition(to: .done(charCount: transcriptText.count, inserted: inserted && !transcriptText.isEmpty))
+        var wasInserted = inserted && !transcriptText.isEmpty
+        if kind == .dictation, !transcriptText.isEmpty, let deliveryHook = stateLock.withLock({ _onDictationDelivered }) {
+            wasInserted = deliveryHook(record)
+        }
+        transition(to: .done(charCount: transcriptText.count, inserted: wasInserted))
         return record
     }
 
@@ -656,6 +761,7 @@ public final class SpeakController: @unchecked Sendable {
             let elapsed = now >= start ? (now - start) : 0
             if frame.sampleRateHz >= 8_000 {
                 capturedSampleRateHz = frame.sampleRateHz
+                didReceiveFrameSampleRate = true
             }
             let next = SpeakState.listening(
                 rmsBands: SpeakState.normalizedBands(frame.rmsBands),
@@ -667,6 +773,21 @@ public final class SpeakController: @unchecked Sendable {
         }
         if let updated {
             publishStateUpdate(updated.0, skin: updated.1, meetingID: updated.2, emitChange: true)
+            maybeDrawActiveOverlay(state: updated.0, force: false)
+        }
+    }
+
+    private func maybeDrawActiveOverlay(state nextState: SpeakState, force: Bool) {
+        let now = clock.nowMs()
+        let shouldDraw: Bool = stateLock.withLock {
+            if force || lastOledDrawMs == 0 || now < lastOledDrawMs || (now - lastOledDrawMs) >= 33 {
+                lastOledDrawMs = now
+                return true
+            }
+            return false
+        }
+        if shouldDraw {
+            hardMute.drawOverlay(for: nextState)
         }
     }
 
@@ -691,7 +812,7 @@ public final class SpeakController: @unchecked Sendable {
         if let statePublisher {
             let params = StatePublishParams(
                 serviceId: OwoCtlConstants.speakServiceID,
-                key: "status",
+                key: "speak.status",
                 summaryState: nextState.summaryState,
                 payload: nextState.toStatePayload(skin: skin, activeMeetingId: meetingID)
             )
