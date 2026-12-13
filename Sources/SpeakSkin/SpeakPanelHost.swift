@@ -18,7 +18,6 @@ public final class SpeakPanelHost {
 
     public var appliedSkinID: SpeakSkinID { currentSkin.id }
     public var appliedState: SpeakState { currentState }
-    public var panelFrame: NSRect { panel.frame }
 
     /// Computes a cleanly centered frame near the top edge of `visibleFrame` (clamped inside `visibleFrame`).
     public static func topCenterFrame(
@@ -61,6 +60,7 @@ public final class SpeakPanelHost {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
+        panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let vibrancy = NSVisualEffectView(frame: localBounds)

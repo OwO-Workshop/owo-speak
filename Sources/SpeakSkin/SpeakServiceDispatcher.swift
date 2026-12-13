@@ -20,23 +20,7 @@ public struct SpeakCLIOptions: Sendable, Equatable {
     public var doctorFix = false
     public var useLiveAudio = false
 
-    public init(
-        mode: Mode = .headless,
-        skin: String = "native-minimal",
-        state: String = "idle",
-        outPath: String? = nil,
-        nativeMinimalOnly: Bool = false,
-        doctorFix: Bool = false,
-        useLiveAudio: Bool = false
-    ) {
-        self.mode = mode
-        self.skin = skin
-        self.state = state
-        self.outPath = outPath
-        self.nativeMinimalOnly = nativeMinimalOnly
-        self.doctorFix = doctorFix
-        self.useLiveAudio = useLiveAudio
-    }
+    public init() {}
 
     public static func parse(_ args: [String]) throws -> SpeakCLIOptions {
         var opts = SpeakCLIOptions()
@@ -111,14 +95,12 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         controller: SpeakController,
         skinRegistry: SpeakSkinRegistry,
         injector: SpeakInputInjector,
-        capturesRoot: URL? = nil,
-        onSkinChange: (@Sendable (any SpeakSkin) -> Void)? = nil
+        capturesRoot: URL? = nil
     ) {
         self.controller = controller
         self.skinRegistry = skinRegistry
         self.injector = injector
         self.capturesRoot = capturesRoot
-        self._onSkinChange = onSkinChange
     }
 
     public var onSkinChange: (@Sendable (any SpeakSkin) -> Void)? {
@@ -193,9 +175,12 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             guard let requested = arguments["skin"]?.stringValue else {
                 throw OwoCtlError.invalidParams("speak.skin_set requires string 'skin'")
             }
-            let active = skinRegistry.selectSkin(requested)
-            controller.setActiveSkinID(active.id.rawValue)
-            onSkinChange?(active)
+            let (active, callback) = callbackLock.withLock { () -> (any SpeakSkin, (@Sendable (any SpeakSkin) -> Void)?) in
+                let selected = skinRegistry.selectSkin(requested)
+                controller.setActiveSkinID(selected.id.rawValue)
+                return (selected, _onSkinChange)
+            }
+            callback?(active)
             return [
                 "skin": .string(active.id.rawValue),
                 "display_mode": .string(active.displayMode),

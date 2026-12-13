@@ -198,51 +198,56 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
     try stack.dispatcher.serve(on: stack.inboundTransport)
 }
 
+private final class LockedErrorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var error: (any Error)?
+
+    func set(_ error: any Error) { lock.withLock { self.error = error } }
+    func get() -> (any Error)? { lock.withLock { error } }
+}
+
 private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     let stack = try buildDaemonStack(opts)
     let controller = stack.controller
     let dispatcher = stack.dispatcher
     let actionQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.ui-actions")
+    let serveGroup = DispatchGroup()
+    let serveError = LockedErrorBox()
 
     MainActor.assumeIsolated {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
 
-        let panelHost = SpeakPanelHost(skin: stack.skinRegistry.currentSkin)
-        panelHost.positionTopCenter()
-        panelHost.apply(skin: stack.skinRegistry.currentSkin)
-        panelHost.apply(state: controller.currentState)
-
-        panelHost.onCancelTap = {
-            actionQueue.async {
-                controller.cancelDictation()
-            }
-        }
-        panelHost.onStatusTap = {
-            actionQueue.async {
-                do {
-                    if controller.currentState.isListening {
-                        _ = try controller.stopDictation()
-                    } else {
-                        _ = try controller.startDictation(activeTarget: "pill:status_badge")
+        let panelHost = SpeakPanelHost(
+            skin: stack.skinRegistry.currentSkin,
+            onCancelTap: {
+                actionQueue.async {
+                    controller.cancelDictation()
+                }
+            },
+            onStatusTap: {
+                actionQueue.async {
+                    do {
+                        try controller.toggleDictation(activeTarget: "pill:status_badge")
+                    } catch {
+                        FileHandle.standardError.write(Data("Error: owo-speak panel action failed: \(error)\n".utf8))
                     }
-                } catch {
-                    FileHandle.standardError.write(Data("Error: owo-speak panel action failed: \(error)\n".utf8))
                 }
             }
-        }
+        )
 
-        controller.onStateChange = { nextState in
+        // Read the locked current state/skin on MainActor so out-of-order background callbacks converge to latest.
+        controller.onStateChange = { _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    panelHost.apply(state: nextState)
+                    panelHost.apply(state: controller.currentState)
                 }
             }
         }
-        dispatcher.onSkinChange = { nextSkin in
+        dispatcher.onSkinChange = { _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    panelHost.apply(skin: nextSkin)
+                    panelHost.apply(skin: stack.skinRegistry.currentSkin)
                 }
             }
         }
@@ -258,7 +263,6 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             sigtermSource.cancel()
             panelHost.hide()
             stack.inboundTransport.close()
-            stack.outboundTransport.close()
             if app.isRunning {
                 app.stop(nil)
                 if let wakeup = NSEvent.otherEvent(
@@ -291,10 +295,13 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         panelHost.show()
         print("owo-speak window connected session=\(stack.hello.sessionId) service=\(stack.registration.serviceId) rev=\(stack.registration.registryRev)")
 
+        serveGroup.enter()
         let serveThread = Thread {
+            defer { serveGroup.leave() }
             do {
                 try dispatcher.serve(on: stack.inboundTransport)
             } catch {
+                serveError.set(error)
                 FileHandle.standardError.write(Data("Error: owo-speak window serve loop exited: \(error)\n".utf8))
             }
             DispatchQueue.main.async {
@@ -310,6 +317,18 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             app.run()
         }
         stopApp()
+    }
+
+    // Drain serveThread and queued UI actions, then cancel active dictation while outboundTransport is still open.
+    serveGroup.wait()
+    actionQueue.sync {}
+    if controller.currentState.isListening {
+        controller.cancelDictation()
+    }
+    stack.outboundTransport.close()
+
+    if let err = serveError.get() {
+        throw err
     }
 }
 

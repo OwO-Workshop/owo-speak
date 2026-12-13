@@ -414,17 +414,16 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             injector: injector
         )
 
-        let panelHost = SpeakPanelHost(skin: skinRegistry.currentSkin, layout: layout)
-        panelHost.onCancelTap = {
-            controller.cancelDictation()
-        }
-        panelHost.onStatusTap = {
-            if controller.currentState.isListening {
-                _ = try? controller.stopDictation()
-            } else {
-                _ = try? controller.startDictation(activeTarget: "pill:status_badge")
+        let panelHost = SpeakPanelHost(
+            skin: skinRegistry.currentSkin,
+            layout: layout,
+            onCancelTap: {
+                controller.cancelDictation()
+            },
+            onStatusTap: {
+                _ = try? controller.toggleDictation(activeTarget: "pill:status_badge")
             }
-        }
+        )
 
         let listeningApplied = expectation(description: "panelHost applied listening state")
         let doneApplied = expectation(description: "panelHost applied done state")
@@ -434,7 +433,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         controller.onStateChange = { nextState in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    panelHost.apply(state: nextState)
+                    panelHost.apply(state: controller.currentState)
                     switch nextState {
                     case .listening:
                         listeningApplied.fulfill()
@@ -448,10 +447,10 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 }
             }
         }
-        dispatcher.onSkinChange = { nextSkin in
+        dispatcher.onSkinChange = { _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    panelHost.apply(skin: nextSkin)
+                    panelHost.apply(skin: skinRegistry.currentSkin)
                     skinApplied.fulfill()
                 }
             }
@@ -479,13 +478,14 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(panelHost.appliedState, .idle)
         XCTAssertEqual(controller.currentState, .idle)
 
-        // Also exercise status tap -> listening -> audio RMS update -> status tap -> done.
+        // Exercise toggleDictation -> listening -> audio RMS update -> toggleDictation -> done,
+        // and verify concurrent audio frame + cancelDictation always converges panelHost to .idle.
         let listeningAgain = expectation(description: "panelHost applied second listening state")
         let rmsUpdated = expectation(description: "panelHost applied live audio RMS bands")
         controller.onStateChange = { nextState in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    panelHost.apply(state: nextState)
+                    panelHost.apply(state: controller.currentState)
                     switch nextState {
                     case .listening(let bands, _, _):
                         if bands.contains(where: { $0 > 0.01 }) {
@@ -512,6 +512,24 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         } else {
             XCTFail("expected .done state on panelHost, got \(panelHost.appliedState)")
         }
+
+        let convergedIdle = expectation(description: "panelHost converged to idle after concurrent audio + cancel")
+        convergedIdle.assertForOverFulfill = false
+        controller.onStateChange = { _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    panelHost.apply(state: controller.currentState)
+                    if controller.currentState == .idle {
+                        convergedIdle.fulfill()
+                    }
+                }
+            }
+        }
+        try controller.toggleDictation(activeTarget: "pill:race_test")
+        audio.feed(frame: AudioFrame(samples: [0.3, 0.5, 0.7, 0.2], sampleRateHz: 16_000))
+        controller.cancelDictation()
+        await fulfillment(of: [convergedIdle], timeout: 2.0)
+        XCTAssertEqual(panelHost.appliedState, .idle)
     }
 }
 
