@@ -1,8 +1,12 @@
 import AppKit
+import ApplicationServices
+@preconcurrency import AVFoundation
+import CoreGraphics
 import Foundation
 import OwoSpeakCore
 import OwoSpeakXPC
 import SpeakSkin
+@preconcurrency import Speech
 
 private struct SpeakDaemonStack {
     let inboundTransport: UnixSocketOwoCtlTransport
@@ -36,8 +40,14 @@ private func buildDaemonStack(_ opts: SpeakCLIOptions) throws -> SpeakDaemonStac
             let broker = OwoCtlHardwareOverlayBroker(transport: outboundTransport)
             let leaseCfg = try OverlayLeaseConfig()
             let hardMute = HardMuteCoordinator(broker: broker, clock: clock, config: leaseCfg)
-            let asr = try CoreMLANEASREngine(computeMode: .cpuAndNeuralEngine)
-            let xpcClient = SpeakXPCClient(mode: .inProcess(SpeakXPCWorker(engine: asr)))
+            let asr: any ASREngine = opts.useLiveAudio
+                ? AppleOnDeviceASREngine()
+                : try CoreMLANEASREngine(computeMode: .cpuAndNeuralEngine)
+            let xpcClient = SpeakXPCClient(
+                mode: .inProcess(SpeakXPCWorker(engine: asr)),
+                computeUnitsName: asr.computeUnitsName,
+                timeoutSeconds: opts.useLiveAudio ? 15.0 : 5.0
+            )
             let publishQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.state-publish")
             let controller = SpeakController(
                 vault: vault,
@@ -206,6 +216,76 @@ private final class LockedErrorBox: @unchecked Sendable {
     func get() -> (any Error)? { lock.withLock { error } }
 }
 
+private func logStderr(_ message: String) {
+    FileHandle.standardError.write(Data("\(message)\n".utf8))
+}
+
+private func requestLiveAudioPermissions() {
+    switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    case .authorized:
+        logStderr("owo-speak live-audio: microphone permission granted")
+    case .notDetermined:
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+            logStderr(granted
+                ? "owo-speak live-audio: microphone permission granted"
+                : "Warning: owo-speak microphone permission denied. Enable in System Settings -> Privacy & Security -> Microphone.")
+        }
+    case .denied, .restricted:
+        logStderr("Warning: owo-speak microphone permission denied. Enable in System Settings -> Privacy & Security -> Microphone.")
+    @unknown default:
+        logStderr("Warning: owo-speak microphone permission status unknown.")
+    }
+
+    switch SFSpeechRecognizer.authorizationStatus() {
+    case .authorized:
+        logStderr("owo-speak live-audio: speech recognition permission granted")
+    case .notDetermined:
+        SFSpeechRecognizer.requestAuthorization { status in
+            logStderr(status == .authorized
+                ? "owo-speak live-audio: speech recognition permission granted"
+                : "Warning: owo-speak speech recognition not authorized (\(status.rawValue)). Enable in System Settings -> Privacy & Security -> Speech Recognition.")
+        }
+    case .denied, .restricted:
+        logStderr("Warning: owo-speak speech recognition denied. Enable in System Settings -> Privacy & Security -> Speech Recognition.")
+    @unknown default:
+        logStderr("Warning: owo-speak speech recognition status unknown.")
+    }
+
+    if AXIsProcessTrusted() {
+        logStderr("owo-speak live-audio: accessibility trusted (auto-paste enabled)")
+    } else {
+        logStderr("owo-speak live-audio: accessibility not granted (clipboard copy fallback active; enable in System Settings -> Privacy & Security -> Accessibility for auto-paste)")
+    }
+}
+
+private func synthesizeCmdV() {
+    guard let source = CGEventSource(stateID: .hidSystemState),
+          let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
+          let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false)
+    else {
+        return
+    }
+    keyDown.flags = .maskCommand
+    keyUp.flags = .maskCommand
+    keyDown.post(tap: .cghidEventTap)
+    keyUp.post(tap: .cghidEventTap)
+}
+
+private func deliverTranscriptToClipboardAndApp(_ text: String) -> Bool {
+    let canAutoPaste = AXIsProcessTrusted()
+    DispatchQueue.main.async {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        if canAutoPaste {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(40)) {
+                synthesizeCmdV()
+            }
+        }
+    }
+    return canAutoPaste
+}
+
 private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     let stack = try buildDaemonStack(opts)
     let controller = stack.controller
@@ -217,6 +297,10 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     MainActor.assumeIsolated {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
+
+        if opts.useLiveAudio {
+            requestLiveAudioPermissions()
+        }
 
         let panelHost = SpeakPanelHost(
             skin: stack.skinRegistry.currentSkin,
@@ -230,17 +314,66 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                     do {
                         try controller.toggleDictation(activeTarget: "pill:status_badge")
                     } catch {
-                        FileHandle.standardError.write(Data("Error: owo-speak panel action failed: \(error)\n".utf8))
+                        logStderr("Error: owo-speak panel action failed: \(error)")
                     }
                 }
             }
         )
 
+        let doneAutoReset = DoneAutoResetScheduler()
+        var hotkeyMachine = LiveHotkeyStateMachine()
+        let hotkeyClock = SystemUptimeClock()
+
+        let executeHotkeyAction: @MainActor (LiveHotkeyAction) -> Void = { action in
+            switch action {
+            case .none:
+                break
+            case .startDictation(let trigger):
+                actionQueue.async {
+                    do {
+                        _ = try controller.startDictation(activeTarget: trigger)
+                    } catch {
+                        logStderr("Error: owo-speak hotkey start failed: \(error)")
+                    }
+                }
+            case .stopDictation:
+                actionQueue.async {
+                    do {
+                        _ = try controller.stopDictation()
+                    } catch {
+                        logStderr("Error: owo-speak hotkey stop failed: \(error)")
+                    }
+                }
+            case .cancelDictation:
+                actionQueue.async {
+                    controller.cancelDictation()
+                }
+            }
+        }
+
+        controller.onDictationDelivered = { record in
+            deliverTranscriptToClipboardAndApp(record.text)
+        }
+
         // Read the locked current state/skin on MainActor so out-of-order background callbacks converge to latest.
         controller.onStateChange = { _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    panelHost.apply(state: controller.currentState)
+                    let latest = controller.currentState
+                    panelHost.apply(state: latest)
+                    switch latest {
+                    case .listening:
+                        hotkeyMachine.syncExternalState(isListening: true)
+                    case .idle, .done, .error:
+                        hotkeyMachine.syncExternalState(isListening: false)
+                    case .transcribing:
+                        break
+                    }
+                    doneAutoReset.handleStateChange(latest) {
+                        actionQueue.async {
+                            controller.resetDoneToIdleIfNeeded()
+                        }
+                    }
                 }
             }
         }
@@ -252,6 +385,54 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             }
         }
 
+        var globalHotkeyMonitor: Any?
+        var localHotkeyMonitor: Any?
+        if opts.useLiveAudio {
+            let handleEventData: @MainActor (NSEvent.EventType, UInt16, HotkeyModifiers, Bool) -> LiveHotkeyAction = { type, keyCode, modifiers, isRepeat in
+                let nowMs = hotkeyClock.nowMs()
+                switch type {
+                case .flagsChanged:
+                    return hotkeyMachine.handleFlagsChanged(
+                        keyCode: keyCode,
+                        modifiers: modifiers,
+                        nowMs: nowMs
+                    )
+                case .keyDown:
+                    return hotkeyMachine.handleKeyDown(
+                        keyCode: keyCode,
+                        modifiers: modifiers,
+                        isRepeat: isRepeat,
+                        nowMs: nowMs
+                    )
+                default:
+                    return .none
+                }
+            }
+
+            globalHotkeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
+                let type = event.type
+                let keyCode = event.keyCode
+                let modifiers = HotkeyModifiers(eventFlags: event.modifierFlags)
+                let isRepeat = (type == .keyDown) ? event.isARepeat : false
+                MainActor.assumeIsolated {
+                    executeHotkeyAction(handleEventData(type, keyCode, modifiers, isRepeat))
+                }
+            }
+            localHotkeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
+                let type = event.type
+                let keyCode = event.keyCode
+                let modifiers = HotkeyModifiers(eventFlags: event.modifierFlags)
+                let isRepeat = (type == .keyDown) ? event.isARepeat : false
+                let consume = MainActor.assumeIsolated { () -> Bool in
+                    let action = handleEventData(type, keyCode, modifiers, isRepeat)
+                    executeHotkeyAction(action)
+                    return type == .keyDown && action != .none
+                }
+                return consume ? nil : event
+            }
+            logStderr("owo-speak live-audio: hotkeys armed (hold Right Option, press Option+Space, or click pill)")
+        }
+
         var didStop = false
         let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
@@ -259,6 +440,15 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         let stopApp: @MainActor () -> Void = {
             guard !didStop else { return }
             didStop = true
+            doneAutoReset.cancel()
+            if let token = globalHotkeyMonitor {
+                NSEvent.removeMonitor(token)
+                globalHotkeyMonitor = nil
+            }
+            if let token = localHotkeyMonitor {
+                NSEvent.removeMonitor(token)
+                localHotkeyMonitor = nil
+            }
             sigintSource.cancel()
             sigtermSource.cancel()
             panelHost.hide()

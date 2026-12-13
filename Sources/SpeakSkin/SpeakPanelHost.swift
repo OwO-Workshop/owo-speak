@@ -145,8 +145,183 @@ private final class SpeakSkinCanvasView: NSView {
         guard let hit = layout.hitTest(x: Double(pt.x), y: Double(pt.y)) else { return }
         if hit.id == "cancel_button" {
             onCancelTap()
-        } else if hit.id == "status_badge" {
+        } else if hit.id == "status_badge" || hit.id == "pill_container" {
             onStatusTap()
+        }
+    }
+}
+
+/// Platform-independent modifier mask used by `LiveHotkeyStateMachine` (zero OS TCC in tests).
+public struct HotkeyModifiers: OptionSet, Sendable, Equatable {
+    public let rawValue: UInt8
+
+    public init(rawValue: UInt8) {
+        self.rawValue = rawValue
+    }
+
+    public static let option = HotkeyModifiers(rawValue: 1 << 0)
+    public static let command = HotkeyModifiers(rawValue: 1 << 1)
+    public static let control = HotkeyModifiers(rawValue: 1 << 2)
+    public static let shift = HotkeyModifiers(rawValue: 1 << 3)
+
+    public init(eventFlags: NSEvent.ModifierFlags) {
+        let relevant = eventFlags.intersection(.deviceIndependentFlagsMask)
+        var mask: HotkeyModifiers = []
+        if relevant.contains(.option) { mask.insert(.option) }
+        if relevant.contains(.command) { mask.insert(.command) }
+        if relevant.contains(.control) { mask.insert(.control) }
+        if relevant.contains(.shift) { mask.insert(.shift) }
+        self = mask
+    }
+}
+
+/// Action emitted by `LiveHotkeyStateMachine` for global/local keyboard dictation triggers.
+public enum LiveHotkeyAction: Sendable, Equatable {
+    case none
+    case startDictation(trigger: String)
+    case stopDictation(trigger: String)
+    case cancelDictation(trigger: String)
+}
+
+/// Pure, testable push-to-talk (Right Option hold) and hands-free toggle (`Option+Space`) state machine.
+public struct LiveHotkeyStateMachine: Sendable, Equatable {
+    public static let rightOptionKeyCode: UInt16 = 61
+    public static let spaceKeyCode: UInt16 = 49
+    public static let defaultMinHoldDurationMs: UInt64 = 180
+
+    private enum Mode: Sendable, Equatable {
+        case idle
+        case holdRightOption(pressedAtMs: UInt64)
+        case handsFreeToggle
+    }
+
+    public let minHoldDurationMs: UInt64
+    private var mode: Mode = .idle
+
+    public init(minHoldDurationMs: UInt64 = LiveHotkeyStateMachine.defaultMinHoldDurationMs) {
+        self.minHoldDurationMs = minHoldDurationMs
+    }
+
+    public var isActive: Bool {
+        mode != .idle
+    }
+
+    public mutating func reset() {
+        mode = .idle
+    }
+
+    public mutating func syncExternalState(isListening: Bool) {
+        if isListening {
+            if mode == .idle {
+                mode = .handsFreeToggle
+            }
+        } else {
+            mode = .idle
+        }
+    }
+
+    public mutating func handleFlagsChanged(
+        keyCode: UInt16,
+        modifiers: HotkeyModifiers,
+        nowMs: UInt64
+    ) -> LiveHotkeyAction {
+        guard keyCode == Self.rightOptionKeyCode else { return .none }
+        let optionOnly = modifiers == .option
+        if optionOnly {
+            guard mode == .idle else { return .none }
+            mode = .holdRightOption(pressedAtMs: nowMs)
+            return .startDictation(trigger: "hotkey:right_option_hold")
+        }
+        if !modifiers.contains(.option), case .holdRightOption(let pressedAtMs) = mode {
+            mode = .idle
+            let heldMs = nowMs >= pressedAtMs ? (nowMs - pressedAtMs) : 0
+            if heldMs < minHoldDurationMs {
+                return .cancelDictation(trigger: "hotkey:right_option_short_tap")
+            }
+            return .stopDictation(trigger: "hotkey:right_option_release")
+        }
+        return .none
+    }
+
+    public mutating func handleKeyDown(
+        keyCode: UInt16,
+        modifiers: HotkeyModifiers,
+        isRepeat: Bool,
+        nowMs: UInt64
+    ) -> LiveHotkeyAction {
+        _ = nowMs
+        guard !isRepeat, keyCode == Self.spaceKeyCode, modifiers == .option else { return .none }
+        switch mode {
+        case .idle:
+            mode = .handsFreeToggle
+            return .startDictation(trigger: "hotkey:option_space")
+        case .holdRightOption:
+            // Pressing Space while holding Right Option promotes the hold into hands-free toggle mode.
+            mode = .handsFreeToggle
+            return .none
+        case .handsFreeToggle:
+            mode = .idle
+            return .stopDictation(trigger: "hotkey:option_space")
+        }
+    }
+}
+
+/// Schedules an automatic `.done` -> `.idle` pill reset after `delaySeconds` (~1.8s),
+/// cancelling any pending timer whenever a newer state arrives.
+@MainActor
+public final class DoneAutoResetScheduler {
+    public typealias TimerFactory = @MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor () -> Void) -> @MainActor () -> Void
+
+    public static let defaultDelaySeconds: TimeInterval = 1.8
+
+    private let delaySeconds: TimeInterval
+    private let scheduleTimer: TimerFactory
+    private var generation: UInt64 = 0
+    private var cancelPending: (@MainActor () -> Void)?
+
+    public init(
+        delaySeconds: TimeInterval = DoneAutoResetScheduler.defaultDelaySeconds,
+        scheduleTimer: @escaping TimerFactory = DoneAutoResetScheduler.defaultTimerFactory
+    ) {
+        self.delaySeconds = delaySeconds
+        self.scheduleTimer = scheduleTimer
+    }
+
+    public var hasPendingReset: Bool {
+        cancelPending != nil
+    }
+
+    public func handleStateChange(_ state: SpeakState, onReset: @escaping @MainActor () -> Void) {
+        cancel()
+        guard case .done = state else { return }
+        generation &+= 1
+        let expectedGeneration = generation
+        cancelPending = scheduleTimer(delaySeconds) { [weak self] in
+            guard let self, self.generation == expectedGeneration else { return }
+            self.cancelPending = nil
+            onReset()
+        }
+    }
+
+    public func cancel() {
+        generation &+= 1
+        let pending = cancelPending
+        cancelPending = nil
+        pending?()
+    }
+
+    public static func defaultTimerFactory(
+        delay: TimeInterval,
+        action: @escaping @MainActor () -> Void
+    ) -> @MainActor () -> Void {
+        let item = DispatchWorkItem {
+            MainActor.assumeIsolated {
+                action()
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        return {
+            item.cancel()
         }
     }
 }

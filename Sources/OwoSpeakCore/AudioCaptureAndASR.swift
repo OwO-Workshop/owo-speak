@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import CoreML
 import Foundation
+@preconcurrency import Speech
 
 /// Audio chunk captured from `AVAudioEngine` or injected via `speak.inject` WAV fixtures.
 public struct AudioFrame: Sendable, Equatable {
@@ -15,6 +16,13 @@ public struct AudioFrame: Sendable, Equatable {
         let analysis = VoiceActivityDetector.analyze(samples: samples)
         self.rmsBands = analysis.rmsBands
         self.speechDetected = analysis.speechDetected
+    }
+
+    public init(samples: [Float], sampleRateHz: Int, rmsBands: [Float], speechDetected: Bool) {
+        self.samples = samples
+        self.sampleRateHz = sampleRateHz
+        self.rmsBands = SpeakState.normalizedBands(rmsBands)
+        self.speechDetected = speechDetected
     }
 }
 
@@ -195,8 +203,24 @@ public enum WavFixtureLoader {
 
 /// Injectable audio capture boundary keeping `AVAudioEngine` strictly at the live macOS edge.
 public protocol AudioCaptureSource: Sendable {
+    var lastCapturedSampleRateHz: Int { get }
     func startCapture(onFrame: @escaping @Sendable (AudioFrame) -> Void) throws
     func stopCapture() -> [Float]
+}
+
+public extension AudioCaptureSource {
+    var lastCapturedSampleRateHz: Int { 16_000 }
+}
+
+public enum AudioCaptureError: Error, Sendable, Equatable, CustomStringConvertible {
+    case noInputDevice
+
+    public var description: String {
+        switch self {
+        case .noInputDevice:
+            return "No active microphone input format available (check System Settings -> Privacy & Security -> Microphone)."
+        }
+    }
 }
 
 /// Live macOS `AVAudioEngine` microphone capture source (only started in live non-headless capture).
@@ -205,11 +229,16 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
     private let deliveryQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.audio-delivery")
     private var engine: AVAudioEngine?
     private var capturedSamples: [Float] = []
+    private var _lastCapturedSampleRateHz: Int = 16_000
 
     public init() {}
 
     deinit {
         _ = stopCapture()
+    }
+
+    public var lastCapturedSampleRateHz: Int {
+        lock.withLock { _lastCapturedSampleRateHz }
     }
 
     public func startCapture(onFrame: @escaping @Sendable (AudioFrame) -> Void) throws {
@@ -224,19 +253,41 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
         let audioEngine = AVAudioEngine()
         let input = audioEngine.inputNode
         let format = input.outputFormat(forBus: 0)
-        let sampleRate = Int(format.sampleRate > 0 ? format.sampleRate : 16_000)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw AudioCaptureError.noInputDevice
+        }
+        let sampleRate = Int(format.sampleRate.rounded())
+        _lastCapturedSampleRateHz = sampleRate
 
         input.installTap(onBus: 0, bufferSize: 1_024, format: format) { [weak self] buffer, _ in
             guard let self, let channelData = buffer.floatChannelData else { return }
             let count = Int(buffer.frameLength)
+            guard count > 0 else { return }
             let samples = Array(UnsafeBufferPointer(start: channelData[0], count: count))
+            let bufferRate = buffer.format.sampleRate > 0 ? Int(buffer.format.sampleRate.rounded()) : sampleRate
             // Keep CoreAudio real-time thread lock/I/O-free by handing samples to the serial delivery queue.
             self.deliveryQueue.async {
-                self.lock.withLock { self.capturedSamples.append(contentsOf: samples) }
-                onFrame(AudioFrame(samples: samples, sampleRateHz: sampleRate))
+                self.lock.withLock {
+                    self._lastCapturedSampleRateHz = bufferRate
+                    self.capturedSamples.append(contentsOf: samples)
+                }
+                let vad = VoiceActivityDetector.analyze(samples: samples)
+                // Visual gain makes normal conversational mic RMS visibly animate the pill without altering PCM sent to ASR.
+                let visualBands = vad.rmsBands.map { min(1.0, $0 * 5.0) }
+                onFrame(AudioFrame(
+                    samples: samples,
+                    sampleRateHz: bufferRate,
+                    rmsBands: visualBands,
+                    speechDetected: vad.speechDetected
+                ))
             }
         }
-        try audioEngine.start()
+        do {
+            try audioEngine.start()
+        } catch {
+            input.removeTap(onBus: 0)
+            throw error
+        }
         self.engine = audioEngine
     }
 
@@ -266,11 +317,16 @@ public final class FixtureAudioCaptureSource: AudioCaptureSource, @unchecked Sen
     private var active = false
     private var handler: (@Sendable (AudioFrame) -> Void)?
     private var buffer: [Float] = []
+    private var _lastCapturedSampleRateHz: Int = 16_000
 
     public init() {}
 
     public var isCapturing: Bool {
         lock.withLock { active }
+    }
+
+    public var lastCapturedSampleRateHz: Int {
+        lock.withLock { _lastCapturedSampleRateHz }
     }
 
     public func startCapture(onFrame: @escaping @Sendable (AudioFrame) -> Void) throws {
@@ -279,11 +335,15 @@ public final class FixtureAudioCaptureSource: AudioCaptureSource, @unchecked Sen
         active = true
         handler = onFrame
         buffer.removeAll(keepingCapacity: true)
+        _lastCapturedSampleRateHz = 16_000
     }
 
     public func feed(frame: AudioFrame) {
         let cb: (@Sendable (AudioFrame) -> Void)? = lock.withLock {
             guard active else { return nil }
+            if frame.sampleRateHz >= 8_000 {
+                _lastCapturedSampleRateHz = frame.sampleRateHz
+            }
             buffer.append(contentsOf: frame.samples)
             return handler
         }
@@ -372,5 +432,219 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
             computeUnits: computeUnitsName,
             confidence: 0.99
         )
+    }
+}
+
+/// Typed fail-closed errors returned by `AppleOnDeviceASREngine`.
+public enum AppleASRError: Error, Sendable, Equatable, CustomStringConvertible {
+    case invalidSampleRate(Int)
+    case notAuthorized(String)
+    case onDeviceUnavailable(String)
+    case audioBufferCreationFailed
+    case recognitionFailed(String)
+    case timeout(TimeInterval)
+
+    public var description: String {
+        switch self {
+        case .invalidSampleRate(let rate):
+            return "Invalid audio sample rate \(rate) Hz (expected 8000..=384000)."
+        case .notAuthorized(let status):
+            return "Speech Recognition permission not granted (\(status)). Enable Speech Recognition in System Settings -> Privacy & Security -> Speech Recognition."
+        case .onDeviceUnavailable(let localeID):
+            return "On-device speech recognition is unavailable for locale '\(localeID)'. Enable Dictation in System Settings -> Keyboard -> Dictation."
+        case .audioBufferCreationFailed:
+            return "Failed to allocate AVAudioPCMBuffer for on-device speech recognition."
+        case .recognitionFailed(let reason):
+            return "On-device speech recognition failed: \(reason)"
+        case .timeout(let seconds):
+            return "On-device speech recognition timed out after \(String(format: "%.1f", seconds))s."
+        }
+    }
+}
+
+/// Real 100% local on-device Apple `Speech.framework` recognizer (`requiresOnDeviceRecognition = true`).
+///
+/// Never calls `SFSpeechRecognizer.requestAuthorization` so `swift test` and `--headless` never trigger OS TCC.
+public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
+    public let computeUnitsName: String = "appleOnDeviceANE"
+    public let timeoutSeconds: TimeInterval
+
+    public init(timeoutSeconds: TimeInterval = 12.0) {
+        self.timeoutSeconds = max(1.0, timeoutSeconds)
+    }
+
+    /// Converts mono Float32 PCM samples at `sampleRateHz` into an `AVAudioPCMBuffer` (zero OS TCC).
+    public static func makePCMBuffer(samples: [Float], sampleRateHz: Int) throws -> AVAudioPCMBuffer {
+        guard (8_000...384_000).contains(sampleRateHz) else {
+            throw AppleASRError.invalidSampleRate(sampleRateHz)
+        }
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: Double(sampleRateHz),
+            channels: 1,
+            interleaved: false
+        ),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
+              let dst = buffer.floatChannelData?[0]
+        else {
+            throw AppleASRError.audioBufferCreationFailed
+        }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        for idx in 0..<samples.count {
+            let s = samples[idx]
+            dst[idx] = s.isFinite ? min(max(s, -1.0), 1.0) : 0.0
+        }
+        return buffer
+    }
+
+    public func transcribe(samples: [Float], sampleRateHz: Int, language: String) throws -> TranscriptionResult {
+        guard !samples.isEmpty else {
+            return TranscriptionResult(text: "", language: language, computeUnits: computeUnitsName, confidence: 1.0)
+        }
+        let auth = SFSpeechRecognizer.authorizationStatus()
+        guard auth == .authorized else {
+            throw AppleASRError.notAuthorized(Self.authorizationStatusName(auth))
+        }
+        let recognizer = try resolveOnDeviceRecognizer(language: language)
+        let buffer = try Self.makePCMBuffer(samples: samples, sampleRateHz: sampleRateHz)
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        request.append(buffer)
+        request.endAudio()
+
+        let sem = DispatchSemaphore(value: 0)
+        let stateBox = AppleRecognitionStateBox()
+        let resolvedLocaleID = recognizer.locale.identifier
+        let units = computeUnitsName
+
+        let task = recognizer.recognitionTask(with: request) { result, error in
+            if let result {
+                let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                let segments = result.bestTranscription.segments
+                let avgConfidence: Double
+                if segments.isEmpty {
+                    avgConfidence = 1.0
+                } else {
+                    avgConfidence = segments.reduce(0.0) { $0 + Double($1.confidence) } / Double(segments.count)
+                }
+                stateBox.recordPartial(text: text, confidence: avgConfidence)
+                if result.isFinal {
+                    if stateBox.finish(.success(TranscriptionResult(
+                        text: text,
+                        language: resolvedLocaleID,
+                        computeUnits: units,
+                        confidence: avgConfidence
+                    ))) {
+                        sem.signal()
+                    }
+                    return
+                }
+            }
+            if let error {
+                let nsErr = error as NSError
+                let desc = error.localizedDescription
+                // Speech.framework emits code 1110 ("No speech detected") for silent audio; return empty transcript cleanly.
+                if nsErr.code == 1110 || desc.lowercased().contains("no speech") {
+                    let latest = stateBox.latestSnapshot()
+                    if stateBox.finish(.success(TranscriptionResult(
+                        text: latest.text,
+                        language: resolvedLocaleID,
+                        computeUnits: units,
+                        confidence: latest.confidence
+                    ))) {
+                        sem.signal()
+                    }
+                } else if stateBox.finish(.failure(.recognitionFailed(desc))) {
+                    sem.signal()
+                }
+            }
+        }
+
+        if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            task.cancel()
+            let latest = stateBox.latestSnapshot()
+            if !latest.text.isEmpty {
+                return TranscriptionResult(
+                    text: latest.text,
+                    language: resolvedLocaleID,
+                    computeUnits: units,
+                    confidence: latest.confidence
+                )
+            }
+            throw AppleASRError.timeout(timeoutSeconds)
+        }
+
+        guard let outcome = stateBox.result else {
+            throw AppleASRError.recognitionFailed("recognition task ended without producing a result")
+        }
+        return try outcome.get()
+    }
+
+    private func resolveOnDeviceRecognizer(language: String) throws -> SFSpeechRecognizer {
+        let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
+        var candidates: [Locale] = []
+        if trimmed.isEmpty || trimmed.lowercased() == "en" {
+            candidates.append(Locale(identifier: "en-US"))
+            candidates.append(Locale(identifier: "en"))
+        } else {
+            candidates.append(Locale(identifier: trimmed))
+        }
+        candidates.append(Locale.current)
+
+        for locale in candidates {
+            if let recognizer = SFSpeechRecognizer(locale: locale),
+               recognizer.supportsOnDeviceRecognition,
+               recognizer.isAvailable {
+                return recognizer
+            }
+        }
+        throw AppleASRError.onDeviceUnavailable(trimmed.isEmpty ? Locale.current.identifier : trimmed)
+    }
+
+    private static func authorizationStatusName(_ status: SFSpeechRecognizerAuthorizationStatus) -> String {
+        switch status {
+        case .notDetermined: return "notDetermined"
+        case .denied: return "denied"
+        case .restricted: return "restricted"
+        case .authorized: return "authorized"
+        @unknown default: return "unknown"
+        }
+    }
+}
+
+private final class AppleRecognitionStateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private var latestText: String = ""
+    private var latestConfidence: Double = 1.0
+    private var outcome: Result<TranscriptionResult, AppleASRError>?
+
+    func recordPartial(text: String, confidence: Double) {
+        lock.withLock {
+            if !text.isEmpty {
+                latestText = text
+                latestConfidence = confidence
+            }
+        }
+    }
+
+    func latestSnapshot() -> (text: String, confidence: Double) {
+        lock.withLock { (latestText, latestConfidence) }
+    }
+
+    func finish(_ value: Result<TranscriptionResult, AppleASRError>) -> Bool {
+        lock.withLock {
+            guard !finished else { return false }
+            finished = true
+            outcome = value
+            return true
+        }
+    }
+
+    var result: Result<TranscriptionResult, AppleASRError>? {
+        lock.withLock { outcome }
     }
 }

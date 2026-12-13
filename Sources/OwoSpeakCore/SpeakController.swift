@@ -27,6 +27,7 @@ public final class SpeakController: @unchecked Sendable {
     public let clock: any SpeakClock
     private let statePublisher: (@Sendable (StatePublishParams) -> Void)?
     private var _onStateChange: (@Sendable (SpeakState) -> Void)?
+    private var _onDictationDelivered: (@Sendable (SpeakRecord) -> Bool)?
 
     private var state: SpeakState = .idle
     private var listeningStartedAtMs: UInt64?
@@ -55,6 +56,13 @@ public final class SpeakController: @unchecked Sendable {
     public var onStateChange: (@Sendable (SpeakState) -> Void)? {
         get { stateLock.withLock { _onStateChange } }
         set { stateLock.withLock { _onStateChange = newValue } }
+    }
+
+    /// Optional live delivery hook invoked when a non-empty dictation transcript finishes.
+    /// Returns `true` if inserted into the focused app, or `false` if only copied to clipboard.
+    public var onDictationDelivered: (@Sendable (SpeakRecord) -> Bool)? {
+        get { stateLock.withLock { _onDictationDelivered } }
+        set { stateLock.withLock { _onDictationDelivered = newValue } }
     }
 
     deinit {
@@ -341,6 +349,20 @@ public final class SpeakController: @unchecked Sendable {
         transition(to: .idle)
     }
 
+    /// Transitions `.done` back to `.idle` if still in `.done` (safe no-op if a new session started).
+    @discardableResult
+    public func resetDoneToIdleIfNeeded() -> Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        let isDone = stateLock.withLock {
+            if case .done = state { return true }
+            return false
+        }
+        guard isDone else { return false }
+        transition(to: .idle)
+        return true
+    }
+
     /// Atomically starts dictation if idle/non-listening, or stops and transcribes if currently listening.
     public func toggleDictation(activeTarget: String? = nil) throws {
         lifecycleLock.lock()
@@ -580,6 +602,10 @@ public final class SpeakController: @unchecked Sendable {
             throw error
         }
 
+        let initialRate = audioSource.lastCapturedSampleRateHz
+        if initialRate >= 8_000 {
+            stateLock.withLock { capturedSampleRateHz = initialRate }
+        }
         transition(to: .listening(rmsBands: [Float](repeating: 0.0, count: 8), elapsedMs: 0, activeTarget: activeTarget))
         return lease
     }
@@ -594,16 +620,22 @@ public final class SpeakController: @unchecked Sendable {
         inserted: Bool
     ) throws -> SpeakRecord {
         let samples = audioSource.stopCapture()
+        let sourceSampleRate = audioSource.lastCapturedSampleRateHz
         hardMute.exitListening(reason: exitReason)
 
         let (startMs, target, lang, sampleRate) = stateLock.withLock { () -> (UInt64, String?, String, Int) in
             let s = listeningStartedAtMs ?? clock.nowMs()
             let t = explicitTarget ?? listeningTarget
             let l = listeningLanguage
-            let sr = capturedSampleRateHz
+            let resolvedRate: Int
+            if sourceSampleRate >= 8_000 && (sourceSampleRate != 16_000 || capturedSampleRateHz == 16_000) {
+                resolvedRate = sourceSampleRate
+            } else {
+                resolvedRate = capturedSampleRateHz
+            }
             listeningStartedAtMs = nil
             if kind == .meeting { activeMeeting = nil }
-            return (s, t, l, sr)
+            return (s, t, l, resolvedRate)
         }
 
         transition(to: .transcribing(progressHint: 0.5))
@@ -643,7 +675,11 @@ public final class SpeakController: @unchecked Sendable {
             throw error
         }
 
-        transition(to: .done(charCount: transcriptText.count, inserted: inserted && !transcriptText.isEmpty))
+        var wasInserted = inserted && !transcriptText.isEmpty
+        if kind == .dictation, !transcriptText.isEmpty, let deliveryHook = stateLock.withLock({ _onDictationDelivered }) {
+            wasInserted = deliveryHook(record)
+        }
+        transition(to: .done(charCount: transcriptText.count, inserted: wasInserted))
         return record
     }
 
