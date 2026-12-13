@@ -26,6 +26,7 @@ public final class SpeakController: @unchecked Sendable {
     public let asrEngine: any ASREngine
     public let clock: any SpeakClock
     private let statePublisher: (@Sendable (StatePublishParams) -> Void)?
+    private var _onStateChange: (@Sendable (SpeakState) -> Void)?
 
     private var state: SpeakState = .idle
     private var listeningStartedAtMs: UInt64?
@@ -49,6 +50,11 @@ public final class SpeakController: @unchecked Sendable {
         self.asrEngine = asrEngine
         self.clock = clock
         self.statePublisher = statePublisher
+    }
+
+    public var onStateChange: (@Sendable (SpeakState) -> Void)? {
+        get { stateLock.withLock { _onStateChange } }
+        set { stateLock.withLock { _onStateChange = newValue } }
     }
 
     deinit {
@@ -335,6 +341,31 @@ public final class SpeakController: @unchecked Sendable {
         transition(to: .idle)
     }
 
+    /// Atomically starts dictation if idle/non-listening, or stops and transcribes if currently listening.
+    public func toggleDictation(activeTarget: String? = nil) throws {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        if stateLock.withLock({ state.isListening }) {
+            _ = try finishCaptureSessionLocked(
+                kind: .dictation,
+                recordIDPrefix: "dict",
+                explicitID: nil,
+                explicitTarget: nil,
+                exitReason: "dictation.stop",
+                overrideText: nil,
+                inserted: true
+            )
+        } else {
+            _ = try startCaptureSessionLocked(
+                title: "OwO Speak Dictation",
+                activeTarget: activeTarget,
+                language: "en",
+                meeting: nil,
+                context: nil
+            )
+        }
+    }
+
     /// Updates elapsed Listening clock and renews Tier 3 OLED lease if approaching TTL.
     /// Fails closed (stops capture, releases mute, transitions to `.error`) if renewal fails.
     public func tick(context: CallContext? = nil) throws {
@@ -366,7 +397,7 @@ public final class SpeakController: @unchecked Sendable {
             return (next, activeSkinID, activeMeeting?.id)
         }
         if let updated {
-            publishStateProjection(updated.0, skin: updated.1, meetingID: updated.2)
+            publishStateUpdate(updated.0, skin: updated.1, meetingID: updated.2, emitChange: true)
         }
     }
 
@@ -635,7 +666,7 @@ public final class SpeakController: @unchecked Sendable {
             return (next, activeSkinID, activeMeeting?.id)
         }
         if let updated {
-            publishStateProjection(updated.0, skin: updated.1, meetingID: updated.2)
+            publishStateUpdate(updated.0, skin: updated.1, meetingID: updated.2, emitChange: true)
         }
     }
 
@@ -644,17 +675,31 @@ public final class SpeakController: @unchecked Sendable {
             state = nextState
             return (activeSkinID, activeMeeting?.id)
         }
-        publishStateProjection(nextState, skin: skin, meetingID: meetingID)
+        publishStateUpdate(nextState, skin: skin, meetingID: meetingID, emitChange: true)
     }
 
     private func publishStateProjection(_ nextState: SpeakState, skin: String, meetingID: String?) {
-        guard let statePublisher else { return }
-        let params = StatePublishParams(
-            serviceId: OwoCtlConstants.speakServiceID,
-            key: "status",
-            summaryState: nextState.summaryState,
-            payload: nextState.toStatePayload(skin: skin, activeMeetingId: meetingID)
-        )
-        statePublisher(params)
+        publishStateUpdate(nextState, skin: skin, meetingID: meetingID, emitChange: false)
+    }
+
+    private func publishStateUpdate(
+        _ nextState: SpeakState,
+        skin: String,
+        meetingID: String?,
+        emitChange: Bool
+    ) {
+        if let statePublisher {
+            let params = StatePublishParams(
+                serviceId: OwoCtlConstants.speakServiceID,
+                key: "status",
+                summaryState: nextState.summaryState,
+                payload: nextState.toStatePayload(skin: skin, activeMeetingId: meetingID)
+            )
+            statePublisher(params)
+        }
+        if emitChange {
+            let callback = stateLock.withLock { _onStateChange }
+            callback?(nextState)
+        }
     }
 }

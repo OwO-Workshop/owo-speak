@@ -13,6 +13,24 @@ public final class SpeakPanelHost {
     private let layout: SpeakSkinLayout
     private var currentSkin: any SpeakSkin
     private var currentState: SpeakState = .idle
+    public var onCancelTap: @MainActor () -> Void
+    public var onStatusTap: @MainActor () -> Void
+
+    public var appliedSkinID: SpeakSkinID { currentSkin.id }
+    public var appliedState: SpeakState { currentState }
+
+    /// Computes a cleanly centered frame near the top edge of `visibleFrame` (clamped inside `visibleFrame`).
+    public static func topCenterFrame(
+        for layout: SpeakSkinLayout,
+        in visibleFrame: NSRect,
+        topMargin: CGFloat = 24.0
+    ) -> NSRect {
+        let x = (visibleFrame.midX - layout.width / 2.0).rounded()
+        let maxY = visibleFrame.maxY - layout.height
+        let minY = visibleFrame.minY
+        let y = max(minY, min(maxY, maxY - topMargin)).rounded()
+        return NSRect(x: x, y: y, width: layout.width, height: layout.height)
+    }
 
     public init(
         skin: any SpeakSkin,
@@ -22,10 +40,18 @@ public final class SpeakPanelHost {
     ) {
         self.currentSkin = skin
         self.layout = layout
+        self.onCancelTap = onCancelTap
+        self.onStatusTap = onStatusTap
 
-        let frame = NSRect(x: 0, y: 0, width: layout.width, height: layout.height)
+        let localBounds = NSRect(x: 0, y: 0, width: layout.width, height: layout.height)
+        let initialFrame: NSRect
+        if let visibleFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+            initialFrame = Self.topCenterFrame(for: layout, in: visibleFrame)
+        } else {
+            initialFrame = localBounds
+        }
         let panel = NSPanel(
-            contentRect: frame,
+            contentRect: initialFrame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: true
@@ -34,9 +60,10 @@ public final class SpeakPanelHost {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
+        panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let vibrancy = NSVisualEffectView(frame: frame)
+        let vibrancy = NSVisualEffectView(frame: localBounds)
         vibrancy.material = .hudWindow
         vibrancy.blendingMode = .behindWindow
         vibrancy.state = .active
@@ -44,15 +71,10 @@ public final class SpeakPanelHost {
         vibrancy.layer?.cornerRadius = 14.0
         vibrancy.isHidden = !skin.prefersVibrancy
 
-        let canvas = SpeakSkinCanvasView(
-            frame: frame,
-            layout: layout,
-            onCancelTap: onCancelTap,
-            onStatusTap: onStatusTap
-        )
+        let canvas = SpeakSkinCanvasView(frame: localBounds, layout: layout)
         canvas.update(skin: skin, state: .idle)
 
-        let root = NSView(frame: frame)
+        let root = NSView(frame: localBounds)
         root.addSubview(vibrancy)
         root.addSubview(canvas)
         panel.contentView = root
@@ -60,6 +82,13 @@ public final class SpeakPanelHost {
         self.panel = panel
         self.vibrancyView = vibrancy
         self.canvasView = canvas
+        canvas.onCancelTap = { [weak self] in self?.onCancelTap() }
+        canvas.onStatusTap = { [weak self] in self?.onStatusTap() }
+    }
+
+    public func positionTopCenter(on screen: NSScreen? = NSScreen.main ?? NSScreen.screens.first) {
+        guard let visibleFrame = screen?.visibleFrame else { return }
+        panel.setFrame(Self.topCenterFrame(for: layout, in: visibleFrame), display: false)
     }
 
     public func apply(skin: any SpeakSkin) {
@@ -85,19 +114,12 @@ public final class SpeakPanelHost {
 @MainActor
 private final class SpeakSkinCanvasView: NSView {
     private let layout: SpeakSkinLayout
-    private let onCancelTap: @MainActor () -> Void
-    private let onStatusTap: @MainActor () -> Void
+    var onCancelTap: @MainActor () -> Void = {}
+    var onStatusTap: @MainActor () -> Void = {}
     private var primitives: [SpeakDrawPrimitive] = []
 
-    init(
-        frame: NSRect,
-        layout: SpeakSkinLayout,
-        onCancelTap: @escaping @MainActor () -> Void,
-        onStatusTap: @escaping @MainActor () -> Void
-    ) {
+    init(frame: NSRect, layout: SpeakSkinLayout) {
         self.layout = layout
-        self.onCancelTap = onCancelTap
-        self.onStatusTap = onStatusTap
         super.init(frame: frame)
     }
 

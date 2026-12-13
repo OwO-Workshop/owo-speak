@@ -2,13 +2,94 @@ import Darwin
 import Foundation
 import OwoSpeakCore
 
+/// Parsed CLI options for `owo-speak` (`--headless`, `--window`, `--doctor`, `--manifest`, `--self-capture`).
+public struct SpeakCLIOptions: Sendable, Equatable {
+    public enum Mode: String, Sendable, Equatable {
+        case headless
+        case window
+        case doctor
+        case manifest
+        case selfCapture
+    }
+
+    public var mode: Mode = .headless
+    public var skin: String = "native-minimal"
+    public var state: String = "idle"
+    public var outPath: String?
+    public var nativeMinimalOnly = false
+    public var doctorFix = false
+    public var useLiveAudio = false
+
+    public init() {}
+
+    public static func parse(_ args: [String]) throws -> SpeakCLIOptions {
+        var opts = SpeakCLIOptions()
+        var idx = 1
+        while idx < args.count {
+            let arg = args[idx]
+            switch arg {
+            case "--headless":
+                opts.mode = .headless
+            case "--window":
+                opts.mode = .window
+            case "--doctor":
+                opts.mode = .doctor
+            case "--fix":
+                opts.doctorFix = true
+            case "--manifest":
+                opts.mode = .manifest
+            case "--live-audio":
+                opts.useLiveAudio = true
+            case "--self-capture":
+                opts.mode = .selfCapture
+                if idx + 1 < args.count, !args[idx + 1].hasPrefix("--") {
+                    idx += 1
+                    opts.outPath = args[idx]
+                }
+            case "--skin":
+                guard idx + 1 < args.count, !args[idx + 1].hasPrefix("--") else {
+                    throw SpeakCLIParseError.usage("Missing value for --skin")
+                }
+                idx += 1
+                opts.skin = args[idx]
+            case "--state":
+                guard idx + 1 < args.count, !args[idx + 1].hasPrefix("--") else {
+                    throw SpeakCLIParseError.usage("Missing value for --state")
+                }
+                idx += 1
+                opts.state = args[idx]
+            case "--native-minimal-only":
+                opts.nativeMinimalOnly = true
+            default:
+                throw SpeakCLIParseError.usage(
+                    "Unknown argument '\(arg)'. Expected --headless | --window | --doctor [--fix] | --manifest | --self-capture [path] [--skin <id>] [--state <idle|listening|transcribing|done|error>] [--native-minimal-only] [--live-audio]"
+                )
+            }
+            idx += 1
+        }
+        return opts
+    }
+}
+
+public enum SpeakCLIParseError: Error, Sendable, Equatable, CustomStringConvertible {
+    case usage(String)
+
+    public var description: String {
+        switch self {
+        case .usage(let msg): return msg
+        }
+    }
+}
+
 /// Unified `owod` RPC dispatcher combining `SpeakController` (`speak.dictation_*`, `speak.meeting_*`, `speak.status`)
 /// with `SpeakSkin` (`speak.capture`, `speak.inject`, `speak.skin_set`) over a single `owod.sock` connection.
 public final class SpeakServiceDispatcher: @unchecked Sendable {
+    private let callbackLock = NSLock()
     public let controller: SpeakController
     public let skinRegistry: SpeakSkinRegistry
     public let injector: SpeakInputInjector
     public let capturesRoot: URL?
+    private var _onSkinChange: (@Sendable (any SpeakSkin) -> Void)?
 
     public init(
         controller: SpeakController,
@@ -20,6 +101,11 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         self.skinRegistry = skinRegistry
         self.injector = injector
         self.capturesRoot = capturesRoot
+    }
+
+    public var onSkinChange: (@Sendable (any SpeakSkin) -> Void)? {
+        get { callbackLock.withLock { _onSkinChange } }
+        set { callbackLock.withLock { _onSkinChange = newValue } }
     }
 
     /// Dispatches one incoming `WireEnvelope` and returns an optional response envelope (`nil` for notifications/pongs).
@@ -89,8 +175,12 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             guard let requested = arguments["skin"]?.stringValue else {
                 throw OwoCtlError.invalidParams("speak.skin_set requires string 'skin'")
             }
-            let active = skinRegistry.selectSkin(requested)
-            controller.setActiveSkinID(active.id.rawValue)
+            let (active, callback) = callbackLock.withLock { () -> (any SpeakSkin, (@Sendable (any SpeakSkin) -> Void)?) in
+                let selected = skinRegistry.selectSkin(requested)
+                controller.setActiveSkinID(selected.id.rawValue)
+                return (selected, _onSkinChange)
+            }
+            callback?(active)
             return [
                 "skin": .string(active.id.rawValue),
                 "display_mode": .string(active.displayMode),
