@@ -192,14 +192,30 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         }
     }
 
-    /// Runs the `owod.sock` serve loop cleanly across idle `EAGAIN`/`EWOULDBLOCK` timeouts until EOF or `maxRequests`.
-    public func serve(on transport: UnixSocketOwoCtlTransport, maxRequests: Int? = nil) throws {
+    /// Runs the `owod.sock` serve loop cleanly across poll/idle intervals until EOF or `maxRequests`.
+    public func serve(
+        on transport: UnixSocketOwoCtlTransport,
+        maxRequests: Int? = nil,
+        pollIntervalMs: Int32 = 50,
+        onIdleTick: (@Sendable () -> Void)? = nil
+    ) throws {
         var handled = 0
         while maxRequests.map({ handled < $0 }) ?? true {
+            let readable: Bool
+            do {
+                readable = try transport.pollReadable(timeoutMs: pollIntervalMs)
+            } catch OwoCtlError.ioError(_, let code) where code == ECONNRESET || code == EPIPE || code == EBADF {
+                break
+            }
+            if !readable {
+                onIdleTick?()
+                continue
+            }
             let incoming: WireEnvelope
             do {
                 incoming = try transport.readEnvelope()
             } catch OwoCtlError.ioError(_, let code) where code == EAGAIN || code == EWOULDBLOCK {
+                onIdleTick?()
                 continue
             } catch OwoCtlError.ioError(_, let code) where code == ECONNRESET || code == EPIPE || code == EBADF {
                 break
@@ -208,6 +224,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                 try transport.writeEnvelope(reply)
                 handled += 1
             }
+            onIdleTick?()
         }
     }
 }

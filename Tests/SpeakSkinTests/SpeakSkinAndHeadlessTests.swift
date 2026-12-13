@@ -542,7 +542,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         )
         XCTAssertEqual(
             machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [], nowMs: 1_250),
-            .stopDictation(trigger: "hotkey:right_option_release")
+            .stopDictation
         )
 
         // 2. Short accidental Right Option tap (< 180ms) cancels cleanly instead of transcribing.
@@ -552,34 +552,44 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         )
         XCTAssertEqual(
             machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [], nowMs: 2_090),
-            .cancelDictation(trigger: "hotkey:right_option_short_tap")
+            .cancelDictation
         )
 
-        // 3. Option+Space toggles start/stop and ignores key repeats or extra modifiers.
+        // 3. Overlapping Left Option + Right Option release still exits hold cleanly instead of wedging.
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option, .command], isRepeat: false, nowMs: 3_000),
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [.option], nowMs: 2_500),
+            .startDictation(trigger: "hotkey:right_option_hold")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: 58, modifiers: [], nowMs: 2_800),
+            .stopDictation
+        )
+
+        // 4. Option+Space toggles start/stop and ignores key repeats or extra modifiers.
+        XCTAssertEqual(
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option, .command], isRepeat: false),
             .none
         )
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false, nowMs: 3_010),
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
             .startDictation(trigger: "hotkey:option_space")
         )
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: true, nowMs: 3_100),
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: true),
             .none
         )
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false, nowMs: 3_500),
-            .stopDictation(trigger: "hotkey:option_space")
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
+            .stopDictation
         )
 
-        // 4. Right Option + Space chord upgrades hold to hands-free toggle so releasing Right Option keeps listening.
+        // 5. Right Option + Space chord upgrades hold to hands-free toggle so releasing Right Option keeps listening.
         XCTAssertEqual(
             machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [.option], nowMs: 4_000),
             .startDictation(trigger: "hotkey:right_option_hold")
         )
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false, nowMs: 4_050),
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
             .none
         )
         XCTAssertEqual(
@@ -587,25 +597,25 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             .none
         )
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false, nowMs: 5_000),
-            .stopDictation(trigger: "hotkey:option_space")
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
+            .stopDictation
         )
 
-        // 5. External cancel resets active state cleanly; external pill start lets Option+Space stop it.
+        // 6. External cancel resets active state cleanly; external pill start lets Option+Space stop it.
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false, nowMs: 6_000),
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
             .startDictation(trigger: "hotkey:option_space")
         )
         machine.reset()
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false, nowMs: 6_100),
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
             .startDictation(trigger: "hotkey:option_space")
         )
         machine.syncExternalState(isListening: false)
         machine.syncExternalState(isListening: true)
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false, nowMs: 6_200),
-            .stopDictation(trigger: "hotkey:option_space")
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
+            .stopDictation
         )
     }
 
@@ -629,7 +639,6 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertFalse(scheduler.hasPendingReset)
         XCTAssertTrue(scheduledDelays.isEmpty)
 
-        // Entering .done schedules a 1.8s reset.
         scheduler.handleStateChange(.done(charCount: 24, inserted: true)) { resetCount += 1 }
         XCTAssertTrue(scheduler.hasPendingReset)
         XCTAssertEqual(scheduledDelays, [1.8])

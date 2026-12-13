@@ -37,7 +37,8 @@ private func buildDaemonStack(_ opts: SpeakCLIOptions) throws -> SpeakDaemonStac
                 ? AVAudioEngineCaptureSource()
                 : (fixtureAudio ?? FixtureAudioCaptureSource())
             let vault = try SpeakVault(encrypt: false)
-            let broker = OwoCtlHardwareOverlayBroker(transport: outboundTransport)
+            // Route `hw` calls over outboundTransport and `state.publish` over the registered inboundTransport session.
+            let broker = OwoCtlHardwareOverlayBroker(transport: outboundTransport, stateTransport: inboundTransport)
             let leaseCfg = try OverlayLeaseConfig()
             let hardMute = HardMuteCoordinator(broker: broker, clock: clock, config: leaseCfg)
             let asr: any ASREngine = opts.useLiveAudio
@@ -57,7 +58,7 @@ private func buildDaemonStack(_ opts: SpeakCLIOptions) throws -> SpeakDaemonStac
                 clock: clock,
                 statePublisher: { params in
                     publishQueue.async {
-                        try? outboundTransport.publishState(params)
+                        try? inboundTransport.publishState(params)
                     }
                 }
             )
@@ -77,8 +78,6 @@ private func buildDaemonStack(_ opts: SpeakCLIOptions) throws -> SpeakDaemonStac
                 injector: injector
             )
 
-            // Disable read timeout before entering long-lived serve loop so idle periods do not disconnect.
-            try inboundTransport.setReadTimeoutMs(0)
             return SpeakDaemonStack(
                 inboundTransport: inboundTransport,
                 outboundTransport: outboundTransport,
@@ -205,7 +204,11 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
         stack.outboundTransport.close()
     }
     print("owo-speak headless connected session=\(stack.hello.sessionId) service=\(stack.registration.serviceId) rev=\(stack.registration.registryRev)")
-    try stack.dispatcher.serve(on: stack.inboundTransport)
+    try stack.dispatcher.serve(on: stack.inboundTransport, pollIntervalMs: 50) {
+        if stack.controller.currentState.isListening {
+            try? stack.controller.tick()
+        }
+    }
 }
 
 private final class LockedErrorBox: @unchecked Sendable {
@@ -259,7 +262,8 @@ private func requestLiveAudioPermissions() {
 }
 
 private func synthesizeCmdV() {
-    guard let source = CGEventSource(stateID: .hidSystemState),
+    // Use `.privateState` so physically held Option/Shift keys cannot bleed into synthetic Cmd+V.
+    guard let source = CGEventSource(stateID: .privateState),
           let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
           let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false)
     else {
@@ -276,7 +280,10 @@ private func deliverTranscriptToClipboardAndApp(_ text: String) -> Bool {
     DispatchQueue.main.async {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        guard pasteboard.setString(text, forType: .string) else {
+            logStderr("Warning: owo-speak failed to copy transcript to clipboard.")
+            return
+        }
         if canAutoPaste {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(40)) {
                 synthesizeCmdV()
@@ -322,18 +329,28 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
 
         let doneAutoReset = DoneAutoResetScheduler()
         var hotkeyMachine = LiveHotkeyStateMachine()
-        let hotkeyClock = SystemUptimeClock()
+        var pendingHotkeyStarts = 0
+        let hotkeyClock = controller.clock
 
         let executeHotkeyAction: @MainActor (LiveHotkeyAction) -> Void = { action in
             switch action {
             case .none:
                 break
             case .startDictation(let trigger):
+                pendingHotkeyStarts += 1
                 actionQueue.async {
                     do {
                         _ = try controller.startDictation(activeTarget: trigger)
                     } catch {
                         logStderr("Error: owo-speak hotkey start failed: \(error)")
+                    }
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            pendingHotkeyStarts = max(0, pendingHotkeyStarts - 1)
+                            if !controller.currentState.isListening && pendingHotkeyStarts == 0 {
+                                hotkeyMachine.syncExternalState(isListening: false)
+                            }
+                        }
                     }
                 }
             case .stopDictation:
@@ -351,36 +368,42 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             }
         }
 
-        controller.onDictationDelivered = { record in
-            deliverTranscriptToClipboardAndApp(record.text)
+        if opts.useLiveAudio {
+            controller.onDictationDelivered = { record in
+                deliverTranscriptToClipboardAndApp(record.text)
+            }
         }
 
         // Read the locked current state/skin on MainActor so out-of-order background callbacks converge to latest.
-        controller.onStateChange = { _ in
+        controller.onStateChange = { [weak controller, weak panelHost] _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
+                    guard let controller, let panelHost else { return }
                     let latest = controller.currentState
                     panelHost.apply(state: latest)
                     switch latest {
                     case .listening:
                         hotkeyMachine.syncExternalState(isListening: true)
-                    case .idle, .done, .error:
-                        hotkeyMachine.syncExternalState(isListening: false)
-                    case .transcribing:
-                        break
+                    case .idle, .transcribing, .done, .error:
+                        if pendingHotkeyStarts == 0 {
+                            hotkeyMachine.syncExternalState(isListening: false)
+                        }
                     }
-                    doneAutoReset.handleStateChange(latest) {
-                        actionQueue.async {
-                            controller.resetDoneToIdleIfNeeded()
+                    if opts.useLiveAudio {
+                        doneAutoReset.handleStateChange(latest) { [weak controller] in
+                            guard let controller else { return }
+                            actionQueue.async {
+                                controller.resetDoneToIdleIfNeeded()
+                            }
                         }
                     }
                 }
             }
         }
-        dispatcher.onSkinChange = { _ in
+        dispatcher.onSkinChange = { [weak panelHost] _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    panelHost.apply(skin: stack.skinRegistry.currentSkin)
+                    panelHost?.apply(skin: stack.skinRegistry.currentSkin)
                 }
             }
         }
@@ -388,21 +411,19 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         var globalHotkeyMonitor: Any?
         var localHotkeyMonitor: Any?
         if opts.useLiveAudio {
-            let handleEventData: @MainActor (NSEvent.EventType, UInt16, HotkeyModifiers, Bool) -> LiveHotkeyAction = { type, keyCode, modifiers, isRepeat in
-                let nowMs = hotkeyClock.nowMs()
+            let dispatchEvent: @MainActor (NSEvent.EventType, UInt16, NSEvent.ModifierFlags, Bool) -> LiveHotkeyAction = { type, keyCode, modifiers, isRepeat in
                 switch type {
                 case .flagsChanged:
                     return hotkeyMachine.handleFlagsChanged(
                         keyCode: keyCode,
                         modifiers: modifiers,
-                        nowMs: nowMs
+                        nowMs: hotkeyClock.nowMs()
                     )
                 case .keyDown:
                     return hotkeyMachine.handleKeyDown(
                         keyCode: keyCode,
                         modifiers: modifiers,
-                        isRepeat: isRepeat,
-                        nowMs: nowMs
+                        isRepeat: isRepeat
                     )
                 default:
                     return .none
@@ -412,19 +433,19 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             globalHotkeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
                 let type = event.type
                 let keyCode = event.keyCode
-                let modifiers = HotkeyModifiers(eventFlags: event.modifierFlags)
+                let flags = event.modifierFlags
                 let isRepeat = (type == .keyDown) ? event.isARepeat : false
                 MainActor.assumeIsolated {
-                    executeHotkeyAction(handleEventData(type, keyCode, modifiers, isRepeat))
+                    executeHotkeyAction(dispatchEvent(type, keyCode, flags, isRepeat))
                 }
             }
             localHotkeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
                 let type = event.type
                 let keyCode = event.keyCode
-                let modifiers = HotkeyModifiers(eventFlags: event.modifierFlags)
+                let flags = event.modifierFlags
                 let isRepeat = (type == .keyDown) ? event.isARepeat : false
                 let consume = MainActor.assumeIsolated { () -> Bool in
-                    let action = handleEventData(type, keyCode, modifiers, isRepeat)
+                    let action = dispatchEvent(type, keyCode, flags, isRepeat)
                     executeHotkeyAction(action)
                     return type == .keyDown && action != .none
                 }
@@ -441,6 +462,9 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             guard !didStop else { return }
             didStop = true
             doneAutoReset.cancel()
+            controller.onStateChange = nil
+            controller.onDictationDelivered = nil
+            dispatcher.onSkinChange = nil
             if let token = globalHotkeyMonitor {
                 NSEvent.removeMonitor(token)
                 globalHotkeyMonitor = nil
@@ -489,7 +513,11 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         let serveThread = Thread {
             defer { serveGroup.leave() }
             do {
-                try dispatcher.serve(on: stack.inboundTransport)
+                try dispatcher.serve(on: stack.inboundTransport, pollIntervalMs: 50) {
+                    if controller.currentState.isListening {
+                        try? controller.tick()
+                    }
+                }
             } catch {
                 serveError.set(error)
                 FileHandle.standardError.write(Data("Error: owo-speak window serve loop exited: \(error)\n".utf8))

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Configuration for the Tier 3 `overlay` OLED lease (`CHARTER.md` §6, `ttl_ms <= 60_000`, `audio_policy: Mute`).
+/// Configuration for the Tier 3 `overlay` OLED lease (`CHARTER.md` §6, `ttl_ms <= 60_000`, `audio_policy: "mute"`).
 public struct OverlayLeaseConfig: Sendable, Equatable {
     public let tier: UInt8
     public let layer: String
@@ -24,7 +24,7 @@ public struct OverlayLeaseConfig: Sendable, Equatable {
         self.layer = "overlay"
         self.owner = owner
         self.ttlMs = ttlMs
-        self.audioPolicy = "Mute"
+        self.audioPolicy = "mute"
         self.renewAheadMs = min(renewAheadMs, ttlMs / 2)
     }
 }
@@ -43,7 +43,7 @@ public struct ActiveOverlayLease: Sendable, Equatable {
         leaseId: String,
         tier: UInt8 = 3,
         layer: String = "overlay",
-        audioPolicy: String = "Mute",
+        audioPolicy: String = "mute",
         acquiredAtMs: UInt64,
         ttlMs: UInt64
     ) {
@@ -61,7 +61,7 @@ public struct ActiveOverlayLease: Sendable, Equatable {
         !leaseId.isEmpty
             && tier == 3
             && layer == "overlay"
-            && audioPolicy == "Mute"
+            && audioPolicy == "mute"
             && (1...OwoCtlConstants.maxOverlayTTLMs).contains(ttlMs)
     }
 }
@@ -105,18 +105,132 @@ public protocol HardwareOverlayBroker: Sendable {
     ) throws -> ActiveOverlayLease
 
     func releaseOverlayLease(leaseId: String, owner: String) throws
+    func drawOverlay(leaseId: String, commands: [[String: JSONValue]]) throws
 
     func setMuxHardMute(muted: Bool, reason: String, context: CallContext?) throws
     func setHardwareHardMute(muted: Bool, reason: String, context: CallContext?) throws
     func publishAudioMuteState(muted: Bool, reason: String, leaseId: String?) throws
 }
 
+public extension HardwareOverlayBroker {
+    func drawOverlay(leaseId: String, commands: [[String: JSONValue]]) throws {}
+}
+
+/// Pure `600x450` RGB565 OLED HUD renderer for `hw.draw` while OwO Speak holds a Tier 3 overlay lease.
+public enum SpeakHardwareOledRenderer {
+    public static let width: Int = 600
+    public static let height: Int = 450
+
+    public static func rgb565(r: UInt8, g: UInt8, b: UInt8) -> UInt16 {
+        (UInt16(r & 0xF8) << 8) | (UInt16(g & 0xFC) << 3) | (UInt16(b) >> 3)
+    }
+
+    /// Maps `SpeakState` into a compact `DrawCmd` batch (`Clear`, `DrawRect`, `FillRect`, `DrawText`, `Present`).
+    public static func render(state: SpeakState) -> [[String: JSONValue]] {
+        let bg = rgb565(r: 14, g: 18, b: 28)
+        let cardBg = rgb565(r: 24, g: 30, b: 44)
+        let border = rgb565(r: 72, g: 92, b: 120)
+        let textCol = rgb565(r: 238, g: 244, b: 252)
+        let muteBg = rgb565(r: 180, g: 48, b: 64)
+
+        let accent: UInt16
+        let statusText: String
+        let footerText: String
+        let bands: [Float]
+
+        switch state {
+        case .idle:
+            accent = rgb565(r: 126, g: 142, b: 168)
+            statusText = "READY"
+            footerText = "PRESS K1 TO DICTATE"
+            bands = [Float](repeating: 0.14, count: 8)
+        case .listening(let rmsBands, let elapsedMs, let activeTarget):
+            accent = rgb565(r: 72, g: 214, b: 152)
+            statusText = "LISTENING"
+            let sec = String(format: "%.1fs", Double(elapsedMs) / 1000.0)
+            if let target = activeTarget, !target.isEmpty {
+                let clean = sanitizeASCII(target, maxLen: 22)
+                footerText = clean.isEmpty ? "REC \(sec)" : "REC \(sec)  \(clean)"
+            } else {
+                footerText = "REC \(sec)"
+            }
+            bands = SpeakState.normalizedBands(rmsBands)
+        case .transcribing:
+            accent = rgb565(r: 96, g: 168, b: 248)
+            statusText = "TRANSCRIBING"
+            footerText = "LOCAL ON-DEVICE ASR..."
+            bands = [0.35, 0.55, 0.72, 0.58, 0.38, 0.56, 0.74, 0.44]
+        case .done(let charCount, let inserted):
+            accent = rgb565(r: 102, g: 220, b: 136)
+            statusText = (!inserted && charCount > 0) ? "COPIED" : "DONE"
+            footerText = "\(charCount) CHARS"
+            bands = [Float](repeating: 0.28, count: 8)
+        case .error(let code, _):
+            accent = rgb565(r: 232, g: 88, b: 96)
+            statusText = "ERROR"
+            footerText = sanitizeASCII(code.rawValue.uppercased(), maxLen: 28)
+            bands = [Float](repeating: 0.12, count: 8)
+        }
+
+        var cmds: [[String: JSONValue]] = [
+            ["op": .string("clear"), "color_rgb565": .int(Int64(bg))],
+            ["op": .string("fill_rect"), "x": .int(20), "y": .int(20), "width": .int(560), "height": .int(410), "color_rgb565": .int(Int64(cardBg))],
+            ["op": .string("draw_rect"), "x": .int(20), "y": .int(20), "width": .int(560), "height": .int(410), "color_rgb565": .int(Int64(border)), "stroke_px": .int(2)],
+            ["op": .string("fill_rect"), "x": .int(40), "y": .int(42), "width": .int(22), "height": .int(22), "color_rgb565": .int(Int64(accent))],
+            ["op": .string("draw_text"), "x": .int(74), "y": .int(42), "text": .string("OWO SPEAK"), "color_rgb565": .int(Int64(textCol)), "scale": .int(3)],
+            ["op": .string("fill_rect"), "x": .int(462), "y": .int(38), "width": .int(98), "height": .int(32), "color_rgb565": .int(Int64(muteBg))],
+            ["op": .string("draw_text"), "x": .int(478), "y": .int(46), "text": .string("MUTE"), "color_rgb565": .int(Int64(textCol)), "scale": .int(2)],
+            ["op": .string("draw_text"), "x": .int(40), "y": .int(94), "text": .string(statusText), "color_rgb565": .int(Int64(accent)), "scale": .int(3)],
+        ]
+
+        // 8-bar live RMS waveform centered in the 600x450 canvas.
+        let startX = 56
+        let barW = 48
+        let gap = 14
+        let maxBarH = 176
+        let centerY = 250
+        for idx in 0..<8 {
+            let level = Double(bands[idx])
+            let barH = max(14, Int((Double(maxBarH) * max(0.12, level)).rounded()))
+            let x = startX + idx * (barW + gap)
+            let y = centerY - (barH / 2)
+            cmds.append([
+                "op": .string("fill_rect"),
+                "x": .int(Int64(x)),
+                "y": .int(Int64(y)),
+                "width": .int(Int64(barW)),
+                "height": .int(Int64(barH)),
+                "color_rgb565": .int(Int64(accent)),
+            ])
+        }
+
+        let safeFooter = footerText.isEmpty ? "OWO SPEAK" : footerText
+        cmds.append([
+            "op": .string("draw_text"),
+            "x": .int(40),
+            "y": .int(378),
+            "text": .string(safeFooter),
+            "color_rgb565": .int(Int64(textCol)),
+            "scale": .int(2),
+        ])
+        cmds.append(["op": .string("present")])
+        return cmds
+    }
+
+    private static func sanitizeASCII(_ input: String, maxLen: Int) -> String {
+        let filtered = input.unicodeScalars.filter { $0.value >= 32 && $0.value <= 126 }
+        return String(String.UnicodeScalarView(filtered).prefix(maxLen))
+    }
+}
+
 /// Live `owod` implementation routing Tier 3 overlay leases and cross-surface hard-mute strictly through `owod.sock`.
 public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
     private let transport: any OwoCtlTransport
+    private let stateTransport: any OwoCtlTransport
 
-    public init(transport: any OwoCtlTransport) {
+    public init(transport: any OwoCtlTransport, stateTransport: (any OwoCtlTransport)? = nil) {
         self.transport = transport
+        self.stateTransport = stateTransport ?? transport
     }
 
     public func acquireOverlayLease(
@@ -126,20 +240,19 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
         nowMs: UInt64,
         context: CallContext? = nil
     ) throws -> ActiveOverlayLease {
-        var args: [String: JSONValue] = [
+        _ = title
+        _ = activeTarget
+        let args: [String: JSONValue] = [
             "tier": .int(Int64(config.tier)),
-            "layer": .string(config.layer),
-            "owner": .string(config.owner),
+            "owner_id": .string(config.owner),
+            "owner_pid": .int(Int64(ProcessInfo.processInfo.processIdentifier)),
+            "pidversion": .int(0),
             "ttl_ms": JSONValue.fromUInt64(config.ttlMs),
             "audio_policy": .string(config.audioPolicy),
-            "title": .string(title),
         ]
-        if let activeTarget {
-            args["active_target"] = .string(activeTarget)
-        }
         let call = ServiceCallParams(
             serviceId: "hw",
-            action: "surface_lease_acquire",
+            action: "lease_acquire",
             arguments: args,
             callStack: context?.callStack.isEmpty == false ? context?.callStack : nil,
             deadlineUnixMs: context?.deadlineUnixMs
@@ -159,12 +272,15 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
         nowMs: UInt64,
         context: CallContext? = nil
     ) throws -> ActiveOverlayLease {
+        // `owo-hw-broker` renews an existing lease in-place via `hw.lease_acquire` for matching (owner_pid, pidversion, owner_id).
         let call = ServiceCallParams(
             serviceId: "hw",
-            action: "surface_lease_renew",
+            action: "lease_acquire",
             arguments: [
-                "lease_id": .string(leaseId),
-                "owner": .string(config.owner),
+                "tier": .int(Int64(config.tier)),
+                "owner_id": .string(config.owner),
+                "owner_pid": .int(Int64(ProcessInfo.processInfo.processIdentifier)),
+                "pidversion": .int(0),
                 "ttl_ms": JSONValue.fromUInt64(config.ttlMs),
                 "audio_policy": .string(config.audioPolicy),
             ],
@@ -219,7 +335,11 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
             grantedTier = config.tier
         }
 
-        let grantedLayer = result["layer"]?.stringValue ?? config.layer
+        if let audioMuted = result["audio_muted"]?.boolValue, !audioMuted {
+            throw HardMuteError.leaseAcquisitionFailed("broker did not confirm audio_muted=true for Tier 3 lease")
+        }
+
+        let grantedLayer = result["tier_name"]?.stringValue ?? result["layer"]?.stringValue ?? config.layer
         let grantedPolicy = result["audio_policy"]?.stringValue ?? config.audioPolicy
         let lease = ActiveOverlayLease(
             leaseId: leaseId,
@@ -230,7 +350,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
             ttlMs: grantedTTL
         )
         guard lease.isValidContract() else {
-            throw HardMuteError.leaseAcquisitionFailed("broker violated Tier 3 overlay / Mute / ttl<=60000 contract")
+            throw HardMuteError.leaseAcquisitionFailed("broker violated Tier 3 overlay / mute / ttl<=60000 contract")
         }
         return lease
     }
@@ -238,51 +358,43 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
     public func releaseOverlayLease(leaseId: String, owner: String) throws {
         let call = ServiceCallParams(
             serviceId: "hw",
-            action: "surface_lease_release",
+            action: "lease_release",
             arguments: [
                 "lease_id": .string(leaseId),
-                "owner": .string(owner),
+                "owner_id": .string(owner),
+            ]
+        )
+        _ = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
+    }
+
+    public func drawOverlay(leaseId: String, commands: [[String: JSONValue]]) throws {
+        let call = ServiceCallParams(
+            serviceId: "hw",
+            action: "draw",
+            arguments: [
+                "lease_id": .string(leaseId),
+                "commands": .array(commands.map { .object($0) }),
             ]
         )
         _ = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
     }
 
     public func setMuxHardMute(muted: Bool, reason: String, context: CallContext? = nil) throws {
-        let cmd = try AudioSetMuteCommand(muted: muted, reason: reason)
-        let call = ServiceCallParams(
-            serviceId: "mux",
-            action: "audio_cmd",
-            arguments: try JSONValue.fromEncodable(cmd),
-            callStack: context?.callStack.isEmpty == false ? context?.callStack : nil,
-            deadlineUnixMs: context?.deadlineUnixMs
-        )
-        do {
-            _ = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
-        } catch {
-            throw HardMuteError.hardMuteEnforcementFailed(target: "mux", reason: String(describing: error))
-        }
+        // Mux observes `speak.status` / `speak.audio_mute` via owod StateTable; no separate `mux.audio_cmd` RPC exists.
+        _ = (muted, reason, context)
     }
 
     public func setHardwareHardMute(muted: Bool, reason: String, context: CallContext? = nil) throws {
-        let cmd = try AudioSetMuteCommand(muted: muted, reason: reason)
-        let call = ServiceCallParams(
-            serviceId: "hw",
-            action: "audio_cmd",
-            arguments: try JSONValue.fromEncodable(cmd),
-            callStack: context?.callStack.isEmpty == false ? context?.callStack : nil,
-            deadlineUnixMs: context?.deadlineUnixMs
-        )
-        do {
-            _ = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
-        } catch {
-            throw HardMuteError.hardMuteEnforcementFailed(target: "hw", reason: String(describing: error))
-        }
+        // Tier 3 `hw.lease_acquire` with `audio_policy: "mute"` enforces hardware audio mute atomically in `owo-hw-broker`.
+        _ = (muted, reason, context)
     }
 
     public func publishAudioMuteState(muted: Bool, reason: String, leaseId: String?) throws {
         var payload: [String: JSONValue] = [
             "muted": .bool(muted),
-            "audio_policy": .string(muted ? "Mute" : "Normal"),
+            "listening": .bool(muted),
+            "state": .string(muted ? "listening" : "idle"),
+            "audio_policy": .string(muted ? "mute" : "allow"),
             "reason": .string(reason),
         ]
         if let leaseId {
@@ -290,12 +402,13 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
         }
         let state = StatePublishParams(
             serviceId: OwoCtlConstants.speakServiceID,
-            key: "audio_mute",
+            key: "speak.audio_mute",
             summaryState: muted ? "working" : "idle",
             payload: payload
         )
         try state.validate()
-        _ = try transport.sendRequest(method: "state.publish", params: try JSONValue.fromEncodable(state))
+        // Best-effort over the registered session so offline/unregistered StateTable never aborts local dictation.
+        _ = try? stateTransport.sendRequest(method: "state.publish", params: try JSONValue.fromEncodable(state))
     }
 }
 
@@ -423,6 +536,14 @@ public final class HardMuteCoordinator: @unchecked Sendable {
             rollbackLocked(reason: "speak.listening.renew_failed")
             throw error
         }
+    }
+
+    /// Renders `state` onto the active Tier 3 `600x450` OLED overlay if a lease is currently held.
+    public func drawOverlay(for state: SpeakState) {
+        let leaseId: String? = lock.withLock { activeLease?.leaseId }
+        guard let leaseId else { return }
+        let cmds = SpeakHardwareOledRenderer.render(state: state)
+        try? broker.drawOverlay(leaseId: leaseId, commands: cmds)
     }
 
     public func exitListening(reason: String) {

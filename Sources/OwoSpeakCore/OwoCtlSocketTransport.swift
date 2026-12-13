@@ -583,6 +583,34 @@ public final class UnixSocketOwoCtlTransport: OwoCtlTransport, @unchecked Sendab
         _ = try sendRequest(method: "state.publish", params: obj)
     }
 
+    public var hasPendingInbound: Bool {
+        stateLock.withLock { !pendingInbound.isEmpty }
+    }
+
+    /// Waits up to `timeoutMs` for an inbound frame without holding `ioLock` so outbound RPCs can multiplex safely.
+    public func pollReadable(timeoutMs: Int32) throws -> Bool {
+        if hasPendingInbound {
+            return true
+        }
+        let curFD = stateLock.withLock { fd }
+        guard curFD >= 0 else {
+            throw OwoCtlError.ioError(context: "poll on closed socket", code: EBADF)
+        }
+        var pfd = Darwin.pollfd(fd: curFD, events: Int16(POLLIN), revents: 0)
+        let rc = Darwin.poll(&pfd, 1, timeoutMs)
+        if rc < 0 {
+            if errno == EINTR { return false }
+            throw OwoCtlError.ioError(context: "poll", code: errno)
+        }
+        if rc == 0 {
+            return false
+        }
+        if (pfd.revents & Int16(POLLNVAL)) != 0 {
+            throw OwoCtlError.ioError(context: "poll closed fd", code: EBADF)
+        }
+        return (pfd.revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0
+    }
+
     public func readEnvelope() throws -> WireEnvelope {
         if let queued = stateLock.withLock({ pendingInbound.isEmpty ? nil : pendingInbound.removeFirst() }) {
             return queued

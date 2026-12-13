@@ -225,13 +225,19 @@ public enum AudioCaptureError: Error, Sendable, Equatable, CustomStringConvertib
 
 /// Live macOS `AVAudioEngine` microphone capture source (only started in live non-headless capture).
 public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Sendable {
+    private static let deliveryQueueKey = DispatchSpecificKey<UInt8>()
     private let lock = NSLock()
-    private let deliveryQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.audio-delivery")
+    private let deliveryQueue: DispatchQueue
     private var engine: AVAudioEngine?
     private var capturedSamples: [Float] = []
     private var _lastCapturedSampleRateHz: Int = 16_000
+    private var sessionID: UInt64 = 0
 
-    public init() {}
+    public init() {
+        let queue = DispatchQueue(label: "dev.owo-workshop.owo-speak.audio-delivery")
+        queue.setSpecific(key: Self.deliveryQueueKey, value: 1)
+        self.deliveryQueue = queue
+    }
 
     deinit {
         _ = stopCapture()
@@ -242,14 +248,19 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
     }
 
     public func startCapture(onFrame: @escaping @Sendable (AudioFrame) -> Void) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        if let existing = engine {
-            existing.inputNode.removeTap(onBus: 0)
-            existing.stop()
+        // Detach any prior engine and bump sessionID so queued delivery blocks from the old session are ignored.
+        let (previousEngine, activeSession): (AVAudioEngine?, UInt64) = lock.withLock {
+            let prev = engine
             engine = nil
+            sessionID &+= 1
+            capturedSamples.removeAll(keepingCapacity: true)
+            return (prev, sessionID)
         }
-        capturedSamples.removeAll(keepingCapacity: true)
+        if let previousEngine {
+            previousEngine.inputNode.removeTap(onBus: 0)
+            previousEngine.stop()
+        }
+
         let audioEngine = AVAudioEngine()
         let input = audioEngine.inputNode
         let format = input.outputFormat(forBus: 0)
@@ -257,20 +268,39 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
             throw AudioCaptureError.noInputDevice
         }
         let sampleRate = Int(format.sampleRate.rounded())
-        _lastCapturedSampleRateHz = sampleRate
+        lock.withLock {
+            if sessionID == activeSession {
+                _lastCapturedSampleRateHz = sampleRate
+            }
+        }
 
         input.installTap(onBus: 0, bufferSize: 1_024, format: format) { [weak self] buffer, _ in
             guard let self, let channelData = buffer.floatChannelData else { return }
             let count = Int(buffer.frameLength)
             guard count > 0 else { return }
-            let samples = Array(UnsafeBufferPointer(start: channelData[0], count: count))
+            let channelCount = Int(buffer.format.channelCount)
+            let samples: [Float]
+            if buffer.format.isInterleaved && channelCount > 1 {
+                let raw = UnsafeBufferPointer(start: channelData[0], count: count * channelCount)
+                var mono = [Float]()
+                mono.reserveCapacity(count)
+                for idx in 0..<count {
+                    mono.append(raw[idx * channelCount])
+                }
+                samples = mono
+            } else {
+                samples = Array(UnsafeBufferPointer(start: channelData[0], count: count))
+            }
             let bufferRate = buffer.format.sampleRate > 0 ? Int(buffer.format.sampleRate.rounded()) : sampleRate
             // Keep CoreAudio real-time thread lock/I/O-free by handing samples to the serial delivery queue.
             self.deliveryQueue.async {
-                self.lock.withLock {
+                let isCurrentSession: Bool = self.lock.withLock {
+                    guard self.sessionID == activeSession else { return false }
                     self._lastCapturedSampleRateHz = bufferRate
                     self.capturedSamples.append(contentsOf: samples)
+                    return true
                 }
+                guard isCurrentSession else { return }
                 let vad = VoiceActivityDetector.analyze(samples: samples)
                 // Visual gain makes normal conversational mic RMS visibly animate the pill without altering PCM sent to ASR.
                 let visualBands = vad.rmsBands.map { min(1.0, $0 * 5.0) }
@@ -288,26 +318,44 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
             input.removeTap(onBus: 0)
             throw error
         }
-        self.engine = audioEngine
+        let installed: Bool = lock.withLock {
+            guard sessionID == activeSession else { return false }
+            self.engine = audioEngine
+            return true
+        }
+        if !installed {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            audioEngine.stop()
+        }
     }
 
     public func stopCapture() -> [Float] {
-        lock.lock()
-        let existing = engine
-        engine = nil
-        lock.unlock()
+        let (existing, stoppedSession): (AVAudioEngine?, UInt64) = lock.withLock {
+            let cur = engine
+            engine = nil
+            let sid = sessionID
+            return (cur, sid)
+        }
 
         if let existing {
             existing.inputNode.removeTap(onBus: 0)
             existing.stop()
         }
-        return deliveryQueue.sync {
-            lock.withLock {
-                let result = capturedSamples
-                capturedSamples.removeAll(keepingCapacity: false)
+
+        let drainSamples: () -> [Float] = {
+            self.lock.withLock {
+                // Only harvest samples if a newer startCapture has not already started a fresh session.
+                guard self.sessionID == stoppedSession else { return [] }
+                self.sessionID &+= 1
+                let result = self.capturedSamples
+                self.capturedSamples.removeAll(keepingCapacity: false)
                 return result
             }
         }
+        if DispatchQueue.getSpecific(key: Self.deliveryQueueKey) != nil {
+            return drainSamples()
+        }
+        return deliveryQueue.sync(execute: drainSamples)
     }
 }
 
@@ -506,14 +554,18 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
             throw AppleASRError.notAuthorized(Self.authorizationStatusName(auth))
         }
         let recognizer = try resolveOnDeviceRecognizer(language: language)
+        // Use a dedicated background OperationQueue so Speech callbacks never deadlock OperationQueue.main.
+        let callbackQueue = OperationQueue()
+        callbackQueue.name = "dev.owo-workshop.owo-speak.speech-asr"
+        callbackQueue.maxConcurrentOperationCount = 1
+        recognizer.queue = callbackQueue
+
         let buffer = try Self.makePCMBuffer(samples: samples, sampleRateHz: sampleRateHz)
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
-        request.append(buffer)
-        request.endAudio()
 
         let sem = DispatchSemaphore(value: 0)
         let stateBox = AppleRecognitionStateBox()
@@ -563,18 +615,25 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
             }
         }
 
-        if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
-            task.cancel()
+        // Attach the task before feeding audio and EOF so early final/error callbacks cannot race.
+        request.append(buffer)
+        request.endAudio()
+
+        let waitResult = withExtendedLifetime((recognizer, request, task, callbackQueue)) {
+            sem.wait(timeout: .now() + timeoutSeconds)
+        }
+        if waitResult == .timedOut {
             let latest = stateBox.latestSnapshot()
-            if !latest.text.isEmpty {
-                return TranscriptionResult(
+            let timeoutOutcome: Result<TranscriptionResult, AppleASRError> = latest.text.isEmpty
+                ? .failure(.timeout(timeoutSeconds))
+                : .success(TranscriptionResult(
                     text: latest.text,
                     language: resolvedLocaleID,
                     computeUnits: units,
                     confidence: latest.confidence
-                )
-            }
-            throw AppleASRError.timeout(timeoutSeconds)
+                ))
+            _ = stateBox.finish(timeoutOutcome)
+            task.cancel()
         }
 
         guard let outcome = stateBox.result else {

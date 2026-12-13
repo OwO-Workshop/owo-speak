@@ -30,12 +30,13 @@ final class HardMuteAndVaultTests: XCTestCase {
         let lease = try controller.startDictation(activeTarget: "OwO Mux")
         XCTAssertEqual(lease.tier, 3)
         XCTAssertEqual(lease.layer, "overlay")
-        XCTAssertEqual(lease.audioPolicy, "Mute")
+        XCTAssertEqual(lease.audioPolicy, "mute")
         XCTAssertLessThanOrEqual(lease.ttlMs, 60_000)
         XCTAssertTrue(coordinator.snapshot.isMuted)
         XCTAssertTrue(broker.state.muxMuted)
         XCTAssertTrue(broker.state.hwMuted)
         XCTAssertEqual(broker.state.activeLeaseID, lease.leaseId)
+        XCTAssertGreaterThanOrEqual(broker.state.drawCallCount, 1)
         XCTAssertTrue(audio.isCapturing)
 
         clock.advance(byMs: 26_000)
@@ -267,11 +268,38 @@ final class HardMuteAndVaultTests: XCTestCase {
         let read = try controller.handleServiceCall(command: "speak.meeting_read", arguments: ["id": .string(mtgID)])
         XCTAssertEqual(read["active_target"]?.stringValue, "Standup")
 
-        // Cancelling an active meeting clears activeMeeting cleanly.
+        // Cancelling an active meeting clears activeMeeting cleanly, and dictation_stop/toggle fail closed during a meeting.
         _ = try controller.handleServiceCall(command: "speak.meeting_start", arguments: ["title": .string("CancelMe")])
+        XCTAssertThrowsError(try controller.handleServiceCall(command: "speak.dictation_stop", arguments: [:]))
+        XCTAssertThrowsError(try controller.handleServiceCall(command: "speak.dictation_toggle", arguments: [:]))
         _ = try controller.handleServiceCall(command: "speak.dictation_cancel", arguments: [:])
         let status = try controller.handleServiceCall(command: "speak.meeting_status", arguments: [:])
         XCTAssertEqual(status["active"]?.boolValue, false)
+
+        // speak.dictation_toggle starts when idle and stops+transcribes when listening, and is advertised in manifest.
+        let manifest = SpeakController.buildAbilityManifest()
+        XCTAssertTrue(manifest.commands.contains { $0.name == "speak.dictation_toggle" })
+        let toggledStart = try controller.handleServiceCall(command: "speak.dictation_toggle", arguments: ["active_target": .string("hw:k1")])
+        XCTAssertEqual(toggledStart["toggled_to"]?.stringValue, "listening")
+        XCTAssertEqual(toggledStart["audio_policy"]?.stringValue, "mute")
+        audio.feed(frame: AudioFrame(samples: pcm, sampleRateHz: 16_000))
+        clock.advance(byMs: 50)
+        try controller.tick()
+        XCTAssertGreaterThanOrEqual(broker.state.drawCallCount, 2)
+        let toggledStop = try controller.handleServiceCall(command: "speak.dictation_toggle", arguments: ["override_text": .string("k1 live dictation")])
+        XCTAssertEqual(toggledStop["toggled_to"]?.stringValue, "done")
+        XCTAssertEqual(toggledStop["text"]?.stringValue, "k1 live dictation")
+
+        // SpeakHardwareOledRenderer builds compact (< 2 KB) 600x450 RGB565 DrawCmd batches ending in Present.
+        let cmds = SpeakHardwareOledRenderer.render(state: .listening(
+            rmsBands: [0.2, 0.5, 0.9, 0.7, 0.4, 0.6, 0.8, 0.3],
+            elapsedMs: 1_200,
+            activeTarget: "OwO Mux"
+        ))
+        XCTAssertEqual(cmds.first?["op"]?.stringValue, "clear")
+        XCTAssertEqual(cmds.last?["op"]?.stringValue, "present")
+        let encodedCmds = try JSONEncoder().encode(cmds.map { JSONValue.object($0) })
+        XCTAssertLessThan(encodedCmds.count, 2_048)
     }
 
     func testSampleRatePropagationPCMBufferDeliveryHookAndDoneAutoReset() throws {
@@ -379,6 +407,7 @@ final class MockHardwareOverlayBroker: HardwareOverlayBroker, @unchecked Sendabl
         var muxMuted = false
         var hwMuted = false
         var renewCount = 0
+        var drawCallCount = 0
         var lastPublishedMuted: Bool?
     }
 
@@ -439,6 +468,14 @@ final class MockHardwareOverlayBroker: HardwareOverlayBroker, @unchecked Sendabl
         lock.withLock {
             if _state.activeLeaseID == leaseId {
                 _state.activeLeaseID = nil
+            }
+        }
+    }
+
+    func drawOverlay(leaseId: String, commands: [[String: JSONValue]]) throws {
+        lock.withLock {
+            if _state.activeLeaseID == leaseId, !commands.isEmpty {
+                _state.drawCallCount += 1
             }
         }
     }
