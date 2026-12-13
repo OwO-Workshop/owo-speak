@@ -75,12 +75,15 @@ public final class SpeakXPCServiceDelegate: NSObject, NSXPCListenerDelegate, @un
     }
 }
 
-/// Injectable XPC transport seam bridging `SpeakController` to either `owo-core.xpc` (`NSXPCConnection`)
-/// or a deterministic in-process `SpeakXPCWorker` for tests.
+/// Injectable XPC transport seam bridging `SpeakController` to either `owo-core.xpc` (`NSXPCConnection`),
+/// an anonymous `NSXPCListenerEndpoint` (for real Mach IPC tests), or a deterministic in-process `SpeakXPCWorker`.
 public final class SpeakXPCClient: ASREngine, @unchecked Sendable {
-    public enum Mode: Sendable {
+    public static let defaultServiceName = "dev.owo-workshop.owo-core-xpc"
+
+    public enum Mode: @unchecked Sendable {
         case inProcess(SpeakXPCWorker)
         case liveXPC(serviceName: String)
+        case anonymousEndpoint(NSXPCListenerEndpoint)
     }
 
     public enum XPCError: Error, Sendable, Equatable, CustomStringConvertible {
@@ -96,10 +99,20 @@ public final class SpeakXPCClient: ASREngine, @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private let mode: Mode
+    public let mode: Mode
     private let timeoutSeconds: TimeInterval
     private var liveConnection: NSXPCConnection?
     public let computeUnitsName: String
+
+    public var isLiveXPC: Bool {
+        if case .liveXPC = mode { return true }
+        return false
+    }
+
+    public var liveServiceName: String? {
+        if case .liveXPC(let name) = mode { return name }
+        return nil
+    }
 
     public init(
         mode: Mode,
@@ -125,17 +138,21 @@ public final class SpeakXPCClient: ASREngine, @unchecked Sendable {
         switch mode {
         case .inProcess(let worker):
             worker.healthCheck { ok, units in
-                box.set(.success((ok, units)))
-                sem.signal()
+                if box.setOnce(.success((ok, units))) { sem.signal() }
             }
         case .liveXPC(let serviceName):
-            let proxy = try makeLiveProxy(serviceName: serviceName) { err in
-                box.set(.failure(.remoteFailure(err.localizedDescription)))
-                sem.signal()
+            let proxy = try makeLiveProxy(label: serviceName, makeConnection: { NSXPCConnection(serviceName: serviceName) }) { err in
+                if box.setOnce(.failure(.remoteFailure(err.localizedDescription))) { sem.signal() }
             }
             proxy.healthCheck { ok, units in
-                box.set(.success((ok, units)))
-                sem.signal()
+                if box.setOnce(.success((ok, units))) { sem.signal() }
+            }
+        case .anonymousEndpoint(let endpoint):
+            let proxy = try makeLiveProxy(label: "anonymous-xpc", makeConnection: { NSXPCConnection(listenerEndpoint: endpoint) }) { err in
+                if box.setOnce(.failure(.remoteFailure(err.localizedDescription))) { sem.signal() }
+            }
+            proxy.healthCheck { ok, units in
+                if box.setOnce(.success((ok, units))) { sem.signal() }
             }
         }
 
@@ -150,26 +167,31 @@ public final class SpeakXPCClient: ASREngine, @unchecked Sendable {
         let box = LockedBox<Result<TranscriptionResult, XPCError>?>(nil)
 
         let completion: @Sendable (String?, String?, Double, String?) -> Void = { text, units, confidence, errMsg in
+            let outcome: Result<TranscriptionResult, XPCError>
             if let errMsg {
-                box.set(.failure(.remoteFailure(errMsg)))
+                outcome = .failure(.remoteFailure(errMsg))
             } else {
-                box.set(.success(TranscriptionResult(
+                outcome = .success(TranscriptionResult(
                     text: text ?? "",
                     language: language,
                     computeUnits: units ?? self.computeUnitsName,
                     confidence: confidence
-                )))
+                ))
             }
-            sem.signal()
+            if box.setOnce(outcome) { sem.signal() }
         }
 
         switch mode {
         case .inProcess(let worker):
             worker.transcribePCM(pcmData, sampleRateHz: sampleRateHz, language: language, reply: completion)
         case .liveXPC(let serviceName):
-            let proxy = try makeLiveProxy(serviceName: serviceName) { err in
-                box.set(.failure(.remoteFailure(err.localizedDescription)))
-                sem.signal()
+            let proxy = try makeLiveProxy(label: serviceName, makeConnection: { NSXPCConnection(serviceName: serviceName) }) { err in
+                if box.setOnce(.failure(.remoteFailure(err.localizedDescription))) { sem.signal() }
+            }
+            proxy.transcribePCM(pcmData, sampleRateHz: sampleRateHz, language: language, reply: completion)
+        case .anonymousEndpoint(let endpoint):
+            let proxy = try makeLiveProxy(label: "anonymous-xpc", makeConnection: { NSXPCConnection(listenerEndpoint: endpoint) }) { err in
+                if box.setOnce(.failure(.remoteFailure(err.localizedDescription))) { sem.signal() }
             }
             proxy.transcribePCM(pcmData, sampleRateHz: sampleRateHz, language: language, reply: completion)
         }
@@ -178,14 +200,15 @@ public final class SpeakXPCClient: ASREngine, @unchecked Sendable {
     }
 
     private func makeLiveProxy(
-        serviceName: String,
+        label: String,
+        makeConnection: () -> NSXPCConnection,
         onError: @escaping @Sendable (Error) -> Void
     ) throws -> any OwoSpeakXPCServiceProtocol {
         let conn: NSXPCConnection = lock.withLock {
             if let existing = liveConnection {
                 return existing
             }
-            let created = NSXPCConnection(serviceName: serviceName)
+            let created = makeConnection()
             created.remoteObjectInterface = NSXPCInterface(with: OwoSpeakXPCServiceProtocol.self)
             created.invalidationHandler = { [weak self] in
                 self?.lock.withLock { self?.liveConnection = nil }
@@ -195,7 +218,7 @@ public final class SpeakXPCClient: ASREngine, @unchecked Sendable {
             return created
         }
         guard let proxy = conn.remoteObjectProxyWithErrorHandler(onError) as? any OwoSpeakXPCServiceProtocol else {
-            throw XPCError.remoteFailure("failed to create NSXPC proxy for \(serviceName)")
+            throw XPCError.remoteFailure("failed to create NSXPC proxy for \(label)")
         }
         return proxy
     }
@@ -219,12 +242,20 @@ private final class LockedBox<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: T
 
+    private var isSet = false
+
     init(_ value: T) {
         self.value = value
     }
 
-    func set(_ newValue: T) {
-        lock.withLock { value = newValue }
+    @discardableResult
+    func setOnce(_ newValue: T) -> Bool {
+        lock.withLock {
+            guard !isSet else { return false }
+            isSet = true
+            value = newValue
+            return true
+        }
     }
 
     func get() -> T {

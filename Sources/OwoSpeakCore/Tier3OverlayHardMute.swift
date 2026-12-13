@@ -225,10 +225,10 @@ public enum SpeakHardwareOledRenderer {
 
 /// Live `owod` implementation routing Tier 3 overlay leases and cross-surface hard-mute strictly through `owod.sock`.
 public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
-    private let transport: any OwoCtlTransport
-    private let stateTransport: any OwoCtlTransport
+    private let transport: any OwoSpeakRPCTransport
+    private let stateTransport: any OwoSpeakRPCTransport
 
-    public init(transport: any OwoCtlTransport, stateTransport: (any OwoCtlTransport)? = nil) {
+    public init(transport: any OwoSpeakRPCTransport, stateTransport: (any OwoSpeakRPCTransport)? = nil) {
         self.transport = transport
         self.stateTransport = stateTransport ?? transport
     }
@@ -254,7 +254,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
             serviceId: "hw",
             action: "lease_acquire",
             arguments: args,
-            callStack: context?.callStack.isEmpty == false ? context?.callStack : nil,
+            callStack: context?.callStack ?? [],
             deadlineUnixMs: context?.deadlineUnixMs
         )
         let result: [String: JSONValue]
@@ -284,7 +284,7 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
                 "ttl_ms": JSONValue.fromUInt64(config.ttlMs),
                 "audio_policy": .string(config.audioPolicy),
             ],
-            callStack: context?.callStack.isEmpty == false ? context?.callStack : nil,
+            callStack: context?.callStack ?? [],
             deadlineUnixMs: context?.deadlineUnixMs
         )
         let result: [String: JSONValue]
@@ -407,8 +407,8 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
             payload: payload
         )
         try state.validate()
-        // Best-effort over the registered session so offline/unregistered StateTable never aborts local dictation.
-        _ = try? stateTransport.sendRequest(method: "state.publish", params: try JSONValue.fromEncodable(state))
+        // Fail closed when connected so `HardMuteCoordinator.enterListening` rolls back lease + mute on StateTable failure.
+        _ = try stateTransport.sendRequest(method: "state.publish", params: try JSONValue.fromEncodable(state))
     }
 }
 

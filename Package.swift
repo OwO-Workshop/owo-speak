@@ -13,9 +13,18 @@ let package = Package(
         .executable(name: "owo-speak", targets: ["OwoSpeakApp"]),
         .executable(name: "owo-core-xpc", targets: ["OwoSpeakXPCService"]),
     ],
+    dependencies: [
+        .package(
+            url: "https://github.com/OwO-Workshop/owo-macros-v2.git",
+            revision: "04bddc4dfa157002b7f0675f70a5b28defbf5b8a"
+        ),
+    ],
     targets: [
         .target(
             name: "OwoSpeakCore",
+            dependencies: [
+                .product(name: "OwoCtlSwift", package: "owo-macros-v2"),
+            ],
             path: "Sources/OwoSpeakCore"
         ),
         .target(
@@ -30,22 +39,40 @@ let package = Package(
         ),
         .target(
             name: "SpeakSkin",
-            dependencies: ["OwoSpeakCore"],
+            dependencies: [
+                "OwoSpeakCore",
+                "OwoSpeakXPC",
+                .product(name: "OwoCtlSwift", package: "owo-macros-v2"),
+            ],
             path: "Sources/SpeakSkin"
         ),
         .executableTarget(
             name: "OwoSpeakApp",
-            dependencies: ["OwoSpeakCore", "OwoSpeakXPC", "SpeakSkin"],
+            dependencies: [
+                "OwoSpeakCore",
+                "OwoSpeakXPC",
+                "SpeakSkin",
+                .product(name: "OwoCtlSwift", package: "owo-macros-v2"),
+            ],
             path: "Sources/OwoSpeakApp"
         ),
         .testTarget(
             name: "OwoSpeakCoreTests",
-            dependencies: ["OwoSpeakCore", "OwoSpeakXPC"],
+            dependencies: [
+                "OwoSpeakCore",
+                "OwoSpeakXPC",
+                .product(name: "OwoCtlSwift", package: "owo-macros-v2"),
+            ],
             path: "Tests/OwoSpeakCoreTests"
         ),
         .testTarget(
             name: "SpeakSkinTests",
-            dependencies: ["OwoSpeakCore", "SpeakSkin"],
+            dependencies: [
+                "OwoSpeakCore",
+                "OwoSpeakXPC",
+                "SpeakSkin",
+                .product(name: "OwoCtlSwift", package: "owo-macros-v2"),
+            ],
             path: "Tests/SpeakSkinTests"
         ),
     ]

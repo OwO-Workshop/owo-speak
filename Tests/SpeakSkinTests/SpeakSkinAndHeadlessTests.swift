@@ -1,7 +1,9 @@
 import CryptoKit
 import Darwin
 import Foundation
+import OwoCtlSwift
 import OwoSpeakCore
+import OwoSpeakXPC
 import SpeakSkin
 import XCTest
 
@@ -174,8 +176,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         )
 
         // Reject unknown target_id and foreign surface fail-closed.
-        XCTAssertThrowsError(try injector.inject(batch: InjectBatchParams(surface: "mux", events: [.advanceMs(10)])))
-        XCTAssertThrowsError(try injector.inject(batch: InjectBatchParams(events: [
+        XCTAssertThrowsError(try injector.inject(batch: SpeakInjectBatchParams(surface: "mux", events: [.advanceMs(10)])))
+        XCTAssertThrowsError(try injector.inject(batch: SpeakInjectBatchParams(events: [
             .pointerClick(x: 0, y: 0, button: "left", count: 1, targetId: "nonexistent_target"),
         ])))
 
@@ -186,7 +188,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             capturesRoot: tmpDir.appendingPathComponent("caps", isDirectory: true)
         )
 
-        let listenReport = try injector.inject(batch: InjectBatchParams(events: [
+        let listenReport = try injector.inject(batch: SpeakInjectBatchParams(events: [
             .audioFixture(path: wavURL.path),
             .advanceMs(1_500),
         ]))
@@ -202,13 +204,13 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         )
         XCTAssertNotEqual(listeningCap.sha256, idleCap.sha256)
 
-        let cancelReport = try injector.inject(batch: InjectBatchParams(events: [
+        let cancelReport = try injector.inject(batch: SpeakInjectBatchParams(events: [
             .pointerClick(x: 0, y: 0, button: "left", count: 1, targetId: "cancel_button"),
         ]))
         XCTAssertEqual(cancelReport.state, "idle")
         XCTAssertFalse(cancelReport.hardMuted)
 
-        let hwReport = try injector.inject(batch: InjectBatchParams(events: [
+        let hwReport = try injector.inject(batch: SpeakInjectBatchParams(events: [
             .hardwareKey(keyId: "k1", pressed: true),
             .audioFixture(path: wavURL.path),
             .advanceMs(600),
@@ -227,7 +229,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
         let sockPath = tmpDir.appendingPathComponent("owod.sock").path
-        let server = try UnixSocketOwoCtlServer(socketPath: sockPath)
+        let server = try UnixSocketListener.bind(path: sockPath)
         defer { server.close() }
 
         let clock = ManualSpeakClock(initialMs: 1_000)
@@ -259,16 +261,16 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             capturesRoot: tmpDir.appendingPathComponent("caps", isDirectory: true)
         )
 
-        let peerDone = expectation(description: "peer completed service.call sequence over real Unix socket")
+        let peerDone = expectation(description: "peer completed service.call + stream.open shm over real Unix socket")
         let peerCapturedPath = LockedStringBox()
         let peerErr = LockedStringBox()
 
         DispatchQueue.global().async {
             do {
-                let (fd, _) = try server.acceptVerified()
-                defer { _ = Darwin.close(fd) }
+                let conn = try server.acceptVerified()
+                defer { conn.close() }
 
-                try UnixSocketFraming.writeEnvelope(fd: fd, envelope: .req(
+                try Self.writeEnvelope(.req(
                     id: 10,
                     method: "service.call",
                     params: [
@@ -276,13 +278,13 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                         "action": .string("skin_set"),
                         "arguments": .object(["skin": .string("pixel-biome")]),
                     ]
-                ))
-                let res1 = try UnixSocketFraming.readEnvelope(fd: fd)
+                ), to: conn)
+                let res1 = try Self.readEnvelope(from: conn)
                 guard case .resOk(let id1, _) = res1, id1 == 10 else {
                     throw OwoCtlError.invalidFrame("skin_set failed")
                 }
 
-                try UnixSocketFraming.writeEnvelope(fd: fd, envelope: .req(
+                try Self.writeEnvelope(.req(
                     id: 12,
                     method: "service.call",
                     params: [
@@ -290,8 +292,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                         "action": .string("capture"),
                         "arguments": .object(["include_layout_rects": .bool(true)]),
                     ]
-                ))
-                let res2 = try UnixSocketFraming.readEnvelope(fd: fd)
+                ), to: conn)
+                let res2 = try Self.readEnvelope(from: conn)
                 guard case .resOk(let id2, let capObj) = res2, id2 == 12,
                       let pngPath = capObj["png_path"]?.stringValue
                 else {
@@ -299,9 +301,38 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 }
                 peerCapturedPath.set(pngPath)
 
-                try UnixSocketFraming.writeEnvelope(fd: fd, envelope: .ping(tsMs: 999))
-                let res3 = try UnixSocketFraming.readEnvelope(fd: fd)
-                guard case .pong(let ts) = res3, ts == 999 else {
+                // Open rms.f32x32.v1 shm slot via stream.open + SCM_RIGHTS!
+                try Self.writeEnvelope(.req(
+                    id: 14,
+                    method: "stream.open",
+                    params: [
+                        "service_id": .string("speak"),
+                        "kind": .string("shm"),
+                        "format": .string("rms.f32x32.v1"),
+                    ]
+                ), to: conn)
+                let resStream = try Self.readEnvelope(from: conn)
+                guard case .resOk(let id3, let streamObj) = resStream,
+                      id3 == 14,
+                      streamObj["kind"]?.stringValue == "shm",
+                      streamObj["format"]?.stringValue == "rms.f32x32.v1",
+                      streamObj["shm_bytes"]?.uint64Value == 4_096,
+                      let sid = streamObj["stream_id"]?.uint64Value
+                else {
+                    throw OwoCtlError.invalidFrame("stream.open failed: \(resStream)")
+                }
+                let (tagID, shmFD) = try StreamFDTransfer.recv(sockFD: conn.fd, expectedKind: .shm)
+                guard UInt64(tagID) == sid else {
+                    throw OwoCtlError.invalidFrame("stream_id mismatch on SCM_RIGHTS tag")
+                }
+                let mappedReader = try RmsShmSlot.mapFromFD(shmFD.fd, writable: false)
+                guard mappedReader.mappedBytes == 4_096 else {
+                    throw OwoCtlError.invalidFrame("unexpected shm size \(mappedReader.mappedBytes)")
+                }
+
+                try Self.writeEnvelope(.ping(tsMs: 999), to: conn)
+                let res4 = try Self.readEnvelope(from: conn)
+                guard case .pong(let ts) = res4, ts == 999 else {
                     throw OwoCtlError.invalidFrame("pong mismatch")
                 }
             } catch {
@@ -310,14 +341,15 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             peerDone.fulfill()
         }
 
-        let transport = try UnixSocketOwoCtlTransport(socketPath: sockPath)
-        defer { transport.close() }
-        try dispatcher.serve(on: transport, maxRequests: 3)
+        let session = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath)
+        defer { session.close() }
+        try dispatcher.serve(on: session, maxRequests: 4)
 
         wait(for: [peerDone], timeout: 5.0)
         XCTAssertNil(peerErr.get())
         let captured = try XCTUnwrap(peerCapturedPath.get())
         XCTAssertTrue(FileManager.default.fileExists(atPath: captured))
+        XCTAssertEqual(controller.attachedRmsStreamCount, 1)
     }
 
     func testCLIOptionsParsesWindowAndFlags() throws {
@@ -532,89 +564,85 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(panelHost.appliedState, .idle)
     }
 
-    func testLiveHotkeyStateMachineHoldToggleShortTapAndCancel() {
+    func testLiveHotkeyStateMachineFnHoldCmdOToggleShortTapAndOptionRejection() {
         var machine = LiveHotkeyStateMachine(minHoldDurationMs: 180)
 
-        // 1. Right Option hold >= 180ms starts on press and stops on release.
+        // 1. Fn hold >= 180ms starts on press and stops on release.
         XCTAssertEqual(
-            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [.option], nowMs: 1_000),
-            .startDictation(trigger: "hotkey:right_option_hold")
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 1_000),
+            .startDictation(trigger: "hotkey:fn_hold")
         )
         XCTAssertEqual(
-            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [], nowMs: 1_250),
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 1_250),
             .stopDictation
         )
 
-        // 2. Short accidental Right Option tap (< 180ms) cancels cleanly instead of transcribing.
+        // 2. Short accidental Fn tap (< 180ms) cancels cleanly instead of transcribing.
         XCTAssertEqual(
-            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [.option], nowMs: 2_000),
-            .startDictation(trigger: "hotkey:right_option_hold")
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 2_000),
+            .startDictation(trigger: "hotkey:fn_hold")
         )
         XCTAssertEqual(
-            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [], nowMs: 2_090),
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 2_090),
             .cancelDictation
         )
 
-        // 3. Overlapping Left Option + Right Option release still exits hold cleanly instead of wedging.
+        // 3. Releasing `.function` on an overlapping modifier event still exits hold cleanly instead of wedging.
         XCTAssertEqual(
-            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [.option], nowMs: 2_500),
-            .startDictation(trigger: "hotkey:right_option_hold")
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 2_500),
+            .startDictation(trigger: "hotkey:fn_hold")
         )
         XCTAssertEqual(
-            machine.handleFlagsChanged(keyCode: 58, modifiers: [], nowMs: 2_800),
+            machine.handleFlagsChanged(keyCode: 56, modifiers: [], nowMs: 2_800),
             .stopDictation
         )
 
-        // 4. Option+Space toggles start/stop and ignores key repeats or extra modifiers.
+        // 4. ⌘O toggles start/stop and ignores key repeats or extra modifiers.
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option, .command], isRepeat: false),
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command, .shift], isRepeat: false),
             .none
         )
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
-            .startDictation(trigger: "hotkey:option_space")
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false),
+            .startDictation(trigger: "hotkey:cmd_o")
         )
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: true),
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: true),
             .none
         )
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false),
             .stopDictation
         )
 
-        // 5. Right Option + Space chord upgrades hold to hands-free toggle so releasing Right Option keeps listening.
+        // 5. Legacy Right Option (keyCode 61) and Option+Space (keyCode 49) MUST return .none!
         XCTAssertEqual(
-            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [.option], nowMs: 4_000),
-            .startDictation(trigger: "hotkey:right_option_hold")
-        )
-        XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
+            machine.handleFlagsChanged(keyCode: 61, modifiers: [.option], nowMs: 4_000),
             .none
         )
         XCTAssertEqual(
-            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.rightOptionKeyCode, modifiers: [], nowMs: 4_100),
+            machine.handleFlagsChanged(keyCode: 61, modifiers: [], nowMs: 4_300),
             .none
         )
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
-            .stopDictation
+            machine.handleKeyDown(keyCode: 49, modifiers: [.option], isRepeat: false),
+            .none
         )
 
-        // 6. External cancel resets active state cleanly; external pill start lets Option+Space stop it.
+        // 6. External cancel resets active state cleanly; external pill start lets ⌘O stop it.
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
-            .startDictation(trigger: "hotkey:option_space")
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false),
+            .startDictation(trigger: "hotkey:cmd_o")
         )
         machine.reset()
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
-            .startDictation(trigger: "hotkey:option_space")
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false),
+            .startDictation(trigger: "hotkey:cmd_o")
         )
         machine.syncExternalState(isListening: false)
         machine.syncExternalState(isListening: true)
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.spaceKeyCode, modifiers: [.option], isRepeat: false),
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false),
             .stopDictation
         )
     }
@@ -682,7 +710,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let vaultRoot = tmpDir.appendingPathComponent("products/speak", isDirectory: true)
         let lkgURL = vaultRoot.appendingPathComponent("lkg-config.json")
 
-        let server = try UnixSocketOwoCtlServer(socketPath: sockPath)
+        let server = try UnixSocketListener.bind(path: sockPath)
         defer { server.close() }
 
         let configState = LockedConfigSnapshot(
@@ -702,88 +730,68 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         // Connection 2 (outbound): hello -> serve config.get hot-reload requests
         DispatchQueue.global().async {
             do {
-                let (inFD, _) = try server.acceptVerified(timeoutMs: 5_000)
-                defer { _ = Darwin.close(inFD) }
+                let inConn = try server.acceptVerified(timeoutMs: 5_000)
+                defer { inConn.close() }
 
                 // 1. inbound hello
-                let env1 = try UnixSocketFraming.readEnvelope(fd: inFD)
+                let env1 = try Self.readEnvelope(from: inConn)
                 guard case .req(let id1, "hello", _) = env1 else {
                     throw OwoCtlError.invalidFrame("expected inbound hello")
                 }
-                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .resOk(id: id1, result: [
-                    "protocol": .string("owo-ctl"),
-                    "negotiated_protocol_version": .string("2.0.0"),
-                    "daemon_version": .string("2.0.0"),
-                    "session_id": .string("ses-in"),
-                    "max_frame_bytes": .int(262_144),
-                    "ping_interval_ms": .int(0),
-                    "idle_timeout_ms": .int(45_000),
-                    "hub_epoch": .int(1),
-                ]))
+                try Self.writeEnvelope(.resOk(id: id1, result: Self.helloResultPayload(sessionId: "ses_0000000000000001")), to: inConn)
 
                 // 2. inbound config.get (startup hydration)
-                let env2 = try UnixSocketFraming.readEnvelope(fd: inFD)
+                let env2 = try Self.readEnvelope(from: inConn)
                 guard case .req(let id2, "config.get", _) = env2 else {
                     throw OwoCtlError.invalidFrame("expected startup config.get")
                 }
-                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .resOk(id: id2, result: configState.wireResult()))
+                try Self.writeEnvelope(.resOk(id: id2, result: configState.wireResult()), to: inConn)
 
                 // 3. inbound event.subscribe (config.changed)
-                let env3 = try UnixSocketFraming.readEnvelope(fd: inFD)
+                let env3 = try Self.readEnvelope(from: inConn)
                 guard case .req(let id3, "event.subscribe", let p3) = env3,
                       case .array(let topics)? = p3["topics"],
                       topics.compactMap(\.stringValue).contains("config.changed")
                 else {
                     throw OwoCtlError.invalidFrame("expected event.subscribe for config.changed")
                 }
-                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .resOk(id: id3, result: [
+                try Self.writeEnvelope(.resOk(id: id3, result: [
                     "subscribed": .array([.string("config.changed")]),
-                ]))
+                ]), to: inConn)
 
                 // 4. inbound register
-                let env4 = try UnixSocketFraming.readEnvelope(fd: inFD)
+                let env4 = try Self.readEnvelope(from: inConn)
                 guard case .req(let id4, "register", _) = env4 else {
                     throw OwoCtlError.invalidFrame("expected register")
                 }
-                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .resOk(id: id4, result: [
+                try Self.writeEnvelope(.resOk(id: id4, result: [
                     "registered": .bool(true),
                     "service_id": .string("speak"),
                     "registry_rev": .int(1),
-                ]))
+                ]), to: inConn)
 
-                // Accept connection 2 (outbound)
-                let (outFD, _) = try server.acceptVerified(timeoutMs: 5_000)
+                // Accept connection 2 (outbound) inside its own worker queue so UnixSocketStream never crosses closures.
                 let outGroup = DispatchGroup()
                 outGroup.enter()
                 DispatchQueue.global().async {
-                    defer {
-                        _ = Darwin.close(outFD)
-                        outGroup.leave()
-                    }
+                    defer { outGroup.leave() }
                     do {
-                        let outHello = try UnixSocketFraming.readEnvelope(fd: outFD)
+                        let outConn = try server.acceptVerified(timeoutMs: 5_000)
+                        defer { outConn.close() }
+                        let outHello = try Self.readEnvelope(from: outConn)
                         guard case .req(let oid, "hello", _) = outHello else {
                             throw OwoCtlError.invalidFrame("expected outbound hello")
                         }
-                        try UnixSocketFraming.writeEnvelope(fd: outFD, envelope: .resOk(id: oid, result: [
-                            "protocol": .string("owo-ctl"),
-                            "negotiated_protocol_version": .string("2.0.0"),
-                            "daemon_version": .string("2.0.0"),
-                            "session_id": .string("ses-out"),
-                            "max_frame_bytes": .int(262_144),
-                            "ping_interval_ms": .int(0),
-                            "idle_timeout_ms": .int(45_000),
-                            "hub_epoch": .int(1),
-                        ]))
+                        try Self.writeEnvelope(.resOk(id: oid, result: Self.helloResultPayload(sessionId: "ses_0000000000000002")), to: outConn)
                         outboundReady.signal()
 
                         // Handle two config.get hot-reload requests from outbound transport.
                         for _ in 0..<2 {
-                            let req = try UnixSocketFraming.readEnvelope(fd: outFD)
+                            let req = try Self.readEnvelope(from: outConn)
                             guard case .req(let rid, "config.get", _) = req else {
                                 throw OwoCtlError.invalidFrame("expected outbound config.get, got \(req)")
                             }
-                            try UnixSocketFraming.writeEnvelope(fd: outFD, envelope: .resOk(id: rid, result: configState.wireResult()))
+                            try Self.writeEnvelope(.resOk(id: rid, result: configState.wireResult()), to: outConn)
                         }
                         _ = stopOutbound.wait(timeout: .now() + 5.0)
                     } catch {
@@ -796,12 +804,12 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
                 func awaitStatus(reqID: UInt64) throws -> [String: JSONValue] {
                     for _ in 0..<16 {
-                        let env = try UnixSocketFraming.readEnvelope(fd: inFD)
+                        let env = try Self.readEnvelope(from: inConn)
                         switch env {
                         case .resOk(let id, let result) where id == reqID:
                             return result
                         case .req(let pubID, "state.publish", _):
-                            try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .resOk(id: pubID, result: ["ok": .bool(true)]))
+                            try Self.writeEnvelope(.resOk(id: pubID, result: ["ok": .bool(true)]), to: inConn)
                         default:
                             throw OwoCtlError.invalidFrame("expected resOk(\(reqID)), got \(env)")
                         }
@@ -811,18 +819,18 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
                 // Mutate config #1: toggle encrypt=false, skin=native-minimal, overlay_ttl_ms=12000; push direct config.changed notify.
                 configState.update(skin: "native-minimal", encrypt: false, computeUnits: "cpuAndGPU", overlayTTLMs: 12_000, nativeMinimalOnly: false)
-                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .notify(
+                try Self.writeEnvelope(.notify(
                     method: "config.changed",
                     seq: 1,
                     tsMs: 1_000,
                     params: ["changed_keys": .array([.string("speak.encrypt"), .string("speak.skin")])]
-                ))
+                ), to: inConn)
                 // FIFO barrier: speak.status must observe hot-reloaded encrypt=false & skin=native-minimal.
-                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .req(
+                try Self.writeEnvelope(.req(
                     id: 10,
                     method: "service.call",
                     params: ["service_id": .string("speak"), "action": .string("status"), "arguments": .object([:])]
-                ))
+                ), to: inConn)
                 let status1 = try awaitStatus(reqID: 10)
                 guard status1["encrypt"]?.boolValue == false, status1["skin"]?.stringValue == "native-minimal" else {
                     throw OwoCtlError.invalidFrame("unexpected status1 after config.changed: \(status1)")
@@ -830,7 +838,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
                 // Mutate config #2: toggle encrypt=true, skin=pixel-biome; push events.event notify with topic=config.changed.
                 configState.update(skin: "pixel-biome", encrypt: true, computeUnits: "cpuAndNeuralEngine", overlayTTLMs: 25_000, nativeMinimalOnly: false)
-                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .notify(
+                try Self.writeEnvelope(.notify(
                     method: "events.event",
                     seq: 2,
                     tsMs: 2_000,
@@ -838,13 +846,13 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                         "topic": .string("config.changed"),
                         "payload": .object(["changed_keys": .array([.string("speak.encrypt"), .string("speak.skin")])]),
                     ]
-                ))
+                ), to: inConn)
                 // FIFO barrier: speak.status must observe hot-reloaded encrypt=true.
-                try UnixSocketFraming.writeEnvelope(fd: inFD, envelope: .req(
+                try Self.writeEnvelope(.req(
                     id: 12,
                     method: "service.call",
                     params: ["service_id": .string("speak"), "action": .string("status"), "arguments": .object([:])]
-                ))
+                ), to: inConn)
                 let status2 = try awaitStatus(reqID: 12)
                 guard status2["encrypt"]?.boolValue == true else {
                     throw OwoCtlError.invalidFrame("unexpected status2 after events.event config.changed: \(status2)")
@@ -869,6 +877,12 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         defer { stack.close() }
 
         XCTAssertFalse(stack.isStandalone)
+        // Verify runtime bootstrap selected live XPC helper (`SpeakXPCClient(mode: .liveXPC(...))`), NOT `.inProcess`!
+        let xpcASR = try XCTUnwrap(stack.controller.asrEngine as? SpeakXPCClient)
+        XCTAssertTrue(xpcASR.isLiveXPC)
+        XCTAssertEqual(xpcASR.liveServiceName, SpeakXPCClient.defaultServiceName)
+        XCTAssertEqual(stack.rmsShmSlot.mappedBytes, 4_096)
+
         // Startup hydration applied speak.encrypt=true, speak.skin=pixel-biome (subject to compile-time guard), overlay_ttl_ms=20000.
         XCTAssertTrue(stack.controller.vault.isEncryptionEnabled)
         let expectedInitialSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
@@ -889,14 +903,12 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         }
 
         _ = inboundReady.wait(timeout: .now() + 5.0)
-        let inbound = try XCTUnwrap(stack.inboundTransport)
-        // Serve 2 sync pings (the 2 interleaved config.changed notifications run before each pong).
+        let inbound = try XCTUnwrap(stack.inboundSession)
         try stack.dispatcher.serve(on: inbound, maxRequests: 2)
 
         wait(for: [serverDone], timeout: 5.0)
         XCTAssertNil(serverErr.get())
 
-        // After notify #1 (encrypt=false, native-minimal) and notify #2 (encrypt=true, pixel-biome):
         XCTAssertEqual(skinChanges.items, [.nativeMinimal, expectedInitialSkin])
         XCTAssertTrue(stack.controller.vault.isEncryptionEnabled)
         XCTAssertEqual(stack.skinRegistry.currentSkin.id, expectedInitialSkin)
@@ -940,12 +952,35 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         defer { standalone.close() }
 
         XCTAssertTrue(standalone.isStandalone)
-        XCTAssertNil(standalone.inboundTransport)
-        XCTAssertNil(standalone.outboundTransport)
+        XCTAssertNil(standalone.inboundSession)
+        XCTAssertNil(standalone.outboundSession)
+        // Verify standalone runtime stack ALSO defaults to `.liveXPC` (with `.inProcess` reserved for explicit test injection).
+        let standaloneXPC = try XCTUnwrap(standalone.controller.asrEngine as? SpeakXPCClient)
+        XCTAssertTrue(standaloneXPC.isLiveXPC)
+        XCTAssertEqual(standaloneXPC.liveServiceName, SpeakXPCClient.defaultServiceName)
         XCTAssertTrue(standalone.controller.vault.isEncryptionEnabled)
         let expectedSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
         XCTAssertEqual(standalone.skinRegistry.currentSkin.id, expectedSkin)
         XCTAssertEqual(standalone.controller.hardMute.currentLeaseConfig.ttlMs, 18_000)
+
+        // Explicit test injection via `asrEngineFactory` permits `.inProcess` for deterministic unit tests.
+        let injectedStack = try SpeakDaemonBootstrap.build(
+            options: SpeakCLIOptions(),
+            socketPath: missingSockPath,
+            vaultRoot: vaultRoot,
+            lkgConfigURL: lkgURL,
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path],
+            asrEngineFactory: { cfg in
+                SpeakXPCClient(
+                    mode: .inProcess(SpeakXPCWorker(engine: FixtureASREngine(computeUnitsName: cfg.computeUnits))),
+                    computeUnitsName: cfg.computeUnits
+                )
+            }
+        )
+        defer { injectedStack.close() }
+        let injectedXPC = try XCTUnwrap(injectedStack.controller.asrEngine as? SpeakXPCClient)
+        XCTAssertFalse(injectedXPC.isLiveXPC)
 
         // Standalone broker permits local dictation lifecycle cleanly without owod.
         let lease = try standalone.controller.startDictation(activeTarget: "standalone:test")
@@ -973,7 +1008,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         try FileManager.default.removeItem(atPath: symlinkSock)
 
         // 3. Fail-closed tamper guard: mode 0666 owod.sock MUST throw OwoCtlError.insecurePermissions (NOT fallback).
-        let badServer = try UnixSocketOwoCtlServer(socketPath: symlinkSock)
+        let badServer = try UnixSocketListener.bind(path: symlinkSock)
         defer { badServer.close() }
         XCTAssertEqual(Darwin.chmod(symlinkSock, 0o666), 0)
         XCTAssertThrowsError(try SpeakDaemonBootstrap.build(
@@ -988,6 +1023,38 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 return XCTFail("expected insecurePermissions for 0666 owod.sock, got \(err)")
             }
         }
+    }
+
+    private static func helloResultPayload(sessionId: String) -> [String: JSONValue] {
+        [
+            "protocol": .string("owo-ctl"),
+            "negotiated_protocol_version": .string("2.0.0"),
+            "server_protocol_version": .string("2.0.0"),
+            "server_min_protocol_version": .string("2.0.0"),
+            "daemon_version": .string("2.0.0"),
+            "session_id": .string(sessionId),
+            "max_frame_bytes": .int(262_144),
+            "ping_interval_ms": .int(0),
+            "idle_timeout_ms": .int(45_000),
+            "capabilities": .array([.string("commands"), .string("state")]),
+            "snapshot": .object(["theme_preset": .string("owo_brass"), "config_rev": .int(1)]),
+            "features": .array([.string(FEATURE_INBAND_STREAMS), .string(FEATURE_RPC_CANCEL)]),
+            "hub_epoch": .int(1),
+        ]
+    }
+
+    private static func readEnvelope(from stream: UnixSocketStream) throws -> WireEnvelope {
+        let hdr = try stream.readExact(count: FRAME_HEADER_LEN)
+        let word = (UInt32(hdr[0]) << 24) | (UInt32(hdr[1]) << 16) | (UInt32(hdr[2]) << 8) | UInt32(hdr[3])
+        guard case .json(let len) = try WireCodec.parseWireHeader(word) else {
+            throw OwoCtlError.invalidFrame("expected JSON control frame")
+        }
+        let body = try stream.readExact(count: len)
+        return try WireCodec.decodePayload(body)
+    }
+
+    private static func writeEnvelope(_ env: WireEnvelope, to stream: UnixSocketStream) throws {
+        try stream.writeAll(try WireCodec.encodeEnvelope(env))
     }
 }
 

@@ -177,11 +177,11 @@ public enum SpeakOffscreenRenderer {
     /// Confines capture writes strictly inside `capturesRoot` (`~/.owo/global/captures/`),
     /// enforcing `.png` extension and refusing `..` traversal or any symlink component.
     public static func resolveSafeOutputURL(requestedPath: String?, capturesRoot: URL?) throws -> URL {
-        let defaultRoot = (capturesRoot ?? SocketPathResolver.resolveOWOHome()
+        let defaultRoot = (capturesRoot ?? SpeakPathPolicy.resolveOWOHome()
             .appendingPathComponent("global", isDirectory: true)
             .appendingPathComponent("captures", isDirectory: true))
             .standardizedFileURL
-        try SocketPathResolver.ensureSecureDirectory(defaultRoot.path)
+        try SpeakPathPolicy.ensureSecureDirectory(defaultRoot.path)
 
         let canonicalRoot = defaultRoot.resolvingSymlinksInPath().path
         let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : (canonicalRoot + "/")
@@ -201,7 +201,7 @@ public enum SpeakOffscreenRenderer {
             candidate = defaultRoot.appendingPathComponent("speak-\(UUID().uuidString.lowercased()).png", isDirectory: false)
         }
 
-        try SocketPathResolver.refuseSymlinksOnAncestors(candidate.path)
+        try SpeakPathPolicy.refuseSymlinksOnAncestors(candidate.path)
 
         // Ensure candidate stays strictly inside `capturesRoot` (prevents arbitrary file overwrite & chmod).
         let candidateParentCanonical = candidate.deletingLastPathComponent().resolvingSymlinksInPath().path

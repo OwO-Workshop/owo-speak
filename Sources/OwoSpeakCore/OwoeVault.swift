@@ -304,10 +304,10 @@ public final class SpeakVault: @unchecked Sendable {
         encrypt: Bool = false,
         keyStore: any KeyStore = DataProtectionKeychainKeyStore()
     ) throws {
-        let resolvedRoot = rootDirectory ?? SocketPathResolver.resolveOWOHome()
+        let resolvedRoot = rootDirectory ?? SpeakPathPolicy.resolveOWOHome()
             .appendingPathComponent("products", isDirectory: true)
             .appendingPathComponent("speak", isDirectory: true)
-        try SocketPathResolver.ensureSecureDirectory(resolvedRoot.path)
+        try SpeakPathPolicy.ensureSecureDirectory(resolvedRoot.path)
         self.rootDirectory = resolvedRoot
         self.encryptEnabled = encrypt
         self.keyStore = keyStore
@@ -439,7 +439,7 @@ public final class SpeakVault: @unchecked Sendable {
     private func subdirectory(for kind: SpeakRecord.Kind) throws -> URL {
         let name = kind == .dictation ? "dictations" : "meetings"
         let dir = rootDirectory.appendingPathComponent(name, isDirectory: true)
-        try SocketPathResolver.ensureSecureDirectory(dir.path)
+        try SpeakPathPolicy.ensureSecureDirectory(dir.path)
         return dir
     }
 
@@ -464,9 +464,9 @@ public final class SpeakVault: @unchecked Sendable {
     public static func atomicWrite0600(data: Data, to destination: URL, ensureSecureParent: Bool = true) throws {
         let parent = destination.deletingLastPathComponent()
         if ensureSecureParent {
-            try SocketPathResolver.ensureSecureDirectory(parent.path)
+            try SpeakPathPolicy.ensureSecureDirectory(parent.path)
         } else {
-            try SocketPathResolver.refuseSymlinksOnAncestors(destination.path)
+            try SpeakPathPolicy.refuseSymlinksOnAncestors(destination.path)
         }
 
         var existing = Darwin.stat()
@@ -486,7 +486,7 @@ public final class SpeakVault: @unchecked Sendable {
             guard Darwin.fchmod(fd, 0o600) == 0 else {
                 throw OwoeVaultError.ioError(context: "fchmod 0600 \(tmpURL.path)", code: errno)
             }
-            try UnixSocketFraming.writeAll(fd: fd, data: data)
+            try SpeakPathPolicy.writeAllFD(fd, data: data)
             guard Darwin.fsync(fd) == 0 else {
                 throw OwoeVaultError.ioError(context: "fsync \(tmpURL.path)", code: errno)
             }
@@ -513,7 +513,7 @@ public final class SpeakVault: @unchecked Sendable {
         requirePrivateOwnerOnly: Bool = false
     ) throws -> Data {
         do {
-            try SocketPathResolver.refuseSymlinksOnAncestors(url.path)
+            try SpeakPathPolicy.refuseSymlinksOnAncestors(url.path)
         } catch OwoCtlError.symlinkRefused(let p) {
             throw OwoeVaultError.symlinkRefused(p)
         }
@@ -540,6 +540,8 @@ public final class SpeakVault: @unchecked Sendable {
                 throw OwoCtlError.insecurePermissions(
                     path: url.path,
                     mode: mode,
+                    uid: st.st_uid,
+                    expectedUid: expectedUID,
                     reason: "file is not owned by current effective user"
                 )
             }
@@ -547,6 +549,8 @@ public final class SpeakVault: @unchecked Sendable {
                 throw OwoCtlError.insecurePermissions(
                     path: url.path,
                     mode: mode,
+                    uid: st.st_uid,
+                    expectedUid: expectedUID,
                     reason: "file exposes special, group, or world permission bits (must be 0600)"
                 )
             }

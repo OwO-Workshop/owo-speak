@@ -159,16 +159,16 @@ public enum LiveHotkeyAction: Sendable, Equatable {
     case cancelDictation
 }
 
-/// Pure, testable push-to-talk (Right Option hold) and hands-free toggle (`Option+Space`) state machine.
+/// Pure, testable push-to-talk (`Fn` hold) and hands-free toggle (`⌘O`) state machine matching `v2-master.md`.
 public struct LiveHotkeyStateMachine: Sendable, Equatable {
-    public static let rightOptionKeyCode: UInt16 = 61
-    public static let spaceKeyCode: UInt16 = 49
+    public static let fnKeyCode: UInt16 = 63
+    public static let oKeyCode: UInt16 = 31
     public static let defaultMinHoldDurationMs: UInt64 = 180
-    private static let relevantModifiers: NSEvent.ModifierFlags = [.option, .command, .control, .shift]
+    private static let relevantModifiers: NSEvent.ModifierFlags = [.function, .option, .command, .control, .shift]
 
     private enum Mode: Sendable, Equatable {
         case idle
-        case holdRightOption(pressedAtMs: UInt64)
+        case holdFn(pressedAtMs: UInt64)
         case handsFreeToggle
     }
 
@@ -199,16 +199,16 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
         nowMs: UInt64
     ) -> LiveHotkeyAction {
         let masked = modifiers.intersection(Self.relevantModifiers)
-        // Check option release before keyCode so overlapping Left+Right Option release never wedges hold mode.
-        if !masked.contains(.option), case .holdRightOption(let pressedAtMs) = mode {
+        // Check `.function` release before keyCode so overlapping modifier events never wedge hold mode.
+        if !masked.contains(.function), case .holdFn(let pressedAtMs) = mode {
             mode = .idle
             let heldMs = nowMs >= pressedAtMs ? (nowMs - pressedAtMs) : 0
             return heldMs < minHoldDurationMs ? .cancelDictation : .stopDictation
         }
-        guard keyCode == Self.rightOptionKeyCode else { return .none }
-        if masked == .option, mode == .idle {
-            mode = .holdRightOption(pressedAtMs: nowMs)
-            return .startDictation(trigger: "hotkey:right_option_hold")
+        guard keyCode == Self.fnKeyCode else { return .none }
+        if masked == .function, mode == .idle {
+            mode = .holdFn(pressedAtMs: nowMs)
+            return .startDictation(trigger: "hotkey:fn_hold")
         }
         return .none
     }
@@ -219,13 +219,13 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
         isRepeat: Bool
     ) -> LiveHotkeyAction {
         let masked = modifiers.intersection(Self.relevantModifiers)
-        guard !isRepeat, keyCode == Self.spaceKeyCode, masked == .option else { return .none }
+        guard !isRepeat, keyCode == Self.oKeyCode, masked == .command else { return .none }
         switch mode {
         case .idle:
             mode = .handsFreeToggle
-            return .startDictation(trigger: "hotkey:option_space")
-        case .holdRightOption:
-            // Promote to hands-free toggle so releasing Right Option does not stop the chord-started session.
+            return .startDictation(trigger: "hotkey:cmd_o")
+        case .holdFn:
+            // Promote to hands-free toggle if ⌘O fires during hold so releasing Fn does not cut off dictation.
             mode = .handsFreeToggle
             return .none
         case .handsFreeToggle:
