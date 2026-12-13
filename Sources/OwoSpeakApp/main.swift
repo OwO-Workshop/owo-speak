@@ -293,6 +293,93 @@ private func deliverTranscriptToClipboardAndApp(_ text: String) -> Bool {
     return canAutoPaste
 }
 
+@MainActor
+private final class LiveHotkeyCoordinator {
+    private var machine = LiveHotkeyStateMachine()
+    private var pendingStarts = 0
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+
+    func syncState(_ state: SpeakState) {
+        switch state {
+        case .listening:
+            machine.syncExternalState(isListening: true)
+        case .idle, .transcribing, .done, .error:
+            if pendingStarts == 0 {
+                machine.syncExternalState(isListening: false)
+            }
+        }
+    }
+
+    func beginStart() {
+        pendingStarts += 1
+    }
+
+    func finishStart(isListening: Bool) {
+        pendingStarts = max(0, pendingStarts - 1)
+        if !isListening && pendingStarts == 0 {
+            machine.syncExternalState(isListening: false)
+        }
+    }
+
+    func installMonitors(
+        clock: any SpeakClock,
+        onAction: @escaping @MainActor (LiveHotkeyAction) -> Void
+    ) {
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
+            let type = event.type
+            let keyCode = event.keyCode
+            let flags = event.modifierFlags
+            let isRepeat = (type == .keyDown) ? event.isARepeat : false
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                onAction(self.handleEvent(type: type, keyCode: keyCode, modifiers: flags, isRepeat: isRepeat, nowMs: clock.nowMs()))
+            }
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
+            let type = event.type
+            let keyCode = event.keyCode
+            let flags = event.modifierFlags
+            let isRepeat = (type == .keyDown) ? event.isARepeat : false
+            let consume = MainActor.assumeIsolated { () -> Bool in
+                guard let self else { return false }
+                let action = self.handleEvent(type: type, keyCode: keyCode, modifiers: flags, isRepeat: isRepeat, nowMs: clock.nowMs())
+                onAction(action)
+                return type == .keyDown && action != .none
+            }
+            return consume ? nil : event
+        }
+    }
+
+    func removeMonitors() {
+        if let token = globalMonitor {
+            NSEvent.removeMonitor(token)
+            globalMonitor = nil
+        }
+        if let token = localMonitor {
+            NSEvent.removeMonitor(token)
+            localMonitor = nil
+        }
+    }
+
+    private func handleEvent(
+        type: NSEvent.EventType,
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        isRepeat: Bool,
+        nowMs: UInt64
+    ) -> LiveHotkeyAction {
+        switch type {
+        case .flagsChanged:
+            return machine.handleFlagsChanged(keyCode: keyCode, modifiers: modifiers, nowMs: nowMs)
+        case .keyDown:
+            return machine.handleKeyDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
+        default:
+            return .none
+        }
+    }
+}
+
 private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     let stack = try buildDaemonStack(opts)
     let controller = stack.controller
@@ -328,28 +415,24 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         )
 
         let doneAutoReset = DoneAutoResetScheduler()
-        var hotkeyMachine = LiveHotkeyStateMachine()
-        var pendingHotkeyStarts = 0
-        let hotkeyClock = controller.clock
+        let hotkeyCoordinator = LiveHotkeyCoordinator()
 
         let executeHotkeyAction: @MainActor (LiveHotkeyAction) -> Void = { action in
             switch action {
             case .none:
                 break
             case .startDictation(let trigger):
-                pendingHotkeyStarts += 1
+                hotkeyCoordinator.beginStart()
                 actionQueue.async {
                     do {
                         _ = try controller.startDictation(activeTarget: trigger)
                     } catch {
                         logStderr("Error: owo-speak hotkey start failed: \(error)")
                     }
+                    let isListening = controller.currentState.isListening
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            pendingHotkeyStarts = max(0, pendingHotkeyStarts - 1)
-                            if !controller.currentState.isListening && pendingHotkeyStarts == 0 {
-                                hotkeyMachine.syncExternalState(isListening: false)
-                            }
+                            hotkeyCoordinator.finishStart(isListening: isListening)
                         }
                     }
                 }
@@ -381,14 +464,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                     guard let controller, let panelHost else { return }
                     let latest = controller.currentState
                     panelHost.apply(state: latest)
-                    switch latest {
-                    case .listening:
-                        hotkeyMachine.syncExternalState(isListening: true)
-                    case .idle, .transcribing, .done, .error:
-                        if pendingHotkeyStarts == 0 {
-                            hotkeyMachine.syncExternalState(isListening: false)
-                        }
-                    }
+                    hotkeyCoordinator.syncState(latest)
                     if opts.useLiveAudio {
                         doneAutoReset.handleStateChange(latest) { [weak controller] in
                             guard let controller else { return }
@@ -408,49 +484,8 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             }
         }
 
-        var globalHotkeyMonitor: Any?
-        var localHotkeyMonitor: Any?
         if opts.useLiveAudio {
-            let dispatchEvent: @MainActor (NSEvent.EventType, UInt16, NSEvent.ModifierFlags, Bool) -> LiveHotkeyAction = { type, keyCode, modifiers, isRepeat in
-                switch type {
-                case .flagsChanged:
-                    return hotkeyMachine.handleFlagsChanged(
-                        keyCode: keyCode,
-                        modifiers: modifiers,
-                        nowMs: hotkeyClock.nowMs()
-                    )
-                case .keyDown:
-                    return hotkeyMachine.handleKeyDown(
-                        keyCode: keyCode,
-                        modifiers: modifiers,
-                        isRepeat: isRepeat
-                    )
-                default:
-                    return .none
-                }
-            }
-
-            globalHotkeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
-                let type = event.type
-                let keyCode = event.keyCode
-                let flags = event.modifierFlags
-                let isRepeat = (type == .keyDown) ? event.isARepeat : false
-                MainActor.assumeIsolated {
-                    executeHotkeyAction(dispatchEvent(type, keyCode, flags, isRepeat))
-                }
-            }
-            localHotkeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { event in
-                let type = event.type
-                let keyCode = event.keyCode
-                let flags = event.modifierFlags
-                let isRepeat = (type == .keyDown) ? event.isARepeat : false
-                let consume = MainActor.assumeIsolated { () -> Bool in
-                    let action = dispatchEvent(type, keyCode, flags, isRepeat)
-                    executeHotkeyAction(action)
-                    return type == .keyDown && action != .none
-                }
-                return consume ? nil : event
-            }
+            hotkeyCoordinator.installMonitors(clock: controller.clock, onAction: executeHotkeyAction)
             logStderr("owo-speak live-audio: hotkeys armed (hold Right Option, press Option+Space, or click pill)")
         }
 
@@ -465,14 +500,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             controller.onStateChange = nil
             controller.onDictationDelivered = nil
             dispatcher.onSkinChange = nil
-            if let token = globalHotkeyMonitor {
-                NSEvent.removeMonitor(token)
-                globalHotkeyMonitor = nil
-            }
-            if let token = localHotkeyMonitor {
-                NSEvent.removeMonitor(token)
-                localHotkeyMonitor = nil
-            }
+            hotkeyCoordinator.removeMonitors()
             sigintSource.cancel()
             sigtermSource.cancel()
             panelHost.hide()
