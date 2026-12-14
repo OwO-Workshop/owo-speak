@@ -1224,6 +1224,19 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                     let outHello = try Self.readEnvelope(from: outConn)
                     guard case .req(let oid, "hello", _) = outHello else { throw OwoCtlError.invalidFrame("expected outbound hello") }
                     try Self.writeEnvelope(.resOk(id: oid, result: Self.helloResultPayload(sessionId: "ses_00000000000000ff")), to: outConn)
+                    let ui = try listener.acceptVerified(timeoutMs: 5_000)
+                    defer { ui.close() }
+                    guard case .req(let helloID, "hello", let hello) = try Self.readEnvelope(from: ui),
+                          hello["role"] == .string("client") else {
+                        throw OwoCtlError.invalidFrame("expected independent UI client")
+                    }
+                    try Self.writeEnvelope(.resOk(id: helloID, result: Self.helloResultPayload(sessionId: "ses_00000000000000fe")), to: ui)
+                    guard case .req(let callID, "service.call", let params) = try Self.readEnvelope(from: ui),
+                          params["service_id"] == .string("speak"), params["action"] == .string("dictation_list") else {
+                        throw OwoCtlError.invalidFrame("expected Speak list action")
+                    }
+                    try Self.writeEnvelope(.resOk(id: callID, result: ["records": .array([]), "revision": .int(rev)]), to: ui)
+
                 } catch {
                     errBox.set(String(describing: error))
                 }
@@ -1237,10 +1250,12 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let server1 = try runMockOwodOneShot(sessionId: "ses_0000000000000001", rev: 1, done: done1, errBox: err1)
         var machine = ReconnectMachine(config: BackoffConfig(initialMs: 10, maxMs: 50, jitterPct: 0), seed: 42)
 
+        let actions = SpeakUIActions(stack: windowStack)
         let conn1 = try windowStack.reconnectToOwod(socketPath: sockPath, machine: &machine)
         XCTAssertEqual(conn1.hello.sessionId, "ses_0000000000000001")
         XCTAssertEqual(conn1.registration.registryRev, 1)
         XCTAssertEqual(machine.state, .connected)
+        XCTAssertEqual(try actions.call("dictation_list")["revision"]?.intValue, 1)
         wait(for: [done1], timeout: 5.0)
         XCTAssertNil(err1.get())
         server1.close()
@@ -1264,6 +1279,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(conn2.registration.registryRev, 2)
         XCTAssertEqual(machine.state, .connected)
         XCTAssertEqual(machine.attempt, 0)
+        XCTAssertEqual(try actions.call("dictation_list")["revision"]?.intValue, 2)
         wait(for: [done2], timeout: 5.0)
         XCTAssertNil(err2.get())
 

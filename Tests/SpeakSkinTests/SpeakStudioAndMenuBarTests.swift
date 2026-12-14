@@ -17,6 +17,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
 
     private func makeTestStack(
         tmpDir: URL,
+        standalone: @escaping @Sendable () -> Bool = { true },
         initialSkin: String = "native-minimal",
         skinGuard: SpeakSkinGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: false, environment: [:])
     ) throws -> (vault: SpeakVault, controller: SpeakController, registry: SpeakSkinRegistry, dispatcher: SpeakServiceDispatcher, lkgURL: URL) {
@@ -44,10 +45,119 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
             injector: injector,
             capturesRoot: capturesDir,
             lkgConfigURL: lkgURL,
-            isStandaloneProvider: { true },
+            isStandaloneProvider: standalone,
             initialConfig: SpeakRuntimeConfig(skin: initialSkin)
         )
         return (vault, controller, registry, dispatcher, lkgURL)
+    }
+
+    @MainActor
+    func testConnectedHistoryPaginatesAndIsolatesCategoryFailures() async throws {
+        let dir = try makeTempDir("speak-paging")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stack = try makeTestStack(tmpDir: dir, standalone: { false })
+        for i in 0..<4 {
+            try stack.vault.writeRecord(SpeakRecord(
+                id: "row-\(i)", kind: .dictation, text: String(repeating: "a", count: 95_000),
+                createdAtMs: 1, durationMs: 2
+            ))
+        }
+        let actions = SpeakUIActions(dispatcher: stack.dispatcher) { request in
+            if request.action == "meeting_list" { throw TestRoute.Failure.rejected }
+            let reply = try stack.dispatcher.dispatchRequest(method: "service.call", params: JSONValue.fromEncodable(request))
+            XCTAssertLessThan(try JSONValue.object(reply).encodeUTF8().count, OwoCtlConstants.maxFrameBytes)
+            return reply
+        }
+        let model = SpeakStudioViewModel(
+            actions: actions, skin: NativeMinimalSkin(), config: .defaultConfig,
+            onUpdateSetting: { _, _ in .defaultConfig }
+        )
+        await model.refreshVault()
+        XCTAssertEqual(model.dictations.map(\.id), ["row-3", "row-2", "row-1", "row-0"])
+        XCTAssertTrue(model.lastErrorMessage?.contains("Meetings") == true)
+    }
+
+    @MainActor
+    func testConnectedUIUsesOwnerAndNeverReplaysRejectedOrTimedOutActions() async throws {
+        let dir = try makeTempDir("speak-routing")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let route = TestRoute()
+        let local = try makeTestStack(tmpDir: dir.appendingPathComponent("ui"), standalone: { route.offline })
+        let owner = try makeTestStack(tmpDir: dir.appendingPathComponent("owner"))
+        let client = SpeakUIActions(dispatcher: local.dispatcher) { request in
+            try route.forward(request, owner: owner.dispatcher)
+        }
+        let record = SpeakRecord(id: "one", kind: .dictation, text: "fixture", createdAtMs: 1, durationMs: 2)
+        try local.vault.writeRecord(record)
+        try owner.vault.writeRecord(record)
+        let vm = SpeakStudioViewModel(
+            actions: client, skin: NativeMinimalSkin(), config: .defaultConfig,
+            onUpdateSetting: { _, _ in .defaultConfig }
+        )
+        await vm.refreshVault()
+        XCTAssertEqual(vm.dictations, [record])
+        XCTAssertEqual(route.calls, ["dictation_list", "meeting_list", "snippet_list"])
+        route.failure = .rejected
+        let rejected = await vm.deleteDictation(id: record.id)
+        XCTAssertFalse(rejected)
+        XCTAssertTrue(try owner.vault.listRecords(kind: .dictation).contains(record))
+        route.failure = .afterCommit
+        let timedOut = await vm.deleteDictation(id: record.id)
+        XCTAssertFalse(timedOut)
+        XCTAssertTrue(try owner.vault.listRecords(kind: .dictation).isEmpty)
+        XCTAssertEqual(try local.vault.listRecords(kind: .dictation), [record])
+        XCTAssertEqual(route.calls.filter { $0 == "dictation_delete" }.count, 2)
+        XCTAssertNotNil(vm.lastErrorMessage)
+
+        route.failure = nil
+        route.offline = true
+        _ = try client.call("dictation_start")
+        XCTAssertTrue(local.controller.currentState.isListening)
+        _ = try client.call("dictation_cancel")
+        XCTAssertFalse(local.controller.currentState.isListening)
+        route.offline = false
+        _ = try client.call("dictation_start")
+        XCTAssertTrue(owner.controller.currentState.isListening)
+        XCTAssertFalse(local.controller.currentState.isListening)
+        _ = try client.call("dictation_cancel")
+        _ = try client.call("meeting_start")
+        XCTAssertNotNil(owner.controller.currentMeeting)
+        _ = try client.call("meeting_stop", ["override_text": .string("fixture")])
+        await vm.refreshVault()
+        let meeting = try XCTUnwrap(vm.meetings.first)
+        let deleted = await vm.deleteMeeting(id: meeting.id)
+        XCTAssertTrue(deleted)
+        XCTAssertTrue(vm.meetings.isEmpty)
+        XCTAssertEqual(route.calls.filter { $0 == "dictation_start" }.count, 1)
+    }
+
+    private final class TestRoute: @unchecked Sendable {
+        enum Failure: Error { case rejected, afterCommit }
+        private let lock = NSLock()
+        private var history: [String] = []
+        private var disconnected = false
+        private var fault: Failure?
+        var offline: Bool {
+            get { lock.withLock { disconnected } }
+            set { lock.withLock { disconnected = newValue } }
+        }
+        var failure: Failure? {
+            get { lock.withLock { fault } }
+            set { lock.withLock { fault = newValue } }
+        }
+        var calls: [String] { lock.withLock { history } }
+
+        func forward(_ request: ServiceCallParams, owner: SpeakServiceDispatcher) throws -> [String: JSONValue] {
+            XCTAssertEqual(request.serviceId, "speak")
+            lock.withLock { history.append(request.action) }
+            if failure == .rejected { throw Failure.rejected }
+            let result = try owner.dispatchRequest(method: "service.call", params: JSONValue.fromEncodable(request))
+            if failure == .afterCommit {
+                offline = true
+                throw Failure.afterCommit
+            }
+            return result
+        }
     }
 
     @MainActor
@@ -102,7 +212,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
     }
 
     @MainActor
-    func testStudioViewModelCopyDeleteAndAddSnippet() throws {
+    func testStudioViewModelCopyDeleteAndAddSnippet() async throws {
         let tmpDir = try makeTempDir("owo-studio-vm")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let stack = try makeTestStack(tmpDir: tmpDir)
@@ -115,7 +225,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         var copiedValues: [String] = []
         var mutations = 0
         let vm = SpeakStudioViewModel(
-            vault: stack.vault,
+            actions: SpeakUIActions(dispatcher: stack.dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
             skin: NativeMinimalSkin(),
             config: stack.dispatcher.latestConfig,
             permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: false) },
@@ -129,6 +239,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
             }
         )
 
+        await vm.refreshVault()
         // Newest-first ordering for dictations and meetings
         XCTAssertEqual(vm.dictations.map(\.id), ["d-new", "d-old"])
         XCTAssertEqual(vm.meetings.map(\.id), ["m-new", "m-old"])
@@ -136,7 +247,8 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         // Dictation Copy & Delete
         XCTAssertTrue(vm.copyDictation(id: "d-new"))
         XCTAssertEqual(copiedValues.last, "Newest dictation")
-        XCTAssertTrue(vm.deleteDictation(id: "d-old"))
+        let removedDictation = await vm.deleteDictation(id: "d-old")
+        XCTAssertTrue(removedDictation)
         XCTAssertEqual(vm.dictations.map(\.id), ["d-new"])
         XCTAssertEqual(mutations, 1)
 
@@ -145,29 +257,33 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertEqual(vm.selectedRecordID, "m-new")
         XCTAssertTrue(vm.copyMeeting(id: "m-new"))
         XCTAssertEqual(copiedValues.last, "Design review transcript")
-        XCTAssertTrue(vm.deleteMeeting(id: "m-new"))
+        let removedMeeting = await vm.deleteMeeting(id: "m-new")
+        XCTAssertTrue(removedMeeting)
         XCTAssertEqual(vm.meetings.map(\.id), ["m-old"])
         XCTAssertNil(vm.selectedRecordID)
         XCTAssertEqual(mutations, 2)
 
         // Snippets Add, Copy & Delete
-        XCTAssertNil(vm.addSnippet(trigger: "   ", expansion: "ignored"))
+        let invalid = await vm.addSnippet(trigger: "   ", expansion: "ignored")
+        XCTAssertNil(invalid)
         XCTAssertNotNil(vm.lastErrorMessage)
 
-        let added = try XCTUnwrap(vm.addSnippet(trigger: "my email", expansion: "hello@example.com"))
+        let addedRecord = await vm.addSnippet(trigger: "my email", expansion: "hello@example.com")
+        let added = try XCTUnwrap(addedRecord)
         XCTAssertEqual(vm.snippets.map(\.id), [added.id])
         XCTAssertEqual(mutations, 3)
 
         XCTAssertTrue(vm.copySnippet(id: added.id))
         XCTAssertEqual(copiedValues.last, "hello@example.com")
 
-        XCTAssertTrue(vm.deleteSnippet(id: added.id))
+        let removedSnippet = await vm.deleteSnippet(id: added.id)
+        XCTAssertTrue(removedSnippet)
         XCTAssertTrue(vm.snippets.isEmpty)
         XCTAssertEqual(mutations, 4)
     }
 
     @MainActor
-    func testStudioDictationMeetingTransitionsAndPinToggle() throws {
+    func testStudioDictationMeetingTransitionsAndPinToggle() async throws {
         let tmpDir = try makeTempDir("owo-studio-pin")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let stack = try makeTestStack(tmpDir: tmpDir)
@@ -175,7 +291,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         var dictationToggles = 0
         var meetingToggles = 0
         let vm = SpeakStudioViewModel(
-            vault: stack.vault,
+            actions: SpeakUIActions(dispatcher: stack.dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
             skin: NativeMinimalSkin(),
             config: stack.dispatcher.latestConfig,
             permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true) },
@@ -218,7 +334,11 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
 
         // Transition to Done refreshes newly persisted vault record
         try stack.vault.writeRecord(SpeakRecord(id: "d-fresh", kind: .dictation, text: "Freshly saved", createdAtMs: 1_700_000_100_000, durationMs: 1_500))
+        let loaded = expectation(description: "done reloads records")
+        vm.onDidChange = { if !vm.dictations.isEmpty { loaded.fulfill() } }
         vm.apply(state: .done(charCount: 13, inserted: true), activeMeeting: nil)
+        await fulfillment(of: [loaded], timeout: 2)
+        vm.onDidChange = nil
         XCTAssertEqual(vm.dictations.map(\.id), ["d-fresh"])
 
         // Idle -> Meeting active: End Meeting shown with MM:SS, Start Dictation blocked
@@ -243,7 +363,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         let stack = try makeTestStack(tmpDir: tmpDir)
 
         let vm = SpeakStudioViewModel(
-            vault: stack.vault,
+            actions: SpeakUIActions(dispatcher: stack.dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
             skin: stack.registry.currentSkin,
             config: stack.dispatcher.latestConfig,
             isNativeMinimalOnlyEnforced: stack.registry.isNativeMinimalOnlyEnforced,
@@ -390,7 +510,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         try stack.vault.writeRecord(SpeakRecord(id: "d-1", kind: .dictation, text: "Hello from studio", createdAtMs: 1_700_000_000_000, durationMs: 900))
 
         let vm = SpeakStudioViewModel(
-            vault: stack.vault,
+            actions: SpeakUIActions(dispatcher: stack.dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
             skin: stack.registry.currentSkin,
             config: stack.dispatcher.latestConfig,
             permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true) },

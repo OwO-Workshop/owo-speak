@@ -455,7 +455,7 @@ final class CameraOverlayCompositorTests: XCTestCase {
         // Studio ViewModel + WindowController Settings tab wraps in NSScrollView & reflects Camera Overlay + Camera permission.
         var cameraActionCalls = 0
         let vm = SpeakStudioViewModel(
-            vault: vault,
+            actions: SpeakUIActions(dispatcher: dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
             skin: NativeMinimalSkin(palette: .nordClean),
             config: dispatcher.latestConfig,
             isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced,

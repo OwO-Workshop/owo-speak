@@ -229,6 +229,14 @@ public final class SpeakController: @unchecked Sendable {
             "additionalProperties": .bool(false),
         ]
 
+        let listSchema: [String: JSONValue] = [
+            "type": .string("object"),
+            "additionalProperties": .bool(false),
+            "properties": .object([
+                "offset": .object(["type": .string("integer"), "minimum": .int(0)]),
+            ]),
+        ]
+
         let commands: [CommandSpec] = [
             CommandSpec(
                 name: "speak.dictation_start",
@@ -276,8 +284,8 @@ public final class SpeakController: @unchecked Sendable {
             ),
             CommandSpec(
                 name: "speak.dictation_list",
-                description: "List persisted local dictation transcripts.",
-                inputSchema: emptyObjectSchema,
+                description: "List persisted local dictation transcripts. Pass next_offset as offset for another page.",
+                inputSchema: listSchema,
                 outputSchema: [:],
                 riskTier: .readOnly,
                 idempotent: true
@@ -344,8 +352,8 @@ public final class SpeakController: @unchecked Sendable {
             ),
             CommandSpec(
                 name: "speak.meeting_list",
-                description: "List persisted meeting transcripts.",
-                inputSchema: emptyObjectSchema,
+                description: "List persisted meeting transcripts. Pass next_offset as offset for another page.",
+                inputSchema: listSchema,
                 outputSchema: [:],
                 riskTier: .readOnly,
                 idempotent: true
@@ -367,8 +375,8 @@ public final class SpeakController: @unchecked Sendable {
             ),
             CommandSpec(
                 name: "speak.snippet_list",
-                description: "List persisted local voice snippets.",
-                inputSchema: emptyObjectSchema,
+                description: "List persisted local voice snippets. Pass next_offset as offset for another page.",
+                inputSchema: listSchema,
                 outputSchema: [:],
                 riskTier: .readOnly,
                 idempotent: true
@@ -722,6 +730,30 @@ public final class SpeakController: @unchecked Sendable {
 
     // MARK: - Service Call Router (accepts both canonical `speak.*` and `dictation.*`/`meeting.*` aliases)
 
+    private func listPage<Item: Encodable>(
+        _ items: [Item], key: String, offset: JSONValue?
+    ) throws -> [String: JSONValue] {
+        guard let start = (offset ?? .int(0)).uintValue.flatMap(Int.init(exactly:)) else {
+            throw OwoCtlError.invalidParams("offset must be a nonnegative integer")
+        }
+        // Reserve room for the wire envelope, result key and continuation.
+        var remaining = OwoCtlConstants.maxFrameBytes - 1024
+        var page: [JSONValue] = []
+        for item in items.dropFirst(start) {
+            let value = JSONValue.object(try JSONValue.fromEncodable(item))
+            let size = try value.encodeUTF8().count + 1
+            if size > remaining {
+                guard !page.isEmpty else {
+                    throw OwoCtlError.invalidParams("individual vault item exceeds the Control frame limit")
+                }
+                return [key: .array(page), "next_offset": .int(Int64(start + page.count))]
+            }
+            page.append(value)
+            remaining -= size
+        }
+        return [key: .array(page)]
+    }
+
     public func handleServiceCall(
         command: String,
         arguments: [String: JSONValue],
@@ -770,7 +802,7 @@ public final class SpeakController: @unchecked Sendable {
             }
         case "speak.dictation_list", "dictation.list":
             let recs = try vault.listRecords(kind: .dictation)
-            return ["records": .array(try recs.map { .object(try JSONValue.fromEncodable($0)) })]
+            return try listPage(recs, key: "records", offset: arguments["offset"])
         case "speak.dictation_read", "dictation.read":
             guard let id = arguments["id"]?.stringValue else {
                 throw OwoCtlError.invalidParams("dictation.read requires string 'id'")
@@ -818,7 +850,7 @@ public final class SpeakController: @unchecked Sendable {
             ]
         case "speak.meeting_list", "meeting.list":
             let recs = try vault.listRecords(kind: .meeting)
-            return ["records": .array(try recs.map { .object(try JSONValue.fromEncodable($0)) })]
+            return try listPage(recs, key: "records", offset: arguments["offset"])
         case "speak.meeting_read", "meeting.read":
             guard let id = arguments["id"]?.stringValue else {
                 throw OwoCtlError.invalidParams("meeting.read requires string 'id'")
@@ -834,7 +866,7 @@ public final class SpeakController: @unchecked Sendable {
             return ["deleted": .bool(deleted), "id": .string(id)]
         case "speak.snippet_list", "snippet.list":
             let snippets = try vault.listSnippets()
-            return ["snippets": .array(try snippets.map { .object(try JSONValue.fromEncodable($0)) })]
+            return try listPage(snippets, key: "snippets", offset: arguments["offset"])
         case "speak.snippet_read", "snippet.read":
             guard let id = arguments["id"]?.stringValue else {
                 throw OwoCtlError.invalidParams("snippet.read requires string 'id'")

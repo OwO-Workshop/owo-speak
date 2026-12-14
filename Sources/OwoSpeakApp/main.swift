@@ -385,21 +385,25 @@ private func startWindowServeThread(
     }
 }
 
-private func enqueueCancelDictation(on queue: DispatchQueue, controller: SpeakController) {
+private func enqueueCancelDictation(on queue: DispatchQueue, actions: SpeakUIActions) {
     SpeakDetachedDispatch.async(on: queue) {
-        controller.cancelDictation()
+        do {
+            _ = try actions.call("dictation_cancel")
+        } catch {
+            logStderr("Error: owo-speak cancel failed: \(error)")
+        }
     }
 }
 
 private func enqueueToggleDictation(
     on queue: DispatchQueue,
-    controller: SpeakController,
+    actions: SpeakUIActions,
     language: String,
     activeTarget: String = "pill:status_badge"
 ) {
     SpeakDetachedDispatch.async(on: queue) {
         do {
-            _ = try controller.toggleDictationWithOutcome(activeTarget: activeTarget, language: language)
+            _ = try actions.call("dictation_toggle", ["active_target": .string(activeTarget), "language": .string(language)])
         } catch {
             logStderr("Error: owo-speak panel action failed: \(error)")
         }
@@ -408,15 +412,15 @@ private func enqueueToggleDictation(
 
 private func enqueueToggleMeeting(
     on queue: DispatchQueue,
-    controller: SpeakController,
+    actions: SpeakUIActions,
     language: String
 ) {
     SpeakDetachedDispatch.async(on: queue) {
         do {
-            if controller.currentMeeting != nil {
-                _ = try controller.stopMeeting()
+            if actions.hasMeeting {
+                _ = try actions.call("meeting_stop")
             } else {
-                _ = try controller.startMeeting(title: "Local Meeting", language: language)
+                _ = try actions.call("meeting_start", ["title": .string("Local Meeting"), "language": .string(language)])
             }
         } catch {
             logStderr("Error: owo-speak meeting action failed: \(error)")
@@ -426,13 +430,13 @@ private func enqueueToggleMeeting(
 
 private func enqueueStartMeetingIfIdle(
     on queue: DispatchQueue,
-    controller: SpeakController,
+    actions: SpeakUIActions,
     language: String
 ) {
     SpeakDetachedDispatch.async(on: queue) {
-        guard controller.currentMeeting == nil, !controller.currentState.isListening else { return }
+        guard !actions.hasMeeting, !actions.isListening else { return }
         do {
-            _ = try controller.startMeeting(title: "Local Meeting", language: language)
+            _ = try actions.call("meeting_start", ["title": .string("Local Meeting"), "language": .string(language)])
         } catch {
             logStderr("Error: owo-speak pill start meeting failed: \(error)")
         }
@@ -441,14 +445,14 @@ private func enqueueStartMeetingIfIdle(
 
 private func enqueueStartDictationIfIdle(
     on queue: DispatchQueue,
-    controller: SpeakController,
+    actions: SpeakUIActions,
     language: String,
     activeTarget: String
 ) {
     SpeakDetachedDispatch.async(on: queue) {
-        guard !controller.currentState.isListening else { return }
+        guard !actions.isListening else { return }
         do {
-            _ = try controller.startDictation(activeTarget: activeTarget, language: language)
+            _ = try actions.call("dictation_start", ["active_target": .string(activeTarget), "language": .string(language)])
         } catch {
             logStderr("Error: owo-speak pill start dictation failed: \(error)")
         }
@@ -457,18 +461,18 @@ private func enqueueStartDictationIfIdle(
 
 private func enqueueStartDictation(
     on queue: DispatchQueue,
-    controller: SpeakController,
+    actions: SpeakUIActions,
     trigger: String,
     language: String,
     onFinished: @escaping @MainActor @Sendable (Bool) -> Void
 ) {
     SpeakDetachedDispatch.async(on: queue) {
         do {
-            _ = try controller.startDictation(activeTarget: trigger, language: language)
+            _ = try actions.call("dictation_start", ["active_target": .string(trigger), "language": .string(language)])
         } catch {
             logStderr("Error: owo-speak hotkey start failed: \(error)")
         }
-        let isListening = controller.currentState.isListening
+        let isListening = actions.isListening
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 onFinished(isListening)
@@ -477,10 +481,10 @@ private func enqueueStartDictation(
     }
 }
 
-private func enqueueStopDictation(on queue: DispatchQueue, controller: SpeakController) {
+private func enqueueStopDictation(on queue: DispatchQueue, actions: SpeakUIActions) {
     SpeakDetachedDispatch.async(on: queue) {
         do {
-            _ = try controller.stopDictation()
+            _ = try actions.call("dictation_stop")
         } catch {
             logStderr("Error: owo-speak hotkey stop failed: \(error)")
         }
@@ -503,6 +507,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     let stack = try buildDaemonStack(opts)
     let controller = stack.controller
     let dispatcher = stack.dispatcher
+    let actions = SpeakUIActions(stack: stack)
     let actionQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.ui-actions")
     let serveGroup = DispatchGroup()
     let shutdownGate = DaemonShutdownGate()
@@ -520,19 +525,19 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             skin: stack.skinRegistry.currentSkin,
             position: SpeakPanelPosition.resolve(stack.initialConfig.panelPosition),
             onCancelTap: {
-                enqueueCancelDictation(on: actionQueue, controller: controller)
+                enqueueCancelDictation(on: actionQueue, actions: actions)
             },
             onStatusTap: {
                 enqueueToggleDictation(
                     on: actionQueue,
-                    controller: controller,
+                    actions: actions,
                     language: dispatcher.latestConfig.language
                 )
             },
             onStartDictation: {
                 enqueueStartDictationIfIdle(
                     on: actionQueue,
-                    controller: controller,
+                    actions: actions,
                     language: dispatcher.latestConfig.language,
                     activeTarget: "pill:hover_dictate"
                 )
@@ -540,7 +545,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             onStartMeeting: {
                 enqueueStartMeetingIfIdle(
                     on: actionQueue,
-                    controller: controller,
+                    actions: actions,
                     language: dispatcher.latestConfig.language
                 )
             }
@@ -569,22 +574,17 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         pushCameraOverlayState()
 
         let studioViewModel = SpeakStudioViewModel(
-            vault: controller.vault,
+            actions: actions,
             skin: stack.skinRegistry.currentSkin,
             config: dispatcher.latestConfig,
             isNativeMinimalOnlyEnforced: stack.skinRegistry.isNativeMinimalOnlyEnforced,
             cameraExtensionStatusProvider: {
                 cameraBridge.currentExtensionStatus()
             },
-            onVaultMutated: {
-                SpeakDetachedDispatch.async(on: actionQueue) {
-                    controller.republishCurrentState()
-                }
-            },
             onToggleDictation: {
                 enqueueToggleDictation(
                     on: actionQueue,
-                    controller: controller,
+                    actions: actions,
                     language: dispatcher.latestConfig.language,
                     activeTarget: "studio:dock_dictation"
                 )
@@ -592,7 +592,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             onToggleMeeting: {
                 enqueueToggleMeeting(
                     on: actionQueue,
-                    controller: controller,
+                    actions: actions,
                     language: dispatcher.latestConfig.language
                 )
             },
@@ -620,7 +620,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             onToggleDictation: {
                 enqueueToggleDictation(
                     on: actionQueue,
-                    controller: controller,
+                    actions: actions,
                     language: dispatcher.latestConfig.language,
                     activeTarget: "menubar:dictation"
                 )
@@ -628,7 +628,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             onToggleMeeting: {
                 enqueueToggleMeeting(
                     on: actionQueue,
-                    controller: controller,
+                    actions: actions,
                     language: dispatcher.latestConfig.language
                 )
             },
@@ -648,16 +648,16 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 hotkeyMonitor.beginStart()
                 enqueueStartDictation(
                     on: actionQueue,
-                    controller: controller,
+                    actions: actions,
                     trigger: trigger,
                     language: dispatcher.latestConfig.language
                 ) { isListening in
                     hotkeyMonitor.finishStart(isListening: isListening)
                 }
             case .stopDictation:
-                enqueueStopDictation(on: actionQueue, controller: controller)
+                enqueueStopDictation(on: actionQueue, actions: actions)
             case .cancelDictation:
-                enqueueCancelDictation(on: actionQueue, controller: controller)
+                enqueueCancelDictation(on: actionQueue, actions: actions)
             }
         }
 
