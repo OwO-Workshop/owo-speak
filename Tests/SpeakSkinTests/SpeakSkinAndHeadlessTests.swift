@@ -2052,63 +2052,217 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(fixedPanelSize.height, SpeakPanelHost.envelopeHeight, accuracy: 0.01)
         XCTAssertEqual(host.appliedPresentationMode, .minimized)
 
-        // 1. Hover entry immediately morphs into .hoverActions.
+        // 1. Hover entry immediately morphs into .hoverActions and arms the 2.0s inactivity collapse timer.
+        XCTAssertEqual(SpeakPanelHost.hoverExitGraceDuration, 2.0, accuracy: 0.001)
         host.handlePointerHoverChanged(true)
         XCTAssertTrue(host.isHovered)
-        XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
-        XCTAssertEqual(host.panelFrame.size, fixedPanelSize)
-
-        // 2. Hover exit schedules 180ms grace timer — stays in .hoverActions (no flicker!).
-        host.handlePointerHoverChanged(false)
         XCTAssertTrue(host.hasPendingHoverExit)
         XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
+        XCTAssertEqual(host.panelFrame.size, fixedPanelSize)
         XCTAssertEqual(pendingTimers.count, 1)
-        XCTAssertEqual(pendingTimers[0].delay, SpeakPanelHost.hoverExitGraceDuration, accuracy: 0.001)
+        XCTAssertEqual(pendingTimers[0].delay, 2.0, accuracy: 0.001)
 
-        // 3. Re-entering before 180ms cancels the grace timer and prevents flicker.
-        host.handlePointerHoverChanged(true)
-        XCTAssertFalse(host.hasPendingHoverExit)
+        // 2. Hover exit resets the 2.0s collapse timer — stays in .hoverActions until 2.0s elapses.
+        host.handlePointerHoverChanged(false)
+        XCTAssertTrue(host.hasPendingHoverExit)
         XCTAssertTrue(pendingTimers[0].cancelled)
         XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
+        XCTAssertEqual(pendingTimers.count, 2)
+        XCTAssertEqual(pendingTimers[1].delay, SpeakPanelHost.hoverExitGraceDuration, accuracy: 0.001)
 
-        // 4. Clicking Dictate & Meeting buttons in .hoverActions invokes dedicated callbacks; outside clicks pass through.
+        // 3. Re-entering before 2.0s cancels the exit timer and arms a fresh 2.0s non-interaction timer.
+        host.handlePointerHoverChanged(true)
+        XCTAssertTrue(host.hasPendingHoverExit)
+        XCTAssertTrue(pendingTimers[1].cancelled)
+        XCTAssertEqual(pendingTimers.count, 3)
+        XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
+
+        // 4. Clicking Dictate & Meeting buttons in .hoverActions invokes dedicated callbacks and resets the 2.0s timer; outside clicks pass through.
         let buttons = layout.hoverActionButtons(anchor: .bottom)
         XCTAssertEqual(host.handleClick(atCanvasPoint: CGPoint(x: buttons.dictate.centerX, y: buttons.dictate.centerY)), "hover_dictate_btn")
         XCTAssertEqual(dictateClicks, 1)
         XCTAssertEqual(meetingClicks, 0)
+        XCTAssertTrue(pendingTimers[2].cancelled)
+        XCTAssertEqual(pendingTimers.count, 4)
 
         XCTAssertEqual(host.handleClick(atCanvasPoint: CGPoint(x: buttons.meeting.centerX, y: buttons.meeting.centerY)), "hover_meeting_btn")
         XCTAssertEqual(meetingClicks, 1)
         XCTAssertEqual(dictateClicks, 1)
+        XCTAssertTrue(pendingTimers[3].cancelled)
+        XCTAssertEqual(pendingTimers.count, 5)
 
         XCTAssertNil(host.handleClick(atCanvasPoint: CGPoint(x: 4.0, y: 4.0)))
+        XCTAssertEqual(pendingTimers.count, 5)
         XCTAssertEqual(cancelClicks, 0)
         XCTAssertEqual(statusClicks, 0)
 
-        // 5. Exiting and letting the 180ms grace timer fire transitions smoothly back to .minimized.
+        // 5. Exiting and letting the 2.0s timer fire transitions smoothly back to .minimized.
         host.handlePointerHoverChanged(false)
-        XCTAssertEqual(pendingTimers.count, 2)
-        XCTAssertFalse(pendingTimers[1].cancelled)
-        pendingTimers[1].action()
+        XCTAssertEqual(pendingTimers.count, 6)
+        XCTAssertTrue(pendingTimers[4].cancelled)
+        XCTAssertFalse(pendingTimers[5].cancelled)
+        pendingTimers[5].action()
         XCTAssertFalse(host.isHovered)
+        XCTAssertFalse(host.hasPendingHoverExit)
         XCTAssertEqual(host.appliedPresentationMode, .minimized)
 
-        // 6. Active meeting (even while idle) and listening expand to .expanded, then return cleanly to .minimized / .hoverActions.
+        // 6. Active meeting (even while idle) and listening expand to .expanded and cancel any pending collapse timer.
         host.apply(state: .idle, isMeetingActive: true)
         XCTAssertEqual(host.appliedPresentationMode, .expanded)
+        XCTAssertFalse(host.hasPendingHoverExit)
         XCTAssertEqual(host.panelFrame.size, fixedPanelSize)
 
         host.apply(state: .listening(rmsBands: [0.5, 0.7], elapsedMs: 300, activeTarget: nil), isMeetingActive: false)
         XCTAssertEqual(host.appliedPresentationMode, .expanded)
+        XCTAssertFalse(host.hasPendingHoverExit)
 
-        // Returning to idle while hovered lands in .hoverActions; unhovered lands in .minimized.
+        // Returning to idle while hovered lands in .hoverActions with a fresh 2.0s inactivity timer; unhovered lands in .minimized.
         host.handlePointerHoverChanged(true)
+        XCTAssertFalse(host.hasPendingHoverExit)
         host.apply(state: .idle, isMeetingActive: false)
         XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
+        XCTAssertTrue(host.hasPendingHoverExit)
 
         host.setHovered(false)
+        XCTAssertFalse(host.hasPendingHoverExit)
         XCTAssertEqual(host.appliedPresentationMode, .minimized)
         XCTAssertEqual(host.panelFrame.size, fixedPanelSize)
+        host.hide()
+    }
+
+    @MainActor
+    func testHoverTwoSecondInactivityAutoCollapseResetsOnInteractionAndCancelsOnActiveState() {
+        XCTAssertEqual(SpeakPanelHost.hoverExitGraceDuration, 2.0, accuracy: 0.001)
+
+        var pendingTimers: [(delay: TimeInterval, cancelled: Bool, action: @MainActor () -> Void)] = []
+        let timerFactory: DoneAutoResetScheduler.TimerFactory = { delay, action in
+            let index = pendingTimers.count
+            pendingTimers.append((delay: delay, cancelled: false, action: action))
+            return {
+                pendingTimers[index].cancelled = true
+            }
+        }
+
+        let host = SpeakPanelHost(
+            skin: NativeMinimalSkin(palette: .slateDark, reduceMotion: false),
+            layout: SpeakSkinLayout(),
+            position: .bottom,
+            hoverExitTimerFactory: timerFactory
+        )
+        host.show()
+        XCTAssertEqual(host.appliedPresentationMode, .minimized)
+        XCTAssertFalse(host.hasPendingHoverExit)
+
+        // 0. Pointer interaction while unhovered (.minimized) is a no-op and does not arm a collapse timer.
+        host.handlePointerInteraction()
+        XCTAssertFalse(host.isHovered)
+        XCTAssertFalse(host.hasPendingHoverExit)
+        XCTAssertEqual(host.appliedPresentationMode, .minimized)
+        XCTAssertEqual(pendingTimers.count, 0)
+
+        // 1. Hover enter arms the 2.0s non-interaction timer; firing it collapses .hoverActions -> .minimized even without mouseExited.
+        host.handlePointerHoverChanged(true)
+        XCTAssertTrue(host.isHovered)
+        XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
+        XCTAssertTrue(host.hasPendingHoverExit)
+        XCTAssertEqual(pendingTimers.count, 1)
+        XCTAssertEqual(pendingTimers[0].delay, 2.0, accuracy: 0.001)
+
+        pendingTimers[0].action()
+        XCTAssertFalse(host.isHovered)
+        XCTAssertFalse(host.hasPendingHoverExit)
+        XCTAssertEqual(host.appliedPresentationMode, .minimized)
+
+        // 2. Pointer movement / interaction resets the 2.0s timer, and stale generations cannot prematurely collapse.
+        host.handlePointerHoverChanged(true)
+        XCTAssertEqual(pendingTimers.count, 2)
+        XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
+
+        host.handlePointerInteraction()
+        XCTAssertEqual(pendingTimers.count, 3)
+        XCTAssertTrue(pendingTimers[1].cancelled)
+        XCTAssertFalse(pendingTimers[2].cancelled)
+        XCTAssertEqual(pendingTimers[2].delay, 2.0, accuracy: 0.001)
+
+        // Firing the stale timer from before interaction is a no-op.
+        pendingTimers[1].action()
+        XCTAssertTrue(host.isHovered)
+        XCTAssertTrue(host.hasPendingHoverExit)
+        XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
+
+        // Firing the current timer collapses cleanly to .minimized.
+        pendingTimers[2].action()
+        XCTAssertFalse(host.isHovered)
+        XCTAssertFalse(host.hasPendingHoverExit)
+        XCTAssertEqual(host.appliedPresentationMode, .minimized)
+
+        // 3. Pointer exit schedules 2.0s collapse and firing it collapses to .minimized.
+        host.handlePointerHoverChanged(true)
+        XCTAssertEqual(pendingTimers.count, 4)
+        host.handlePointerHoverChanged(false)
+        XCTAssertEqual(pendingTimers.count, 5)
+        XCTAssertTrue(pendingTimers[3].cancelled)
+        XCTAssertFalse(pendingTimers[4].cancelled)
+        XCTAssertEqual(pendingTimers[4].delay, 2.0, accuracy: 0.001)
+        XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
+
+        pendingTimers[4].action()
+        XCTAssertFalse(host.isHovered)
+        XCTAssertEqual(host.appliedPresentationMode, .minimized)
+
+        // 4. Entering .listening cancels any pending collapse timer immediately.
+        host.handlePointerHoverChanged(true)
+        XCTAssertEqual(pendingTimers.count, 6)
+        XCTAssertTrue(host.hasPendingHoverExit)
+        host.apply(state: .listening(rmsBands: [0.4], elapsedMs: 50, activeTarget: nil), isMeetingActive: false)
+        XCTAssertTrue(pendingTimers[5].cancelled)
+        XCTAssertFalse(host.hasPendingHoverExit)
+        XCTAssertEqual(host.appliedPresentationMode, .expanded)
+
+        // Stale timer closure fired during .listening does nothing.
+        pendingTimers[5].action()
+        XCTAssertEqual(host.appliedPresentationMode, .expanded)
+
+        // Returning to .idle while hovered arms a fresh 2.0s timer.
+        host.apply(state: .idle, isMeetingActive: false)
+        XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
+        XCTAssertTrue(host.hasPendingHoverExit)
+        XCTAssertEqual(pendingTimers.count, 7)
+
+        // 5. Entering meetingActive cancels any pending collapse timer immediately.
+        host.apply(state: .idle, isMeetingActive: true)
+        XCTAssertTrue(pendingTimers[6].cancelled)
+        XCTAssertFalse(host.hasPendingHoverExit)
+        XCTAssertEqual(host.appliedPresentationMode, .expanded)
+
+        // Pointer exit while active clears hover state without arming a stale collapse timer.
+        host.handlePointerHoverChanged(false)
+        XCTAssertFalse(host.isHovered)
+        XCTAssertFalse(host.hasPendingHoverExit)
+        XCTAssertEqual(pendingTimers.count, 7)
+
+        host.apply(state: .idle, isMeetingActive: false)
+        XCTAssertEqual(host.appliedPresentationMode, .minimized)
+        XCTAssertFalse(host.hasPendingHoverExit)
+
+        // 6. Entering .transcribing, .done, or .error also cancels any pending collapse timer immediately.
+        let nonIdleStates: [SpeakState] = [
+            .transcribing(progressHint: 0.5),
+            .done(charCount: 12, inserted: true),
+            .error(code: .audioCaptureFailed, plainMessage: "mic unavailable"),
+        ]
+        for activeState in nonIdleStates {
+            host.handlePointerHoverChanged(true)
+            let timerIndex = pendingTimers.count - 1
+            XCTAssertTrue(host.hasPendingHoverExit)
+            host.apply(state: activeState, isMeetingActive: false)
+            XCTAssertTrue(pendingTimers[timerIndex].cancelled)
+            XCTAssertFalse(host.hasPendingHoverExit)
+            XCTAssertEqual(host.appliedPresentationMode, .expanded)
+            host.setHovered(false)
+            host.apply(state: .idle, isMeetingActive: false)
+        }
+
         host.hide()
     }
 
