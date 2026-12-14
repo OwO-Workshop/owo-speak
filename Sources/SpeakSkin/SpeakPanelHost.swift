@@ -56,6 +56,17 @@ private final class MainAnimationTimerBox: @unchecked Sendable {
     }
 }
 
+/// Docked vertical anchor for the floating `OwO Speak` pill (`speak.position` config key).
+public enum SpeakPanelPosition: String, Sendable, Equatable, Codable {
+    case bottom
+    case top
+
+    public static func resolve(_ raw: String?) -> SpeakPanelPosition {
+        guard let raw else { return .bottom }
+        return SpeakPanelPosition(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .bottom
+    }
+}
+
 /// Adapter A (Live Display): floating non-activating `NSPanel` host bound strictly to `SpeakSkin` + `SpeakState`.
 ///
 /// Zero coupling to ASR, XPC, audio capture, or vault modules — communicates back only via action closures.
@@ -63,6 +74,13 @@ private final class MainAnimationTimerBox: @unchecked Sendable {
 public final class SpeakPanelHost {
     public static let activeFrameIntervalMs = 33
     public static let idleFrameIntervalMs = 166
+    public static let idlePanelAlpha: CGFloat = 0.72
+    public static let activePanelAlpha: CGFloat = 1.0
+    public static let wakeTransitionDuration: TimeInterval = 0.18
+    public static let settleTransitionDuration: TimeInterval = 0.35
+    public static let defaultAlphaTransitionDuration: TimeInterval = 0.20
+    public static let listeningLiftOffsetY: CGFloat = 4.0
+    public static let dragThresholdPoints: CGFloat = 4.0
 
     private let panel: NSPanel
     private let vibrancyView: NSVisualEffectView
@@ -70,8 +88,13 @@ public final class SpeakPanelHost {
     private let layout: SpeakSkinLayout
     private var currentSkin: any SpeakSkin
     private var currentState: SpeakState = .idle
+    private var currentPosition: SpeakPanelPosition
+    private var currentPresentation: SpeakPillPresentation = .full
     private var isVisible = false
-    private var animationStartNs: UInt64 = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    private var isPointerHovered = false
+    private var appliedLiftOffsetY: CGFloat = 0.0
+    private var restingOriginY: CGFloat
+    private var stateChangedAtNs: UInt64 = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
     private var animationTimer: MainAnimationTimerBox?
     private var waveformSmoother = WaveformBandSmoother()
     private var targetListeningBands: [Float] = [Float](repeating: 0.0, count: 8)
@@ -81,11 +104,30 @@ public final class SpeakPanelHost {
 
     public var appliedSkinID: SpeakSkinID { currentSkin.id }
     public var appliedState: SpeakState { currentState }
+    public var appliedPosition: SpeakPanelPosition { currentPosition }
+    public var appliedPresentation: SpeakPillPresentation { currentPresentation }
+    public var appliedLiftOffset: CGFloat { appliedLiftOffsetY }
+    public var currentPanelAlpha: CGFloat { panel.alphaValue }
+    public var isHovered: Bool { isPointerHovered }
+    public var panelFrame: NSRect { panel.frame }
     public var vibrancyFrame: NSRect { vibrancyView.frame }
     public var vibrancyCornerRadius: CGFloat { vibrancyView.layer?.cornerRadius ?? 0.0 }
     public var isAnimationTimerRunning: Bool { animationTimer != nil }
     public var activeAnimationIntervalMs: Int? { animationTimer?.intervalMs }
     public var displayedWaveformBands: [Float] { waveformSmoother.bands }
+
+    /// Computes a cleanly centered frame near the bottom edge of `visibleFrame` (above the Dock, clamped inside `visibleFrame`).
+    public static func bottomCenterFrame(
+        for layout: SpeakSkinLayout,
+        in visibleFrame: NSRect,
+        bottomMargin: CGFloat = 14.0
+    ) -> NSRect {
+        let x = (visibleFrame.midX - layout.width / 2.0).rounded()
+        let minY = visibleFrame.minY
+        let maxY = max(minY, visibleFrame.maxY - layout.height)
+        let y = max(minY, min(maxY, minY + bottomMargin)).rounded()
+        return NSRect(x: x, y: y, width: layout.width, height: layout.height)
+    }
 
     /// Computes a cleanly centered frame near the top edge of `visibleFrame` (clamped inside `visibleFrame`).
     public static func topCenterFrame(
@@ -100,21 +142,83 @@ public final class SpeakPanelHost {
         return NSRect(x: x, y: y, width: layout.width, height: layout.height)
     }
 
+    /// Pure Wispr Flow-style opacity policy: `0.72` while `.idle` and unhovered, `1.0` on hover or any active state.
+    public static func targetPanelAlpha(state: SpeakState, isHovered: Bool) -> CGFloat {
+        if isHovered {
+            return activePanelAlpha
+        }
+        if case .idle = state {
+            return idlePanelAlpha
+        }
+        return activePanelAlpha
+    }
+
+    /// Transition duration policy: snappy `0.18s` wake, smooth `0.35s` ease-out settle from `.done` -> `.idle`.
+    public static func alphaTransitionDuration(from previous: SpeakState, to next: SpeakState, isHovered: Bool) -> TimeInterval {
+        if case .done = previous, case .idle = next, !isHovered {
+            return settleTransitionDuration
+        }
+        if next.isListening || isHovered {
+            return wakeTransitionDuration
+        }
+        return defaultAlphaTransitionDuration
+    }
+
+    /// Compact `.collapsed` pill during quiet unhovered `.idle`; `.full` on hover or any active state.
+    public static func targetPresentation(state: SpeakState, isHovered: Bool) -> SpeakPillPresentation {
+        if isHovered {
+            return .full
+        }
+        if case .idle = state {
+            return .collapsed
+        }
+        return .full
+    }
+
+    /// Subtle `+4pt` upward float while `.listening` (zero when `reduceMotion`).
+    public static func targetLiftOffsetY(for state: SpeakState, reduceMotion: Bool) -> CGFloat {
+        guard !reduceMotion else { return 0.0 }
+        if case .listening = state {
+            return listeningLiftOffsetY
+        }
+        return 0.0
+    }
+
+    /// Pure `4pt` pointer drag threshold separating crisp clicks from pill drags.
+    public static func exceedsDragThreshold(from start: NSPoint, to current: NSPoint) -> Bool {
+        hypot(current.x - start.x, current.y - start.y) >= dragThresholdPoints
+    }
+
+    private static func dockedFrame(
+        for position: SpeakPanelPosition,
+        layout: SpeakSkinLayout,
+        in visibleFrame: NSRect
+    ) -> NSRect {
+        switch position {
+        case .bottom:
+            return bottomCenterFrame(for: layout, in: visibleFrame)
+        case .top:
+            return topCenterFrame(for: layout, in: visibleFrame)
+        }
+    }
+
     public init(
         skin: any SpeakSkin,
         layout: SpeakSkinLayout = SpeakSkinLayout(),
+        position: SpeakPanelPosition = .bottom,
         onCancelTap: @escaping @MainActor () -> Void = {},
         onStatusTap: @escaping @MainActor () -> Void = {}
     ) {
         self.currentSkin = skin
         self.layout = layout
+        self.currentPosition = position
         self.onCancelTap = onCancelTap
         self.onStatusTap = onStatusTap
 
         let localBounds = NSRect(x: 0, y: 0, width: layout.width, height: layout.height)
         let initialFrame: NSRect
         if let visibleFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
-            initialFrame = Self.topCenterFrame(for: layout, in: visibleFrame)
+            initialFrame = Self.dockedFrame(for: position, layout: layout, in: visibleFrame)
         } else {
             initialFrame = localBounds
         }
@@ -130,6 +234,7 @@ public final class SpeakPanelHost {
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.alphaValue = Self.targetPanelAlpha(state: .idle, isHovered: false)
 
         let pill = layout.pillContainer
         let pillFrame = NSRect(
@@ -151,7 +256,7 @@ public final class SpeakPanelHost {
         let canvas = SpeakSkinCanvasView(frame: localBounds, layout: layout)
         canvas.wantsLayer = true
         canvas.layer?.backgroundColor = NSColor.clear.cgColor
-        canvas.update(skin: skin, state: .idle, phaseMs: 0)
+        canvas.update(skin: skin, state: .idle, phaseMs: 0, presentation: .full)
 
         let root = NSView(frame: localBounds)
         root.wantsLayer = true
@@ -162,13 +267,42 @@ public final class SpeakPanelHost {
         self.panel = panel
         self.vibrancyView = vibrancy
         self.canvasView = canvas
+        self.restingOriginY = initialFrame.origin.y
         canvas.onCancelTap = { [weak self] in self?.onCancelTap() }
         canvas.onStatusTap = { [weak self] in self?.onStatusTap() }
+        canvas.onHoverChange = { [weak self] hovered in self?.setHovered(hovered) }
+        canvas.onWindowOriginDragged = { [weak self] origin in
+            guard let self else { return }
+            self.restingOriginY = origin.y - self.appliedLiftOffsetY
+        }
     }
 
     public func positionTopCenter(on screen: NSScreen? = NSScreen.main ?? NSScreen.screens.first) {
+        applyPosition(.top, on: screen)
+    }
+
+    public func positionBottomCenter(on screen: NSScreen? = NSScreen.main ?? NSScreen.screens.first) {
+        applyPosition(.bottom, on: screen)
+    }
+
+    public func applyPosition(
+        _ position: SpeakPanelPosition,
+        on screen: NSScreen? = NSScreen.main ?? NSScreen.screens.first
+    ) {
+        currentPosition = position
         guard let visibleFrame = screen?.visibleFrame else { return }
-        panel.setFrame(Self.topCenterFrame(for: layout, in: visibleFrame), display: false)
+        var target = Self.dockedFrame(for: position, layout: layout, in: visibleFrame)
+        restingOriginY = target.origin.y
+        target.origin.y += appliedLiftOffsetY
+        panel.setFrame(target, display: false)
+    }
+
+    public func setHovered(_ hovered: Bool) {
+        guard isPointerHovered != hovered else { return }
+        isPointerHovered = hovered
+        syncPresentationAndVibrancy(animated: true)
+        syncPanelAlpha(from: currentState, to: currentState, animated: true)
+        redrawCurrentFrame()
     }
 
     public func apply(skin: any SpeakSkin) {
@@ -187,11 +321,18 @@ public final class SpeakPanelHost {
             waveformSmoother.snap(to: targetListeningBands)
         }
         syncAnimationTimer()
+        syncPresentationAndVibrancy(animated: false)
+        syncLiftOffset(from: currentState, to: currentState, animated: false)
+        syncPanelAlpha(from: currentState, to: currentState, animated: false)
         redrawCurrentFrame()
     }
 
     public func apply(state: SpeakState) {
+        let previous = currentState
         currentState = state
+        if state.kindName != previous.kindName {
+            stateChangedAtNs = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        }
         if case .listening(let rmsBands, _, _) = state {
             targetListeningBands = SpeakState.normalizedBands(rmsBands)
             if currentSkin.reduceMotion {
@@ -204,12 +345,18 @@ public final class SpeakPanelHost {
             waveformSmoother.reset()
         }
         syncAnimationTimer()
+        syncPresentationAndVibrancy(animated: true)
+        syncLiftOffset(from: previous, to: state, animated: true)
+        syncPanelAlpha(from: previous, to: state, animated: true)
         redrawCurrentFrame()
     }
 
     public func show() {
         isVisible = true
-        animationStartNs = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        stateChangedAtNs = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        syncPresentationAndVibrancy(animated: false)
+        syncLiftOffset(from: currentState, to: currentState, animated: false)
+        syncPanelAlpha(from: currentState, to: currentState, animated: false)
         panel.orderFrontRegardless()
         syncAnimationTimer()
         redrawCurrentFrame()
@@ -217,7 +364,10 @@ public final class SpeakPanelHost {
 
     public func hide() {
         isVisible = false
+        isPointerHovered = false
         stopAnimationTimer()
+        syncLiftOffset(from: currentState, to: .idle, animated: false)
+        syncPanelAlpha(from: currentState, to: currentState, animated: false)
         panel.orderOut(nil)
     }
 
@@ -264,7 +414,7 @@ public final class SpeakPanelHost {
     private func currentPhaseMs() -> UInt64 {
         guard !currentSkin.reduceMotion else { return 0 }
         let nowNs = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        return nowNs >= animationStartNs ? ((nowNs - animationStartNs) / 1_000_000) : 0
+        return nowNs >= stateChangedAtNs ? ((nowNs - stateChangedAtNs) / 1_000_000) : 0
     }
 
     private func renderStateForDisplay() -> SpeakState {
@@ -274,21 +424,107 @@ public final class SpeakPanelHost {
         return currentState
     }
 
+    private func syncPresentationAndVibrancy(animated: Bool) {
+        let target: SpeakPillPresentation = isVisible
+            ? Self.targetPresentation(state: currentState, isHovered: isPointerHovered)
+            : .full
+        let targetRect: LayoutRect
+        switch target {
+        case .collapsed:
+            let c = currentSkin.visualSpec.collapsed
+            targetRect = layout.collapsedRect(width: c.width, height: c.height)
+        case .full:
+            targetRect = layout.pillContainer
+        }
+        let appKitFrame = NSRect(
+            x: targetRect.x,
+            y: layout.height - targetRect.y - targetRect.height,
+            width: targetRect.width,
+            height: targetRect.height
+        )
+        let targetRadius = CGFloat(targetRect.height / 2.0)
+        let presentationChanged = (target != currentPresentation)
+        currentPresentation = target
+
+        if !animated || currentSkin.reduceMotion || !isVisible {
+            vibrancyView.frame = appKitFrame
+            vibrancyView.layer?.cornerRadius = targetRadius
+        } else if vibrancyView.frame != appKitFrame {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = Self.wakeTransitionDuration
+                context.allowsImplicitAnimation = true
+                vibrancyView.animator().frame = appKitFrame
+            }
+            vibrancyView.layer?.cornerRadius = targetRadius
+        }
+        if presentationChanged {
+            panel.invalidateShadow()
+        }
+    }
+
+    private func syncLiftOffset(from previous: SpeakState, to next: SpeakState, animated: Bool) {
+        let targetLift = Self.targetLiftOffsetY(for: next, reduceMotion: currentSkin.reduceMotion)
+        let deltaY = targetLift - appliedLiftOffsetY
+        guard abs(deltaY) > 0.001 else { return }
+        appliedLiftOffsetY = targetLift
+        let nextOrigin = NSPoint(x: panel.frame.origin.x, y: (restingOriginY + targetLift).rounded())
+        if !animated || currentSkin.reduceMotion || !isVisible {
+            panel.setFrameOrigin(nextOrigin)
+            return
+        }
+        let duration = Self.alphaTransitionDuration(from: previous, to: next, isHovered: isPointerHovered)
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            context.allowsImplicitAnimation = true
+            panel.animator().setFrameOrigin(nextOrigin)
+        }
+    }
+
+    private func syncPanelAlpha(from previous: SpeakState, to next: SpeakState, animated: Bool) {
+        let target = Self.targetPanelAlpha(state: next, isHovered: isPointerHovered)
+        if !animated || currentSkin.reduceMotion || !isVisible {
+            panel.alphaValue = target
+            return
+        }
+        let duration = Self.alphaTransitionDuration(from: previous, to: next, isHovered: isPointerHovered)
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = duration
+            context.allowsImplicitAnimation = true
+            panel.animator().alphaValue = target
+        }
+    }
+
     private func redrawCurrentFrame() {
-        canvasView.update(skin: currentSkin, state: renderStateForDisplay(), phaseMs: currentPhaseMs())
+        canvasView.update(
+            skin: currentSkin,
+            state: renderStateForDisplay(),
+            phaseMs: currentPhaseMs(),
+            presentation: currentPresentation
+        )
     }
 }
 
 @MainActor
 private final class SpeakSkinCanvasView: NSView {
+    private struct PillDragSession {
+        let initialMouseScreen: NSPoint
+        let initialWindowOrigin: NSPoint
+        var didExceedThreshold: Bool = false
+    }
+
     private let layout: SpeakSkinLayout
     var onCancelTap: @MainActor () -> Void = {}
     var onStatusTap: @MainActor () -> Void = {}
+    var onHoverChange: @MainActor (Bool) -> Void = { _ in }
+    var onWindowOriginDragged: @MainActor (NSPoint) -> Void = { _ in }
     private var primitives: [SpeakDrawPrimitive] = []
+    private var hoverTrackingArea: NSTrackingArea?
+    private var dragSession: PillDragSession?
 
     init(frame: NSRect, layout: SpeakSkinLayout) {
         self.layout = layout
         super.init(frame: frame)
+        installHoverTrackingArea()
     }
 
     @available(*, unavailable)
@@ -298,8 +534,34 @@ private final class SpeakSkinCanvasView: NSView {
 
     override var isFlipped: Bool { true }
 
-    func update(skin: any SpeakSkin, state: SpeakState, phaseMs: UInt64) {
-        self.primitives = skin.renderPrimitives(state: state, layout: layout, phaseMs: phaseMs)
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        installHoverTrackingArea()
+    }
+
+    private func installHoverTrackingArea() {
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    func update(
+        skin: any SpeakSkin,
+        state: SpeakState,
+        phaseMs: UInt64,
+        presentation: SpeakPillPresentation
+    ) {
+        self.primitives = skin.renderPrimitives(state: state, layout: layout, phaseMs: phaseMs, presentation: presentation)
         needsDisplay = true
     }
 
@@ -308,12 +570,64 @@ private final class SpeakSkinCanvasView: NSView {
         SpeakOffscreenRenderer.draw(primitives: primitives, in: ctx)
     }
 
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChange(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChange(false)
+    }
+
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        guard let hit = layout.hitTest(x: Double(pt.x), y: Double(pt.y)) else { return }
+        guard let hit = layout.hitTest(x: Double(pt.x), y: Double(pt.y)) else {
+            dragSession = nil
+            return
+        }
         if hit.id == "cancel_button" {
+            dragSession = nil
             onCancelTap()
-        } else if hit.id == "status_badge" || hit.id == "pill_container" {
+        } else if hit.id == "status_badge" {
+            dragSession = nil
+            onStatusTap()
+        } else if hit.id == "pill_container" {
+            if let window {
+                let mouseScreen = window.convertPoint(toScreen: event.locationInWindow)
+                dragSession = PillDragSession(
+                    initialMouseScreen: mouseScreen,
+                    initialWindowOrigin: window.frame.origin
+                )
+            } else {
+                dragSession = nil
+                onStatusTap()
+            }
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard var session = dragSession, let window else { return }
+        let currentScreen = window.convertPoint(toScreen: event.locationInWindow)
+        if !session.didExceedThreshold {
+            guard SpeakPanelHost.exceedsDragThreshold(from: session.initialMouseScreen, to: currentScreen) else {
+                return
+            }
+            session.didExceedThreshold = true
+            dragSession = session
+        }
+        let dx = currentScreen.x - session.initialMouseScreen.x
+        let dy = currentScreen.y - session.initialMouseScreen.y
+        let nextOrigin = NSPoint(
+            x: (session.initialWindowOrigin.x + dx).rounded(),
+            y: (session.initialWindowOrigin.y + dy).rounded()
+        )
+        window.setFrameOrigin(nextOrigin)
+        onWindowOriginDragged(nextOrigin)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let session = dragSession else { return }
+        dragSession = nil
+        if !session.didExceedThreshold {
             onStatusTap()
         }
     }

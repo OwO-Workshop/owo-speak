@@ -895,6 +895,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public static let defaultDisplayMode = "boring"
     public static let defaultDisplayBiome = "ancient-temple"
     public static let defaultDisplayPalette = "slate-dark"
+    public static let defaultPanelPosition = "bottom"
     public static let supportedBiomes: Set<String> = [
         "ancient-temple", "space", "christmas", "cozy-studio", "deep-ocean",
         "sakura-shrine", "cyber-arcade", "enchanted-forest", "fourth-of-july", "halloween",
@@ -914,6 +915,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public let computeUnits: String
     public let overlayTTLMs: UInt64
     public let nativeMinimalOnly: Bool
+    public let panelPosition: String
 
     /// Resolved skin slug before `NATIVE_MINIMAL_ONLY` enforcement (`skinOverride` else `display.mode`).
     public var skin: String {
@@ -934,6 +936,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         case computeUnits = "speak.compute_units"
         case overlayTTLMs = "speak.overlay_ttl_ms"
         case nativeMinimalOnly = "speak.native_minimal_only"
+        case panelPosition = "speak.position"
     }
 
     public init(
@@ -945,7 +948,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         encrypt: Bool = false,
         computeUnits: String = CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue,
         overlayTTLMs: UInt64 = OwoCtlConstants.defaultOverlayTTLMs,
-        nativeMinimalOnly: Bool = false
+        nativeMinimalOnly: Bool = false,
+        panelPosition: String = SpeakRuntimeConfig.defaultPanelPosition
     ) {
         self.skinOverride = Self.normalizeSkinOverride(skinOverride)
         self.displayMode = Self.normalizeDisplayMode(displayMode)
@@ -956,6 +960,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         self.computeUnits = Self.normalizeComputeUnits(computeUnits)
         self.overlayTTLMs = Self.clampOverlayTTL(overlayTTLMs)
         self.nativeMinimalOnly = nativeMinimalOnly
+        self.panelPosition = Self.normalizePanelPosition(panelPosition)
     }
 
     /// Source-compatible convenience initializer preserving `SpeakRuntimeConfig(skin:...)` callers.
@@ -964,7 +969,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         encrypt: Bool = false,
         computeUnits: String = CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue,
         overlayTTLMs: UInt64 = OwoCtlConstants.defaultOverlayTTLMs,
-        nativeMinimalOnly: Bool = false
+        nativeMinimalOnly: Bool = false,
+        panelPosition: String = SpeakRuntimeConfig.defaultPanelPosition
     ) {
         self.init(
             skinOverride: skin,
@@ -975,7 +981,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             encrypt: encrypt,
             computeUnits: computeUnits,
             overlayTTLMs: overlayTTLMs,
-            nativeMinimalOnly: nativeMinimalOnly
+            nativeMinimalOnly: nativeMinimalOnly,
+            panelPosition: panelPosition
         )
     }
 
@@ -993,6 +1000,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             ?? CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue
         let rawTTL = try c.decodeIfPresent(UInt64.self, forKey: .overlayTTLMs) ?? OwoCtlConstants.defaultOverlayTTLMs
         let rawMinimal = try c.decodeIfPresent(Bool.self, forKey: .nativeMinimalOnly) ?? false
+        let rawPosition = try c.decodeIfPresent(String.self, forKey: .panelPosition) ?? Self.defaultPanelPosition
         self.init(
             skinOverride: rawSkin,
             displayMode: rawMode,
@@ -1002,7 +1010,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             encrypt: rawEncrypt,
             computeUnits: rawUnits,
             overlayTTLMs: rawTTL,
-            nativeMinimalOnly: rawMinimal
+            nativeMinimalOnly: rawMinimal,
+            panelPosition: rawPosition
         )
     }
 
@@ -1017,6 +1026,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         try c.encode(computeUnits, forKey: .computeUnits)
         try c.encode(overlayTTLMs, forKey: .overlayTTLMs)
         try c.encode(nativeMinimalOnly, forKey: .nativeMinimalOnly)
+        try c.encode(panelPosition, forKey: .panelPosition)
     }
 
     public var computeMode: CoreMLANEASREngine.ComputeMode {
@@ -1057,6 +1067,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         let overlayTTL = lookupSpeak("speak.overlay_ttl_ms", shortKey: "overlay_ttl_ms")?.uint64Value ?? defaults.overlayTTLMs
         let nativeMinimalOnly = lookupSpeak("speak.native_minimal_only", shortKey: "native_minimal_only")?.boolValue
             ?? defaults.nativeMinimalOnly
+        let panelPosition = lookupSpeak("speak.position", shortKey: "position")?.stringValue
+            ?? defaults.panelPosition
 
         return SpeakRuntimeConfig(
             skinOverride: skinOverride,
@@ -1067,7 +1079,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             encrypt: encrypt,
             computeUnits: computeUnits,
             overlayTTLMs: overlayTTL,
-            nativeMinimalOnly: nativeMinimalOnly
+            nativeMinimalOnly: nativeMinimalOnly,
+            panelPosition: panelPosition
         )
     }
 
@@ -1135,5 +1148,9 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
 
     private static func clampOverlayTTL(_ raw: UInt64) -> UInt64 {
         min(max(raw, minOverlayTTLMs), maxOverlayTTLMs)
+    }
+
+    private static func normalizePanelPosition(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "top" ? "top" : defaultPanelPosition
     }
 }

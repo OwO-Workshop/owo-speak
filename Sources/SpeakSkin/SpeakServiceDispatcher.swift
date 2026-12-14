@@ -21,6 +21,7 @@ public struct SpeakCLIOptions: Sendable, Equatable {
     public var palette: String?
     public var phaseMs: UInt64 = 0
     public var state: String = "idle"
+    public var collapsed = false
     public var outPath: String?
     public var nativeMinimalOnly = false
     public var doctorFix = false
@@ -103,9 +104,11 @@ public struct SpeakCLIOptions: Sendable, Equatable {
                 opts.state = args[idx]
             case "--native-minimal-only":
                 opts.nativeMinimalOnly = true
+            case "--collapsed":
+                opts.collapsed = true
             default:
                 throw SpeakCLIParseError.usage(
-                    "Unknown argument '\(arg)'. Expected --headless | --window | --doctor [--fix] | --manifest | --self-capture [path] [--skin <id>] [--biome <slug>] [--palette <slug>] [--phase-ms <n>] [--state <idle|listening|transcribing|done|error>] [--native-minimal-only] [--live-audio] [--fixture-audio] [--xpc-asr]"
+                    "Unknown argument '\(arg)'. Expected --headless | --window | --doctor [--fix] | --manifest | --self-capture [path] [--skin <id>] [--biome <slug>] [--palette <slug>] [--phase-ms <n>] [--state <idle|listening|transcribing|done|error>] [--collapsed] [--native-minimal-only] [--live-audio] [--fixture-audio] [--xpc-asr]"
                 )
             }
             idx += 1
@@ -145,6 +148,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     public let lkgConfigURL: URL?
     public let shmDirectory: URL
     private var nextStreamID: UInt32 = 1
+    private var _latestConfig: SpeakRuntimeConfig
     private var _configRefresher: (@Sendable () throws -> SpeakRuntimeConfig)?
     private var _onSkinChange: (@Sendable (any SpeakSkin) -> Void)?
     private var _onConfigApplied: (@Sendable (SpeakRuntimeConfig) -> Void)?
@@ -157,7 +161,8 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         capturesRoot: URL? = nil,
         lkgConfigURL: URL? = nil,
         shmDirectory: URL? = nil,
-        configRefresher: (@Sendable () throws -> SpeakRuntimeConfig)? = nil
+        configRefresher: (@Sendable () throws -> SpeakRuntimeConfig)? = nil,
+        initialConfig: SpeakRuntimeConfig = .defaultConfig
     ) {
         self.controller = controller
         self.skinRegistry = skinRegistry
@@ -166,6 +171,11 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         self.lkgConfigURL = lkgConfigURL
         self.shmDirectory = shmDirectory ?? controller.vault.rootDirectory.appendingPathComponent("shm", isDirectory: true)
         self._configRefresher = configRefresher
+        self._latestConfig = initialConfig
+    }
+
+    public var latestConfig: SpeakRuntimeConfig {
+        callbackLock.withLock { _latestConfig }
     }
 
     public var onSkinChange: (@Sendable (any SpeakSkin) -> Void)? {
@@ -191,6 +201,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         }
         let (active, skinCallback, configCallback) = callbackLock.withLock {
             () -> (any SpeakSkin, (@Sendable (any SpeakSkin) -> Void)?, (@Sendable (SpeakRuntimeConfig) -> Void)?) in
+            _latestConfig = config
             let selected = skinRegistry.applyConfig(config)
             controller.setActiveSkinID(selected.id.rawValue)
             return (selected, _onSkinChange, _onConfigApplied)
@@ -797,7 +808,8 @@ public enum SpeakDaemonBootstrap {
                 injector: injector,
                 lkgConfigURL: resolvedLKGURL,
                 shmDirectory: shmDir,
-                configRefresher: refresher
+                configRefresher: refresher,
+                initialConfig: runtimeConfig
             )
 
             return SpeakDaemonStack(

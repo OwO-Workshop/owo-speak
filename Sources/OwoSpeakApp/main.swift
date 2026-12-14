@@ -124,7 +124,8 @@ private func runSelfCapture(_ opts: SpeakCLIOptions) throws {
         request: req,
         skin: registry.currentSkin,
         state: sampleState,
-        phaseMs: opts.phaseMs
+        phaseMs: opts.phaseMs,
+        presentation: opts.collapsed ? .collapsed : .full
     )
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -452,6 +453,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
 
         let panelHost = SpeakPanelHost(
             skin: stack.skinRegistry.currentSkin,
+            position: SpeakPanelPosition.resolve(stack.initialConfig.panelPosition),
             onCancelTap: {
                 enqueueCancelDictation(on: actionQueue, controller: controller)
             },
@@ -503,6 +505,13 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         dispatcher.onSkinChange = SpeakDetachedDispatch.bridgeToMainActor { [weak panelHost] in
             panelHost?.apply(skin: stack.skinRegistry.currentSkin)
         }
+        dispatcher.onConfigApplied = SpeakDetachedDispatch.bridgeToMainActor { [weak panelHost] in
+            guard let panelHost else { return }
+            let nextPosition = SpeakPanelPosition.resolve(dispatcher.latestConfig.panelPosition)
+            if panelHost.appliedPosition != nextPosition {
+                panelHost.applyPosition(nextPosition)
+            }
+        }
 
         if opts.useLiveAudio {
             let usingTap = hotkeyMonitor.start(
@@ -528,6 +537,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             controller.onStateChange = nil
             controller.onDictationDelivered = nil
             dispatcher.onSkinChange = nil
+            dispatcher.onConfigApplied = nil
             hotkeyMonitor.stop()
             sigintSource.cancel()
             sigtermSource.cancel()
