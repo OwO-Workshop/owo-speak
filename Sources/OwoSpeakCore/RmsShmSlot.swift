@@ -198,7 +198,7 @@ public final class RmsShmSlot: @unchecked Sendable {
         for attempt in 0..<attempts {
             let seq1 = seqPtr.pointee.load(ordering: .acquiring)
             if (seq1 & 1) != 0 {
-                if (attempt & 3) == 3 { _ = Darwin.sched_yield() }
+                Self.seqlockBackoff(attempt: attempt)
                 continue
             }
             let payloadLen = Int(payloadLenPtr.pointee.load(ordering: .relaxed))
@@ -206,7 +206,7 @@ public final class RmsShmSlot: @unchecked Sendable {
             if payloadLen != Self.payloadBytes {
                 atomicMemoryFence(ordering: .acquiring)
                 if seqPtr.pointee.load(ordering: .relaxed) != seq1 {
-                    if (attempt & 3) == 3 { _ = Darwin.sched_yield() }
+                    Self.seqlockBackoff(attempt: attempt)
                     continue
                 }
                 throw OwoCtlError.invalidFrame(
@@ -222,9 +222,18 @@ public final class RmsShmSlot: @unchecked Sendable {
             if seq1 == seq2 {
                 return (seq1, flags)
             }
-            if (attempt & 3) == 3 { _ = Darwin.sched_yield() }
+            Self.seqlockBackoff(attempt: attempt)
         }
         throw OwoCtlError.timeout("shm seqlock read exceeded retry budget under concurrent writes")
+    }
+
+    private static func seqlockBackoff(attempt: Int) {
+        if attempt >= 16 && (attempt & 15) == 15 {
+            // Brief sleep after initial fast yields survives OS/VM writer preemption mid-write.
+            Darwin.usleep(100)
+        } else if (attempt & 3) == 3 {
+            _ = Darwin.sched_yield()
+        }
     }
 
     // MARK: - Darwin Syscall Helpers

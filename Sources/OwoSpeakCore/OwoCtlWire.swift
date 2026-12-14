@@ -887,6 +887,28 @@ public struct SpeakInjectBatchParams: Sendable, Equatable, Codable {
     }
 }
 
+/// Single `config.set` key/value entry for `speak.*` settings sync.
+public struct SpeakConfigEntry: Sendable, Equatable {
+    public let key: String
+    public let value: JSONValue
+
+    public init(key: String, value: JSONValue) {
+        self.key = key
+        self.value = value
+    }
+}
+
+/// Deterministic plan produced when reconciling standalone `lkg-config.json` edits against `owod` `config.get`.
+public struct StandaloneReconciliationPlan: Sendable, Equatable {
+    public let entriesToSeed: [SpeakConfigEntry]
+    public let mergedConfig: SpeakRuntimeConfig
+
+    public init(entriesToSeed: [SpeakConfigEntry], mergedConfig: SpeakRuntimeConfig) {
+        self.entriesToSeed = entriesToSeed
+        self.mergedConfig = mergedConfig
+    }
+}
+
 /// Runtime product configuration hydrated from `owod` `config.get` (`owo-component.json:35-75`)
 /// and persisted atomically (`0600`) to `~/.owo/products/speak/lkg-config.json` for standalone fallback.
 public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
@@ -896,6 +918,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public static let defaultDisplayBiome = "ancient-temple"
     public static let defaultDisplayPalette = "slate-dark"
     public static let defaultPanelPosition = "bottom"
+    public static let defaultAutoPaste = true
+    public static let defaultLanguage = "en-US"
     public static let supportedBiomes: Set<String> = [
         "ancient-temple", "space", "christmas", "cozy-studio", "deep-ocean",
         "sakura-shrine", "cyber-arcade", "enchanted-forest", "fourth-of-july", "halloween",
@@ -904,6 +928,17 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         "slate-dark", "graphite", "paper-light", "nord-clean",
     ]
     public static let defaultConfig = SpeakRuntimeConfig()
+
+    private static let knownSpeakKeys: [(dotted: String, short: String)] = [
+        ("speak.skin", "skin"),
+        ("speak.position", "position"),
+        ("speak.encrypt", "encrypt"),
+        ("speak.compute_units", "compute_units"),
+        ("speak.overlay_ttl_ms", "overlay_ttl_ms"),
+        ("speak.native_minimal_only", "native_minimal_only"),
+        ("speak.auto_paste", "auto_paste"),
+        ("speak.language", "language"),
+    ]
 
     /// Explicit `speak.skin` override when configured (and not `"auto"` / empty); `nil` defers to `display.mode`.
     public let skinOverride: String?
@@ -916,6 +951,9 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public let overlayTTLMs: UInt64
     public let nativeMinimalOnly: Bool
     public let panelPosition: String
+    public let autoPaste: Bool
+    public let language: String
+    public let standaloneDirtyKeys: [String]
 
     /// Resolved skin slug before `NATIVE_MINIMAL_ONLY` enforcement (`skinOverride` else `display.mode`).
     public var skin: String {
@@ -937,6 +975,9 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         case overlayTTLMs = "speak.overlay_ttl_ms"
         case nativeMinimalOnly = "speak.native_minimal_only"
         case panelPosition = "speak.position"
+        case autoPaste = "speak.auto_paste"
+        case language = "speak.language"
+        case standaloneDirtyKeys = "standalone_dirty_keys"
     }
 
     public init(
@@ -949,7 +990,10 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         computeUnits: String = CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue,
         overlayTTLMs: UInt64 = OwoCtlConstants.defaultOverlayTTLMs,
         nativeMinimalOnly: Bool = false,
-        panelPosition: String = SpeakRuntimeConfig.defaultPanelPosition
+        panelPosition: String = SpeakRuntimeConfig.defaultPanelPosition,
+        autoPaste: Bool = SpeakRuntimeConfig.defaultAutoPaste,
+        language: String = SpeakRuntimeConfig.defaultLanguage,
+        standaloneDirtyKeys: [String] = []
     ) {
         self.skinOverride = Self.normalizeSkinOverride(skinOverride)
         self.displayMode = Self.normalizeDisplayMode(displayMode)
@@ -961,6 +1005,9 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         self.overlayTTLMs = Self.clampOverlayTTL(overlayTTLMs)
         self.nativeMinimalOnly = nativeMinimalOnly
         self.panelPosition = Self.normalizePanelPosition(panelPosition)
+        self.autoPaste = autoPaste
+        self.language = Self.normalizeLanguage(language)
+        self.standaloneDirtyKeys = Self.normalizeDirtyKeys(standaloneDirtyKeys)
     }
 
     /// Source-compatible convenience initializer preserving `SpeakRuntimeConfig(skin:...)` callers.
@@ -970,7 +1017,10 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         computeUnits: String = CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue,
         overlayTTLMs: UInt64 = OwoCtlConstants.defaultOverlayTTLMs,
         nativeMinimalOnly: Bool = false,
-        panelPosition: String = SpeakRuntimeConfig.defaultPanelPosition
+        panelPosition: String = SpeakRuntimeConfig.defaultPanelPosition,
+        autoPaste: Bool = SpeakRuntimeConfig.defaultAutoPaste,
+        language: String = SpeakRuntimeConfig.defaultLanguage,
+        standaloneDirtyKeys: [String] = []
     ) {
         self.init(
             skinOverride: skin,
@@ -982,7 +1032,10 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             computeUnits: computeUnits,
             overlayTTLMs: overlayTTLMs,
             nativeMinimalOnly: nativeMinimalOnly,
-            panelPosition: panelPosition
+            panelPosition: panelPosition,
+            autoPaste: autoPaste,
+            language: language,
+            standaloneDirtyKeys: standaloneDirtyKeys
         )
     }
 
@@ -1001,6 +1054,9 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         let rawTTL = try c.decodeIfPresent(UInt64.self, forKey: .overlayTTLMs) ?? OwoCtlConstants.defaultOverlayTTLMs
         let rawMinimal = try c.decodeIfPresent(Bool.self, forKey: .nativeMinimalOnly) ?? false
         let rawPosition = try c.decodeIfPresent(String.self, forKey: .panelPosition) ?? Self.defaultPanelPosition
+        let rawAutoPaste = try c.decodeIfPresent(Bool.self, forKey: .autoPaste) ?? Self.defaultAutoPaste
+        let rawLanguage = try c.decodeIfPresent(String.self, forKey: .language) ?? Self.defaultLanguage
+        let rawDirty = try c.decodeIfPresent([String].self, forKey: .standaloneDirtyKeys) ?? []
         self.init(
             skinOverride: rawSkin,
             displayMode: rawMode,
@@ -1011,7 +1067,10 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             computeUnits: rawUnits,
             overlayTTLMs: rawTTL,
             nativeMinimalOnly: rawMinimal,
-            panelPosition: rawPosition
+            panelPosition: rawPosition,
+            autoPaste: rawAutoPaste,
+            language: rawLanguage,
+            standaloneDirtyKeys: rawDirty
         )
     }
 
@@ -1027,6 +1086,11 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         try c.encode(overlayTTLMs, forKey: .overlayTTLMs)
         try c.encode(nativeMinimalOnly, forKey: .nativeMinimalOnly)
         try c.encode(panelPosition, forKey: .panelPosition)
+        try c.encode(autoPaste, forKey: .autoPaste)
+        try c.encode(language, forKey: .language)
+        if !standaloneDirtyKeys.isEmpty {
+            try c.encode(standaloneDirtyKeys, forKey: .standaloneDirtyKeys)
+        }
     }
 
     public var computeMode: CoreMLANEASREngine.ComputeMode {
@@ -1069,6 +1133,10 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             ?? defaults.nativeMinimalOnly
         let panelPosition = lookupSpeak("speak.position", shortKey: "position")?.stringValue
             ?? defaults.panelPosition
+        let autoPaste = lookupSpeak("speak.auto_paste", shortKey: "auto_paste")?.boolValue
+            ?? defaults.autoPaste
+        let language = lookupSpeak("speak.language", shortKey: "language")?.stringValue
+            ?? defaults.language
 
         return SpeakRuntimeConfig(
             skinOverride: skinOverride,
@@ -1080,7 +1148,181 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             computeUnits: computeUnits,
             overlayTTLMs: overlayTTL,
             nativeMinimalOnly: nativeMinimalOnly,
-            panelPosition: panelPosition
+            panelPosition: panelPosition,
+            autoPaste: autoPaste,
+            language: language
+        )
+    }
+
+    /// Returns the set of known `speak.*` keys explicitly present (non-null) in a raw `owod` `config.get` payload.
+    public static func explicitSpeakKeys(inConfigResult result: [String: JSONValue]) -> Set<String> {
+        let root = result["config"]?.objectValue ?? result
+        let nestedSpeak = root["speak"]?.objectValue
+        var present = Set<String>()
+        for (dotted, short) in knownSpeakKeys {
+            let val = root[dotted] ?? nestedSpeak?[short]
+            if let val, val != .null {
+                present.insert(dotted)
+            }
+        }
+        return present
+    }
+
+    /// Returns the current wire `JSONValue` for a supported `speak.*` setting key.
+    public func jsonValue(forSpeakKey key: String) -> JSONValue? {
+        switch key {
+        case "speak.skin": return .string(skinOverride ?? "auto")
+        case "speak.position": return .string(panelPosition)
+        case "speak.encrypt": return .bool(encrypt)
+        case "speak.compute_units": return .string(computeUnits)
+        case "speak.overlay_ttl_ms": return .uint(overlayTTLMs)
+        case "speak.native_minimal_only": return .bool(nativeMinimalOnly)
+        case "speak.auto_paste": return .bool(autoPaste)
+        case "speak.language": return .string(language)
+        default: return nil
+        }
+    }
+
+    /// Returns a validated copy with one `speak.*` setting updated, refusing `display.*` and unknown keys fail-closed.
+    public func updatingSpeakSetting(
+        key: String,
+        value: JSONValue,
+        markStandaloneDirty: Bool
+    ) throws -> SpeakRuntimeConfig {
+        guard key.hasPrefix("speak.") else {
+            throw OwoCtlError.invalidParams("role=product can only write speak.* settings; refused '\(key)'")
+        }
+
+        var nextSkin = skinOverride
+        var nextEncrypt = encrypt
+        var nextComputeUnits = computeUnits
+        var nextOverlayTTL = overlayTTLMs
+        var nextNativeMinimalOnly = nativeMinimalOnly
+        var nextPanelPosition = panelPosition
+        var nextAutoPaste = autoPaste
+        var nextLanguage = language
+
+        switch key {
+        case "speak.skin":
+            guard let raw = value.stringValue else {
+                throw OwoCtlError.invalidParams("speak.skin requires a string value")
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed == "native-minimal" || trimmed == "pixel-biome" || trimmed == "auto" || trimmed.isEmpty else {
+                throw OwoCtlError.invalidParams("unsupported speak.skin '\(raw)'")
+            }
+            nextSkin = Self.normalizeSkinOverride(trimmed)
+        case "speak.position":
+            guard let raw = value.stringValue else {
+                throw OwoCtlError.invalidParams("speak.position requires a string value")
+            }
+            let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard lower == "bottom" || lower == "top" else {
+                throw OwoCtlError.invalidParams("unsupported speak.position '\(raw)'")
+            }
+            nextPanelPosition = lower
+        case "speak.encrypt":
+            guard let b = value.boolValue else {
+                throw OwoCtlError.invalidParams("speak.encrypt requires a boolean value")
+            }
+            nextEncrypt = b
+        case "speak.compute_units":
+            guard let raw = value.stringValue, CoreMLANEASREngine.ComputeMode(rawValue: raw) != nil else {
+                throw OwoCtlError.invalidParams("speak.compute_units requires 'cpuAndNeuralEngine' or 'cpuAndGPU'")
+            }
+            nextComputeUnits = raw
+        case "speak.overlay_ttl_ms":
+            guard let ttl = value.uint64Value, (Self.minOverlayTTLMs...Self.maxOverlayTTLMs).contains(ttl) else {
+                throw OwoCtlError.invalidParams("speak.overlay_ttl_ms must be \(Self.minOverlayTTLMs)...\(Self.maxOverlayTTLMs)")
+            }
+            nextOverlayTTL = ttl
+        case "speak.native_minimal_only":
+            guard let b = value.boolValue else {
+                throw OwoCtlError.invalidParams("speak.native_minimal_only requires a boolean value")
+            }
+            nextNativeMinimalOnly = b
+        case "speak.auto_paste":
+            guard let b = value.boolValue else {
+                throw OwoCtlError.invalidParams("speak.auto_paste requires a boolean value")
+            }
+            nextAutoPaste = b
+        case "speak.language":
+            guard let raw = value.stringValue else {
+                throw OwoCtlError.invalidParams("speak.language requires a string value")
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            try OwoCtlValidators.validatePrintableField(trimmed, field: "speak.language", maxLen: 32)
+            nextLanguage = trimmed
+        default:
+            throw OwoCtlError.invalidParams("unsupported speak setting '\(key)'")
+        }
+
+        var nextDirty = standaloneDirtyKeys
+        if markStandaloneDirty {
+            nextDirty.append(key)
+        }
+
+        return SpeakRuntimeConfig(
+            skinOverride: nextSkin,
+            displayMode: displayMode,
+            displayBiome: displayBiome,
+            displayPalette: displayPalette,
+            reduceMotion: reduceMotion,
+            encrypt: nextEncrypt,
+            computeUnits: nextComputeUnits,
+            overlayTTLMs: nextOverlayTTL,
+            nativeMinimalOnly: nextNativeMinimalOnly,
+            panelPosition: nextPanelPosition,
+            autoPaste: nextAutoPaste,
+            language: nextLanguage,
+            standaloneDirtyKeys: nextDirty
+        )
+    }
+
+    public func withStandaloneDirtyKeys(_ keys: [String]) -> SpeakRuntimeConfig {
+        SpeakRuntimeConfig(
+            skinOverride: skinOverride,
+            displayMode: displayMode,
+            displayBiome: displayBiome,
+            displayPalette: displayPalette,
+            reduceMotion: reduceMotion,
+            encrypt: encrypt,
+            computeUnits: computeUnits,
+            overlayTTLMs: overlayTTLMs,
+            nativeMinimalOnly: nativeMinimalOnly,
+            panelPosition: panelPosition,
+            autoPaste: autoPaste,
+            language: language,
+            standaloneDirtyKeys: keys
+        )
+    }
+
+    public func clearingStandaloneDirtyKeys() -> SpeakRuntimeConfig {
+        withStandaloneDirtyKeys([])
+    }
+
+    /// Reconciles standalone dirty `speak.*` keys against `owod`'s explicit config:
+    /// keys unset in `owod` are scheduled for `config.set` seeding; explicit `owod` values always win.
+    public static func reconcileStandalone(
+        localLKG: SpeakRuntimeConfig,
+        remoteConfigResult: [String: JSONValue]
+    ) -> StandaloneReconciliationPlan {
+        let remoteExplicit = explicitSpeakKeys(inConfigResult: remoteConfigResult)
+        var merged = parse(fromConfigResult: remoteConfigResult)
+        var entriesToSeed: [SpeakConfigEntry] = []
+
+        for key in localLKG.standaloneDirtyKeys where key.hasPrefix("speak.") {
+            guard !remoteExplicit.contains(key), let localVal = localLKG.jsonValue(forSpeakKey: key) else {
+                continue
+            }
+            entriesToSeed.append(SpeakConfigEntry(key: key, value: localVal))
+            if let applied = try? merged.updatingSpeakSetting(key: key, value: localVal, markStandaloneDirty: false) {
+                merged = applied
+            }
+        }
+        return StandaloneReconciliationPlan(
+            entriesToSeed: entriesToSeed,
+            mergedConfig: merged.clearingStandaloneDirtyKeys()
         )
     }
 
@@ -1152,5 +1394,20 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
 
     private static func normalizePanelPosition(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "top" ? "top" : defaultPanelPosition
+    }
+
+    private static func normalizeLanguage(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 32,
+              !trimmed.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F })
+        else {
+            return defaultLanguage
+        }
+        return trimmed
+    }
+
+    private static func normalizeDirtyKeys(_ raw: [String]) -> [String] {
+        let allowed = Set(knownSpeakKeys.map(\.dotted))
+        return Array(Set(raw.filter { allowed.contains($0) })).sorted()
     }
 }

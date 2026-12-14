@@ -150,9 +150,13 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     private var nextStreamID: UInt32 = 1
     private var _latestConfig: SpeakRuntimeConfig
     private var _configRefresher: (@Sendable () throws -> SpeakRuntimeConfig)?
+    private var _configWriter: (@Sendable ([SpeakConfigEntry]) throws -> Void)?
+    private var _isStandaloneProvider: (@Sendable () -> Bool)?
     private var _onSkinChange: (@Sendable (any SpeakSkin) -> Void)?
     private var _onConfigApplied: (@Sendable (SpeakRuntimeConfig) -> Void)?
     private var _onConfigRefreshError: (@Sendable (any Error) -> Void)?
+    private var _onPanelOpen: (@Sendable (SpeakPanelTab?) -> Void)?
+    private var _onPanelClose: (@Sendable () -> Void)?
 
     public init(
         controller: SpeakController,
@@ -162,6 +166,8 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         lkgConfigURL: URL? = nil,
         shmDirectory: URL? = nil,
         configRefresher: (@Sendable () throws -> SpeakRuntimeConfig)? = nil,
+        configWriter: (@Sendable ([SpeakConfigEntry]) throws -> Void)? = nil,
+        isStandaloneProvider: (@Sendable () -> Bool)? = nil,
         initialConfig: SpeakRuntimeConfig = .defaultConfig
     ) {
         self.controller = controller
@@ -171,11 +177,18 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         self.lkgConfigURL = lkgConfigURL
         self.shmDirectory = shmDirectory ?? controller.vault.rootDirectory.appendingPathComponent("shm", isDirectory: true)
         self._configRefresher = configRefresher
+        self._configWriter = configWriter
+        self._isStandaloneProvider = isStandaloneProvider
         self._latestConfig = initialConfig
     }
 
     public var latestConfig: SpeakRuntimeConfig {
         callbackLock.withLock { _latestConfig }
+    }
+
+    public var isStandalone: Bool {
+        let (provider, hasWriter) = callbackLock.withLock { (_isStandaloneProvider, _configWriter != nil) }
+        return provider?() ?? !hasWriter
     }
 
     public var onSkinChange: (@Sendable (any SpeakSkin) -> Void)? {
@@ -191,6 +204,40 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     public var onConfigRefreshError: (@Sendable (any Error) -> Void)? {
         get { callbackLock.withLock { _onConfigRefreshError } }
         set { callbackLock.withLock { _onConfigRefreshError = newValue } }
+    }
+
+    public var onPanelOpen: (@Sendable (SpeakPanelTab?) -> Void)? {
+        get { callbackLock.withLock { _onPanelOpen } }
+        set { callbackLock.withLock { _onPanelOpen = newValue } }
+    }
+
+    public var onPanelClose: (@Sendable () -> Void)? {
+        get { callbackLock.withLock { _onPanelClose } }
+        set { callbackLock.withLock { _onPanelClose = newValue } }
+    }
+
+    /// Applies a local user setting for a `speak.*` key (refusing `display.*` cleanly):
+    /// - Standalone: updates `SpeakRuntimeConfig`, records `key` in `standaloneDirtyKeys`, persists `0600` LKG, and hot-applies.
+    /// - Connected: writes via registered `owod` `config.set`, persists clean LKG, and hot-applies.
+    @discardableResult
+    public func applyLocalUserSetting(key: String, value: JSONValue) throws -> SpeakRuntimeConfig {
+        let standalone = isStandalone
+        let current = latestConfig
+        let next = try current.updatingSpeakSetting(key: key, value: value, markStandaloneDirty: standalone)
+
+        if !standalone {
+            guard let writer = callbackLock.withLock({ _configWriter }) else {
+                throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod config writer unavailable")
+            }
+            try writer([SpeakConfigEntry(key: key, value: value)])
+        }
+
+        let persisted = standalone ? next : next.clearingStandaloneDirtyKeys()
+        if let lkgConfigURL {
+            try SpeakRuntimeConfig.saveLKG(persisted, to: lkgConfigURL)
+        }
+        applyRuntimeConfig(persisted)
+        return persisted
     }
 
     /// Hot-applies a validated `SpeakRuntimeConfig` snapshot to vault, lease TTL, skin registry, and callbacks.
@@ -388,6 +435,30 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                 "display_mode": .string(active.displayMode),
                 "native_minimal_only": .bool(skinRegistry.isNativeMinimalOnlyEnforced),
             ]
+
+        case "speak.panel_open":
+            let parsedTab: SpeakPanelTab?
+            if let rawTab = arguments["tab"]?.stringValue {
+                guard let tab = SpeakPanelTab(rawValue: rawTab) else {
+                    throw OwoCtlError.invalidParams("unsupported panel tab '\(rawTab)'")
+                }
+                parsedTab = tab
+            } else if let tabVal = arguments["tab"], tabVal != .null {
+                throw OwoCtlError.invalidParams("speak.panel_open 'tab' must be a string")
+            } else {
+                parsedTab = nil
+            }
+            let callback = callbackLock.withLock { _onPanelOpen }
+            callback?(parsedTab)
+            return [
+                "open": .bool(true),
+                "tab": parsedTab.map { .string($0.rawValue) } ?? .null,
+            ]
+
+        case "speak.panel_close":
+            let callback = callbackLock.withLock { _onPanelClose }
+            callback?()
+            return ["open": .bool(false)]
 
         default:
             return try controller.handleServiceCall(command: commandName, arguments: arguments, context: callContext)
@@ -635,13 +706,16 @@ public enum SpeakDaemonBootstrap {
             let helloRes = try inbound.handshake(.speakDefault())
 
             // Hydrate config and subscribe BEFORE `register` so inbound `service.call` never races startup RPCs.
-            let hydratedConfig: SpeakRuntimeConfig
+            let localLKG = try SpeakRuntimeConfig.loadLKG(from: lkgConfigURL)
+            let rawRemoteConfig: [String: JSONValue]?
+            let fetchedConfig: SpeakRuntimeConfig
             do {
-                let fetched = try inbound.fetchConfig(file: "config")
-                try SpeakRuntimeConfig.saveLKG(fetched, to: lkgConfigURL)
-                hydratedConfig = fetched
+                let raw = try inbound.fetchRawConfig(file: "config")
+                rawRemoteConfig = raw
+                fetchedConfig = SpeakRuntimeConfig.parse(fromConfigResult: raw)
             } catch OwoCtlError.remoteError {
-                hydratedConfig = try SpeakRuntimeConfig.loadLKG(from: lkgConfigURL) ?? .defaultConfig
+                rawRemoteConfig = nil
+                fetchedConfig = localLKG ?? .defaultConfig
             }
             do {
                 _ = try inbound.subscribeEvents(EventSubscribeParams(topics: ["config.changed"]))
@@ -651,6 +725,30 @@ public enum SpeakDaemonBootstrap {
 
             let manifest = SpeakController.buildAbilityManifest()
             let reg = try inbound.register(.speakDefault(abilities: manifest))
+
+            // First-connect reconciliation runs AFTER `register` (owod requires registered role=product for config.set).
+            let hydratedConfig: SpeakRuntimeConfig
+            if let rawRemoteConfig {
+                if let localLKG, !localLKG.standaloneDirtyKeys.isEmpty {
+                    let plan = SpeakRuntimeConfig.reconcileStandalone(localLKG: localLKG, remoteConfigResult: rawRemoteConfig)
+                    if !plan.entriesToSeed.isEmpty {
+                        do {
+                            _ = try inbound.setConfigEntries(plan.entriesToSeed)
+                            hydratedConfig = plan.mergedConfig
+                        } catch OwoCtlError.remoteError(let errObj) {
+                            onStartupWarning?("Warning: owo-speak failed to seed standalone settings to owod: \(errObj.message)")
+                            hydratedConfig = plan.mergedConfig.withStandaloneDirtyKeys(plan.entriesToSeed.map(\.key))
+                        }
+                    } else {
+                        hydratedConfig = plan.mergedConfig
+                    }
+                } else {
+                    hydratedConfig = fetchedConfig
+                }
+                try SpeakRuntimeConfig.saveLKG(hydratedConfig, to: lkgConfigURL)
+            } else {
+                hydratedConfig = fetchedConfig
+            }
 
             // Dedicated outbound session keeps `hw.*` and `config.changed` re-fetch RPCs off the inbound serve loop.
             let outbound = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: socketPath)
@@ -802,6 +900,12 @@ public enum SpeakDaemonBootstrap {
                 }
                 return try outbound.fetchConfig(file: "config")
             }
+            let configWriter: @Sendable ([SpeakConfigEntry]) throws -> Void = { entries in
+                guard let inbound = sessionBridge.inbound else {
+                    throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod disconnected")
+                }
+                _ = try inbound.setConfigEntries(entries)
+            }
             let dispatcher = SpeakServiceDispatcher(
                 controller: controller,
                 skinRegistry: skinRegistry,
@@ -809,6 +913,8 @@ public enum SpeakDaemonBootstrap {
                 lkgConfigURL: resolvedLKGURL,
                 shmDirectory: shmDir,
                 configRefresher: refresher,
+                configWriter: configWriter,
+                isStandaloneProvider: { sessionBridge.inbound == nil },
                 initialConfig: runtimeConfig
             )
 

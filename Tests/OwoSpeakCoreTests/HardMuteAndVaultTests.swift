@@ -663,6 +663,222 @@ final class HardMuteAndVaultTests: XCTestCase {
         XCTAssertEqual(gpuResult.computeUnits, "cpuAndGPU")
     }
 
+    func testSnippetsVaultCRUDPlaintextAndOwoeToggleCleanupAndSymlinkFailClosed() throws {
+        let tmpRoot = makeTempDir("vault-snippets")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let keyStore = InMemoryKeyStore()
+
+        let vault = try SpeakVault(rootDirectory: tmpRoot, encrypt: false, keyStore: keyStore)
+        XCTAssertEqual(try vault.listSnippets(), [])
+        XCTAssertEqual(vault.countSnippets(), 0)
+
+        let plain = SpeakSnippetRecord(
+            id: "snip-email",
+            trigger: "my email",
+            expansion: "ada@example.com",
+            enabled: true,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000
+        )
+        let plainURL = try vault.upsertSnippet(plain)
+        XCTAssertEqual(plainURL.pathExtension, "json")
+        XCTAssertEqual(filePermissions(plainURL.path), 0o600)
+        XCTAssertEqual(filePermissions(plainURL.deletingLastPathComponent().path), 0o700)
+        XCTAssertEqual(try vault.readSnippet(id: "snip-email"), plain)
+        XCTAssertEqual(try vault.listSnippets(), [plain])
+        XCTAssertEqual(vault.countSnippets(), 1)
+
+        // Toggle encryption on -> re-upsert writes .owoe with AAD "snippet:<id>" and removes legacy .json sibling.
+        vault.setEncryptionEnabled(true)
+        let updated = SpeakSnippetRecord(
+            id: "snip-email",
+            trigger: "my email",
+            expansion: "secret-ada@example.com",
+            enabled: true,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_005_000
+        )
+        let owoeURL = try vault.upsertSnippet(updated)
+        XCTAssertEqual(owoeURL.pathExtension, "owoe")
+        XCTAssertEqual(filePermissions(owoeURL.path), 0o600)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: plainURL.path))
+
+        let rawEnvelope = try Data(contentsOf: owoeURL)
+        XCTAssertEqual(rawEnvelope.prefix(4), Data("OWOE".utf8))
+        XCTAssertFalse(String(decoding: rawEnvelope, as: UTF8.self).contains("secret-ada"))
+        let key = try XCTUnwrap(try keyStore.loadMasterKey())
+        XCTAssertNoThrow(try OwoeCipher.decrypt(envelope: rawEnvelope, recordID: "snippet:snip-email", keyData: key))
+        XCTAssertThrowsError(try OwoeCipher.decrypt(envelope: rawEnvelope, recordID: "snippet:wrong-id", keyData: key))
+        XCTAssertEqual(try vault.readSnippet(id: "snip-email"), updated)
+
+        // Toggle encryption back off -> re-upsert writes .json and removes .owoe sibling.
+        vault.setEncryptionEnabled(false)
+        let plainAgainURL = try vault.upsertSnippet(plain)
+        XCTAssertEqual(plainAgainURL.pathExtension, "json")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: owoeURL.path))
+        XCTAssertEqual(try vault.readSnippet(id: "snip-email"), plain)
+
+        // Delete removes cleanly and returns false on second delete.
+        XCTAssertTrue(try vault.deleteSnippet(id: "snip-email"))
+        XCTAssertFalse(try vault.deleteSnippet(id: "snip-email"))
+        XCTAssertEqual(vault.countSnippets(), 0)
+        XCTAssertThrowsError(try vault.readSnippet(id: "snip-email")) { err in
+            XCTAssertEqual(err as? OwoeVaultError, .recordNotFound("snip-email"))
+        }
+
+        // Symlink & traversal IDs fail closed.
+        let brokenLink = plainURL.deletingLastPathComponent().appendingPathComponent("bad-link.owoe")
+        try FileManager.default.createSymbolicLink(atPath: brokenLink.path, withDestinationPath: "/nonexistent/snippet")
+        XCTAssertThrowsError(try vault.readSnippet(id: "bad-link")) { err in
+            guard case OwoeVaultError.symlinkRefused = err else {
+                return XCTFail("expected symlinkRefused, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try vault.listSnippets())
+        XCTAssertThrowsError(try vault.readSnippet(id: "../escape"))
+    }
+
+    func testExpandSnippetsCaseInsensitiveLongestFirstBoundariesAndControllerIntegration() throws {
+        let snippets = [
+            SpeakSnippetRecord(id: "s1", trigger: "email", expansion: "short@example.com", enabled: true, created_at_ms: 1, updated_at_ms: 1),
+            SpeakSnippetRecord(id: "s2", trigger: "my email", expansion: "ada@example.com", enabled: true, created_at_ms: 2, updated_at_ms: 2),
+            SpeakSnippetRecord(id: "s3", trigger: "disabled phrase", expansion: "NEVER", enabled: false, created_at_ms: 3, updated_at_ms: 3),
+            SpeakSnippetRecord(id: "s4", trigger: "cal link", expansion: "https://cal.example/cal link", enabled: true, created_at_ms: 4, updated_at_ms: 4),
+        ]
+
+        // Longest trigger wins over shorter suffix, case-insensitive, punctuation boundary respected, substring inside word untouched.
+        let expanded = expandSnippets(
+            in: "Send to MY EMAIL, not emailing, keep disabled phrase, and share Cal Link!",
+            snippets: snippets
+        )
+        XCTAssertEqual(
+            expanded,
+            "Send to ada@example.com, not emailing, keep disabled phrase, and share https://cal.example/cal link!"
+        )
+
+        // Controller dictation stop applies enabled snippets automatically (and meetings do not).
+        let tmpRoot = makeTempDir("vault-expand-ctrl")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let coordinator = HardMuteCoordinator(broker: MockHardwareOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(rootDirectory: tmpRoot, encrypt: false, keyStore: InMemoryKeyStore())
+        for snip in snippets {
+            try vault.upsertSnippet(snip)
+        }
+        let audio = FixtureAudioCaptureSource()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: coordinator,
+            audioSource: audio,
+            asrEngine: FixtureASREngine(transcript: "Reach me at My Email please"),
+            clock: clock
+        )
+
+        _ = try controller.startDictation(activeTarget: "Editor")
+        let samples = (0..<1_600).map { Float(sin(Double($0) * 0.15) * 0.4) }
+        audio.feed(frame: AudioFrame(samples: samples, sampleRateHz: 16_000))
+        let dictRec = try controller.stopDictation()
+        XCTAssertEqual(dictRec.text, "Reach me at ada@example.com please")
+
+        // Meeting transcript stays verbatim without dictation snippet expansion.
+        _ = try controller.startMeeting(title: "Design Sync")
+        audio.feed(frame: AudioFrame(samples: samples, sampleRateHz: 16_000))
+        let mtgRec = try controller.stopMeeting()
+        XCTAssertEqual(mtgRec.text, "Reach me at My Email please")
+    }
+
+    func testMeetingDeleteAndSnippetRPCsAndMetadataOnlyStatusCounts() throws {
+        let tmpRoot = makeTempDir("vault-rpc-counts")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let coordinator = HardMuteCoordinator(broker: MockHardwareOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(rootDirectory: tmpRoot, encrypt: false, keyStore: InMemoryKeyStore())
+        let publishedStates = LockedStatePublishList()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: coordinator,
+            audioSource: FixtureAudioCaptureSource(),
+            asrEngine: FixtureASREngine(transcript: "SUPER_SECRET_TRANSCRIPT_BODY"),
+            clock: clock,
+            statePublisher: { publishedStates.append($0) }
+        )
+
+        // Snippet upsert, list, read, update (preserving created_at_ms), delete via handleServiceCall.
+        let upserted = try controller.handleServiceCall(
+            command: "speak.snippet_upsert",
+            arguments: [
+                "id": .string("snip-1"),
+                "trigger": .string("SECRET_TRIGGER_PHRASE"),
+                "expansion": .string("SUPER_SECRET_EXPANSION_BODY"),
+                "enabled": .bool(true),
+            ]
+        )
+        let createdMs = try XCTUnwrap(upserted["created_at_ms"]?.intValue)
+        XCTAssertEqual(upserted["id"]?.stringValue, "snip-1")
+        XCTAssertEqual(upserted["trigger"]?.stringValue, "SECRET_TRIGGER_PHRASE")
+
+        let listed = try controller.handleServiceCall(command: "speak.snippet_list", arguments: [:])
+        XCTAssertEqual(listed["snippets"]?.arrayValue?.count, 1)
+
+        let readSnip = try controller.handleServiceCall(command: "speak.snippet_read", arguments: ["id": .string("snip-1")])
+        XCTAssertEqual(readSnip["expansion"]?.stringValue, "SUPER_SECRET_EXPANSION_BODY")
+
+        let updatedSnip = try controller.handleServiceCall(
+            command: "speak.snippet_upsert",
+            arguments: [
+                "id": .string("snip-1"),
+                "trigger": .string("SECRET_TRIGGER_PHRASE"),
+                "expansion": .string("UPDATED_SECRET_EXPANSION"),
+                "enabled": .bool(false),
+            ]
+        )
+        XCTAssertEqual(updatedSnip["created_at_ms"]?.intValue, createdMs)
+        XCTAssertEqual(updatedSnip["enabled"]?.boolValue, false)
+
+        // Dictation + Meeting creation, status counts, and meeting_delete.
+        _ = try controller.handleServiceCall(
+            command: "speak.dictation_write",
+            arguments: ["id": .string("dict-1"), "text": .string("SUPER_SECRET_DICTATION")]
+        )
+        let mtgStart = try controller.handleServiceCall(command: "speak.meeting_start", arguments: ["title": .string("Weekly")])
+        let mtgID = try XCTUnwrap(mtgStart["id"]?.stringValue)
+
+        let midStatus = try controller.handleServiceCall(command: "speak.status", arguments: [:])
+        XCTAssertEqual(midStatus["active_meeting_id"]?.stringValue, mtgID)
+        XCTAssertEqual(midStatus["dictation_count"]?.intValue, 1)
+        XCTAssertEqual(midStatus["snippet_count"]?.intValue, 1)
+
+        _ = try controller.handleServiceCall(command: "speak.meeting_stop", arguments: ["override_text": .string("SUPER_SECRET_MEETING")])
+        let postStopStatus = try controller.handleServiceCall(command: "speak.status", arguments: [:])
+        XCTAssertEqual(postStopStatus["meeting_count"]?.intValue, 1)
+        XCTAssertEqual(postStopStatus["active_meeting_id"], .null)
+
+        // Verify StateTable payloads and speak.status NEVER leak raw transcript or snippet text.
+        let statusEncoded = String(decoding: try JSONValue.object(postStopStatus).encodeUTF8(), as: UTF8.self)
+        XCTAssertFalse(statusEncoded.contains("SUPER_SECRET"))
+        XCTAssertFalse(statusEncoded.contains("SECRET_TRIGGER"))
+        let lastState = try XCTUnwrap(publishedStates.items.last)
+        XCTAssertEqual(lastState.payload["dictation_count"]?.intValue, 1)
+        XCTAssertEqual(lastState.payload["meeting_count"]?.intValue, 1)
+        XCTAssertEqual(lastState.payload["snippet_count"]?.intValue, 1)
+        let stateEncoded = String(decoding: try JSONValue.object(lastState.payload).encodeUTF8(), as: UTF8.self)
+        XCTAssertFalse(stateEncoded.contains("SUPER_SECRET"))
+        XCTAssertFalse(stateEncoded.contains("SECRET_TRIGGER"))
+
+        // Delete meeting + snippet via RPCs and verify counts drop to 0.
+        let delMtg = try controller.handleServiceCall(command: "speak.meeting_delete", arguments: ["id": .string(mtgID)])
+        XCTAssertEqual(delMtg["deleted"]?.boolValue, true)
+        XCTAssertEqual(delMtg["id"]?.stringValue, mtgID)
+
+        let delSnip = try controller.handleServiceCall(command: "speak.snippet_delete", arguments: ["id": .string("snip-1")])
+        XCTAssertEqual(delSnip["deleted"]?.boolValue, true)
+
+        let finalStatus = try controller.handleServiceCall(command: "speak.status", arguments: [:])
+        XCTAssertEqual(finalStatus["meeting_count"]?.intValue, 0)
+        XCTAssertEqual(finalStatus["snippet_count"]?.intValue, 0)
+        XCTAssertEqual(finalStatus["dictation_count"]?.intValue, 1)
+    }
+
     private func makeMinimalTranscriptMLModelProto(predictedText: String) -> Data {
         func varint(_ v: UInt64) -> Data {
             var val = v
