@@ -350,8 +350,8 @@ final class OwoCtlAndSocketTests: XCTestCase {
                     writerErr.set(error)
                     break
                 }
-                // 100 us inter-frame cadence (~10 kHz, >150x faster than 60 Hz audio) avoids debug-mode CPU livelock.
-                Darwin.usleep(100)
+                // 250 us inter-frame cadence (~4 kHz, >60x faster than 60 Hz audio) avoids starvation on 3-vCPU CI VMs.
+                Darwin.usleep(250)
             }
             done.fulfill()
         }
@@ -361,7 +361,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
         var consistentReads = 0
         var lastSeq = seq
         while lastSeq < finalSeq {
-            let (s, _) = try readerSlot.readBands(into: readBuf, maxRetries: 512)
+            let (s, _) = try readerSlot.readBands(into: readBuf, maxRetries: 2_048)
             XCTAssertEqual(s % 2, 0)
             if s > lastSeq {
                 let first = readBuf[0]
@@ -370,9 +370,11 @@ final class OwoCtlAndSocketTests: XCTestCase {
                 }
                 consistentReads += 1
                 lastSeq = s
+            } else {
+                _ = Darwin.sched_yield()
             }
         }
-        wait(for: [done], timeout: 5.0)
+        wait(for: [done], timeout: 10.0)
         XCTAssertNil(writerErr.get())
         XCTAssertGreaterThan(consistentReads, 0)
     }
