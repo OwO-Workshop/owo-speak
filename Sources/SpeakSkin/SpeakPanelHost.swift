@@ -73,7 +73,7 @@ public final class SpeakPanelHost {
     public static let wakeTransitionDuration: TimeInterval = 0.18
     public static let settleTransitionDuration: TimeInterval = 0.35
     public static let defaultAlphaTransitionDuration: TimeInterval = 0.20
-    public static let hoverExitGraceDuration: TimeInterval = 0.18
+    public static let hoverExitGraceDuration: TimeInterval = 2.0
     public static let listeningLiftOffsetY: CGFloat = 4.0
     public static let dragThresholdPoints: CGFloat = 4.0
 
@@ -347,6 +347,7 @@ public final class SpeakPanelHost {
         canvas.onStartMeeting = { [weak self] in self?.onStartMeeting() }
         canvas.onHoverChange = { [weak self] hovered in self?.handlePointerHoverChanged(hovered) }
         canvas.onHoverActionChange = { [weak self] actionID in self?.setHoveredActionID(actionID) }
+        canvas.onPointerInteraction = { [weak self] in self?.handlePointerInteraction() }
         canvas.onWindowOriginDragged = { [weak self] origin in
             guard let self else { return }
             self.restingOriginY = origin.y - self.appliedLiftOffsetY
@@ -395,15 +396,42 @@ public final class SpeakPanelHost {
         panel.setFrame(target, display: false)
     }
 
-    /// Handles pointer hover enter/exit from the tracking area with ~`180ms` hover-exit hysteresis.
+    private var isIdleWithoutMeeting: Bool {
+        guard !currentMeetingActive else { return false }
+        if case .idle = currentState {
+            return true
+        }
+        return false
+    }
+
+    /// Handles pointer hover enter/exit from the tracking area with a `2.0s` non-interaction auto-collapse timer.
     public func handlePointerHoverChanged(_ hovered: Bool) {
         if hovered {
-            cancelHoverExitGraceTimer()
             applyHoverState(true)
+            if isIdleWithoutMeeting {
+                scheduleHoverExitGraceTimer()
+            } else {
+                cancelHoverExitGraceTimer()
+            }
             return
         }
         guard isPointerHovered else { return }
-        scheduleHoverExitGraceTimer()
+        if isIdleWithoutMeeting {
+            scheduleHoverExitGraceTimer()
+        } else {
+            cancelHoverExitGraceTimer()
+            applyHoverState(false)
+        }
+    }
+
+    /// Resets the `2.0s` non-interaction auto-collapse timer on pointer movement or interaction inside the hover pill.
+    public func handlePointerInteraction() {
+        guard isPointerHovered else { return }
+        if isIdleWithoutMeeting {
+            scheduleHoverExitGraceTimer()
+        } else {
+            cancelHoverExitGraceTimer()
+        }
     }
 
     /// Sets hovered state directly (`immediate: true` cancels hysteresis for deterministic synchronous callers).
@@ -430,11 +458,13 @@ public final class SpeakPanelHost {
 
     private func scheduleHoverExitGraceTimer() {
         cancelHoverExitGraceTimer()
+        guard isIdleWithoutMeeting else { return }
         hoverExitGeneration &+= 1
         let expected = hoverExitGeneration
         cancelPendingHoverExit = hoverExitTimerFactory(hoverExitDelaySeconds) { [weak self] in
             guard let self, self.hoverExitGeneration == expected else { return }
             self.cancelPendingHoverExit = nil
+            guard self.isIdleWithoutMeeting else { return }
             self.applyHoverState(false)
         }
     }
@@ -480,6 +510,7 @@ public final class SpeakPanelHost {
         default:
             break
         }
+        handlePointerInteraction()
         return hit.id
     }
 
@@ -527,8 +558,14 @@ public final class SpeakPanelHost {
 
     public func apply(state: SpeakState, isMeetingActive: Bool = false) {
         let previous = currentState
+        let wasIdleWithoutMeeting = isIdleWithoutMeeting
         currentState = state
         currentMeetingActive = isMeetingActive
+        if !isIdleWithoutMeeting {
+            cancelHoverExitGraceTimer()
+        } else if !wasIdleWithoutMeeting && isPointerHovered {
+            scheduleHoverExitGraceTimer()
+        }
         if state.kindName != previous.kindName {
             stateChangedAtNs = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         }
@@ -758,6 +795,7 @@ private final class SpeakSkinCanvasView: NSView {
     var onStartMeeting: @MainActor () -> Void = {}
     var onHoverChange: @MainActor (Bool) -> Void = { _ in }
     var onHoverActionChange: @MainActor (String?) -> Void = { _ in }
+    var onPointerInteraction: @MainActor () -> Void = {}
     var onWindowOriginDragged: @MainActor (NSPoint) -> Void = { _ in }
     private var primitives: [SpeakDrawPrimitive] = []
     private var activeMode: SpeakPillPresentationMode = .expanded
@@ -873,6 +911,11 @@ private final class SpeakSkinCanvasView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
+        if activeMode == .minimized {
+            onHoverChange(true)
+        } else {
+            onPointerInteraction()
+        }
         updateHoveredAction(for: event)
     }
 
@@ -936,10 +979,12 @@ private final class SpeakSkinCanvasView: NSView {
         default:
             dragSession = nil
         }
+        onPointerInteraction()
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard var session = dragSession, let window else { return }
+        onPointerInteraction()
         let currentScreen = window.convertPoint(toScreen: event.locationInWindow)
         if !session.didExceedThreshold {
             guard SpeakPanelHost.exceedsDragThreshold(from: session.initialMouseScreen, to: currentScreen) else {
@@ -960,6 +1005,7 @@ private final class SpeakSkinCanvasView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         guard let session = dragSession else { return }
+        onPointerInteraction()
         dragSession = nil
         if !session.didExceedThreshold && session.allowTapOnRelease {
             onStatusTap()
