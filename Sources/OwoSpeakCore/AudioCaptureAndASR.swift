@@ -68,6 +68,78 @@ public enum VoiceActivityDetector {
         }
         return Analysis(rmsBands: bands, peakRMS: peak, speechDetected: peak >= threshold)
     }
+
+    /// Log-spaced human voice center frequencies (120 Hz–4 kHz) for 8-band Goertzel spectral extraction.
+    public static let voiceBandCenterHz: [Double] = [
+        140.0, 240.0, 400.0, 650.0, 1_050.0, 1_650.0, 2_550.0, 3_800.0,
+    ]
+
+    /// Extracts 8 voice-range perceptual dB (`-50 dB..-8 dB` -> `0..1`, gamma-shaped) spectral bands
+    /// via Hann-windowed Goertzel without altering the caller's PCM samples.
+    public static func extractVisualBands8(samples: [Float], sampleRateHz: Int) -> [Float] {
+        let count = samples.count
+        guard count >= 8, sampleRateHz >= 8_000 else {
+            return [Float](repeating: 0.0, count: 8)
+        }
+        let invDenom = Double(count - 1)
+        let nDouble = Double(count)
+        let sr = Double(sampleRateHz)
+        let nyquistLimit = sr * 0.45
+
+        var windowed = [Double](repeating: 0.0, count: count)
+        for i in 0..<count {
+            let raw = samples[i]
+            let s = raw.isFinite ? Double(raw) : 0.0
+            let w = 0.5 * (1.0 - cos((2.0 * Double.pi * Double(i)) / invDenom))
+            windowed[i] = s * w
+        }
+
+        var out = [Float](repeating: 0.0, count: 8)
+        let minDb = -50.0
+        let maxDb = -8.0
+        let dbSpan = maxDb - minDb
+        for (bandIdx, freq) in voiceBandCenterHz.enumerated() {
+            guard freq < nyquistLimit else { continue }
+            let omega = (2.0 * Double.pi * freq) / sr
+            let coeff = 2.0 * cos(omega)
+            var s1 = 0.0
+            var s2 = 0.0
+            for x in windowed {
+                let s0 = x + coeff * s1 - s2
+                s2 = s1
+                s1 = s0
+            }
+            let power = max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2)
+            // Hann-windowed Goertzel RMS-equivalent magnitude (sine amplitude A yields sqrt(power) ~= A*N/4).
+            let rmsMag = sqrt(power) * (4.0 / nDouble) * 0.7071067811865476
+            guard rmsMag > 1e-6 else {
+                out[bandIdx] = 0.0
+                continue
+            }
+            // Gentle +0..+3.5 dB upper-formant tilt compensates natural vocal spectral roll-off.
+            let tiltDb = Double(bandIdx) * 0.5
+            let db = 20.0 * log10(rmsMag) + tiltDb
+            let normalized = min(max((db - minDb) / dbSpan, 0.0), 1.0)
+            let gammaShaped = normalized > 0.0 ? pow(normalized, 0.85) : 0.0
+            out[bandIdx] = Float(gammaShaped)
+        }
+        return out
+    }
+
+    /// Expands 8 visual spectral bands into 32 `rms.f32x32.v1` SHM bands (4 slots per bar) so `SpeakState.normalizedBands` recovers them verbatim.
+    public static func expandBands8To32(_ bands8: [Float]) -> [Float] {
+        var out = [Float](repeating: 0.0, count: defaultBandCount)
+        let barCount = min(8, bands8.count)
+        for barIdx in 0..<barCount {
+            let v = bands8[barIdx]
+            let clamped = v.isFinite ? min(max(v, 0.0), 1.0) : 0.0
+            let base = barIdx * 4
+            for offset in 0..<4 where (base + offset) < out.count {
+                out[base + offset] = clamped
+            }
+        }
+        return out
+    }
 }
 
 /// Safe in-process PCM16 / Float32 WAV parser and test fixture encoder (zero mic or OS TCC).
@@ -312,12 +384,13 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
                 }
                 guard isCurrentSession else { return }
                 let vad = VoiceActivityDetector.analyze(samples: samples)
-                // Visual gain makes normal conversational mic RMS visibly animate the pill without altering PCM sent to ASR.
-                let visualBands = vad.rmsBands.map { min(1.0, $0 * 5.0) }
+                // 8-band voice-range perceptual dB spectrum animates the pill expressively without altering PCM sent to ASR.
+                let visualBands8 = VoiceActivityDetector.extractVisualBands8(samples: samples, sampleRateHz: bufferRate)
+                let visualBands32 = VoiceActivityDetector.expandBands8To32(visualBands8)
                 onFrame(AudioFrame(
                     samples: samples,
                     sampleRateHz: bufferRate,
-                    rmsBands: visualBands,
+                    rmsBands: visualBands32,
                     speechDetected: vad.speechDetected
                 ))
             }

@@ -638,6 +638,155 @@ final class OwoCtlAndSocketTests: XCTestCase {
         }
     }
 
+    func testSpeakRuntimeConfigDisplaySyncEffectiveSkinAndBackwardCompatLKG() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-cfg-display-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        // 1. Flat display.* keys with no speak.skin drive effective skin via display.mode.
+        let funCfg = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "config": .object([
+                "display.mode": .string("fun"),
+                "display.biome": .string("sakura-shrine"),
+                "display.palette": .string("nord-clean"),
+                "display.reduce_motion": .bool(true),
+            ]),
+        ])
+        XCTAssertEqual(funCfg.displayMode, "fun")
+        XCTAssertEqual(funCfg.displayBiome, "sakura-shrine")
+        XCTAssertEqual(funCfg.displayPalette, "nord-clean")
+        XCTAssertTrue(funCfg.reduceMotion)
+        XCTAssertNil(funCfg.skinOverride)
+        XCTAssertEqual(funCfg.skin, "pixel-biome")
+
+        // 2. speak.skin="auto" or "" falls through to display.mode; explicit speak.skin overrides it.
+        let autoCfg = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "display.mode": .string("fun"),
+            "display.biome": .string("space"),
+            "speak.skin": .string("auto"),
+            "accessibility.reduce_motion": .bool(true),
+        ])
+        XCTAssertNil(autoCfg.skinOverride)
+        XCTAssertEqual(autoCfg.skin, "pixel-biome")
+        XCTAssertEqual(autoCfg.displayBiome, "space")
+        XCTAssertTrue(autoCfg.reduceMotion)
+
+        let overrideCfg = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "display.mode": .string("fun"),
+            "display.biome": .string("cyber-arcade"),
+            "speak.skin": .string("native-minimal"),
+        ])
+        XCTAssertEqual(overrideCfg.skinOverride, "native-minimal")
+        XCTAssertEqual(overrideCfg.skin, "native-minimal")
+
+        // 3. Nested display/accessibility/speak objects + boring mode fallback.
+        let nestedCfg = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "display": .object([
+                "mode": .string("boring"),
+                "biome": .string("deep-ocean"),
+                "palette": .string("paper-light"),
+            ]),
+            "accessibility": .object([
+                "reduce_motion": .bool(false),
+            ]),
+        ])
+        XCTAssertEqual(nestedCfg.displayMode, "boring")
+        XCTAssertEqual(nestedCfg.displayBiome, "deep-ocean")
+        XCTAssertEqual(nestedCfg.displayPalette, "paper-light")
+        XCTAssertFalse(nestedCfg.reduceMotion)
+        XCTAssertEqual(nestedCfg.skin, "native-minimal")
+
+        // 4. Unknown values fall back safely to canonical defaults.
+        let unknownCfg = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "display.mode": .string("invalid-mode"),
+            "display.biome": .string("unknown-biome"),
+            "display.palette": .string("unknown-palette"),
+            "speak.skin": .string("unknown-skin"),
+        ])
+        XCTAssertEqual(unknownCfg.displayMode, "boring")
+        XCTAssertEqual(unknownCfg.displayBiome, "ancient-temple")
+        XCTAssertEqual(unknownCfg.displayPalette, "slate-dark")
+        XCTAssertNil(unknownCfg.skinOverride)
+        XCTAssertEqual(unknownCfg.skin, "native-minimal")
+
+        // 5. Backward-compatible decoding of legacy lkg-config.json (missing display.* fields).
+        let legacyJSON = """
+        {
+          "speak.compute_units": "cpuAndGPU",
+          "speak.encrypt": true,
+          "speak.native_minimal_only": false,
+          "speak.overlay_ttl_ms": 20000,
+          "speak.skin": "pixel-biome"
+        }
+        """
+        let legacyURL = tmpDir.appendingPathComponent("legacy-lkg.json")
+        try SpeakVault.atomicWrite0600(data: Data(legacyJSON.utf8), to: legacyURL, ensureSecureParent: true)
+        let decodedLegacy = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: legacyURL))
+        XCTAssertEqual(decodedLegacy.skin, "pixel-biome")
+        XCTAssertEqual(decodedLegacy.skinOverride, "pixel-biome")
+        XCTAssertEqual(decodedLegacy.displayMode, "boring")
+        XCTAssertEqual(decodedLegacy.displayBiome, "ancient-temple")
+        XCTAssertEqual(decodedLegacy.displayPalette, "slate-dark")
+        XCTAssertFalse(decodedLegacy.reduceMotion)
+
+        // 6. Round-trip saveLKG/loadLKG preserves all display.* fields (both with nil and non-nil skinOverride).
+        let roundTripURL = tmpDir.appendingPathComponent("modern-lkg.json")
+        try SpeakRuntimeConfig.saveLKG(funCfg, to: roundTripURL)
+        XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: roundTripURL), funCfg)
+        try SpeakRuntimeConfig.saveLKG(overrideCfg, to: roundTripURL)
+        XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: roundTripURL), overrideCfg)
+    }
+
+    func testGoertzelVoiceBandExtractionAndPerceptualDBScaling() {
+        let sampleRate = 48_000
+        let n = 1_024
+
+        func sineWave(freqHz: Double, amplitude: Float) -> [Float] {
+            (0..<n).map { i in
+                amplitude * Float(sin(2.0 * Double.pi * freqHz * Double(i) / Double(sampleRate)))
+            }
+        }
+
+        // Silence produces flat zeros.
+        let silence = [Float](repeating: 0.0, count: n)
+        let silentBands = VoiceActivityDetector.extractVisualBands8(samples: silence, sampleRateHz: sampleRate)
+        XCTAssertEqual(silentBands.count, 8)
+        XCTAssertTrue(silentBands.allSatisfy { $0 == 0.0 })
+
+        // Quiet floor below -50 dB (~0.002 amplitude -> -57 dB) maps to 0.
+        let subFloor = sineWave(freqHz: 400.0, amplitude: 0.002)
+        let subFloorBands = VoiceActivityDetector.extractVisualBands8(samples: subFloor, sampleRateHz: sampleRate)
+        XCTAssertTrue(subFloorBands.allSatisfy { $0 <= 0.02 })
+
+        // Conversational voice (~0.08 amplitude, ~-25 dB) at 400 Hz excites band 2 strongly while keeping distant bands low.
+        let midLow = sineWave(freqHz: 400.0, amplitude: 0.08)
+        let midLowBands = VoiceActivityDetector.extractVisualBands8(samples: midLow, sampleRateHz: sampleRate)
+        XCTAssertGreaterThan(midLowBands[2], 0.50)
+        XCTAssertGreaterThan(midLowBands[2], midLowBands[6] + 0.35)
+        XCTAssertGreaterThan(midLowBands[2], midLowBands[7] + 0.35)
+
+        // High formant (2550 Hz, band 6) dominates low band 0 (140 Hz) and band 1 (240 Hz).
+        let highTone = sineWave(freqHz: 2_550.0, amplitude: 0.08)
+        let highBands = VoiceActivityDetector.extractVisualBands8(samples: highTone, sampleRateHz: sampleRate)
+        XCTAssertGreaterThan(highBands[6], 0.55)
+        XCTAssertGreaterThan(highBands[6], highBands[0] + 0.35)
+        XCTAssertGreaterThan(highBands[6], highBands[1] + 0.35)
+
+        // Monotonic perceptual dB scaling across soft / normal / loud levels.
+        let soft = VoiceActivityDetector.extractVisualBands8(samples: sineWave(freqHz: 1_050.0, amplitude: 0.015), sampleRateHz: sampleRate)[4]
+        let normal = VoiceActivityDetector.extractVisualBands8(samples: sineWave(freqHz: 1_050.0, amplitude: 0.08), sampleRateHz: sampleRate)[4]
+        let loud = VoiceActivityDetector.extractVisualBands8(samples: sineWave(freqHz: 1_050.0, amplitude: 0.45), sampleRateHz: sampleRate)[4]
+        XCTAssertGreaterThan(soft, 0.15)
+        XCTAssertGreaterThan(normal, soft + 0.15)
+        XCTAssertGreaterThan(loud, normal + 0.15)
+
+        // Expanding 8 spectral bands to 32 SHM bands round-trips cleanly through SpeakState.normalizedBands.
+        let expanded32 = VoiceActivityDetector.expandBands8To32(midLowBands)
+        XCTAssertEqual(expanded32.count, 32)
+        XCTAssertEqual(SpeakState.normalizedBands(expanded32), midLowBands)
+    }
+
     private static func readEnvelope(from stream: UnixSocketStream) throws -> WireEnvelope {
         let hdr = try stream.readExact(count: FRAME_HEADER_LEN)
         let word = (UInt32(hdr[0]) << 24) | (UInt32(hdr[1]) << 16) | (UInt32(hdr[2]) << 8) | UInt32(hdr[3])

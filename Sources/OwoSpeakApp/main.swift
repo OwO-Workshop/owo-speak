@@ -83,7 +83,15 @@ private func runDoctor(fix: Bool) {
 
 private func runSelfCapture(_ opts: SpeakCLIOptions) throws {
     let skinGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: opts.nativeMinimalOnly)
-    let registry = SpeakSkinRegistry(initialSkin: opts.skin, skinGuard: skinGuard)
+    let resolvedSkin = opts.skinWasExplicit
+        ? opts.skin
+        : (opts.biome != nil ? SpeakSkinID.pixelBiome.rawValue : opts.skin)
+    let registry = SpeakSkinRegistry(
+        initialSkin: resolvedSkin,
+        initialBiome: opts.biome,
+        initialPalette: opts.palette,
+        skinGuard: skinGuard
+    )
     let sampleState: SpeakState
     switch opts.state {
     case "idle":
@@ -115,7 +123,8 @@ private func runSelfCapture(_ opts: SpeakCLIOptions) throws {
     let result = try SpeakOffscreenRenderer.capture(
         request: req,
         skin: registry.currentSkin,
-        state: sampleState
+        state: sampleState,
+        phaseMs: opts.phaseMs
     )
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

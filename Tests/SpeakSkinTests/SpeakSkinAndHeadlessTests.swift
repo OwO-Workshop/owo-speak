@@ -812,17 +812,17 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let layout = SpeakSkinLayout()
         let minimalCopied = NativeMinimalSkin().renderPrimitives(state: .done(charCount: 12, inserted: false), layout: layout)
         XCTAssertTrue(minimalCopied.contains {
-            if case .text(_, _, _, _, let content, _, _, _) = $0 { return content == "Copied!" }
+            if case .text(_, _, _, _, let content, _, _, _, _, _) = $0 { return content == "Copied!" }
             return false
         })
         let minimalInserted = NativeMinimalSkin().renderPrimitives(state: .done(charCount: 12, inserted: true), layout: layout)
         XCTAssertTrue(minimalInserted.contains {
-            if case .text(_, _, _, _, let content, _, _, _) = $0 { return content == "12 chars" }
+            if case .text(_, _, _, _, let content, _, _, _, _, _) = $0 { return content == "12 chars" }
             return false
         })
         let biomeCopied = PixelBiomeSkin().renderPrimitives(state: .done(charCount: 12, inserted: false), layout: layout)
         XCTAssertTrue(biomeCopied.contains {
-            if case .text(_, _, _, _, let content, _, _, _) = $0 { return content == "COPIED!" }
+            if case .text(_, _, _, _, let content, _, _, _, _, _) = $0 { return content == "COPIED!" }
             return false
         })
     }
@@ -1364,6 +1364,223 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(offMainFlags.value(for: "thread"), true)
         XCTAssertEqual(mainActorFlags.value(for: "state"), true)
         XCTAssertEqual(mainActorFlags.value(for: "skin"), true)
+    }
+
+    func testAll10FunBiomesAnd4BoringPalettesTokensLayoutInvariantAndCenteredGlyphs() throws {
+        XCTAssertEqual(SpeakBiomeID.allCases.count, 10)
+        XCTAssertEqual(SpeakBoringPaletteID.allCases.count, 4)
+
+        // Verify exact RGB parity with owo-core-v2/crates/owo-mux/src/palette.rs.
+        let temple = SpeakThemeTokens.fun(.ancientTemple)
+        XCTAssertEqual(temple.panel, RGBA8Color(r: 0x1F, g: 0x19, b: 0x15))
+        XCTAssertEqual(temple.accent, RGBA8Color(r: 0xFF, g: 0x9F, b: 0x1C))
+        XCTAssertEqual(temple.accent2, RGBA8Color(r: 0x84, g: 0xCC, b: 0x16))
+
+        let sakura = SpeakThemeTokens.fun(.sakuraShrine)
+        XCTAssertEqual(sakura.panel, RGBA8Color(r: 0x24, g: 0x14, b: 0x1B))
+        XCTAssertEqual(sakura.accent, RGBA8Color(r: 0xF4, g: 0x72, b: 0xB6))
+
+        let arcade = SpeakThemeTokens.fun(.cyberArcade)
+        XCTAssertEqual(arcade.borderPx, 3.0)
+        XCTAssertEqual(arcade.accent, RGBA8Color(r: 0xE8, g: 0x79, b: 0xF9))
+
+        let paper = SpeakThemeTokens.boring(.paperLight)
+        XCTAssertEqual(paper.panel, RGBA8Color(r: 0xFF, g: 0xFF, b: 0xFF))
+        XCTAssertEqual(paper.accent, RGBA8Color(r: 0x25, g: 0x63, b: 0xEB))
+        XCTAssertTrue(paper.isLight)
+
+        let canonicalLayout = SpeakSkinLayout()
+        let listening = SpeakState.listening(
+            rmsBands: [0.22, 0.48, 0.76, 0.92, 0.68, 0.54, 0.36, 0.20],
+            elapsedMs: 1_800,
+            activeTarget: "OwO Mux"
+        )
+
+        var funHashes = Set<String>()
+        for biome in SpeakBiomeID.allCases {
+            let skin = PixelBiomeSkin(biome: biome)
+            let (png, layout, _) = try SpeakOffscreenRenderer.renderPNGBytes(skin: skin, state: listening)
+            XCTAssertEqual(layout.allRects, canonicalLayout.allRects)
+            let hash = SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined()
+            funHashes.insert(hash)
+
+            let prims = skin.renderPrimitives(state: listening, layout: layout, phaseMs: 0)
+            XCTAssertTrue(prims.contains {
+                if case .text(_, _, _, _, "X", _, true, true, .center, _) = $0 { return true }
+                return false
+            }, "PixelBiomeSkin(\(biome.rawValue)) must center cancel 'X' glyph")
+        }
+        XCTAssertEqual(funHashes.count, 10, "All 10 Fun biomes must produce distinct rendered PNGs")
+
+        var boringHashes = Set<String>()
+        for palette in SpeakBoringPaletteID.allCases {
+            let skin = NativeMinimalSkin(palette: palette)
+            let (png, layout, _) = try SpeakOffscreenRenderer.renderPNGBytes(skin: skin, state: listening)
+            XCTAssertEqual(layout.allRects, canonicalLayout.allRects)
+            let hash = SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined()
+            boringHashes.insert(hash)
+
+            let prims = skin.renderPrimitives(state: listening, layout: layout, phaseMs: 0)
+            XCTAssertTrue(prims.contains {
+                if case .text(_, _, _, _, "×", _, false, _, .center, _) = $0 { return true }
+                return false
+            }, "NativeMinimalSkin(\(palette.rawValue)) must center cancel '×' glyph")
+        }
+        XCTAssertEqual(boringHashes.count, 4, "All 4 Boring palettes must produce distinct rendered PNGs")
+    }
+
+    func testPhaseMsAnimationsAndReduceMotionFreeze() {
+        let layout = SpeakSkinLayout()
+        let states: [SpeakState] = [
+            .idle,
+            .listening(rmsBands: [0.2, 0.5, 0.8, 0.6, 0.4, 0.7, 0.5, 0.3], elapsedMs: 1_200, activeTarget: "OwO Mux"),
+            .transcribing(progressHint: 0.5),
+            .done(charCount: 42, inserted: true),
+            .error(code: .hardMuteUnavailable, plainMessage: "err"),
+        ]
+
+        let minimalLive = NativeMinimalSkin(palette: .slateDark, reduceMotion: false)
+        let minimalFrozen = NativeMinimalSkin(palette: .slateDark, reduceMotion: true)
+        let biomeLive = PixelBiomeSkin(biome: .ancientTemple, reduceMotion: false)
+        let biomeFrozen = PixelBiomeSkin(biome: .ancientTemple, reduceMotion: true)
+
+        for state in states {
+            // Non-reduced motion animates across phaseMs timestamps.
+            let m0 = minimalLive.renderPrimitives(state: state, layout: layout, phaseMs: 0)
+            let m1 = minimalLive.renderPrimitives(state: state, layout: layout, phaseMs: 420)
+            XCTAssertNotEqual(m0, m1, "NativeMinimalSkin must animate in state \(state.kindName)")
+
+            let b0 = biomeLive.renderPrimitives(state: state, layout: layout, phaseMs: 0)
+            let b1 = biomeLive.renderPrimitives(state: state, layout: layout, phaseMs: 3_100)
+            let b2 = biomeLive.renderPrimitives(state: state, layout: layout, phaseMs: 420)
+            XCTAssertTrue(b0 != b1 || b0 != b2, "PixelBiomeSkin must animate in state \(state.kindName)")
+
+            // reduceMotion == true freezes every state identically across phaseMs.
+            XCTAssertEqual(
+                minimalFrozen.renderPrimitives(state: state, layout: layout, phaseMs: 0),
+                minimalFrozen.renderPrimitives(state: state, layout: layout, phaseMs: 1_350),
+                "NativeMinimalSkin must freeze when reduceMotion=true in \(state.kindName)"
+            )
+            XCTAssertEqual(
+                biomeFrozen.renderPrimitives(state: state, layout: layout, phaseMs: 0),
+                biomeFrozen.renderPrimitives(state: state, layout: layout, phaseMs: 3_100),
+                "PixelBiomeSkin must freeze when reduceMotion=true in \(state.kindName)"
+            )
+        }
+    }
+
+    func testDisplayModeBiomePaletteAndReduceMotionHotReload() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-biome-sync-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let hardMute = HardMuteCoordinator(broker: NoopOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(
+            rootDirectory: tmpDir.appendingPathComponent("vault", isDirectory: true),
+            encrypt: false,
+            keyStore: InMemoryKeyStore()
+        )
+        let audio = FixtureAudioCaptureSource()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: hardMute,
+            audioSource: audio,
+            asrEngine: FixtureASREngine(),
+            clock: clock
+        )
+        let registry = SpeakSkinRegistry(initialSkin: "native-minimal")
+        let injector = SpeakInputInjector(controller: controller, skinRegistry: registry, fixtureAudio: audio, manualClock: clock)
+        let dispatcher = SpeakServiceDispatcher(controller: controller, skinRegistry: registry, injector: injector)
+
+        // Fun mode + sakura-shrine + reduce_motion=true (no explicit speak.skin override).
+        let funConfig = SpeakRuntimeConfig(
+            skinOverride: nil,
+            displayMode: "fun",
+            displayBiome: "sakura-shrine",
+            displayPalette: "nord-clean",
+            reduceMotion: true
+        )
+        dispatcher.applyRuntimeConfig(funConfig)
+        let expectedFunSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
+        XCTAssertEqual(registry.currentSkin.id, expectedFunSkin)
+        XCTAssertEqual(registry.currentBiome, .sakuraShrine)
+        XCTAssertEqual(registry.currentPalette, .nordClean)
+        XCTAssertTrue(registry.isReduceMotionEnabled)
+        XCTAssertTrue(registry.currentSkin.reduceMotion)
+
+        // Switch to boring mode + paper-light + reduce_motion=false.
+        let boringConfig = SpeakRuntimeConfig(
+            skinOverride: nil,
+            displayMode: "boring",
+            displayBiome: "space",
+            displayPalette: "paper-light",
+            reduceMotion: false
+        )
+        dispatcher.applyRuntimeConfig(boringConfig)
+        XCTAssertEqual(registry.currentSkin.id, .nativeMinimal)
+        XCTAssertEqual(registry.currentPalette, .paperLight)
+        XCTAssertTrue(registry.currentSkin.isLightAppearance)
+        XCTAssertFalse(registry.isReduceMotionEnabled)
+    }
+
+    @MainActor
+    func testPanelHostAnimationTimerWaveformSmootherAndVibrancyFraming() {
+        var smoother = WaveformBandSmoother(attack: 0.55, release: 0.18)
+        let risen = smoother.step(toward: [Float](repeating: 1.0, count: 8))
+        XCTAssertEqual(risen[0], 0.55, accuracy: 0.001)
+        let decayed = smoother.step(toward: [Float](repeating: 0.0, count: 8))
+        XCTAssertEqual(decayed[0], 0.55 * (1.0 - 0.18), accuracy: 0.001)
+
+        let layout = SpeakSkinLayout()
+        let host = SpeakPanelHost(skin: NativeMinimalSkin(palette: .slateDark, reduceMotion: false), layout: layout)
+        XCTAssertEqual(host.vibrancyFrame.origin.x, layout.pillContainer.x, accuracy: 0.01)
+        XCTAssertEqual(host.vibrancyFrame.origin.y, layout.pillContainer.y, accuracy: 0.01)
+        XCTAssertEqual(host.vibrancyFrame.size.width, layout.pillContainer.width, accuracy: 0.01)
+        XCTAssertEqual(host.vibrancyFrame.size.height, layout.pillContainer.height, accuracy: 0.01)
+        XCTAssertEqual(host.vibrancyCornerRadius, 26.0, accuracy: 0.01)
+        XCTAssertFalse(host.isAnimationTimerRunning)
+
+        host.show()
+        XCTAssertTrue(host.isAnimationTimerRunning)
+        XCTAssertEqual(host.activeAnimationIntervalMs, 166)
+
+        host.apply(state: .listening(rmsBands: [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1], elapsedMs: 250, activeTarget: nil))
+        XCTAssertEqual(host.activeAnimationIntervalMs, 33)
+
+        // Switching to reduceMotion stops the timer cleanly.
+        host.apply(skin: PixelBiomeSkin(biome: .space, reduceMotion: true))
+        XCTAssertFalse(host.isAnimationTimerRunning)
+        XCTAssertEqual(host.appliedSkinID, .pixelBiome)
+
+        // Re-enabling motion restarts timer; hide stops it cleanly.
+        host.apply(skin: PixelBiomeSkin(biome: .space, reduceMotion: false))
+        XCTAssertTrue(host.isAnimationTimerRunning)
+        host.hide()
+        XCTAssertFalse(host.isAnimationTimerRunning)
+    }
+
+    func testCLIOptionsParsesBiomePaletteAndPhaseMs() throws {
+        let opts = try SpeakCLIOptions.parse([
+            "owo-speak",
+            "--self-capture", "/tmp/sakura.png",
+            "--biome", "sakura-shrine",
+            "--palette", "nord-clean",
+            "--phase-ms", "450",
+            "--state", "transcribing",
+        ])
+        XCTAssertEqual(opts.mode, .selfCapture)
+        XCTAssertEqual(opts.biome, "sakura-shrine")
+        XCTAssertEqual(opts.palette, "nord-clean")
+        XCTAssertEqual(opts.phaseMs, 450)
+        XCTAssertEqual(opts.state, "transcribing")
+
+        XCTAssertThrowsError(try SpeakCLIOptions.parse(["owo-speak", "--self-capture", "--phase-ms", "not-a-number"])) { err in
+            guard case SpeakCLIParseError.usage = err else {
+                return XCTFail("expected SpeakCLIParseError.usage, got \(err)")
+            }
+        }
     }
 
     private static func helloResultPayload(sessionId: String) -> [String: JSONValue] {

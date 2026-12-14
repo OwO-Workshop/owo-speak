@@ -17,6 +17,9 @@ public struct SpeakCLIOptions: Sendable, Equatable {
     public var mode: Mode = .headless
     public var skin: String = "native-minimal"
     public var skinWasExplicit = false
+    public var biome: String?
+    public var palette: String?
+    public var phaseMs: UInt64 = 0
     public var state: String = "idle"
     public var outPath: String?
     public var nativeMinimalOnly = false
@@ -74,6 +77,24 @@ public struct SpeakCLIOptions: Sendable, Equatable {
                 idx += 1
                 opts.skin = args[idx]
                 opts.skinWasExplicit = true
+            case "--biome":
+                guard idx + 1 < args.count, !args[idx + 1].hasPrefix("--") else {
+                    throw SpeakCLIParseError.usage("Missing value for --biome")
+                }
+                idx += 1
+                opts.biome = args[idx]
+            case "--palette":
+                guard idx + 1 < args.count, !args[idx + 1].hasPrefix("--") else {
+                    throw SpeakCLIParseError.usage("Missing value for --palette")
+                }
+                idx += 1
+                opts.palette = args[idx]
+            case "--phase-ms":
+                guard idx + 1 < args.count, !args[idx + 1].hasPrefix("--"), let parsedMs = UInt64(args[idx + 1]) else {
+                    throw SpeakCLIParseError.usage("Missing or invalid UInt64 value for --phase-ms")
+                }
+                idx += 1
+                opts.phaseMs = parsedMs
             case "--state":
                 guard idx + 1 < args.count, !args[idx + 1].hasPrefix("--") else {
                     throw SpeakCLIParseError.usage("Missing value for --state")
@@ -84,7 +105,7 @@ public struct SpeakCLIOptions: Sendable, Equatable {
                 opts.nativeMinimalOnly = true
             default:
                 throw SpeakCLIParseError.usage(
-                    "Unknown argument '\(arg)'. Expected --headless | --window | --doctor [--fix] | --manifest | --self-capture [path] [--skin <id>] [--state <idle|listening|transcribing|done|error>] [--native-minimal-only] [--live-audio] [--fixture-audio] [--xpc-asr]"
+                    "Unknown argument '\(arg)'. Expected --headless | --window | --doctor [--fix] | --manifest | --self-capture [path] [--skin <id>] [--biome <slug>] [--palette <slug>] [--phase-ms <n>] [--state <idle|listening|transcribing|done|error>] [--native-minimal-only] [--live-audio] [--fixture-audio] [--xpc-asr]"
                 )
             }
             idx += 1
@@ -170,8 +191,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         }
         let (active, skinCallback, configCallback) = callbackLock.withLock {
             () -> (any SpeakSkin, (@Sendable (any SpeakSkin) -> Void)?, (@Sendable (SpeakRuntimeConfig) -> Void)?) in
-            _ = skinRegistry.setConfigNativeMinimalOnly(config.nativeMinimalOnly)
-            let selected = skinRegistry.selectSkin(config.skin)
+            let selected = skinRegistry.applyConfig(config)
             controller.setActiveSkinID(selected.id.rawValue)
             return (selected, _onSkinChange, _onConfigApplied)
         }
@@ -749,8 +769,14 @@ public enum SpeakDaemonBootstrap {
             )
 
             let skinGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: options.nativeMinimalOnly, environment: environment)
-            let initialSkinName = options.skinWasExplicit ? options.skin : runtimeConfig.skin
-            let skinRegistry = SpeakSkinRegistry(initialSkin: initialSkinName, skinGuard: skinGuard)
+            let explicitOverride = options.skinWasExplicit ? options.skin : nil
+            let skinRegistry = SpeakSkinRegistry(
+                initialSkin: explicitOverride ?? runtimeConfig.skin,
+                initialBiome: options.biome ?? runtimeConfig.displayBiome,
+                initialPalette: options.palette ?? runtimeConfig.displayPalette,
+                reduceMotion: runtimeConfig.reduceMotion,
+                skinGuard: skinGuard
+            )
             _ = skinRegistry.setConfigNativeMinimalOnly(runtimeConfig.nativeMinimalOnly)
             controller.setActiveSkinID(skinRegistry.currentSkin.id.rawValue)
 
