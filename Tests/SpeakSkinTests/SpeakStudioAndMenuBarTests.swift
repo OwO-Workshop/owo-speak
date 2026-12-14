@@ -402,6 +402,56 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
     }
 
     @MainActor
+    func testMenuWaveformHasFiveSeparatePeaksAndClearRecordingBadge() throws {
+        let listening = SpeakState.listening(rmsBands: [0.5], elapsedMs: 65_000, activeTarget: "fixture")
+        let meeting = MeetingSession(id: "fixture", title: "Sync", startedAtMs: 0)
+        let skins: [any SpeakSkin] = [
+            NativeMinimalSkin(palette: .paperLight), NativeMinimalSkin(reduceMotion: true),
+            PixelBiomeSkin(biome: .cyberArcade),
+        ]
+        for skin in skins {
+            for scale in [1, 2] {
+                let pixels = 16 * scale
+                let presentations = [
+                    SpeakStatusBarPresentation.resolve(state: .idle, activeMeeting: nil, skin: skin),
+                    SpeakStatusBarPresentation.resolve(state: listening, activeMeeting: nil, skin: skin),
+                    SpeakStatusBarPresentation.resolve(state: listening, activeMeeting: meeting, skin: skin),
+                ]
+                for presentation in presentations {
+                    let image = SpeakStatusItemController.renderGlyphImage(presentation: presentation, pulseHigh: true)
+                    let bitmap = try XCTUnwrap(NSBitmapImageRep(
+                        bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
+                        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+                    ))
+                    bitmap.size = image.size
+                    let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+                    NSGraphicsContext.saveGraphicsState()
+                    NSGraphicsContext.current = context
+                    image.draw(in: CGRect(origin: .zero, size: image.size))
+                    NSGraphicsContext.restoreGraphicsState()
+                    func opaque(_ x: Int, _ y: Int) throws -> Bool {
+                        try XCTUnwrap(bitmap.colorAt(x: x * scale, y: y * scale)).alphaComponent > 0.5
+                    }
+                    // A 2 pt stroke every 3 pt, with clear gutters and equal side margins.
+                    let row = try (0..<16).filter { try opaque($0, 8) }
+                    XCTAssertEqual(row, [1, 2, 4, 5, 7, 8, 10, 11, 13, 14])
+                    XCTAssertTrue(try opaque(7, 4))
+                    XCTAssertFalse(try opaque(1, 3))
+                    XCTAssertEqual(try opaque(13, 2), presentation.indicator != .idle)
+                    if presentation.indicator != .idle {
+                        XCTAssertFalse(try opaque(13, 6))
+                    }
+                    if presentation.indicator == .meeting {
+                        let dim = SpeakStatusItemController.renderGlyphImage(presentation: presentation, pulseHigh: false)
+                        XCTAssertEqual(image.tiffRepresentation == dim.tiffRepresentation, presentation.reduceMotion)
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testStatusItemGlyphsStatesAndMinimalRescueMenu() {
         var toggleStudioCount = 0
         let controller = SpeakStatusItemController(
