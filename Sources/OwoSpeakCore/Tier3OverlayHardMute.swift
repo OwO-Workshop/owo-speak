@@ -465,10 +465,12 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
         let state = StatePublishParams(
             serviceId: OwoCtlConstants.speakServiceID,
             key: "speak.audio_mute",
-            summaryState: muted ? "working" : "idle",
-            payload: payload
+            summaryState: muted ? .working : .idle,
+            payload: payload,
+            hostId: "local"
         )
         try state.validate()
+        try OwoCtlValidators.validateOptionalConcreteHostID(state.hostId)
         // Fail closed when connected so `HardMuteCoordinator.enterListening` rolls back lease + mute on StateTable failure.
         _ = try stateTransport.sendRequest(method: "state.publish", params: try JSONValue.fromEncodable(state))
     }

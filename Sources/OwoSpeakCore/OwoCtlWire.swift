@@ -198,50 +198,6 @@ public extension RegisterParams {
 
 // MARK: - Speak-Specific Control-Plane DTOs (Not Present in OwoCtlSwift)
 
-public struct StatePublishParams: Sendable, Equatable, Codable {
-    public let serviceId: String
-    public let key: String
-    public let summaryState: String?
-    public let payload: [String: JSONValue]
-    public let hostId: String?
-
-    enum CodingKeys: String, CodingKey {
-        case serviceId = "service_id"
-        case key
-        case summaryState = "summary_state"
-        case payload
-        case hostId = "host_id"
-    }
-
-    public init(
-        serviceId: String = OwoCtlConstants.speakServiceID,
-        key: String,
-        summaryState: String? = nil,
-        payload: [String: JSONValue],
-        hostId: String? = "local"
-    ) {
-        self.serviceId = serviceId
-        self.key = key
-        self.summaryState = summaryState
-        self.payload = payload
-        self.hostId = hostId
-    }
-
-    public func validate() throws {
-        guard OwoCtlValidators.isValidServiceID(serviceId) else {
-            throw OwoCtlError.invalidParams("invalid service_id '\(serviceId)'")
-        }
-        guard OwoCtlValidators.isValidStateKey(key) else {
-            throw OwoCtlError.invalidParams("invalid state key '\(key)'")
-        }
-        try OwoCtlValidators.validateOptionalConcreteHostID(hostId)
-        let encoded = try JSONValue.object(payload).encodeUTF8()
-        if encoded.count > OwoCtlConstants.maxStatePayloadBytes {
-            throw OwoCtlError.frameTooLarge(len: encoded.count, max: OwoCtlConstants.maxStatePayloadBytes)
-        }
-    }
-}
-
 /// Propagation metadata carried across nested `service.call` invocations (`CHARTER.md` §3, §6).
 public struct CallContext: Sendable, Equatable {
     public let callStack: [String]

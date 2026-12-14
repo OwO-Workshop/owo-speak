@@ -14,7 +14,7 @@ public enum SpeakSkinID: String, Sendable, Equatable, Codable, CaseIterable {
     }
 }
 
-/// Canonical Fun biome slugs matching `owo-core-v2/crates/owo-mux/src/palette.rs`.
+/// Canonical Fun biome slugs matching `owo-core/crates/owo-mux/src/palette.rs`.
 public enum SpeakBiomeID: String, Sendable, Equatable, Codable, CaseIterable {
     case ancientTemple = "ancient-temple"
     case space = "space"
@@ -48,7 +48,7 @@ public enum SpeakBiomeID: String, Sendable, Equatable, Codable, CaseIterable {
     }
 }
 
-/// Canonical Boring palette slugs matching `owo-core-v2/crates/owo-mux/src/palette.rs`.
+/// Canonical Boring palette slugs matching `owo-core/crates/owo-mux/src/palette.rs`.
 public enum SpeakBoringPaletteID: String, Sendable, Equatable, Codable, CaseIterable {
     case slateDark = "slate-dark"
     case graphite = "graphite"

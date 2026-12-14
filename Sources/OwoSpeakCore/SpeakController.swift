@@ -1133,14 +1133,15 @@ public final class SpeakController: @unchecked Sendable {
             let params = StatePublishParams(
                 serviceId: OwoCtlConstants.speakServiceID,
                 key: "speak.status",
-                summaryState: nextState.summaryState,
+                summaryState: SummaryState(rawValue: nextState.summaryState),
                 payload: nextState.toStatePayload(
                     skin: skin,
                     activeMeetingId: meetingID,
                     dictationCount: vault.countRecords(kind: .dictation),
                     meetingCount: vault.countRecords(kind: .meeting),
                     snippetCount: vault.countSnippets()
-                )
+                ),
+                hostId: "local"
             )
             statePublisher(params)
         }

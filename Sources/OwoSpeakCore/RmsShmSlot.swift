@@ -33,7 +33,7 @@ public final class OwnedFileDescriptor: @unchecked Sendable {
 }
 
 /// 4 KiB page-aligned unlinked `0600` shared-memory seqlock slot for `rms.f32x32.v1`
-/// matching `owo-core-v2/crates/owo-ctl/src/stream.rs` (`ShmSeqlockHeader` + payload).
+/// matching `owo-core/crates/owo-ctl/src/stream.rs` (`ShmSeqlockHeader` + payload).
 ///
 /// Memory layout (total 4096 bytes):
 /// - `[0..<8]`:   `seq: Atomic<UInt64>` (even = quiescent, odd = write in progress)
@@ -345,7 +345,7 @@ public final class RmsShmSlot: @unchecked Sendable {
     }
 }
 
-/// Fail-closed Darwin `SCM_RIGHTS` single-FD handoff matching `owo-core-v2/crates/owo-ctl/src/stream.rs`.
+/// Fail-closed Darwin `SCM_RIGHTS` single-FD handoff matching `owo-core/crates/owo-ctl/src/stream.rs`.
 public enum StreamFDTransfer {
     private static let maxRecvCmsgFDs = 8
 

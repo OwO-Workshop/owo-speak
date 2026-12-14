@@ -178,7 +178,10 @@ fi
 
 if [ "$RUN_LINT" -eq 1 ]; then
   if [ -z "$LINT_ENTITLEMENTS_PATH" ]; then
-    LINT_ENTITLEMENTS_PATH="$ROOT_DIR/../homebrew-owo-v2/scripts/lint-entitlements.sh"
+    LINT_ENTITLEMENTS_PATH="$ROOT_DIR/../homebrew-owo/scripts/lint-entitlements.sh"
+    if [ ! -f "$LINT_ENTITLEMENTS_PATH" ] && [ -f "$ROOT_DIR/../homebrew-owo-v2/scripts/lint-entitlements.sh" ]; then
+      LINT_ENTITLEMENTS_PATH="$ROOT_DIR/../homebrew-owo-v2/scripts/lint-entitlements.sh"
+    fi
   fi
   [ -f "$LINT_ENTITLEMENTS_PATH" ] || { echo "ERROR: lint-entitlements.sh not found at $LINT_ENTITLEMENTS_PATH" >&2; exit 1; }
   bash "$LINT_ENTITLEMENTS_PATH" --artifacts "$OUT_DIR"

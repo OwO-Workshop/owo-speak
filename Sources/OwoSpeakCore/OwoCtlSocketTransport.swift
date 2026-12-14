@@ -127,6 +127,7 @@ public extension OwoSpeakRPCTransport {
     /// Publishes a `StateTable` entry via `state.publish`.
     func publishState(_ params: StatePublishParams) throws {
         try params.validate()
+        try OwoCtlValidators.validateOptionalConcreteHostID(params.hostId)
         _ = try sendRequest(method: "state.publish", params: try JSONValue.fromEncodable(params))
     }
 }

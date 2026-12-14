@@ -1,2 +1,88 @@
-# owo-speak-v2
-OwO Speak v2 — Local zero-network Apple Silicon voice dictation (CoreML/ANE + pluggable Fun/Boring pill)
+# OwO Speak
+
+100% local, zero-network Apple Silicon voice dictation, meeting transcription, snippets, floating pill, menu-bar Studio Window, and sandboxed virtual camera overlay (`OwO Speak.app`) for macOS 15+.
+
+## Install
+
+### Homebrew
+
+```bash
+brew tap OwO-Workshop/owo
+brew install --cask owo-speak
+```
+
+### Build from Source
+
+Requires macOS 15+ (Apple Silicon) and Swift 6.0 / Xcode.
+
+```bash
+# Quick SwiftPM release build + app bundle (app + embedded XPC service)
+swift build -c release
+bash scripts/bundle-app.sh
+
+# Full Xcode release build (app + embedded XPC service + sandboxed CMIOExtension)
+bash scripts/build-release-app.sh --unsigned
+```
+
+For enterprise builds that strip all Fun biomes at compile time:
+
+```bash
+swift build -c release -Xswiftc -DNATIVE_MINIMAL_ONLY
+```
+
+## Capabilities
+
+### Local Zero-Network ASR
+- **`CoreMLANEASREngine`**: Apple Neural Engine / CoreML inference running inside an isolated XPC service (`dev.owo-workshop.owo-core-xpc`).
+- **On-device fallback**: Falls back to macOS on-device `Speech.framework` recognition when CoreML models are unavailable.
+- **Zone B1 zero-network guarantee**: Core audio and dictation sources make zero network calls, enforced in CI by blocking `URLSession`, `NWConnection`, and `CFStreamCreatePairWithSocketToHost` across `Sources/`.
+
+### Floating Pill, Themes & Hotkeys
+- **3-state Wispr Flow–style morphing pill**:
+  - `76×10` minimized bar
+  - `204×32` hover pill with quick **Dictate** / **Meeting** actions
+  - `320×64` expanded live pill with an 8-band real-time audio waveform
+- **Display skins**:
+  - **4 Enterprise Boring palettes**: `slate-dark`, `graphite`, `paper-light`, `nord-clean` (`-DNATIVE_MINIMAL_ONLY` builds compile Boring-only)
+  - **10 Fun Biomes**: `ancient-temple`, `space`, `christmas`, `cozy-studio`, `deep-ocean`, `sakura-shrine`, `cyber-arcade`, `enchanted-forest`, `fourth-of-july`, `halloween`
+- **Global hotkeys**:
+  - `⌘O` — toggle dictation
+  - Double-tap `⌘O` — continuous dictation lock
+  - Hold `Fn` — push-to-talk
+  - `Esc` — cancel active dictation
+
+### Menu Bar & Studio Window
+- Native `NSStatusItem` menu-bar icon with instant dictation/meeting controls.
+- Pinnable Variant C **Studio Window** with four tabs:
+  - **Dictations** — browse transcripts, Copy/Delete, Start/End Dictation
+  - **Meetings** — manage meeting sessions, Copy/Delete, Start/End Meeting
+  - **Snippets** — create, edit, and delete voice-triggered text expansions
+  - **Settings** — configure skin/biome/palette, pill position, encryption, and virtual camera overlay
+
+### Virtual Camera Overlay (`CMIOExtension`)
+- **`CameraOverlayCompositor`**: Metal-accelerated per-biome Fun and Enterprise Boring overlays composited onto live video frames.
+- **Sandboxed `OwO Speak Camera` system extension**: Sink→Source `CMIOExtension` (`dev.owo-workshop.owo-speak.camera-extension.systemextension`).
+- **Demand-gated capture (`'owoc'`)**: Host webcam capture activates only while an external video app subscribes to `OwO Speak Camera` — **zero webcam LED when idle**.
+- **Minimal extension entitlements**: The `.systemextension` runs strictly under App Sandbox + App Groups only, with zero network, microphone, or camera entitlements inside the extension.
+
+### Local Vault & `owod` Control Plane
+- **Isolated local vault**: Stored under `~/.owo/products/speak/` (`0700` directories, `0600` files) for dictations, meetings, and snippets.
+- **Snippets & trigger expansion**: Deterministic phrase-trigger replacement applied to transcripts.
+- **Opt-in encryption**: `AES-256-GCM` `.owoe` vault encryption backed by macOS Keychain.
+- **`owod` control plane (`OwoCtlSwift`)**: Exposes 26 `speak.*` RPC commands over `0600` `AF_UNIX` (`owod.sock`) — dictation, meetings, snippets, panel, skin, camera overlay, capture, inject, and status — plus lock-free `rms.f32x32.v1` shared-memory audio meter streaming (`4 KiB` seqlock slot over `SCM_RIGHTS`).
+
+## Verification
+
+```bash
+# Fun + Boring default suite
+swift test -Xswiftc -warnings-as-errors
+
+# Enterprise Boring-only compile flag
+swift test -Xswiftc -DNATIVE_MINIMAL_ONLY -Xswiftc -warnings-as-errors
+
+# Release build (warnings as errors)
+swift build -c release -Xswiftc -warnings-as-errors
+
+# Full Xcode bundle including CMIOExtension
+bash scripts/build-release-app.sh --unsigned --version 2.0.0
+```

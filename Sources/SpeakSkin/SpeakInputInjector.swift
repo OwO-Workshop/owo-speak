@@ -19,7 +19,7 @@ public struct SpeakInjectReport: Sendable, Equatable, Codable {
     }
 }
 
-/// Strictly in-process input & WAV fixture injector for `speak.inject` (`OwO-Workshop/owo-core-v2#2`).
+/// Strictly in-process input & WAV fixture injector for `speak.inject` (`OwO-Workshop/owo-core#2`).
 ///
 /// Routes keyboard chords, pointer clicks/drags/drops (via `SpeakSkinLayout.hitTest`), WAV audio fixtures,
 /// hardware keys, and deterministic clock steps (`advance_ms`) directly through `SpeakController`
