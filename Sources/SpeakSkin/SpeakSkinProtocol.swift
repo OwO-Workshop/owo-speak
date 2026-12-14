@@ -14,6 +14,350 @@ public enum SpeakSkinID: String, Sendable, Equatable, Codable, CaseIterable {
     }
 }
 
+/// Canonical Fun biome slugs matching `owo-core-v2/crates/owo-mux/src/palette.rs`.
+public enum SpeakBiomeID: String, Sendable, Equatable, Codable, CaseIterable {
+    case ancientTemple = "ancient-temple"
+    case space = "space"
+    case christmas = "christmas"
+    case cozyStudio = "cozy-studio"
+    case deepOcean = "deep-ocean"
+    case sakuraShrine = "sakura-shrine"
+    case cyberArcade = "cyber-arcade"
+    case enchantedForest = "enchanted-forest"
+    case fourthOfJuly = "fourth-of-july"
+    case halloween = "halloween"
+
+    public var shortTag: String {
+        switch self {
+        case .ancientTemple: return "TEMPLE"
+        case .space: return "SPACE"
+        case .christmas: return "XMAS"
+        case .cozyStudio: return "STUDIO"
+        case .deepOcean: return "OCEAN"
+        case .sakuraShrine: return "SAKURA"
+        case .cyberArcade: return "ARCADE"
+        case .enchantedForest: return "FOREST"
+        case .fourthOfJuly: return "JULY 4"
+        case .halloween: return "SPOOKY"
+        }
+    }
+
+    public static func resolve(_ raw: String?) -> SpeakBiomeID {
+        guard let raw else { return .ancientTemple }
+        return SpeakBiomeID(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .ancientTemple
+    }
+}
+
+/// Canonical Boring palette slugs matching `owo-core-v2/crates/owo-mux/src/palette.rs`.
+public enum SpeakBoringPaletteID: String, Sendable, Equatable, Codable, CaseIterable {
+    case slateDark = "slate-dark"
+    case graphite = "graphite"
+    case paperLight = "paper-light"
+    case nordClean = "nord-clean"
+
+    public static func resolve(_ raw: String?) -> SpeakBoringPaletteID {
+        guard let raw else { return .slateDark }
+        return SpeakBoringPaletteID(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .slateDark
+    }
+}
+
+/// Exact RGB token mirror of `owo-mux/src/palette.rs` for all 10 Fun biomes and 4 Boring palettes.
+public struct SpeakThemeTokens: Sendable, Equatable {
+    public let bg: RGBA8Color
+    public let panel: RGBA8Color
+    public let panel2: RGBA8Color
+    public let border: RGBA8Color
+    public let borderHi: RGBA8Color
+    public let text: RGBA8Color
+    public let muted: RGBA8Color
+    public let accent: RGBA8Color
+    public let accent2: RGBA8Color
+    public let ok: RGBA8Color
+    public let warn: RGBA8Color
+    public let err: RGBA8Color
+    public let idle: RGBA8Color
+    public let glow: RGBA8Color
+    public let borderPx: Double
+    public let isLight: Bool
+
+    public static func boring(_ palette: SpeakBoringPaletteID) -> SpeakThemeTokens {
+        switch palette {
+        case .slateDark:
+            return SpeakThemeTokens(
+                bg: RGBA8Color(r: 0x0F, g: 0x11, b: 0x17),
+                panel: RGBA8Color(r: 0x16, g: 0x19, b: 0x22),
+                panel2: RGBA8Color(r: 0x1E, g: 0x22, b: 0x2E),
+                border: RGBA8Color(r: 0x2B, g: 0x32, b: 0x42),
+                borderHi: RGBA8Color(r: 0x42, g: 0x4D, b: 0x66),
+                text: RGBA8Color(r: 0xE6, g: 0xEA, b: 0xF2),
+                muted: RGBA8Color(r: 0x8B, g: 0x95, b: 0xA8),
+                accent: RGBA8Color(r: 0x5B, g: 0x8D, b: 0xEF),
+                accent2: RGBA8Color(r: 0x38, g: 0xBD, b: 0xF8),
+                ok: RGBA8Color(r: 0x34, g: 0xD3, b: 0x99),
+                warn: RGBA8Color(r: 0xF5, g: 0x9E, b: 0x0B),
+                err: RGBA8Color(r: 0xF8, g: 0x71, b: 0x71),
+                idle: RGBA8Color(r: 0x6B, g: 0x72, b: 0x80),
+                glow: RGBA8Color(r: 0x5B, g: 0x8D, b: 0xEF, a: 46),
+                borderPx: 1.0,
+                isLight: false
+            )
+        case .graphite:
+            return SpeakThemeTokens(
+                bg: RGBA8Color(r: 0x14, g: 0x14, b: 0x16),
+                panel: RGBA8Color(r: 0x1C, g: 0x1C, b: 0x20),
+                panel2: RGBA8Color(r: 0x25, g: 0x25, b: 0x2B),
+                border: RGBA8Color(r: 0x32, g: 0x32, b: 0x3A),
+                borderHi: RGBA8Color(r: 0x52, g: 0x52, b: 0x5E),
+                text: RGBA8Color(r: 0xEC, g: 0xEC, b: 0xEF),
+                muted: RGBA8Color(r: 0x93, g: 0x93, b: 0x9F),
+                accent: RGBA8Color(r: 0xA1, g: 0xA1, b: 0xAA),
+                accent2: RGBA8Color(r: 0x71, g: 0x71, b: 0x7A),
+                ok: RGBA8Color(r: 0x4A, g: 0xDE, b: 0x80),
+                warn: RGBA8Color(r: 0xFB, g: 0xBF, b: 0x24),
+                err: RGBA8Color(r: 0xF8, g: 0x71, b: 0x71),
+                idle: RGBA8Color(r: 0x71, g: 0x71, b: 0x7A),
+                glow: RGBA8Color(r: 0xA1, g: 0xA1, b: 0xAA, a: 36),
+                borderPx: 1.0,
+                isLight: false
+            )
+        case .paperLight:
+            return SpeakThemeTokens(
+                bg: RGBA8Color(r: 0xF3, g: 0xF4, b: 0xF6),
+                panel: RGBA8Color(r: 0xFF, g: 0xFF, b: 0xFF),
+                panel2: RGBA8Color(r: 0xEE, g: 0xF0, b: 0xF4),
+                border: RGBA8Color(r: 0xD0, g: 0xD5, b: 0xDD),
+                borderHi: RGBA8Color(r: 0x98, g: 0xA2, b: 0xB3),
+                text: RGBA8Color(r: 0x10, g: 0x18, b: 0x28),
+                muted: RGBA8Color(r: 0x47, g: 0x54, b: 0x67),
+                accent: RGBA8Color(r: 0x25, g: 0x63, b: 0xEB),
+                accent2: RGBA8Color(r: 0x02, g: 0x84, b: 0xC7),
+                ok: RGBA8Color(r: 0x15, g: 0x80, b: 0x3D),
+                warn: RGBA8Color(r: 0xB4, g: 0x53, b: 0x09),
+                err: RGBA8Color(r: 0xB9, g: 0x1C, b: 0x1C),
+                idle: RGBA8Color(r: 0x66, g: 0x70, b: 0x85),
+                glow: RGBA8Color(r: 0x25, g: 0x63, b: 0xEB, a: 36),
+                borderPx: 1.0,
+                isLight: true
+            )
+        case .nordClean:
+            return SpeakThemeTokens(
+                bg: RGBA8Color(r: 0x24, g: 0x29, b: 0x33),
+                panel: RGBA8Color(r: 0x2E, g: 0x34, b: 0x40),
+                panel2: RGBA8Color(r: 0x3B, g: 0x42, b: 0x52),
+                border: RGBA8Color(r: 0x43, g: 0x4C, b: 0x5E),
+                borderHi: RGBA8Color(r: 0x61, g: 0x6E, b: 0x88),
+                text: RGBA8Color(r: 0xEC, g: 0xEF, b: 0xF4),
+                muted: RGBA8Color(r: 0x9A, g: 0xA7, b: 0xBD),
+                accent: RGBA8Color(r: 0x88, g: 0xC0, b: 0xD0),
+                accent2: RGBA8Color(r: 0x81, g: 0xA1, b: 0xC1),
+                ok: RGBA8Color(r: 0xA3, g: 0xBE, b: 0x8C),
+                warn: RGBA8Color(r: 0xEB, g: 0xCB, b: 0x8B),
+                err: RGBA8Color(r: 0xBF, g: 0x61, b: 0x6A),
+                idle: RGBA8Color(r: 0x7B, g: 0x88, b: 0xA1),
+                glow: RGBA8Color(r: 0x88, g: 0xC0, b: 0xD0, a: 46),
+                borderPx: 1.0,
+                isLight: false
+            )
+        }
+    }
+
+    public static func fun(_ biome: SpeakBiomeID) -> SpeakThemeTokens {
+        let errCol = RGBA8Color(r: 0xF8, g: 0x71, b: 0x71)
+        switch biome {
+        case .ancientTemple:
+            return SpeakThemeTokens(
+                bg: RGBA8Color(r: 0x14, g: 0x10, b: 0x0D),
+                panel: RGBA8Color(r: 0x1F, g: 0x19, b: 0x15),
+                panel2: RGBA8Color(r: 0x2A, g: 0x21, b: 0x1B),
+                border: RGBA8Color(r: 0x63, g: 0x4D, b: 0x39),
+                borderHi: RGBA8Color(r: 0xA3, g: 0x7F, b: 0x59),
+                text: RGBA8Color(r: 0xF6, g: 0xEE, b: 0xDC),
+                muted: RGBA8Color(r: 0xB8, g: 0xA3, b: 0x8B),
+                accent: RGBA8Color(r: 0xFF, g: 0x9F, b: 0x1C),
+                accent2: RGBA8Color(r: 0x84, g: 0xCC, b: 0x16),
+                ok: RGBA8Color(r: 0x84, g: 0xCC, b: 0x16),
+                warn: RGBA8Color(r: 0xFF, g: 0x9F, b: 0x1C),
+                err: errCol,
+                idle: RGBA8Color(r: 0x9C, g: 0x8F, b: 0x80),
+                glow: RGBA8Color(r: 0xFF, g: 0x9F, b: 0x1C, a: 122),
+                borderPx: 2.0,
+                isLight: false
+            )
+        case .space:
+            return SpeakThemeTokens(
+                bg: RGBA8Color(r: 0x07, g: 0x0B, b: 0x14),
+                panel: RGBA8Color(r: 0x0E, g: 0x17, b: 0x26),
+                panel2: RGBA8Color(r: 0x16, g: 0x22, b: 0x38),
+                border: RGBA8Color(r: 0x2A, g: 0x43, b: 0x65),
+                borderHi: RGBA8Color(r: 0x38, g: 0xBD, b: 0xF8),
+                text: RGBA8Color(r: 0xE2, g: 0xF1, b: 0xFF),
+                muted: RGBA8Color(r: 0x84, g: 0xA5, b: 0xC7),
+                accent: RGBA8Color(r: 0x38, g: 0xBD, b: 0xF8),
+                accent2: RGBA8Color(r: 0xF5, g: 0x9E, b: 0x0B),
+                ok: RGBA8Color(r: 0x22, g: 0xD3, b: 0xEE),
+                warn: RGBA8Color(r: 0xFB, g: 0xBF, b: 0x24),
+                err: errCol,
+                idle: RGBA8Color(r: 0x64, g: 0x74, b: 0x8B),
+                glow: RGBA8Color(r: 0x38, g: 0xBD, b: 0xF8, a: 133),
+                borderPx: 2.0,
+                isLight: false
+            )
+        case .christmas:
+            return SpeakThemeTokens(
+                bg: RGBA8Color(r: 0x12, g: 0x17, b: 0x14),
+                panel: RGBA8Color(r: 0x24, g: 0x19, b: 0x14),
+                panel2: RGBA8Color(r: 0x31, g: 0x21, b: 0x19),
+                border: RGBA8Color(r: 0x6B, g: 0x44, b: 0x2E),
+                borderHi: RGBA8Color(r: 0xA1, g: 0x66, b: 0x43),
+                text: RGBA8Color(r: 0xFD, g: 0xF6, b: 0xEC),
+                muted: RGBA8Color(r: 0xC8, g: 0xAD, b: 0x98),
+                accent: RGBA8Color(r: 0xF8, g: 0x71, b: 0x71),
+                accent2: RGBA8Color(r: 0x4A, g: 0xDE, b: 0x80),
+                ok: RGBA8Color(r: 0x4A, g: 0xDE, b: 0x80),
+                warn: RGBA8Color(r: 0xFB, g: 0xBF, b: 0x24),
+                err: errCol,
+                idle: RGBA8Color(r: 0x94, g: 0xA3, b: 0xB8),
+                glow: RGBA8Color(r: 0xF8, g: 0x71, b: 0x71, a: 122),
+                borderPx: 2.0,
+                isLight: false
+            )
+        case .cozyStudio:
+            return SpeakThemeTokens(
+                bg: RGBA8Color(r: 0x17, g: 0x14, b: 0x12),
+                panel: RGBA8Color(r: 0x23, g: 0x1F, b: 0x1C),
+                panel2: RGBA8Color(r: 0x2D, g: 0x28, b: 0x24),
+                border: RGBA8Color(r: 0x57, g: 0x4E, b: 0x46),
+                borderHi: RGBA8Color(r: 0xD9, g: 0xA0, b: 0x5B),
+                text: RGBA8Color(r: 0xF7, g: 0xF0, b: 0xE6),
+                muted: RGBA8Color(r: 0xB5, g: 0xA7, b: 0x98),
+                accent: RGBA8Color(r: 0xF5, g: 0x9E, b: 0x0B),
+                accent2: RGBA8Color(r: 0xFB, g: 0xBF, b: 0x24),
+                ok: RGBA8Color(r: 0x86, g: 0xEF, b: 0xAC),
+                warn: RGBA8Color(r: 0xF5, g: 0x9E, b: 0x0B),
+                err: errCol,
+                idle: RGBA8Color(r: 0xA8, g: 0xA2, b: 0x9E),
+                glow: RGBA8Color(r: 0xF5, g: 0x9E, b: 0x0B, a: 115),
+                borderPx: 2.0,
+                isLight: false
+            )
+        case .deepOcean:
+            return SpeakThemeTokens(
+                bg: RGBA8Color(r: 0x04, g: 0x13, b: 0x1A),
+                panel: RGBA8Color(r: 0x08, g: 0x20, b: 0x2C),
+                panel2: RGBA8Color(r: 0x0D, g: 0x2C, b: 0x3B),
+                border: RGBA8Color(r: 0x15, g: 0x5E, b: 0x75),
+                borderHi: RGBA8Color(r: 0x2D, g: 0xD4, b: 0xBF),
+                text: RGBA8Color(r: 0xE6, g: 0xFF, b: 0xFD),
+                muted: RGBA8Color(r: 0x7D, g: 0xD3, b: 0xCF),
+                accent: RGBA8Color(r: 0x2D, g: 0xD4, b: 0xBF),
+                accent2: RGBA8Color(r: 0x38, g: 0xBD, b: 0xF8),
+                ok: RGBA8Color(r: 0x2D, g: 0xD4, b: 0xBF),
+                warn: RGBA8Color(r: 0xFB, g: 0x71, b: 0x85),
+                err: errCol,
+                idle: RGBA8Color(r: 0x64, g: 0x87, b: 0x94),
+                glow: RGBA8Color(r: 0x2D, g: 0xD4, b: 0xBF, a: 133),
+                borderPx: 2.0,
+                isLight: false
+            )
+        case .sakuraShrine:
+            return SpeakThemeTokens(
+                bg: RGBA8Color(r: 0x17, g: 0x0D, b: 0x12),
+                panel: RGBA8Color(r: 0x24, g: 0x14, b: 0x1B),
+                panel2: RGBA8Color(r: 0x31, g: 0x1A, b: 0x24),
+                border: RGBA8Color(r: 0x7F, g: 0x29, b: 0x43),
+                borderHi: RGBA8Color(r: 0xF4, g: 0x72, b: 0xB6),
+                text: RGBA8Color(r: 0xFF, g: 0xF1, b: 0xF5),
+                muted: RGBA8Color(r: 0xD6, g: 0xA4, b: 0xB4),
+                accent: RGBA8Color(r: 0xF4, g: 0x72, b: 0xB6),
+                accent2: RGBA8Color(r: 0xFB, g: 0x71, b: 0x85),
+                ok: RGBA8Color(r: 0xF9, g: 0xA8, b: 0xD4),
+                warn: RGBA8Color(r: 0xFB, g: 0xBF, b: 0x24),
+                err: errCol,
+                idle: RGBA8Color(r: 0x9E, g: 0x76, b: 0x84),
+                glow: RGBA8Color(r: 0xF4, g: 0x72, b: 0xB6, a: 133),
+                borderPx: 2.0,
+                isLight: false
+            )
+        case .cyberArcade:
+            return SpeakThemeTokens(
+                bg: RGBA8Color(r: 0x0B, g: 0x06, b: 0x14),
+                panel: RGBA8Color(r: 0x15, g: 0x0C, b: 0x26),
+                panel2: RGBA8Color(r: 0x20, g: 0x12, b: 0x38),
+                border: RGBA8Color(r: 0x6D, g: 0x28, b: 0xD9),
+                borderHi: RGBA8Color(r: 0xE8, g: 0x79, b: 0xF9),
+                text: RGBA8Color(r: 0xF5, g: 0xF3, b: 0xFF),
+                muted: RGBA8Color(r: 0xB7, g: 0x9C, b: 0xED),
+                accent: RGBA8Color(r: 0xE8, g: 0x79, b: 0xF9),
+                accent2: RGBA8Color(r: 0x22, g: 0xD3, b: 0xEE),
+                ok: RGBA8Color(r: 0xA3, g: 0xE6, b: 0x35),
+                warn: RGBA8Color(r: 0xFD, g: 0xE0, b: 0x47),
+                err: errCol,
+                idle: RGBA8Color(r: 0x7C, g: 0x6C, b: 0xA6),
+                glow: RGBA8Color(r: 0xE8, g: 0x79, b: 0xF9, a: 140),
+                borderPx: 3.0,
+                isLight: false
+            )
+        case .enchantedForest:
+            return SpeakThemeTokens(
+                bg: RGBA8Color(r: 0x0B, g: 0x13, b: 0x0E),
+                panel: RGBA8Color(r: 0x15, g: 0x21, b: 0x18),
+                panel2: RGBA8Color(r: 0x1D, g: 0x2E, b: 0x22),
+                border: RGBA8Color(r: 0x4D, g: 0x6B, b: 0x3C),
+                borderHi: RGBA8Color(r: 0xA3, g: 0xE6, b: 0x35),
+                text: RGBA8Color(r: 0xEF, g: 0xFA, b: 0xE9),
+                muted: RGBA8Color(r: 0x9E, g: 0xB8, b: 0x96),
+                accent: RGBA8Color(r: 0xA3, g: 0xE6, b: 0x35),
+                accent2: RGBA8Color(r: 0xC0, g: 0x84, b: 0xFC),
+                ok: RGBA8Color(r: 0x4A, g: 0xDE, b: 0x80),
+                warn: RGBA8Color(r: 0xFD, g: 0xE0, b: 0x47),
+                err: errCol,
+                idle: RGBA8Color(r: 0x76, g: 0x8C, b: 0x72),
+                glow: RGBA8Color(r: 0xA3, g: 0xE6, b: 0x35, a: 128),
+                borderPx: 2.0,
+                isLight: false
+            )
+        case .fourthOfJuly:
+            return SpeakThemeTokens(
+                bg: RGBA8Color(r: 0x0B, g: 0x11, b: 0x24),
+                panel: RGBA8Color(r: 0x13, g: 0x1C, b: 0x38),
+                panel2: RGBA8Color(r: 0x1B, g: 0x27, b: 0x4D),
+                border: RGBA8Color(r: 0x33, g: 0x4E, b: 0x8C),
+                borderHi: RGBA8Color(r: 0x60, g: 0xA5, b: 0xFA),
+                text: RGBA8Color(r: 0xF1, g: 0xF5, b: 0xFF),
+                muted: RGBA8Color(r: 0x9D, g: 0xB4, b: 0xE0),
+                accent: RGBA8Color(r: 0xF4, g: 0x3F, b: 0x5E),
+                accent2: RGBA8Color(r: 0xFB, g: 0xBF, b: 0x24),
+                ok: RGBA8Color(r: 0x60, g: 0xA5, b: 0xFA),
+                warn: RGBA8Color(r: 0xFB, g: 0xBF, b: 0x24),
+                err: errCol,
+                idle: RGBA8Color(r: 0x6B, g: 0x7F, b: 0xA8),
+                glow: RGBA8Color(r: 0xF4, g: 0x3F, b: 0x5E, a: 133),
+                borderPx: 2.0,
+                isLight: false
+            )
+        case .halloween:
+            return SpeakThemeTokens(
+                bg: RGBA8Color(r: 0x12, g: 0x0C, b: 0x1A),
+                panel: RGBA8Color(r: 0x1D, g: 0x13, b: 0x2B),
+                panel2: RGBA8Color(r: 0x28, g: 0x1A, b: 0x3B),
+                border: RGBA8Color(r: 0x5B, g: 0x2D, b: 0x7A),
+                borderHi: RGBA8Color(r: 0xFB, g: 0x92, b: 0x3C),
+                text: RGBA8Color(r: 0xFB, g: 0xF4, b: 0xFF),
+                muted: RGBA8Color(r: 0xBB, g: 0xA0, b: 0xCF),
+                accent: RGBA8Color(r: 0xFB, g: 0x92, b: 0x3C),
+                accent2: RGBA8Color(r: 0xA3, g: 0xE6, b: 0x35),
+                ok: RGBA8Color(r: 0xA3, g: 0xE6, b: 0x35),
+                warn: RGBA8Color(r: 0xFB, g: 0x92, b: 0x3C),
+                err: errCol,
+                idle: RGBA8Color(r: 0x87, g: 0x6F, b: 0x9E),
+                glow: RGBA8Color(r: 0xFB, g: 0x92, b: 0x3C, a: 138),
+                borderPx: 2.0,
+                isLight: false
+            )
+        }
+    }
+}
+
 /// Compile-time (`-DNATIVE_MINIMAL_ONLY`) and runtime guard enforcing enterprise Boring-only mode.
 public struct SpeakSkinGuard: Sendable, Equatable {
     public let runtimeNativeMinimalOnly: Bool
@@ -64,6 +408,16 @@ public struct RGBA8Color: Sendable, Equatable {
         self.b = b
         self.a = a
     }
+
+    public func withAlpha(_ alpha: UInt8) -> RGBA8Color {
+        RGBA8Color(r: r, g: g, b: b, a: alpha)
+    }
+}
+
+/// Horizontal text alignment inside a `SpeakDrawPrimitive.text` bounding rect.
+public enum SpeakTextAlignment: Sendable, Equatable {
+    case left
+    case center
 }
 
 /// Pure declarative render primitive produced by any `SpeakSkin` (zero side effects, zero arbitrary code).
@@ -72,7 +426,20 @@ public enum SpeakDrawPrimitive: Sendable, Equatable {
     case strokeRoundedRect(x: Double, y: Double, width: Double, height: Double, radius: Double, lineWidth: Double, color: RGBA8Color)
     case fillRect(x: Double, y: Double, width: Double, height: Double, color: RGBA8Color)
     case strokeRect(x: Double, y: Double, width: Double, height: Double, lineWidth: Double, color: RGBA8Color)
-    case text(x: Double, y: Double, width: Double, height: Double, content: String, fontSize: Double, monospace: Bool, color: RGBA8Color)
+    case strokeArc(cx: Double, cy: Double, radius: Double, startAngle: Double, endAngle: Double, lineWidth: Double, color: RGBA8Color)
+    case strokeLine(x1: Double, y1: Double, x2: Double, y2: Double, lineWidth: Double, color: RGBA8Color)
+    case text(
+        x: Double,
+        y: Double,
+        width: Double,
+        height: Double,
+        content: String,
+        fontSize: Double,
+        monospace: Bool,
+        bold: Bool = false,
+        alignment: SpeakTextAlignment = .left,
+        color: RGBA8Color
+    )
 }
 
 /// Pure, skin-invariant layout geometry for the `OwO Speak` pill (`v2-master.md` §3.4 Strict Layout Invariant).
@@ -177,123 +544,315 @@ public struct SpeakSkinLayout: Sendable, Equatable {
 
 /// Decoupled presentation boundary for `OwO Speak`'s floating `NSPanel` and offscreen capture renderer.
 ///
-/// Skins consume ONLY `SpeakState` + `SpeakSkinLayout` and NEVER touch ASR, XPC, audio, or vault internals.
+/// Skins consume ONLY `SpeakState` + `SpeakSkinLayout` + `phaseMs` and NEVER touch ASR, XPC, audio, or vault internals.
 public protocol SpeakSkin: Sendable {
     var id: SpeakSkinID { get }
     var displayMode: String { get }
     var usesPixelAssets: Bool { get }
     var prefersVibrancy: Bool { get }
-    func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout) -> [SpeakDrawPrimitive]
+    var reduceMotion: Bool { get }
+    var isLightAppearance: Bool { get }
+    func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout, phaseMs: UInt64) -> [SpeakDrawPrimitive]
 }
 
-/// Zero-pixel Boring/Enterprise default skin (`v2-master.md` §3.2 `native-minimal`).
+public extension SpeakSkin {
+    var reduceMotion: Bool { false }
+    var isLightAppearance: Bool { false }
+
+    func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout) -> [SpeakDrawPrimitive] {
+        renderPrimitives(state: state, layout: layout, phaseMs: 0)
+    }
+}
+
+/// Zero-pixel Boring/Enterprise default skin (`v2-master.md` §3.2 `native-minimal`) themed by all 4 Boring palettes.
 public struct NativeMinimalSkin: SpeakSkin {
     public let id: SpeakSkinID = .nativeMinimal
     public let displayMode: String = "boring"
     public let usesPixelAssets: Bool = false
     public let prefersVibrancy: Bool = true
+    public let palette: SpeakBoringPaletteID
+    public let reduceMotion: Bool
 
-    public init() {}
+    public var isLightAppearance: Bool {
+        SpeakThemeTokens.boring(palette).isLight
+    }
 
-    public func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout) -> [SpeakDrawPrimitive] {
-        let bg = RGBA8Color(r: 28, g: 30, b: 35, a: 238)
-        let border = RGBA8Color(r: 86, g: 92, b: 104, a: 255)
-        let accent = accentColor(for: state)
-        let textCol = RGBA8Color(r: 236, g: 240, b: 246, a: 255)
-        let cancelBg = RGBA8Color(r: 52, g: 56, b: 64, a: 255)
-        let bands = activeBands(for: state)
+    public init(palette: SpeakBoringPaletteID = .slateDark, reduceMotion: Bool = false) {
+        self.palette = palette
+        self.reduceMotion = reduceMotion
+    }
+
+    public func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout, phaseMs: UInt64) -> [SpeakDrawPrimitive] {
+        let tokens = SpeakThemeTokens.boring(palette)
+        let tSec = reduceMotion ? 0.0 : Double(phaseMs) / 1_000.0
+        let capsuleRadius = layout.pillContainer.height / 2.0
+        let accent = accentColor(for: state, tokens: tokens)
+        let bands = animatedBands(for: state, tSec: tSec)
+
+        let surfaceAlpha: UInt8 = tokens.isLight ? 236 : 216
+        let topHairline = tokens.isLight
+            ? RGBA8Color(r: 255, g: 255, b: 255, a: 170)
+            : RGBA8Color(r: 255, g: 255, b: 255, a: 36)
 
         var prims: [SpeakDrawPrimitive] = [
+            // Translucent macOS capsule matching vibrancyView corner radius (26px).
             .fillRoundedRect(
                 x: layout.pillContainer.x,
                 y: layout.pillContainer.y,
                 width: layout.pillContainer.width,
                 height: layout.pillContainer.height,
-                radius: 14.0,
-                color: bg
+                radius: capsuleRadius,
+                color: tokens.panel.withAlpha(surfaceAlpha)
             ),
             .strokeRoundedRect(
                 x: layout.pillContainer.x,
                 y: layout.pillContainer.y,
                 width: layout.pillContainer.width,
                 height: layout.pillContainer.height,
-                radius: 14.0,
+                radius: capsuleRadius,
                 lineWidth: 1.0,
-                color: border
+                color: tokens.borderHi.withAlpha(tokens.isLight ? 210 : 185)
             ),
-            .fillRoundedRect(
-                x: layout.statusBadge.x,
-                y: layout.statusBadge.y,
-                width: layout.statusBadge.width,
-                height: layout.statusBadge.height,
-                radius: layout.statusBadge.width / 2.0,
-                color: accent
+            // Crisp 1px top specular hairline highlight inside the capsule rim.
+            .strokeLine(
+                x1: layout.pillContainer.x + capsuleRadius,
+                y1: layout.pillContainer.y + 1.0,
+                x2: layout.pillContainer.x + layout.pillContainer.width - capsuleRadius,
+                y2: layout.pillContainer.y + 1.0,
+                lineWidth: 1.0,
+                color: topHairline
             ),
         ]
 
+        // State-reactive vector icon inside `status_badge` (24x24).
+        appendStatusIcon(into: &prims, state: state, rect: layout.statusBadge, accent: accent, tokens: tokens, tSec: tSec)
+
+        // Sleek centered 4px rounded waveform bars inside identical 8px `waveform_bar_*` rects.
+        let barW = 4.0
         for (idx, barRect) in layout.waveformBars.enumerated() {
-            let level = Double(bands[idx])
-            let barH = max(4.0, barRect.height * max(0.16, level))
-            let by = barRect.y + (barRect.height - barH) / 2.0
+            let bx = barRect.x + (barRect.width - barW) / 2.0
+            let trackH = 8.0
+            let trackY = barRect.y + (barRect.height - trackH) / 2.0
             prims.append(.fillRoundedRect(
-                x: barRect.x,
+                x: bx,
+                y: trackY,
+                width: barW,
+                height: trackH,
+                radius: 2.0,
+                color: tokens.border.withAlpha(tokens.isLight ? 120 : 85)
+            ))
+
+            let level = Double(bands[idx])
+            let barH = max(4.0, min(barRect.height, barRect.height * max(0.14, level)))
+            let by = barRect.y + (barRect.height - barH) / 2.0
+            let isHotPeak = level > 0.72 && state.isListening
+            let barColor = isHotPeak ? tokens.accent2 : accent
+            let barAlpha: UInt8 = state == .idle ? 170 : 255
+            prims.append(.fillRoundedRect(
+                x: bx,
                 y: by,
-                width: barRect.width,
+                width: barW,
                 height: barH,
-                radius: 3.0,
-                color: accent
+                radius: 2.0,
+                color: barColor.withAlpha(barAlpha)
             ))
         }
 
+        let isActiveState: Bool
+        switch state {
+        case .listening, .transcribing, .done, .error: isActiveState = true
+        case .idle: isActiveState = false
+        }
         prims.append(.text(
             x: layout.primaryLabel.x,
             y: layout.primaryLabel.y,
             width: layout.primaryLabel.width,
             height: layout.primaryLabel.height,
             content: labelText(for: state),
-            fontSize: 12.0,
+            fontSize: 12.5,
             monospace: false,
-            color: textCol
+            bold: isActiveState,
+            alignment: .left,
+            color: tokens.text
         ))
 
+        // Circular subtle cancel button with optically dead-centered `×`.
         prims.append(.fillRoundedRect(
             x: layout.cancelButton.x,
             y: layout.cancelButton.y,
             width: layout.cancelButton.width,
             height: layout.cancelButton.height,
-            radius: 7.0,
-            color: cancelBg
+            radius: layout.cancelButton.width / 2.0,
+            color: tokens.panel2.withAlpha(220)
+        ))
+        prims.append(.strokeRoundedRect(
+            x: layout.cancelButton.x,
+            y: layout.cancelButton.y,
+            width: layout.cancelButton.width,
+            height: layout.cancelButton.height,
+            radius: layout.cancelButton.width / 2.0,
+            lineWidth: 1.0,
+            color: tokens.border.withAlpha(210)
         ))
         prims.append(.text(
             x: layout.cancelButton.x,
-            y: layout.cancelButton.y + 3.0,
+            y: layout.cancelButton.y,
             width: layout.cancelButton.width,
-            height: layout.cancelButton.height - 4.0,
+            height: layout.cancelButton.height,
             content: "×",
-            fontSize: 14.0,
+            fontSize: 15.0,
             monospace: false,
-            color: textCol
+            bold: false,
+            alignment: .center,
+            color: tokens.text.withAlpha(220)
         ))
 
         return prims
     }
 
-    private func accentColor(for state: SpeakState) -> RGBA8Color {
+    private func appendStatusIcon(
+        into prims: inout [SpeakDrawPrimitive],
+        state: SpeakState,
+        rect: LayoutRect,
+        accent: RGBA8Color,
+        tokens: SpeakThemeTokens,
+        tSec: Double
+    ) {
+        let cx = rect.centerX
+        let cy = rect.centerY
+        let half = rect.width / 2.0
+
         switch state {
-        case .idle: return RGBA8Color(r: 126, g: 136, b: 152, a: 255)
-        case .listening: return RGBA8Color(r: 72, g: 186, b: 142, a: 255)
-        case .transcribing: return RGBA8Color(r: 92, g: 156, b: 238, a: 255)
-        case .done: return RGBA8Color(r: 102, g: 204, b: 128, a: 255)
-        case .error: return RGBA8Color(r: 224, g: 92, b: 92, a: 255)
+        case .idle:
+            let breath = 0.5 + 0.5 * sin(tSec * 2.2)
+            let ringAlpha = UInt8(75 + Int(breath * 65))
+            prims.append(.fillRoundedRect(
+                x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+                radius: half, color: tokens.panel2.withAlpha(220)
+            ))
+            prims.append(.strokeRoundedRect(
+                x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+                radius: half, lineWidth: 1.0, color: tokens.accent.withAlpha(ringAlpha)
+            ))
+            // Minimal centered microphone glyph.
+            prims.append(.fillRoundedRect(
+                x: cx - 2.5, y: cy - 6.0, width: 5.0, height: 8.0, radius: 2.5, color: tokens.text.withAlpha(225)
+            ))
+            prims.append(.strokeArc(
+                cx: cx, cy: cy - 1.0, radius: 4.8,
+                startAngle: 0.15, endAngle: Double.pi - 0.15,
+                lineWidth: 1.4, color: tokens.text.withAlpha(210)
+            ))
+            prims.append(.strokeLine(
+                x1: cx, y1: cy + 3.8, x2: cx, y2: cy + 6.4, lineWidth: 1.4, color: tokens.text.withAlpha(210)
+            ))
+            prims.append(.strokeLine(
+                x1: cx - 3.0, y1: cy + 6.4, x2: cx + 3.0, y2: cy + 6.4, lineWidth: 1.4, color: tokens.text.withAlpha(210)
+            ))
+
+        case .listening:
+            let pulse = 0.5 + 0.5 * sin(tSec * 5.2)
+            let haloRadius = 8.0 + pulse * 3.5
+            let haloAlpha = UInt8(60 + Int((1.0 - pulse) * 115))
+            prims.append(.fillRoundedRect(
+                x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+                radius: half, color: accent.withAlpha(42)
+            ))
+            prims.append(.strokeRoundedRect(
+                x: cx - haloRadius, y: cy - haloRadius, width: haloRadius * 2.0, height: haloRadius * 2.0,
+                radius: haloRadius, lineWidth: 1.5, color: accent.withAlpha(haloAlpha)
+            ))
+            let coreR = 5.2 + pulse * 0.8
+            prims.append(.fillRoundedRect(
+                x: cx - coreR, y: cy - coreR, width: coreR * 2.0, height: coreR * 2.0,
+                radius: coreR, color: accent
+            ))
+            prims.append(.fillRoundedRect(
+                x: cx - 2.0, y: cy - 2.4, width: 2.0, height: 2.0,
+                radius: 1.0, color: RGBA8Color(r: 255, g: 255, b: 255, a: 185)
+            ))
+
+        case .transcribing:
+            let angle = tSec * 4.8
+            prims.append(.fillRoundedRect(
+                x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+                radius: half, color: accent.withAlpha(32)
+            ))
+            prims.append(.strokeRoundedRect(
+                x: cx - 7.5, y: cy - 7.5, width: 15.0, height: 15.0,
+                radius: 7.5, lineWidth: 1.8, color: accent.withAlpha(64)
+            ))
+            prims.append(.strokeArc(
+                cx: cx, cy: cy, radius: 7.5,
+                startAngle: angle, endAngle: angle + Double.pi * 1.25,
+                lineWidth: 2.2, color: accent
+            ))
+
+        case .done:
+            let pulse = 0.5 + 0.5 * sin(tSec * 4.0)
+            let glowAlpha = UInt8(65 + Int(pulse * 75))
+            prims.append(.strokeRoundedRect(
+                x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+                radius: half, lineWidth: 1.5, color: accent.withAlpha(glowAlpha)
+            ))
+            prims.append(.fillRoundedRect(
+                x: rect.x + 2.0, y: rect.y + 2.0, width: rect.width - 4.0, height: rect.height - 4.0,
+                radius: half - 2.0, color: accent
+            ))
+            let checkCol = RGBA8Color(r: 255, g: 255, b: 255, a: 250)
+            prims.append(.strokeLine(x1: cx - 4.2, y1: cy + 0.2, x2: cx - 1.2, y2: cy + 3.4, lineWidth: 2.0, color: checkCol))
+            prims.append(.strokeLine(x1: cx - 1.2, y1: cy + 3.4, x2: cx + 4.5, y2: cy - 3.2, lineWidth: 2.0, color: checkCol))
+
+        case .error:
+            let pulse = 0.5 + 0.5 * sin(tSec * 5.0)
+            let glowAlpha = UInt8(75 + Int(pulse * 95))
+            prims.append(.strokeRoundedRect(
+                x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+                radius: half, lineWidth: 1.5, color: accent.withAlpha(glowAlpha)
+            ))
+            prims.append(.fillRoundedRect(
+                x: rect.x + 2.0, y: rect.y + 2.0, width: rect.width - 4.0, height: rect.height - 4.0,
+                radius: half - 2.0, color: accent
+            ))
+            let fg = RGBA8Color(r: 255, g: 255, b: 255, a: 250)
+            prims.append(.strokeLine(x1: cx, y1: cy - 4.5, x2: cx, y2: cy + 1.0, lineWidth: 2.0, color: fg))
+            prims.append(.fillRoundedRect(x: cx - 1.1, y: cy + 3.0, width: 2.2, height: 2.2, radius: 1.1, color: fg))
         }
     }
 
-    private func activeBands(for state: SpeakState) -> [Float] {
+    private func accentColor(for state: SpeakState, tokens: SpeakThemeTokens) -> RGBA8Color {
         switch state {
-        case .listening(let rmsBands, _, _): return SpeakState.normalizedBands(rmsBands)
-        case .transcribing: return [0.35, 0.55, 0.70, 0.55, 0.35, 0.55, 0.70, 0.45]
-        case .done: return [Float](repeating: 0.25, count: 8)
-        case .idle, .error: return [Float](repeating: 0.12, count: 8)
+        case .idle: return tokens.idle
+        case .listening: return tokens.accent
+        case .transcribing: return tokens.accent2
+        case .done: return tokens.ok
+        case .error: return tokens.err
+        }
+    }
+
+    private func animatedBands(for state: SpeakState, tSec: Double) -> [Float] {
+        switch state {
+        case .listening(let rmsBands, _, _):
+            return SpeakState.normalizedBands(rmsBands)
+        case .transcribing:
+            return (0..<8).map { idx in
+                let wave = 0.5 + 0.5 * sin(tSec * 6.5 - Double(idx) * 0.65)
+                return Float(0.22 + wave * 0.62)
+            }
+        case .done:
+            let settle = 0.5 + 0.5 * sin(tSec * 4.2)
+            return (0..<8).map { idx in
+                let arch = 1.0 - abs(Double(idx) - 3.5) / 4.5
+                return Float(0.24 + arch * (0.16 + settle * 0.14))
+            }
+        case .idle:
+            return (0..<8).map { idx in
+                let breath = 0.5 + 0.5 * sin(tSec * 2.0 + Double(idx) * 0.45)
+                return Float(0.14 + breath * 0.10)
+            }
+        case .error:
+            let pulse = 0.5 + 0.5 * sin(tSec * 5.0)
+            return [Float](repeating: Float(0.16 + pulse * 0.08), count: 8)
         }
     }
 
@@ -308,130 +867,348 @@ public struct NativeMinimalSkin: SpeakSkin {
     }
 }
 
-/// Fun `pixel-biome` skin adapter using stepped pixel geometry and square ornaments (`v2-master.md` §3.2).
+/// Fun Variant `#16` `pixel-biome` skin adapter themed by all 10 `owo-mux` biomes.
 /// Strictly presentation-only: zero coupling to ASR, XPC, audio capture, or vault modules.
 public struct PixelBiomeSkin: SpeakSkin {
     public let id: SpeakSkinID = .pixelBiome
     public let displayMode: String = "fun"
     public let usesPixelAssets: Bool = true
     public let prefersVibrancy: Bool = false
+    public let biome: SpeakBiomeID
+    public let reduceMotion: Bool
 
-    public init() {}
+    public init(biome: SpeakBiomeID = .ancientTemple, reduceMotion: Bool = false) {
+        self.biome = biome
+        self.reduceMotion = reduceMotion
+    }
 
-    public func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout) -> [SpeakDrawPrimitive] {
-        let bg = RGBA8Color(r: 22, g: 26, b: 42, a: 250)
-        let border = RGBA8Color(r: 122, g: 232, b: 168, a: 255)
-        let ornament = RGBA8Color(r: 255, g: 196, b: 92, a: 255)
-        let accent = accentColor(for: state)
-        let textCol = RGBA8Color(r: 244, g: 248, b: 232, a: 255)
-        let cancelBg = RGBA8Color(r: 58, g: 46, b: 78, a: 255)
-        let bands = activeBands(for: state)
+    public func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout, phaseMs: UInt64) -> [SpeakDrawPrimitive] {
+        let tokens = SpeakThemeTokens.fun(biome)
+        let effectivePhaseMs = reduceMotion ? 0 : phaseMs
+        let tSec = Double(effectivePhaseMs) / 1_000.0
+        let accent = accentColor(for: state, tokens: tokens)
+        let bands = animatedBands(for: state, tSec: tSec)
+
+        let p = layout.pillContainer
+        let bw = tokens.borderPx
 
         var prims: [SpeakDrawPrimitive] = [
-            // Square pixel frame (zero smooth curves per Variant #16 pixel-biome).
+            // Variant #16 hard 4px pixel drop shadow (matching palette.rs shadow_dx=4, shadow_dy=4, alpha=140).
             .fillRect(
-                x: layout.pillContainer.x,
-                y: layout.pillContainer.y,
-                width: layout.pillContainer.width,
-                height: layout.pillContainer.height,
-                color: bg
+                x: p.x + 4.0,
+                y: p.y + 4.0,
+                width: p.width,
+                height: p.height,
+                color: RGBA8Color(r: 0, g: 0, b: 0, a: 140)
             ),
+            // Solid pixel card background.
+            .fillRect(
+                x: p.x,
+                y: p.y,
+                width: p.width,
+                height: p.height,
+                color: tokens.panel.withAlpha(252)
+            ),
+            // Subtle lower-deck pixel shading band for 16-bit panel depth.
+            .fillRect(
+                x: p.x + bw,
+                y: p.y + p.height - 15.0,
+                width: p.width - bw * 2.0,
+                height: 15.0 - bw,
+                color: tokens.bg.withAlpha(90)
+            ),
+            // Crisp outer pixel border.
             .strokeRect(
-                x: layout.pillContainer.x,
-                y: layout.pillContainer.y,
-                width: layout.pillContainer.width,
-                height: layout.pillContainer.height,
-                lineWidth: 2.0,
-                color: border
+                x: p.x + bw / 2.0,
+                y: p.y + bw / 2.0,
+                width: p.width - bw,
+                height: p.height - bw,
+                lineWidth: bw,
+                color: tokens.border
             ),
-            // 4x4 pixel corner ornaments (purely decorative, identical container geometry).
-            .fillRect(x: layout.pillContainer.x, y: layout.pillContainer.y, width: 4, height: 4, color: ornament),
-            .fillRect(x: layout.pillContainer.x + layout.pillContainer.width - 4, y: layout.pillContainer.y, width: 4, height: 4, color: ornament),
-            .fillRect(x: layout.pillContainer.x, y: layout.pillContainer.y + layout.pillContainer.height - 4, width: 4, height: 4, color: ornament),
-            .fillRect(x: layout.pillContainer.x + layout.pillContainer.width - 4, y: layout.pillContainer.y + layout.pillContainer.height - 4, width: 4, height: 4, color: ornament),
-            // Square mini-buddy status tile inside identical `status_badge` rect.
-            .fillRect(
-                x: layout.statusBadge.x,
-                y: layout.statusBadge.y,
-                width: layout.statusBadge.width,
-                height: layout.statusBadge.height,
-                color: accent
-            ),
-            .fillRect(x: layout.statusBadge.x + 5, y: layout.statusBadge.y + 7, width: 4, height: 4, color: bg),
-            .fillRect(x: layout.statusBadge.x + 15, y: layout.statusBadge.y + 7, width: 4, height: 4, color: bg),
+            // 1px top & left inner highlight bevel.
+            .fillRect(x: p.x + bw, y: p.y + bw, width: p.width - bw * 2.0, height: 1.0, color: tokens.borderHi.withAlpha(210)),
+            .fillRect(x: p.x + bw, y: p.y + bw, width: 1.0, height: p.height - bw * 2.0, color: tokens.borderHi.withAlpha(180)),
+            // 1px bottom & right inner shadow bevel.
+            .fillRect(x: p.x + bw, y: p.y + p.height - bw - 1.0, width: p.width - bw * 2.0, height: 1.0, color: tokens.bg.withAlpha(210)),
+            .fillRect(x: p.x + p.width - bw - 1.0, y: p.y + bw, width: 1.0, height: p.height - bw * 2.0, color: tokens.bg.withAlpha(210)),
         ]
 
-        // Stepped 4px-quantized pixel waveform bars inside identical `waveform_bar_*` rects.
+        // Biome-specific pixel corner accents + subtle twinkle.
+        appendBiomeCornerOrnaments(into: &prims, pill: p, tokens: tokens, phaseMs: effectivePhaseMs)
+
+        // Expressive 24x24 pixel mini-buddy inside identical `status_badge` rect.
+        appendPixelBuddy(into: &prims, state: state, rect: layout.statusBadge, accent: accent, tokens: tokens, phaseMs: effectivePhaseMs)
+
+        // Stepped 4px-wide pixel equalizer bars with 3px bricks + 1px dark gap + `accent_2` peak caps.
+        let barW = 4.0
+        let brickPitch = 4.0
+        let brickH = 3.0
+        let maxBricks = max(1, Int((layout.waveformBars.first?.height ?? 32.0) / brickPitch))
         for (idx, barRect) in layout.waveformBars.enumerated() {
-            let level = Double(bands[idx])
-            let rawH = max(4.0, barRect.height * max(0.18, level))
-            let steppedH = max(4.0, (rawH / 4.0).rounded() * 4.0)
-            let by = barRect.y + (barRect.height - steppedH) / 2.0
+            let bx = barRect.x + (barRect.width - barW) / 2.0
+            let wellHeight = Double(maxBricks) * brickPitch - 1.0
+            let wellTop = barRect.y + ((barRect.height - wellHeight) / 2.0).rounded()
+
             prims.append(.fillRect(
-                x: barRect.x,
-                y: by,
-                width: barRect.width,
-                height: steppedH,
-                color: accent
+                x: bx - 1.0,
+                y: wellTop - 1.0,
+                width: barW + 2.0,
+                height: wellHeight + 2.0,
+                color: tokens.bg.withAlpha(145)
             ))
+
+            let level = Double(bands[idx])
+            let activeBricks = max(1, min(maxBricks, Int((level * Double(maxBricks)).rounded())))
+            for step in 0..<maxBricks {
+                let by = wellTop + Double(maxBricks - 1 - step) * brickPitch
+                if step < activeBricks {
+                    let isPeakCap = (step == activeBricks - 1) && (activeBricks >= 3) && (state != .idle)
+                    let brickColor: RGBA8Color
+                    if isPeakCap {
+                        brickColor = (state.kindName == "transcribing") ? tokens.accent : tokens.accent2
+                    } else if state == .idle {
+                        brickColor = tokens.borderHi.withAlpha(190)
+                    } else {
+                        brickColor = accent
+                    }
+                    prims.append(.fillRect(x: bx, y: by, width: barW, height: brickH, color: brickColor))
+                } else {
+                    prims.append(.fillRect(x: bx, y: by, width: barW, height: brickH, color: tokens.panel2.withAlpha(95)))
+                }
+            }
         }
 
+        // Crisp `0xProto-Bold` primary label + compact muted biome/hint sub-label.
         prims.append(.text(
             x: layout.primaryLabel.x,
-            y: layout.primaryLabel.y,
+            y: layout.primaryLabel.y - 4.0,
             width: layout.primaryLabel.width,
-            height: layout.primaryLabel.height,
+            height: 14.0,
             content: labelText(for: state),
             fontSize: 11.0,
             monospace: true,
-            color: textCol
-        ))
-
-        prims.append(.fillRect(
-            x: layout.cancelButton.x,
-            y: layout.cancelButton.y,
-            width: layout.cancelButton.width,
-            height: layout.cancelButton.height,
-            color: cancelBg
-        ))
-        prims.append(.strokeRect(
-            x: layout.cancelButton.x,
-            y: layout.cancelButton.y,
-            width: layout.cancelButton.width,
-            height: layout.cancelButton.height,
-            lineWidth: 1.0,
-            color: ornament
+            bold: true,
+            alignment: .left,
+            color: tokens.text
         ))
         prims.append(.text(
-            x: layout.cancelButton.x,
-            y: layout.cancelButton.y + 3.0,
-            width: layout.cancelButton.width,
-            height: layout.cancelButton.height - 4.0,
+            x: layout.primaryLabel.x,
+            y: layout.primaryLabel.y + 11.0,
+            width: layout.primaryLabel.width,
+            height: 10.0,
+            content: subLabelText(for: state),
+            fontSize: 7.5,
+            monospace: true,
+            bold: false,
+            alignment: .left,
+            color: tokens.muted
+        ))
+
+        // Beveled pixel `X` cancel button optically dead-centered.
+        let cb = layout.cancelButton
+        prims.append(.fillRect(x: cb.x, y: cb.y, width: cb.width, height: cb.height, color: tokens.panel2))
+        prims.append(.fillRect(x: cb.x + 1.0, y: cb.y + 1.0, width: cb.width - 2.0, height: 1.0, color: tokens.borderHi.withAlpha(200)))
+        prims.append(.fillRect(x: cb.x + 1.0, y: cb.y + 1.0, width: 1.0, height: cb.height - 2.0, color: tokens.borderHi.withAlpha(170)))
+        prims.append(.fillRect(x: cb.x + 1.0, y: cb.y + cb.height - 2.0, width: cb.width - 2.0, height: 1.0, color: tokens.bg.withAlpha(220)))
+        prims.append(.fillRect(x: cb.x + cb.width - 2.0, y: cb.y + 1.0, width: 1.0, height: cb.height - 2.0, color: tokens.bg.withAlpha(220)))
+        prims.append(.strokeRect(x: cb.x + 0.5, y: cb.y + 0.5, width: cb.width - 1.0, height: cb.height - 1.0, lineWidth: 1.0, color: tokens.border))
+        prims.append(.text(
+            x: cb.x,
+            y: cb.y,
+            width: cb.width,
+            height: cb.height,
             content: "X",
             fontSize: 12.0,
             monospace: true,
-            color: textCol
+            bold: true,
+            alignment: .center,
+            color: tokens.text
         ))
 
         return prims
     }
 
-    private func accentColor(for state: SpeakState) -> RGBA8Color {
-        switch state {
-        case .idle: return RGBA8Color(r: 138, g: 162, b: 224, a: 255)
-        case .listening: return RGBA8Color(r: 122, g: 242, b: 164, a: 255)
-        case .transcribing: return RGBA8Color(r: 255, g: 196, b: 92, a: 255)
-        case .done: return RGBA8Color(r: 112, g: 236, b: 214, a: 255)
-        case .error: return RGBA8Color(r: 248, g: 102, b: 126, a: 255)
+    private func appendBiomeCornerOrnaments(
+        into prims: inout [SpeakDrawPrimitive],
+        pill p: LayoutRect,
+        tokens: SpeakThemeTokens,
+        phaseMs: UInt64
+    ) {
+        let twinkleOn = !reduceMotion && ((phaseMs / 450) % 2 == 1)
+        let primaryStud = twinkleOn ? tokens.accent2 : tokens.accent
+        let secondaryStud = twinkleOn ? tokens.accent : tokens.accent2
+
+        // 4 corner 4x4 pixel brackets in borderHi + 2x2 biome accent studs.
+        let corners: [(Double, Double, Double)] = [
+            (p.x, p.y, 1.0),
+            (p.x + p.width - 4.0, p.y, -1.0),
+            (p.x, p.y + p.height - 4.0, 1.0),
+            (p.x + p.width - 4.0, p.y + p.height - 4.0, -1.0),
+        ]
+        for (idx, (cx, cy, dx)) in corners.enumerated() {
+            let studCol = (idx % 2 == 0) ? primaryStud : secondaryStud
+            prims.append(.fillRect(x: cx, y: cy, width: 4.0, height: 4.0, color: tokens.borderHi))
+            prims.append(.fillRect(x: cx + 1.0, y: cy + 1.0, width: 2.0, height: 2.0, color: studCol))
+            // Biome signature pixel accent pip stepping inward from each corner.
+            let pipX = dx > 0 ? (cx + 5.0) : (cx - 3.0)
+            prims.append(.fillRect(x: pipX, y: cy + 1.0, width: 2.0, height: 2.0, color: studCol.withAlpha(210)))
         }
     }
 
-    private func activeBands(for state: SpeakState) -> [Float] {
+    private func appendPixelBuddy(
+        into prims: inout [SpeakDrawPrimitive],
+        state: SpeakState,
+        rect: LayoutRect,
+        accent: RGBA8Color,
+        tokens: SpeakThemeTokens,
+        phaseMs: UInt64
+    ) {
+        let tSec = Double(phaseMs) / 1_000.0
+        let pulsePhase = 0.5 + 0.5 * sin(tSec * 5.5)
+
+        // Pulsing outer pixel ring around `status_badge` during active states.
         switch state {
-        case .listening(let rmsBands, _, _): return SpeakState.normalizedBands(rmsBands)
-        case .transcribing: return [0.4, 0.7, 0.9, 0.7, 0.4, 0.7, 0.9, 0.5]
-        case .done: return [Float](repeating: 0.3, count: 8)
-        case .idle, .error: return [Float](repeating: 0.15, count: 8)
+        case .listening:
+            let ringAlpha = UInt8(120 + Int(pulsePhase * 135))
+            prims.append(.strokeRect(
+                x: rect.x - 1.5, y: rect.y - 1.5, width: rect.width + 3.0, height: rect.height + 3.0,
+                lineWidth: 2.0, color: accent.withAlpha(ringAlpha)
+            ))
+        case .done, .error:
+            let ringAlpha = UInt8(110 + Int(pulsePhase * 120))
+            prims.append(.strokeRect(
+                x: rect.x - 1.0, y: rect.y - 1.0, width: rect.width + 2.0, height: rect.height + 2.0,
+                lineWidth: 1.5, color: accent.withAlpha(ringAlpha)
+            ))
+        case .idle, .transcribing:
+            break
+        }
+
+        // Recessed tile backing.
+        prims.append(.fillRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height, color: tokens.panel2))
+        prims.append(.strokeRect(x: rect.x + 0.5, y: rect.y + 0.5, width: rect.width - 1.0, height: rect.height - 1.0, lineWidth: 1.0, color: tokens.border))
+
+        // 1px vertical pixel bob during idle / listening when motion is enabled.
+        let bobY: Double
+        if reduceMotion {
+            bobY = 0.0
+        } else {
+            switch state {
+            case .idle: bobY = ((phaseMs / 650) % 2 == 1) ? -1.0 : 0.0
+            case .listening: bobY = ((phaseMs / 240) % 2 == 1) ? -1.0 : 0.0
+            case .transcribing, .done, .error: bobY = 0.0
+            }
+        }
+
+        let ox = rect.x + 4.0
+        let oy = rect.y + 5.0 + bobY
+        let bodyColor = (state == .idle) ? tokens.accent : accent
+
+        // Pixel mini-buddy ears (left & right 3x3 nubs).
+        prims.append(.fillRect(x: ox + 1.0, y: oy - 2.0, width: 3.0, height: 3.0, color: bodyColor))
+        prims.append(.fillRect(x: ox + 12.0, y: oy - 2.0, width: 3.0, height: 3.0, color: bodyColor))
+        // Pixel mini-buddy head/body (16x12) + subtle top crown glint.
+        prims.append(.fillRect(x: ox, y: oy + 1.0, width: 16.0, height: 11.0, color: bodyColor))
+        prims.append(.fillRect(x: ox + 2.0, y: oy + 1.0, width: 12.0, height: 2.0, color: tokens.text.withAlpha(70)))
+        // Cute cheek blushes.
+        prims.append(.fillRect(x: ox + 1.0, y: oy + 8.0, width: 2.0, height: 2.0, color: tokens.accent2.withAlpha(200)))
+        prims.append(.fillRect(x: ox + 13.0, y: oy + 8.0, width: 2.0, height: 2.0, color: tokens.accent2.withAlpha(200)))
+
+        // State-reactive pixel face!
+        let eyeCol = tokens.bg
+        switch state {
+        case .idle:
+            let blinking = !reduceMotion && (phaseMs % 3_200 >= 3_040)
+            if blinking {
+                prims.append(.fillRect(x: ox + 3.0, y: oy + 6.0, width: 3.0, height: 1.0, color: eyeCol))
+                prims.append(.fillRect(x: ox + 10.0, y: oy + 6.0, width: 3.0, height: 1.0, color: eyeCol))
+            } else {
+                prims.append(.fillRect(x: ox + 4.0, y: oy + 4.0, width: 2.0, height: 3.0, color: eyeCol))
+                prims.append(.fillRect(x: ox + 10.0, y: oy + 4.0, width: 2.0, height: 3.0, color: eyeCol))
+            }
+            // Tiny serene pixel mouth.
+            prims.append(.fillRect(x: ox + 7.0, y: oy + 8.0, width: 2.0, height: 1.0, color: eyeCol))
+
+        case .listening:
+            // Alert wide eyes + animated speaking mouth.
+            prims.append(.fillRect(x: ox + 3.0, y: oy + 4.0, width: 2.0, height: 3.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 11.0, y: oy + 4.0, width: 2.0, height: 3.0, color: eyeCol))
+            let mouthOpen = !reduceMotion && ((phaseMs / 160) % 2 == 1)
+            if mouthOpen {
+                prims.append(.fillRect(x: ox + 6.0, y: oy + 8.0, width: 4.0, height: 3.0, color: eyeCol))
+            } else {
+                prims.append(.fillRect(x: ox + 7.0, y: oy + 8.0, width: 2.0, height: 2.0, color: eyeCol))
+            }
+
+        case .transcribing:
+            // Animated thinking dots cycling left-to-right.
+            let activeDot = reduceMotion ? 1 : Int((phaseMs / 180) % 3)
+            for dotIdx in 0..<3 {
+                let dy = (dotIdx == activeDot) ? (oy + 5.0) : (oy + 6.0)
+                let col = (dotIdx == activeDot) ? tokens.text : eyeCol
+                prims.append(.fillRect(x: ox + 3.0 + Double(dotIdx) * 4.0, y: dy, width: 2.0, height: 2.0, color: col))
+            }
+
+        case .done:
+            // Happy `^ ^` pixel eyes + smile!
+            prims.append(.fillRect(x: ox + 3.0, y: oy + 5.0, width: 1.0, height: 2.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 4.0, y: oy + 4.0, width: 1.0, height: 1.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 5.0, y: oy + 5.0, width: 1.0, height: 2.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 10.0, y: oy + 5.0, width: 1.0, height: 2.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 11.0, y: oy + 4.0, width: 1.0, height: 1.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 12.0, y: oy + 5.0, width: 1.0, height: 2.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 6.0, y: oy + 8.0, width: 4.0, height: 1.0, color: eyeCol))
+
+        case .error:
+            // `x x` pixel eyes + flat frown.
+            prims.append(.fillRect(x: ox + 3.0, y: oy + 4.0, width: 1.0, height: 1.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 5.0, y: oy + 4.0, width: 1.0, height: 1.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 4.0, y: oy + 5.0, width: 1.0, height: 1.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 3.0, y: oy + 6.0, width: 1.0, height: 1.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 5.0, y: oy + 6.0, width: 1.0, height: 1.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 10.0, y: oy + 4.0, width: 1.0, height: 1.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 12.0, y: oy + 4.0, width: 1.0, height: 1.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 11.0, y: oy + 5.0, width: 1.0, height: 1.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 10.0, y: oy + 6.0, width: 1.0, height: 1.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 12.0, y: oy + 6.0, width: 1.0, height: 1.0, color: eyeCol))
+            prims.append(.fillRect(x: ox + 6.0, y: oy + 9.0, width: 4.0, height: 1.0, color: eyeCol))
+        }
+    }
+
+    private func accentColor(for state: SpeakState, tokens: SpeakThemeTokens) -> RGBA8Color {
+        switch state {
+        case .idle: return tokens.accent
+        case .listening: return tokens.accent
+        case .transcribing: return tokens.accent2
+        case .done: return tokens.ok
+        case .error: return tokens.err
+        }
+    }
+
+    private func animatedBands(for state: SpeakState, tSec: Double) -> [Float] {
+        switch state {
+        case .listening(let rmsBands, _, _):
+            return SpeakState.normalizedBands(rmsBands)
+        case .transcribing:
+            return (0..<8).map { idx in
+                let wave = 0.5 + 0.5 * sin(tSec * 7.0 - Double(idx) * 0.72)
+                return Float(0.25 + wave * 0.65)
+            }
+        case .done:
+            let pulse = 0.5 + 0.5 * sin(tSec * 4.5)
+            return (0..<8).map { idx in
+                let arch = 1.0 - abs(Double(idx) - 3.5) / 4.2
+                return Float(0.25 + arch * (0.20 + pulse * 0.18))
+            }
+        case .idle:
+            return (0..<8).map { idx in
+                let breath = 0.5 + 0.5 * sin(tSec * 2.2 + Double(idx) * 0.55)
+                return Float(0.14 + breath * 0.14)
+            }
+        case .error:
+            let pulse = 0.5 + 0.5 * sin(tSec * 5.0)
+            return [Float](repeating: Float(0.16 + pulse * 0.12), count: 8)
         }
     }
 
@@ -444,69 +1221,153 @@ public struct PixelBiomeSkin: SpeakSkin {
         case .error(let code, _): return "ERR \(code.rawValue)"
         }
     }
+
+    private func subLabelText(for state: SpeakState) -> String {
+        switch state {
+        case .idle: return "\(biome.shortTag) · ⌘O"
+        case .listening: return "ESC CANCEL"
+        case .transcribing: return "LOCAL ANE"
+        case .done: return biome.shortTag
+        case .error: return "CHECK AUDIO"
+        }
+    }
 }
 
-/// Resolves and switches active `SpeakSkin` instances subject to `NATIVE_MINIMAL_ONLY`.
+/// Resolves and switches active `SpeakSkin` instances, biome/palette theme tokens, and `reduceMotion`
+/// subject to `NATIVE_MINIMAL_ONLY`.
 public final class SpeakSkinRegistry: @unchecked Sendable {
     private let lock = NSLock()
     public let skinGuard: SpeakSkinGuard
     private var configNativeMinimalOnly: Bool = false
     private var activeSkinID: SpeakSkinID
+    private var activeBiome: SpeakBiomeID
+    private var activePalette: SpeakBoringPaletteID
+    private var reduceMotion: Bool
 
-    public init(initialSkin: String? = nil, skinGuard: SpeakSkinGuard = SpeakSkinGuard()) {
+    public init(
+        initialSkin: String? = nil,
+        initialBiome: String? = nil,
+        initialPalette: String? = nil,
+        reduceMotion: Bool = false,
+        skinGuard: SpeakSkinGuard = SpeakSkinGuard()
+    ) {
         self.skinGuard = skinGuard
         self.activeSkinID = skinGuard.resolveSkinID(initialSkin)
+        self.activeBiome = SpeakBiomeID.resolve(initialBiome)
+        self.activePalette = SpeakBoringPaletteID.resolve(initialPalette)
+        self.reduceMotion = reduceMotion
     }
 
     public var isNativeMinimalOnlyEnforced: Bool {
         lock.withLock { skinGuard.isEnforced || configNativeMinimalOnly }
     }
 
+    public var currentBiome: SpeakBiomeID {
+        lock.withLock { activeBiome }
+    }
+
+    public var currentPalette: SpeakBoringPaletteID {
+        lock.withLock { activePalette }
+    }
+
+    public var isReduceMotionEnabled: Bool {
+        lock.withLock { reduceMotion }
+    }
+
     public var currentSkin: any SpeakSkin {
-        let (id, effectiveGuard) = lock.withLock { () -> (SpeakSkinID, SpeakSkinGuard) in
+        let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, Bool, SpeakSkinGuard) in
             let g = effectiveGuardLocked()
-            return (g.isEnforced ? .nativeMinimal : activeSkinID, g)
+            return (g.isEnforced ? .nativeMinimal : activeSkinID, activeBiome, activePalette, reduceMotion, g)
         }
-        return Self.makeSkin(for: id, skinGuard: effectiveGuard)
+        return Self.makeSkin(
+            for: snap.0,
+            biome: snap.1,
+            palette: snap.2,
+            reduceMotion: snap.3,
+            skinGuard: snap.4
+        )
     }
 
     @discardableResult
     public func setConfigNativeMinimalOnly(_ enforced: Bool) -> any SpeakSkin {
-        let (id, effectiveGuard) = lock.withLock { () -> (SpeakSkinID, SpeakSkinGuard) in
+        let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, Bool, SpeakSkinGuard) in
             configNativeMinimalOnly = enforced
             let g = effectiveGuardLocked()
             if g.isEnforced {
                 activeSkinID = .nativeMinimal
             }
-            return (activeSkinID, g)
+            return (activeSkinID, activeBiome, activePalette, reduceMotion, g)
         }
-        return Self.makeSkin(for: id, skinGuard: effectiveGuard)
+        return Self.makeSkin(
+            for: snap.0,
+            biome: snap.1,
+            palette: snap.2,
+            reduceMotion: snap.3,
+            skinGuard: snap.4
+        )
     }
 
     @discardableResult
     public func selectSkin(_ requested: String) -> any SpeakSkin {
-        let (resolved, effectiveGuard) = lock.withLock { () -> (SpeakSkinID, SpeakSkinGuard) in
+        let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, Bool, SpeakSkinGuard) in
             let g = effectiveGuardLocked()
             let id = g.resolveSkinID(requested)
             activeSkinID = id
-            return (id, g)
+            return (id, activeBiome, activePalette, reduceMotion, g)
         }
-        return Self.makeSkin(for: resolved, skinGuard: effectiveGuard)
+        return Self.makeSkin(
+            for: snap.0,
+            biome: snap.1,
+            palette: snap.2,
+            reduceMotion: snap.3,
+            skinGuard: snap.4
+        )
+    }
+
+    @discardableResult
+    public func applyConfig(
+        _ config: SpeakRuntimeConfig,
+        explicitSkinOverride: String? = nil
+    ) -> any SpeakSkin {
+        let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, Bool, SpeakSkinGuard) in
+            configNativeMinimalOnly = config.nativeMinimalOnly
+            activeBiome = SpeakBiomeID.resolve(config.displayBiome)
+            activePalette = SpeakBoringPaletteID.resolve(config.displayPalette)
+            reduceMotion = config.reduceMotion
+            let g = effectiveGuardLocked()
+            let targetSkin = explicitSkinOverride ?? config.skin
+            let id = g.resolveSkinID(targetSkin)
+            activeSkinID = id
+            return (id, activeBiome, activePalette, reduceMotion, g)
+        }
+        return Self.makeSkin(
+            for: snap.0,
+            biome: snap.1,
+            palette: snap.2,
+            reduceMotion: snap.3,
+            skinGuard: snap.4
+        )
     }
 
     private func effectiveGuardLocked() -> SpeakSkinGuard {
         SpeakSkinGuard(runtimeNativeMinimalOnly: skinGuard.runtimeNativeMinimalOnly || configNativeMinimalOnly, environment: [:])
     }
 
-    public static func makeSkin(for id: SpeakSkinID, skinGuard: SpeakSkinGuard = SpeakSkinGuard()) -> any SpeakSkin {
+    public static func makeSkin(
+        for id: SpeakSkinID,
+        biome: SpeakBiomeID = .ancientTemple,
+        palette: SpeakBoringPaletteID = .slateDark,
+        reduceMotion: Bool = false,
+        skinGuard: SpeakSkinGuard = SpeakSkinGuard()
+    ) -> any SpeakSkin {
         if skinGuard.isEnforced {
-            return NativeMinimalSkin()
+            return NativeMinimalSkin(palette: palette, reduceMotion: reduceMotion)
         }
         switch id {
         case .nativeMinimal:
-            return NativeMinimalSkin()
+            return NativeMinimalSkin(palette: palette, reduceMotion: reduceMotion)
         case .pixelBiome:
-            return PixelBiomeSkin()
+            return PixelBiomeSkin(biome: biome, reduceMotion: reduceMotion)
         }
     }
 }

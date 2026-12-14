@@ -29,7 +29,8 @@ public enum SpeakOffscreenRenderer {
         state: SpeakState,
         width: UInt32 = SpeakSkinLayout.canonicalWidth,
         height: UInt32 = SpeakSkinLayout.canonicalHeight,
-        scale: Double = 2.0
+        scale: Double = 2.0,
+        phaseMs: UInt64 = 0
     ) throws -> (pngData: Data, layout: SpeakSkinLayout, renderMs: UInt64) {
         let startNs = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let pixelW = Int((Double(width) * scale).rounded())
@@ -43,7 +44,7 @@ public enum SpeakOffscreenRenderer {
         }
 
         let layout = SpeakSkinLayout(width: width, height: height)
-        let primitives = skin.renderPrimitives(state: state, layout: layout)
+        let primitives = skin.renderPrimitives(state: state, layout: layout, phaseMs: phaseMs)
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
@@ -122,12 +123,39 @@ public enum SpeakOffscreenRenderer {
                 ctx.setLineWidth(lineWidth)
                 ctx.stroke(CGRect(x: x, y: y, width: w, height: h))
 
-            case .text(let x, let y, let w, let h, let content, let fontSize, let monospace, let color):
+            case .strokeArc(let cx, let cy, let radius, let startAngle, let endAngle, let lineWidth, let color):
+                ctx.saveGState()
+                ctx.setStrokeColor(cgColor(color))
+                ctx.setLineWidth(lineWidth)
+                ctx.setLineCap(.round)
+                ctx.addArc(
+                    center: CGPoint(x: cx, y: cy),
+                    radius: CGFloat(radius),
+                    startAngle: CGFloat(startAngle),
+                    endAngle: CGFloat(endAngle),
+                    clockwise: false
+                )
+                ctx.strokePath()
+                ctx.restoreGState()
+
+            case .strokeLine(let x1, let y1, let x2, let y2, let lineWidth, let color):
+                ctx.saveGState()
+                ctx.setStrokeColor(cgColor(color))
+                ctx.setLineWidth(lineWidth)
+                ctx.setLineCap(.round)
+                ctx.move(to: CGPoint(x: x1, y: y1))
+                ctx.addLine(to: CGPoint(x: x2, y: y2))
+                ctx.strokePath()
+                ctx.restoreGState()
+
+            case .text(let x, let y, let w, let h, let content, let fontSize, let monospace, let bold, let alignment, let color):
                 drawText(
                     content,
                     in: CGRect(x: x, y: y, width: w, height: h),
                     fontSize: fontSize,
                     monospace: monospace,
+                    bold: bold,
+                    alignment: alignment,
                     color: color,
                     ctx: ctx
                 )
@@ -141,7 +169,8 @@ public enum SpeakOffscreenRenderer {
         request: CaptureRequest,
         skin: any SpeakSkin,
         state: SpeakState,
-        capturesRoot: URL? = nil
+        capturesRoot: URL? = nil,
+        phaseMs: UInt64 = 0
     ) throws -> CaptureResult {
         try request.validate(expectedSurface: "speak")
         let width = request.width ?? SpeakSkinLayout.canonicalWidth
@@ -154,7 +183,8 @@ public enum SpeakOffscreenRenderer {
             state: state,
             width: width,
             height: height,
-            scale: scale
+            scale: scale,
+            phaseMs: phaseMs
         )
 
         // Parent directory inside `capturesRoot` is already verified 0700; never chmod external directories.
@@ -224,16 +254,36 @@ public enum SpeakOffscreenRenderer {
         )
     }
 
+    private static func resolveFont(size: Double, monospace: Bool, bold: Bool) -> CTFont {
+        let cgSize = CGFloat(size)
+        if monospace {
+            let preferred = bold ? "0xProto-Bold" : "0xProto-Regular"
+            let desc = CTFontDescriptorCreateWithNameAndSize(preferred as CFString, cgSize)
+            if let matched = CTFontDescriptorCreateMatchingFontDescriptor(desc, nil) {
+                return CTFontCreateWithFontDescriptor(matched, cgSize, nil)
+            }
+            let fallback = bold ? "Menlo-Bold" : "Menlo-Regular"
+            return CTFontCreateWithName(fallback as CFString, cgSize, nil)
+        }
+        let base = CTFontCreateUIFontForLanguage(.system, cgSize, nil)
+            ?? CTFontCreateWithName("HelveticaNeue" as CFString, cgSize, nil)
+        if bold, let boldFont = CTFontCreateCopyWithSymbolicTraits(base, cgSize, nil, .boldTrait, .boldTrait) {
+            return boldFont
+        }
+        return base
+    }
+
     private static func drawText(
         _ content: String,
         in rect: CGRect,
         fontSize: Double,
         monospace: Bool,
+        bold: Bool,
+        alignment: SpeakTextAlignment,
         color: RGBA8Color,
         ctx: CGContext
     ) {
-        let fontName: CFString = (monospace ? "Menlo-Regular" : "HelveticaNeue") as CFString
-        let font = CTFontCreateWithName(fontName, CGFloat(fontSize), nil)
+        let font = resolveFont(size: fontSize, monospace: monospace, bold: bold)
         let attrs: [CFString: Any] = [
             kCTFontAttributeName: font,
             kCTForegroundColorAttributeName: cgColor(color),
@@ -242,9 +292,34 @@ public enum SpeakOffscreenRenderer {
             return
         }
         let line = CTLineCreateWithAttributedString(attrStr)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let typographicWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        let glyphBounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+
+        let drawX: CGFloat
+        let baselineY: CGFloat
+        switch alignment {
+        case .center:
+            if !glyphBounds.isEmpty {
+                drawX = rect.midX - glyphBounds.midX
+                baselineY = rect.midY + glyphBounds.midY
+            } else {
+                drawX = rect.midX - typographicWidth / 2.0
+                baselineY = rect.midY + (ascent - descent) / 2.0
+            }
+        case .left:
+            drawX = rect.minX
+            baselineY = rect.midY + (ascent - descent) / 2.0
+        }
+
         ctx.saveGState()
+        if alignment == .left {
+            ctx.clip(to: rect.insetBy(dx: 0, dy: -2.0))
+        }
         // Flip locally so CoreText glyphs render upright in our top-left flipped CGContext.
-        ctx.translateBy(x: rect.minX, y: rect.minY + rect.height - 4.0)
+        ctx.translateBy(x: drawX, y: baselineY)
         ctx.scaleBy(x: 1.0, y: -1.0)
         ctx.textPosition = .zero
         CTLineDraw(line, ctx)

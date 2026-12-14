@@ -892,16 +892,44 @@ public struct SpeakInjectBatchParams: Sendable, Equatable, Codable {
 public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public static let minOverlayTTLMs: UInt64 = 1_000
     public static let maxOverlayTTLMs: UInt64 = OwoCtlConstants.maxOverlayTTLMs
+    public static let defaultDisplayMode = "boring"
+    public static let defaultDisplayBiome = "ancient-temple"
+    public static let defaultDisplayPalette = "slate-dark"
+    public static let supportedBiomes: Set<String> = [
+        "ancient-temple", "space", "christmas", "cozy-studio", "deep-ocean",
+        "sakura-shrine", "cyber-arcade", "enchanted-forest", "fourth-of-july", "halloween",
+    ]
+    public static let supportedPalettes: Set<String> = [
+        "slate-dark", "graphite", "paper-light", "nord-clean",
+    ]
     public static let defaultConfig = SpeakRuntimeConfig()
 
-    public let skin: String
+    /// Explicit `speak.skin` override when configured (and not `"auto"` / empty); `nil` defers to `display.mode`.
+    public let skinOverride: String?
+    public let displayMode: String
+    public let displayBiome: String
+    public let displayPalette: String
+    public let reduceMotion: Bool
     public let encrypt: Bool
     public let computeUnits: String
     public let overlayTTLMs: UInt64
     public let nativeMinimalOnly: Bool
 
+    /// Resolved skin slug before `NATIVE_MINIMAL_ONLY` enforcement (`skinOverride` else `display.mode`).
+    public var skin: String {
+        if let skinOverride {
+            return skinOverride
+        }
+        return displayMode == "fun" ? "pixel-biome" : "native-minimal"
+    }
+
     enum CodingKeys: String, CodingKey {
         case skin = "speak.skin"
+        case displayMode = "display.mode"
+        case displayBiome = "display.biome"
+        case displayPalette = "display.palette"
+        case reduceMotion = "display.reduce_motion"
+        case accessibilityReduceMotion = "accessibility.reduce_motion"
         case encrypt = "speak.encrypt"
         case computeUnits = "speak.compute_units"
         case overlayTTLMs = "speak.overlay_ttl_ms"
@@ -909,29 +937,68 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     }
 
     public init(
-        skin: String = "native-minimal",
+        skinOverride: String? = nil,
+        displayMode: String = SpeakRuntimeConfig.defaultDisplayMode,
+        displayBiome: String = SpeakRuntimeConfig.defaultDisplayBiome,
+        displayPalette: String = SpeakRuntimeConfig.defaultDisplayPalette,
+        reduceMotion: Bool = false,
         encrypt: Bool = false,
         computeUnits: String = CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue,
         overlayTTLMs: UInt64 = OwoCtlConstants.defaultOverlayTTLMs,
         nativeMinimalOnly: Bool = false
     ) {
-        self.skin = Self.normalizeSkin(skin)
+        self.skinOverride = Self.normalizeSkinOverride(skinOverride)
+        self.displayMode = Self.normalizeDisplayMode(displayMode)
+        self.displayBiome = Self.normalizeBiome(displayBiome)
+        self.displayPalette = Self.normalizePalette(displayPalette)
+        self.reduceMotion = reduceMotion
         self.encrypt = encrypt
         self.computeUnits = Self.normalizeComputeUnits(computeUnits)
         self.overlayTTLMs = Self.clampOverlayTTL(overlayTTLMs)
         self.nativeMinimalOnly = nativeMinimalOnly
     }
 
+    /// Source-compatible convenience initializer preserving `SpeakRuntimeConfig(skin:...)` callers.
+    public init(
+        skin: String,
+        encrypt: Bool = false,
+        computeUnits: String = CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue,
+        overlayTTLMs: UInt64 = OwoCtlConstants.defaultOverlayTTLMs,
+        nativeMinimalOnly: Bool = false
+    ) {
+        self.init(
+            skinOverride: skin,
+            displayMode: Self.defaultDisplayMode,
+            displayBiome: Self.defaultDisplayBiome,
+            displayPalette: Self.defaultDisplayPalette,
+            reduceMotion: false,
+            encrypt: encrypt,
+            computeUnits: computeUnits,
+            overlayTTLMs: overlayTTLMs,
+            nativeMinimalOnly: nativeMinimalOnly
+        )
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let rawSkin = try c.decodeIfPresent(String.self, forKey: .skin) ?? "native-minimal"
+        let rawSkin = try c.decodeIfPresent(String.self, forKey: .skin)
+        let rawMode = try c.decodeIfPresent(String.self, forKey: .displayMode) ?? Self.defaultDisplayMode
+        let rawBiome = try c.decodeIfPresent(String.self, forKey: .displayBiome) ?? Self.defaultDisplayBiome
+        let rawPalette = try c.decodeIfPresent(String.self, forKey: .displayPalette) ?? Self.defaultDisplayPalette
+        let rawReduceMotion = try c.decodeIfPresent(Bool.self, forKey: .reduceMotion)
+            ?? (try c.decodeIfPresent(Bool.self, forKey: .accessibilityReduceMotion))
+            ?? false
         let rawEncrypt = try c.decodeIfPresent(Bool.self, forKey: .encrypt) ?? false
         let rawUnits = try c.decodeIfPresent(String.self, forKey: .computeUnits)
             ?? CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue
         let rawTTL = try c.decodeIfPresent(UInt64.self, forKey: .overlayTTLMs) ?? OwoCtlConstants.defaultOverlayTTLMs
         let rawMinimal = try c.decodeIfPresent(Bool.self, forKey: .nativeMinimalOnly) ?? false
         self.init(
-            skin: rawSkin,
+            skinOverride: rawSkin,
+            displayMode: rawMode,
+            displayBiome: rawBiome,
+            displayPalette: rawPalette,
+            reduceMotion: rawReduceMotion,
             encrypt: rawEncrypt,
             computeUnits: rawUnits,
             overlayTTLMs: rawTTL,
@@ -939,32 +1006,64 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         )
     }
 
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(skinOverride, forKey: .skin)
+        try c.encode(displayMode, forKey: .displayMode)
+        try c.encode(displayBiome, forKey: .displayBiome)
+        try c.encode(displayPalette, forKey: .displayPalette)
+        try c.encode(reduceMotion, forKey: .reduceMotion)
+        try c.encode(encrypt, forKey: .encrypt)
+        try c.encode(computeUnits, forKey: .computeUnits)
+        try c.encode(overlayTTLMs, forKey: .overlayTTLMs)
+        try c.encode(nativeMinimalOnly, forKey: .nativeMinimalOnly)
+    }
+
     public var computeMode: CoreMLANEASREngine.ComputeMode {
         CoreMLANEASREngine.ComputeMode(rawValue: computeUnits) ?? .cpuAndNeuralEngine
     }
 
-    /// Parses `owod` `config.get` responses supporting both wrapped `{"config": {...}}` and flat/nested `speak.*` maps.
+    /// Parses `owod` `config.get` responses supporting wrapped `{"config": {...}}` and flat/nested `speak.*` + `display.*` maps.
     public static func parse(
         fromConfigResult result: [String: JSONValue],
         defaults: SpeakRuntimeConfig = .defaultConfig
     ) -> SpeakRuntimeConfig {
         let root = result["config"]?.objectValue ?? result
         let nestedSpeak = root["speak"]?.objectValue
+        let nestedDisplay = root["display"]?.objectValue
+        let nestedAccessibility = root["accessibility"]?.objectValue
 
-        func lookup(_ dottedKey: String, shortKey: String) -> JSONValue? {
+        func lookupSpeak(_ dottedKey: String, shortKey: String) -> JSONValue? {
             if let flat = root[dottedKey] { return flat }
             return nestedSpeak?[shortKey]
         }
 
-        let skin = lookup("speak.skin", shortKey: "skin")?.stringValue ?? defaults.skin
-        let encrypt = lookup("speak.encrypt", shortKey: "encrypt")?.boolValue ?? defaults.encrypt
-        let computeUnits = lookup("speak.compute_units", shortKey: "compute_units")?.stringValue ?? defaults.computeUnits
-        let overlayTTL = lookup("speak.overlay_ttl_ms", shortKey: "overlay_ttl_ms")?.uint64Value ?? defaults.overlayTTLMs
-        let nativeMinimalOnly = lookup("speak.native_minimal_only", shortKey: "native_minimal_only")?.boolValue
+        func lookupDisplay(_ dottedKey: String, shortKey: String) -> JSONValue? {
+            if let flat = root[dottedKey] { return flat }
+            return nestedDisplay?[shortKey]
+        }
+
+        let rawSkinOverride = lookupSpeak("speak.skin", shortKey: "skin")?.stringValue
+        let skinOverride = rawSkinOverride != nil ? normalizeSkinOverride(rawSkinOverride) : defaults.skinOverride
+        let displayMode = lookupDisplay("display.mode", shortKey: "mode")?.stringValue ?? defaults.displayMode
+        let displayBiome = lookupDisplay("display.biome", shortKey: "biome")?.stringValue ?? defaults.displayBiome
+        let displayPalette = lookupDisplay("display.palette", shortKey: "palette")?.stringValue ?? defaults.displayPalette
+        let reduceMotion = lookupDisplay("display.reduce_motion", shortKey: "reduce_motion")?.boolValue
+            ?? root["accessibility.reduce_motion"]?.boolValue
+            ?? nestedAccessibility?["reduce_motion"]?.boolValue
+            ?? defaults.reduceMotion
+        let encrypt = lookupSpeak("speak.encrypt", shortKey: "encrypt")?.boolValue ?? defaults.encrypt
+        let computeUnits = lookupSpeak("speak.compute_units", shortKey: "compute_units")?.stringValue ?? defaults.computeUnits
+        let overlayTTL = lookupSpeak("speak.overlay_ttl_ms", shortKey: "overlay_ttl_ms")?.uint64Value ?? defaults.overlayTTLMs
+        let nativeMinimalOnly = lookupSpeak("speak.native_minimal_only", shortKey: "native_minimal_only")?.boolValue
             ?? defaults.nativeMinimalOnly
 
         return SpeakRuntimeConfig(
-            skin: skin,
+            skinOverride: skinOverride,
+            displayMode: displayMode,
+            displayBiome: displayBiome,
+            displayPalette: displayPalette,
+            reduceMotion: reduceMotion,
             encrypt: encrypt,
             computeUnits: computeUnits,
             overlayTTLMs: overlayTTL,
@@ -1000,11 +1099,31 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         return try JSONDecoder().decode(SpeakRuntimeConfig.self, from: data)
     }
 
-    private static func normalizeSkin(_ raw: String) -> String {
-        switch raw {
-        case "native-minimal", "pixel-biome": return raw
-        default: return "native-minimal"
+    private static func normalizeSkinOverride(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed != "auto"
+        else {
+            return nil
         }
+        switch trimmed {
+        case "native-minimal", "pixel-biome": return trimmed
+        default: return nil
+        }
+    }
+
+    private static func normalizeDisplayMode(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "fun" ? "fun" : "boring"
+    }
+
+    private static func normalizeBiome(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return supportedBiomes.contains(trimmed) ? trimmed : defaultDisplayBiome
+    }
+
+    private static func normalizePalette(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return supportedPalettes.contains(trimmed) ? trimmed : defaultDisplayPalette
     }
 
     private static func normalizeComputeUnits(_ raw: String) -> String {

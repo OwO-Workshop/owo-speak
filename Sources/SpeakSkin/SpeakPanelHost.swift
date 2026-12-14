@@ -1,24 +1,91 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 import OwoSpeakCore
+
+/// Smooth exponential attack/release envelope for live 8-band microphone waveform bars.
+public struct WaveformBandSmoother: Sendable, Equatable {
+    public let attack: Float
+    public let release: Float
+    public private(set) var bands: [Float]
+
+    public init(attack: Float = 0.55, release: Float = 0.18) {
+        self.attack = min(max(attack, 0.01), 1.0)
+        self.release = min(max(release, 0.01), 1.0)
+        self.bands = [Float](repeating: 0.0, count: 8)
+    }
+
+    @discardableResult
+    public mutating func step(toward target: [Float]) -> [Float] {
+        let normalized = SpeakState.normalizedBands(target)
+        for idx in 0..<8 {
+            let t = normalized[idx]
+            let cur = bands[idx]
+            let alpha = t >= cur ? attack : release
+            bands[idx] = cur + (t - cur) * alpha
+        }
+        return bands
+    }
+
+    public mutating func snap(to target: [Float]) {
+        bands = SpeakState.normalizedBands(target)
+    }
+
+    public mutating func reset() {
+        bands = [Float](repeating: 0.0, count: 8)
+    }
+}
+
+/// Owns a main-queue `DispatchSourceTimer` and cancels it automatically on deallocation.
+private final class MainAnimationTimerBox: @unchecked Sendable {
+    let intervalMs: Int
+    private let timer: DispatchSourceTimer
+
+    init(intervalMs: Int, handler: @escaping @MainActor @Sendable () -> Void) {
+        self.intervalMs = intervalMs
+        self.timer = SpeakDetachedDispatch.makeMainRepeatingTimer(intervalMs: intervalMs, handler: handler)
+    }
+
+    func cancel() {
+        timer.cancel()
+    }
+
+    deinit {
+        timer.cancel()
+    }
+}
 
 /// Adapter A (Live Display): floating non-activating `NSPanel` host bound strictly to `SpeakSkin` + `SpeakState`.
 ///
 /// Zero coupling to ASR, XPC, audio capture, or vault modules — communicates back only via action closures.
 @MainActor
 public final class SpeakPanelHost {
+    public static let activeFrameIntervalMs = 33
+    public static let idleFrameIntervalMs = 166
+
     private let panel: NSPanel
     private let vibrancyView: NSVisualEffectView
     private let canvasView: SpeakSkinCanvasView
     private let layout: SpeakSkinLayout
     private var currentSkin: any SpeakSkin
     private var currentState: SpeakState = .idle
+    private var isVisible = false
+    private var animationStartNs: UInt64 = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    private var animationTimer: MainAnimationTimerBox?
+    private var waveformSmoother = WaveformBandSmoother()
+    private var targetListeningBands: [Float] = [Float](repeating: 0.0, count: 8)
+
     public var onCancelTap: @MainActor () -> Void
     public var onStatusTap: @MainActor () -> Void
 
     public var appliedSkinID: SpeakSkinID { currentSkin.id }
     public var appliedState: SpeakState { currentState }
+    public var vibrancyFrame: NSRect { vibrancyView.frame }
+    public var vibrancyCornerRadius: CGFloat { vibrancyView.layer?.cornerRadius ?? 0.0 }
+    public var isAnimationTimerRunning: Bool { animationTimer != nil }
+    public var activeAnimationIntervalMs: Int? { animationTimer?.intervalMs }
+    public var displayedWaveformBands: [Float] { waveformSmoother.bands }
 
     /// Computes a cleanly centered frame near the top edge of `visibleFrame` (clamped inside `visibleFrame`).
     public static func topCenterFrame(
@@ -64,18 +131,30 @@ public final class SpeakPanelHost {
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let vibrancy = NSVisualEffectView(frame: localBounds)
+        let pill = layout.pillContainer
+        let pillFrame = NSRect(
+            x: pill.x,
+            y: layout.height - pill.y - pill.height,
+            width: pill.width,
+            height: pill.height
+        )
+        let vibrancy = NSVisualEffectView(frame: pillFrame)
         vibrancy.material = .hudWindow
         vibrancy.blendingMode = .behindWindow
         vibrancy.state = .active
         vibrancy.wantsLayer = true
-        vibrancy.layer?.cornerRadius = 14.0
+        vibrancy.layer?.cornerRadius = CGFloat(pill.height / 2.0)
+        vibrancy.layer?.masksToBounds = true
+        vibrancy.appearance = NSAppearance(named: skin.isLightAppearance ? .aqua : .darkAqua)
         vibrancy.isHidden = !skin.prefersVibrancy
 
         let canvas = SpeakSkinCanvasView(frame: localBounds, layout: layout)
-        canvas.update(skin: skin, state: .idle)
+        canvas.wantsLayer = true
+        canvas.layer?.backgroundColor = NSColor.clear.cgColor
+        canvas.update(skin: skin, state: .idle, phaseMs: 0)
 
         let root = NSView(frame: localBounds)
+        root.wantsLayer = true
         root.addSubview(vibrancy)
         root.addSubview(canvas)
         panel.contentView = root
@@ -93,22 +172,110 @@ public final class SpeakPanelHost {
     }
 
     public func apply(skin: any SpeakSkin) {
+        let previousSkinID = currentSkin.id
+        let previousVibrancy = currentSkin.prefersVibrancy
+        let previousLight = currentSkin.isLightAppearance
         currentSkin = skin
         vibrancyView.isHidden = !skin.prefersVibrancy
-        canvasView.update(skin: skin, state: currentState)
+        if skin.isLightAppearance != previousLight {
+            vibrancyView.appearance = NSAppearance(named: skin.isLightAppearance ? .aqua : .darkAqua)
+        }
+        if skin.id != previousSkinID || skin.prefersVibrancy != previousVibrancy {
+            panel.invalidateShadow()
+        }
+        if skin.reduceMotion {
+            waveformSmoother.snap(to: targetListeningBands)
+        }
+        syncAnimationTimer()
+        redrawCurrentFrame()
     }
 
     public func apply(state: SpeakState) {
         currentState = state
-        canvasView.update(skin: currentSkin, state: state)
+        if case .listening(let rmsBands, _, _) = state {
+            targetListeningBands = SpeakState.normalizedBands(rmsBands)
+            if currentSkin.reduceMotion {
+                waveformSmoother.snap(to: targetListeningBands)
+            } else {
+                waveformSmoother.step(toward: targetListeningBands)
+            }
+        } else {
+            targetListeningBands = [Float](repeating: 0.0, count: 8)
+            waveformSmoother.reset()
+        }
+        syncAnimationTimer()
+        redrawCurrentFrame()
     }
 
     public func show() {
+        isVisible = true
+        animationStartNs = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         panel.orderFrontRegardless()
+        syncAnimationTimer()
+        redrawCurrentFrame()
     }
 
     public func hide() {
+        isVisible = false
+        stopAnimationTimer()
         panel.orderOut(nil)
+    }
+
+    private func desiredIntervalMs() -> Int? {
+        guard isVisible, !currentSkin.reduceMotion else { return nil }
+        switch currentState {
+        case .idle:
+            return Self.idleFrameIntervalMs
+        case .listening, .transcribing, .done, .error:
+            return Self.activeFrameIntervalMs
+        }
+    }
+
+    private func syncAnimationTimer() {
+        guard let desired = desiredIntervalMs() else {
+            stopAnimationTimer()
+            return
+        }
+        if animationTimer?.intervalMs == desired {
+            return
+        }
+        stopAnimationTimer()
+        animationTimer = MainAnimationTimerBox(intervalMs: desired) { [weak self] in
+            self?.handleAnimationTick()
+        }
+    }
+
+    private func stopAnimationTimer() {
+        animationTimer?.cancel()
+        animationTimer = nil
+    }
+
+    private func handleAnimationTick() {
+        guard isVisible, !currentSkin.reduceMotion else {
+            stopAnimationTimer()
+            return
+        }
+        if case .listening = currentState {
+            waveformSmoother.step(toward: targetListeningBands)
+        }
+        redrawCurrentFrame()
+    }
+
+    private func currentPhaseMs() -> UInt64 {
+        guard !currentSkin.reduceMotion else { return 0 }
+        let nowNs = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        return nowNs >= animationStartNs ? ((nowNs - animationStartNs) / 1_000_000) : 0
+    }
+
+    private func renderStateForDisplay() -> SpeakState {
+        if case .listening(_, let elapsedMs, let activeTarget) = currentState {
+            return .listening(rmsBands: waveformSmoother.bands, elapsedMs: elapsedMs, activeTarget: activeTarget)
+        }
+        return currentState
+    }
+
+    private func redrawCurrentFrame() {
+        canvasView.update(skin: currentSkin, state: renderStateForDisplay(), phaseMs: currentPhaseMs())
     }
 }
 
@@ -131,8 +298,8 @@ private final class SpeakSkinCanvasView: NSView {
 
     override var isFlipped: Bool { true }
 
-    func update(skin: any SpeakSkin, state: SpeakState) {
-        self.primitives = skin.renderPrimitives(state: state, layout: layout)
+    func update(skin: any SpeakSkin, state: SpeakState, phaseMs: UInt64) {
+        self.primitives = skin.renderPrimitives(state: state, layout: layout, phaseMs: phaseMs)
         needsDisplay = true
     }
 
@@ -649,6 +816,22 @@ public enum SpeakDetachedDispatch {
         thread.name = name
         thread.start()
         return thread
+    }
+
+    public static func makeMainRepeatingTimer(
+        intervalMs: Int,
+        handler: @escaping @MainActor @Sendable () -> Void
+    ) -> DispatchSourceTimer {
+        let clampedMs = max(1, intervalMs)
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(clampedMs), repeating: .milliseconds(clampedMs))
+        timer.setEventHandler {
+            MainActor.assumeIsolated {
+                handler()
+            }
+        }
+        timer.resume()
+        return timer
     }
 
     public static func bridgeToMainActor<T>(

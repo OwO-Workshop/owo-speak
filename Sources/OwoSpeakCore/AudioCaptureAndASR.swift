@@ -1,3 +1,4 @@
+import Accelerate
 @preconcurrency import AVFoundation
 import CoreML
 import Foundation
@@ -67,6 +68,127 @@ public enum VoiceActivityDetector {
             if clamped > peak { peak = clamped }
         }
         return Analysis(rmsBands: bands, peakRMS: peak, speechDetected: peak >= threshold)
+    }
+
+    /// Log-spaced voice band edges (Hz) for full-band Parseval FFT energy integration.
+    public static let voiceBandEdgesHz: [(low: Double, high: Double)] = [
+        (80.0, 180.0),
+        (180.0, 320.0),
+        (320.0, 550.0),
+        (550.0, 950.0),
+        (950.0, 1_600.0),
+        (1_600.0, 2_500.0),
+        (2_500.0, 4_000.0),
+        (4_000.0, 7_000.0),
+    ]
+
+    private final class FFTSetupBox: @unchecked Sendable {
+        let setup: FFTSetup?
+        init(log2N: vDSP_Length) {
+            self.setup = vDSP_create_fftsetup(log2N, FFTRadix(kFFTRadix2))
+        }
+        deinit {
+            if let setup {
+                vDSP_destroy_fftsetup(setup)
+            }
+        }
+    }
+
+    private static let fftLog2N: vDSP_Length = 10
+    private static let fftSize: Int = 1_024
+    private static let sharedFFTSetup = FFTSetupBox(log2N: fftLog2N)
+
+    /// Extracts 8 voice-range perceptual dB (`-60 dB..-14 dB` -> `0..1`, gamma `0.75`) spectral bands
+    /// via full-band Parseval integration on a 1024-point Hann-windowed real FFT (`vDSP_fft_zrip`)
+    /// over the latest 1024 samples without altering the caller's PCM samples.
+    public static func extractVisualBands8(samples: [Float], sampleRateHz: Int) -> [Float] {
+        guard samples.count >= 8, sampleRateHz >= 8_000, let fftSetup = sharedFFTSetup.setup else {
+            return [Float](repeating: 0.0, count: 8)
+        }
+
+        let n = fftSize
+        let halfN = n / 2
+        let windowCount = min(samples.count, n)
+        let startIdx = samples.count - windowCount
+        let invDenom = Float(max(1, windowCount - 1))
+
+        var windowed = [Float](repeating: 0.0, count: n)
+        var windowPowerSum: Double = 0.0
+        for i in 0..<windowCount {
+            let raw = samples[startIdx + i]
+            let s = raw.isFinite ? raw : 0.0
+            let w = 0.5 * (1.0 - cos((2.0 * Float.pi * Float(i)) / invDenom))
+            windowed[i] = s * w
+            windowPowerSum += Double(w) * Double(w)
+        }
+        guard windowPowerSum > 1e-9 else {
+            return [Float](repeating: 0.0, count: 8)
+        }
+
+        var real = [Float](repeating: 0.0, count: halfN)
+        var imag = [Float](repeating: 0.0, count: halfN)
+        for j in 0..<halfN {
+            real[j] = windowed[2 * j]
+            imag[j] = windowed[2 * j + 1]
+        }
+
+        var magSq = [Float](repeating: 0.0, count: halfN)
+        real.withUnsafeMutableBufferPointer { realBuf in
+            imag.withUnsafeMutableBufferPointer { imagBuf in
+                guard let realBase = realBuf.baseAddress, let imagBase = imagBuf.baseAddress else { return }
+                var split = DSPSplitComplex(realp: realBase, imagp: imagBase)
+                vDSP_fft_zrip(fftSetup, &split, 1, fftLog2N, FFTDirection(FFT_FORWARD))
+                vDSP_zvmags(&split, 1, &magSq, 1, vDSP_Length(halfN))
+            }
+        }
+
+        // `vDSP_fft_zrip` scales DFT bins by 2x, so one-sided Parseval RMS-squared per bin k is:
+        // `magSq[k] / (2 * N * sum(w^2))`.
+        let parsevalScale = 1.0 / (2.0 * Double(n) * windowPowerSum)
+        let binHz = Double(sampleRateHz) / Double(n)
+        let minDb = -60.0
+        let maxDb = -14.0
+        let dbSpan = maxDb - minDb
+
+        var out = [Float](repeating: 0.0, count: 8)
+        for (bandIdx, range) in voiceBandEdgesHz.enumerated() {
+            let loBin = max(1, Int(floor(range.low / binHz)))
+            let rawHiBin = Int(floor(range.high / binHz))
+            let hiBin = min(halfN, max(loBin + 1, rawHiBin))
+            guard loBin < halfN, loBin < hiBin else { continue }
+
+            var bandEnergy = 0.0
+            for bin in loBin..<hiBin {
+                bandEnergy += Double(magSq[bin]) * parsevalScale
+            }
+            let bandRMS = sqrt(max(0.0, bandEnergy))
+            guard bandRMS > 1e-6 else {
+                out[bandIdx] = 0.0
+                continue
+            }
+            // Gentle +0..+6 dB upper-formant tilt compensates natural vocal spectral roll-off.
+            let tiltDb = (Double(bandIdx) / 7.0) * 6.0
+            let db = 20.0 * log10(bandRMS) + tiltDb
+            let normalized = min(max((db - minDb) / dbSpan, 0.0), 1.0)
+            let gammaShaped = normalized > 0.0 ? pow(normalized, 0.75) : 0.0
+            out[bandIdx] = Float(gammaShaped)
+        }
+        return out
+    }
+
+    /// Expands 8 visual spectral bands into 32 `rms.f32x32.v1` SHM bands (4 slots per bar) so `SpeakState.normalizedBands` recovers them verbatim.
+    public static func expandBands8To32(_ bands8: [Float]) -> [Float] {
+        var out = [Float](repeating: 0.0, count: defaultBandCount)
+        let barCount = min(8, bands8.count)
+        for barIdx in 0..<barCount {
+            let v = bands8[barIdx]
+            let clamped = v.isFinite ? min(max(v, 0.0), 1.0) : 0.0
+            let base = barIdx * 4
+            for offset in 0..<4 where (base + offset) < out.count {
+                out[base + offset] = clamped
+            }
+        }
+        return out
     }
 }
 
@@ -312,12 +434,13 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
                 }
                 guard isCurrentSession else { return }
                 let vad = VoiceActivityDetector.analyze(samples: samples)
-                // Visual gain makes normal conversational mic RMS visibly animate the pill without altering PCM sent to ASR.
-                let visualBands = vad.rmsBands.map { min(1.0, $0 * 5.0) }
+                // 8-band voice-range perceptual dB spectrum animates the pill expressively without altering PCM sent to ASR.
+                let visualBands8 = VoiceActivityDetector.extractVisualBands8(samples: samples, sampleRateHz: bufferRate)
+                let visualBands32 = VoiceActivityDetector.expandBands8To32(visualBands8)
                 onFrame(AudioFrame(
                     samples: samples,
                     sampleRateHz: bufferRate,
-                    rmsBands: visualBands,
+                    rmsBands: visualBands32,
                     speechDetected: vad.speechDetected
                 ))
             }
