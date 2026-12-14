@@ -497,9 +497,11 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertEqual(reg.serviceId, "speak")
 
         try session.publishState(StatePublishParams(
+            serviceId: OwoCtlConstants.speakServiceID,
             key: "speak.status",
-            summaryState: "idle",
-            payload: ["state": .string("idle")]
+            summaryState: .idle,
+            payload: ["state": .string("idle")],
+            hostId: "local"
         ))
 
         let broker = OwoCtlHardwareOverlayBroker(transport: session)

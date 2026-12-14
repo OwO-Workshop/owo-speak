@@ -1370,7 +1370,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(SpeakBiomeID.allCases.count, 10)
         XCTAssertEqual(SpeakBoringPaletteID.allCases.count, 4)
 
-        // Verify exact RGB parity with owo-core-v2/crates/owo-mux/src/palette.rs.
+        // Verify exact RGB parity with owo-core/crates/owo-mux/src/palette.rs.
         let temple = SpeakThemeTokens.fun(.ancientTemple)
         XCTAssertEqual(temple.panel, RGBA8Color(r: 0x1F, g: 0x19, b: 0x15))
         XCTAssertEqual(temple.accent, RGBA8Color(r: 0xFF, g: 0x9F, b: 0x1C))
