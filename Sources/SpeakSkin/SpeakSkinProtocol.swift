@@ -540,6 +540,231 @@ public struct SpeakSkinLayout: Sendable, Equatable {
         if pillContainer.contains(x: x, y: y) { return pillContainer }
         return nil
     }
+
+    /// Computes a horizontally centered compact capsule rect anchored to the bottom of `pillContainer` for `.collapsed` mode.
+    public func collapsedRect(width: Double = 132.0, height: Double = 24.0) -> LayoutRect {
+        let w = min(pillContainer.width, max(64.0, width))
+        let h = min(pillContainer.height, max(16.0, height))
+        let cx = ((self.width - w) / 2.0).rounded()
+        let cy = (pillContainer.y + pillContainer.height - h).rounded()
+        return LayoutRect(id: "pill_container", x: cx, y: cy, width: w, height: h, kind: "container")
+    }
+}
+
+/// Compact resting vs expanded active presentation inside the canonical `320x64` canvas.
+public enum SpeakPillPresentation: String, Sendable, Equatable, Codable {
+    case collapsed
+    case full
+}
+
+public struct SpeakCollapsedSpec: Sendable, Equatable {
+    public let width: Double
+    public let height: Double
+    public let idleMotif: String
+    public let hintText: String
+
+    public init(width: Double = 132.0, height: Double = 24.0, idleMotif: String, hintText: String = "⌘O") {
+        self.width = width
+        self.height = height
+        self.idleMotif = idleMotif
+        self.hintText = hintText
+    }
+}
+
+public struct SpeakFullSpec: Sendable, Equatable {
+    public let cornerStyle: String
+    public let showSubLabel: Bool
+
+    public init(cornerStyle: String, showSubLabel: Bool) {
+        self.cornerStyle = cornerStyle
+        self.showSubLabel = showSubLabel
+    }
+}
+
+public enum SpeakGettingReadyMotif: String, Sendable, Equatable, CaseIterable {
+    case emberIgnition = "ember-ignition"
+    case orbitalLock = "orbital-lock"
+    case hollyChime = "holly-chime"
+    case filamentGlow = "filament-glow"
+    case sonarRipple = "sonar-ripple"
+    case petalBurst = "petal-burst"
+    case scanlineSurge = "scanline-surge"
+    case fireflyRise = "firefly-rise"
+    case fireworkBurst = "firework-burst"
+    case spiritFlare = "spirit-flare"
+    case cleanHalo = "clean-halo"
+}
+
+public enum SpeakSpeakingMotif: String, Sendable, Equatable, CaseIterable {
+    case templeTorches = "temple-torches"
+    case starTelemetry = "star-telemetry"
+    case sleighBells = "sleigh-bells"
+    case warmVuMeter = "warm-vu-meter"
+    case depthBars = "depth-bars"
+    case blossomWaves = "blossom-waves"
+    case neonEqualizer = "neon-equalizer"
+    case canopyPulse = "canopy-pulse"
+    case sparkColumns = "spark-columns"
+    case lanternBars = "lantern-bars"
+    case studioSmooth = "studio-smooth"
+}
+
+public enum SpeakFinishingMotif: String, Sendable, Equatable, CaseIterable {
+    case templeSeal = "temple-seal"
+    case warpFlash = "warp-flash"
+    case giftSparkle = "gift-sparkle"
+    case vinylChime = "vinyl-chime"
+    case bubbleCascade = "bubble-cascade"
+    case petalDrift = "petal-drift"
+    case comboClear = "combo-clear"
+    case sporeBloom = "spore-bloom"
+    case finaleStarburst = "finale-starburst"
+    case spectralSweep = "spectral-sweep"
+    case crispCheck = "crisp-check"
+}
+
+/// Data-driven visual & animation specification for every Fun biome and Boring palette.
+public struct SpeakBiomeVisualSpec: Sendable, Equatable {
+    public let slug: String
+    public let collapsed: SpeakCollapsedSpec
+    public let full: SpeakFullSpec
+    public let gettingReady: SpeakGettingReadyMotif
+    public let speaking: SpeakSpeakingMotif
+    public let finishing: SpeakFinishingMotif
+
+    public static func fun(_ biome: SpeakBiomeID) -> SpeakBiomeVisualSpec {
+        switch biome {
+        case .ancientTemple:
+            return SpeakBiomeVisualSpec(
+                slug: biome.rawValue,
+                collapsed: SpeakCollapsedSpec(idleMotif: "temple-ember"),
+                full: SpeakFullSpec(cornerStyle: "stone-bracket", showSubLabel: true),
+                gettingReady: .emberIgnition,
+                speaking: .templeTorches,
+                finishing: .templeSeal
+            )
+        case .space:
+            return SpeakBiomeVisualSpec(
+                slug: biome.rawValue,
+                collapsed: SpeakCollapsedSpec(idleMotif: "star-blip"),
+                full: SpeakFullSpec(cornerStyle: "orbital-bevel", showSubLabel: true),
+                gettingReady: .orbitalLock,
+                speaking: .starTelemetry,
+                finishing: .warpFlash
+            )
+        case .christmas:
+            return SpeakBiomeVisualSpec(
+                slug: biome.rawValue,
+                collapsed: SpeakCollapsedSpec(idleMotif: "twin-lights"),
+                full: SpeakFullSpec(cornerStyle: "holly-studs", showSubLabel: true),
+                gettingReady: .hollyChime,
+                speaking: .sleighBells,
+                finishing: .giftSparkle
+            )
+        case .cozyStudio:
+            return SpeakBiomeVisualSpec(
+                slug: biome.rawValue,
+                collapsed: SpeakCollapsedSpec(idleMotif: "hearth-glow"),
+                full: SpeakFullSpec(cornerStyle: "brass-rivet", showSubLabel: true),
+                gettingReady: .filamentGlow,
+                speaking: .warmVuMeter,
+                finishing: .vinylChime
+            )
+        case .deepOcean:
+            return SpeakBiomeVisualSpec(
+                slug: biome.rawValue,
+                collapsed: SpeakCollapsedSpec(idleMotif: "sonar-ping"),
+                full: SpeakFullSpec(cornerStyle: "porthole-stud", showSubLabel: true),
+                gettingReady: .sonarRipple,
+                speaking: .depthBars,
+                finishing: .bubbleCascade
+            )
+        case .sakuraShrine:
+            return SpeakBiomeVisualSpec(
+                slug: biome.rawValue,
+                collapsed: SpeakCollapsedSpec(idleMotif: "sakura-petal"),
+                full: SpeakFullSpec(cornerStyle: "torii-bracket", showSubLabel: true),
+                gettingReady: .petalBurst,
+                speaking: .blossomWaves,
+                finishing: .petalDrift
+            )
+        case .cyberArcade:
+            return SpeakBiomeVisualSpec(
+                slug: biome.rawValue,
+                collapsed: SpeakCollapsedSpec(idleMotif: "neon-pulse"),
+                full: SpeakFullSpec(cornerStyle: "crt-notch", showSubLabel: true),
+                gettingReady: .scanlineSurge,
+                speaking: .neonEqualizer,
+                finishing: .comboClear
+            )
+        case .enchantedForest:
+            return SpeakBiomeVisualSpec(
+                slug: biome.rawValue,
+                collapsed: SpeakCollapsedSpec(idleMotif: "firefly-glow"),
+                full: SpeakFullSpec(cornerStyle: "moss-corner", showSubLabel: true),
+                gettingReady: .fireflyRise,
+                speaking: .canopyPulse,
+                finishing: .sporeBloom
+            )
+        case .fourthOfJuly:
+            return SpeakBiomeVisualSpec(
+                slug: biome.rawValue,
+                collapsed: SpeakCollapsedSpec(idleMotif: "july-spark"),
+                full: SpeakFullSpec(cornerStyle: "star-rivet", showSubLabel: true),
+                gettingReady: .fireworkBurst,
+                speaking: .sparkColumns,
+                finishing: .finaleStarburst
+            )
+        case .halloween:
+            return SpeakBiomeVisualSpec(
+                slug: biome.rawValue,
+                collapsed: SpeakCollapsedSpec(idleMotif: "lantern-flicker"),
+                full: SpeakFullSpec(cornerStyle: "iron-spike", showSubLabel: true),
+                gettingReady: .spiritFlare,
+                speaking: .lanternBars,
+                finishing: .spectralSweep
+            )
+        }
+    }
+
+    public static func boring(_ palette: SpeakBoringPaletteID) -> SpeakBiomeVisualSpec {
+        SpeakBiomeVisualSpec(
+            slug: palette.rawValue,
+            collapsed: SpeakCollapsedSpec(idleMotif: "minimal-breath"),
+            full: SpeakFullSpec(cornerStyle: "capsule-hairline", showSubLabel: false),
+            gettingReady: .cleanHalo,
+            speaking: .studioSmooth,
+            finishing: .crispCheck
+        )
+    }
+
+    /// Ease-out progress in `0...1` for a bounded state-entry transition (`nil` once finished or when `reduceMotion`).
+    public static func entryProgress(phaseMs: UInt64, durationMs: UInt64, reduceMotion: Bool) -> Double? {
+        guard !reduceMotion, durationMs > 0, phaseMs < durationMs else { return nil }
+        let linear = Double(phaseMs) / Double(durationMs)
+        return 1.0 - (1.0 - linear) * (1.0 - linear)
+    }
+
+    /// Left-to-right warm-up bar wave during the first `280ms` of `.listening` so pressing `⌘O` feels alive immediately.
+    public static func listeningWarmupBand(index: Int, phaseMs: UInt64, reduceMotion: Bool) -> Float {
+        guard let progress = entryProgress(phaseMs: phaseMs, durationMs: 280, reduceMotion: reduceMotion) else {
+            return 0.0
+        }
+        let waveCenter = progress * 8.5 - 0.5
+        let dist = abs(Double(index) - waveCenter)
+        let envelope = max(0.0, 1.0 - dist / 2.2) * (1.0 - progress * 0.65)
+        return Float(0.18 + envelope * 0.54)
+    }
+
+    /// Celebratory left-to-right ripple boost across bars during the first `350ms` of `.done`.
+    public static func doneRippleBoost(index: Int, phaseMs: UInt64, reduceMotion: Bool) -> Float {
+        guard !reduceMotion, phaseMs < 350 else { return 0.0 }
+        let localStart = Double(index) * 32.0
+        let elapsed = Double(phaseMs) - localStart
+        guard elapsed >= 0.0, elapsed < 190.0 else { return 0.0 }
+        let u = elapsed / 190.0
+        return Float(sin(u * Double.pi) * 0.42)
+    }
 }
 
 /// Decoupled presentation boundary for `OwO Speak`'s floating `NSPanel` and offscreen capture renderer.
@@ -552,15 +777,32 @@ public protocol SpeakSkin: Sendable {
     var prefersVibrancy: Bool { get }
     var reduceMotion: Bool { get }
     var isLightAppearance: Bool { get }
+    var visualSpec: SpeakBiomeVisualSpec { get }
     func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout, phaseMs: UInt64) -> [SpeakDrawPrimitive]
+    func renderPrimitives(
+        state: SpeakState,
+        layout: SpeakSkinLayout,
+        phaseMs: UInt64,
+        presentation: SpeakPillPresentation
+    ) -> [SpeakDrawPrimitive]
 }
 
 public extension SpeakSkin {
     var reduceMotion: Bool { false }
     var isLightAppearance: Bool { false }
+    var visualSpec: SpeakBiomeVisualSpec { .boring(.slateDark) }
 
     func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout) -> [SpeakDrawPrimitive] {
-        renderPrimitives(state: state, layout: layout, phaseMs: 0)
+        renderPrimitives(state: state, layout: layout, phaseMs: 0, presentation: .full)
+    }
+
+    func renderPrimitives(
+        state: SpeakState,
+        layout: SpeakSkinLayout,
+        phaseMs: UInt64,
+        presentation: SpeakPillPresentation
+    ) -> [SpeakDrawPrimitive] {
+        renderPrimitives(state: state, layout: layout, phaseMs: phaseMs)
     }
 }
 
@@ -577,22 +819,59 @@ public struct NativeMinimalSkin: SpeakSkin {
         SpeakThemeTokens.boring(palette).isLight
     }
 
+    public var visualSpec: SpeakBiomeVisualSpec {
+        SpeakBiomeVisualSpec.boring(palette)
+    }
+
     public init(palette: SpeakBoringPaletteID = .slateDark, reduceMotion: Bool = false) {
         self.palette = palette
         self.reduceMotion = reduceMotion
     }
 
     public func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout, phaseMs: UInt64) -> [SpeakDrawPrimitive] {
+        renderPrimitives(state: state, layout: layout, phaseMs: phaseMs, presentation: .full)
+    }
+
+    public func renderPrimitives(
+        state: SpeakState,
+        layout: SpeakSkinLayout,
+        phaseMs: UInt64,
+        presentation: SpeakPillPresentation
+    ) -> [SpeakDrawPrimitive] {
         let tokens = SpeakThemeTokens.boring(palette)
-        let tSec = reduceMotion ? 0.0 : Double(phaseMs) / 1_000.0
+        let effectivePhaseMs = reduceMotion ? 0 : phaseMs
+        let tSec = Double(effectivePhaseMs) / 1_000.0
+        let spec = visualSpec
+        if presentation == .collapsed, case .idle = state {
+            return renderCollapsedIdle(layout: layout, tokens: tokens, spec: spec, tSec: tSec)
+        }
         let capsuleRadius = layout.pillContainer.height / 2.0
         let accent = accentColor(for: state, tokens: tokens)
-        let bands = animatedBands(for: state, tSec: tSec)
+        let bands = animatedBands(for: state, phaseMs: effectivePhaseMs, tSec: tSec)
+        let wakeProgress = state.isListening
+            ? SpeakBiomeVisualSpec.entryProgress(phaseMs: effectivePhaseMs, durationMs: 300, reduceMotion: reduceMotion)
+            : nil
+        let doneProgress: Double?
+        if case .done = state {
+            doneProgress = SpeakBiomeVisualSpec.entryProgress(phaseMs: effectivePhaseMs, durationMs: 350, reduceMotion: reduceMotion)
+        } else {
+            doneProgress = nil
+        }
 
         let surfaceAlpha: UInt8 = tokens.isLight ? 236 : 216
         let topHairline = tokens.isLight
             ? RGBA8Color(r: 255, g: 255, b: 255, a: 170)
             : RGBA8Color(r: 255, g: 255, b: 255, a: 36)
+        let borderColor: RGBA8Color
+        if let wp = wakeProgress {
+            let alpha = UInt8(min(255, 185 + Int((1.0 - wp) * 70)))
+            borderColor = accent.withAlpha(alpha)
+        } else if let dp = doneProgress {
+            let alpha = UInt8(min(255, 185 + Int((1.0 - dp) * 70)))
+            borderColor = tokens.ok.withAlpha(alpha)
+        } else {
+            borderColor = tokens.borderHi.withAlpha(tokens.isLight ? 210 : 185)
+        }
 
         var prims: [SpeakDrawPrimitive] = [
             // Translucent macOS capsule matching vibrancyView corner radius (26px).
@@ -610,8 +889,8 @@ public struct NativeMinimalSkin: SpeakSkin {
                 width: layout.pillContainer.width,
                 height: layout.pillContainer.height,
                 radius: capsuleRadius,
-                lineWidth: 1.0,
-                color: tokens.borderHi.withAlpha(tokens.isLight ? 210 : 185)
+                lineWidth: (wakeProgress != nil || doneProgress != nil) ? 1.5 : 1.0,
+                color: borderColor
             ),
             // Crisp 1px top specular hairline highlight inside the capsule rim.
             .strokeLine(
@@ -625,10 +904,20 @@ public struct NativeMinimalSkin: SpeakSkin {
         ]
 
         // State-reactive vector icon inside `status_badge` (24x24).
-        appendStatusIcon(into: &prims, state: state, rect: layout.statusBadge, accent: accent, tokens: tokens, tSec: tSec)
+        appendStatusIcon(
+            into: &prims,
+            state: state,
+            rect: layout.statusBadge,
+            accent: accent,
+            tokens: tokens,
+            tSec: tSec,
+            wakeProgress: wakeProgress,
+            doneProgress: doneProgress
+        )
 
         // Sleek centered 4px rounded waveform bars inside identical 8px `waveform_bar_*` rects.
         let barW = 4.0
+        let shimmerCrest = (tSec * 6.5).truncatingRemainder(dividingBy: 8.0)
         for (idx, barRect) in layout.waveformBars.enumerated() {
             let bx = barRect.x + (barRect.width - barW) / 2.0
             let trackH = 8.0
@@ -646,7 +935,9 @@ public struct NativeMinimalSkin: SpeakSkin {
             let barH = max(4.0, min(barRect.height, barRect.height * max(0.14, level)))
             let by = barRect.y + (barRect.height - barH) / 2.0
             let isHotPeak = level > 0.72 && state.isListening
-            let barColor = isHotPeak ? tokens.accent2 : accent
+            let isTranscribeCrest = (state.kindName == "transcribing") && !reduceMotion && abs(Double(idx) - shimmerCrest) < 1.1
+            let isDoneFlash = (doneProgress != nil) && SpeakBiomeVisualSpec.doneRippleBoost(index: idx, phaseMs: effectivePhaseMs, reduceMotion: reduceMotion) > 0.14
+            let barColor = (isHotPeak || isTranscribeCrest) ? tokens.accent2 : (isDoneFlash ? tokens.ok : accent)
             let barAlpha: UInt8 = state == .idle ? 170 : 255
             prims.append(.fillRoundedRect(
                 x: bx,
@@ -710,13 +1001,66 @@ public struct NativeMinimalSkin: SpeakSkin {
         return prims
     }
 
+    private func renderCollapsedIdle(
+        layout: SpeakSkinLayout,
+        tokens: SpeakThemeTokens,
+        spec: SpeakBiomeVisualSpec,
+        tSec: Double
+    ) -> [SpeakDrawPrimitive] {
+        let r = layout.collapsedRect(width: spec.collapsed.width, height: spec.collapsed.height)
+        let radius = r.height / 2.0
+        let breath = 0.5 + 0.5 * sin(tSec * 2.2)
+        let dotAlpha = UInt8(140 + Int(breath * 95))
+        var prims: [SpeakDrawPrimitive] = [
+            .fillRoundedRect(
+                x: r.x, y: r.y, width: r.width, height: r.height,
+                radius: radius, color: tokens.panel.withAlpha(tokens.isLight ? 236 : 216)
+            ),
+            .strokeRoundedRect(
+                x: r.x, y: r.y, width: r.width, height: r.height,
+                radius: radius, lineWidth: 1.0, color: tokens.borderHi.withAlpha(tokens.isLight ? 200 : 175)
+            ),
+            .fillRoundedRect(
+                x: r.x + 11.0, y: r.centerY - 3.5, width: 7.0, height: 7.0,
+                radius: 3.5, color: tokens.accent.withAlpha(dotAlpha)
+            ),
+        ]
+        for idx in 0..<4 {
+            let wave = 0.5 + 0.5 * sin(tSec * 2.2 + Double(idx) * 0.65)
+            let h = 4.0 + wave * 6.0
+            prims.append(.fillRoundedRect(
+                x: r.x + 30.0 + Double(idx) * 8.0,
+                y: r.centerY - h / 2.0,
+                width: 3.0,
+                height: h,
+                radius: 1.5,
+                color: tokens.idle.withAlpha(185)
+            ))
+        }
+        prims.append(.text(
+            x: r.x + r.width - 36.0,
+            y: r.y + (r.height - 14.0) / 2.0,
+            width: 28.0,
+            height: 14.0,
+            content: spec.collapsed.hintText,
+            fontSize: 10.5,
+            monospace: false,
+            bold: false,
+            alignment: .center,
+            color: tokens.muted
+        ))
+        return prims
+    }
+
     private func appendStatusIcon(
         into prims: inout [SpeakDrawPrimitive],
         state: SpeakState,
         rect: LayoutRect,
         accent: RGBA8Color,
         tokens: SpeakThemeTokens,
-        tSec: Double
+        tSec: Double,
+        wakeProgress: Double?,
+        doneProgress: Double?
     ) {
         let cx = rect.centerX
         let cy = rect.centerY
@@ -758,6 +1102,14 @@ public struct NativeMinimalSkin: SpeakSkin {
                 x: rect.x, y: rect.y, width: rect.width, height: rect.height,
                 radius: half, color: accent.withAlpha(42)
             ))
+            if let wp = wakeProgress {
+                let wakeR = 6.5 + wp * 6.5
+                let wakeAlpha = UInt8(max(0, Int((1.0 - wp) * 220)))
+                prims.append(.strokeRoundedRect(
+                    x: cx - wakeR, y: cy - wakeR, width: wakeR * 2.0, height: wakeR * 2.0,
+                    radius: wakeR, lineWidth: 1.8, color: tokens.accent2.withAlpha(wakeAlpha)
+                ))
+            }
             prims.append(.strokeRoundedRect(
                 x: cx - haloRadius, y: cy - haloRadius, width: haloRadius * 2.0, height: haloRadius * 2.0,
                 radius: haloRadius, lineWidth: 1.5, color: accent.withAlpha(haloAlpha)
@@ -787,10 +1139,29 @@ public struct NativeMinimalSkin: SpeakSkin {
                 startAngle: angle, endAngle: angle + Double.pi * 1.25,
                 lineWidth: 2.2, color: accent
             ))
+            // Orbiting trailing dots for fluid progress feedback.
+            for dotIdx in 0..<2 {
+                let dotAngle = angle - Double(dotIdx + 1) * 0.55
+                let dx = cx + cos(dotAngle) * 7.5
+                let dy = cy + sin(dotAngle) * 7.5
+                let dotAlpha: UInt8 = dotIdx == 0 ? 190 : 110
+                prims.append(.fillRoundedRect(
+                    x: dx - 1.4, y: dy - 1.4, width: 2.8, height: 2.8,
+                    radius: 1.4, color: tokens.accent.withAlpha(dotAlpha)
+                ))
+            }
 
         case .done:
             let pulse = 0.5 + 0.5 * sin(tSec * 4.0)
             let glowAlpha = UInt8(65 + Int(pulse * 75))
+            if let dp = doneProgress {
+                let burstR = half + dp * 3.5
+                let burstAlpha = UInt8(max(0, Int((1.0 - dp) * 210)))
+                prims.append(.strokeRoundedRect(
+                    x: cx - burstR, y: cy - burstR, width: burstR * 2.0, height: burstR * 2.0,
+                    radius: burstR, lineWidth: 1.8, color: accent.withAlpha(burstAlpha)
+                ))
+            }
             prims.append(.strokeRoundedRect(
                 x: rect.x, y: rect.y, width: rect.width, height: rect.height,
                 radius: half, lineWidth: 1.5, color: accent.withAlpha(glowAlpha)
@@ -830,10 +1201,13 @@ public struct NativeMinimalSkin: SpeakSkin {
         }
     }
 
-    private func animatedBands(for state: SpeakState, tSec: Double) -> [Float] {
+    private func animatedBands(for state: SpeakState, phaseMs: UInt64, tSec: Double) -> [Float] {
         switch state {
         case .listening(let rmsBands, _, _):
-            return SpeakState.normalizedBands(rmsBands)
+            let normalized = SpeakState.normalizedBands(rmsBands)
+            return (0..<8).map { idx in
+                max(normalized[idx], SpeakBiomeVisualSpec.listeningWarmupBand(index: idx, phaseMs: phaseMs, reduceMotion: reduceMotion))
+            }
         case .transcribing:
             return (0..<8).map { idx in
                 let wave = 0.5 + 0.5 * sin(tSec * 6.5 - Double(idx) * 0.65)
@@ -843,7 +1217,9 @@ public struct NativeMinimalSkin: SpeakSkin {
             let settle = 0.5 + 0.5 * sin(tSec * 4.2)
             return (0..<8).map { idx in
                 let arch = 1.0 - abs(Double(idx) - 3.5) / 4.5
-                return Float(0.24 + arch * (0.16 + settle * 0.14))
+                let base = Float(0.24 + arch * (0.16 + settle * 0.14))
+                let boost = SpeakBiomeVisualSpec.doneRippleBoost(index: idx, phaseMs: phaseMs, reduceMotion: reduceMotion)
+                return min(1.0, base + boost)
             }
         case .idle:
             return (0..<8).map { idx in
@@ -877,20 +1253,54 @@ public struct PixelBiomeSkin: SpeakSkin {
     public let biome: SpeakBiomeID
     public let reduceMotion: Bool
 
+    public var visualSpec: SpeakBiomeVisualSpec {
+        SpeakBiomeVisualSpec.fun(biome)
+    }
+
     public init(biome: SpeakBiomeID = .ancientTemple, reduceMotion: Bool = false) {
         self.biome = biome
         self.reduceMotion = reduceMotion
     }
 
     public func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout, phaseMs: UInt64) -> [SpeakDrawPrimitive] {
+        renderPrimitives(state: state, layout: layout, phaseMs: phaseMs, presentation: .full)
+    }
+
+    public func renderPrimitives(
+        state: SpeakState,
+        layout: SpeakSkinLayout,
+        phaseMs: UInt64,
+        presentation: SpeakPillPresentation
+    ) -> [SpeakDrawPrimitive] {
         let tokens = SpeakThemeTokens.fun(biome)
+        let spec = visualSpec
         let effectivePhaseMs = reduceMotion ? 0 : phaseMs
         let tSec = Double(effectivePhaseMs) / 1_000.0
+        if presentation == .collapsed, case .idle = state {
+            return renderCollapsedIdle(layout: layout, tokens: tokens, spec: spec, phaseMs: effectivePhaseMs, tSec: tSec)
+        }
         let accent = accentColor(for: state, tokens: tokens)
-        let bands = animatedBands(for: state, tSec: tSec)
+        let bands = animatedBands(for: state, phaseMs: effectivePhaseMs, tSec: tSec)
+        let wakeProgress = state.isListening
+            ? SpeakBiomeVisualSpec.entryProgress(phaseMs: effectivePhaseMs, durationMs: 300, reduceMotion: reduceMotion)
+            : nil
+        let doneProgress: Double?
+        if case .done = state {
+            doneProgress = SpeakBiomeVisualSpec.entryProgress(phaseMs: effectivePhaseMs, durationMs: 350, reduceMotion: reduceMotion)
+        } else {
+            doneProgress = nil
+        }
 
         let p = layout.pillContainer
         let bw = tokens.borderPx
+        let outerBorder: RGBA8Color
+        if let wp = wakeProgress {
+            outerBorder = tokens.accent.withAlpha(UInt8(min(255, 190 + Int((1.0 - wp) * 65))))
+        } else if let dp = doneProgress {
+            outerBorder = tokens.ok.withAlpha(UInt8(min(255, 190 + Int((1.0 - dp) * 65))))
+        } else {
+            outerBorder = tokens.border
+        }
 
         var prims: [SpeakDrawPrimitive] = [
             // Variant #16 hard 4px pixel drop shadow (matching palette.rs shadow_dx=4, shadow_dy=4, alpha=140).
@@ -924,7 +1334,7 @@ public struct PixelBiomeSkin: SpeakSkin {
                 width: p.width - bw,
                 height: p.height - bw,
                 lineWidth: bw,
-                color: tokens.border
+                color: outerBorder
             ),
             // 1px top & left inner highlight bevel.
             .fillRect(x: p.x + bw, y: p.y + bw, width: p.width - bw * 2.0, height: 1.0, color: tokens.borderHi.withAlpha(210)),
@@ -937,14 +1347,22 @@ public struct PixelBiomeSkin: SpeakSkin {
         // Biome-specific pixel corner accents + subtle twinkle.
         appendBiomeCornerOrnaments(into: &prims, pill: p, tokens: tokens, phaseMs: effectivePhaseMs)
 
+        // Biome-specific getting-ready (`0..300ms`) or finishing (`0..350ms`) pixel motif overlay.
+        if let wp = wakeProgress {
+            appendGettingReadyMotif(into: &prims, motif: spec.gettingReady, pill: p, badge: layout.statusBadge, tokens: tokens, progress: wp)
+        } else if let dp = doneProgress {
+            appendFinishingMotif(into: &prims, motif: spec.finishing, pill: p, badge: layout.statusBadge, tokens: tokens, progress: dp)
+        }
+
         // Expressive 24x24 pixel mini-buddy inside identical `status_badge` rect.
         appendPixelBuddy(into: &prims, state: state, rect: layout.statusBadge, accent: accent, tokens: tokens, phaseMs: effectivePhaseMs)
 
-        // Stepped 4px-wide pixel equalizer bars with 3px bricks + 1px dark gap + `accent_2` peak caps.
+        // Stepped 4px-wide pixel equalizer bars with 3px bricks + 1px dark gap + biome-tuned peak caps.
         let barW = 4.0
         let brickPitch = 4.0
         let brickH = 3.0
         let maxBricks = max(1, Int((layout.waveformBars.first?.height ?? 32.0) / brickPitch))
+        let shimmerCrest = (tSec * 7.0).truncatingRemainder(dividingBy: 8.0)
         for (idx, barRect) in layout.waveformBars.enumerated() {
             let bx = barRect.x + (barRect.width - barW) / 2.0
             let wellHeight = Double(maxBricks) * brickPitch - 1.0
@@ -960,13 +1378,18 @@ public struct PixelBiomeSkin: SpeakSkin {
 
             let level = Double(bands[idx])
             let activeBricks = max(1, min(maxBricks, Int((level * Double(maxBricks)).rounded())))
+            let isTranscribeCrest = (state.kindName == "transcribing") && !reduceMotion && abs(Double(idx) - shimmerCrest) < 1.1
             for step in 0..<maxBricks {
                 let by = wellTop + Double(maxBricks - 1 - step) * brickPitch
                 if step < activeBricks {
                     let isPeakCap = (step == activeBricks - 1) && (activeBricks >= 3) && (state != .idle)
                     let brickColor: RGBA8Color
                     if isPeakCap {
-                        brickColor = (state.kindName == "transcribing") ? tokens.accent : tokens.accent2
+                        brickColor = (state.kindName == "transcribing" || isTranscribeCrest)
+                            ? tokens.accent
+                            : speakingPeakColor(motif: spec.speaking, index: idx, tokens: tokens)
+                    } else if isTranscribeCrest {
+                        brickColor = tokens.text.withAlpha(220)
                     } else if state == .idle {
                         brickColor = tokens.borderHi.withAlpha(190)
                     } else {
@@ -1029,6 +1452,175 @@ public struct PixelBiomeSkin: SpeakSkin {
         return prims
     }
 
+    private func renderCollapsedIdle(
+        layout: SpeakSkinLayout,
+        tokens: SpeakThemeTokens,
+        spec: SpeakBiomeVisualSpec,
+        phaseMs: UInt64,
+        tSec: Double
+    ) -> [SpeakDrawPrimitive] {
+        let r = layout.collapsedRect(width: spec.collapsed.width, height: spec.collapsed.height)
+        let bw = tokens.borderPx
+        let pulse = 0.5 + 0.5 * sin(tSec * 2.4)
+        let twinkle = !reduceMotion && ((phaseMs / 480) % 2 == 1)
+
+        var prims: [SpeakDrawPrimitive] = [
+            .fillRect(x: r.x + 3.0, y: r.y + 3.0, width: r.width, height: r.height, color: RGBA8Color(r: 0, g: 0, b: 0, a: 135)),
+            .fillRect(x: r.x, y: r.y, width: r.width, height: r.height, color: tokens.panel.withAlpha(248)),
+            .strokeRect(x: r.x + bw / 2.0, y: r.y + bw / 2.0, width: r.width - bw, height: r.height - bw, lineWidth: bw, color: tokens.border),
+            .fillRect(x: r.x + bw, y: r.y + bw, width: r.width - bw * 2.0, height: 1.0, color: tokens.borderHi.withAlpha(195)),
+            // Compact corner studs matching biome palette.
+            .fillRect(x: r.x + 2.0, y: r.y + 2.0, width: 2.0, height: 2.0, color: twinkle ? tokens.accent2 : tokens.accent),
+            .fillRect(x: r.x + r.width - 4.0, y: r.y + 2.0, width: 2.0, height: 2.0, color: twinkle ? tokens.accent : tokens.accent2),
+            // Tiny 8x8 pixel status emblem on the left.
+            .fillRect(x: r.x + 9.0, y: r.centerY - 4.0, width: 8.0, height: 8.0, color: tokens.accent),
+            .fillRect(x: r.x + 11.0, y: r.centerY - 2.0, width: 2.0, height: 2.0, color: tokens.bg),
+            .fillRect(x: r.x + 14.0, y: r.centerY - 2.0, width: 2.0, height: 2.0, color: tokens.bg),
+        ]
+
+        // Per-biome compact idle motif in the middle of the resting pill (`x: r.x + 26 ..< r.x + 86`).
+        let mx = r.x + 28.0
+        let my = r.centerY
+        let stepIdx = reduceMotion ? 1 : Int((phaseMs / 360) % 4)
+        switch biome {
+        case .ancientTemple:
+            for i in 0..<4 {
+                let lift = (i == stepIdx) ? -2.0 : 0.0
+                prims.append(.fillRect(x: mx + Double(i) * 12.0, y: my - 1.0 + lift, width: 3.0, height: 3.0, color: i == stepIdx ? tokens.accent : tokens.borderHi))
+            }
+        case .space:
+            for i in 0..<4 {
+                let bright = (i == stepIdx)
+                prims.append(.fillRect(x: mx + Double(i) * 13.0, y: my + (i % 2 == 0 ? -3.0 : 2.0), width: bright ? 3.0 : 2.0, height: bright ? 3.0 : 2.0, color: bright ? tokens.accent2 : tokens.muted))
+            }
+        case .christmas:
+            for i in 0..<4 {
+                let isAccent = ((i + (twinkle ? 1 : 0)) % 2 == 0)
+                prims.append(.fillRect(x: mx + Double(i) * 12.0, y: my - 1.5, width: 4.0, height: 3.0, color: isAccent ? tokens.accent : tokens.accent2))
+            }
+        case .cozyStudio:
+            let glowW = 14.0 + pulse * 18.0
+            prims.append(.fillRect(x: mx + 6.0, y: my - 1.0, width: glowW, height: 2.0, color: tokens.accent.withAlpha(220)))
+            prims.append(.fillRect(x: mx + 6.0, y: my + 2.0, width: glowW * 0.7, height: 1.0, color: tokens.accent2.withAlpha(170)))
+        case .deepOcean:
+            let pingX = mx + Double(stepIdx) * 12.0
+            prims.append(.strokeRect(x: pingX, y: my - 4.0, width: 8.0, height: 8.0, lineWidth: 1.0, color: tokens.accent2.withAlpha(200)))
+            prims.append(.fillRect(x: pingX + 3.0, y: my - 1.0, width: 2.0, height: 2.0, color: tokens.accent))
+        case .sakuraShrine:
+            for i in 0..<3 {
+                let driftX = mx + Double((i * 15 + stepIdx * 4) % 44)
+                let driftY = my + ((i + stepIdx) % 2 == 0 ? -3.0 : 2.0)
+                prims.append(.fillRect(x: driftX, y: driftY, width: 4.0, height: 2.0, color: i == 0 ? tokens.accent : tokens.accent2))
+            }
+        case .cyberArcade:
+            let scanX = mx + Double(stepIdx) * 11.0
+            prims.append(.fillRect(x: mx, y: my - 1.0, width: 44.0, height: 2.0, color: tokens.panel2))
+            prims.append(.fillRect(x: scanX, y: my - 2.0, width: 10.0, height: 4.0, color: tokens.accent2))
+        case .enchantedForest:
+            for i in 0..<4 {
+                let flyY = my + (i == stepIdx ? -4.0 : 1.0)
+                prims.append(.fillRect(x: mx + Double(i) * 12.0, y: flyY, width: 2.0, height: 2.0, color: i == stepIdx ? tokens.accent2 : tokens.accent.withAlpha(160)))
+            }
+        case .fourthOfJuly:
+            let cx = mx + 22.0
+            let spread = 3.0 + Double(stepIdx) * 2.0
+            prims.append(.fillRect(x: cx - spread, y: my - 1.0, width: 2.0, height: 2.0, color: tokens.accent))
+            prims.append(.fillRect(x: cx + spread, y: my - 1.0, width: 2.0, height: 2.0, color: tokens.accent2))
+            prims.append(.fillRect(x: cx - 1.0, y: my - spread * 0.6, width: 2.0, height: 2.0, color: tokens.text))
+        case .halloween:
+            let flickAlpha = UInt8(150 + Int(pulse * 95))
+            prims.append(.fillRect(x: mx + 12.0, y: my - 3.0, width: 18.0, height: 6.0, color: tokens.accent.withAlpha(flickAlpha)))
+            prims.append(.fillRect(x: mx + 15.0, y: my - 1.0, width: 3.0, height: 2.0, color: tokens.bg))
+            prims.append(.fillRect(x: mx + 24.0, y: my - 1.0, width: 3.0, height: 2.0, color: tokens.bg))
+        }
+
+        prims.append(.text(
+            x: r.x + r.width - 34.0,
+            y: r.y + (r.height - 12.0) / 2.0,
+            width: 28.0,
+            height: 12.0,
+            content: spec.collapsed.hintText,
+            fontSize: 8.5,
+            monospace: true,
+            bold: true,
+            alignment: .center,
+            color: tokens.muted
+        ))
+        return prims
+    }
+
+    private func appendGettingReadyMotif(
+        into prims: inout [SpeakDrawPrimitive],
+        motif: SpeakGettingReadyMotif,
+        pill p: LayoutRect,
+        badge: LayoutRect,
+        tokens: SpeakThemeTokens,
+        progress: Double
+    ) {
+        let fadeAlpha = UInt8(max(0, Int((1.0 - progress) * 225)))
+        let expand = 2.0 + progress * 6.0
+        prims.append(.strokeRect(
+            x: badge.x - expand, y: badge.y - expand,
+            width: badge.width + expand * 2.0, height: badge.height + expand * 2.0,
+            lineWidth: 1.5, color: tokens.accent2.withAlpha(fadeAlpha)
+        ))
+        switch motif {
+        case .scanlineSurge:
+            let sx = p.x + 8.0 + progress * (p.width - 24.0)
+            prims.append(.fillRect(x: sx, y: p.y + 4.0, width: 8.0, height: p.height - 8.0, color: tokens.accent2.withAlpha(fadeAlpha / 2)))
+        case .orbitalLock:
+            prims.append(.strokeRect(x: p.x + 3.0, y: p.y + 3.0, width: p.width - 6.0, height: p.height - 6.0, lineWidth: 1.0, color: tokens.accent2.withAlpha(fadeAlpha)))
+        case .sonarRipple:
+            let ring2 = expand + 3.0
+            prims.append(.strokeRect(x: badge.x - ring2, y: badge.y - ring2, width: badge.width + ring2 * 2.0, height: badge.height + ring2 * 2.0, lineWidth: 1.0, color: tokens.accent.withAlpha(fadeAlpha)))
+        case .emberIgnition, .petalBurst, .fireflyRise, .fireworkBurst, .spiritFlare, .hollyChime, .filamentGlow, .cleanHalo:
+            let dy = progress * 5.0
+            for i in 0..<3 {
+                let px = badge.centerX - 8.0 + Double(i) * 8.0
+                prims.append(.fillRect(x: px, y: badge.y - dy + Double(i % 2) * 2.0, width: 2.0, height: 2.0, color: tokens.accent.withAlpha(fadeAlpha)))
+            }
+        }
+    }
+
+    private func appendFinishingMotif(
+        into prims: inout [SpeakDrawPrimitive],
+        motif: SpeakFinishingMotif,
+        pill p: LayoutRect,
+        badge: LayoutRect,
+        tokens: SpeakThemeTokens,
+        progress: Double
+    ) {
+        let fadeAlpha = UInt8(max(0, Int((1.0 - progress) * 220)))
+        let spread = 1.5 + progress * 5.0
+        prims.append(.strokeRect(
+            x: badge.x - spread, y: badge.y - spread,
+            width: badge.width + spread * 2.0, height: badge.height + spread * 2.0,
+            lineWidth: 1.5, color: tokens.ok.withAlpha(fadeAlpha)
+        ))
+        let sweepX = p.x + 6.0 + progress * (p.width - 20.0)
+        switch motif {
+        case .warpFlash, .comboClear, .spectralSweep:
+            prims.append(.fillRect(x: sweepX, y: p.y + 3.0, width: 10.0, height: p.height - 6.0, color: tokens.ok.withAlpha(fadeAlpha / 2)))
+        case .templeSeal, .giftSparkle, .vinylChime, .bubbleCascade, .petalDrift, .sporeBloom, .finaleStarburst, .crispCheck:
+            for i in 0..<4 {
+                let sx = p.x + 36.0 + Double(i) * 62.0 + progress * 8.0
+                let sy = p.y + (i % 2 == 0 ? 5.0 : p.height - 9.0)
+                prims.append(.fillRect(x: sx, y: sy, width: 3.0, height: 3.0, color: (i % 2 == 0 ? tokens.ok : tokens.accent2).withAlpha(fadeAlpha)))
+            }
+        }
+    }
+
+    private func speakingPeakColor(motif: SpeakSpeakingMotif, index: Int, tokens: SpeakThemeTokens) -> RGBA8Color {
+        switch motif {
+        case .neonEqualizer, .sparkColumns, .sleighBells:
+            return (index % 2 == 0) ? tokens.accent2 : tokens.text
+        case .templeTorches, .warmVuMeter, .lanternBars:
+            return tokens.warn
+        case .starTelemetry, .depthBars, .blossomWaves, .canopyPulse, .studioSmooth:
+            return tokens.accent2
+        }
+    }
+
     private func appendBiomeCornerOrnaments(
         into prims: inout [SpeakDrawPrimitive],
         pill p: LayoutRect,
@@ -1081,7 +1673,13 @@ public struct PixelBiomeSkin: SpeakSkin {
                 x: rect.x - 1.0, y: rect.y - 1.0, width: rect.width + 2.0, height: rect.height + 2.0,
                 lineWidth: 1.5, color: accent.withAlpha(ringAlpha)
             ))
-        case .idle, .transcribing:
+        case .transcribing:
+            let ringAlpha = UInt8(90 + Int(pulsePhase * 125))
+            prims.append(.strokeRect(
+                x: rect.x - 1.0, y: rect.y - 1.0, width: rect.width + 2.0, height: rect.height + 2.0,
+                lineWidth: 1.5, color: tokens.accent2.withAlpha(ringAlpha)
+            ))
+        case .idle:
             break
         }
 
@@ -1186,10 +1784,13 @@ public struct PixelBiomeSkin: SpeakSkin {
         }
     }
 
-    private func animatedBands(for state: SpeakState, tSec: Double) -> [Float] {
+    private func animatedBands(for state: SpeakState, phaseMs: UInt64, tSec: Double) -> [Float] {
         switch state {
         case .listening(let rmsBands, _, _):
-            return SpeakState.normalizedBands(rmsBands)
+            let normalized = SpeakState.normalizedBands(rmsBands)
+            return (0..<8).map { idx in
+                max(normalized[idx], SpeakBiomeVisualSpec.listeningWarmupBand(index: idx, phaseMs: phaseMs, reduceMotion: reduceMotion))
+            }
         case .transcribing:
             return (0..<8).map { idx in
                 let wave = 0.5 + 0.5 * sin(tSec * 7.0 - Double(idx) * 0.72)
@@ -1199,7 +1800,9 @@ public struct PixelBiomeSkin: SpeakSkin {
             let pulse = 0.5 + 0.5 * sin(tSec * 4.5)
             return (0..<8).map { idx in
                 let arch = 1.0 - abs(Double(idx) - 3.5) / 4.2
-                return Float(0.25 + arch * (0.20 + pulse * 0.18))
+                let base = Float(0.25 + arch * (0.20 + pulse * 0.18))
+                let boost = SpeakBiomeVisualSpec.doneRippleBoost(index: idx, phaseMs: phaseMs, reduceMotion: reduceMotion)
+                return min(1.0, base + boost)
             }
         case .idle:
             return (0..<8).map { idx in

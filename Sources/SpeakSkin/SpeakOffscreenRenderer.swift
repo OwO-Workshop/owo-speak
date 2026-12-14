@@ -30,7 +30,8 @@ public enum SpeakOffscreenRenderer {
         width: UInt32 = SpeakSkinLayout.canonicalWidth,
         height: UInt32 = SpeakSkinLayout.canonicalHeight,
         scale: Double = 2.0,
-        phaseMs: UInt64 = 0
+        phaseMs: UInt64 = 0,
+        presentation: SpeakPillPresentation = .full
     ) throws -> (pngData: Data, layout: SpeakSkinLayout, renderMs: UInt64) {
         let startNs = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let pixelW = Int((Double(width) * scale).rounded())
@@ -44,7 +45,7 @@ public enum SpeakOffscreenRenderer {
         }
 
         let layout = SpeakSkinLayout(width: width, height: height)
-        let primitives = skin.renderPrimitives(state: state, layout: layout, phaseMs: phaseMs)
+        let primitives = skin.renderPrimitives(state: state, layout: layout, phaseMs: phaseMs, presentation: presentation)
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
@@ -170,7 +171,8 @@ public enum SpeakOffscreenRenderer {
         skin: any SpeakSkin,
         state: SpeakState,
         capturesRoot: URL? = nil,
-        phaseMs: UInt64 = 0
+        phaseMs: UInt64 = 0,
+        presentation: SpeakPillPresentation = .full
     ) throws -> CaptureResult {
         try request.validate(expectedSurface: "speak")
         let width = request.width ?? SpeakSkinLayout.canonicalWidth
@@ -184,7 +186,8 @@ public enum SpeakOffscreenRenderer {
             width: width,
             height: height,
             scale: scale,
-            phaseMs: phaseMs
+            phaseMs: phaseMs,
+            presentation: presentation
         )
 
         // Parent directory inside `capturesRoot` is already verified 0700; never chmod external directories.

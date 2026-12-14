@@ -47,6 +47,13 @@
         "x-owo-scope": "product",
         "x-owo-widget": "select"
       },
+      "speak.position": {
+        "type": "string",
+        "enum": ["bottom", "top"],
+        "default": "bottom",
+        "x-owo-scope": "product",
+        "x-owo-widget": "select"
+      },
       "speak.encrypt": {
         "type": "boolean",
         "default": false,

@@ -213,6 +213,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertEqual(validatedManifest.launch.executableRel, "Contents/MacOS/owo-speak")
         let props = try XCTUnwrap(obj["settings_meta"]?.objectValue?["properties"]?.objectValue)
         XCTAssertEqual(props["speak.encrypt"]?.objectValue?["default"]?.boolValue, false)
+        XCTAssertEqual(props["speak.position"]?.objectValue?["default"]?.stringValue, "bottom")
     }
 
     func testAll15InjectEventVariantsRoundTrip() throws {
@@ -736,6 +737,54 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: roundTripURL), funCfg)
         try SpeakRuntimeConfig.saveLKG(overrideCfg, to: roundTripURL)
         XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: roundTripURL), overrideCfg)
+    }
+
+    func testSpeakPositionConfigParsingNormalizationAndBackwardCompatLKG() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-cfg-pos-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.panelPosition, "bottom")
+
+        let flatTop = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "config": .object([
+                "speak.position": .string("  TOP  "),
+            ]),
+        ])
+        XCTAssertEqual(flatTop.panelPosition, "top")
+
+        let nestedTop = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "speak": .object([
+                "position": .string("top"),
+            ]),
+        ])
+        XCTAssertEqual(nestedTop.panelPosition, "top")
+
+        let unknownPos = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "speak.position": .string("left-floating"),
+        ])
+        XCTAssertEqual(unknownPos.panelPosition, "bottom")
+
+        // Legacy lkg-config.json without speak.position decodes backward-compatibly to "bottom".
+        let legacyJSON = """
+        {
+          "speak.compute_units": "cpuAndNeuralEngine",
+          "speak.encrypt": false,
+          "speak.native_minimal_only": false,
+          "speak.overlay_ttl_ms": 30000
+        }
+        """
+        let legacyURL = tmpDir.appendingPathComponent("legacy-pos-lkg.json")
+        try SpeakVault.atomicWrite0600(data: Data(legacyJSON.utf8), to: legacyURL, ensureSecureParent: true)
+        let decodedLegacy = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: legacyURL))
+        XCTAssertEqual(decodedLegacy.panelPosition, "bottom")
+
+        // Round-trip saveLKG/loadLKG preserves "top" and "bottom".
+        let roundTripURL = tmpDir.appendingPathComponent("pos-lkg.json")
+        try SpeakRuntimeConfig.saveLKG(flatTop, to: roundTripURL)
+        XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: roundTripURL), flatTop)
+        XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: roundTripURL)?.panelPosition, "top")
     }
 
     func testGoertzelVoiceBandExtractionAndPerceptualDBScaling() {

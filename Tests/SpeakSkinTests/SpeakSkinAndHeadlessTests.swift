@@ -1583,6 +1583,296 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testBottomCenterFrameAndPanelPositionSwitching() {
+        let layout = SpeakSkinLayout()
+        let frame = SpeakPanelHost.bottomCenterFrame(
+            for: layout,
+            in: NSRect(x: 100, y: 50, width: 1440, height: 875)
+        )
+        XCTAssertEqual(frame.origin.x, 660)
+        XCTAssertEqual(frame.origin.y, 64)
+        XCTAssertEqual(frame.size.width, 320)
+        XCTAssertEqual(frame.size.height, 64)
+
+        let shortClamped = SpeakPanelHost.bottomCenterFrame(
+            for: layout,
+            in: NSRect(x: 0, y: 0, width: 400, height: 70),
+            bottomMargin: 14
+        )
+        XCTAssertEqual(shortClamped.origin.y, 6)
+
+        let tinyClamped = SpeakPanelHost.bottomCenterFrame(
+            for: layout,
+            in: NSRect(x: 0, y: 12, width: 400, height: 50),
+            bottomMargin: 14
+        )
+        XCTAssertEqual(tinyClamped.origin.y, 12)
+
+        let negativeMargin = SpeakPanelHost.bottomCenterFrame(
+            for: layout,
+            in: NSRect(x: 0, y: 30, width: 400, height: 200),
+            bottomMargin: -20
+        )
+        XCTAssertEqual(negativeMargin.origin.y, 30)
+
+        XCTAssertEqual(SpeakPanelPosition.resolve(nil), .bottom)
+        XCTAssertEqual(SpeakPanelPosition.resolve("bottom"), .bottom)
+        XCTAssertEqual(SpeakPanelPosition.resolve("  TOP  "), .top)
+        XCTAssertEqual(SpeakPanelPosition.resolve("side"), .bottom)
+
+        let host = SpeakPanelHost(skin: NativeMinimalSkin(), layout: layout)
+        XCTAssertEqual(host.appliedPosition, .bottom)
+        host.applyPosition(.top)
+        XCTAssertEqual(host.appliedPosition, .top)
+        host.positionBottomCenter()
+        XCTAssertEqual(host.appliedPosition, .bottom)
+        host.positionTopCenter()
+        XCTAssertEqual(host.appliedPosition, .top)
+    }
+
+    @MainActor
+    func testTargetPanelAlphaAndHoverReduceMotionSync() {
+        XCTAssertEqual(SpeakPanelHost.targetPanelAlpha(state: .idle, isHovered: false), 0.72, accuracy: 0.001)
+        XCTAssertEqual(SpeakPanelHost.targetPanelAlpha(state: .idle, isHovered: true), 1.0, accuracy: 0.001)
+        XCTAssertEqual(
+            SpeakPanelHost.targetPanelAlpha(state: .listening(rmsBands: [], elapsedMs: 100, activeTarget: nil), isHovered: false),
+            1.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            SpeakPanelHost.targetPanelAlpha(state: .transcribing(progressHint: 0.5), isHovered: false),
+            1.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            SpeakPanelHost.targetPanelAlpha(state: .done(charCount: 12, inserted: true), isHovered: false),
+            1.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            SpeakPanelHost.targetPanelAlpha(state: .error(code: .hardMuteUnavailable, plainMessage: "err"), isHovered: false),
+            1.0,
+            accuracy: 0.001
+        )
+
+        let host = SpeakPanelHost(skin: NativeMinimalSkin(reduceMotion: true))
+        XCTAssertEqual(host.currentPanelAlpha, 0.72, accuracy: 0.001)
+        XCTAssertFalse(host.isHovered)
+
+        host.show()
+        XCTAssertEqual(host.currentPanelAlpha, 0.72, accuracy: 0.001)
+
+        host.setHovered(true)
+        XCTAssertTrue(host.isHovered)
+        XCTAssertEqual(host.currentPanelAlpha, 1.0, accuracy: 0.001)
+
+        host.setHovered(false)
+        XCTAssertFalse(host.isHovered)
+        XCTAssertEqual(host.currentPanelAlpha, 0.72, accuracy: 0.001)
+
+        host.apply(state: .listening(rmsBands: [0.3], elapsedMs: 250, activeTarget: nil))
+        XCTAssertEqual(host.currentPanelAlpha, 1.0, accuracy: 0.001)
+
+        host.apply(state: .idle)
+        XCTAssertEqual(host.currentPanelAlpha, 0.72, accuracy: 0.001)
+
+        host.setHovered(true)
+        host.hide()
+        XCTAssertFalse(host.isHovered)
+        XCTAssertEqual(host.currentPanelAlpha, 0.72, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testPillDragThresholdAndHotReloadPositionConfig() throws {
+        XCTAssertFalse(SpeakPanelHost.exceedsDragThreshold(from: NSPoint(x: 100, y: 100), to: NSPoint(x: 103.9, y: 100)))
+        XCTAssertFalse(SpeakPanelHost.exceedsDragThreshold(from: NSPoint(x: 100, y: 100), to: NSPoint(x: 102.8, y: 102.8)))
+        XCTAssertTrue(SpeakPanelHost.exceedsDragThreshold(from: NSPoint(x: 100, y: 100), to: NSPoint(x: 104.0, y: 100)))
+        XCTAssertTrue(SpeakPanelHost.exceedsDragThreshold(from: NSPoint(x: 100, y: 100), to: NSPoint(x: 103.0, y: 103.0)))
+
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-pos-reload-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let hardMute = HardMuteCoordinator(broker: NoopOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(
+            rootDirectory: tmpDir.appendingPathComponent("vault", isDirectory: true),
+            encrypt: false,
+            keyStore: InMemoryKeyStore()
+        )
+        let audio = FixtureAudioCaptureSource()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: hardMute,
+            audioSource: audio,
+            asrEngine: FixtureASREngine(),
+            clock: clock
+        )
+        let skinRegistry = SpeakSkinRegistry(initialSkin: "native-minimal")
+        let injector = SpeakInputInjector(controller: controller, skinRegistry: skinRegistry, fixtureAudio: audio, manualClock: clock)
+        let lkgURL = tmpDir.appendingPathComponent("lkg-config.json")
+        let nextPosition = LockedStringBox()
+        nextPosition.set("top")
+
+        let dispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: skinRegistry,
+            injector: injector,
+            lkgConfigURL: lkgURL,
+            configRefresher: {
+                SpeakRuntimeConfig(panelPosition: nextPosition.get() ?? "bottom")
+            }
+        )
+        XCTAssertEqual(dispatcher.latestConfig.panelPosition, "bottom")
+
+        let appliedPos = LockedStringBox()
+        dispatcher.onConfigApplied = { cfg in
+            appliedPos.set(cfg.panelPosition)
+        }
+
+        _ = dispatcher.handleEnvelope(.notify(method: "config.changed", seq: nil, tsMs: nil, params: [:]))
+        XCTAssertEqual(dispatcher.latestConfig.panelPosition, "top")
+        XCTAssertEqual(appliedPos.get(), "top")
+        XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: lkgURL)?.panelPosition, "top")
+
+        // Verify strict 320x64 12-LayoutRect invariant remains untouched.
+        let layout = SpeakSkinLayout()
+        XCTAssertEqual(layout.width, 320)
+        XCTAssertEqual(layout.height, 64)
+        XCTAssertEqual(layout.allRects.count, 12)
+    }
+
+    func testAllTenFunBiomesAndFourBoringPalettesDefineDistinctVisualSpecsAndCollapsedVsFullRender() throws {
+        let layout = SpeakSkinLayout()
+        XCTAssertEqual(SpeakBiomeID.allCases.count, 10)
+        XCTAssertEqual(SpeakBoringPaletteID.allCases.count, 4)
+
+        var idleMotifs = Set<String>()
+        var cornerStyles = Set<String>()
+        var gettingReadyMotifs = Set<SpeakGettingReadyMotif>()
+        var speakingMotifs = Set<SpeakSpeakingMotif>()
+        var finishingMotifs = Set<SpeakFinishingMotif>()
+
+        for biome in SpeakBiomeID.allCases {
+            let spec = SpeakBiomeVisualSpec.fun(biome)
+            XCTAssertEqual(spec.slug, biome.rawValue)
+            XCTAssertGreaterThanOrEqual(spec.collapsed.width, 100.0)
+            XCTAssertLessThan(spec.collapsed.width, layout.pillContainer.width)
+            XCTAssertGreaterThanOrEqual(spec.collapsed.height, 18.0)
+            XCTAssertLessThan(spec.collapsed.height, layout.pillContainer.height)
+            XCTAssertFalse(spec.collapsed.idleMotif.isEmpty)
+            XCTAssertFalse(spec.full.cornerStyle.isEmpty)
+
+            idleMotifs.insert(spec.collapsed.idleMotif)
+            cornerStyles.insert(spec.full.cornerStyle)
+            gettingReadyMotifs.insert(spec.gettingReady)
+            speakingMotifs.insert(spec.speaking)
+            finishingMotifs.insert(spec.finishing)
+
+            let skin = PixelBiomeSkin(biome: biome, reduceMotion: false)
+            XCTAssertEqual(skin.visualSpec, spec)
+            let collapsed = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 120, presentation: .collapsed)
+            let full = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 120, presentation: .full)
+            XCTAssertNotEqual(collapsed, full, "Biome \(biome.rawValue) collapsed idle must differ from full idle")
+
+            let wake = skin.renderPrimitives(state: .listening(rmsBands: [], elapsedMs: 60, activeTarget: nil), layout: layout, phaseMs: 100, presentation: .full)
+            let steady = skin.renderPrimitives(state: .listening(rmsBands: [], elapsedMs: 60, activeTarget: nil), layout: layout, phaseMs: 600, presentation: .full)
+            XCTAssertNotEqual(wake, steady, "Biome \(biome.rawValue) getting-ready (100ms) must differ from steady listening (600ms)")
+
+            let finishBurst = skin.renderPrimitives(state: .done(charCount: 24, inserted: true), layout: layout, phaseMs: 100, presentation: .full)
+            let finishSettled = skin.renderPrimitives(state: .done(charCount: 24, inserted: true), layout: layout, phaseMs: 600, presentation: .full)
+            XCTAssertNotEqual(finishBurst, finishSettled, "Biome \(biome.rawValue) done burst (100ms) must differ from settled done (600ms)")
+
+            let frozen = PixelBiomeSkin(biome: biome, reduceMotion: true)
+            XCTAssertEqual(
+                frozen.renderPrimitives(state: .idle, layout: layout, phaseMs: 0, presentation: .collapsed),
+                frozen.renderPrimitives(state: .idle, layout: layout, phaseMs: 900, presentation: .collapsed),
+                "Biome \(biome.rawValue) collapsed idle must freeze under reduceMotion"
+            )
+        }
+
+        XCTAssertEqual(idleMotifs.count, 10)
+        XCTAssertEqual(cornerStyles.count, 10)
+        XCTAssertEqual(gettingReadyMotifs.count, 10)
+        XCTAssertEqual(speakingMotifs.count, 10)
+        XCTAssertEqual(finishingMotifs.count, 10)
+
+        for palette in SpeakBoringPaletteID.allCases {
+            let spec = SpeakBiomeVisualSpec.boring(palette)
+            XCTAssertEqual(spec.slug, palette.rawValue)
+            let skin = NativeMinimalSkin(palette: palette, reduceMotion: false)
+            XCTAssertEqual(skin.visualSpec, spec)
+            let collapsed = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 0, presentation: .collapsed)
+            let full = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 0, presentation: .full)
+            XCTAssertNotEqual(collapsed, full)
+        }
+
+        let opts = try SpeakCLIOptions.parse(["owo-speak", "--self-capture", "--collapsed", "--biome", "sakura-shrine"])
+        XCTAssertTrue(opts.collapsed)
+    }
+
+    @MainActor
+    func testStateTransitionTimingLiftOffsetAndReduceMotionSnap() {
+        XCTAssertEqual(
+            SpeakPanelHost.alphaTransitionDuration(from: .idle, to: .listening(rmsBands: [], elapsedMs: 0, activeTarget: nil), isHovered: false),
+            0.18,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            SpeakPanelHost.alphaTransitionDuration(from: .done(charCount: 10, inserted: true), to: .idle, isHovered: false),
+            0.35,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(SpeakPanelHost.targetPresentation(state: .idle, isHovered: false), .collapsed)
+        XCTAssertEqual(SpeakPanelHost.targetPresentation(state: .idle, isHovered: true), .full)
+        XCTAssertEqual(SpeakPanelHost.targetPresentation(state: .listening(rmsBands: [], elapsedMs: 0, activeTarget: nil), isHovered: false), .full)
+
+        XCTAssertEqual(SpeakPanelHost.targetLiftOffsetY(for: .listening(rmsBands: [], elapsedMs: 0, activeTarget: nil), reduceMotion: false), 4.0, accuracy: 0.001)
+        XCTAssertEqual(SpeakPanelHost.targetLiftOffsetY(for: .listening(rmsBands: [], elapsedMs: 0, activeTarget: nil), reduceMotion: true), 0.0, accuracy: 0.001)
+        XCTAssertEqual(SpeakPanelHost.targetLiftOffsetY(for: .idle, reduceMotion: false), 0.0, accuracy: 0.001)
+
+        // Entry progress & warm-up / ripple curves honor reduceMotion.
+        XCTAssertNotNil(SpeakBiomeVisualSpec.entryProgress(phaseMs: 120, durationMs: 300, reduceMotion: false))
+        XCTAssertNil(SpeakBiomeVisualSpec.entryProgress(phaseMs: 300, durationMs: 300, reduceMotion: false))
+        XCTAssertNil(SpeakBiomeVisualSpec.entryProgress(phaseMs: 120, durationMs: 300, reduceMotion: true))
+        XCTAssertGreaterThan(SpeakBiomeVisualSpec.listeningWarmupBand(index: 4, phaseMs: 90, reduceMotion: false), 0.4)
+        XCTAssertEqual(SpeakBiomeVisualSpec.listeningWarmupBand(index: 4, phaseMs: 90, reduceMotion: true), 0.0)
+        XCTAssertGreaterThan(SpeakBiomeVisualSpec.doneRippleBoost(index: 1, phaseMs: 110, reduceMotion: false), 0.1)
+        XCTAssertEqual(SpeakBiomeVisualSpec.doneRippleBoost(index: 1, phaseMs: 110, reduceMotion: true), 0.0)
+
+        let host = SpeakPanelHost(skin: NativeMinimalSkin(reduceMotion: false))
+        let restingY = host.panelFrame.origin.y
+        host.show()
+        XCTAssertEqual(host.appliedPresentation, .collapsed)
+        XCTAssertEqual(host.appliedLiftOffset, 0.0, accuracy: 0.001)
+
+        host.setHovered(true)
+        XCTAssertEqual(host.appliedPresentation, .full)
+
+        host.setHovered(false)
+        XCTAssertEqual(host.appliedPresentation, .collapsed)
+
+        host.apply(state: .listening(rmsBands: [0.4], elapsedMs: 80, activeTarget: nil))
+        XCTAssertEqual(host.appliedPresentation, .full)
+        XCTAssertEqual(host.appliedLiftOffset, 4.0, accuracy: 0.001)
+
+        // Switching to reduceMotion snaps lift offset back to 0 cleanly.
+        host.apply(skin: NativeMinimalSkin(reduceMotion: true))
+        XCTAssertEqual(host.appliedLiftOffset, 0.0, accuracy: 0.001)
+        XCTAssertEqual(host.panelFrame.origin.y, restingY, accuracy: 0.01)
+
+        host.apply(state: .done(charCount: 18, inserted: true))
+        XCTAssertEqual(host.appliedPresentation, .full)
+        XCTAssertEqual(host.currentPanelAlpha, 1.0, accuracy: 0.001)
+
+        host.apply(state: .idle)
+        XCTAssertEqual(host.appliedPresentation, .collapsed)
+        XCTAssertEqual(host.currentPanelAlpha, 0.72, accuracy: 0.001)
+        host.hide()
+    }
+
     private static func helloResultPayload(sessionId: String) -> [String: JSONValue] {
         [
             "protocol": .string("owo-ctl"),
