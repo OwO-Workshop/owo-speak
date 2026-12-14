@@ -339,6 +339,92 @@ private func deliverTranscriptToClipboardAndApp(_ text: String) -> Bool {
     return canAutoPaste
 }
 
+private func makeWindowTickTimer(
+    queue: DispatchQueue,
+    controller: SpeakController
+) -> DispatchSourceTimer {
+    SpeakDetachedDispatch.makeRepeatingTimer(on: queue, intervalMs: 50) {
+        if controller.currentState.isListening {
+            do {
+                try controller.tick()
+            } catch {
+                logStderr("Error: owo-speak window tick failed: \(error)")
+            }
+        }
+    }
+}
+
+private func startWindowServeThread(
+    stack: SpeakDaemonStack,
+    shutdownGate: DaemonShutdownGate,
+    serveGroup: DispatchGroup
+) {
+    serveGroup.enter()
+    SpeakDetachedDispatch.startThread(name: "dev.owo-workshop.owo-speak.serve") {
+        defer { serveGroup.leave() }
+        runOwodReconnectLoop(stack: stack, modeLabel: "window", shutdownGate: shutdownGate)
+    }
+}
+
+private func enqueueCancelDictation(on queue: DispatchQueue, controller: SpeakController) {
+    SpeakDetachedDispatch.async(on: queue) {
+        controller.cancelDictation()
+    }
+}
+
+private func enqueueToggleDictation(on queue: DispatchQueue, controller: SpeakController) {
+    SpeakDetachedDispatch.async(on: queue) {
+        do {
+            try controller.toggleDictation(activeTarget: "pill:status_badge")
+        } catch {
+            logStderr("Error: owo-speak panel action failed: \(error)")
+        }
+    }
+}
+
+private func enqueueStartDictation(
+    on queue: DispatchQueue,
+    controller: SpeakController,
+    trigger: String,
+    onFinished: @escaping @MainActor @Sendable (Bool) -> Void
+) {
+    SpeakDetachedDispatch.async(on: queue) {
+        do {
+            _ = try controller.startDictation(activeTarget: trigger)
+        } catch {
+            logStderr("Error: owo-speak hotkey start failed: \(error)")
+        }
+        let isListening = controller.currentState.isListening
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                onFinished(isListening)
+            }
+        }
+    }
+}
+
+private func enqueueStopDictation(on queue: DispatchQueue, controller: SpeakController) {
+    SpeakDetachedDispatch.async(on: queue) {
+        do {
+            _ = try controller.stopDictation()
+        } catch {
+            logStderr("Error: owo-speak hotkey stop failed: \(error)")
+        }
+    }
+}
+
+private func enqueueResetDoneToIdle(on queue: DispatchQueue, controller: SpeakController) {
+    SpeakDetachedDispatch.async(on: queue) {
+        controller.resetDoneToIdleIfNeeded()
+    }
+}
+
+private func makeDictationDeliveryHandler() -> @Sendable (SpeakRecord) -> Bool {
+    { record in
+        deliverTranscriptToClipboardAndApp(record.text)
+    }
+}
+
 private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     let stack = try buildDaemonStack(opts)
     let controller = stack.controller
@@ -358,18 +444,10 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         let panelHost = SpeakPanelHost(
             skin: stack.skinRegistry.currentSkin,
             onCancelTap: {
-                actionQueue.async {
-                    controller.cancelDictation()
-                }
+                enqueueCancelDictation(on: actionQueue, controller: controller)
             },
             onStatusTap: {
-                actionQueue.async {
-                    do {
-                        try controller.toggleDictation(activeTarget: "pill:status_badge")
-                    } catch {
-                        logStderr("Error: owo-speak panel action failed: \(error)")
-                    }
-                }
+                enqueueToggleDictation(on: actionQueue, controller: controller)
             }
         )
 
@@ -382,65 +460,39 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 break
             case .startDictation(let trigger):
                 hotkeyMonitor.beginStart()
-                actionQueue.async {
-                    do {
-                        _ = try controller.startDictation(activeTarget: trigger)
-                    } catch {
-                        logStderr("Error: owo-speak hotkey start failed: \(error)")
-                    }
-                    let isListening = controller.currentState.isListening
-                    DispatchQueue.main.async {
-                        MainActor.assumeIsolated {
-                            hotkeyMonitor.finishStart(isListening: isListening)
-                        }
-                    }
+                enqueueStartDictation(
+                    on: actionQueue,
+                    controller: controller,
+                    trigger: trigger
+                ) { isListening in
+                    hotkeyMonitor.finishStart(isListening: isListening)
                 }
             case .stopDictation:
-                actionQueue.async {
-                    do {
-                        _ = try controller.stopDictation()
-                    } catch {
-                        logStderr("Error: owo-speak hotkey stop failed: \(error)")
-                    }
-                }
+                enqueueStopDictation(on: actionQueue, controller: controller)
             case .cancelDictation:
-                actionQueue.async {
-                    controller.cancelDictation()
-                }
+                enqueueCancelDictation(on: actionQueue, controller: controller)
             }
         }
 
         if opts.useLiveAudio {
-            controller.onDictationDelivered = { record in
-                deliverTranscriptToClipboardAndApp(record.text)
-            }
+            controller.onDictationDelivered = makeDictationDeliveryHandler()
         }
 
         // Read the locked current state/skin on MainActor so out-of-order background callbacks converge to latest.
-        controller.onStateChange = { [weak controller, weak panelHost] _ in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let controller, let panelHost else { return }
-                    let latest = controller.currentState
-                    panelHost.apply(state: latest)
-                    hotkeyMonitor.syncState(latest)
-                    if opts.useLiveAudio {
-                        doneAutoReset.handleStateChange(latest) { [weak controller] in
-                            guard let controller else { return }
-                            actionQueue.async {
-                                controller.resetDoneToIdleIfNeeded()
-                            }
-                        }
-                    }
+        controller.onStateChange = SpeakDetachedDispatch.bridgeToMainActor { [weak controller, weak panelHost] in
+            guard let controller, let panelHost else { return }
+            let latest = controller.currentState
+            panelHost.apply(state: latest)
+            hotkeyMonitor.syncState(latest)
+            if opts.useLiveAudio {
+                doneAutoReset.handleStateChange(latest) { [weak controller] in
+                    guard let controller else { return }
+                    enqueueResetDoneToIdle(on: actionQueue, controller: controller)
                 }
             }
         }
-        dispatcher.onSkinChange = { [weak panelHost] _ in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    panelHost?.apply(skin: stack.skinRegistry.currentSkin)
-                }
-            }
+        dispatcher.onSkinChange = SpeakDetachedDispatch.bridgeToMainActor { [weak panelHost] in
+            panelHost?.apply(skin: stack.skinRegistry.currentSkin)
         }
 
         if opts.useLiveAudio {
@@ -456,18 +508,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         var didStop = false
         let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        let tickTimer = DispatchSource.makeTimerSource(queue: actionQueue)
-        tickTimer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
-        tickTimer.setEventHandler {
-            if controller.currentState.isListening {
-                do {
-                    try controller.tick()
-                } catch {
-                    logStderr("Error: owo-speak window tick failed: \(error)")
-                }
-            }
-        }
-        tickTimer.resume()
+        let tickTimer = makeWindowTickTimer(queue: actionQueue, controller: controller)
 
         let stopApp: @MainActor () -> Void = {
             guard !didStop else { return }
@@ -513,13 +554,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         sigtermSource.resume()
 
         panelHost.show()
-        serveGroup.enter()
-        let serveThread = Thread {
-            defer { serveGroup.leave() }
-            runOwodReconnectLoop(stack: stack, modeLabel: "window", shutdownGate: shutdownGate)
-        }
-        serveThread.name = "dev.owo-workshop.owo-speak.serve"
-        serveThread.start()
+        startWindowServeThread(stack: stack, shutdownGate: shutdownGate, serveGroup: serveGroup)
 
         if !didStop {
             app.run()

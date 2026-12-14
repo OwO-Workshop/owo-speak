@@ -614,3 +614,52 @@ public final class DoneAutoResetScheduler {
         }
     }
 }
+
+/// Non-isolated dispatch, timer, thread, and callback-bridge helpers so `@MainActor` UI setup
+/// never forms `@MainActor`-isolated closures that execute on background queues under Swift 6.
+public enum SpeakDetachedDispatch {
+    public static func async(
+        on queue: DispatchQueue,
+        _ work: @escaping @Sendable () -> Void
+    ) {
+        queue.async(execute: work)
+    }
+
+    public static func makeRepeatingTimer(
+        on queue: DispatchQueue,
+        intervalMs: Int,
+        handler: @escaping @Sendable () -> Void
+    ) -> DispatchSourceTimer {
+        let clampedMs = max(1, intervalMs)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(clampedMs), repeating: .milliseconds(clampedMs))
+        timer.setEventHandler(handler: handler)
+        timer.resume()
+        return timer
+    }
+
+    @discardableResult
+    public static func startThread(
+        name: String,
+        _ work: @escaping @Sendable () -> Void
+    ) -> Thread {
+        let thread = Thread {
+            work()
+        }
+        thread.name = name
+        thread.start()
+        return thread
+    }
+
+    public static func bridgeToMainActor<T>(
+        _ onMain: @escaping @MainActor @Sendable () -> Void
+    ) -> @Sendable (T) -> Void {
+        { _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    onMain()
+                }
+            }
+        }
+    }
+}
