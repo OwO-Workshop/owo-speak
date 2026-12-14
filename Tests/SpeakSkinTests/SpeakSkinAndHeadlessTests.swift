@@ -1274,6 +1274,98 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertTrue(machine.isSecurityHalted)
     }
 
+    func testDetachedDispatchFromMainActorAvoidsSwift6MainActorTrap() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-detached-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let hardMute = HardMuteCoordinator(broker: NoopOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(
+            rootDirectory: tmpDir.appendingPathComponent("vault", isDirectory: true),
+            encrypt: false,
+            keyStore: InMemoryKeyStore()
+        )
+        let audio = FixtureAudioCaptureSource()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: hardMute,
+            audioSource: audio,
+            asrEngine: FixtureASREngine(),
+            clock: clock
+        )
+        let skinRegistry = SpeakSkinRegistry(initialSkin: "native-minimal")
+        let injector = SpeakInputInjector(controller: controller, skinRegistry: skinRegistry, fixtureAudio: audio, manualClock: clock)
+        let dispatcher = SpeakServiceDispatcher(controller: controller, skinRegistry: skinRegistry, injector: injector)
+
+        let actionQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.test-detached-actions")
+        let tickExpectation = expectation(description: "non-main repeating timer fires without SIGTRAP")
+        let actionExpectation = expectation(description: "non-main async action runs off main thread")
+        let threadExpectation = expectation(description: "detached thread runs off main thread")
+        let stateBridgeExpectation = expectation(description: "background state callback bridges to MainActor")
+        let skinBridgeExpectation = expectation(description: "background skin callback bridges to MainActor")
+
+        let offMainFlags = LockedBoolFlags()
+        let mainActorFlags = LockedBoolFlags()
+        let actionError = LockedStringBox()
+        var timer: DispatchSourceTimer?
+        defer { timer?.cancel() }
+
+        MainActor.assumeIsolated {
+            timer = SpeakDetachedDispatch.makeRepeatingTimer(on: actionQueue, intervalMs: 10) {
+                offMainFlags.record(key: "timer", value: !Thread.isMainThread)
+                if offMainFlags.markOnce(key: "timerFulfilled") {
+                    tickExpectation.fulfill()
+                }
+            }
+
+            controller.onStateChange = SpeakDetachedDispatch.bridgeToMainActor {
+                mainActorFlags.record(key: "state", value: Thread.isMainThread)
+                if mainActorFlags.markOnce(key: "stateFulfilled") {
+                    stateBridgeExpectation.fulfill()
+                }
+            }
+
+            dispatcher.onSkinChange = SpeakDetachedDispatch.bridgeToMainActor {
+                mainActorFlags.record(key: "skin", value: Thread.isMainThread)
+                skinBridgeExpectation.fulfill()
+            }
+
+            SpeakDetachedDispatch.async(on: actionQueue) {
+                offMainFlags.record(key: "async", value: !Thread.isMainThread)
+                do {
+                    _ = try controller.startDictation(activeTarget: "test:detached")
+                    controller.cancelDictation()
+                    _ = try dispatcher.dispatchRequest(method: "speak.skin_set", params: ["skin": .string("native-minimal")])
+                } catch {
+                    actionError.set(String(describing: error))
+                }
+                actionExpectation.fulfill()
+            }
+
+            SpeakDetachedDispatch.startThread(name: "dev.owo-workshop.owo-speak.test-detached-thread") {
+                offMainFlags.record(key: "thread", value: !Thread.isMainThread)
+                threadExpectation.fulfill()
+            }
+        }
+
+        wait(
+            for: [tickExpectation, actionExpectation, threadExpectation, stateBridgeExpectation, skinBridgeExpectation],
+            timeout: 5.0
+        )
+        timer?.cancel()
+        actionQueue.sync {}
+        controller.onStateChange = nil
+        dispatcher.onSkinChange = nil
+
+        XCTAssertNil(actionError.get())
+        XCTAssertEqual(offMainFlags.value(for: "timer"), true)
+        XCTAssertEqual(offMainFlags.value(for: "async"), true)
+        XCTAssertEqual(offMainFlags.value(for: "thread"), true)
+        XCTAssertEqual(mainActorFlags.value(for: "state"), true)
+        XCTAssertEqual(mainActorFlags.value(for: "skin"), true)
+    }
+
     private static func helloResultPayload(sessionId: String) -> [String: JSONValue] {
         [
             "protocol": .string("owo-ctl"),
@@ -1365,6 +1457,26 @@ private final class LockedStringBox: @unchecked Sendable {
 
     func set(_ s: String) { lock.withLock { value = s } }
     func get() -> String? { lock.withLock { value } }
+}
+
+private final class LockedBoolFlags: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Bool] = [:]
+    private var onceKeys: Set<String> = []
+
+    func record(key: String, value: Bool) {
+        lock.withLock {
+            values[key] = (values[key] ?? true) && value
+        }
+    }
+
+    func markOnce(key: String) -> Bool {
+        lock.withLock { onceKeys.insert(key).inserted }
+    }
+
+    func value(for key: String) -> Bool? {
+        lock.withLock { values[key] }
+    }
 }
 
 private final class NoopOverlayBroker: HardwareOverlayBroker, @unchecked Sendable {
