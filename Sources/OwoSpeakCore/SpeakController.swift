@@ -976,13 +976,14 @@ public final class SpeakController: @unchecked Sendable {
         inserted: Bool
     ) throws -> SpeakRecord {
         let samples = audioSource.stopCapture()
+        let captureStoppedMonoMs = clock.nowMs()
         let sourceSampleRate = audioSource.lastCapturedSampleRateHz
         publishRmsSilence()
         maybeDrawActiveOverlay(state: .transcribing(progressHint: 0.5), force: true)
         hardMute.exitListening(reason: exitReason)
 
         let (startMs, target, lang, sampleRate) = stateLock.withLock { () -> (UInt64, String?, String, Int) in
-            let s = listeningStartedAtMs ?? clock.nowMs()
+            let s = listeningStartedAtMs ?? captureStoppedMonoMs
             let t = explicitTarget ?? listeningTarget
             let l = listeningLanguage
             let resolvedRate = didReceiveFrameSampleRate
@@ -992,6 +993,11 @@ public final class SpeakController: @unchecked Sendable {
             if kind == .meeting { activeMeeting = nil }
             return (s, t, l, resolvedRate)
         }
+
+        // Capture accurate recording duration immediately upon stopCapture(), excluding ASR latency.
+        let duration = captureStoppedMonoMs >= startMs ? (captureStoppedMonoMs - startMs) : 0
+        let createdAtMs = wallClockMs()
+        let recordID = explicitID ?? "\(recordIDPrefix)-\(createdAtMs)-\(UUID().uuidString.prefix(8).lowercased())"
 
         transition(to: .transcribing(progressHint: 0.5))
 
@@ -1006,6 +1012,7 @@ public final class SpeakController: @unchecked Sendable {
                 rawTranscriptText = res.text
                 resolvedLang = res.language
             } catch {
+                writeRecoveryWavBestEffort(recordID: recordID, samples: samples, sampleRateHz: sampleRate, reason: "asr_failed")
                 transition(to: .error(code: .asrFailed, plainMessage: "ASR transcription failed: \(error)"))
                 throw error
             }
@@ -1017,6 +1024,7 @@ public final class SpeakController: @unchecked Sendable {
                 let snippets = try vault.listSnippets()
                 transcriptText = expandSnippets(in: rawTranscriptText, snippets: snippets)
             } catch {
+                writeRecoveryWavBestEffort(recordID: recordID, samples: samples, sampleRateHz: sampleRate, reason: "snippet_lookup_failed")
                 transition(to: .error(code: .vaultFailed, plainMessage: "Snippet lookup failed: \(error)"))
                 throw error
             }
@@ -1024,10 +1032,6 @@ public final class SpeakController: @unchecked Sendable {
             transcriptText = rawTranscriptText
         }
 
-        let monoNowMs = clock.nowMs()
-        let duration = monoNowMs >= startMs ? (monoNowMs - startMs) : 0
-        let createdAtMs = wallClockMs()
-        let recordID = explicitID ?? "\(recordIDPrefix)-\(createdAtMs)-\(UUID().uuidString.prefix(8).lowercased())"
         let record = SpeakRecord(
             id: recordID,
             kind: kind,
@@ -1040,8 +1044,19 @@ public final class SpeakController: @unchecked Sendable {
         do {
             try vault.writeRecord(record)
         } catch {
+            writeRecoveryWavBestEffort(recordID: recordID, samples: samples, sampleRateHz: sampleRate, reason: "vault_write_failed")
             transition(to: .error(code: .vaultFailed, plainMessage: "Vault write failed: \(error)"))
             throw error
+        }
+
+        if overrideText == nil,
+           Self.shouldWriteRecoveryWavForTranscript(
+               transcript: rawTranscriptText,
+               durationMs: duration,
+               samples: samples,
+               sampleRateHz: sampleRate
+           ) {
+            writeRecoveryWavBestEffort(recordID: recordID, samples: samples, sampleRateHz: sampleRate, reason: "suspicious_short_or_empty_transcript")
         }
 
         var wasInserted = inserted && !transcriptText.isEmpty
@@ -1050,6 +1065,79 @@ public final class SpeakController: @unchecked Sendable {
         }
         transition(to: .done(charCount: transcriptText.count, inserted: wasInserted))
         return record
+    }
+
+    private func writeRecoveryWavBestEffort(
+        recordID: String,
+        samples: [Float],
+        sampleRateHz: Int,
+        reason: String
+    ) {
+        guard !samples.isEmpty else { return }
+        do {
+            let url = try vault.writeRecoveryWav(
+                recordID: recordID,
+                samples: samples,
+                sampleRateHz: Double(sampleRateHz)
+            )
+            let msg = "[owo-speak] Saved recovery WAV (\(reason)) to \(url.path)\n"
+            FileHandle.standardError.write(Data(msg.utf8))
+        } catch {
+            let msg = "[owo-speak] WARNING: Failed to write recovery WAV (\(reason)): \(error)\n"
+            FileHandle.standardError.write(Data(msg.utf8))
+        }
+    }
+
+    static func speechFrameRatio(
+        samples: [Float],
+        sampleRateHz: Int,
+        frameDurationSec: Double = 0.1,
+        rmsThreshold: Float = 0.015
+    ) -> Double {
+        guard !samples.isEmpty, sampleRateHz > 0 else { return 0.0 }
+        let frameSize = max(1, Int((Double(sampleRateHz) * frameDurationSec).rounded()))
+        var totalFrames = 0
+        var speechFrames = 0
+        var idx = 0
+        while idx < samples.count {
+            let end = min(samples.count, idx + frameSize)
+            var sumSq: Float = 0.0
+            for i in idx..<end {
+                let raw = samples[i]
+                let s = raw.isFinite ? raw : 0.0
+                sumSq += s * s
+            }
+            let rms = sqrt(sumSq / Float(end - idx))
+            if rms >= rmsThreshold {
+                speechFrames += 1
+            }
+            totalFrames += 1
+            idx = end
+        }
+        guard totalFrames > 0 else { return 0.0 }
+        return Double(speechFrames) / Double(totalFrames)
+    }
+
+    static func shouldWriteRecoveryWavForTranscript(
+        transcript: String,
+        durationMs: UInt64,
+        samples: [Float],
+        sampleRateHz: Int
+    ) -> Bool {
+        guard durationMs >= 15_000, !samples.isEmpty else { return false }
+        let vad = VoiceActivityDetector.analyze(samples: samples)
+        guard vad.speechDetected else { return false }
+
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return true
+        }
+        let wordCount = trimmed.split(whereSeparator: { $0.isWhitespace }).count
+        let minExpectedWords = Int(Double(durationMs) / 1000.0 / 3.0)
+        if wordCount < minExpectedWords {
+            return speechFrameRatio(samples: samples, sampleRateHz: sampleRateHz) > 0.30
+        }
+        return false
     }
 
     private func onAudioFrame(_ frame: AudioFrame) {

@@ -497,6 +497,40 @@ public final class SpeakVault: @unchecked Sendable {
         }
     }
 
+    /// Writes a `0600` PCM16 RIFF WAV recovery clip into `recovery/` (`0700`) and prunes oldest files beyond `maxRetained`.
+    @discardableResult
+    public func writeRecoveryWav(
+        recordID: String,
+        samples: [Float],
+        sampleRateHz: Double,
+        maxRetained: Int = 5
+    ) throws -> URL {
+        try validateFilenameID(recordID)
+        guard sampleRateHz.isFinite else {
+            throw OwoeVaultError.ioError(context: "invalid recovery WAV sample rate", code: EINVAL)
+        }
+        let rateInt = Int(sampleRateHz.rounded())
+        guard (8_000...384_000).contains(rateInt) else {
+            throw OwoeVaultError.ioError(context: "recovery WAV sample rate \(rateInt) out of range", code: EINVAL)
+        }
+        let maxRiffPCM16Samples = Int((UInt32.max - 36) / 2)
+        guard samples.count <= maxRiffPCM16Samples else {
+            throw OwoeVaultError.ioError(context: "recovery WAV exceeds RIFF 4GiB size limit", code: EFBIG)
+        }
+
+        let wavData = WavFixtureLoader.encodePCM16(samples: samples, sampleRateHz: rateInt)
+        let retainLimit = max(1, maxRetained)
+
+        return try lock.withLock {
+            let dir = try recoveryDirectory()
+            let fileName = "\(recordID).wav"
+            let targetURL = dir.appendingPathComponent(fileName, isDirectory: false)
+            try Self.atomicWrite0600(data: wavData, to: targetURL, ensureSecureParent: true)
+            try pruneRecoveryWavsLocked(in: dir, keepFileName: fileName, maxRetained: retainLimit)
+            return targetURL
+        }
+    }
+
     private func writeVaultItemLocked<T: Encodable>(
         _ value: T,
         id: String,
@@ -630,6 +664,48 @@ public final class SpeakVault: @unchecked Sendable {
         let dir = rootDirectory.appendingPathComponent("snippets", isDirectory: true)
         try SpeakPathPolicy.ensureSecureDirectory(dir.path)
         return dir
+    }
+
+    private func recoveryDirectory() throws -> URL {
+        let dir = rootDirectory.appendingPathComponent("recovery", isDirectory: true)
+        try SpeakPathPolicy.ensureSecureDirectory(dir.path)
+        return dir
+    }
+
+    private func pruneRecoveryWavsLocked(in dir: URL, keepFileName: String, maxRetained: Int) throws {
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        struct WavEntry {
+            let name: String
+            let url: URL
+            let sec: Int
+            let nsec: Int
+        }
+        var entries: [WavEntry] = []
+        for name in names where name.hasSuffix(".wav") {
+            let url = dir.appendingPathComponent(name, isDirectory: false)
+            var st = Darwin.stat()
+            guard Darwin.lstat(url.path, &st) == 0 else { continue }
+            guard (st.st_mode & S_IFMT) == S_IFREG else { continue }
+            entries.append(WavEntry(
+                name: name,
+                url: url,
+                sec: Int(st.st_mtimespec.tv_sec),
+                nsec: Int(st.st_mtimespec.tv_nsec)
+            ))
+        }
+        guard entries.count > maxRetained else { return }
+
+        let sortedOldestFirst = entries.sorted { lhs, rhs in
+            if lhs.name == keepFileName { return false }
+            if rhs.name == keepFileName { return true }
+            if lhs.sec != rhs.sec { return lhs.sec < rhs.sec }
+            if lhs.nsec != rhs.nsec { return lhs.nsec < rhs.nsec }
+            return lhs.name < rhs.name
+        }
+        let excessCount = sortedOldestFirst.count - maxRetained
+        for entry in sortedOldestFirst.prefix(excessCount) where entry.name != keepFileName {
+            _ = Darwin.unlink(entry.url.path)
+        }
     }
 
     private func validateFilenameID(_ id: String) throws {
