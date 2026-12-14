@@ -34,7 +34,6 @@
       }
     ]
   },
-  "icon_rel": "share/owo-speak/owo-speak.svg",
   "settings_meta": {
     "category": "Speak",
     "order": 20,
@@ -92,6 +91,12 @@
         "default": "en-US",
         "x-owo-scope": "product",
         "x-owo-widget": "text"
+      },
+      "speak.camera_overlay": {
+        "type": "boolean",
+        "default": false,
+        "x-owo-scope": "product",
+        "x-owo-widget": "toggle"
       }
     }
   }

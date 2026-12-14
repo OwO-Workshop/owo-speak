@@ -1265,6 +1265,202 @@ public enum SpeakFinishingMotif: String, Sendable, Equatable, CaseIterable {
     case crispCheck = "crisp-check"
 }
 
+/// Edge/corner-only frame motif style for Fun biome virtual camera overlays (never obscures the caller's face).
+public enum CameraOverlayFrameStyle: String, Sendable, Equatable, CaseIterable {
+    case sandstoneBrackets = "sandstone-brackets"
+    case spaceHudReticle = "space-hud-reticle"
+    case hollyFrost = "holly-frost"
+    case brassStudio = "brass-studio"
+    case portholeKelp = "porthole-kelp"
+    case toriiSakura = "torii-sakura"
+    case neonCrtDoubleBevel = "neon-crt-double-bevel"
+    case mossyVine = "mossy-vine"
+    case starRivet = "star-rivet"
+    case cornerCobwebs = "corner-cobwebs"
+}
+
+/// Distinct corner ornament detail paired with each Fun biome's `CameraOverlayFrameStyle`.
+public enum CameraOverlayCornerAccent: String, Sendable, Equatable, CaseIterable {
+    case templeCarving = "temple-carving"
+    case orbitalCrosshair = "orbital-crosshair"
+    case hollyBerry = "holly-berry"
+    case warmBrassStud = "warm-brass-stud"
+    case portholeBolt = "porthole-bolt"
+    case sakuraPetal = "sakura-petal"
+    case neonScanline = "neon-scanline"
+    case fireflyLeaf = "firefly-leaf"
+    case patriotStar = "patriot-star"
+    case spiderWeb = "spider-web"
+}
+
+/// Explicit per-biome camera overlay specification for every one of the 10 built-in Fun biomes.
+public struct CameraOverlayBiomeSpec: Sendable, Equatable {
+    public let biome: SpeakBiomeID
+    public let frameStyle: CameraOverlayFrameStyle
+    public let cornerAccent: CameraOverlayCornerAccent
+    public let borderColor: RGBA8Color
+    public let badgeTag: String
+    public let idleCornerAlpha: Double
+    public let activeBadgeColor: RGBA8Color
+
+    public init(
+        biome: SpeakBiomeID,
+        frameStyle: CameraOverlayFrameStyle,
+        cornerAccent: CameraOverlayCornerAccent,
+        borderColor: RGBA8Color,
+        badgeTag: String,
+        idleCornerAlpha: Double,
+        activeBadgeColor: RGBA8Color
+    ) {
+        self.biome = biome
+        self.frameStyle = frameStyle
+        self.cornerAccent = cornerAccent
+        self.borderColor = borderColor
+        self.badgeTag = badgeTag
+        self.idleCornerAlpha = min(max(idleCornerAlpha, 0.0), 1.0)
+        self.activeBadgeColor = activeBadgeColor
+    }
+
+    public static func fun(_ biome: SpeakBiomeID) -> CameraOverlayBiomeSpec {
+        let tokens = SpeakThemeTokens.fun(biome)
+        switch biome {
+        case .ancientTemple:
+            return CameraOverlayBiomeSpec(
+                biome: biome,
+                frameStyle: .sandstoneBrackets,
+                cornerAccent: .templeCarving,
+                borderColor: tokens.borderHi,
+                badgeTag: biome.shortTag,
+                idleCornerAlpha: 0.65,
+                activeBadgeColor: tokens.accent
+            )
+        case .space:
+            return CameraOverlayBiomeSpec(
+                biome: biome,
+                frameStyle: .spaceHudReticle,
+                cornerAccent: .orbitalCrosshair,
+                borderColor: tokens.borderHi,
+                badgeTag: biome.shortTag,
+                idleCornerAlpha: 0.62,
+                activeBadgeColor: tokens.accent
+            )
+        case .christmas:
+            return CameraOverlayBiomeSpec(
+                biome: biome,
+                frameStyle: .hollyFrost,
+                cornerAccent: .hollyBerry,
+                borderColor: tokens.borderHi,
+                badgeTag: biome.shortTag,
+                idleCornerAlpha: 0.68,
+                activeBadgeColor: tokens.accent
+            )
+        case .cozyStudio:
+            return CameraOverlayBiomeSpec(
+                biome: biome,
+                frameStyle: .brassStudio,
+                cornerAccent: .warmBrassStud,
+                borderColor: tokens.borderHi,
+                badgeTag: biome.shortTag,
+                idleCornerAlpha: 0.64,
+                activeBadgeColor: tokens.accent
+            )
+        case .deepOcean:
+            return CameraOverlayBiomeSpec(
+                biome: biome,
+                frameStyle: .portholeKelp,
+                cornerAccent: .portholeBolt,
+                borderColor: tokens.borderHi,
+                badgeTag: biome.shortTag,
+                idleCornerAlpha: 0.64,
+                activeBadgeColor: tokens.accent
+            )
+        case .sakuraShrine:
+            return CameraOverlayBiomeSpec(
+                biome: biome,
+                frameStyle: .toriiSakura,
+                cornerAccent: .sakuraPetal,
+                borderColor: tokens.borderHi,
+                badgeTag: biome.shortTag,
+                idleCornerAlpha: 0.66,
+                activeBadgeColor: tokens.accent
+            )
+        case .cyberArcade:
+            return CameraOverlayBiomeSpec(
+                biome: biome,
+                frameStyle: .neonCrtDoubleBevel,
+                cornerAccent: .neonScanline,
+                borderColor: tokens.borderHi,
+                badgeTag: biome.shortTag,
+                idleCornerAlpha: 0.70,
+                activeBadgeColor: tokens.accent
+            )
+        case .enchantedForest:
+            return CameraOverlayBiomeSpec(
+                biome: biome,
+                frameStyle: .mossyVine,
+                cornerAccent: .fireflyLeaf,
+                borderColor: tokens.borderHi,
+                badgeTag: biome.shortTag,
+                idleCornerAlpha: 0.65,
+                activeBadgeColor: tokens.accent
+            )
+        case .fourthOfJuly:
+            return CameraOverlayBiomeSpec(
+                biome: biome,
+                frameStyle: .starRivet,
+                cornerAccent: .patriotStar,
+                borderColor: tokens.borderHi,
+                badgeTag: biome.shortTag,
+                idleCornerAlpha: 0.66,
+                activeBadgeColor: tokens.accent
+            )
+        case .halloween:
+            return CameraOverlayBiomeSpec(
+                biome: biome,
+                frameStyle: .cornerCobwebs,
+                cornerAccent: .spiderWeb,
+                borderColor: tokens.borderHi,
+                badgeTag: biome.shortTag,
+                idleCornerAlpha: 0.68,
+                activeBadgeColor: tokens.accent
+            )
+        }
+    }
+
+    /// Exhaustive map of all 10 built-in Fun biomes to their camera overlay specifications.
+    public static let allFunSpecs: [SpeakBiomeID: CameraOverlayBiomeSpec] = Dictionary(
+        uniqueKeysWithValues: SpeakBiomeID.allCases.map { ($0, fun($0)) }
+    )
+}
+
+/// Enterprise / Boring camera overlay token specification (zero OwO/Buddy/biome chrome, transparent when idle).
+public struct CameraOverlayEnterpriseSpec: Sendable, Equatable {
+    public let palette: SpeakBoringPaletteID
+    public let pillFill: RGBA8Color
+    public let pillBorder: RGBA8Color
+    public let textColor: RGBA8Color
+    public let recordingDotColor: RGBA8Color
+    public let dictatingDotColor: RGBA8Color
+    public let idleTransparent: Bool
+
+    public static func boring(_ palette: SpeakBoringPaletteID) -> CameraOverlayEnterpriseSpec {
+        let tokens = SpeakThemeTokens.boring(palette)
+        return CameraOverlayEnterpriseSpec(
+            palette: palette,
+            pillFill: tokens.panel.withAlpha(tokens.isLight ? 236 : 224),
+            pillBorder: tokens.borderHi.withAlpha(tokens.isLight ? 210 : 195),
+            textColor: tokens.text,
+            recordingDotColor: tokens.err,
+            dictatingDotColor: tokens.accent,
+            idleTransparent: true
+        )
+    }
+
+    public static let allBoringSpecs: [SpeakBoringPaletteID: CameraOverlayEnterpriseSpec] = Dictionary(
+        uniqueKeysWithValues: SpeakBoringPaletteID.allCases.map { ($0, boring($0)) }
+    )
+}
+
 /// Data-driven visual & animation specification for every Fun biome and Boring palette.
 public struct SpeakBiomeVisualSpec: Sendable, Equatable {
     public let slug: String
@@ -1273,8 +1469,10 @@ public struct SpeakBiomeVisualSpec: Sendable, Equatable {
     public let gettingReady: SpeakGettingReadyMotif
     public let speaking: SpeakSpeakingMotif
     public let finishing: SpeakFinishingMotif
+    public let cameraOverlay: CameraOverlayBiomeSpec?
 
     public static func fun(_ biome: SpeakBiomeID) -> SpeakBiomeVisualSpec {
+        let cam = CameraOverlayBiomeSpec.fun(biome)
         switch biome {
         case .ancientTemple:
             return SpeakBiomeVisualSpec(
@@ -1283,7 +1481,8 @@ public struct SpeakBiomeVisualSpec: Sendable, Equatable {
                 full: SpeakFullSpec(cornerStyle: "stone-bracket", showSubLabel: true),
                 gettingReady: .emberIgnition,
                 speaking: .templeTorches,
-                finishing: .templeSeal
+                finishing: .templeSeal,
+                cameraOverlay: cam
             )
         case .space:
             return SpeakBiomeVisualSpec(
@@ -1292,7 +1491,8 @@ public struct SpeakBiomeVisualSpec: Sendable, Equatable {
                 full: SpeakFullSpec(cornerStyle: "orbital-bevel", showSubLabel: true),
                 gettingReady: .orbitalLock,
                 speaking: .starTelemetry,
-                finishing: .warpFlash
+                finishing: .warpFlash,
+                cameraOverlay: cam
             )
         case .christmas:
             return SpeakBiomeVisualSpec(
@@ -1301,7 +1501,8 @@ public struct SpeakBiomeVisualSpec: Sendable, Equatable {
                 full: SpeakFullSpec(cornerStyle: "holly-studs", showSubLabel: true),
                 gettingReady: .hollyChime,
                 speaking: .sleighBells,
-                finishing: .giftSparkle
+                finishing: .giftSparkle,
+                cameraOverlay: cam
             )
         case .cozyStudio:
             return SpeakBiomeVisualSpec(
@@ -1310,7 +1511,8 @@ public struct SpeakBiomeVisualSpec: Sendable, Equatable {
                 full: SpeakFullSpec(cornerStyle: "brass-rivet", showSubLabel: true),
                 gettingReady: .filamentGlow,
                 speaking: .warmVuMeter,
-                finishing: .vinylChime
+                finishing: .vinylChime,
+                cameraOverlay: cam
             )
         case .deepOcean:
             return SpeakBiomeVisualSpec(
@@ -1319,7 +1521,8 @@ public struct SpeakBiomeVisualSpec: Sendable, Equatable {
                 full: SpeakFullSpec(cornerStyle: "porthole-stud", showSubLabel: true),
                 gettingReady: .sonarRipple,
                 speaking: .depthBars,
-                finishing: .bubbleCascade
+                finishing: .bubbleCascade,
+                cameraOverlay: cam
             )
         case .sakuraShrine:
             return SpeakBiomeVisualSpec(
@@ -1328,7 +1531,8 @@ public struct SpeakBiomeVisualSpec: Sendable, Equatable {
                 full: SpeakFullSpec(cornerStyle: "torii-bracket", showSubLabel: true),
                 gettingReady: .petalBurst,
                 speaking: .blossomWaves,
-                finishing: .petalDrift
+                finishing: .petalDrift,
+                cameraOverlay: cam
             )
         case .cyberArcade:
             return SpeakBiomeVisualSpec(
@@ -1337,7 +1541,8 @@ public struct SpeakBiomeVisualSpec: Sendable, Equatable {
                 full: SpeakFullSpec(cornerStyle: "crt-notch", showSubLabel: true),
                 gettingReady: .scanlineSurge,
                 speaking: .neonEqualizer,
-                finishing: .comboClear
+                finishing: .comboClear,
+                cameraOverlay: cam
             )
         case .enchantedForest:
             return SpeakBiomeVisualSpec(
@@ -1346,7 +1551,8 @@ public struct SpeakBiomeVisualSpec: Sendable, Equatable {
                 full: SpeakFullSpec(cornerStyle: "moss-corner", showSubLabel: true),
                 gettingReady: .fireflyRise,
                 speaking: .canopyPulse,
-                finishing: .sporeBloom
+                finishing: .sporeBloom,
+                cameraOverlay: cam
             )
         case .fourthOfJuly:
             return SpeakBiomeVisualSpec(
@@ -1355,7 +1561,8 @@ public struct SpeakBiomeVisualSpec: Sendable, Equatable {
                 full: SpeakFullSpec(cornerStyle: "star-rivet", showSubLabel: true),
                 gettingReady: .fireworkBurst,
                 speaking: .sparkColumns,
-                finishing: .finaleStarburst
+                finishing: .finaleStarburst,
+                cameraOverlay: cam
             )
         case .halloween:
             return SpeakBiomeVisualSpec(
@@ -1364,7 +1571,8 @@ public struct SpeakBiomeVisualSpec: Sendable, Equatable {
                 full: SpeakFullSpec(cornerStyle: "iron-spike", showSubLabel: true),
                 gettingReady: .spiritFlare,
                 speaking: .lanternBars,
-                finishing: .spectralSweep
+                finishing: .spectralSweep,
+                cameraOverlay: cam
             )
         }
     }
@@ -1376,7 +1584,8 @@ public struct SpeakBiomeVisualSpec: Sendable, Equatable {
             full: SpeakFullSpec(cornerStyle: "capsule-hairline", showSubLabel: false),
             gettingReady: .cleanHalo,
             speaking: .studioSmooth,
-            finishing: .crispCheck
+            finishing: .crispCheck,
+            cameraOverlay: nil
         )
     }
 

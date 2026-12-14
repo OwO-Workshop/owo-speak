@@ -188,6 +188,13 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         self._configWriter = configWriter
         self._isStandaloneProvider = isStandaloneProvider
         self._latestConfig = initialConfig
+        controller.setCameraOverlayEnabled(initialConfig.cameraOverlay)
+        controller.setCameraOverlayAppearance(
+            skin: skinRegistry.currentSkin.id.rawValue,
+            biome: skinRegistry.currentBiome.rawValue,
+            palette: skinRegistry.currentPalette.rawValue,
+            reduceMotion: skinRegistry.isReduceMotionEnabled
+        )
     }
 
     public var latestConfig: SpeakRuntimeConfig {
@@ -251,6 +258,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     /// Hot-applies a validated `SpeakRuntimeConfig` snapshot to vault, lease TTL, skin registry, and callbacks.
     public func applyRuntimeConfig(_ config: SpeakRuntimeConfig) {
         controller.vault.setEncryptionEnabled(config.encrypt)
+        controller.setCameraOverlayEnabled(config.cameraOverlay)
         if let leaseCfg = try? OverlayLeaseConfig(ttlMs: config.overlayTTLMs) {
             controller.hardMute.updateLeaseConfig(leaseCfg)
         }
@@ -258,6 +266,12 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             () -> (any SpeakSkin, (@Sendable (any SpeakSkin) -> Void)?, (@Sendable (SpeakRuntimeConfig) -> Void)?) in
             _latestConfig = config
             let selected = skinRegistry.applyConfig(config)
+            controller.setCameraOverlayAppearance(
+                skin: selected.id.rawValue,
+                biome: skinRegistry.currentBiome.rawValue,
+                palette: skinRegistry.currentPalette.rawValue,
+                reduceMotion: skinRegistry.isReduceMotionEnabled
+            )
             controller.setActiveSkinID(selected.id.rawValue)
             return (selected, _onSkinChange, _onConfigApplied)
         }
@@ -494,9 +508,37 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             callback?()
             return ["open": .bool(false)]
 
+        case "speak.camera_status", "camera.status":
+            return try currentCameraStatusPayload()
+
+        case "speak.camera_overlay_set", "camera.overlay_set":
+            guard let enabled = arguments["enabled"]?.boolValue else {
+                throw OwoCtlError.invalidParams("speak.camera_overlay_set requires boolean 'enabled'")
+            }
+            _ = try applyLocalUserSetting(key: "speak.camera_overlay", value: .bool(enabled))
+            return try currentCameraStatusPayload()
+
         default:
             return try controller.handleServiceCall(command: commandName, arguments: arguments, context: callContext)
         }
+    }
+
+    private func currentCameraStatusPayload() throws -> [String: JSONValue] {
+        let cfg = latestConfig
+        let enforced = skinRegistry.isNativeMinimalOnlyEnforced
+        let overlayState = CameraOverlayState.from(
+            speakState: controller.currentState,
+            activeMeeting: controller.currentMeeting,
+            enabled: cfg.cameraOverlay,
+            skin: skinRegistry.currentSkin.id.rawValue,
+            biome: skinRegistry.currentBiome.rawValue,
+            palette: skinRegistry.currentPalette.rawValue,
+            reduceMotion: skinRegistry.isReduceMotionEnabled,
+            nativeMinimalOnly: enforced
+        )
+        var payload = try JSONValue.fromEncodable(overlayState)
+        payload["native_minimal_only"] = .bool(enforced)
+        return payload
     }
 
     /// Runs the `owod.sock` serve loop cleanly across poll/idle intervals until EOF or `maxRequests`.
