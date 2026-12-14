@@ -545,11 +545,36 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             }
         )
 
+        let skinRegistry = stack.skinRegistry
+        let cameraBridge = HostCameraBridge(
+            skinGuard: skinRegistry.skinGuard,
+            onWarning: logStderr
+        )
+        let pushCameraOverlayState: @Sendable () -> Void = { [weak controller, weak dispatcher, weak cameraBridge] in
+            guard let controller, let dispatcher, let cameraBridge else { return }
+            let cfg = dispatcher.latestConfig
+            let state = CameraOverlayState.from(
+                speakState: controller.currentState,
+                activeMeeting: controller.currentMeeting,
+                enabled: cfg.cameraOverlay,
+                skin: skinRegistry.currentSkin.id.rawValue,
+                biome: skinRegistry.currentBiome.rawValue,
+                palette: skinRegistry.currentPalette.rawValue,
+                reduceMotion: skinRegistry.isReduceMotionEnabled,
+                nativeMinimalOnly: skinRegistry.isNativeMinimalOnlyEnforced
+            )
+            cameraBridge.updateOverlayState(state)
+        }
+        pushCameraOverlayState()
+
         let studioViewModel = SpeakStudioViewModel(
             vault: controller.vault,
             skin: stack.skinRegistry.currentSkin,
             config: dispatcher.latestConfig,
             isNativeMinimalOnlyEnforced: stack.skinRegistry.isNativeMinimalOnlyEnforced,
+            cameraExtensionStatusProvider: {
+                cameraBridge.currentExtensionStatus()
+            },
             onVaultMutated: {
                 SpeakDetachedDispatch.async(on: actionQueue) {
                     controller.republishCurrentState()
@@ -572,9 +597,15 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             },
             onUpdateSetting: { key, value in
                 try dispatcher.applyLocalUserSetting(key: key, value: value)
+            },
+            onCameraOverlayAction: {
+                cameraBridge.handleStudioAction()
             }
         )
         let studioController = SpeakStudioWindowController(viewModel: studioViewModel)
+        cameraBridge.onStatusChanged = { [weak studioController] in
+            studioController?.refreshCameraExtensionStatus()
+        }
 
         var quitHandler: (@MainActor () -> Void)?
         let statusItemController = SpeakStatusItemController(
@@ -641,6 +672,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             panelHost?.apply(state: latest, isMeetingActive: meeting != nil)
             statusItemController?.apply(state: latest, activeMeeting: meeting)
             studioController?.apply(state: latest, activeMeeting: meeting)
+            pushCameraOverlayState()
             hotkeyMonitor.syncState(latest)
             if opts.useLiveAudio {
                 doneAutoReset.handleStateChange(latest) { [weak controller] in
@@ -654,6 +686,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             panelHost?.apply(skin: latestSkin)
             statusItemController?.apply(skin: latestSkin)
             studioController?.apply(skin: latestSkin)
+            pushCameraOverlayState()
         }
         dispatcher.onConfigApplied = SpeakDetachedDispatch.bridgeToMainActor { [weak panelHost, weak studioController] in
             let latestConfig = dispatcher.latestConfig
@@ -667,6 +700,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 config: latestConfig,
                 isNativeMinimalOnlyEnforced: stack.skinRegistry.isNativeMinimalOnlyEnforced
             )
+            pushCameraOverlayState()
         }
         dispatcher.onPanelOpen = SpeakDetachedDispatch.bridgeToMainActorValue { [weak studioController] tab in
             studioController?.open(tab: tab)
@@ -702,6 +736,8 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             dispatcher.onConfigApplied = nil
             dispatcher.onPanelOpen = nil
             dispatcher.onPanelClose = nil
+            cameraBridge.onStatusChanged = nil
+            cameraBridge.stop()
             hotkeyMonitor.stop()
             sigintSource.cancel()
             sigtermSource.cancel()
