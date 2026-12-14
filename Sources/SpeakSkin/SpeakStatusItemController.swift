@@ -205,17 +205,13 @@ public final class SpeakStatusItemController: NSObject {
             let fg: NSColor = isTemplate ? .black : .labelColor
             ctx.setFillColor(fg.cgColor)
 
-            // Strictly Boring 16x16 monochrome 4-bar wave-line glyph in the top menu bar across all skins.
-            let bars: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
-                (2.0, 6.0, 2.0, 4.0),
-                (5.5, 3.0, 2.0, 10.0),
-                (9.0, 4.5, 2.0, 7.0),
-                (12.5, 6.5, 2.0, 3.0),
-            ]
-            for (x, y, w, h) in bars {
-                let rect = CGRect(x: x, y: y, width: w, height: h)
-                let path = CGPath(roundedRect: rect, cornerWidth: 1.0, cornerHeight: 1.0, transform: nil)
-                ctx.addPath(path)
+            // Five 2 pt strokes on whole pixels. Lower the active wave one point
+            // and shorten its shoulder so the recording badge stays separate.
+            let heights: [CGFloat] = isTemplate ? [4, 10, 14, 8, 4] : [4, 10, 12, 6, 4]
+            let midY: CGFloat = isTemplate ? 8 : 9
+            for (index, height) in heights.enumerated() {
+                let rect = CGRect(x: CGFloat(1 + index * 3), y: midY - height / 2, width: 2, height: height)
+                ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 1, cornerHeight: 1, transform: nil))
                 ctx.fillPath()
             }
 
