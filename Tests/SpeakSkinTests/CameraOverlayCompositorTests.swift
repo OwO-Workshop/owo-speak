@@ -387,17 +387,23 @@ final class CameraOverlayCompositorTests: XCTestCase {
         XCTAssertEqual(guardCheck.evaluate(bundleURL: devApp), .devBuildNoExtension)
         XCTAssertFalse(CameraExtensionActivationGuard.canActivate(.devBuildNoExtension))
 
+        try FileManager.default.createDirectory(
+            at: devApp.appendingPathComponent("Contents/Library/SystemExtensions/unrelated.systemextension"),
+            withIntermediateDirectories: true
+        )
+        XCTAssertEqual(guardCheck.evaluate(bundleURL: devApp), .devBuildNoExtension)
+
         // 2. App outside Applications WITH embedded .systemextension -> .unsupportedLocation
         let downloadsApp = fakeDownloads.appendingPathComponent("OwO Speak.app", isDirectory: true)
         try FileManager.default.createDirectory(
-            at: downloadsApp.appendingPathComponent("Contents/Library/SystemExtensions/dev.owo-workshop.camera.systemextension"),
+            at: downloadsApp.appendingPathComponent("Contents/Library/SystemExtensions/\(CameraBridgeConstants.extensionBundleIdentifier).systemextension"),
             withIntermediateDirectories: true
         )
         XCTAssertEqual(guardCheck.evaluate(bundleURL: downloadsApp), .unsupportedLocation)
         XCTAssertFalse(CameraExtensionActivationGuard.canActivate(.unsupportedLocation))
 
         // 3. App inside Applications WITH embedded .systemextension -> .notInstalled / .needsApproval / .active
-        let installedExt = devApp.appendingPathComponent("Contents/Library/SystemExtensions/dev.owo-workshop.camera.systemextension")
+        let installedExt = devApp.appendingPathComponent("Contents/Library/SystemExtensions/\(CameraBridgeConstants.extensionBundleIdentifier).systemextension")
         try FileManager.default.createDirectory(at: installedExt, withIntermediateDirectories: true)
         XCTAssertEqual(guardCheck.evaluate(bundleURL: devApp, isExtensionActive: false, needsUserApproval: false), .notInstalled)
         XCTAssertTrue(CameraExtensionActivationGuard.canActivate(.notInstalled))
@@ -409,10 +415,45 @@ final class CameraOverlayCompositorTests: XCTestCase {
         XCTAssertFalse(CameraExtensionActivationGuard.canActivate(.active))
     }
 
+    private final class SetupEffects: @unchecked Sendable {
+        private let lock = NSLock()
+        private var granted = false
+        private var calls: [SpeakSetupTarget] = []
+        private var finish: (@Sendable () -> Void)?
+        var requests: [SpeakSetupTarget] { lock.withLock { calls } }
+        var permissions: SpeakPermissionsSnapshot {
+            lock.withLock { .init(microphone: .denied, speech: .restricted, accessibility: .denied,
+                                   camera: granted ? .granted : .notDetermined) }
+        }
+        func perform(_ target: SpeakSetupTarget, _ completion: @escaping @Sendable () -> Void) {
+            lock.withLock { calls.append(target); finish = completion }
+        }
+        func grantCamera() {
+            let callback = lock.withLock { granted = true; return finish }
+            callback?()
+        }
+    }
+
+    func testSetupReadinessRequiresDiscoveryAndPermission() {
+        let permissions = SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true, cameraGranted: true)
+        for state in [CameraExtensionStatus.devBuildNoExtension, .unsupportedLocation, .needsApproval, .activating, .restartRequired, .notInstalled, .activationFailed] {
+            let status = SpeakSetupStatus(permissions: permissions, extensionStatus: state)
+            XCTAssertFalse(status.cameraReady)
+        }
+        XCTAssertFalse(SpeakSetupStatus(permissions: permissions, extensionStatus: .active).cameraReady)
+        XCTAssertTrue(SpeakSetupStatus(permissions: permissions, extensionStatus: .active, devicePresent: true).cameraReady)
+        let missing = SetupEffects().permissions
+        XCTAssertFalse(SpeakSetupStatus(permissions: missing, extensionStatus: .active, devicePresent: true).cameraReady)
+        XCTAssertEqual(missing.microphone.actionTitle, "Settings")
+        XCTAssertNil(missing.speech.actionTitle)
+        XCTAssertEqual(missing.camera.actionTitle, "Allow")
+        XCTAssertNil(permissions.camera.actionTitle)
+    }
+
     // MARK: - 5. Dispatcher RPCs + Studio Settings Row & Offscreen Parity
 
     @MainActor
-    func testDispatcherCameraRPCsAndStudioSettingsCameraOverlayRow() throws {
+    func testDispatcherCameraRPCsAndStudioSettingsCameraOverlayRow() async throws {
         let tmp = try makeTempDir("owo-cam-studio")
         defer { try? FileManager.default.removeItem(at: tmp) }
         let vaultRoot = tmp.appendingPathComponent("vault", isDirectory: true)
@@ -434,8 +475,51 @@ final class CameraOverlayCompositorTests: XCTestCase {
             initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayMode: "fun", displayBiome: "space", displayPalette: "nord-clean")
         )
 
+        XCTAssertThrowsError(try dispatcher.dispatchRequest(method: "speak.setup_request", params: ["target": .string("camera")]))
+        let effects = SetupEffects()
+        dispatcher.setup = SpeakSetupCoordinator(
+            status: { SpeakSetupStatus(permissions: effects.permissions, extensionStatus: .notInstalled) },
+            perform: effects.perform
+        )
+        XCTAssertThrowsError(try dispatcher.dispatchRequest(method: "speak.setup_request", params: ["target": .string("invalid")]))
+        XCTAssertThrowsError(try dispatcher.dispatchRequest(method: "speak.setup_request", params: ["target": .string("camera_extension")]))
+        XCTAssertEqual(effects.requests, [])
+        let request = ["target": JSONValue.string("camera")]
+        _ = try dispatcher.dispatchRequest(method: "speak.setup_request", params: request)
+        XCTAssertThrowsError(try dispatcher.dispatchRequest(method: "speak.setup_request", params: request))
+        XCTAssertEqual(effects.requests, [.camera])
+        effects.grantCamera()
+        XCTAssertThrowsError(try dispatcher.dispatchRequest(method: "speak.setup_request", params: request))
+
+        // A reply can time out after the owner accepts the request. Do not retry
+        // through standalone dispatch or send a second OS request.
+        let connected = SpeakServiceDispatcher(
+            controller: controller, skinRegistry: registry, injector: injector,
+            capturesRoot: tmp.appendingPathComponent("captures"), lkgConfigURL: lkgURL,
+            isStandaloneProvider: { false }, initialConfig: dispatcher.latestConfig
+        )
+        let timedOut = SetupEffects()
+        connected.setup = SpeakSetupCoordinator(
+            status: { SpeakSetupStatus(permissions: timedOut.permissions, extensionStatus: .notInstalled) },
+            perform: timedOut.perform
+        )
+        let client = SpeakUIActions(dispatcher: connected) { call in
+            _ = try connected.dispatchRequest(method: "service.call", params: JSONValue.fromEncodable(call))
+            throw OwoCtlError.timeout("simulated lost setup response")
+        }
+        XCTAssertThrowsError(try client.call("setup_request", request)) { error in
+            XCTAssertEqual(error as? OwoCtlError, .timeout("simulated lost setup response"))
+        }
+        XCTAssertEqual(timedOut.requests, [.camera])
+        for invalid in ["", "camera ", "Camera", "video", "system", "camera_extension.extra"] {
+            XCTAssertThrowsError(try dispatcher.dispatchRequest(method: "speak.setup_request", params: ["target": .string(invalid)]))
+        }
+        XCTAssertEqual(effects.requests, [.camera])
+
         // Initial RPC state.
         let statusBefore = try dispatcher.dispatchRequest(method: "speak.camera_status", params: [:])
+        XCTAssertEqual(statusBefore["setup"]?.objectValue?["extension_status"], .string("not_installed"))
+        XCTAssertEqual(statusBefore["setup"]?.objectValue?["camera_ready"], .bool(false))
         XCTAssertEqual(statusBefore["enabled"]?.boolValue, false)
         XCTAssertEqual(statusBefore["biome"]?.stringValue, "space")
         XCTAssertEqual(statusBefore["palette"]?.stringValue, "nord-clean")
@@ -453,7 +537,6 @@ final class CameraOverlayCompositorTests: XCTestCase {
         XCTAssertEqual(speakStatus["camera_overlay"]?.boolValue, true)
 
         // Studio ViewModel + WindowController Settings tab wraps in NSScrollView & reflects Camera Overlay + Camera permission.
-        var cameraActionCalls = 0
         let vm = SpeakStudioViewModel(
             actions: SpeakUIActions(dispatcher: dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
             skin: NativeMinimalSkin(palette: .nordClean),
@@ -465,19 +548,17 @@ final class CameraOverlayCompositorTests: XCTestCase {
             cameraExtensionStatusProvider: { .notInstalled },
             onUpdateSetting: { key, value in
                 try dispatcher.applyLocalUserSetting(key: key, value: value)
-            },
-            onCameraOverlayAction: {
-                cameraActionCalls += 1
             }
         )
         XCTAssertTrue(vm.permissions.cameraGranted)
         XCTAssertEqual(vm.cameraExtensionStatus, .notInstalled)
         XCTAssertEqual(vm.cameraExtensionStatusLabel, "Not Installed")
         XCTAssertEqual(vm.cameraExtensionActionTitle, "Enable")
-        vm.triggerCameraOverlayAction()
-        XCTAssertEqual(cameraActionCalls, 1)
+        await vm.requestSetup(.cameraExtension)
+        XCTAssertEqual(effects.requests, [.camera, .cameraExtension])
 
-        XCTAssertTrue(vm.updateSetting(key: "speak.camera_overlay", value: .bool(false)))
+        await vm.setOverlay(false)
+        vm.apply(config: dispatcher.latestConfig, isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced)
         XCTAssertFalse(vm.config.cameraOverlay)
         XCTAssertFalse(dispatcher.latestConfig.cameraOverlay)
 
@@ -500,6 +581,8 @@ final class CameraOverlayCompositorTests: XCTestCase {
         XCTAssertTrue(texts.contains("Speak"))
         XCTAssertFalse(texts.contains("OWO SPEAK"))
         XCTAssertTrue(texts.contains("Camera Overlay"))
+        XCTAssertTrue(texts.contains("Virtual Camera"))
+        XCTAssertTrue(texts.contains("Not Installed"))
         XCTAssertTrue(texts.contains("Camera"))
         XCTAssertFalse(texts.contains(where: { $0.localizedCaseInsensitiveContains("owo speak") || $0.localizedCaseInsensitiveContains("buddy") }))
     }

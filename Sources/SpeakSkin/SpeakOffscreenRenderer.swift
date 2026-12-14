@@ -393,11 +393,12 @@ public enum SpeakOffscreenRenderer {
                 settingRows.append(("Appearance", isFun ? "Fun" : "Boring"))
             }
             settingRows.append(("Camera Overlay", snapshot.config.cameraOverlay ? "On" : "Off"))
+            settingRows.append(("Virtual Camera", snapshot.cameraExtensionStatus.label(permissions: snapshot.permissions)))
             for (k, v) in settingRows {
                 prims.append(.fillRoundedRect(x: paneX, y: rowY, width: paneW, height: 38, radius: controlRadius, color: tokens.panel))
                 prims.append(.strokeRoundedRect(x: paneX, y: rowY, width: paneW, height: 38, radius: controlRadius, lineWidth: tokens.borderPx, color: tokens.border))
                 prims.append(.text(x: paneX + 12, y: rowY + 10, width: 220, height: 18, content: k, fontSize: 12, monospace: isFun, bold: false, alignment: .left, color: tokens.text))
-                prims.append(.text(x: paneX + paneW - 120, y: rowY + 10, width: 108, height: 18, content: v, fontSize: 11.5, monospace: isFun, bold: true, alignment: .center, color: tokens.accent))
+                prims.append(.text(x: paneX + 152, y: rowY + 10, width: paneW - 164, height: 18, content: v, fontSize: 11.5, monospace: isFun, bold: true, alignment: .center, color: tokens.accent))
                 rowY += 46
             }
             // Permissions summary parity row (Mic, Speech, Camera, Accessibility)

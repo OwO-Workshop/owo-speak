@@ -302,7 +302,12 @@ final class CameraBridgeTests: XCTestCase {
         let url = repoRootURL().appendingPathComponent(relativePath)
         let data = try Data(contentsOf: url)
         let text = try XCTUnwrap(String(data: data, encoding: .utf8))
-        XCTAssertFalse(text.contains("$("), "\(relativePath) must not contain unexpanded Xcode build variables '$('")
+        // Only the extension plist is processed by Xcode exclusively. SwiftPM
+        // copies the host plist verbatim and cannot expand build settings.
+        let checked = relativePath == "Packaging/CameraExtension-Info.plist"
+            ? text.replacingOccurrences(of: "<key>CMIOExtensionMachServiceName</key>\n\t\t<string>$(TeamIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>", with: "")
+            : text
+        XCTAssertFalse(checked.contains("$("), "\(relativePath) must not contain unexpanded Xcode build variables '$('")
         let parsed = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
         return try XCTUnwrap(parsed as? [String: Any])
     }
@@ -365,7 +370,7 @@ final class CameraBridgeTests: XCTestCase {
         XCTAssertEqual(extInfo["CFBundleIdentifier"] as? String, CameraBridgeConstants.extensionBundleIdentifier)
         XCTAssertEqual(extInfo["CFBundlePackageType"] as? String, "SYSX")
         let cmioDict = try XCTUnwrap(extInfo["CMIOExtension"] as? [String: Any])
-        XCTAssertFalse((cmioDict["CMIOExtensionMachServiceName"] as? String ?? "").isEmpty)
+        XCTAssertEqual(cmioDict["CMIOExtensionMachServiceName"] as? String, "$(TeamIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)")
         XCTAssertFalse((extInfo["NSSystemExtensionUsageDescription"] as? String ?? "").isEmpty)
     }
 }

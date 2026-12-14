@@ -163,6 +163,12 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     private var _onConfigApplied: (@Sendable (SpeakRuntimeConfig) -> Void)?
     private var _onConfigRefreshError: (@Sendable (any Error) -> Void)?
     private var _onPanelOpen: (@Sendable (SpeakPanelTab?) -> Void)?
+    private var _setup: SpeakSetupCoordinator?
+    public var setup: SpeakSetupCoordinator? {
+        get { callbackLock.withLock { _setup } }
+        set { callbackLock.withLock { _setup = newValue } }
+    }
+
     private var _onPanelClose: (@Sendable () -> Void)?
     private var _lastPanelTab: SpeakPanelTab = .dictations
 
@@ -435,6 +441,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                 let dictations = (try? controller.vault.listRecords(kind: .dictation)) ?? []
                 let meetings = (try? controller.vault.listRecords(kind: .meeting)) ?? []
                 let snippets = (try? controller.vault.listSnippets()) ?? []
+                let setupStatus = setup?.status()
                 studioSnapshot = SpeakStudioCaptureSnapshot(
                     selectedTab: tab,
                     isPinned: false,
@@ -444,7 +451,9 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                     meetings: meetings.sorted { $0.createdAtMs > $1.createdAtMs },
                     snippets: snippets.sorted { $0.updated_at_ms > $1.updated_at_ms },
                     config: cfg,
-                    isNativeMinimalOnlyEnforced: skinRegistry.isNativeMinimalOnlyEnforced
+                    isNativeMinimalOnlyEnforced: skinRegistry.isNativeMinimalOnlyEnforced,
+                    permissions: setupStatus?.permissions ?? .current(),
+                    cameraExtensionStatus: setupStatus?.extensionStatus ?? .devBuildNoExtension
                 )
             } else {
                 studioSnapshot = nil
@@ -511,6 +520,17 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         case "speak.camera_status", "camera.status":
             return try currentCameraStatusPayload()
 
+        case "speak.setup_request":
+            guard arguments.count == 1, let raw = arguments["target"]?.stringValue,
+                  let target = SpeakSetupTarget(rawValue: raw) else {
+                throw OwoCtlError.invalidParams("Expected one valid setup target")
+            }
+            guard let setup else {
+                throw OwoCtlError.invalidParams("Open the Speak app to request permissions")
+            }
+            try setup.request(target)
+            return ["requested": .string(target.rawValue)]
+
         case "speak.camera_overlay_set", "camera.overlay_set":
             guard let enabled = arguments["enabled"]?.boolValue else {
                 throw OwoCtlError.invalidParams("speak.camera_overlay_set requires boolean 'enabled'")
@@ -538,6 +558,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         )
         var payload = try JSONValue.fromEncodable(overlayState)
         payload["native_minimal_only"] = .bool(enforced)
+        payload["setup"] = setup.map { .object($0.payload) } ?? .null
         return payload
     }
 

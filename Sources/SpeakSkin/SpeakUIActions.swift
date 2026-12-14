@@ -49,6 +49,14 @@ public struct SpeakUIActions: Sendable {
         return try send(request)
     }
 
+    func requestSetup(_ target: SpeakSetupTarget) async throws {
+        _ = try call("setup_request", ["target": .string(target.rawValue)])
+    }
+
+    func setOverlay(_ enabled: Bool) async throws {
+        _ = try call("camera_overlay_set", ["enabled": .bool(enabled)])
+    }
+
     func list<Item: Decodable & Sendable>(_ action: String, key: String) async -> Result<[Item], Error> {
         Result {
             var items: [Item] = []

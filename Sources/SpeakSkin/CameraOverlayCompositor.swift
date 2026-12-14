@@ -8,6 +8,9 @@ import OwoSpeakCore
 /// Activation readiness status for an embedded CMIO Camera System Extension.
 public enum CameraExtensionStatus: String, Sendable, Equatable, Hashable, Codable {
     case notInstalled = "not_installed"
+    case activating
+    case activationFailed = "activation_failed"
+    case restartRequired = "restart_required"
     case needsApproval = "needs_approval"
     case active = "active"
     case unsupportedLocation = "unsupported_location"
@@ -22,7 +25,7 @@ public struct CameraExtensionActivationGuard: Sendable, Equatable {
         self.applicationsPrefix = applicationsPrefix.hasSuffix("/") ? applicationsPrefix : (applicationsPrefix + "/")
     }
 
-    /// Returns `true` when `bundleURL` contains at least one `Contents/Library/SystemExtensions/*.systemextension` bundle.
+    /// Returns `true` when `bundleURL` contains the expected camera system extension directory.
     public static func hasEmbeddedSystemExtension(
         in bundleURL: URL,
         fileManager: FileManager = .default
@@ -31,16 +34,11 @@ public struct CameraExtensionActivationGuard: Sendable, Equatable {
             .appendingPathComponent("Contents", isDirectory: true)
             .appendingPathComponent("Library", isDirectory: true)
             .appendingPathComponent("SystemExtensions", isDirectory: true)
-        guard let entries = try? fileManager.contentsOfDirectory(
-            at: sysExtDir,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return false
-        }
-        return entries.contains { entry in
-            entry.pathExtension == "systemextension"
-        }
+        let extensionURL = sysExtDir.appendingPathComponent(
+            "\(CameraBridgeConstants.extensionBundleIdentifier).systemextension", isDirectory: true
+        )
+        var directory: ObjCBool = false
+        return fileManager.fileExists(atPath: extensionURL.path, isDirectory: &directory) && directory.boolValue
     }
 
     /// Returns `true` when `bundleURL` is a `.app` bundle residing inside `applicationsPrefix` (default `/Applications/`).
@@ -91,7 +89,7 @@ public struct CameraExtensionActivationGuard: Sendable, Equatable {
 
     /// Returns `true` when user action can initiate or complete extension activation.
     public static func canActivate(_ status: CameraExtensionStatus) -> Bool {
-        status == .notInstalled || status == .needsApproval
+        status == .notInstalled || status == .needsApproval || status == .activationFailed
     }
 }
 

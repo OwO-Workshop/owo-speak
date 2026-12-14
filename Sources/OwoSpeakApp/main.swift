@@ -288,44 +288,6 @@ private func logStderr(_ message: String) {
     FileHandle.standardError.write(Data("\(message)\n".utf8))
 }
 
-private func requestLiveAudioPermissions() {
-    switch AVCaptureDevice.authorizationStatus(for: .audio) {
-    case .authorized:
-        logStderr("owo-speak live-audio: microphone permission granted")
-    case .notDetermined:
-        AVCaptureDevice.requestAccess(for: .audio) { granted in
-            logStderr(granted
-                ? "owo-speak live-audio: microphone permission granted"
-                : "Warning: owo-speak microphone permission denied. Enable in System Settings -> Privacy & Security -> Microphone.")
-        }
-    case .denied, .restricted:
-        logStderr("Warning: owo-speak microphone permission denied. Enable in System Settings -> Privacy & Security -> Microphone.")
-    @unknown default:
-        logStderr("Warning: owo-speak microphone permission status unknown.")
-    }
-
-    switch SFSpeechRecognizer.authorizationStatus() {
-    case .authorized:
-        logStderr("owo-speak live-audio: speech recognition permission granted")
-    case .notDetermined:
-        SFSpeechRecognizer.requestAuthorization { status in
-            logStderr(status == .authorized
-                ? "owo-speak live-audio: speech recognition permission granted"
-                : "Warning: owo-speak speech recognition not authorized (\(status.rawValue)). Enable in System Settings -> Privacy & Security -> Speech Recognition.")
-        }
-    case .denied, .restricted:
-        logStderr("Warning: owo-speak speech recognition denied. Enable in System Settings -> Privacy & Security -> Speech Recognition.")
-    @unknown default:
-        logStderr("Warning: owo-speak speech recognition status unknown.")
-    }
-
-    if AXIsProcessTrusted() {
-        logStderr("owo-speak live-audio: accessibility trusted (auto-paste enabled)")
-    } else {
-        logStderr("owo-speak live-audio: accessibility not granted (clipboard copy fallback active; enable in System Settings -> Privacy & Security -> Accessibility for auto-paste)")
-    }
-}
-
 private func synthesizeCmdV() {
     // Use `.privateState` so physically held Option/Shift keys cannot bleed into synthetic Cmd+V.
     guard let source = CGEventSource(stateID: .privateState),
@@ -517,10 +479,6 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         app.setActivationPolicy(.accessory)
         app.applicationIconImage = SpeakAppIcon.resolveApplicationIcon()
 
-        if opts.useLiveAudio {
-            requestLiveAudioPermissions()
-        }
-
         let panelHost = SpeakPanelHost(
             skin: stack.skinRegistry.currentSkin,
             position: SpeakPanelPosition.resolve(stack.initialConfig.panelPosition),
@@ -556,6 +514,10 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             skinGuard: skinRegistry.skinGuard,
             onWarning: logStderr
         )
+        if !opts.useFixtureAudio, Bundle.main.bundleURL.pathExtension == "app" {
+            cameraBridge.startObserving()
+            dispatcher.setup = SpeakSetupCoordinator(status: cameraBridge.setupStatus, perform: cameraBridge.performSetup)
+        }
         let pushCameraOverlayState: @Sendable () -> Void = { [weak controller, weak dispatcher, weak cameraBridge] in
             guard let controller, let dispatcher, let cameraBridge else { return }
             let cfg = dispatcher.latestConfig
@@ -579,7 +541,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             config: dispatcher.latestConfig,
             isNativeMinimalOnlyEnforced: stack.skinRegistry.isNativeMinimalOnlyEnforced,
             cameraExtensionStatusProvider: {
-                cameraBridge.currentExtensionStatus()
+                cameraBridge.setupStatus().extensionStatus
             },
             onToggleDictation: {
                 enqueueToggleDictation(
@@ -598,14 +560,20 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             },
             onUpdateSetting: { key, value in
                 try dispatcher.applyLocalUserSetting(key: key, value: value)
-            },
-            onCameraOverlayAction: {
-                cameraBridge.handleStudioAction()
             }
         )
         let studioController = SpeakStudioWindowController(viewModel: studioViewModel)
         cameraBridge.onStatusChanged = { [weak studioController] in
             studioController?.refreshCameraExtensionStatus()
+        }
+
+        let recheck = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: app, queue: .main
+        ) { [weak cameraBridge, weak studioController] _ in
+            MainActor.assumeIsolated {
+                cameraBridge?.recheckCameraAccess()
+                studioController?.refreshCameraExtensionStatus()
+            }
         }
 
         var quitHandler: (@MainActor () -> Void)?
@@ -711,6 +679,10 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         }
 
         if opts.useLiveAudio {
+            let permissions = SpeakPermissionsSnapshot.current()
+            if !permissions.micGranted || !permissions.speechGranted {
+                studioController.open(tab: .settings, activateApp: false)
+            }
             let usingTap = hotkeyMonitor.start(
                 clock: controller.clock,
                 onAction: executeHotkeyAction,
@@ -737,6 +709,8 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             dispatcher.onConfigApplied = nil
             dispatcher.onPanelOpen = nil
             dispatcher.onPanelClose = nil
+            dispatcher.setup = nil
+            NotificationCenter.default.removeObserver(recheck)
             cameraBridge.onStatusChanged = nil
             cameraBridge.stop()
             hotkeyMonitor.stop()
