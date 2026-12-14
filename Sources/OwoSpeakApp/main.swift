@@ -2,7 +2,9 @@ import AppKit
 import ApplicationServices
 @preconcurrency import AVFoundation
 import CoreGraphics
+import Darwin
 import Foundation
+import OwoCtlSwift
 import OwoSpeakCore
 import OwoSpeakXPC
 import SpeakSkin
@@ -123,46 +125,144 @@ private func runSelfCapture(_ opts: SpeakCLIOptions) throws {
     }
 }
 
+private final class DaemonShutdownGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let sem = DispatchSemaphore(value: 0)
+    private var stopping = false
+
+    var isStopping: Bool { lock.withLock { stopping } }
+
+    func signalStop() {
+        let shouldSignal: Bool = lock.withLock {
+            guard !stopping else { return false }
+            stopping = true
+            return true
+        }
+        if shouldSignal {
+            sem.signal()
+        }
+    }
+
+    /// Waits up to `delayMs` ms, returning `true` immediately if shutdown was requested.
+    func waitOrStopped(delayMs: UInt64) -> Bool {
+        if isStopping { return true }
+        let clampedMs = Int(min(delayMs, UInt64(Int.max / 2)))
+        _ = sem.wait(timeout: .now() + .milliseconds(clampedMs))
+        return isStopping
+    }
+}
+
+/// Runs the `owod` serve + `ReconnectMachine` backoff loop until `shutdownGate` signals stop or a
+/// terminal `.securityHalted` host-security violation occurs.
+private func runOwodReconnectLoop(
+    stack: SpeakDaemonStack,
+    modeLabel: String,
+    shutdownGate: DaemonShutdownGate,
+    onIdleTick: (@Sendable () -> Void)? = nil
+) {
+    let seed = UInt64(max(1, ProcessInfo.processInfo.processIdentifier)) ^ SpeakWallClock.nowUnixMs()
+    var reconnect = ReconnectMachine(seed: seed)
+
+    var pendingDelayMs: UInt64?
+    if let inbound = stack.inboundSession, let hello = stack.hello, let reg = stack.registration {
+        reconnect.onHandshakeComplete()
+        print("owo-speak \(modeLabel) connected session=\(hello.sessionId) service=\(reg.serviceId) rev=\(reg.registryRev)")
+        serveUntilDisconnect(stack: stack, inbound: inbound, modeLabel: modeLabel, onIdleTick: onIdleTick)
+        stack.detachSessions()
+        pendingDelayMs = reconnect.onFailure()
+    } else {
+        print("owo-speak \(modeLabel) standalone mode (owod.sock unavailable; using LKG config encrypt=\(stack.controller.vault.isEncryptionEnabled) skin=\(stack.skinRegistry.currentSkin.id.rawValue))")
+        pendingDelayMs = reconnect.onFailure()
+    }
+
+    while !shutdownGate.isStopping {
+        guard !reconnect.isSecurityHalted else {
+            logStderr("Error: owo-speak \(modeLabel) reconnect halted due to security violation (fail-closed).")
+            return
+        }
+        let delayMs = pendingDelayMs ?? reconnect.onFailure()
+        pendingDelayMs = nil
+        if shutdownGate.waitOrStopped(delayMs: delayMs) {
+            return
+        }
+        do {
+            let conn = try stack.reconnectToOwod(machine: &reconnect)
+            if shutdownGate.isStopping {
+                stack.detachSessions()
+                return
+            }
+            print("owo-speak \(modeLabel) reconnected session=\(conn.hello.sessionId) service=\(conn.registration.serviceId) rev=\(conn.registration.registryRev)")
+            serveUntilDisconnect(stack: stack, inbound: conn.inbound, modeLabel: modeLabel, onIdleTick: onIdleTick)
+            stack.detachSessions()
+            pendingDelayMs = reconnect.onFailure()
+        } catch let err as OwoCtlError {
+            if reconnect.isSecurityHalted {
+                logStderr("Error: owo-speak \(modeLabel) reconnect halted fail-closed: \(err)")
+                return
+            }
+            if case .waitingBackoff(_, let nextDelay) = reconnect.state {
+                pendingDelayMs = nextDelay
+            }
+            if !shutdownGate.isStopping {
+                logStderr("Warning: owo-speak \(modeLabel) reconnect attempt \(reconnect.attempt) failed: \(err)")
+            }
+        } catch {
+            if case .waitingBackoff(_, let nextDelay) = reconnect.state {
+                pendingDelayMs = nextDelay
+            }
+            if !shutdownGate.isStopping {
+                logStderr("Warning: owo-speak \(modeLabel) reconnect attempt \(reconnect.attempt) failed: \(error)")
+            }
+        }
+    }
+}
+
+private func serveUntilDisconnect(
+    stack: SpeakDaemonStack,
+    inbound: OwoSpeakCtlSession<UnixSocketStream>,
+    modeLabel: String,
+    onIdleTick: (@Sendable () -> Void)?
+) {
+    do {
+        try stack.dispatcher.serve(on: inbound, pollIntervalMs: 50, onIdleTick: onIdleTick)
+    } catch {
+        logStderr("Warning: owo-speak \(modeLabel) serve loop disconnected: \(error)")
+    }
+}
+
 private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
     // Headless CLI daemon avoids initializing NSApplication/WindowServer so it works cleanly over SSH and LaunchAgents.
     let stack = try buildDaemonStack(opts)
     defer { stack.close() }
 
-    if let inbound = stack.inboundSession, let hello = stack.hello, let reg = stack.registration {
-        print("owo-speak headless connected session=\(hello.sessionId) service=\(reg.serviceId) rev=\(reg.registryRev)")
-        try stack.dispatcher.serve(on: inbound, pollIntervalMs: 50) {
-            if stack.controller.currentState.isListening {
-                do {
-                    try stack.controller.tick()
-                } catch {
-                    logStderr("Error: owo-speak headless tick failed: \(error)")
-                }
-            }
-        }
-    } else {
-        print("owo-speak headless standalone mode (owod.sock unavailable; using LKG config encrypt=\(stack.controller.vault.isEncryptionEnabled) skin=\(stack.skinRegistry.currentSkin.id.rawValue))")
-        let stopSem = DispatchSemaphore(value: 0)
-        let sigQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.standalone-signals")
-        let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
-        let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
-        signal(SIGINT, SIG_IGN)
-        signal(SIGTERM, SIG_IGN)
-        sigintSource.setEventHandler { stopSem.signal() }
-        sigtermSource.setEventHandler { stopSem.signal() }
-        sigintSource.resume()
-        sigtermSource.resume()
-        stopSem.wait()
+    let shutdownGate = DaemonShutdownGate()
+    let sigQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.headless-signals")
+    let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
+    let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
+    signal(SIGINT, SIG_IGN)
+    signal(SIGTERM, SIG_IGN)
+    let triggerStop: @Sendable () -> Void = {
+        shutdownGate.signalStop()
+        stack.inboundSession?.close()
+    }
+    sigintSource.setEventHandler(handler: triggerStop)
+    sigtermSource.setEventHandler(handler: triggerStop)
+    sigintSource.resume()
+    sigtermSource.resume()
+    defer {
         sigintSource.cancel()
         sigtermSource.cancel()
     }
-}
 
-private final class LockedErrorBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var error: (any Error)?
-
-    func set(_ error: any Error) { lock.withLock { self.error = error } }
-    func get() -> (any Error)? { lock.withLock { error } }
+    runOwodReconnectLoop(stack: stack, modeLabel: "headless", shutdownGate: shutdownGate) {
+        if stack.controller.currentState.isListening {
+            do {
+                try stack.controller.tick()
+            } catch {
+                logStderr("Error: owo-speak headless tick failed: \(error)")
+            }
+        }
+    }
 }
 
 private func logStderr(_ message: String) {
@@ -239,100 +339,13 @@ private func deliverTranscriptToClipboardAndApp(_ text: String) -> Bool {
     return canAutoPaste
 }
 
-@MainActor
-private final class LiveHotkeyCoordinator {
-    private var machine = LiveHotkeyStateMachine()
-    private var pendingStarts = 0
-    private var globalMonitor: Any?
-    private var localMonitor: Any?
-
-    func syncState(_ state: SpeakState) {
-        switch state {
-        case .listening:
-            machine.syncExternalState(isListening: true)
-        case .idle, .transcribing, .done, .error:
-            if pendingStarts == 0 {
-                machine.syncExternalState(isListening: false)
-            }
-        }
-    }
-
-    func beginStart() {
-        pendingStarts += 1
-    }
-
-    func finishStart(isListening: Bool) {
-        pendingStarts = max(0, pendingStarts - 1)
-        if !isListening && pendingStarts == 0 {
-            machine.syncExternalState(isListening: false)
-        }
-    }
-
-    func installMonitors(
-        clock: any SpeakClock,
-        onAction: @escaping @MainActor (LiveHotkeyAction) -> Void
-    ) {
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
-            let type = event.type
-            let keyCode = event.keyCode
-            let flags = event.modifierFlags
-            let isRepeat = (type == .keyDown) ? event.isARepeat : false
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                onAction(self.handleEvent(type: type, keyCode: keyCode, modifiers: flags, isRepeat: isRepeat, nowMs: clock.nowMs()))
-            }
-        }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
-            let type = event.type
-            let keyCode = event.keyCode
-            let flags = event.modifierFlags
-            let isRepeat = (type == .keyDown) ? event.isARepeat : false
-            let consume = MainActor.assumeIsolated { () -> Bool in
-                guard let self else { return false }
-                let action = self.handleEvent(type: type, keyCode: keyCode, modifiers: flags, isRepeat: isRepeat, nowMs: clock.nowMs())
-                onAction(action)
-                return type == .keyDown && action != .none
-            }
-            return consume ? nil : event
-        }
-    }
-
-    func removeMonitors() {
-        if let token = globalMonitor {
-            NSEvent.removeMonitor(token)
-            globalMonitor = nil
-        }
-        if let token = localMonitor {
-            NSEvent.removeMonitor(token)
-            localMonitor = nil
-        }
-    }
-
-    private func handleEvent(
-        type: NSEvent.EventType,
-        keyCode: UInt16,
-        modifiers: NSEvent.ModifierFlags,
-        isRepeat: Bool,
-        nowMs: UInt64
-    ) -> LiveHotkeyAction {
-        switch type {
-        case .flagsChanged:
-            return machine.handleFlagsChanged(keyCode: keyCode, modifiers: modifiers, nowMs: nowMs)
-        case .keyDown:
-            return machine.handleKeyDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
-        default:
-            return .none
-        }
-    }
-}
-
 private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     let stack = try buildDaemonStack(opts)
     let controller = stack.controller
     let dispatcher = stack.dispatcher
     let actionQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.ui-actions")
     let serveGroup = DispatchGroup()
-    let serveError = LockedErrorBox()
+    let shutdownGate = DaemonShutdownGate()
 
     MainActor.assumeIsolated {
         let app = NSApplication.shared
@@ -361,14 +374,14 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         )
 
         let doneAutoReset = DoneAutoResetScheduler()
-        let hotkeyCoordinator = LiveHotkeyCoordinator()
+        let hotkeyMonitor = LiveHotkeyMonitor()
 
         let executeHotkeyAction: @MainActor (LiveHotkeyAction) -> Void = { action in
             switch action {
             case .none:
                 break
             case .startDictation(let trigger):
-                hotkeyCoordinator.beginStart()
+                hotkeyMonitor.beginStart()
                 actionQueue.async {
                     do {
                         _ = try controller.startDictation(activeTarget: trigger)
@@ -378,7 +391,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                     let isListening = controller.currentState.isListening
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            hotkeyCoordinator.finishStart(isListening: isListening)
+                            hotkeyMonitor.finishStart(isListening: isListening)
                         }
                     }
                 }
@@ -410,7 +423,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                     guard let controller, let panelHost else { return }
                     let latest = controller.currentState
                     panelHost.apply(state: latest)
-                    hotkeyCoordinator.syncState(latest)
+                    hotkeyMonitor.syncState(latest)
                     if opts.useLiveAudio {
                         doneAutoReset.handleStateChange(latest) { [weak controller] in
                             guard let controller else { return }
@@ -431,25 +444,41 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         }
 
         if opts.useLiveAudio {
-            hotkeyCoordinator.installMonitors(clock: controller.clock, onAction: executeHotkeyAction)
-            logStderr("owo-speak live-audio: hotkeys armed (hold Fn, press ⌘O, or click pill)")
+            let usingTap = hotkeyMonitor.start(
+                clock: controller.clock,
+                onAction: executeHotkeyAction,
+                onFallbackWarning: { msg in logStderr(msg) }
+            )
+            let backend = usingTap ? "CGEventTap" : "NSEvent fallback"
+            logStderr("owo-speak live-audio: hotkeys armed via \(backend) (⌘O / double-tap ⌘O, hold Fn, Esc cancel, or click pill)")
         }
 
         var didStop = false
         let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        var standaloneTickTimer: DispatchSourceTimer?
+        let tickTimer = DispatchSource.makeTimerSource(queue: actionQueue)
+        tickTimer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
+        tickTimer.setEventHandler {
+            if controller.currentState.isListening {
+                do {
+                    try controller.tick()
+                } catch {
+                    logStderr("Error: owo-speak window tick failed: \(error)")
+                }
+            }
+        }
+        tickTimer.resume()
 
         let stopApp: @MainActor () -> Void = {
             guard !didStop else { return }
             didStop = true
-            standaloneTickTimer?.cancel()
-            standaloneTickTimer = nil
+            shutdownGate.signalStop()
+            tickTimer.cancel()
             doneAutoReset.cancel()
             controller.onStateChange = nil
             controller.onDictationDelivered = nil
             dispatcher.onSkinChange = nil
-            hotkeyCoordinator.removeMonitors()
+            hotkeyMonitor.stop()
             sigintSource.cancel()
             sigtermSource.cancel()
             panelHost.hide()
@@ -484,50 +513,13 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         sigtermSource.resume()
 
         panelHost.show()
-        if let inbound = stack.inboundSession, let hello = stack.hello, let reg = stack.registration {
-            print("owo-speak window connected session=\(hello.sessionId) service=\(reg.serviceId) rev=\(reg.registryRev)")
-
-            serveGroup.enter()
-            let serveThread = Thread {
-                defer { serveGroup.leave() }
-                do {
-                    try dispatcher.serve(on: inbound, pollIntervalMs: 50) {
-                        if controller.currentState.isListening {
-                            do {
-                                try controller.tick()
-                            } catch {
-                                logStderr("Error: owo-speak window tick failed: \(error)")
-                            }
-                        }
-                    }
-                } catch {
-                    serveError.set(error)
-                    FileHandle.standardError.write(Data("Error: owo-speak window serve loop exited: \(error)\n".utf8))
-                }
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        stopApp()
-                    }
-                }
-            }
-            serveThread.name = "dev.owo-workshop.owo-speak.serve"
-            serveThread.start()
-        } else {
-            print("owo-speak window standalone mode (owod.sock unavailable; using LKG config encrypt=\(controller.vault.isEncryptionEnabled) skin=\(stack.skinRegistry.currentSkin.id.rawValue))")
-            let timer = DispatchSource.makeTimerSource(queue: actionQueue)
-            timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
-            timer.setEventHandler {
-                if controller.currentState.isListening {
-                    do {
-                        try controller.tick()
-                    } catch {
-                        logStderr("Error: owo-speak standalone tick failed: \(error)")
-                    }
-                }
-            }
-            timer.resume()
-            standaloneTickTimer = timer
+        serveGroup.enter()
+        let serveThread = Thread {
+            defer { serveGroup.leave() }
+            runOwodReconnectLoop(stack: stack, modeLabel: "window", shutdownGate: shutdownGate)
         }
+        serveThread.name = "dev.owo-workshop.owo-speak.serve"
+        serveThread.start()
 
         if !didStop {
             app.run()
@@ -535,18 +527,17 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         stopApp()
     }
 
-    // Drain serveThread and queued UI actions, then cancel active dictation while outboundTransport is still open.
+    // Drain serveThread and queued UI actions, then cancel active dictation before closing outbound sessions.
     serveGroup.wait()
     actionQueue.sync {}
     if controller.currentState.isListening {
         controller.cancelDictation()
     }
-    stack.outboundSession?.close()
-
-    if let err = serveError.get() {
-        throw err
-    }
+    stack.close()
 }
+
+// Defense-in-depth: ignore SIGPIPE so closed Unix sockets return EPIPE instead of terminating the app.
+Darwin.signal(SIGPIPE, SIG_IGN)
 
 do {
     let opts = try SpeakCLIOptions.parse(CommandLine.arguments)

@@ -118,6 +118,16 @@ public protocol SpeakClock: Sendable {
     func nowMs() -> UInt64
 }
 
+/// Wall-clock Unix epoch milliseconds (`>= 1_000_000_000_000`) for persisted record timestamps.
+/// Keep monotonic `SpeakClock` strictly for elapsed durations and Tier 3 lease TTLs.
+public enum SpeakWallClock {
+    public static func nowUnixMs() -> UInt64 {
+        let seconds = Date().timeIntervalSince1970
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        return UInt64(seconds * 1_000.0)
+    }
+}
+
 /// Real monotonic clock backed by Darwin `CLOCK_UPTIME_RAW` (sleep/wake resilient).
 public struct SystemUptimeClock: SpeakClock {
     public init() {}

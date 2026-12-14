@@ -6,15 +6,18 @@
   "display_name": "OwO Speak",
   "description": "100% local Apple Silicon voice dictation and meeting transcription over owod.",
   "transport": "owod",
+  "bundle_name": "OwO Speak.app",
+  "executable_rel": "Contents/MacOS/owo-speak",
   "launch": {
-    "bin_rel": "bin/owo-speak",
-    "args": ["--headless"],
+    "bundle_name": "OwO Speak.app",
+    "executable_rel": "Contents/MacOS/owo-speak",
+    "args": ["--window"],
     "label": "dev.owo-workshop.owo-speak",
     "keep_alive": false,
     "on_demand": true
   },
   "doctor": {
-    "bin_rel": "bin/owo-speak",
+    "bin_rel": "Contents/MacOS/owo-speak",
     "args": ["--doctor"],
     "supports_fix": true,
     "checks": [

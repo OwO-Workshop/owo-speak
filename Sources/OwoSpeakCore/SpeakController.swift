@@ -26,6 +26,7 @@ public final class SpeakController: @unchecked Sendable {
     public let asrEngine: any ASREngine
     public let clock: any SpeakClock
     public let rmsShmSlot: RmsShmSlot?
+    private let wallClockMs: @Sendable () -> UInt64
     private let statePublisher: (@Sendable (StatePublishParams) -> Void)?
     private var _onStateChange: (@Sendable (SpeakState) -> Void)?
     private var _onDictationDelivered: (@Sendable (SpeakRecord) -> Bool)?
@@ -50,7 +51,8 @@ public final class SpeakController: @unchecked Sendable {
         asrEngine: any ASREngine,
         clock: any SpeakClock = SystemUptimeClock(),
         rmsShmSlot: RmsShmSlot? = nil,
-        statePublisher: (@Sendable (StatePublishParams) -> Void)? = nil
+        statePublisher: (@Sendable (StatePublishParams) -> Void)? = nil,
+        wallClockMs: @escaping @Sendable () -> UInt64 = SpeakWallClock.nowUnixMs
     ) {
         self.vault = vault
         self.hardMute = hardMute
@@ -58,6 +60,7 @@ public final class SpeakController: @unchecked Sendable {
         self.asrEngine = asrEngine
         self.clock = clock
         self.rmsShmSlot = rmsShmSlot
+        self.wallClockMs = wallClockMs
         self.statePublisher = statePublisher
     }
 
@@ -118,6 +121,12 @@ public final class SpeakController: @unchecked Sendable {
             activeSkinID = skinID
             return (state, activeSkinID, activeMeeting?.id)
         }
+        publishStateProjection(snapshot.0, skin: snapshot.1, meetingID: snapshot.2)
+    }
+
+    /// Re-publishes the current `SpeakState` snapshot to `owod` `StateTable` (e.g. after reconnecting).
+    public func republishCurrentState() {
+        let snapshot = stateLock.withLock { (state, activeSkinID, activeMeeting?.id) }
         publishStateProjection(snapshot.0, skin: snapshot.1, meetingID: snapshot.2)
     }
 
@@ -532,11 +541,11 @@ public final class SpeakController: @unchecked Sendable {
     ) throws -> MeetingSession {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
-        let now = clock.nowMs()
+        let startedWallMs = wallClockMs()
         let session = MeetingSession(
-            id: "mtg-\(now)-\(UUID().uuidString.prefix(8).lowercased())",
+            id: "mtg-\(startedWallMs)-\(UUID().uuidString.prefix(8).lowercased())",
             title: title,
-            startedAtMs: now
+            startedAtMs: startedWallMs
         )
         _ = try startCaptureSessionLocked(
             title: "OwO Speak Meeting",
@@ -630,7 +639,7 @@ public final class SpeakController: @unchecked Sendable {
                 id: id,
                 kind: .dictation,
                 text: text,
-                createdAtMs: clock.nowMs(),
+                createdAtMs: wallClockMs(),
                 durationMs: 0,
                 language: arguments["language"]?.stringValue ?? "en"
             )
@@ -783,14 +792,15 @@ public final class SpeakController: @unchecked Sendable {
             }
         }
 
-        let nowMs = clock.nowMs()
-        let duration = nowMs >= startMs ? (nowMs - startMs) : 0
-        let recordID = explicitID ?? "\(recordIDPrefix)-\(nowMs)-\(UUID().uuidString.prefix(8).lowercased())"
+        let monoNowMs = clock.nowMs()
+        let duration = monoNowMs >= startMs ? (monoNowMs - startMs) : 0
+        let createdAtMs = wallClockMs()
+        let recordID = explicitID ?? "\(recordIDPrefix)-\(createdAtMs)-\(UUID().uuidString.prefix(8).lowercased())"
         let record = SpeakRecord(
             id: recordID,
             kind: kind,
             text: transcriptText,
-            createdAtMs: nowMs,
+            createdAtMs: createdAtMs,
             durationMs: duration,
             language: resolvedLang,
             activeTarget: target

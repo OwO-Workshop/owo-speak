@@ -224,13 +224,48 @@ public enum SpeakHardwareOledRenderer {
 }
 
 /// Live `owod` implementation routing Tier 3 overlay leases and cross-surface hard-mute strictly through `owod.sock`.
-public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
+///
+/// When `owod` reports `service 'hw'` is unavailable / not registered, logs a warning and falls back to
+/// `StandaloneHardwareOverlayBroker` for the local lease while STILL publishing `speak.audio_mute` to `owod` StateTable.
+/// Explicit denials from an online `owo-hw-broker` (`CONFLICT`, `POLICY_DENIED`, `FORBIDDEN`, etc.) remain fail-closed.
+public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecked Sendable {
+    private let lock = NSLock()
     private let transport: any OwoSpeakRPCTransport
     private let stateTransport: any OwoSpeakRPCTransport
+    private let fallbackBroker = StandaloneHardwareOverlayBroker()
+    private let onFallbackWarning: (@Sendable (String) -> Void)?
+    private var fallbackLeaseIDs: Set<String> = []
 
-    public init(transport: any OwoSpeakRPCTransport, stateTransport: (any OwoSpeakRPCTransport)? = nil) {
+    public init(
+        transport: any OwoSpeakRPCTransport,
+        stateTransport: (any OwoSpeakRPCTransport)? = nil,
+        onFallbackWarning: (@Sendable (String) -> Void)? = nil
+    ) {
         self.transport = transport
         self.stateTransport = stateTransport ?? transport
+        self.onFallbackWarning = onFallbackWarning
+    }
+
+    /// Returns `true` strictly when `owod` reports that service `'hw'` is offline or unregistered
+    /// (never when an online `owo-hw-broker` explicitly denies or rejects a lease).
+    public static func isHardwareServiceUnavailable(_ error: Error) -> Bool {
+        guard case OwoCtlError.remoteError(let obj) = error, obj.code == .unavailable else {
+            return false
+        }
+        let lower = obj.message.lowercased()
+        if lower.contains("service 'hw' is unavailable")
+            || lower.contains("service 'hw' became unavailable")
+            || lower.contains("service 'hw' is not registered")
+            || lower.contains("not registered")
+        {
+            return true
+        }
+        if let reason = obj.data?["reason"]?.stringValue?.lowercased(),
+           reason == "offline" || reason == "unknown_component" || reason == "not_launchable"
+        {
+            return true
+        }
+        return false
     }
 
     public func acquireOverlayLease(
@@ -240,8 +275,6 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
         nowMs: UInt64,
         context: CallContext? = nil
     ) throws -> ActiveOverlayLease {
-        _ = title
-        _ = activeTarget
         let args: [String: JSONValue] = [
             "tier": .int(Int64(config.tier)),
             "owner_id": .string(config.owner),
@@ -261,6 +294,20 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
         do {
             result = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
         } catch {
+            if Self.isHardwareServiceUnavailable(error) {
+                onFallbackWarning?(
+                    "Warning: owo-hw-broker is unavailable (\(error)); falling back to local standalone overlay lease while keeping owod StateTable mute active."
+                )
+                let localLease = try fallbackBroker.acquireOverlayLease(
+                    config: config,
+                    title: title,
+                    activeTarget: activeTarget,
+                    nowMs: nowMs,
+                    context: context
+                )
+                lock.withLock { _ = fallbackLeaseIDs.insert(localLease.leaseId) }
+                return localLease
+            }
             throw HardMuteError.leaseAcquisitionFailed(String(describing: error))
         }
         return try parseVerifiedLeaseReply(result, expectedLeaseId: nil, config: config, nowMs: nowMs)
@@ -272,6 +319,14 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
         nowMs: UInt64,
         context: CallContext? = nil
     ) throws -> ActiveOverlayLease {
+        if lock.withLock({ fallbackLeaseIDs.contains(leaseId) }) {
+            return try fallbackBroker.renewOverlayLease(
+                leaseId: leaseId,
+                config: config,
+                nowMs: nowMs,
+                context: context
+            )
+        }
         // `owo-hw-broker` renews an existing lease in-place via `hw.lease_acquire` for matching (owner_pid, pidversion, owner_id).
         let call = ServiceCallParams(
             serviceId: "hw",
@@ -356,6 +411,10 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
     }
 
     public func releaseOverlayLease(leaseId: String, owner: String) throws {
+        if lock.withLock({ fallbackLeaseIDs.remove(leaseId) != nil }) {
+            try fallbackBroker.releaseOverlayLease(leaseId: leaseId, owner: owner)
+            return
+        }
         let call = ServiceCallParams(
             serviceId: "hw",
             action: "lease_release",
@@ -368,6 +427,9 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker {
     }
 
     public func drawOverlay(leaseId: String, commands: [[String: JSONValue]]) throws {
+        if lock.withLock({ fallbackLeaseIDs.contains(leaseId) }) {
+            return
+        }
         let call = ServiceCallParams(
             serviceId: "hw",
             action: "draw",
@@ -485,6 +547,68 @@ public final class StandaloneHardwareOverlayBroker: HardwareOverlayBroker, @unch
 
     public func publishAudioMuteState(muted: Bool, reason: String, leaseId: String?) throws {
         _ = (muted, reason, leaseId)
+    }
+}
+
+/// Thread-safe broker wrapper that switches seamlessly between live `OwoCtlHardwareOverlayBroker`
+/// and local `StandaloneHardwareOverlayBroker` across `owod` disconnects and `ReconnectMachine` reconnects.
+public final class DynamicHardwareOverlayBroker: HardwareOverlayBroker, @unchecked Sendable {
+    private let lock = NSLock()
+    private let standalone = StandaloneHardwareOverlayBroker()
+    private var live: OwoCtlHardwareOverlayBroker?
+
+    public init(live: OwoCtlHardwareOverlayBroker? = nil) {
+        self.live = live
+    }
+
+    public func setLiveBroker(_ broker: OwoCtlHardwareOverlayBroker?) {
+        lock.withLock { live = broker }
+    }
+
+    private func current() -> any HardwareOverlayBroker {
+        lock.withLock { () -> any HardwareOverlayBroker in
+            if let live { return live }
+            return standalone
+        }
+    }
+
+    public func acquireOverlayLease(
+        config: OverlayLeaseConfig,
+        title: String,
+        activeTarget: String?,
+        nowMs: UInt64,
+        context: CallContext? = nil
+    ) throws -> ActiveOverlayLease {
+        try current().acquireOverlayLease(config: config, title: title, activeTarget: activeTarget, nowMs: nowMs, context: context)
+    }
+
+    public func renewOverlayLease(
+        leaseId: String,
+        config: OverlayLeaseConfig,
+        nowMs: UInt64,
+        context: CallContext? = nil
+    ) throws -> ActiveOverlayLease {
+        try current().renewOverlayLease(leaseId: leaseId, config: config, nowMs: nowMs, context: context)
+    }
+
+    public func releaseOverlayLease(leaseId: String, owner: String) throws {
+        try current().releaseOverlayLease(leaseId: leaseId, owner: owner)
+    }
+
+    public func drawOverlay(leaseId: String, commands: [[String: JSONValue]]) throws {
+        try current().drawOverlay(leaseId: leaseId, commands: commands)
+    }
+
+    public func setMuxHardMute(muted: Bool, reason: String, context: CallContext? = nil) throws {
+        try current().setMuxHardMute(muted: muted, reason: reason, context: context)
+    }
+
+    public func setHardwareHardMute(muted: Bool, reason: String, context: CallContext? = nil) throws {
+        try current().setHardwareHardMute(muted: muted, reason: reason, context: context)
+    }
+
+    public func publishAudioMuteState(muted: Bool, reason: String, leaseId: String?) throws {
+        try current().publishAudioMuteState(muted: muted, reason: reason, leaseId: leaseId)
     }
 }
 

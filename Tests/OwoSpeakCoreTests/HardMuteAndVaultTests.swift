@@ -144,6 +144,118 @@ final class HardMuteAndVaultTests: XCTestCase {
         XCTAssertTrue(trackingTransport.calledActions.contains("lease_release"))
     }
 
+    func testHardwareOverlayBrokerFallbackWhenHwUnavailableAndFailClosedOnOnlineDeny() throws {
+        let clock = ManualSpeakClock(initialMs: 5_000)
+
+        // 1. When owod reports service 'hw' unavailable / not registered, fall back to local standalone lease
+        //    while STILL publishing speak.audio_mute to owod StateTable.
+        for unavailableMsg in [
+            "service 'hw' is unavailable (offline)",
+            "service 'hw' is not registered or discovered",
+        ] {
+            let transport = ConfigurableHwRPCTransport(
+                leaseError: OwoCtlError.remoteError(ErrorObject(
+                    code: .unavailable,
+                    message: unavailableMsg,
+                    retryable: true
+                ))
+            )
+            let warnings = LockedTextList()
+            let broker = OwoCtlHardwareOverlayBroker(
+                transport: transport,
+                stateTransport: transport,
+                onFallbackWarning: { warnings.append($0) }
+            )
+            let coordinator = HardMuteCoordinator(broker: broker, clock: clock, config: try OverlayLeaseConfig(ttlMs: 20_000))
+
+            let lease = try coordinator.enterListening(activeTarget: "Editor")
+            XCTAssertTrue(lease.leaseId.hasPrefix("standalone-"))
+            XCTAssertEqual(lease.tier, 3)
+            XCTAssertEqual(lease.audioPolicy, "mute")
+            XCTAssertTrue(coordinator.snapshot.isMuted)
+            XCTAssertEqual(warnings.items.count, 1)
+            XCTAssertEqual(transport.publishedMutes, [true])
+
+            // Draw and renew stay local without spamming offline hw service.
+            coordinator.drawOverlay(for: .listening(rmsBands: [0.5], elapsedMs: 100, activeTarget: nil))
+            XCTAssertFalse(transport.calledActions.contains("draw"))
+
+            clock.advance(byMs: 16_000)
+            let renewed = try coordinator.renewIfNeeded()
+            XCTAssertEqual(renewed?.leaseId, lease.leaseId)
+
+            coordinator.exitListening(reason: "dictation.stop")
+            XCTAssertFalse(coordinator.snapshot.isMuted)
+            XCTAssertEqual(transport.publishedMutes, [true, false])
+            XCTAssertFalse(transport.calledActions.contains("lease_release"))
+        }
+
+        // 2. When hw IS online and explicitly denies/rejects the lease, fail closed (NO fallback!).
+        let denyErrors: [ErrorObject] = [
+            ErrorObject(code: .conflict, message: "BUSY: Tier 3 overlay lease already held", retryable: false),
+            ErrorObject(code: .policyDenied, message: "DENIED by hardware policy", retryable: false),
+            ErrorObject(code: .forbidden, message: "PERMISSION_DENIED: caller not allowed", retryable: false),
+            ErrorObject(code: .lockedByHuman, message: "OLED locked by human", retryable: false),
+            ErrorObject(code: .unavailable, message: "BUSY: display hardware locked", retryable: true),
+        ]
+        for errObj in denyErrors {
+            let transport = ConfigurableHwRPCTransport(leaseError: OwoCtlError.remoteError(errObj))
+            let warnings = LockedTextList()
+            let broker = OwoCtlHardwareOverlayBroker(
+                transport: transport,
+                stateTransport: transport,
+                onFallbackWarning: { warnings.append($0) }
+            )
+            let coordinator = HardMuteCoordinator(broker: broker, clock: clock, config: try OverlayLeaseConfig())
+            XCTAssertThrowsError(try coordinator.enterListening(activeTarget: "Editor"), "expected fail-closed for \(errObj)")
+            XCTAssertFalse(coordinator.snapshot.isMuted)
+            XCTAssertNil(coordinator.snapshot.activeLease)
+            XCTAssertTrue(warnings.items.isEmpty)
+            XCTAssertTrue(transport.publishedMutes.isEmpty)
+        }
+    }
+
+    func testWallClockCreatedAtMsAndMonotonicDurationMs() throws {
+        let tmpRoot = makeTempDir("vault-wallclock")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let broker = MockHardwareOverlayBroker()
+        let coordinator = HardMuteCoordinator(broker: broker, clock: clock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(rootDirectory: tmpRoot, encrypt: false, keyStore: InMemoryKeyStore())
+        let audio = FixtureAudioCaptureSource()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: coordinator,
+            audioSource: audio,
+            asrEngine: FixtureASREngine(transcript: "wall clock test"),
+            clock: clock
+        )
+
+        _ = try controller.startDictation(activeTarget: "Terminal")
+        let samples = (0..<1_600).map { Float(sin(Double($0) * 0.15) * 0.4) }
+        audio.feed(frame: AudioFrame(samples: samples, sampleRateHz: 16_000))
+        clock.advance(byMs: 1_250)
+        let rec = try controller.stopDictation()
+
+        XCTAssertGreaterThanOrEqual(rec.createdAtMs, 1_000_000_000_000)
+        XCTAssertEqual(rec.durationMs, 1_250)
+
+        let written = try controller.handleServiceCall(
+            command: "speak.dictation_write",
+            arguments: ["id": .string("wall-write-1"), "text": .string("manual entry")]
+        )
+        let writtenTs = try XCTUnwrap(written["created_at_ms"]?.uint64Value)
+        XCTAssertGreaterThanOrEqual(writtenTs, 1_000_000_000_000)
+
+        let mtg = try controller.startMeeting(title: "Sync")
+        XCTAssertGreaterThanOrEqual(mtg.startedAtMs, 1_000_000_000_000)
+        audio.feed(frame: AudioFrame(samples: samples, sampleRateHz: 16_000))
+        clock.advance(byMs: 900)
+        let mtgRec = try controller.stopMeeting()
+        XCTAssertGreaterThanOrEqual(mtgRec.createdAtMs, 1_000_000_000_000)
+        XCTAssertEqual(mtgRec.durationMs, 900)
+    }
+
     func testSpeakControllerOnAudioFramePublishesToShmOnlyZeroPerFrameStatePublish() throws {
         let tmpRoot = makeTempDir("vault-shm-only")
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
@@ -788,4 +900,35 @@ private final class LockedTextList: @unchecked Sendable {
     private var _items: [String] = []
     var items: [String] { lock.withLock { _items } }
     func append(_ value: String) { lock.withLock { _items.append(value) } }
+}
+
+private final class ConfigurableHwRPCTransport: OwoSpeakRPCTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private let leaseError: Error?
+    private var _calledActions: [String] = []
+    private var _publishedMutes: [Bool] = []
+
+    init(leaseError: Error?) {
+        self.leaseError = leaseError
+    }
+
+    var calledActions: [String] { lock.withLock { _calledActions } }
+    var publishedMutes: [Bool] { lock.withLock { _publishedMutes } }
+
+    func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
+        if method == "state.publish" {
+            if let muted = params["payload"]?.objectValue?["muted"]?.boolValue {
+                lock.withLock { _publishedMutes.append(muted) }
+            }
+            return ["ok": .bool(true)]
+        }
+        if method == "service.call", let action = params["action"]?.stringValue {
+            lock.withLock { _calledActions.append(action) }
+            if action == "lease_acquire", let leaseError {
+                throw leaseError
+            }
+            return ["ok": .bool(true)]
+        }
+        return ["ok": .bool(true)]
+    }
 }
