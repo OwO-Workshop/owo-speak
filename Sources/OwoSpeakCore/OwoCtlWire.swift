@@ -490,19 +490,29 @@ public struct CaptureRequest: Sendable, Equatable, Codable {
     }
 
     public func validate(expectedSurface: String? = "speak") throws {
+        let allowed: Set<String>? = expectedSurface.map { [$0] }
+        try validate(allowedSurfaces: allowed, defaultWidth: 320, defaultHeight: 64)
+    }
+
+    public func validate(
+        allowedSurfaces: Set<String>?,
+        defaultWidth: UInt32 = 320,
+        defaultHeight: UInt32 = 64
+    ) throws {
         if let surface {
             guard OwoCtlValidators.isValidSurfaceID(surface) else {
                 throw OwoCtlError.invalidParams("invalid surface id '\(surface)'")
             }
-            if let expectedSurface, surface != expectedSurface {
-                throw OwoCtlError.invalidParams("surface '\(surface)' does not match '\(expectedSurface)'")
+            if let allowedSurfaces, !allowedSurfaces.contains(surface) {
+                let expectedList = allowedSurfaces.sorted().joined(separator: ", ")
+                throw OwoCtlError.invalidParams("surface '\(surface)' does not match allowed surfaces [\(expectedList)]")
             }
         }
         if let outPath {
             try OwoCtlValidators.validateSafePath(outPath)
         }
-        let resolvedW = width ?? 320
-        let resolvedH = height ?? 64
+        let resolvedW = width ?? defaultWidth
+        let resolvedH = height ?? defaultHeight
         let resolvedScale = scale ?? 2.0
         guard (1...UInt32(OwoCtlConstants.maxCapturePixelDimension)).contains(resolvedW) else {
             throw OwoCtlError.invalidParams("capture width \(resolvedW) outside 1..=\(OwoCtlConstants.maxCapturePixelDimension)")

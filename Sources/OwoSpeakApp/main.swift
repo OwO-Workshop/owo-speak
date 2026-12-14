@@ -331,8 +331,8 @@ private func synthesizeCmdV() {
     keyUp.post(tap: .cghidEventTap)
 }
 
-private func deliverTranscriptToClipboardAndApp(_ text: String) -> Bool {
-    let canAutoPaste = AXIsProcessTrusted()
+private func deliverTranscriptToClipboardAndApp(_ text: String, autoPaste: Bool) -> Bool {
+    let shouldAutoPaste = autoPaste && AXIsProcessTrusted()
     DispatchQueue.main.async {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
@@ -340,13 +340,13 @@ private func deliverTranscriptToClipboardAndApp(_ text: String) -> Bool {
             logStderr("Warning: owo-speak failed to copy transcript to clipboard.")
             return
         }
-        if canAutoPaste {
+        if shouldAutoPaste {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(40)) {
                 synthesizeCmdV()
             }
         }
     }
-    return canAutoPaste
+    return shouldAutoPaste
 }
 
 private func makeWindowTickTimer(
@@ -382,12 +382,35 @@ private func enqueueCancelDictation(on queue: DispatchQueue, controller: SpeakCo
     }
 }
 
-private func enqueueToggleDictation(on queue: DispatchQueue, controller: SpeakController) {
+private func enqueueToggleDictation(
+    on queue: DispatchQueue,
+    controller: SpeakController,
+    language: String,
+    activeTarget: String = "pill:status_badge"
+) {
     SpeakDetachedDispatch.async(on: queue) {
         do {
-            try controller.toggleDictation(activeTarget: "pill:status_badge")
+            _ = try controller.toggleDictationWithOutcome(activeTarget: activeTarget, language: language)
         } catch {
             logStderr("Error: owo-speak panel action failed: \(error)")
+        }
+    }
+}
+
+private func enqueueToggleMeeting(
+    on queue: DispatchQueue,
+    controller: SpeakController,
+    language: String
+) {
+    SpeakDetachedDispatch.async(on: queue) {
+        do {
+            if controller.currentMeeting != nil {
+                _ = try controller.stopMeeting()
+            } else {
+                _ = try controller.startMeeting(title: "Local Meeting", language: language)
+            }
+        } catch {
+            logStderr("Error: owo-speak meeting action failed: \(error)")
         }
     }
 }
@@ -396,11 +419,12 @@ private func enqueueStartDictation(
     on queue: DispatchQueue,
     controller: SpeakController,
     trigger: String,
+    language: String,
     onFinished: @escaping @MainActor @Sendable (Bool) -> Void
 ) {
     SpeakDetachedDispatch.async(on: queue) {
         do {
-            _ = try controller.startDictation(activeTarget: trigger)
+            _ = try controller.startDictation(activeTarget: trigger, language: language)
         } catch {
             logStderr("Error: owo-speak hotkey start failed: \(error)")
         }
@@ -429,9 +453,9 @@ private func enqueueResetDoneToIdle(on queue: DispatchQueue, controller: SpeakCo
     }
 }
 
-private func makeDictationDeliveryHandler() -> @Sendable (SpeakRecord) -> Bool {
+private func makeDictationDeliveryHandler(dispatcher: SpeakServiceDispatcher) -> @Sendable (SpeakRecord) -> Bool {
     { record in
-        deliverTranscriptToClipboardAndApp(record.text)
+        deliverTranscriptToClipboardAndApp(record.text, autoPaste: dispatcher.latestConfig.autoPaste)
     }
 }
 
@@ -458,7 +482,71 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 enqueueCancelDictation(on: actionQueue, controller: controller)
             },
             onStatusTap: {
-                enqueueToggleDictation(on: actionQueue, controller: controller)
+                enqueueToggleDictation(
+                    on: actionQueue,
+                    controller: controller,
+                    language: dispatcher.latestConfig.language
+                )
+            }
+        )
+
+        let studioViewModel = SpeakStudioViewModel(
+            vault: controller.vault,
+            skin: stack.skinRegistry.currentSkin,
+            config: dispatcher.latestConfig,
+            isNativeMinimalOnlyEnforced: stack.skinRegistry.isNativeMinimalOnlyEnforced,
+            onVaultMutated: {
+                SpeakDetachedDispatch.async(on: actionQueue) {
+                    controller.republishCurrentState()
+                }
+            },
+            onToggleDictation: {
+                enqueueToggleDictation(
+                    on: actionQueue,
+                    controller: controller,
+                    language: dispatcher.latestConfig.language,
+                    activeTarget: "studio:dock_dictation"
+                )
+            },
+            onToggleMeeting: {
+                enqueueToggleMeeting(
+                    on: actionQueue,
+                    controller: controller,
+                    language: dispatcher.latestConfig.language
+                )
+            },
+            onUpdateSetting: { key, value in
+                try dispatcher.applyLocalUserSetting(key: key, value: value)
+            }
+        )
+        let studioController = SpeakStudioWindowController(viewModel: studioViewModel)
+
+        var quitHandler: (@MainActor () -> Void)?
+        let statusItemController = SpeakStatusItemController(
+            skin: stack.skinRegistry.currentSkin,
+            onToggleStudioWindow: {
+                studioController.toggle()
+            },
+            onOpenStudioWindow: {
+                studioController.open()
+            },
+            onToggleDictation: {
+                enqueueToggleDictation(
+                    on: actionQueue,
+                    controller: controller,
+                    language: dispatcher.latestConfig.language,
+                    activeTarget: "menubar:dictation"
+                )
+            },
+            onToggleMeeting: {
+                enqueueToggleMeeting(
+                    on: actionQueue,
+                    controller: controller,
+                    language: dispatcher.latestConfig.language
+                )
+            },
+            onQuit: {
+                quitHandler?()
             }
         )
 
@@ -474,7 +562,8 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 enqueueStartDictation(
                     on: actionQueue,
                     controller: controller,
-                    trigger: trigger
+                    trigger: trigger,
+                    language: dispatcher.latestConfig.language
                 ) { isListening in
                     hotkeyMonitor.finishStart(isListening: isListening)
                 }
@@ -486,14 +575,17 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         }
 
         if opts.useLiveAudio {
-            controller.onDictationDelivered = makeDictationDeliveryHandler()
+            controller.onDictationDelivered = makeDictationDeliveryHandler(dispatcher: dispatcher)
         }
 
         // Read the locked current state/skin on MainActor so out-of-order background callbacks converge to latest.
-        controller.onStateChange = SpeakDetachedDispatch.bridgeToMainActor { [weak controller, weak panelHost] in
-            guard let controller, let panelHost else { return }
+        controller.onStateChange = SpeakDetachedDispatch.bridgeToMainActor { [weak controller, weak panelHost, weak statusItemController, weak studioController] in
+            guard let controller else { return }
             let latest = controller.currentState
-            panelHost.apply(state: latest)
+            let meeting = controller.currentMeeting
+            panelHost?.apply(state: latest)
+            statusItemController?.apply(state: latest, activeMeeting: meeting)
+            studioController?.apply(state: latest, activeMeeting: meeting)
             hotkeyMonitor.syncState(latest)
             if opts.useLiveAudio {
                 doneAutoReset.handleStateChange(latest) { [weak controller] in
@@ -502,15 +594,30 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 }
             }
         }
-        dispatcher.onSkinChange = SpeakDetachedDispatch.bridgeToMainActor { [weak panelHost] in
-            panelHost?.apply(skin: stack.skinRegistry.currentSkin)
+        dispatcher.onSkinChange = SpeakDetachedDispatch.bridgeToMainActor { [weak panelHost, weak statusItemController, weak studioController] in
+            let latestSkin = stack.skinRegistry.currentSkin
+            panelHost?.apply(skin: latestSkin)
+            statusItemController?.apply(skin: latestSkin)
+            studioController?.apply(skin: latestSkin)
         }
-        dispatcher.onConfigApplied = SpeakDetachedDispatch.bridgeToMainActor { [weak panelHost] in
-            guard let panelHost else { return }
-            let nextPosition = SpeakPanelPosition.resolve(dispatcher.latestConfig.panelPosition)
-            if panelHost.appliedPosition != nextPosition {
-                panelHost.applyPosition(nextPosition)
+        dispatcher.onConfigApplied = SpeakDetachedDispatch.bridgeToMainActor { [weak panelHost, weak studioController] in
+            let latestConfig = dispatcher.latestConfig
+            if let panelHost {
+                let nextPosition = SpeakPanelPosition.resolve(latestConfig.panelPosition)
+                if panelHost.appliedPosition != nextPosition {
+                    panelHost.applyPosition(nextPosition)
+                }
             }
+            studioController?.apply(
+                config: latestConfig,
+                isNativeMinimalOnlyEnforced: stack.skinRegistry.isNativeMinimalOnlyEnforced
+            )
+        }
+        dispatcher.onPanelOpen = SpeakDetachedDispatch.bridgeToMainActorValue { [weak studioController] tab in
+            studioController?.open(tab: tab)
+        }
+        dispatcher.onPanelClose = SpeakDetachedDispatch.bridgeToMainActor { [weak studioController] in
+            studioController?.close()
         }
 
         if opts.useLiveAudio {
@@ -538,9 +645,13 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             controller.onDictationDelivered = nil
             dispatcher.onSkinChange = nil
             dispatcher.onConfigApplied = nil
+            dispatcher.onPanelOpen = nil
+            dispatcher.onPanelClose = nil
             hotkeyMonitor.stop()
             sigintSource.cancel()
             sigtermSource.cancel()
+            studioController.close()
+            statusItemController.remove()
             panelHost.hide()
             stack.inboundSession?.close()
             if app.isRunning {
@@ -560,6 +671,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 }
             }
         }
+        quitHandler = stopApp
 
         signal(SIGINT, SIG_IGN)
         signal(SIGTERM, SIG_IGN)

@@ -1,0 +1,1563 @@
+import AppKit
+import ApplicationServices
+@preconcurrency import AVFoundation
+import CoreGraphics
+import Foundation
+import OwoSpeakCore
+@preconcurrency import Speech
+
+/// Read-only macOS privacy permission statuses displayed in the Settings tab.
+public struct SpeakPermissionsSnapshot: Sendable, Equatable, Hashable {
+    public let micGranted: Bool
+    public let speechGranted: Bool
+    public let accessibilityTrusted: Bool
+
+    public init(micGranted: Bool, speechGranted: Bool, accessibilityTrusted: Bool) {
+        self.micGranted = micGranted
+        self.speechGranted = speechGranted
+        self.accessibilityTrusted = accessibilityTrusted
+    }
+
+    public static func current() -> SpeakPermissionsSnapshot {
+        SpeakPermissionsSnapshot(
+            micGranted: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+            speechGranted: SFSpeechRecognizer.authorizationStatus() == .authorized,
+            accessibilityTrusted: AXIsProcessTrusted()
+        )
+    }
+}
+
+/// Immutable snapshot of Studio Window state used by offscreen `surface: "speak-panel"` PNG capture.
+public struct SpeakStudioCaptureSnapshot: Sendable, Equatable {
+    public let selectedTab: SpeakPanelTab
+    public let isPinned: Bool
+    public let state: SpeakState
+    public let activeMeeting: MeetingSession?
+    public let dictations: [SpeakRecord]
+    public let meetings: [SpeakRecord]
+    public let snippets: [SpeakSnippetRecord]
+    public let config: SpeakRuntimeConfig
+    public let isNativeMinimalOnlyEnforced: Bool
+    public let permissions: SpeakPermissionsSnapshot
+    public let vaultDisplayPath: String
+
+    public init(
+        selectedTab: SpeakPanelTab = .dictations,
+        isPinned: Bool = false,
+        state: SpeakState = .idle,
+        activeMeeting: MeetingSession? = nil,
+        dictations: [SpeakRecord] = [],
+        meetings: [SpeakRecord] = [],
+        snippets: [SpeakSnippetRecord] = [],
+        config: SpeakRuntimeConfig = .defaultConfig,
+        isNativeMinimalOnlyEnforced: Bool = false,
+        permissions: SpeakPermissionsSnapshot = SpeakPermissionsSnapshot(
+            micGranted: true,
+            speechGranted: true,
+            accessibilityTrusted: true
+        ),
+        vaultDisplayPath: String = "~/.owo/products/speak"
+    ) {
+        self.selectedTab = selectedTab
+        self.isPinned = isPinned
+        self.state = state
+        self.activeMeeting = activeMeeting
+        self.dictations = dictations
+        self.meetings = meetings
+        self.snippets = snippets
+        self.config = config
+        self.isNativeMinimalOnlyEnforced = isNativeMinimalOnlyEnforced
+        self.permissions = permissions
+        self.vaultDisplayPath = vaultDisplayPath
+    }
+}
+
+/// Pure, testable `@MainActor` view-model backing Variant C — Minimal Pinnable Studio Window.
+@MainActor
+public final class SpeakStudioViewModel {
+    public static let navigationOrder: [SpeakPanelTab] = SpeakStudioLayout.navigationOrder
+
+    public let vault: SpeakVault
+    public private(set) var selectedTab: SpeakPanelTab = .dictations
+    public private(set) var isPinned: Bool = false
+    public private(set) var isVisible: Bool = false
+    public private(set) var speakState: SpeakState = .idle
+    public private(set) var activeMeeting: MeetingSession?
+    public private(set) var dictations: [SpeakRecord] = []
+    public private(set) var meetings: [SpeakRecord] = []
+    public private(set) var snippets: [SpeakSnippetRecord] = []
+    public private(set) var selectedRecordID: String?
+    public private(set) var config: SpeakRuntimeConfig
+    public private(set) var skin: any SpeakSkin
+    public private(set) var isNativeMinimalOnlyEnforced: Bool
+    public private(set) var permissions: SpeakPermissionsSnapshot
+    public private(set) var lastCopiedText: String?
+    public private(set) var lastErrorMessage: String?
+
+    private let permissionsProvider: @MainActor () -> SpeakPermissionsSnapshot
+    private let copyToClipboard: @MainActor (String) -> Bool
+    private let onVaultMutated: @MainActor () -> Void
+    private let onToggleDictationAction: @MainActor () -> Void
+    private let onToggleMeetingAction: @MainActor () -> Void
+    private let onUpdateSettingAction: @MainActor (String, JSONValue) throws -> SpeakRuntimeConfig
+    private let onOpenSystemSettingsAction: @MainActor () -> Void
+    private let onRevealVaultAction: @MainActor (URL) -> Void
+
+    public var onDidChange: (@MainActor () -> Void)?
+
+    public init(
+        vault: SpeakVault,
+        skin: any SpeakSkin,
+        config: SpeakRuntimeConfig,
+        isNativeMinimalOnlyEnforced: Bool = false,
+        permissionsProvider: @escaping @MainActor () -> SpeakPermissionsSnapshot = SpeakPermissionsSnapshot.current,
+        copyToClipboard: @escaping @MainActor (String) -> Bool = SpeakStudioViewModel.defaultCopyToClipboard,
+        onVaultMutated: @escaping @MainActor () -> Void = {},
+        onToggleDictation: @escaping @MainActor () -> Void = {},
+        onToggleMeeting: @escaping @MainActor () -> Void = {},
+        onUpdateSetting: @escaping @MainActor (String, JSONValue) throws -> SpeakRuntimeConfig,
+        onOpenSystemSettings: @escaping @MainActor () -> Void = SpeakStudioViewModel.defaultOpenSystemSettings,
+        onRevealVault: @escaping @MainActor (URL) -> Void = SpeakStudioViewModel.defaultRevealVault
+    ) {
+        self.vault = vault
+        self.skin = skin
+        self.config = config
+        self.isNativeMinimalOnlyEnforced = isNativeMinimalOnlyEnforced
+        self.permissionsProvider = permissionsProvider
+        self.permissions = permissionsProvider()
+        self.copyToClipboard = copyToClipboard
+        self.onVaultMutated = onVaultMutated
+        self.onToggleDictationAction = onToggleDictation
+        self.onToggleMeetingAction = onToggleMeeting
+        self.onUpdateSettingAction = onUpdateSetting
+        self.onOpenSystemSettingsAction = onOpenSystemSettings
+        self.onRevealVaultAction = onRevealVault
+        refreshVault()
+    }
+
+    public var windowLevel: NSWindow.Level {
+        isPinned ? .floating : .normal
+    }
+
+    public var isDictating: Bool {
+        speakState.isListening && activeMeeting == nil
+    }
+
+    public var isRecordingMeeting: Bool {
+        activeMeeting != nil && speakState.isListening
+    }
+
+    public var dictationButtonTitle: String {
+        isDictating ? "End Dictation" : "Start Dictation (⌘O)"
+    }
+
+    public var meetingButtonTitle: String {
+        isRecordingMeeting ? "End Meeting" : "Start Meeting"
+    }
+
+    public var canToggleDictation: Bool {
+        !isRecordingMeeting
+    }
+
+    public var canToggleMeeting: Bool {
+        !isDictating
+    }
+
+    public var showAppearanceSetting: Bool {
+        !isNativeMinimalOnlyEnforced
+    }
+
+    public var meetingElapsedMMSS: String? {
+        guard isRecordingMeeting else { return nil }
+        if case .listening(_, let elapsedMs, _) = speakState {
+            return SpeakStatusBarPresentation.formatMMSS(elapsedMs: elapsedMs)
+        }
+        return "00:00"
+    }
+
+    /// Boring mode strictly omits OwO/Buddy jargon; Fun mode displays the studio brand in mono uppercase.
+    public var brandTitle: String {
+        skin.usesPixelAssets ? "OWO SPEAK" : "Speak"
+    }
+
+    public var statusBadgeText: String {
+        if let mmss = meetingElapsedMMSS {
+            return skin.usesPixelAssets ? "MEETING \(mmss)" : "Meeting \(mmss)"
+        }
+        switch speakState {
+        case .idle:
+            return skin.usesPixelAssets ? "READY" : "Ready"
+        case .listening:
+            return skin.usesPixelAssets ? "LISTENING" : "Listening"
+        case .transcribing:
+            return skin.usesPixelAssets ? "LOCAL ANE" : "Transcribing"
+        case .done(_, let inserted):
+            if skin.usesPixelAssets {
+                return inserted ? "DONE" : "COPIED"
+            }
+            return inserted ? "Done" : "Copied"
+        case .error:
+            return skin.usesPixelAssets ? "ERROR" : "Error"
+        }
+    }
+
+    public var vaultDisplayPath: String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let path = vault.rootDirectory.path
+        if path == home {
+            return "~"
+        }
+        if path.hasPrefix(home + "/") {
+            return "~" + String(path.dropFirst(home.count))
+        }
+        return path
+    }
+
+    public static func title(for tab: SpeakPanelTab) -> String {
+        switch tab {
+        case .dictations: return "Dictations"
+        case .meetings: return "Meetings"
+        case .snippets: return "Snippets"
+        case .settings: return "Settings"
+        }
+    }
+
+    public func setVisible(_ visible: Bool) {
+        isVisible = visible
+        if visible {
+            permissions = permissionsProvider()
+            refreshVault()
+        }
+        onDidChange?()
+    }
+
+    public func selectTab(_ tab: SpeakPanelTab) {
+        selectedTab = tab
+        lastErrorMessage = nil
+        if tab == .settings {
+            permissions = permissionsProvider()
+        } else {
+            refreshVault()
+        }
+        onDidChange?()
+    }
+
+    @discardableResult
+    public func togglePin() -> NSWindow.Level {
+        isPinned.toggle()
+        onDidChange?()
+        return windowLevel
+    }
+
+    public func toggleRecordSelection(id: String) {
+        selectedRecordID = (selectedRecordID == id) ? nil : id
+        onDidChange?()
+    }
+
+    public func apply(state: SpeakState, activeMeeting: MeetingSession?) {
+        let previousKind = speakState.kindName
+        self.speakState = state
+        self.activeMeeting = activeMeeting
+        if case .done = state, previousKind != "done" {
+            refreshVault()
+        }
+        onDidChange?()
+    }
+
+    public func apply(skin: any SpeakSkin) {
+        self.skin = skin
+        onDidChange?()
+    }
+
+    public func apply(config: SpeakRuntimeConfig, isNativeMinimalOnlyEnforced: Bool) {
+        self.config = config
+        self.isNativeMinimalOnlyEnforced = isNativeMinimalOnlyEnforced
+        onDidChange?()
+    }
+
+    public func refreshVault() {
+        do {
+            let loadedDictations = try vault.listRecords(kind: .dictation)
+            let loadedMeetings = try vault.listRecords(kind: .meeting)
+            let loadedSnippets = try vault.listSnippets()
+            dictations = loadedDictations.sorted { lhs, rhs in
+                if lhs.createdAtMs != rhs.createdAtMs { return lhs.createdAtMs > rhs.createdAtMs }
+                return lhs.id > rhs.id
+            }
+            meetings = loadedMeetings.sorted { lhs, rhs in
+                if lhs.createdAtMs != rhs.createdAtMs { return lhs.createdAtMs > rhs.createdAtMs }
+                return lhs.id > rhs.id
+            }
+            snippets = loadedSnippets.sorted { lhs, rhs in
+                if lhs.updated_at_ms != rhs.updated_at_ms { return lhs.updated_at_ms > rhs.updated_at_ms }
+                return lhs.id > rhs.id
+            }
+            if let sel = selectedRecordID,
+               !dictations.contains(where: { $0.id == sel }),
+               !meetings.contains(where: { $0.id == sel }) {
+                selectedRecordID = nil
+            }
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = "Vault read failed: \(error)"
+        }
+    }
+
+    @discardableResult
+    public func copyDictation(id: String) -> Bool {
+        guard let rec = dictations.first(where: { $0.id == id }) else { return false }
+        return performCopy(rec.text)
+    }
+
+    @discardableResult
+    public func deleteDictation(id: String) -> Bool {
+        do {
+            let deleted = try vault.deleteRecord(id: id, kind: .dictation)
+            if deleted {
+                onVaultMutated()
+            }
+            refreshVault()
+            onDidChange?()
+            return deleted
+        } catch {
+            lastErrorMessage = "Delete failed: \(error)"
+            onDidChange?()
+            return false
+        }
+    }
+
+    @discardableResult
+    public func copyMeeting(id: String) -> Bool {
+        guard let rec = meetings.first(where: { $0.id == id }) else { return false }
+        return performCopy(rec.text)
+    }
+
+    @discardableResult
+    public func deleteMeeting(id: String) -> Bool {
+        do {
+            let deleted = try vault.deleteRecord(id: id, kind: .meeting)
+            if deleted {
+                onVaultMutated()
+            }
+            refreshVault()
+            onDidChange?()
+            return deleted
+        } catch {
+            lastErrorMessage = "Delete failed: \(error)"
+            onDidChange?()
+            return false
+        }
+    }
+
+    @discardableResult
+    public func addSnippet(trigger: String, expansion: String) -> SpeakSnippetRecord? {
+        let trimmedTrigger = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTrigger.isEmpty else {
+            lastErrorMessage = "Trigger cannot be empty."
+            onDidChange?()
+            return nil
+        }
+        let nowMs = Int64(SpeakWallClock.nowUnixMs())
+        let snippet = SpeakSnippetRecord(
+            id: "snip-\(nowMs)-\(UUID().uuidString.prefix(8).lowercased())",
+            trigger: trimmedTrigger,
+            expansion: expansion,
+            enabled: true,
+            created_at_ms: nowMs,
+            updated_at_ms: nowMs
+        )
+        do {
+            try vault.upsertSnippet(snippet)
+            onVaultMutated()
+            refreshVault()
+            onDidChange?()
+            return snippet
+        } catch {
+            lastErrorMessage = "Save snippet failed: \(error)"
+            onDidChange?()
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func copySnippet(id: String) -> Bool {
+        guard let snippet = snippets.first(where: { $0.id == id }) else { return false }
+        return performCopy(snippet.expansion)
+    }
+
+    @discardableResult
+    public func deleteSnippet(id: String) -> Bool {
+        do {
+            let deleted = try vault.deleteSnippet(id: id)
+            if deleted {
+                onVaultMutated()
+            }
+            refreshVault()
+            onDidChange?()
+            return deleted
+        } catch {
+            lastErrorMessage = "Delete snippet failed: \(error)"
+            onDidChange?()
+            return false
+        }
+    }
+
+    public func toggleDictation() {
+        guard canToggleDictation else { return }
+        onToggleDictationAction()
+    }
+
+    public func toggleMeeting() {
+        guard canToggleMeeting else { return }
+        onToggleMeetingAction()
+    }
+
+    @discardableResult
+    public func updateSetting(key: String, value: JSONValue) -> Bool {
+        do {
+            let updated = try onUpdateSettingAction(key, value)
+            config = updated
+            lastErrorMessage = nil
+            onDidChange?()
+            return true
+        } catch {
+            lastErrorMessage = "Setting update failed: \(error)"
+            onDidChange?()
+            return false
+        }
+    }
+
+    public func openSystemSettings() {
+        onOpenSystemSettingsAction()
+    }
+
+    public func revealVault() {
+        onRevealVaultAction(vault.rootDirectory)
+    }
+
+    public func makeCaptureSnapshot() -> SpeakStudioCaptureSnapshot {
+        SpeakStudioCaptureSnapshot(
+            selectedTab: selectedTab,
+            isPinned: isPinned,
+            state: speakState,
+            activeMeeting: activeMeeting,
+            dictations: dictations,
+            meetings: meetings,
+            snippets: snippets,
+            config: config,
+            isNativeMinimalOnlyEnforced: isNativeMinimalOnlyEnforced,
+            permissions: permissions,
+            vaultDisplayPath: vaultDisplayPath
+        )
+    }
+
+    private func performCopy(_ text: String) -> Bool {
+        let ok = copyToClipboard(text)
+        if ok {
+            lastCopiedText = text
+            lastErrorMessage = nil
+        } else {
+            lastErrorMessage = "Clipboard copy failed."
+        }
+        onDidChange?()
+        return ok
+    }
+
+    public static func defaultCopyToClipboard(_ text: String) -> Bool {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        return pb.setString(text, forType: .string)
+    }
+
+    public static func defaultOpenSystemSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public static func defaultRevealVault(_ url: URL) {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+}
+
+/// Borderless `NSPanel` subclass that accepts key/main focus for Snippets text fields while keeping `660x462` geometry exact.
+@MainActor
+private final class SpeakStudioPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+@MainActor
+private final class FlippedStudioView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// Native AppKit Variant C — Minimal Pinnable Studio Window (`660x462`, `172px` left rail).
+///
+/// Zero WebViews, zero external UI dependencies, zero network calls.
+@MainActor
+public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
+    public let layout: SpeakStudioLayout
+    public let viewModel: SpeakStudioViewModel
+
+    private let panel: SpeakStudioPanel
+    private let rootView: FlippedStudioView
+    private let leftRailView: FlippedStudioView
+    private let dividerView: NSView
+    private let topHeaderView: FlippedStudioView
+    private let headerDividerView: NSView
+    private let contentHostView: FlippedStudioView
+
+    private let brandTitleLabel: NSTextField
+    private let statusBadgeLabel: NSTextField
+    private var navButtons: [SpeakPanelTab: NSButton] = [:]
+    private let dockDictationButton: NSButton
+    private let dockMeetingButton: NSButton
+
+    private let headerTitleLabel: NSTextField
+    private let headerFeedbackLabel: NSTextField
+    private let pinButton: NSButton
+    private let closeButton: NSButton
+
+    private var snippetTriggerField: NSTextField?
+    private var snippetExpansionField: NSTextField?
+    private var copiedResetGeneration: UInt64 = 0
+    private var showingCopiedBadge = false
+    private var lastRenderedTab: SpeakPanelTab?
+    private var lastRenderedRecordSignature: Int = 0
+
+    public var windowFrame: NSRect { panel.frame }
+    public var windowLevel: NSWindow.Level { panel.level }
+    public var isVisible: Bool { viewModel.isVisible }
+
+    public init(
+        viewModel: SpeakStudioViewModel,
+        layout: SpeakStudioLayout = SpeakStudioLayout()
+    ) {
+        self.viewModel = viewModel
+        self.layout = layout
+
+        let contentRect = NSRect(x: 0, y: 0, width: layout.width, height: layout.height)
+        let panel = SpeakStudioPanel(
+            contentRect: contentRect,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: true
+        )
+        panel.level = viewModel.windowLevel
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isMovableByWindowBackground = true
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+
+        let rootView = FlippedStudioView(frame: contentRect)
+        rootView.wantsLayer = true
+        rootView.layer?.masksToBounds = true
+
+        let leftRailView = FlippedStudioView(frame: Self.nsRect(layout.leftRail))
+        leftRailView.wantsLayer = true
+
+        let dividerView = NSView(frame: NSRect(x: layout.leftRail.width, y: 0, width: 1, height: layout.height))
+        dividerView.wantsLayer = true
+
+        let topHeaderView = FlippedStudioView(frame: Self.nsRect(layout.topHeader))
+        topHeaderView.wantsLayer = true
+
+        let headerDividerView = NSView(
+            frame: NSRect(
+                x: layout.topHeader.x,
+                y: layout.topHeader.height - 1,
+                width: layout.topHeader.width,
+                height: 1
+            )
+        )
+        headerDividerView.wantsLayer = true
+
+        let contentHostView = FlippedStudioView(frame: Self.nsRect(layout.contentPane))
+        contentHostView.wantsLayer = true
+
+        let brandTitleLabel = Self.makeLabel(frame: NSRect(
+            x: layout.brandHeader.x,
+            y: layout.brandHeader.y,
+            width: layout.brandHeader.width,
+            height: 20
+        ))
+        let statusBadgeLabel = Self.makeLabel(frame: NSRect(
+            x: layout.brandHeader.x,
+            y: layout.brandHeader.y + 21,
+            width: layout.brandHeader.width,
+            height: 16
+        ))
+
+        let dockDictationButton = Self.makeActionButton(
+            title: viewModel.dictationButtonTitle,
+            frame: Self.nsRect(layout.dockDictationButton)
+        )
+        let dockMeetingButton = Self.makeActionButton(
+            title: viewModel.meetingButtonTitle,
+            frame: Self.nsRect(layout.dockMeetingButton)
+        )
+
+        let headerTitleLabel = Self.makeLabel(frame: NSRect(
+            x: 16,
+            y: 10,
+            width: 180,
+            height: 20
+        ))
+        let headerFeedbackLabel = Self.makeLabel(frame: NSRect(
+            x: 196,
+            y: 11,
+            width: max(40, layout.pinButton.x - layout.topHeader.x - 204),
+            height: 18
+        ))
+        headerFeedbackLabel.alignment = .right
+
+        let pinFrame = NSRect(
+            x: layout.pinButton.x - layout.topHeader.x,
+            y: layout.pinButton.y,
+            width: layout.pinButton.width,
+            height: layout.pinButton.height
+        )
+        let closeFrame = NSRect(
+            x: layout.closeButton.x - layout.topHeader.x,
+            y: layout.closeButton.y,
+            width: layout.closeButton.width,
+            height: layout.closeButton.height
+        )
+        let pinButton = Self.makeActionButton(title: "Pin", frame: pinFrame)
+        let closeButton = Self.makeActionButton(title: "×", frame: closeFrame)
+
+        self.panel = panel
+        self.rootView = rootView
+        self.leftRailView = leftRailView
+        self.dividerView = dividerView
+        self.topHeaderView = topHeaderView
+        self.headerDividerView = headerDividerView
+        self.contentHostView = contentHostView
+        self.brandTitleLabel = brandTitleLabel
+        self.statusBadgeLabel = statusBadgeLabel
+        self.dockDictationButton = dockDictationButton
+        self.dockMeetingButton = dockMeetingButton
+        self.headerTitleLabel = headerTitleLabel
+        self.headerFeedbackLabel = headerFeedbackLabel
+        self.pinButton = pinButton
+        self.closeButton = closeButton
+
+        super.init()
+
+        leftRailView.addSubview(brandTitleLabel)
+        leftRailView.addSubview(statusBadgeLabel)
+
+        for (idx, tab) in SpeakStudioLayout.navigationOrder.enumerated() {
+            let rect = layout.navItems[idx]
+            let btn = Self.makeActionButton(title: SpeakStudioViewModel.title(for: tab), frame: Self.nsRect(rect))
+            btn.alignment = .left
+            btn.tag = idx
+            btn.target = self
+            btn.action = #selector(handleNavTap(_:))
+            leftRailView.addSubview(btn)
+            navButtons[tab] = btn
+        }
+
+        dockDictationButton.target = self
+        dockDictationButton.action = #selector(handleDockDictationTap(_:))
+        dockMeetingButton.target = self
+        dockMeetingButton.action = #selector(handleDockMeetingTap(_:))
+        leftRailView.addSubview(dockDictationButton)
+        leftRailView.addSubview(dockMeetingButton)
+
+        pinButton.target = self
+        pinButton.action = #selector(handlePinTap(_:))
+        closeButton.target = self
+        closeButton.action = #selector(handleCloseTap(_:))
+        topHeaderView.addSubview(headerTitleLabel)
+        topHeaderView.addSubview(headerFeedbackLabel)
+        topHeaderView.addSubview(pinButton)
+        topHeaderView.addSubview(closeButton)
+
+        rootView.addSubview(leftRailView)
+        rootView.addSubview(topHeaderView)
+        rootView.addSubview(contentHostView)
+        rootView.addSubview(dividerView)
+        rootView.addSubview(headerDividerView)
+        panel.contentView = rootView
+
+        if let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
+            let x = (visible.midX - layout.width / 2.0).rounded()
+            let y = (visible.midY - layout.height / 2.0).rounded()
+            panel.setFrameOrigin(NSPoint(x: x, y: y))
+        }
+
+        viewModel.onDidChange = { [weak self] in
+            self?.renderAll()
+        }
+        renderAll()
+    }
+
+    public func open(tab: SpeakPanelTab? = nil, activateApp: Bool = true) {
+        if let tab {
+            viewModel.selectTab(tab)
+        }
+        viewModel.setVisible(true)
+        panel.level = viewModel.windowLevel
+        if activateApp {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        panel.makeKeyAndOrderFront(nil)
+        renderAll(forceContentRebuild: true)
+    }
+
+    public func close() {
+        viewModel.setVisible(false)
+        panel.orderOut(nil)
+    }
+
+    public func toggle(activateApp: Bool = true) {
+        if viewModel.isVisible {
+            close()
+        } else {
+            open(tab: nil, activateApp: activateApp)
+        }
+    }
+
+    @discardableResult
+    public func togglePin() -> NSWindow.Level {
+        let nextLevel = viewModel.togglePin()
+        panel.level = nextLevel
+        return nextLevel
+    }
+
+    public func apply(state: SpeakState, activeMeeting: MeetingSession?) {
+        viewModel.apply(state: state, activeMeeting: activeMeeting)
+    }
+
+    public func apply(skin: any SpeakSkin) {
+        viewModel.apply(skin: skin)
+        renderAll(forceContentRebuild: true)
+    }
+
+    public func apply(config: SpeakRuntimeConfig, isNativeMinimalOnlyEnforced: Bool) {
+        viewModel.apply(config: config, isNativeMinimalOnlyEnforced: isNativeMinimalOnlyEnforced)
+        renderAll(forceContentRebuild: true)
+    }
+
+    // MARK: - Rendering
+
+    private func renderAll(forceContentRebuild: Bool = false) {
+        let skin = viewModel.skin
+        let tokens = skin.themeTokens
+        let isFun = skin.usesPixelAssets
+        let cornerRadius: CGFloat = isFun ? 0.0 : 10.0
+        let controlRadius: CGFloat = isFun ? 0.0 : 6.0
+
+        panel.level = viewModel.windowLevel
+        panel.appearance = NSAppearance(named: skin.isLightAppearance ? .aqua : .darkAqua)
+
+        rootView.layer?.backgroundColor = Self.cgColor(tokens.bg)
+        rootView.layer?.cornerRadius = cornerRadius
+        rootView.layer?.borderWidth = CGFloat(tokens.borderPx)
+        rootView.layer?.borderColor = Self.cgColor(tokens.border)
+
+        leftRailView.layer?.backgroundColor = Self.cgColor(tokens.panel)
+        topHeaderView.layer?.backgroundColor = Self.cgColor(tokens.panel)
+        contentHostView.layer?.backgroundColor = Self.cgColor(tokens.bg)
+        dividerView.layer?.backgroundColor = Self.cgColor(tokens.border)
+        headerDividerView.layer?.backgroundColor = Self.cgColor(tokens.border)
+
+        brandTitleLabel.stringValue = viewModel.brandTitle
+        brandTitleLabel.font = Self.headerFont(size: 14, monospace: isFun)
+        brandTitleLabel.textColor = Self.nsColor(tokens.text)
+
+        statusBadgeLabel.stringValue = viewModel.statusBadgeText
+        statusBadgeLabel.font = Self.bodyFont(size: 11, monospace: isFun, bold: viewModel.isRecordingMeeting)
+        let badgeColor: RGBA8Color = viewModel.isRecordingMeeting
+            ? tokens.err
+            : (viewModel.isDictating ? tokens.accent : tokens.muted)
+        statusBadgeLabel.textColor = Self.nsColor(badgeColor)
+
+        for tab in SpeakStudioLayout.navigationOrder {
+            guard let btn = navButtons[tab] else { continue }
+            let active = (tab == viewModel.selectedTab)
+            btn.title = "  \(SpeakStudioViewModel.title(for: tab))"
+            Self.styleButton(
+                btn,
+                fill: active ? tokens.panel2 : RGBA8Color(r: 0, g: 0, b: 0, a: 0),
+                border: active ? tokens.borderHi : RGBA8Color(r: 0, g: 0, b: 0, a: 0),
+                borderWidth: active ? CGFloat(tokens.borderPx) : 0,
+                textColor: active ? tokens.text : tokens.muted,
+                font: Self.bodyFont(size: 12.5, monospace: isFun, bold: active),
+                cornerRadius: controlRadius
+            )
+        }
+
+        dockDictationButton.title = viewModel.dictationButtonTitle
+        dockDictationButton.isEnabled = viewModel.canToggleDictation
+        Self.styleButton(
+            dockDictationButton,
+            fill: viewModel.isDictating ? tokens.accent : tokens.panel2,
+            border: viewModel.isDictating ? tokens.accent : tokens.border,
+            borderWidth: CGFloat(tokens.borderPx),
+            textColor: viewModel.isDictating ? RGBA8Color(r: 0x0F, g: 0x11, b: 0x17) : tokens.text,
+            font: Self.bodyFont(size: 11.5, monospace: isFun, bold: true),
+            cornerRadius: controlRadius
+        )
+
+        dockMeetingButton.title = viewModel.meetingButtonTitle
+        dockMeetingButton.isEnabled = viewModel.canToggleMeeting
+        Self.styleButton(
+            dockMeetingButton,
+            fill: viewModel.isRecordingMeeting ? tokens.err : tokens.panel2,
+            border: viewModel.isRecordingMeeting ? tokens.err : tokens.border,
+            borderWidth: CGFloat(tokens.borderPx),
+            textColor: viewModel.isRecordingMeeting ? RGBA8Color(r: 255, g: 255, b: 255) : tokens.text,
+            font: Self.bodyFont(size: 11.5, monospace: isFun, bold: true),
+            cornerRadius: controlRadius
+        )
+
+        headerTitleLabel.stringValue = isFun
+            ? SpeakStudioViewModel.title(for: viewModel.selectedTab).uppercased()
+            : SpeakStudioViewModel.title(for: viewModel.selectedTab)
+        headerTitleLabel.font = Self.headerFont(size: 13.5, monospace: isFun)
+        headerTitleLabel.textColor = Self.nsColor(tokens.text)
+
+        if let err = viewModel.lastErrorMessage {
+            headerFeedbackLabel.stringValue = err
+            headerFeedbackLabel.textColor = Self.nsColor(tokens.err)
+        } else if showingCopiedBadge {
+            headerFeedbackLabel.stringValue = isFun ? "COPIED" : "Copied"
+            headerFeedbackLabel.textColor = Self.nsColor(tokens.ok)
+        } else {
+            headerFeedbackLabel.stringValue = ""
+        }
+        headerFeedbackLabel.font = Self.bodyFont(size: 11, monospace: isFun, bold: false)
+
+        pinButton.title = viewModel.isPinned ? "Pinned" : "Pin"
+        Self.styleButton(
+            pinButton,
+            fill: viewModel.isPinned ? tokens.accent : tokens.panel2,
+            border: viewModel.isPinned ? tokens.accent : tokens.border,
+            borderWidth: CGFloat(tokens.borderPx),
+            textColor: viewModel.isPinned ? RGBA8Color(r: 0x0F, g: 0x11, b: 0x17) : tokens.text,
+            font: Self.bodyFont(size: 11, monospace: isFun, bold: viewModel.isPinned),
+            cornerRadius: controlRadius
+        )
+        Self.styleButton(
+            closeButton,
+            fill: tokens.panel2,
+            border: tokens.border,
+            borderWidth: CGFloat(tokens.borderPx),
+            textColor: tokens.muted,
+            font: Self.bodyFont(size: 13, monospace: isFun, bold: true),
+            cornerRadius: controlRadius
+        )
+
+        let nextSignature = computeContentSignature()
+        if forceContentRebuild || lastRenderedTab != viewModel.selectedTab || lastRenderedRecordSignature != nextSignature {
+            lastRenderedTab = viewModel.selectedTab
+            lastRenderedRecordSignature = nextSignature
+            rebuildContentPane(tokens: tokens, isFun: isFun, controlRadius: controlRadius)
+        }
+    }
+
+    private func computeContentSignature() -> Int {
+        var hasher = Hasher()
+        hasher.combine(viewModel.selectedTab)
+        hasher.combine(viewModel.selectedRecordID)
+        if viewModel.selectedTab == .meetings {
+            hasher.combine(viewModel.isRecordingMeeting)
+            hasher.combine(viewModel.meetingElapsedMMSS)
+        }
+        hasher.combine(viewModel.dictations.count)
+        for rec in viewModel.dictations {
+            hasher.combine(rec.id)
+            hasher.combine(rec.text)
+            hasher.combine(rec.createdAtMs)
+        }
+        hasher.combine(viewModel.meetings.count)
+        for rec in viewModel.meetings {
+            hasher.combine(rec.id)
+            hasher.combine(rec.text)
+            hasher.combine(rec.createdAtMs)
+        }
+        hasher.combine(viewModel.snippets.count)
+        for snip in viewModel.snippets {
+            hasher.combine(snip.id)
+            hasher.combine(snip.trigger)
+            hasher.combine(snip.expansion)
+            hasher.combine(snip.updated_at_ms)
+        }
+        hasher.combine(viewModel.config.panelPosition)
+        hasher.combine(viewModel.config.autoPaste)
+        hasher.combine(viewModel.config.encrypt)
+        hasher.combine(viewModel.config.computeUnits)
+        hasher.combine(viewModel.config.skin)
+        hasher.combine(viewModel.isNativeMinimalOnlyEnforced)
+        hasher.combine(viewModel.permissions)
+        hasher.combine(viewModel.skin.id)
+        hasher.combine(viewModel.skin.visualSpec.slug)
+        return hasher.finalize()
+    }
+
+    private func rebuildContentPane(tokens: SpeakThemeTokens, isFun: Bool, controlRadius: CGFloat) {
+        for subview in contentHostView.subviews {
+            subview.removeFromSuperview()
+        }
+        snippetTriggerField = nil
+        snippetExpansionField = nil
+
+        switch viewModel.selectedTab {
+        case .dictations:
+            buildRecordsList(
+                records: viewModel.dictations,
+                isMeetingTab: false,
+                emptyMessage: "No saved dictations yet. Press ⌘O or Start Dictation.",
+                tokens: tokens,
+                isFun: isFun,
+                controlRadius: controlRadius
+            )
+        case .meetings:
+            buildRecordsList(
+                records: viewModel.meetings,
+                isMeetingTab: true,
+                emptyMessage: "No saved meetings yet. Click Start Meeting below.",
+                tokens: tokens,
+                isFun: isFun,
+                controlRadius: controlRadius
+            )
+        case .snippets:
+            buildSnippetsView(tokens: tokens, isFun: isFun, controlRadius: controlRadius)
+        case .settings:
+            buildSettingsView(tokens: tokens, isFun: isFun, controlRadius: controlRadius)
+        }
+    }
+
+    private func buildRecordsList(
+        records: [SpeakRecord],
+        isMeetingTab: Bool,
+        emptyMessage: String,
+        tokens: SpeakThemeTokens,
+        isFun: Bool,
+        controlRadius: CGFloat
+    ) {
+        let paneW = contentHostView.bounds.width
+        let paneH = contentHostView.bounds.height
+        var topOffset: CGFloat = 12
+
+        if isMeetingTab, let mmss = viewModel.meetingElapsedMMSS {
+            let banner = FlippedStudioView(frame: NSRect(x: 14, y: topOffset, width: paneW - 28, height: 34))
+            banner.wantsLayer = true
+            banner.layer?.backgroundColor = Self.cgColor(tokens.panel)
+            banner.layer?.cornerRadius = controlRadius
+            banner.layer?.borderWidth = CGFloat(tokens.borderPx)
+            banner.layer?.borderColor = Self.cgColor(tokens.err)
+
+            let dot = NSView(frame: NSRect(x: 12, y: 12, width: 10, height: 10))
+            dot.wantsLayer = true
+            dot.layer?.backgroundColor = Self.cgColor(tokens.err)
+            dot.layer?.cornerRadius = isFun ? 0 : 5
+            banner.addSubview(dot)
+
+            let label = Self.makeLabel(frame: NSRect(x: 30, y: 8, width: banner.bounds.width - 44, height: 18))
+            label.stringValue = isFun ? "RECORDING \(mmss)" : "Recording \(mmss)"
+            label.font = Self.bodyFont(size: 12.5, monospace: true, bold: true)
+            label.textColor = Self.nsColor(tokens.err)
+            banner.addSubview(label)
+
+            contentHostView.addSubview(banner)
+            topOffset += 44
+        }
+
+        if records.isEmpty {
+            let emptyLabel = Self.makeLabel(frame: NSRect(x: 18, y: topOffset + 20, width: paneW - 36, height: 40))
+            emptyLabel.stringValue = emptyMessage
+            emptyLabel.font = Self.bodyFont(size: 12.5, monospace: isFun, bold: false)
+            emptyLabel.textColor = Self.nsColor(tokens.muted)
+            emptyLabel.maximumNumberOfLines = 2
+            contentHostView.addSubview(emptyLabel)
+            return
+        }
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: topOffset, width: paneW, height: max(40, paneH - topOffset)))
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+
+        let docView = FlippedStudioView(frame: NSRect(x: 0, y: 0, width: paneW, height: 10))
+        let rowW = paneW - 28
+        var y: CGFloat = 0
+
+        for record in records {
+            let expanded = (viewModel.selectedRecordID == record.id)
+            let textW = rowW - 134
+            let displayText = record.text.isEmpty ? "(Empty transcript)" : record.text
+            let bodyFont = Self.bodyFont(size: 12.5, monospace: isFun, bold: false)
+            let rowH: CGFloat
+            if expanded {
+                let measured = (displayText as NSString).boundingRect(
+                    with: NSSize(width: textW, height: 220),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: [.font: bodyFont]
+                ).height
+                rowH = max(CGFloat(SpeakStudioLayout.recordRowHeight), min(240, ceil(measured) + 34))
+            } else {
+                rowH = CGFloat(SpeakStudioLayout.recordRowHeight)
+            }
+
+            let row = FlippedStudioView(frame: NSRect(x: 14, y: y, width: rowW, height: rowH))
+            row.wantsLayer = true
+            row.layer?.backgroundColor = Self.cgColor(expanded ? tokens.panel2 : tokens.panel)
+            row.layer?.cornerRadius = controlRadius
+            row.layer?.borderWidth = CGFloat(tokens.borderPx)
+            row.layer?.borderColor = Self.cgColor(expanded ? tokens.borderHi : tokens.border)
+
+            // Clicking the text region toggles full-text expansion.
+            let selectBtn = NSButton(frame: NSRect(x: 0, y: 0, width: rowW - 124, height: rowH))
+            selectBtn.isBordered = false
+            selectBtn.title = ""
+            selectBtn.identifier = NSUserInterfaceItemIdentifier(record.id)
+            selectBtn.target = self
+            selectBtn.action = #selector(handleSelectRecordTap(_:))
+            row.addSubview(selectBtn)
+
+            let textLabel = Self.makeLabel(frame: NSRect(x: 10, y: 8, width: textW, height: rowH - 28))
+            textLabel.stringValue = displayText
+            textLabel.font = bodyFont
+            textLabel.textColor = Self.nsColor(tokens.text)
+            textLabel.lineBreakMode = expanded ? .byWordWrapping : .byTruncatingTail
+            textLabel.maximumNumberOfLines = expanded ? 0 : 1
+            row.addSubview(textLabel)
+
+            let metaLabel = Self.makeLabel(frame: NSRect(x: 10, y: rowH - 20, width: textW, height: 15))
+            metaLabel.stringValue = Self.formatMetadata(record)
+            metaLabel.font = Self.bodyFont(size: 10.5, monospace: isFun, bold: false)
+            metaLabel.textColor = Self.nsColor(tokens.muted)
+            row.addSubview(metaLabel)
+
+            let copyBtn = Self.makeActionButton(title: "Copy", frame: NSRect(x: rowW - 116, y: 14, width: 50, height: 26))
+            copyBtn.identifier = NSUserInterfaceItemIdentifier(record.id)
+            copyBtn.target = self
+            copyBtn.action = isMeetingTab ? #selector(handleCopyMeetingTap(_:)) : #selector(handleCopyDictationTap(_:))
+            Self.styleButton(
+                copyBtn,
+                fill: tokens.panel2,
+                border: tokens.border,
+                borderWidth: CGFloat(tokens.borderPx),
+                textColor: tokens.text,
+                font: Self.bodyFont(size: 11, monospace: isFun, bold: false),
+                cornerRadius: controlRadius
+            )
+            row.addSubview(copyBtn)
+
+            let deleteBtn = Self.makeActionButton(title: "Delete", frame: NSRect(x: rowW - 60, y: 14, width: 52, height: 26))
+            deleteBtn.identifier = NSUserInterfaceItemIdentifier(record.id)
+            deleteBtn.target = self
+            deleteBtn.action = isMeetingTab ? #selector(handleDeleteMeetingTap(_:)) : #selector(handleDeleteDictationTap(_:))
+            Self.styleButton(
+                deleteBtn,
+                fill: tokens.panel2,
+                border: tokens.border,
+                borderWidth: CGFloat(tokens.borderPx),
+                textColor: tokens.err,
+                font: Self.bodyFont(size: 11, monospace: isFun, bold: false),
+                cornerRadius: controlRadius
+            )
+            row.addSubview(deleteBtn)
+
+            docView.addSubview(row)
+            y += rowH + 8
+        }
+
+        docView.frame = NSRect(x: 0, y: 0, width: paneW, height: max(scroll.bounds.height, y + 8))
+        scroll.documentView = docView
+        contentHostView.addSubview(scroll)
+    }
+
+    private func buildSnippetsView(tokens: SpeakThemeTokens, isFun: Bool, controlRadius: CGFloat) {
+        let paneW = contentHostView.bounds.width
+        let paneH = contentHostView.bounds.height
+
+        let addBar = FlippedStudioView(frame: NSRect(x: 14, y: 12, width: paneW - 28, height: 40))
+        addBar.wantsLayer = true
+        addBar.layer?.backgroundColor = Self.cgColor(tokens.panel)
+        addBar.layer?.cornerRadius = controlRadius
+        addBar.layer?.borderWidth = CGFloat(tokens.borderPx)
+        addBar.layer?.borderColor = Self.cgColor(tokens.border)
+
+        let triggerField = NSTextField(frame: NSRect(x: 8, y: 8, width: 124, height: 24))
+        triggerField.placeholderString = "Trigger"
+        triggerField.font = Self.bodyFont(size: 12, monospace: isFun, bold: false)
+        triggerField.focusRingType = .none
+        triggerField.delegate = self
+
+        let expansionField = NSTextField(frame: NSRect(x: 140, y: 8, width: addBar.bounds.width - 210, height: 24))
+        expansionField.placeholderString = "Expansion"
+        expansionField.font = Self.bodyFont(size: 12, monospace: isFun, bold: false)
+        expansionField.focusRingType = .none
+        expansionField.delegate = self
+
+        let addBtn = Self.makeActionButton(
+            title: "Add",
+            frame: NSRect(x: addBar.bounds.width - 62, y: 7, width: 54, height: 26)
+        )
+        addBtn.target = self
+        addBtn.action = #selector(handleAddSnippetTap(_:))
+        Self.styleButton(
+            addBtn,
+            fill: tokens.accent,
+            border: tokens.accent,
+            borderWidth: CGFloat(tokens.borderPx),
+            textColor: RGBA8Color(r: 0x0F, g: 0x11, b: 0x17),
+            font: Self.bodyFont(size: 11.5, monospace: isFun, bold: true),
+            cornerRadius: controlRadius
+        )
+
+        addBar.addSubview(triggerField)
+        addBar.addSubview(expansionField)
+        addBar.addSubview(addBtn)
+        contentHostView.addSubview(addBar)
+        snippetTriggerField = triggerField
+        snippetExpansionField = expansionField
+
+        let listTop: CGFloat = 62
+        if viewModel.snippets.isEmpty {
+            let emptyLabel = Self.makeLabel(frame: NSRect(x: 18, y: listTop + 16, width: paneW - 36, height: 36))
+            emptyLabel.stringValue = "No snippets yet. Add a trigger and expansion above."
+            emptyLabel.font = Self.bodyFont(size: 12.5, monospace: isFun, bold: false)
+            emptyLabel.textColor = Self.nsColor(tokens.muted)
+            contentHostView.addSubview(emptyLabel)
+            return
+        }
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: listTop, width: paneW, height: max(40, paneH - listTop)))
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+
+        let docView = FlippedStudioView(frame: NSRect(x: 0, y: 0, width: paneW, height: 10))
+        let rowW = paneW - 28
+        let rowH: CGFloat = CGFloat(SpeakStudioLayout.recordRowHeight)
+        var y: CGFloat = 0
+
+        for snippet in viewModel.snippets {
+            let row = FlippedStudioView(frame: NSRect(x: 14, y: y, width: rowW, height: rowH))
+            row.wantsLayer = true
+            row.layer?.backgroundColor = Self.cgColor(tokens.panel)
+            row.layer?.cornerRadius = controlRadius
+            row.layer?.borderWidth = CGFloat(tokens.borderPx)
+            row.layer?.borderColor = Self.cgColor(tokens.border)
+
+            let textW = rowW - 134
+            let trigLabel = Self.makeLabel(frame: NSRect(x: 10, y: 8, width: textW, height: 18))
+            trigLabel.stringValue = snippet.trigger
+            trigLabel.font = Self.bodyFont(size: 12.5, monospace: true, bold: true)
+            trigLabel.textColor = Self.nsColor(tokens.accent)
+            trigLabel.lineBreakMode = .byTruncatingTail
+            row.addSubview(trigLabel)
+
+            let expLabel = Self.makeLabel(frame: NSRect(x: 10, y: 28, width: textW, height: 18))
+            expLabel.stringValue = snippet.expansion
+            expLabel.font = Self.bodyFont(size: 12, monospace: isFun, bold: false)
+            expLabel.textColor = Self.nsColor(tokens.text)
+            expLabel.lineBreakMode = .byTruncatingTail
+            row.addSubview(expLabel)
+
+            let copyBtn = Self.makeActionButton(title: "Copy", frame: NSRect(x: rowW - 116, y: 14, width: 50, height: 26))
+            copyBtn.identifier = NSUserInterfaceItemIdentifier(snippet.id)
+            copyBtn.target = self
+            copyBtn.action = #selector(handleCopySnippetTap(_:))
+            Self.styleButton(
+                copyBtn,
+                fill: tokens.panel2,
+                border: tokens.border,
+                borderWidth: CGFloat(tokens.borderPx),
+                textColor: tokens.text,
+                font: Self.bodyFont(size: 11, monospace: isFun, bold: false),
+                cornerRadius: controlRadius
+            )
+            row.addSubview(copyBtn)
+
+            let deleteBtn = Self.makeActionButton(title: "Delete", frame: NSRect(x: rowW - 60, y: 14, width: 52, height: 26))
+            deleteBtn.identifier = NSUserInterfaceItemIdentifier(snippet.id)
+            deleteBtn.target = self
+            deleteBtn.action = #selector(handleDeleteSnippetTap(_:))
+            Self.styleButton(
+                deleteBtn,
+                fill: tokens.panel2,
+                border: tokens.border,
+                borderWidth: CGFloat(tokens.borderPx),
+                textColor: tokens.err,
+                font: Self.bodyFont(size: 11, monospace: isFun, bold: false),
+                cornerRadius: controlRadius
+            )
+            row.addSubview(deleteBtn)
+
+            docView.addSubview(row)
+            y += rowH + 8
+        }
+
+        docView.frame = NSRect(x: 0, y: 0, width: paneW, height: max(scroll.bounds.height, y + 8))
+        scroll.documentView = docView
+        contentHostView.addSubview(scroll)
+    }
+
+    private func buildSettingsView(tokens: SpeakThemeTokens, isFun: Bool, controlRadius: CGFloat) {
+        let paneW = contentHostView.bounds.width
+        let rowW = paneW - 28
+        var y: CGFloat = 14
+        let rowH: CGFloat = 38
+
+        func addRow(title: String, control: NSView) {
+            let row = FlippedStudioView(frame: NSRect(x: 14, y: y, width: rowW, height: rowH))
+            row.wantsLayer = true
+            row.layer?.backgroundColor = Self.cgColor(tokens.panel)
+            row.layer?.cornerRadius = controlRadius
+            row.layer?.borderWidth = CGFloat(tokens.borderPx)
+            row.layer?.borderColor = Self.cgColor(tokens.border)
+
+            let label = Self.makeLabel(frame: NSRect(x: 12, y: 10, width: 200, height: 18))
+            label.stringValue = title
+            label.font = Self.bodyFont(size: 12.5, monospace: isFun, bold: false)
+            label.textColor = Self.nsColor(tokens.text)
+            row.addSubview(label)
+            row.addSubview(control)
+            contentHostView.addSubview(row)
+            y += rowH + 8
+        }
+
+        // 1. Pill Position (Top / Bottom -> speak.position)
+        let posSeg = NSSegmentedControl(labels: ["Top", "Bottom"], trackingMode: .selectOne, target: self, action: #selector(handlePositionChanged(_:)))
+        posSeg.frame = NSRect(x: rowW - 156, y: 7, width: 144, height: 24)
+        posSeg.selectedSegment = (viewModel.config.panelPosition == "top") ? 0 : 1
+        addRow(title: "Pill Position", control: posSeg)
+
+        // 2. Auto-Paste (speak.auto_paste)
+        let autoPasteToggle = NSButton(checkboxWithTitle: "", target: self, action: #selector(handleAutoPasteChanged(_:)))
+        autoPasteToggle.frame = NSRect(x: rowW - 34, y: 9, width: 22, height: 20)
+        autoPasteToggle.state = viewModel.config.autoPaste ? .on : .off
+        addRow(title: "Auto-Paste", control: autoPasteToggle)
+
+        // 3. Encrypt Vault (.owoe) (speak.encrypt)
+        let encryptToggle = NSButton(checkboxWithTitle: "", target: self, action: #selector(handleEncryptChanged(_:)))
+        encryptToggle.frame = NSRect(x: rowW - 34, y: 9, width: 22, height: 20)
+        encryptToggle.state = viewModel.config.encrypt ? .on : .off
+        addRow(title: "Encrypt Vault (.owoe)", control: encryptToggle)
+
+        // 4. Compute Engine (Apple ANE / GPU -> speak.compute_units)
+        let computeSeg = NSSegmentedControl(labels: ["Apple ANE", "GPU"], trackingMode: .selectOne, target: self, action: #selector(handleComputeUnitsChanged(_:)))
+        computeSeg.frame = NSRect(x: rowW - 176, y: 7, width: 164, height: 24)
+        computeSeg.selectedSegment = (viewModel.config.computeMode == .cpuAndGPU) ? 1 : 0
+        addRow(title: "Compute Engine", control: computeSeg)
+
+        // 5. Appearance (Boring / Fun -> speak.skin), hidden when SpeakSkinGuard enforces native-minimal
+        if viewModel.showAppearanceSetting {
+            let skinSeg = NSSegmentedControl(labels: ["Boring", "Fun"], trackingMode: .selectOne, target: self, action: #selector(handleSkinChanged(_:)))
+            skinSeg.frame = NSRect(x: rowW - 156, y: 7, width: 144, height: 24)
+            skinSeg.selectedSegment = (viewModel.skin.id == .pixelBiome) ? 1 : 0
+            addRow(title: "Appearance", control: skinSeg)
+        }
+
+        // 6. Read-only Permissions row + System Settings button
+        let permRow = FlippedStudioView(frame: NSRect(x: 14, y: y, width: rowW, height: 42))
+        permRow.wantsLayer = true
+        permRow.layer?.backgroundColor = Self.cgColor(tokens.panel)
+        permRow.layer?.cornerRadius = controlRadius
+        permRow.layer?.borderWidth = CGFloat(tokens.borderPx)
+        permRow.layer?.borderColor = Self.cgColor(tokens.border)
+
+        let permSpecs: [(String, Bool, CGFloat)] = [
+            ("Mic", viewModel.permissions.micGranted, 12),
+            ("Speech", viewModel.permissions.speechGranted, 86),
+            ("Accessibility", viewModel.permissions.accessibilityTrusted, 180),
+        ]
+        for (name, granted, xPos) in permSpecs {
+            let dot = NSView(frame: NSRect(x: xPos, y: 16, width: 8, height: 8))
+            dot.wantsLayer = true
+            dot.layer?.backgroundColor = Self.cgColor(granted ? tokens.ok : tokens.warn)
+            dot.layer?.cornerRadius = isFun ? 0 : 4
+            permRow.addSubview(dot)
+
+            let lbl = Self.makeLabel(frame: NSRect(x: xPos + 13, y: 12, width: 96, height: 18))
+            lbl.stringValue = name
+            lbl.font = Self.bodyFont(size: 11.5, monospace: isFun, bold: false)
+            lbl.textColor = Self.nsColor(tokens.text)
+            permRow.addSubview(lbl)
+        }
+
+        let sysSettingsBtn = Self.makeActionButton(
+            title: "System Settings",
+            frame: NSRect(x: rowW - 122, y: 8, width: 112, height: 26)
+        )
+        sysSettingsBtn.target = self
+        sysSettingsBtn.action = #selector(handleOpenSystemSettingsTap(_:))
+        Self.styleButton(
+            sysSettingsBtn,
+            fill: tokens.panel2,
+            border: tokens.border,
+            borderWidth: CGFloat(tokens.borderPx),
+            textColor: tokens.text,
+            font: Self.bodyFont(size: 11, monospace: isFun, bold: false),
+            cornerRadius: controlRadius
+        )
+        permRow.addSubview(sysSettingsBtn)
+        contentHostView.addSubview(permRow)
+        y += 50
+
+        // 7. Vault path row (`~/.owo/products/speak`) + Reveal button
+        let vaultRow = FlippedStudioView(frame: NSRect(x: 14, y: y, width: rowW, height: 38))
+        vaultRow.wantsLayer = true
+        vaultRow.layer?.backgroundColor = Self.cgColor(tokens.panel)
+        vaultRow.layer?.cornerRadius = controlRadius
+        vaultRow.layer?.borderWidth = CGFloat(tokens.borderPx)
+        vaultRow.layer?.borderColor = Self.cgColor(tokens.border)
+
+        let pathLbl = Self.makeLabel(frame: NSRect(x: 12, y: 10, width: rowW - 96, height: 18))
+        pathLbl.stringValue = viewModel.vaultDisplayPath
+        pathLbl.font = Self.bodyFont(size: 11.5, monospace: true, bold: false)
+        pathLbl.textColor = Self.nsColor(tokens.muted)
+        pathLbl.lineBreakMode = .byTruncatingMiddle
+        vaultRow.addSubview(pathLbl)
+
+        let revealBtn = Self.makeActionButton(title: "Reveal", frame: NSRect(x: rowW - 72, y: 6, width: 62, height: 26))
+        revealBtn.target = self
+        revealBtn.action = #selector(handleRevealVaultTap(_:))
+        Self.styleButton(
+            revealBtn,
+            fill: tokens.panel2,
+            border: tokens.border,
+            borderWidth: CGFloat(tokens.borderPx),
+            textColor: tokens.text,
+            font: Self.bodyFont(size: 11, monospace: isFun, bold: false),
+            cornerRadius: controlRadius
+        )
+        vaultRow.addSubview(revealBtn)
+        contentHostView.addSubview(vaultRow)
+    }
+
+    private func flashCopiedFeedback() {
+        copiedResetGeneration &+= 1
+        let gen = copiedResetGeneration
+        showingCopiedBadge = true
+        renderAll()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.copiedResetGeneration == gen else { return }
+                self.showingCopiedBadge = false
+                self.renderAll()
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    @objc private func handleNavTap(_ sender: NSButton) {
+        let order = SpeakStudioLayout.navigationOrder
+        guard sender.tag >= 0, sender.tag < order.count else { return }
+        viewModel.selectTab(order[sender.tag])
+    }
+
+    @objc private func handleDockDictationTap(_ sender: Any?) {
+        viewModel.toggleDictation()
+    }
+
+    @objc private func handleDockMeetingTap(_ sender: Any?) {
+        viewModel.toggleMeeting()
+    }
+
+    @objc private func handlePinTap(_ sender: Any?) {
+        _ = togglePin()
+    }
+
+    @objc private func handleCloseTap(_ sender: Any?) {
+        close()
+    }
+
+    @objc private func handleSelectRecordTap(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        viewModel.toggleRecordSelection(id: id)
+    }
+
+    @objc private func handleCopyDictationTap(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        if viewModel.copyDictation(id: id) {
+            flashCopiedFeedback()
+        }
+    }
+
+    @objc private func handleDeleteDictationTap(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        _ = viewModel.deleteDictation(id: id)
+    }
+
+    @objc private func handleCopyMeetingTap(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        if viewModel.copyMeeting(id: id) {
+            flashCopiedFeedback()
+        }
+    }
+
+    @objc private func handleDeleteMeetingTap(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        _ = viewModel.deleteMeeting(id: id)
+    }
+
+    @objc private func handleAddSnippetTap(_ sender: Any?) {
+        let trigger = snippetTriggerField?.stringValue ?? ""
+        let expansion = snippetExpansionField?.stringValue ?? ""
+        if viewModel.addSnippet(trigger: trigger, expansion: expansion) != nil {
+            snippetTriggerField?.stringValue = ""
+            snippetExpansionField?.stringValue = ""
+        }
+    }
+
+    @objc private func handleCopySnippetTap(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        if viewModel.copySnippet(id: id) {
+            flashCopiedFeedback()
+        }
+    }
+
+    @objc private func handleDeleteSnippetTap(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        _ = viewModel.deleteSnippet(id: id)
+    }
+
+    @objc private func handlePositionChanged(_ sender: NSSegmentedControl) {
+        let value = (sender.selectedSegment == 0) ? "top" : "bottom"
+        _ = viewModel.updateSetting(key: "speak.position", value: .string(value))
+    }
+
+    @objc private func handleAutoPasteChanged(_ sender: NSButton) {
+        _ = viewModel.updateSetting(key: "speak.auto_paste", value: .bool(sender.state == .on))
+    }
+
+    @objc private func handleEncryptChanged(_ sender: NSButton) {
+        _ = viewModel.updateSetting(key: "speak.encrypt", value: .bool(sender.state == .on))
+    }
+
+    @objc private func handleComputeUnitsChanged(_ sender: NSSegmentedControl) {
+        let raw = (sender.selectedSegment == 1)
+            ? CoreMLANEASREngine.ComputeMode.cpuAndGPU.rawValue
+            : CoreMLANEASREngine.ComputeMode.cpuAndNeuralEngine.rawValue
+        _ = viewModel.updateSetting(key: "speak.compute_units", value: .string(raw))
+    }
+
+    @objc private func handleSkinChanged(_ sender: NSSegmentedControl) {
+        let raw = (sender.selectedSegment == 1) ? SpeakSkinID.pixelBiome.rawValue : SpeakSkinID.nativeMinimal.rawValue
+        _ = viewModel.updateSetting(key: "speak.skin", value: .string(raw))
+    }
+
+    @objc private func handleOpenSystemSettingsTap(_ sender: Any?) {
+        viewModel.openSystemSettings()
+    }
+
+    @objc private func handleRevealVaultTap(_ sender: Any?) {
+        viewModel.revealVault()
+    }
+
+    public func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)), control === snippetExpansionField {
+            handleAddSnippetTap(nil)
+            return true
+        }
+        return false
+    }
+
+    // MARK: - Formatting & Styling Helpers
+
+    private static let dateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateStyle = .short
+        df.timeStyle = .short
+        return df
+    }()
+
+    public static func formatMetadata(_ record: SpeakRecord) -> String {
+        let ts: String
+        if record.createdAtMs >= 1_000_000_000_000 {
+            ts = dateFormatter.string(from: Date(timeIntervalSince1970: Double(record.createdAtMs) / 1_000.0))
+        } else {
+            ts = "\(record.createdAtMs)ms"
+        }
+        let secs = String(format: "%.1fs", Double(record.durationMs) / 1_000.0)
+        return "\(ts) · \(secs)"
+    }
+
+    private static func nsRect(_ rect: LayoutRect) -> NSRect {
+        NSRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+    }
+
+    private static func nsColor(_ c: RGBA8Color) -> NSColor {
+        NSColor(
+            srgbRed: CGFloat(c.r) / 255.0,
+            green: CGFloat(c.g) / 255.0,
+            blue: CGFloat(c.b) / 255.0,
+            alpha: CGFloat(c.a) / 255.0
+        )
+    }
+
+    private static func cgColor(_ c: RGBA8Color) -> CGColor {
+        nsColor(c).cgColor
+    }
+
+    private static func makeLabel(frame: NSRect) -> NSTextField {
+        let lbl = NSTextField(labelWithString: "")
+        lbl.frame = frame
+        lbl.isBezeled = false
+        lbl.drawsBackground = false
+        lbl.isEditable = false
+        lbl.isSelectable = false
+        return lbl
+    }
+
+    private static func makeActionButton(title: String, frame: NSRect) -> NSButton {
+        let btn = NSButton(frame: frame)
+        btn.title = title
+        btn.isBordered = false
+        btn.wantsLayer = true
+        return btn
+    }
+
+    private static func styleButton(
+        _ btn: NSButton,
+        fill: RGBA8Color,
+        border: RGBA8Color,
+        borderWidth: CGFloat,
+        textColor: RGBA8Color,
+        font: NSFont,
+        cornerRadius: CGFloat
+    ) {
+        btn.wantsLayer = true
+        btn.layer?.backgroundColor = cgColor(fill)
+        btn.layer?.borderColor = cgColor(border)
+        btn.layer?.borderWidth = borderWidth
+        btn.layer?.cornerRadius = cornerRadius
+        let style = NSMutableParagraphStyle()
+        style.alignment = btn.alignment
+        btn.attributedTitle = NSAttributedString(
+            string: btn.title,
+            attributes: [
+                .font: font,
+                .foregroundColor: nsColor(textColor),
+                .paragraphStyle: style,
+            ]
+        )
+    }
+
+    private static func headerFont(size: CGFloat, monospace: Bool) -> NSFont {
+        bodyFont(size: size, monospace: monospace, bold: true)
+    }
+
+    private static func bodyFont(size: CGFloat, monospace: Bool, bold: Bool) -> NSFont {
+        if monospace {
+            if let proto = NSFont(name: bold ? "0xProto-Bold" : "0xProto-Regular", size: size) {
+                return proto
+            }
+            return NSFont.monospacedSystemFont(ofSize: size, weight: bold ? .bold : .regular)
+        }
+        return NSFont.systemFont(ofSize: size, weight: bold ? .semibold : .regular)
+    }
+}

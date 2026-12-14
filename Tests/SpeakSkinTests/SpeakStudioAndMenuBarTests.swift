@@ -1,0 +1,488 @@
+import AppKit
+import CryptoKit
+import Darwin
+import Foundation
+import OwoCtlSwift
+import OwoSpeakCore
+import SpeakSkin
+import XCTest
+
+final class SpeakStudioAndMenuBarTests: XCTestCase {
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func makeTestStack(
+        tmpDir: URL,
+        initialSkin: String = "native-minimal",
+        skinGuard: SpeakSkinGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: false, environment: [:])
+    ) throws -> (vault: SpeakVault, controller: SpeakController, registry: SpeakSkinRegistry, dispatcher: SpeakServiceDispatcher, lkgURL: URL) {
+        let vaultRoot = tmpDir.appendingPathComponent("vault", isDirectory: true)
+        let lkgURL = vaultRoot.appendingPathComponent("lkg-config.json", isDirectory: false)
+        let capturesDir = tmpDir.appendingPathComponent("captures", isDirectory: true)
+        let keyStore = InMemoryKeyStore()
+        let vault = try SpeakVault(rootDirectory: vaultRoot, encrypt: false, keyStore: keyStore)
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let hardMute = HardMuteCoordinator(broker: StubStudioOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
+        let audio = FixtureAudioCaptureSource()
+        let asr = StubStudioASREngine()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: hardMute,
+            audioSource: audio,
+            asrEngine: asr,
+            clock: clock
+        )
+        let registry = SpeakSkinRegistry(initialSkin: initialSkin, skinGuard: skinGuard)
+        let injector = SpeakInputInjector(controller: controller, skinRegistry: registry, fixtureAudio: audio)
+        let dispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: registry,
+            injector: injector,
+            capturesRoot: capturesDir,
+            lkgConfigURL: lkgURL,
+            isStandaloneProvider: { true },
+            initialConfig: SpeakRuntimeConfig(skin: initialSkin)
+        )
+        return (vault, controller, registry, dispatcher, lkgURL)
+    }
+
+    @MainActor
+    func testStudioNavigationOrderAndStrictLayoutInvariant() throws {
+        XCTAssertEqual(
+            SpeakStudioLayout.navigationOrder.map(\.rawValue),
+            ["dictations", "meetings", "snippets", "settings"]
+        )
+        XCTAssertEqual(
+            SpeakStudioViewModel.navigationOrder.map(\.rawValue),
+            ["dictations", "meetings", "snippets", "settings"]
+        )
+
+        let layout = SpeakStudioLayout()
+        XCTAssertEqual(layout.width, 660)
+        XCTAssertEqual(layout.height, 462)
+        XCTAssertEqual(layout.leftRail.width, 172)
+        XCTAssertEqual(
+            layout.navItems.map(\.id),
+            ["nav_dictations", "nav_meetings", "nav_snippets", "nav_settings"]
+        )
+
+        // All 4 Boring palettes and 10 Fun biomes produce identical layout geometry.
+        for palette in SpeakBoringPaletteID.allCases {
+            let boring = NativeMinimalSkin(palette: palette)
+            XCTAssertEqual(boring.themeTokens, SpeakThemeTokens.boring(palette))
+            let prims = SpeakOffscreenRenderer.renderStudioPanelPrimitives(
+                skin: boring,
+                layout: layout,
+                snapshot: SpeakStudioCaptureSnapshot()
+            )
+            let texts = prims.compactMap { prim -> String? in
+                if case .text(_, _, _, _, let content, _, _, _, _, _) = prim { return content }
+                return nil
+            }
+            XCTAssertFalse(
+                texts.contains(where: { $0.localizedCaseInsensitiveContains("owo") || $0.localizedCaseInsensitiveContains("buddy") }),
+                "Boring studio palette \(palette.rawValue) must omit OwO/Buddy jargon: \(texts)"
+            )
+        }
+
+        for biome in SpeakBiomeID.allCases {
+            let fun = PixelBiomeSkin(biome: biome)
+            XCTAssertEqual(fun.themeTokens, SpeakThemeTokens.fun(biome))
+            let prims = SpeakOffscreenRenderer.renderStudioPanelPrimitives(
+                skin: fun,
+                layout: layout,
+                snapshot: SpeakStudioCaptureSnapshot()
+            )
+            XCTAssertFalse(prims.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testStudioViewModelCopyDeleteAndAddSnippet() throws {
+        let tmpDir = try makeTempDir("owo-studio-vm")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let stack = try makeTestStack(tmpDir: tmpDir)
+
+        try stack.vault.writeRecord(SpeakRecord(id: "d-old", kind: .dictation, text: "First note", createdAtMs: 1_700_000_000_000, durationMs: 1_100))
+        try stack.vault.writeRecord(SpeakRecord(id: "d-new", kind: .dictation, text: "Newest dictation", createdAtMs: 1_700_000_005_000, durationMs: 2_300))
+        try stack.vault.writeRecord(SpeakRecord(id: "m-old", kind: .meeting, text: "Standup 1", createdAtMs: 1_700_000_001_000, durationMs: 60_000))
+        try stack.vault.writeRecord(SpeakRecord(id: "m-new", kind: .meeting, text: "Design review transcript", createdAtMs: 1_700_000_009_000, durationMs: 120_000))
+
+        var copiedValues: [String] = []
+        var mutations = 0
+        let vm = SpeakStudioViewModel(
+            vault: stack.vault,
+            skin: NativeMinimalSkin(),
+            config: stack.dispatcher.latestConfig,
+            permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: false) },
+            copyToClipboard: { text in
+                copiedValues.append(text)
+                return true
+            },
+            onVaultMutated: { mutations += 1 },
+            onUpdateSetting: { key, value in
+                try stack.dispatcher.applyLocalUserSetting(key: key, value: value)
+            }
+        )
+
+        // Newest-first ordering for dictations and meetings
+        XCTAssertEqual(vm.dictations.map(\.id), ["d-new", "d-old"])
+        XCTAssertEqual(vm.meetings.map(\.id), ["m-new", "m-old"])
+
+        // Dictation Copy & Delete
+        XCTAssertTrue(vm.copyDictation(id: "d-new"))
+        XCTAssertEqual(copiedValues.last, "Newest dictation")
+        XCTAssertTrue(vm.deleteDictation(id: "d-old"))
+        XCTAssertEqual(vm.dictations.map(\.id), ["d-new"])
+        XCTAssertEqual(mutations, 1)
+
+        // Meeting Select, Copy & Delete
+        vm.toggleRecordSelection(id: "m-new")
+        XCTAssertEqual(vm.selectedRecordID, "m-new")
+        XCTAssertTrue(vm.copyMeeting(id: "m-new"))
+        XCTAssertEqual(copiedValues.last, "Design review transcript")
+        XCTAssertTrue(vm.deleteMeeting(id: "m-new"))
+        XCTAssertEqual(vm.meetings.map(\.id), ["m-old"])
+        XCTAssertNil(vm.selectedRecordID)
+        XCTAssertEqual(mutations, 2)
+
+        // Snippets Add, Copy & Delete
+        XCTAssertNil(vm.addSnippet(trigger: "   ", expansion: "ignored"))
+        XCTAssertNotNil(vm.lastErrorMessage)
+
+        let added = try XCTUnwrap(vm.addSnippet(trigger: "my email", expansion: "hello@example.com"))
+        XCTAssertEqual(vm.snippets.map(\.id), [added.id])
+        XCTAssertEqual(mutations, 3)
+
+        XCTAssertTrue(vm.copySnippet(id: added.id))
+        XCTAssertEqual(copiedValues.last, "hello@example.com")
+
+        XCTAssertTrue(vm.deleteSnippet(id: added.id))
+        XCTAssertTrue(vm.snippets.isEmpty)
+        XCTAssertEqual(mutations, 4)
+    }
+
+    @MainActor
+    func testStudioDictationMeetingTransitionsAndPinToggle() throws {
+        let tmpDir = try makeTempDir("owo-studio-pin")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let stack = try makeTestStack(tmpDir: tmpDir)
+
+        var dictationToggles = 0
+        var meetingToggles = 0
+        let vm = SpeakStudioViewModel(
+            vault: stack.vault,
+            skin: NativeMinimalSkin(),
+            config: stack.dispatcher.latestConfig,
+            permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true) },
+            copyToClipboard: { _ in true },
+            onToggleDictation: { dictationToggles += 1 },
+            onToggleMeeting: { meetingToggles += 1 },
+            onUpdateSetting: { key, value in
+                try stack.dispatcher.applyLocalUserSetting(key: key, value: value)
+            }
+        )
+        let windowController = SpeakStudioWindowController(viewModel: vm)
+
+        XCTAssertEqual(windowController.windowFrame.size, NSSize(width: 660, height: 462))
+        XCTAssertFalse(vm.isPinned)
+        XCTAssertEqual(windowController.windowLevel, .normal)
+
+        // Pin toggle: .normal -> .floating -> .normal
+        XCTAssertEqual(windowController.togglePin(), .floating)
+        XCTAssertTrue(vm.isPinned)
+        XCTAssertEqual(windowController.windowLevel, .floating)
+
+        XCTAssertEqual(windowController.togglePin(), .normal)
+        XCTAssertFalse(vm.isPinned)
+        XCTAssertEqual(windowController.windowLevel, .normal)
+
+        // Idle -> Start Dictation allowed
+        XCTAssertEqual(vm.dictationButtonTitle, "Start Dictation (⌘O)")
+        XCTAssertEqual(vm.meetingButtonTitle, "Start Meeting")
+        vm.toggleDictation()
+        XCTAssertEqual(dictationToggles, 1)
+
+        // Listening (dictation): End Dictation shown, Start Meeting blocked
+        vm.apply(state: .listening(rmsBands: [0.3], elapsedMs: 1_500, activeTarget: "studio"), activeMeeting: nil)
+        XCTAssertTrue(vm.isDictating)
+        XCTAssertFalse(vm.isRecordingMeeting)
+        XCTAssertEqual(vm.dictationButtonTitle, "End Dictation")
+        XCTAssertFalse(vm.canToggleMeeting)
+        vm.toggleMeeting()
+        XCTAssertEqual(meetingToggles, 0)
+
+        // Transition to Done refreshes newly persisted vault record
+        try stack.vault.writeRecord(SpeakRecord(id: "d-fresh", kind: .dictation, text: "Freshly saved", createdAtMs: 1_700_000_100_000, durationMs: 1_500))
+        vm.apply(state: .done(charCount: 13, inserted: true), activeMeeting: nil)
+        XCTAssertEqual(vm.dictations.map(\.id), ["d-fresh"])
+
+        // Idle -> Meeting active: End Meeting shown with MM:SS, Start Dictation blocked
+        vm.apply(state: .idle, activeMeeting: nil)
+        vm.toggleMeeting()
+        XCTAssertEqual(meetingToggles, 1)
+
+        let mtg = MeetingSession(id: "mtg-1", title: "Local Meeting", startedAtMs: 1_700_000_200_000)
+        vm.apply(state: .listening(rmsBands: [0.5], elapsedMs: 125_000, activeTarget: "meeting:Local Meeting"), activeMeeting: mtg)
+        XCTAssertTrue(vm.isRecordingMeeting)
+        XCTAssertEqual(vm.meetingButtonTitle, "End Meeting")
+        XCTAssertEqual(vm.meetingElapsedMMSS, "02:05")
+        XCTAssertFalse(vm.canToggleDictation)
+        vm.toggleDictation()
+        XCTAssertEqual(dictationToggles, 1)
+    }
+
+    @MainActor
+    func testStudioSettingsSyncAndNativeMinimalOnlyGuard() throws {
+        let tmpDir = try makeTempDir("owo-studio-settings")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let stack = try makeTestStack(tmpDir: tmpDir)
+
+        let vm = SpeakStudioViewModel(
+            vault: stack.vault,
+            skin: stack.registry.currentSkin,
+            config: stack.dispatcher.latestConfig,
+            isNativeMinimalOnlyEnforced: stack.registry.isNativeMinimalOnlyEnforced,
+            permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: false, accessibilityTrusted: true) },
+            onUpdateSetting: { key, value in
+                try stack.dispatcher.applyLocalUserSetting(key: key, value: value)
+            }
+        )
+
+        XCTAssertTrue(vm.updateSetting(key: "speak.position", value: .string("top")))
+        XCTAssertTrue(vm.updateSetting(key: "speak.auto_paste", value: .bool(false)))
+        XCTAssertTrue(vm.updateSetting(key: "speak.encrypt", value: .bool(true)))
+        XCTAssertTrue(vm.updateSetting(key: "speak.compute_units", value: .string("cpuAndGPU")))
+        XCTAssertTrue(vm.updateSetting(key: "speak.skin", value: .string("pixel-biome")))
+
+        let lkg = try XCTUnwrap(SpeakRuntimeConfig.loadLKG(from: stack.lkgURL))
+        XCTAssertEqual(lkg.panelPosition, "top")
+        XCTAssertFalse(lkg.autoPaste)
+        XCTAssertTrue(lkg.encrypt)
+        XCTAssertTrue(stack.vault.isEncryptionEnabled)
+        XCTAssertEqual(lkg.computeUnits, "cpuAndGPU")
+        XCTAssertEqual(
+            Set(lkg.standaloneDirtyKeys),
+            ["speak.position", "speak.auto_paste", "speak.encrypt", "speak.compute_units", "speak.skin"]
+        )
+
+        let expectedSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
+        XCTAssertEqual(stack.registry.currentSkin.id, expectedSkin)
+
+        // Runtime native_minimal_only hides Appearance setting and forces Boring skin.
+        XCTAssertTrue(vm.updateSetting(key: "speak.native_minimal_only", value: .bool(true)))
+        vm.apply(config: stack.dispatcher.latestConfig, isNativeMinimalOnlyEnforced: stack.registry.isNativeMinimalOnlyEnforced)
+        XCTAssertTrue(stack.registry.isNativeMinimalOnlyEnforced)
+        XCTAssertEqual(stack.registry.currentSkin.id, .nativeMinimal)
+        XCTAssertFalse(vm.showAppearanceSetting)
+    }
+
+    @MainActor
+    func testStatusItemGlyphsStatesAndMinimalRescueMenu() {
+        var toggleStudioCount = 0
+        let controller = SpeakStatusItemController(
+            skin: NativeMinimalSkin(),
+            installStatusItem: false,
+            onToggleStudioWindow: { toggleStudioCount += 1 }
+        )
+
+        XCTAssertEqual(controller.currentPresentation.indicator, .idle)
+        XCTAssertNil(controller.currentPresentation.compactTimerText)
+        XCTAssertEqual(controller.currentGlyphImage.size, NSSize(width: 16, height: 16))
+        XCTAssertTrue(controller.currentGlyphImage.isTemplate)
+
+        // Left-click toggles Studio Window
+        controller.triggerLeftClick()
+        XCTAssertEqual(toggleStudioCount, 1)
+
+        // Minimal 4-item rescue menu in exact order
+        let idleMenu = controller.buildRescueMenu()
+        XCTAssertEqual(
+            idleMenu.items.map(\.title),
+            ["Start Dictation (⌘O)", "Start Meeting", "Open OwO Speak", "Quit"]
+        )
+
+        // Listening state
+        controller.apply(state: .listening(rmsBands: [0.4], elapsedMs: 3_000, activeTarget: "cmd_o"), activeMeeting: nil)
+        XCTAssertEqual(controller.currentPresentation.indicator, .listening)
+        XCTAssertNil(controller.currentPresentation.compactTimerText)
+        XCTAssertFalse(controller.currentGlyphImage.isTemplate)
+        XCTAssertEqual(
+            controller.buildRescueMenu().items.map(\.title),
+            ["End Dictation (⌘O)", "Start Meeting", "Open OwO Speak", "Quit"]
+        )
+
+        // Recording Meeting state shows live MM:SS timer and pulses red dot
+        let meeting = MeetingSession(id: "mtg-live", title: "Sync", startedAtMs: 1_700_000_000_000)
+        controller.apply(state: .listening(rmsBands: [0.5], elapsedMs: 65_000, activeTarget: "meeting:Sync"), activeMeeting: meeting)
+        XCTAssertEqual(controller.currentPresentation.indicator, .meeting)
+        XCTAssertEqual(controller.currentPresentation.compactTimerText, "01:05")
+        XCTAssertFalse(controller.currentGlyphImage.isTemplate)
+        XCTAssertEqual(
+            controller.buildRescueMenu().items.map(\.title),
+            ["Start Dictation (⌘O)", "End Meeting", "Open OwO Speak", "Quit"]
+        )
+
+        // Switching to Fun skin flips glyph style cleanly
+        controller.apply(state: .idle, activeMeeting: nil)
+        controller.apply(skin: PixelBiomeSkin(biome: .cyberArcade))
+        XCTAssertTrue(controller.currentPresentation.isFunSkin)
+        XCTAssertTrue(controller.currentGlyphImage.isTemplate)
+    }
+
+    @MainActor
+    func testDispatcherPanelOpenCloseRPCsAndSpeakPanelCapture() throws {
+        let tmpDir = try makeTempDir("owo-panel-rpc")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let stack = try makeTestStack(tmpDir: tmpDir)
+
+        try stack.vault.writeRecord(SpeakRecord(id: "d-1", kind: .dictation, text: "Hello from studio", createdAtMs: 1_700_000_000_000, durationMs: 900))
+
+        let vm = SpeakStudioViewModel(
+            vault: stack.vault,
+            skin: stack.registry.currentSkin,
+            config: stack.dispatcher.latestConfig,
+            permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true) },
+            onUpdateSetting: { key, value in
+                try stack.dispatcher.applyLocalUserSetting(key: key, value: value)
+            }
+        )
+        let studioController = SpeakStudioWindowController(viewModel: vm)
+
+        let openExp = expectation(description: "panel_open settings")
+        stack.dispatcher.onPanelOpen = SpeakDetachedDispatch.bridgeToMainActorValue { [weak studioController] tab in
+            studioController?.open(tab: tab, activateApp: false)
+            openExp.fulfill()
+        }
+        let closeExp = expectation(description: "panel_close")
+        stack.dispatcher.onPanelClose = SpeakDetachedDispatch.bridgeToMainActor { [weak studioController] in
+            studioController?.close()
+            closeExp.fulfill()
+        }
+
+        let openReply = try stack.dispatcher.dispatchRequest(
+            method: "speak.panel_open",
+            params: ["tab": .string("settings")]
+        )
+        XCTAssertEqual(openReply["open"]?.boolValue, true)
+        XCTAssertEqual(openReply["tab"]?.stringValue, "settings")
+        wait(for: [openExp], timeout: 2.0)
+        XCTAssertTrue(studioController.isVisible)
+        XCTAssertEqual(vm.selectedTab, .settings)
+
+        let closeReply = try stack.dispatcher.dispatchRequest(method: "speak.panel_close", params: [:])
+        XCTAssertEqual(closeReply["open"]?.boolValue, false)
+        wait(for: [closeExp], timeout: 2.0)
+        XCTAssertFalse(studioController.isVisible)
+
+        // Offscreen PNG capture for `surface: "speak-panel"` (Boring vs Fun Strict Layout Invariant)
+        let capturesDir = tmpDir.appendingPathComponent("panel-captures", isDirectory: true)
+        let snapshot = vm.makeCaptureSnapshot()
+
+        let boringCap = try SpeakOffscreenRenderer.capture(
+            request: CaptureRequest(surface: "speak-panel", includeLayoutRects: true),
+            skin: NativeMinimalSkin(palette: .slateDark),
+            state: .idle,
+            capturesRoot: capturesDir,
+            studioSnapshot: snapshot
+        )
+        XCTAssertEqual(boringCap.width, 660)
+        XCTAssertEqual(boringCap.height, 462)
+        XCTAssertEqual(boringCap.skin, "native-minimal")
+        XCTAssertEqual(boringCap.displayMode, "boring")
+        XCTAssertTrue(OwoCtlValidators.isValidSHA256Hex(boringCap.sha256))
+
+        let pngBytes = try Data(contentsOf: URL(fileURLWithPath: boringCap.pngPath))
+        XCTAssertEqual(pngBytes.prefix(8), Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))
+        XCTAssertNotNil(pngBytes.range(of: Data("IEND".utf8)))
+        var st = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(boringCap.pngPath, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+
+        let funCap = try SpeakOffscreenRenderer.capture(
+            request: CaptureRequest(surface: "speak-panel", includeLayoutRects: true),
+            skin: PixelBiomeSkin(biome: .ancientTemple),
+            state: .idle,
+            capturesRoot: capturesDir,
+            studioSnapshot: snapshot
+        )
+        XCTAssertEqual(funCap.width, 660)
+        XCTAssertEqual(funCap.height, 462)
+        XCTAssertEqual(funCap.skin, "pixel-biome")
+        XCTAssertEqual(funCap.displayMode, "fun")
+        XCTAssertNotEqual(funCap.sha256, boringCap.sha256)
+        XCTAssertEqual(funCap.layoutRects, boringCap.layoutRects)
+
+        let rectIDs = try XCTUnwrap(boringCap.layoutRects).map(\.id)
+        let navIDs = rectIDs.filter { $0.hasPrefix("nav_") }
+        XCTAssertEqual(navIDs, ["nav_dictations", "nav_meetings", "nav_snippets", "nav_settings"])
+
+        // Dispatch `speak.capture` RPC with `surface: "speak-panel"` end-to-end
+        let rpcCapture = try stack.dispatcher.dispatchRequest(
+            method: "speak.capture",
+            params: [
+                "surface": .string("speak-panel"),
+                "include_layout_rects": .bool(true),
+            ]
+        )
+        XCTAssertEqual(rpcCapture["width"]?.uint64Value, 660)
+        XCTAssertEqual(rpcCapture["height"]?.uint64Value, 462)
+        XCTAssertTrue(OwoCtlValidators.isValidSHA256Hex(rpcCapture["sha256"]?.stringValue ?? ""))
+
+        // Manifest advertises `speak-panel` capture surface
+        let manifest = SpeakController.buildAbilityManifest()
+        let panelSurface = manifest.surfaces.first { $0.surface == "speak-panel" }
+        XCTAssertEqual(panelSurface?.supportsCapture, true)
+    }
+}
+
+private final class StubStudioOverlayBroker: HardwareOverlayBroker, @unchecked Sendable {
+    func acquireOverlayLease(
+        config: OverlayLeaseConfig,
+        title: String,
+        activeTarget: String?,
+        nowMs: UInt64,
+        context: CallContext?
+    ) throws -> ActiveOverlayLease {
+        ActiveOverlayLease(
+            leaseId: "stub-\(nowMs)",
+            tier: config.tier,
+            layer: config.layer,
+            audioPolicy: config.audioPolicy,
+            acquiredAtMs: nowMs,
+            ttlMs: config.ttlMs
+        )
+    }
+
+    func renewOverlayLease(
+        leaseId: String,
+        config: OverlayLeaseConfig,
+        nowMs: UInt64,
+        context: CallContext?
+    ) throws -> ActiveOverlayLease {
+        ActiveOverlayLease(
+            leaseId: leaseId,
+            tier: config.tier,
+            layer: config.layer,
+            audioPolicy: config.audioPolicy,
+            acquiredAtMs: nowMs,
+            ttlMs: config.ttlMs
+        )
+    }
+
+    func releaseOverlayLease(leaseId: String, owner: String) throws {}
+    func setMuxHardMute(muted: Bool, reason: String, context: CallContext?) throws {}
+    func setHardwareHardMute(muted: Bool, reason: String, context: CallContext?) throws {}
+    func publishAudioMuteState(muted: Bool, reason: String, leaseId: String?) throws {}
+}
+
+private struct StubStudioASREngine: ASREngine {
+    let computeUnitsName = "cpuAndNeuralEngine"
+    func transcribe(samples: [Float], sampleRateHz: Int, language: String) throws -> TranscriptionResult {
+        TranscriptionResult(text: "stub transcript", language: language, computeUnits: computeUnitsName, confidence: 1.0)
+    }
+}

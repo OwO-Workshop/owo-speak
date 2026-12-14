@@ -551,6 +551,119 @@ public struct SpeakSkinLayout: Sendable, Equatable {
     }
 }
 
+/// Pure, skin-invariant layout geometry for Variant C — Minimal Pinnable Studio Window (`660x462`, `172px` rail).
+///
+/// Identical geometry, row heights, and hit targets across Boring (`NativeMinimalSkin`) and Fun (`PixelBiomeSkin`).
+public struct SpeakStudioLayout: Sendable, Equatable {
+    public static let canonicalWidth: UInt32 = 660
+    public static let canonicalHeight: UInt32 = 462
+    public static let railWidth: Double = 172.0
+    public static let headerHeight: Double = 40.0
+    public static let brandHeaderHeight: Double = 52.0
+    public static let navRowHeight: Double = 32.0
+    public static let navRowGap: Double = 4.0
+    public static let dockHeight: Double = 88.0
+    public static let recordRowHeight: Double = 56.0
+    public static let navigationOrder: [SpeakPanelTab] = [.dictations, .meetings, .snippets, .settings]
+
+    public let width: Double
+    public let height: Double
+    public let windowContainer: LayoutRect
+    public let leftRail: LayoutRect
+    public let brandHeader: LayoutRect
+    public let navItems: [LayoutRect]
+    public let dockDictationButton: LayoutRect
+    public let dockMeetingButton: LayoutRect
+    public let topHeader: LayoutRect
+    public let pinButton: LayoutRect
+    public let closeButton: LayoutRect
+    public let contentPane: LayoutRect
+
+    public init(width: UInt32 = canonicalWidth, height: UInt32 = canonicalHeight) {
+        let w = Double(width)
+        let h = Double(height)
+        self.width = w
+        self.height = h
+        self.windowContainer = LayoutRect(id: "studio_window", x: 0, y: 0, width: w, height: h, kind: "container")
+
+        let railW = min(Self.railWidth, max(120.0, w * 0.4))
+        self.leftRail = LayoutRect(id: "left_rail", x: 0, y: 0, width: railW, height: h, kind: "container")
+        self.brandHeader = LayoutRect(id: "brand_header", x: 12, y: 12, width: railW - 24, height: Self.brandHeaderHeight - 12, kind: "header")
+
+        let navTop = Self.brandHeaderHeight + 10.0
+        var items: [LayoutRect] = []
+        items.reserveCapacity(Self.navigationOrder.count)
+        for (idx, tab) in Self.navigationOrder.enumerated() {
+            let y = navTop + Double(idx) * (Self.navRowHeight + Self.navRowGap)
+            items.append(LayoutRect(
+                id: "nav_\(tab.rawValue)",
+                x: 10,
+                y: y,
+                width: railW - 20,
+                height: Self.navRowHeight,
+                kind: "button"
+            ))
+        }
+        self.navItems = items
+
+        let dockTop = max(navTop + Double(Self.navigationOrder.count) * (Self.navRowHeight + Self.navRowGap) + 8.0, h - Self.dockHeight)
+        let btnW = railW - 20.0
+        let btnH = 32.0
+        self.dockDictationButton = LayoutRect(
+            id: "dock_dictation",
+            x: 10,
+            y: dockTop + 8.0,
+            width: btnW,
+            height: btnH,
+            kind: "button"
+        )
+        self.dockMeetingButton = LayoutRect(
+            id: "dock_meeting",
+            x: 10,
+            y: dockTop + 8.0 + btnH + 8.0,
+            width: btnW,
+            height: btnH,
+            kind: "button"
+        )
+
+        let paneW = max(120.0, w - railW)
+        self.topHeader = LayoutRect(id: "top_header", x: railW, y: 0, width: paneW, height: Self.headerHeight, kind: "header")
+        let closeW = 28.0
+        let pinW = 58.0
+        let btnY = (Self.headerHeight - 24.0) / 2.0
+        self.closeButton = LayoutRect(
+            id: "header_close",
+            x: w - 12.0 - closeW,
+            y: btnY,
+            width: closeW,
+            height: 24.0,
+            kind: "button"
+        )
+        self.pinButton = LayoutRect(
+            id: "header_pin",
+            x: closeButton.x - 6.0 - pinW,
+            y: btnY,
+            width: pinW,
+            height: 24.0,
+            kind: "button"
+        )
+        self.contentPane = LayoutRect(
+            id: "content_pane",
+            x: railW,
+            y: Self.headerHeight,
+            width: paneW,
+            height: max(40.0, h - Self.headerHeight),
+            kind: "container"
+        )
+    }
+
+    public var allRects: [LayoutRect] {
+        [windowContainer, leftRail, brandHeader]
+            + navItems
+            + [dockDictationButton, dockMeetingButton, topHeader, pinButton, closeButton, contentPane]
+    }
+}
+
 /// Compact resting vs expanded active presentation inside the canonical `320x64` canvas.
 public enum SpeakPillPresentation: String, Sendable, Equatable, Codable {
     case collapsed
@@ -777,6 +890,7 @@ public protocol SpeakSkin: Sendable {
     var prefersVibrancy: Bool { get }
     var reduceMotion: Bool { get }
     var isLightAppearance: Bool { get }
+    var themeTokens: SpeakThemeTokens { get }
     var visualSpec: SpeakBiomeVisualSpec { get }
     func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout, phaseMs: UInt64) -> [SpeakDrawPrimitive]
     func renderPrimitives(
@@ -790,6 +904,7 @@ public protocol SpeakSkin: Sendable {
 public extension SpeakSkin {
     var reduceMotion: Bool { false }
     var isLightAppearance: Bool { false }
+    var themeTokens: SpeakThemeTokens { .boring(.slateDark) }
     var visualSpec: SpeakBiomeVisualSpec { .boring(.slateDark) }
 
     func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout) -> [SpeakDrawPrimitive] {
@@ -817,6 +932,10 @@ public struct NativeMinimalSkin: SpeakSkin {
 
     public var isLightAppearance: Bool {
         SpeakThemeTokens.boring(palette).isLight
+    }
+
+    public var themeTokens: SpeakThemeTokens {
+        SpeakThemeTokens.boring(palette)
     }
 
     public var visualSpec: SpeakBiomeVisualSpec {
@@ -1252,6 +1371,10 @@ public struct PixelBiomeSkin: SpeakSkin {
     public let prefersVibrancy: Bool = false
     public let biome: SpeakBiomeID
     public let reduceMotion: Bool
+
+    public var themeTokens: SpeakThemeTokens {
+        SpeakThemeTokens.fun(biome)
+    }
 
     public var visualSpec: SpeakBiomeVisualSpec {
         SpeakBiomeVisualSpec.fun(biome)

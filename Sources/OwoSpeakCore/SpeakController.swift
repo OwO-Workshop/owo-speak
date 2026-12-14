@@ -435,6 +435,13 @@ public final class SpeakController: @unchecked Sendable {
                 supportsCapture: true,
                 supportsInject: true
             ),
+            SurfaceSpec(
+                surface: "speak-panel",
+                title: "OwO Speak Studio",
+                description: "Minimal pinnable Studio Window for Dictations, Meetings, Snippets, and Settings.",
+                supportsCapture: true,
+                supportsInject: false
+            ),
         ]
 
         let macroLayers: [MacroLayerSpec] = [
