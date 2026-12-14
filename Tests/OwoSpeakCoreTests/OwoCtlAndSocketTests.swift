@@ -742,49 +742,70 @@ final class OwoCtlAndSocketTests: XCTestCase {
         let sampleRate = 48_000
         let n = 1_024
 
-        func sineWave(freqHz: Double, amplitude: Float) -> [Float] {
-            (0..<n).map { i in
+        func sineWave(freqHz: Double, amplitude: Float, count: Int = n) -> [Float] {
+            (0..<count).map { i in
                 amplitude * Float(sin(2.0 * Double.pi * freqHz * Double(i) / Double(sampleRate)))
             }
         }
 
-        // Silence produces flat zeros.
+        // Silence and ultra-quiet room floor (RMS ~0.0002, -74 dBFS) stay near zero (< 0.05).
         let silence = [Float](repeating: 0.0, count: n)
         let silentBands = VoiceActivityDetector.extractVisualBands8(samples: silence, sampleRateHz: sampleRate)
         XCTAssertEqual(silentBands.count, 8)
         XCTAssertTrue(silentBands.allSatisfy { $0 == 0.0 })
 
-        // Quiet floor below -50 dB (~0.002 amplitude -> -57 dB) maps to 0.
-        let subFloor = sineWave(freqHz: 400.0, amplitude: 0.002)
-        let subFloorBands = VoiceActivityDetector.extractVisualBands8(samples: subFloor, sampleRateHz: sampleRate)
-        XCTAssertTrue(subFloorBands.allSatisfy { $0 <= 0.02 })
+        let quietFloor = sineWave(freqHz: 400.0, amplitude: 0.00028)
+        let quietBands = VoiceActivityDetector.extractVisualBands8(samples: quietFloor, sampleRateHz: sampleRate)
+        XCTAssertTrue(quietBands.allSatisfy { $0 < 0.05 })
 
-        // Conversational voice (~0.08 amplitude, ~-25 dB) at 400 Hz excites band 2 strongly while keeping distant bands low.
+        // Broadband conversational-level speech (~0.012 RMS across voice harmonics 140..3200 Hz)
+        // must drive multiple visual bars expressively (> 0.30), even inside a 4800-sample macOS tap buffer.
+        let harmonics: [Double] = [145, 255, 420, 720, 1_180, 1_950, 3_100]
+        var rawSpeech = [Float](repeating: 0.0, count: 4_800)
+        for i in 0..<rawSpeech.count {
+            var sum = 0.0
+            for (hIdx, freq) in harmonics.enumerated() {
+                sum += sin(2.0 * Double.pi * freq * Double(i) / Double(sampleRate) + Double(hIdx) * 0.7)
+            }
+            rawSpeech[i] = Float(sum)
+        }
+        let rawRMS = sqrt(rawSpeech.reduce(0.0) { $0 + Double($1 * $1) } / Double(rawSpeech.count))
+        let targetRMS = 0.012
+        let conversationalSpeech = rawSpeech.map { Float(Double($0) * (targetRMS / rawRMS)) }
+        let speechBands = VoiceActivityDetector.extractVisualBands8(samples: conversationalSpeech, sampleRateHz: sampleRate)
+        let activeBarCount = speechBands.filter { $0 > 0.30 }.count
+        XCTAssertGreaterThanOrEqual(
+            activeBarCount,
+            5,
+            "Conversational broadband speech (RMS=0.012) must drive >=5 bars above 0.30, got \(speechBands)"
+        )
+
+        // Pure 400 Hz tone excites band 2 (320-550 Hz) strongly while keeping distant bands low.
         let midLow = sineWave(freqHz: 400.0, amplitude: 0.08)
         let midLowBands = VoiceActivityDetector.extractVisualBands8(samples: midLow, sampleRateHz: sampleRate)
-        XCTAssertGreaterThan(midLowBands[2], 0.50)
-        XCTAssertGreaterThan(midLowBands[2], midLowBands[6] + 0.35)
-        XCTAssertGreaterThan(midLowBands[2], midLowBands[7] + 0.35)
+        XCTAssertGreaterThan(midLowBands[2], 0.65)
+        XCTAssertGreaterThan(midLowBands[2], midLowBands[6] + 0.50)
+        XCTAssertGreaterThan(midLowBands[2], midLowBands[7] + 0.50)
 
-        // High formant (2550 Hz, band 6) dominates low band 0 (140 Hz) and band 1 (240 Hz).
-        let highTone = sineWave(freqHz: 2_550.0, amplitude: 0.08)
+        // High formant (3000 Hz, band 6: 2500-4000 Hz) dominates low band 0 and band 1.
+        let highTone = sineWave(freqHz: 3_000.0, amplitude: 0.08)
         let highBands = VoiceActivityDetector.extractVisualBands8(samples: highTone, sampleRateHz: sampleRate)
-        XCTAssertGreaterThan(highBands[6], 0.55)
-        XCTAssertGreaterThan(highBands[6], highBands[0] + 0.35)
-        XCTAssertGreaterThan(highBands[6], highBands[1] + 0.35)
+        XCTAssertGreaterThan(highBands[6], 0.65)
+        XCTAssertGreaterThan(highBands[6], highBands[0] + 0.50)
+        XCTAssertGreaterThan(highBands[6], highBands[1] + 0.50)
 
-        // Monotonic perceptual dB scaling across soft / normal / loud levels.
-        let soft = VoiceActivityDetector.extractVisualBands8(samples: sineWave(freqHz: 1_050.0, amplitude: 0.015), sampleRateHz: sampleRate)[4]
-        let normal = VoiceActivityDetector.extractVisualBands8(samples: sineWave(freqHz: 1_050.0, amplitude: 0.08), sampleRateHz: sampleRate)[4]
-        let loud = VoiceActivityDetector.extractVisualBands8(samples: sineWave(freqHz: 1_050.0, amplitude: 0.45), sampleRateHz: sampleRate)[4]
-        XCTAssertGreaterThan(soft, 0.15)
+        // Monotonic perceptual dB scaling across soft / normal / loud levels in band 4 (950-1600 Hz).
+        let soft = VoiceActivityDetector.extractVisualBands8(samples: sineWave(freqHz: 1_200.0, amplitude: 0.008), sampleRateHz: sampleRate)[4]
+        let normal = VoiceActivityDetector.extractVisualBands8(samples: sineWave(freqHz: 1_200.0, amplitude: 0.03), sampleRateHz: sampleRate)[4]
+        let loud = VoiceActivityDetector.extractVisualBands8(samples: sineWave(freqHz: 1_200.0, amplitude: 0.20), sampleRateHz: sampleRate)[4]
+        XCTAssertGreaterThan(soft, 0.25)
         XCTAssertGreaterThan(normal, soft + 0.15)
         XCTAssertGreaterThan(loud, normal + 0.15)
 
         // Expanding 8 spectral bands to 32 SHM bands round-trips cleanly through SpeakState.normalizedBands.
-        let expanded32 = VoiceActivityDetector.expandBands8To32(midLowBands)
+        let expanded32 = VoiceActivityDetector.expandBands8To32(speechBands)
         XCTAssertEqual(expanded32.count, 32)
-        XCTAssertEqual(SpeakState.normalizedBands(expanded32), midLowBands)
+        XCTAssertEqual(SpeakState.normalizedBands(expanded32), speechBands)
     }
 
     private static func readEnvelope(from stream: UnixSocketStream) throws -> WireEnvelope {

@@ -1,3 +1,4 @@
+import Accelerate
 @preconcurrency import AVFoundation
 import CoreML
 import Foundation
@@ -69,58 +70,107 @@ public enum VoiceActivityDetector {
         return Analysis(rmsBands: bands, peakRMS: peak, speechDetected: peak >= threshold)
     }
 
-    /// Log-spaced human voice center frequencies (120 Hz–4 kHz) for 8-band Goertzel spectral extraction.
-    public static let voiceBandCenterHz: [Double] = [
-        140.0, 240.0, 400.0, 650.0, 1_050.0, 1_650.0, 2_550.0, 3_800.0,
+    /// Log-spaced voice band edges (Hz) for full-band Parseval FFT energy integration.
+    public static let voiceBandEdgesHz: [(low: Double, high: Double)] = [
+        (80.0, 180.0),
+        (180.0, 320.0),
+        (320.0, 550.0),
+        (550.0, 950.0),
+        (950.0, 1_600.0),
+        (1_600.0, 2_500.0),
+        (2_500.0, 4_000.0),
+        (4_000.0, 7_000.0),
     ]
 
-    /// Extracts 8 voice-range perceptual dB (`-50 dB..-8 dB` -> `0..1`, gamma-shaped) spectral bands
-    /// via Hann-windowed Goertzel without altering the caller's PCM samples.
+    private final class FFTSetupBox: @unchecked Sendable {
+        let setup: FFTSetup?
+        init(log2N: vDSP_Length) {
+            self.setup = vDSP_create_fftsetup(log2N, FFTRadix(kFFTRadix2))
+        }
+        deinit {
+            if let setup {
+                vDSP_destroy_fftsetup(setup)
+            }
+        }
+    }
+
+    private static let fftLog2N: vDSP_Length = 10
+    private static let fftSize: Int = 1_024
+    private static let sharedFFTSetup = FFTSetupBox(log2N: fftLog2N)
+
+    /// Extracts 8 voice-range perceptual dB (`-60 dB..-14 dB` -> `0..1`, gamma `0.75`) spectral bands
+    /// via full-band Parseval integration on a 1024-point Hann-windowed real FFT (`vDSP_fft_zrip`)
+    /// over the latest 1024 samples without altering the caller's PCM samples.
     public static func extractVisualBands8(samples: [Float], sampleRateHz: Int) -> [Float] {
-        let count = samples.count
-        guard count >= 8, sampleRateHz >= 8_000 else {
+        guard samples.count >= 8, sampleRateHz >= 8_000, let fftSetup = sharedFFTSetup.setup else {
             return [Float](repeating: 0.0, count: 8)
         }
-        let invDenom = Double(count - 1)
-        let nDouble = Double(count)
-        let sr = Double(sampleRateHz)
-        let nyquistLimit = sr * 0.45
 
-        var windowed = [Double](repeating: 0.0, count: count)
-        for i in 0..<count {
-            let raw = samples[i]
-            let s = raw.isFinite ? Double(raw) : 0.0
-            let w = 0.5 * (1.0 - cos((2.0 * Double.pi * Double(i)) / invDenom))
+        let n = fftSize
+        let halfN = n / 2
+        let windowCount = min(samples.count, n)
+        let startIdx = samples.count - windowCount
+        let invDenom = Float(max(1, windowCount - 1))
+
+        var windowed = [Float](repeating: 0.0, count: n)
+        var windowPowerSum: Double = 0.0
+        for i in 0..<windowCount {
+            let raw = samples[startIdx + i]
+            let s = raw.isFinite ? raw : 0.0
+            let w = 0.5 * (1.0 - cos((2.0 * Float.pi * Float(i)) / invDenom))
             windowed[i] = s * w
+            windowPowerSum += Double(w) * Double(w)
+        }
+        guard windowPowerSum > 1e-9 else {
+            return [Float](repeating: 0.0, count: 8)
         }
 
-        var out = [Float](repeating: 0.0, count: 8)
-        let minDb = -50.0
-        let maxDb = -8.0
-        let dbSpan = maxDb - minDb
-        for (bandIdx, freq) in voiceBandCenterHz.enumerated() {
-            guard freq < nyquistLimit else { continue }
-            let omega = (2.0 * Double.pi * freq) / sr
-            let coeff = 2.0 * cos(omega)
-            var s1 = 0.0
-            var s2 = 0.0
-            for x in windowed {
-                let s0 = x + coeff * s1 - s2
-                s2 = s1
-                s1 = s0
+        var real = [Float](repeating: 0.0, count: halfN)
+        var imag = [Float](repeating: 0.0, count: halfN)
+        for j in 0..<halfN {
+            real[j] = windowed[2 * j]
+            imag[j] = windowed[2 * j + 1]
+        }
+
+        var magSq = [Float](repeating: 0.0, count: halfN)
+        real.withUnsafeMutableBufferPointer { realBuf in
+            imag.withUnsafeMutableBufferPointer { imagBuf in
+                guard let realBase = realBuf.baseAddress, let imagBase = imagBuf.baseAddress else { return }
+                var split = DSPSplitComplex(realp: realBase, imagp: imagBase)
+                vDSP_fft_zrip(fftSetup, &split, 1, fftLog2N, FFTDirection(FFT_FORWARD))
+                vDSP_zvmags(&split, 1, &magSq, 1, vDSP_Length(halfN))
             }
-            let power = max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2)
-            // Hann-windowed Goertzel RMS-equivalent magnitude (sine amplitude A yields sqrt(power) ~= A*N/4).
-            let rmsMag = sqrt(power) * (4.0 / nDouble) * 0.7071067811865476
-            guard rmsMag > 1e-6 else {
+        }
+
+        // `vDSP_fft_zrip` scales DFT bins by 2x, so one-sided Parseval RMS-squared per bin k is:
+        // `magSq[k] / (2 * N * sum(w^2))`.
+        let parsevalScale = 1.0 / (2.0 * Double(n) * windowPowerSum)
+        let binHz = Double(sampleRateHz) / Double(n)
+        let minDb = -60.0
+        let maxDb = -14.0
+        let dbSpan = maxDb - minDb
+
+        var out = [Float](repeating: 0.0, count: 8)
+        for (bandIdx, range) in voiceBandEdgesHz.enumerated() {
+            let loBin = max(1, Int(floor(range.low / binHz)))
+            let rawHiBin = Int(floor(range.high / binHz))
+            let hiBin = min(halfN, max(loBin + 1, rawHiBin))
+            guard loBin < halfN, loBin < hiBin else { continue }
+
+            var bandEnergy = 0.0
+            for bin in loBin..<hiBin {
+                bandEnergy += Double(magSq[bin]) * parsevalScale
+            }
+            let bandRMS = sqrt(max(0.0, bandEnergy))
+            guard bandRMS > 1e-6 else {
                 out[bandIdx] = 0.0
                 continue
             }
-            // Gentle +0..+3.5 dB upper-formant tilt compensates natural vocal spectral roll-off.
-            let tiltDb = Double(bandIdx) * 0.5
-            let db = 20.0 * log10(rmsMag) + tiltDb
+            // Gentle +0..+6 dB upper-formant tilt compensates natural vocal spectral roll-off.
+            let tiltDb = (Double(bandIdx) / 7.0) * 6.0
+            let db = 20.0 * log10(bandRMS) + tiltDb
             let normalized = min(max((db - minDb) / dbSpan, 0.0), 1.0)
-            let gammaShaped = normalized > 0.0 ? pow(normalized, 0.85) : 0.0
+            let gammaShaped = normalized > 0.0 ? pow(normalized, 0.75) : 0.0
             out[bandIdx] = Float(gammaShaped)
         }
         return out
