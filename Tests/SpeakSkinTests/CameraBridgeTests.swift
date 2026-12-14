@@ -349,11 +349,17 @@ final class CameraBridgeTests: XCTestCase {
     func testAppAndCameraExtensionInfoPlistsContainRequiredKeys() throws {
         let appInfo = try loadPlistDictionary(at: "Packaging/Info.plist")
         XCTAssertEqual(appInfo["CFBundleExecutable"] as? String, "owo-speak")
+        XCTAssertEqual(appInfo["CFBundleIconFile"] as? String, "AppIcon")
         XCTAssertEqual(appInfo["CFBundleIdentifier"] as? String, "dev.owo-workshop.owo-speak")
         XCTAssertFalse((appInfo["NSCameraUsageDescription"] as? String ?? "").isEmpty)
         XCTAssertFalse((appInfo["NSSystemExtensionUsageDescription"] as? String ?? "").isEmpty)
         XCTAssertFalse((appInfo["NSMicrophoneUsageDescription"] as? String ?? "").isEmpty)
         XCTAssertFalse((appInfo["NSSpeechRecognitionUsageDescription"] as? String ?? "").isEmpty)
+
+        let iconURL = repoRootURL().appendingPathComponent("Packaging/AppIcon.icns")
+        let iconData = try Data(contentsOf: iconURL)
+        XCTAssertGreaterThan(iconData.count, 1024)
+        XCTAssertEqual(iconData.prefix(4), Data("icns".utf8))
 
         let extInfo = try loadPlistDictionary(at: "Packaging/CameraExtension-Info.plist")
         XCTAssertEqual(extInfo["CFBundleIdentifier"] as? String, CameraBridgeConstants.extensionBundleIdentifier)
