@@ -313,6 +313,78 @@ public final class SpeakController: @unchecked Sendable {
                 idempotent: true
             ),
             CommandSpec(
+                name: "speak.meeting_delete",
+                description: "Delete a persisted meeting transcript by ID.",
+                inputSchema: idInputSchema,
+                outputSchema: [:],
+                riskTier: .write
+            ),
+            CommandSpec(
+                name: "speak.snippet_list",
+                description: "List persisted local voice snippets.",
+                inputSchema: emptyObjectSchema,
+                outputSchema: [:],
+                riskTier: .readOnly,
+                idempotent: true
+            ),
+            CommandSpec(
+                name: "speak.snippet_read",
+                description: "Read a persisted voice snippet by ID.",
+                inputSchema: idInputSchema,
+                outputSchema: [:],
+                riskTier: .readOnly,
+                idempotent: true
+            ),
+            CommandSpec(
+                name: "speak.snippet_upsert",
+                description: "Create or update a local voice snippet in the 0600 or .owoe vault.",
+                inputSchema: [
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "required": .array([.string("trigger"), .string("expansion")]),
+                    "properties": .object([
+                        "id": .object(["type": .string("string")]),
+                        "trigger": .object(["type": .string("string")]),
+                        "expansion": .object(["type": .string("string")]),
+                        "enabled": .object(["type": .string("boolean")]),
+                    ]),
+                ],
+                outputSchema: [:],
+                riskTier: .write
+            ),
+            CommandSpec(
+                name: "speak.snippet_delete",
+                description: "Delete a persisted voice snippet by ID.",
+                inputSchema: idInputSchema,
+                outputSchema: [:],
+                riskTier: .write
+            ),
+            CommandSpec(
+                name: "speak.panel_open",
+                description: "Open the OwO Speak Studio panel, optionally selecting a tab.",
+                inputSchema: [
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "properties": .object([
+                        "tab": .object([
+                            "type": .string("string"),
+                            "enum": .array(SpeakPanelTab.allCases.map { .string($0.rawValue) }),
+                        ]),
+                    ]),
+                ],
+                outputSchema: [:],
+                riskTier: .write,
+                idempotent: true
+            ),
+            CommandSpec(
+                name: "speak.panel_close",
+                description: "Close the OwO Speak Studio panel.",
+                inputSchema: emptyObjectSchema,
+                outputSchema: [:],
+                riskTier: .write,
+                idempotent: true
+            ),
+            CommandSpec(
                 name: "speak.status",
                 description: "Return current OwO Speak state, active skin, encryption toggle, and mute status.",
                 inputSchema: emptyObjectSchema,
@@ -644,12 +716,14 @@ public final class SpeakController: @unchecked Sendable {
                 language: arguments["language"]?.stringValue ?? "en"
             )
             try vault.writeRecord(rec)
+            republishCurrentState()
             return try JSONValue.fromEncodable(rec)
         case "speak.dictation_delete", "dictation.delete":
             guard let id = arguments["id"]?.stringValue else {
                 throw OwoCtlError.invalidParams("dictation.delete requires string 'id'")
             }
             let deleted = try vault.deleteRecord(id: id, kind: .dictation)
+            if deleted { republishCurrentState() }
             return ["deleted": .bool(deleted), "id": .string(id)]
         case "speak.meeting_start", "meeting.start":
             let session = try startMeeting(
@@ -677,6 +751,64 @@ public final class SpeakController: @unchecked Sendable {
             }
             let rec = try vault.readRecord(id: id, kind: .meeting)
             return try JSONValue.fromEncodable(rec)
+        case "speak.meeting_delete", "meeting.delete":
+            guard let id = arguments["id"]?.stringValue else {
+                throw OwoCtlError.invalidParams("meeting.delete requires string 'id'")
+            }
+            let deleted = try vault.deleteRecord(id: id, kind: .meeting)
+            if deleted { republishCurrentState() }
+            return ["deleted": .bool(deleted), "id": .string(id)]
+        case "speak.snippet_list", "snippet.list":
+            let snippets = try vault.listSnippets()
+            return ["snippets": .array(try snippets.map { .object(try JSONValue.fromEncodable($0)) })]
+        case "speak.snippet_read", "snippet.read":
+            guard let id = arguments["id"]?.stringValue else {
+                throw OwoCtlError.invalidParams("snippet.read requires string 'id'")
+            }
+            let snippet = try vault.readSnippet(id: id)
+            return try JSONValue.fromEncodable(snippet)
+        case "speak.snippet_upsert", "snippet.upsert":
+            guard let trigger = arguments["trigger"]?.stringValue,
+                  !trigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let expansion = arguments["expansion"]?.stringValue
+            else {
+                throw OwoCtlError.invalidParams("snippet.upsert requires non-empty string 'trigger' and string 'expansion'")
+            }
+            let nowMs = Int64(wallClockMs())
+            let id = arguments["id"]?.stringValue ?? "snip-\(nowMs)-\(UUID().uuidString.prefix(8).lowercased())"
+            let enabled: Bool
+            if let rawEnabled = arguments["enabled"], rawEnabled != .null {
+                guard let boolVal = rawEnabled.boolValue else {
+                    throw OwoCtlError.invalidParams("snippet.upsert 'enabled' must be a boolean")
+                }
+                enabled = boolVal
+            } else {
+                enabled = true
+            }
+            let existingCreatedAtMs: Int64?
+            do {
+                existingCreatedAtMs = try vault.readSnippet(id: id).created_at_ms
+            } catch OwoeVaultError.recordNotFound {
+                existingCreatedAtMs = nil
+            }
+            let snippet = SpeakSnippetRecord(
+                id: id,
+                trigger: trigger,
+                expansion: expansion,
+                enabled: enabled,
+                created_at_ms: existingCreatedAtMs ?? nowMs,
+                updated_at_ms: nowMs
+            )
+            try vault.upsertSnippet(snippet)
+            republishCurrentState()
+            return try JSONValue.fromEncodable(snippet)
+        case "speak.snippet_delete", "snippet.delete":
+            guard let id = arguments["id"]?.stringValue else {
+                throw OwoCtlError.invalidParams("snippet.delete requires string 'id'")
+            }
+            let deleted = try vault.deleteSnippet(id: id)
+            if deleted { republishCurrentState() }
+            return ["deleted": .bool(deleted), "id": .string(id)]
         case "speak.status":
             let muteSnap = hardMute.snapshot
             return [
@@ -685,6 +817,10 @@ public final class SpeakController: @unchecked Sendable {
                 "encrypt": .bool(vault.isEncryptionEnabled),
                 "hard_muted": .bool(muteSnap.isMuted),
                 "overlay_lease_id": muteSnap.activeLease.map { .string($0.leaseId) } ?? .null,
+                "active_meeting_id": currentMeeting.map { .string($0.id) } ?? .null,
+                "dictation_count": .int(Int64(vault.countRecords(kind: .dictation))),
+                "meeting_count": .int(Int64(vault.countRecords(kind: .meeting))),
+                "snippet_count": .int(Int64(vault.countSnippets())),
             ]
         default:
             throw OwoCtlError.invalidParams("unsupported command '\(command)'")
@@ -776,20 +912,33 @@ public final class SpeakController: @unchecked Sendable {
 
         transition(to: .transcribing(progressHint: 0.5))
 
-        let transcriptText: String
+        let rawTranscriptText: String
         let resolvedLang: String
         if let overrideText {
-            transcriptText = overrideText
+            rawTranscriptText = overrideText
             resolvedLang = lang
         } else {
             do {
                 let res = try asrEngine.transcribe(samples: samples, sampleRateHz: sampleRate, language: lang)
-                transcriptText = res.text
+                rawTranscriptText = res.text
                 resolvedLang = res.language
             } catch {
                 transition(to: .error(code: .asrFailed, plainMessage: "ASR transcription failed: \(error)"))
                 throw error
             }
+        }
+
+        let transcriptText: String
+        if kind == .dictation, !rawTranscriptText.isEmpty {
+            do {
+                let snippets = try vault.listSnippets()
+                transcriptText = expandSnippets(in: rawTranscriptText, snippets: snippets)
+            } catch {
+                transition(to: .error(code: .vaultFailed, plainMessage: "Snippet lookup failed: \(error)"))
+                throw error
+            }
+        } else {
+            transcriptText = rawTranscriptText
         }
 
         let monoNowMs = clock.nowMs()
@@ -902,7 +1051,13 @@ public final class SpeakController: @unchecked Sendable {
                 serviceId: OwoCtlConstants.speakServiceID,
                 key: "speak.status",
                 summaryState: nextState.summaryState,
-                payload: nextState.toStatePayload(skin: skin, activeMeetingId: meetingID)
+                payload: nextState.toStatePayload(
+                    skin: skin,
+                    activeMeetingId: meetingID,
+                    dictationCount: vault.countRecords(kind: .dictation),
+                    meetingCount: vault.countRecords(kind: .meeting),
+                    snippetCount: vault.countSnippets()
+                )
             )
             statePublisher(params)
         }

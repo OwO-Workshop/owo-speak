@@ -91,15 +91,37 @@ public protocol OwoSpeakRPCTransport: Sendable {
 }
 
 public extension OwoSpeakRPCTransport {
-    /// Fetches runtime product config from `owod` via `config.get`.
-    func fetchConfig(file: String? = "config") throws -> SpeakRuntimeConfig {
+    /// Fetches raw `config.get` response map so callers can distinguish explicit `owod` keys from defaults.
+    func fetchRawConfig(file: String? = "config") throws -> [String: JSONValue] {
         var params: [String: JSONValue] = [:]
         if let file, !file.isEmpty {
             try OwoCtlValidators.validatePrintableField(file, field: "config.file", maxLen: 64)
             params["file"] = .string(file)
         }
-        let result = try sendRequest(method: "config.get", params: params)
+        return try sendRequest(method: "config.get", params: params)
+    }
+
+    /// Fetches runtime product config from `owod` via `config.get`.
+    func fetchConfig(file: String? = "config") throws -> SpeakRuntimeConfig {
+        let result = try fetchRawConfig(file: file)
         return SpeakRuntimeConfig.parse(fromConfigResult: result)
+    }
+
+    /// Writes `speak.*` config entries to `owod` via `config.set` (must be called on a registered `role=product` session).
+    @discardableResult
+    func setConfigEntries(_ entries: [SpeakConfigEntry]) throws -> [String: JSONValue] {
+        guard !entries.isEmpty else {
+            throw OwoCtlError.invalidParams("config.set requires at least one speak.* entry")
+        }
+        for entry in entries {
+            guard entry.key.hasPrefix("speak.") else {
+                throw OwoCtlError.invalidParams("role=product may only write speak.* keys (refused '\(entry.key)')")
+            }
+        }
+        let wireEntries: [JSONValue] = entries.map {
+            .object(["key": .string($0.key), "value": $0.value])
+        }
+        return try sendRequest(method: "config.set", params: ["entries": .array(wireEntries)])
     }
 
     /// Publishes a `StateTable` entry via `state.publish`.

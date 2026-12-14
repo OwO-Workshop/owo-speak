@@ -1,6 +1,14 @@
 import Darwin
 import Foundation
 
+/// Studio Window tabs selectable via `speak.panel_open`.
+public enum SpeakPanelTab: String, Sendable, Equatable, Codable, CaseIterable {
+    case dictations
+    case meetings
+    case snippets
+    case settings
+}
+
 /// Typed error codes emitted by `OwO Speak` state transitions and RPC handlers.
 public enum SpeakErrorCode: String, Sendable, Equatable, Codable {
     case hardMuteUnavailable = "hard_mute_unavailable"
@@ -80,13 +88,28 @@ public enum SpeakState: Sendable, Equatable {
         return false
     }
 
-    public func toStatePayload(skin: String, activeMeetingId: String?) -> [String: JSONValue] {
+    public func toStatePayload(
+        skin: String,
+        activeMeetingId: String?,
+        dictationCount: Int? = nil,
+        meetingCount: Int? = nil,
+        snippetCount: Int? = nil
+    ) -> [String: JSONValue] {
         var payload: [String: JSONValue] = [
             "state": .string(kindName),
             "skin": .string(skin),
         ]
         if let activeMeetingId {
             payload["active_meeting_id"] = .string(activeMeetingId)
+        }
+        if let dictationCount {
+            payload["dictation_count"] = .int(Int64(dictationCount))
+        }
+        if let meetingCount {
+            payload["meeting_count"] = .int(Int64(meetingCount))
+        }
+        if let snippetCount {
+            payload["snippet_count"] = .int(Int64(snippetCount))
         }
         switch self {
         case .idle:

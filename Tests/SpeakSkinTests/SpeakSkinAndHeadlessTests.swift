@@ -1873,6 +1873,257 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         host.hide()
     }
 
+    func testPanelOpenCloseAndSnippetMeetingRPCsThroughServiceDispatcher() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-panel-rpc-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let hardMute = HardMuteCoordinator(broker: NoopOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(rootDirectory: tmpDir.appendingPathComponent("vault", isDirectory: true), encrypt: false, keyStore: InMemoryKeyStore())
+        let audio = FixtureAudioCaptureSource()
+        let controller = SpeakController(vault: vault, hardMute: hardMute, audioSource: audio, asrEngine: FixtureASREngine(), clock: clock)
+        let skinRegistry = SpeakSkinRegistry(initialSkin: "native-minimal")
+        let injector = SpeakInputInjector(controller: controller, skinRegistry: skinRegistry, fixtureAudio: audio, manualClock: clock)
+        let dispatcher = SpeakServiceDispatcher(controller: controller, skinRegistry: skinRegistry, injector: injector)
+
+        let openedTabs = LockedOptionalTabList()
+        let closeCount = LockedCounter()
+        dispatcher.onPanelOpen = { tab in openedTabs.append(tab) }
+        dispatcher.onPanelClose = { closeCount.increment() }
+
+        let openDefault = try dispatcher.dispatchRequest(
+            method: "service.call",
+            params: ["service_id": .string("speak"), "action": .string("panel_open"), "arguments": .object([:])]
+        )
+        XCTAssertEqual(openDefault["open"]?.boolValue, true)
+        XCTAssertEqual(openDefault["tab"], .null)
+
+        let openSnippets = try dispatcher.dispatchRequest(
+            method: "service.call",
+            params: ["service_id": .string("speak"), "action": .string("panel_open"), "arguments": .object(["tab": .string("snippets")])]
+        )
+        XCTAssertEqual(openSnippets["open"]?.boolValue, true)
+        XCTAssertEqual(openSnippets["tab"]?.stringValue, "snippets")
+
+        // Unknown tab fails closed.
+        XCTAssertThrowsError(try dispatcher.dispatchRequest(
+            method: "service.call",
+            params: ["service_id": .string("speak"), "action": .string("panel_open"), "arguments": .object(["tab": .string("invalid")])]
+        ))
+
+        let closed = try dispatcher.dispatchRequest(
+            method: "service.call",
+            params: ["service_id": .string("speak"), "action": .string("panel_close"), "arguments": .object([:])]
+        )
+        XCTAssertEqual(closed["open"]?.boolValue, false)
+        XCTAssertEqual(openedTabs.items, [nil, .snippets])
+        XCTAssertEqual(closeCount.value, 1)
+
+        // Snippet + meeting_delete round-trip through dispatcher service.call.
+        let upserted = try dispatcher.dispatchRequest(
+            method: "service.call",
+            params: [
+                "service_id": .string("speak"),
+                "action": .string("snippet_upsert"),
+                "arguments": .object(["id": .string("snip-disp"), "trigger": .string("omw"), "expansion": .string("on my way")]),
+            ]
+        )
+        XCTAssertEqual(upserted["id"]?.stringValue, "snip-disp")
+        let readRes = try dispatcher.dispatchRequest(
+            method: "service.call",
+            params: ["service_id": .string("speak"), "action": .string("snippet_read"), "arguments": .object(["id": .string("snip-disp")])]
+        )
+        XCTAssertEqual(readRes["expansion"]?.stringValue, "on my way")
+        let listRes = try dispatcher.dispatchRequest(
+            method: "service.call",
+            params: ["service_id": .string("speak"), "action": .string("snippet_list"), "arguments": .object([:])]
+        )
+        XCTAssertEqual(listRes["snippets"]?.arrayValue?.count, 1)
+        let delSnip = try dispatcher.dispatchRequest(
+            method: "service.call",
+            params: ["service_id": .string("speak"), "action": .string("snippet_delete"), "arguments": .object(["id": .string("snip-disp")])]
+        )
+        XCTAssertEqual(delSnip["deleted"]?.boolValue, true)
+
+        let started = try dispatcher.dispatchRequest(
+            method: "service.call",
+            params: ["service_id": .string("speak"), "action": .string("meeting_start"), "arguments": .object(["title": .string("Retro")])]
+        )
+        let mtgID = try XCTUnwrap(started["id"]?.stringValue)
+        _ = try dispatcher.dispatchRequest(
+            method: "service.call",
+            params: ["service_id": .string("speak"), "action": .string("meeting_stop"), "arguments": .object(["override_text": .string("notes")])]
+        )
+        let delMtg = try dispatcher.dispatchRequest(
+            method: "service.call",
+            params: ["service_id": .string("speak"), "action": .string("meeting_delete"), "arguments": .object(["id": .string(mtgID)])]
+        )
+        XCTAssertEqual(delMtg["deleted"]?.boolValue, true)
+    }
+
+    func testStandaloneLocalSettingSyncAndFirstConnectOwodReconciliation() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-sync-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let sockPath = tmpDir.appendingPathComponent("owod.sock").path
+        let vaultRoot = tmpDir.appendingPathComponent("products/speak", isDirectory: true)
+        let lkgURL = vaultRoot.appendingPathComponent("lkg-config.json")
+
+        // 1. Start standalone (no owod.sock yet) and mutate local speak.* settings.
+        let stack = try SpeakDaemonBootstrap.build(
+            options: SpeakCLIOptions(),
+            socketPath: sockPath,
+            vaultRoot: vaultRoot,
+            lkgConfigURL: lkgURL,
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path]
+        )
+        defer { stack.close() }
+        XCTAssertTrue(stack.isStandalone)
+
+        // Writing display.* is refused cleanly even standalone.
+        XCTAssertThrowsError(try stack.dispatcher.applyLocalUserSetting(key: "display.mode", value: .string("fun")))
+
+        let updated1 = try stack.dispatcher.applyLocalUserSetting(key: "speak.auto_paste", value: .bool(false))
+        XCTAssertFalse(updated1.autoPaste)
+        XCTAssertEqual(updated1.standaloneDirtyKeys, ["speak.auto_paste"])
+
+        let updated2 = try stack.dispatcher.applyLocalUserSetting(key: "speak.language", value: .string("es-ES"))
+        XCTAssertEqual(updated2.language, "es-ES")
+        let updated3 = try stack.dispatcher.applyLocalUserSetting(key: "speak.encrypt", value: .bool(true))
+        XCTAssertTrue(updated3.encrypt)
+        XCTAssertTrue(stack.controller.vault.isEncryptionEnabled)
+
+        let savedStandaloneLKG = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        XCTAssertEqual(savedStandaloneLKG.standaloneDirtyKeys, ["speak.auto_paste", "speak.encrypt", "speak.language"])
+
+        // 2. Now start mock owod where speak.encrypt is explicitly false (owod wins!),
+        //    while speak.auto_paste and speak.language are unset (must be seeded via registered config.set!).
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+
+        let seededKeysBox = LockedStringList()
+        let liveSetKeysBox = LockedStringList()
+        let serverErr = LockedStringBox()
+        let serverDone = expectation(description: "mock owod handled first-connect reconciliation and live connected config.set")
+
+        DispatchQueue.global().async {
+            do {
+                let inConn = try server.acceptVerified(timeoutMs: 5_000)
+                defer { inConn.close() }
+
+                // 1. hello
+                guard case .req(let id1, "hello", _) = try Self.readEnvelope(from: inConn) else {
+                    throw OwoCtlError.invalidFrame("expected hello")
+                }
+                try Self.writeEnvelope(.resOk(id: id1, result: Self.helloResultPayload(sessionId: "ses_0000000000000011")), to: inConn)
+
+                // 2. config.get (explicitly sets speak.encrypt=false only)
+                guard case .req(let id2, "config.get", _) = try Self.readEnvelope(from: inConn) else {
+                    throw OwoCtlError.invalidFrame("expected config.get")
+                }
+                try Self.writeEnvelope(.resOk(id: id2, result: [
+                    "config_rev": .int(2),
+                    "file": .string("config"),
+                    "config": .object([
+                        "speak.encrypt": .bool(false),
+                    ]),
+                ]), to: inConn)
+
+                // 3. event.subscribe
+                guard case .req(let id3, "event.subscribe", _) = try Self.readEnvelope(from: inConn) else {
+                    throw OwoCtlError.invalidFrame("expected event.subscribe")
+                }
+                try Self.writeEnvelope(.resOk(id: id3, result: ["subscribed": .array([.string("config.changed")])]), to: inConn)
+
+                // 4. register (MUST occur before config.set for role=product!)
+                guard case .req(let id4, "register", _) = try Self.readEnvelope(from: inConn) else {
+                    throw OwoCtlError.invalidFrame("expected register")
+                }
+                try Self.writeEnvelope(.resOk(id: id4, result: [
+                    "registered": .bool(true),
+                    "service_id": .string("speak"),
+                    "registry_rev": .int(1),
+                ]), to: inConn)
+
+                // 5. Reconciliation config.set on registered inbound session!
+                guard case .req(let id5, "config.set", let p5) = try Self.readEnvelope(from: inConn),
+                      let entries = p5["entries"]?.arrayValue
+                else {
+                    throw OwoCtlError.invalidFrame("expected reconciliation config.set after register")
+                }
+                for entry in entries {
+                    if let key = entry.objectValue?["key"]?.stringValue {
+                        seededKeysBox.append(key)
+                    }
+                }
+                try Self.writeEnvelope(.resOk(id: id5, result: ["config_rev": .int(3), "ok": .bool(true)]), to: inConn)
+
+                // 6. Accept outbound connection hello
+                let outConn = try server.acceptVerified(timeoutMs: 5_000)
+                defer { outConn.close() }
+                guard case .req(let oid, "hello", _) = try Self.readEnvelope(from: outConn) else {
+                    throw OwoCtlError.invalidFrame("expected outbound hello")
+                }
+                try Self.writeEnvelope(.resOk(id: oid, result: Self.helloResultPayload(sessionId: "ses_0000000000000012")), to: outConn)
+
+                // 7. Handle subsequent state.publish / live connected config.set on inbound session.
+                var sawLiveConfigSet = false
+                for _ in 0..<8 {
+                    let nextEnv = try Self.readEnvelope(from: inConn)
+                    switch nextEnv {
+                    case .req(let pid, "state.publish", _):
+                        try Self.writeEnvelope(.resOk(id: pid, result: ["ok": .bool(true)]), to: inConn)
+                    case .req(let cid, "config.set", let cp):
+                        for entry in cp["entries"]?.arrayValue ?? [] {
+                            if let key = entry.objectValue?["key"]?.stringValue {
+                                liveSetKeysBox.append(key)
+                            }
+                        }
+                        try Self.writeEnvelope(.resOk(id: cid, result: ["config_rev": .int(4), "ok": .bool(true)]), to: inConn)
+                        sawLiveConfigSet = true
+                    default:
+                        throw OwoCtlError.invalidFrame("unexpected envelope: \(nextEnv)")
+                    }
+                    if sawLiveConfigSet { break }
+                }
+                guard sawLiveConfigSet else {
+                    throw OwoCtlError.invalidFrame("never received live connected config.set")
+                }
+            } catch {
+                serverErr.set(String(describing: error))
+            }
+            serverDone.fulfill()
+        }
+
+        var machine = ReconnectMachine(seed: 42)
+        _ = try stack.reconnectToOwod(socketPath: sockPath, machine: &machine)
+        XCTAssertFalse(stack.isStandalone)
+
+        // Reconciliation applied: owod won speak.encrypt=false, local seeded speak.auto_paste & speak.language, dirty keys cleared.
+        XCTAssertEqual(seededKeysBox.items, ["speak.auto_paste", "speak.language"])
+        XCTAssertFalse(stack.controller.vault.isEncryptionEnabled)
+        XCTAssertFalse(stack.dispatcher.latestConfig.autoPaste)
+        XCTAssertEqual(stack.dispatcher.latestConfig.language, "es-ES")
+        XCTAssertEqual(stack.dispatcher.latestConfig.standaloneDirtyKeys, [])
+        let reconciledLKG = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        XCTAssertEqual(reconciledLKG.standaloneDirtyKeys, [])
+        XCTAssertFalse(reconciledLKG.encrypt)
+        XCTAssertFalse(reconciledLKG.autoPaste)
+        XCTAssertEqual(reconciledLKG.language, "es-ES")
+
+        // 3. Connected local setting change refuses display.* and sends config.set for speak.* on registered session.
+        XCTAssertThrowsError(try stack.dispatcher.applyLocalUserSetting(key: "display.biome", value: .string("space")))
+        let liveUpdated = try stack.dispatcher.applyLocalUserSetting(key: "speak.language", value: .string("fr-FR"))
+        XCTAssertEqual(liveUpdated.language, "fr-FR")
+        XCTAssertEqual(liveUpdated.standaloneDirtyKeys, [])
+
+        wait(for: [serverDone], timeout: 5.0)
+        XCTAssertNil(serverErr.get())
+        XCTAssertEqual(liveSetKeysBox.items, ["speak.language"])
+    }
+
     private static func helloResultPayload(sessionId: String) -> [String: JSONValue] {
         [
             "protocol": .string("owo-ctl"),
@@ -1964,6 +2215,27 @@ private final class LockedStringBox: @unchecked Sendable {
 
     func set(_ s: String) { lock.withLock { value = s } }
     func get() -> String? { lock.withLock { value } }
+}
+
+private final class LockedStringList: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _items: [String] = []
+    var items: [String] { lock.withLock { _items } }
+    func append(_ s: String) { lock.withLock { _items.append(s) } }
+}
+
+private final class LockedOptionalTabList: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _items: [SpeakPanelTab?] = []
+    var items: [SpeakPanelTab?] { lock.withLock { _items } }
+    func append(_ tab: SpeakPanelTab?) { lock.withLock { _items.append(tab) } }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value = 0
+    var value: Int { lock.withLock { _value } }
+    func increment() { lock.withLock { _value += 1 } }
 }
 
 private final class LockedBoolFlags: @unchecked Sendable {

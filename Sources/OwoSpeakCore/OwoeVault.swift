@@ -289,6 +289,96 @@ public struct SpeakRecord: Sendable, Equatable, Codable {
     }
 }
 
+/// Persisted local text-expansion snippet stored under `~/.owo/products/speak/snippets/`.
+public struct SpeakSnippetRecord: Codable, Equatable, Sendable {
+    public let id: String
+    public let trigger: String
+    public let expansion: String
+    public let enabled: Bool
+    public let created_at_ms: Int64
+    public let updated_at_ms: Int64
+
+    public init(
+        id: String,
+        trigger: String,
+        expansion: String,
+        enabled: Bool = true,
+        created_at_ms: Int64,
+        updated_at_ms: Int64
+    ) {
+        self.id = id
+        self.trigger = trigger
+        self.expansion = expansion
+        self.enabled = enabled
+        self.created_at_ms = created_at_ms
+        self.updated_at_ms = updated_at_ms
+    }
+}
+
+/// Deterministically expands enabled snippet triggers case-insensitively on word/phrase boundaries,
+/// matching longest triggers first in a single pass (no recursive re-expansion, zero external calls).
+public func expandSnippets(in text: String, snippets: [SpeakSnippetRecord]) -> String {
+    guard !text.isEmpty else { return text }
+    let active = snippets
+        .filter { $0.enabled && !$0.trigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        .sorted { lhs, rhs in
+            if lhs.trigger.count != rhs.trigger.count {
+                return lhs.trigger.count > rhs.trigger.count
+            }
+            return lhs.id < rhs.id
+        }
+    guard !active.isEmpty else { return text }
+
+    func isWordChar(_ ch: Character) -> Bool {
+        ch.isLetter || ch.isNumber || ch == "_"
+    }
+
+    var result = ""
+    result.reserveCapacity(text.count)
+    var cursor = text.startIndex
+
+    while cursor < text.endIndex {
+        var matched: (expansion: String, nextIndex: String.Index)?
+        for snippet in active {
+            guard let range = text.range(
+                of: snippet.trigger,
+                options: [.caseInsensitive, .anchored],
+                range: cursor..<text.endIndex
+            ) else {
+                continue
+            }
+            let leadingOK: Bool
+            if range.lowerBound == text.startIndex {
+                leadingOK = true
+            } else if let first = snippet.trigger.first, !isWordChar(first) {
+                leadingOK = true
+            } else {
+                leadingOK = !isWordChar(text[text.index(before: range.lowerBound)])
+            }
+            let trailingOK: Bool
+            if range.upperBound == text.endIndex {
+                trailingOK = true
+            } else if let last = snippet.trigger.last, !isWordChar(last) {
+                trailingOK = true
+            } else {
+                trailingOK = !isWordChar(text[range.upperBound])
+            }
+            if leadingOK && trailingOK {
+                matched = (snippet.expansion, range.upperBound)
+                break
+            }
+        }
+        if let matched {
+            result.append(matched.expansion)
+            cursor = matched.nextIndex
+        } else {
+            result.append(text[cursor])
+            cursor = text.index(after: cursor)
+        }
+    }
+    return result
+}
+
 /// Local product vault under `~/.owo/products/speak/`.
 ///
 /// - Default (`encrypt == false`, `speak.encrypt = false`): stores plaintext JSON files with atomic `0600` permissions.
@@ -325,47 +415,129 @@ public final class SpeakVault: @unchecked Sendable {
     public func writeRecord(_ record: SpeakRecord) throws -> URL {
         try validateFilenameID(record.id)
         return try lock.withLock {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            let plaintext = try encoder.encode(record)
-
-            let (payload, ext): (Data, String)
-            if encryptEnabled {
-                let key = try keyStore.getOrCreateMasterKey()
-                let aadID = "\(record.kind.rawValue):\(record.id)"
-                payload = try OwoeCipher.encrypt(plaintext: plaintext, recordID: aadID, keyData: key)
-                ext = "owoe"
-            } else {
-                payload = plaintext
-                ext = "json"
-            }
-
             let dir = try subdirectory(for: record.kind)
-            let targetURL = dir.appendingPathComponent("\(record.id).\(ext)", isDirectory: false)
-            try Self.atomicWrite0600(data: payload, to: targetURL, ensureSecureParent: true)
-
-            let otherExt = encryptEnabled ? "json" : "owoe"
-            let sibling = dir.appendingPathComponent("\(record.id).\(otherExt)", isDirectory: false)
-            var st = Darwin.stat()
-            if Darwin.lstat(sibling.path, &st) == 0 {
-                if (st.st_mode & S_IFMT) == S_IFLNK {
-                    throw OwoeVaultError.symlinkRefused(sibling.path)
-                }
-                try FileManager.default.removeItem(at: sibling)
-            }
-            return targetURL
+            return try writeVaultItemLocked(record, id: record.id, aadPrefix: record.kind.rawValue, in: dir)
         }
     }
 
     public func readRecord(id: String, kind: SpeakRecord.Kind) throws -> SpeakRecord {
         try validateFilenameID(id)
         return try lock.withLock {
-            try readRecordLocked(id: id, kind: kind)
+            let dir = try subdirectory(for: kind)
+            return try readVaultItemLocked(SpeakRecord.self, id: id, aadPrefix: kind.rawValue, in: dir)
         }
     }
 
-    private func readRecordLocked(id: String, kind: SpeakRecord.Kind) throws -> SpeakRecord {
-        let dir = try subdirectory(for: kind)
+    public func listRecords(kind: SpeakRecord.Kind) throws -> [SpeakRecord] {
+        try lock.withLock {
+            let dir = try subdirectory(for: kind)
+            let records = try listVaultItemsLocked(SpeakRecord.self, aadPrefix: kind.rawValue, in: dir)
+            return records.sorted { $0.createdAtMs < $1.createdAtMs }
+        }
+    }
+
+    public func deleteRecord(id: String, kind: SpeakRecord.Kind) throws -> Bool {
+        try validateFilenameID(id)
+        return try lock.withLock {
+            let dir = try subdirectory(for: kind)
+            return try deleteVaultItemLocked(id: id, in: dir)
+        }
+    }
+
+    @discardableResult
+    public func upsertSnippet(_ snippet: SpeakSnippetRecord) throws -> URL {
+        try validateFilenameID(snippet.id)
+        return try lock.withLock {
+            let dir = try snippetsDirectory()
+            return try writeVaultItemLocked(snippet, id: snippet.id, aadPrefix: "snippet", in: dir)
+        }
+    }
+
+    public func readSnippet(id: String) throws -> SpeakSnippetRecord {
+        try validateFilenameID(id)
+        return try lock.withLock {
+            let dir = try snippetsDirectory()
+            return try readVaultItemLocked(SpeakSnippetRecord.self, id: id, aadPrefix: "snippet", in: dir)
+        }
+    }
+
+    public func listSnippets() throws -> [SpeakSnippetRecord] {
+        try lock.withLock {
+            let dir = try snippetsDirectory()
+            let snippets = try listVaultItemsLocked(SpeakSnippetRecord.self, aadPrefix: "snippet", in: dir)
+            return snippets.sorted { lhs, rhs in
+                if lhs.created_at_ms != rhs.created_at_ms {
+                    return lhs.created_at_ms < rhs.created_at_ms
+                }
+                return lhs.id < rhs.id
+            }
+        }
+    }
+
+    public func deleteSnippet(id: String) throws -> Bool {
+        try validateFilenameID(id)
+        return try lock.withLock {
+            let dir = try snippetsDirectory()
+            return try deleteVaultItemLocked(id: id, in: dir)
+        }
+    }
+
+    /// Returns metadata-only record count by directory listing without reading or decrypting payloads.
+    public func countRecords(kind: SpeakRecord.Kind) -> Int {
+        lock.withLock {
+            let name = kind == .dictation ? "dictations" : "meetings"
+            return countVaultItemsLocked(in: rootDirectory.appendingPathComponent(name, isDirectory: true))
+        }
+    }
+
+    /// Returns metadata-only snippet count by directory listing without reading or decrypting payloads.
+    public func countSnippets() -> Int {
+        lock.withLock {
+            countVaultItemsLocked(in: rootDirectory.appendingPathComponent("snippets", isDirectory: true))
+        }
+    }
+
+    private func writeVaultItemLocked<T: Encodable>(
+        _ value: T,
+        id: String,
+        aadPrefix: String,
+        in dir: URL
+    ) throws -> URL {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let plaintext = try encoder.encode(value)
+
+        let (payload, ext): (Data, String)
+        if encryptEnabled {
+            let key = try keyStore.getOrCreateMasterKey()
+            payload = try OwoeCipher.encrypt(plaintext: plaintext, recordID: "\(aadPrefix):\(id)", keyData: key)
+            ext = "owoe"
+        } else {
+            payload = plaintext
+            ext = "json"
+        }
+
+        let targetURL = dir.appendingPathComponent("\(id).\(ext)", isDirectory: false)
+        try Self.atomicWrite0600(data: payload, to: targetURL, ensureSecureParent: true)
+
+        let otherExt = encryptEnabled ? "json" : "owoe"
+        let sibling = dir.appendingPathComponent("\(id).\(otherExt)", isDirectory: false)
+        var st = Darwin.stat()
+        if Darwin.lstat(sibling.path, &st) == 0 {
+            if (st.st_mode & S_IFMT) == S_IFLNK {
+                throw OwoeVaultError.symlinkRefused(sibling.path)
+            }
+            try FileManager.default.removeItem(at: sibling)
+        }
+        return targetURL
+    }
+
+    private func readVaultItemLocked<T: Decodable>(
+        _ type: T.Type,
+        id: String,
+        aadPrefix: String,
+        in dir: URL
+    ) throws -> T {
         let owoeURL = dir.appendingPathComponent("\(id).owoe", isDirectory: false)
         let jsonURL = dir.appendingPathComponent("\(id).json", isDirectory: false)
 
@@ -377,68 +549,85 @@ public final class SpeakVault: @unchecked Sendable {
             }
             let plaintext = try OwoeCipher.decrypt(
                 envelope: data,
-                recordID: "\(kind.rawValue):\(id)",
+                recordID: "\(aadPrefix):\(id)",
                 keyData: key
             )
-            return try JSONDecoder().decode(SpeakRecord.self, from: plaintext)
+            return try JSONDecoder().decode(type, from: plaintext)
         } catch OwoeVaultError.ioError(_, let code) where code == ENOENT {
             // Fall through to .json when no .owoe record exists.
         }
 
         do {
             let data = try Self.safeReadNoFollow(at: jsonURL)
-            return try JSONDecoder().decode(SpeakRecord.self, from: data)
+            return try JSONDecoder().decode(type, from: data)
         } catch OwoeVaultError.ioError(_, let code) where code == ENOENT {
             throw OwoeVaultError.recordNotFound(id)
         }
     }
 
-    public func listRecords(kind: SpeakRecord.Kind) throws -> [SpeakRecord] {
-        try lock.withLock {
-            let dir = try subdirectory(for: kind)
-            let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
-            var seen = Set<String>()
-            var records: [SpeakRecord] = []
-            for name in names {
-                let base: String
-                if name.hasSuffix(".owoe") || name.hasSuffix(".json") {
-                    base = String(name.dropLast(5))
-                } else {
-                    continue
-                }
-                guard !seen.contains(base) else { continue }
-                seen.insert(base)
-                try validateFilenameID(base)
-                // Surface tamper, decryption, and symlink errors fail-closed instead of hiding them.
-                records.append(try readRecordLocked(id: base, kind: kind))
+    private func listVaultItemsLocked<T: Decodable>(
+        _ type: T.Type,
+        aadPrefix: String,
+        in dir: URL
+    ) throws -> [T] {
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
+        var seen = Set<String>()
+        var items: [T] = []
+        for name in names {
+            let base: String
+            if name.hasSuffix(".owoe") || name.hasSuffix(".json") {
+                base = String(name.dropLast(5))
+            } else {
+                continue
             }
-            return records.sorted { $0.createdAtMs < $1.createdAtMs }
+            guard !seen.contains(base) else { continue }
+            seen.insert(base)
+            try validateFilenameID(base)
+            // Surface tamper, decryption, and symlink errors fail-closed instead of hiding them.
+            items.append(try readVaultItemLocked(type, id: base, aadPrefix: aadPrefix, in: dir))
         }
+        return items
     }
 
-    public func deleteRecord(id: String, kind: SpeakRecord.Kind) throws -> Bool {
-        try validateFilenameID(id)
-        return try lock.withLock {
-            let dir = try subdirectory(for: kind)
-            var removed = false
-            for ext in ["owoe", "json"] {
-                let url = dir.appendingPathComponent("\(id).\(ext)", isDirectory: false)
-                var st = Darwin.stat()
-                if Darwin.lstat(url.path, &st) == 0 {
-                    if (st.st_mode & S_IFMT) == S_IFLNK {
-                        throw OwoeVaultError.symlinkRefused(url.path)
-                    }
-                    try FileManager.default.removeItem(at: url)
-                    removed = true
+    private func deleteVaultItemLocked(id: String, in dir: URL) throws -> Bool {
+        var removed = false
+        for ext in ["owoe", "json"] {
+            let url = dir.appendingPathComponent("\(id).\(ext)", isDirectory: false)
+            var st = Darwin.stat()
+            if Darwin.lstat(url.path, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFLNK {
+                    throw OwoeVaultError.symlinkRefused(url.path)
                 }
+                try FileManager.default.removeItem(at: url)
+                removed = true
             }
-            return removed
         }
+        return removed
+    }
+
+    private func countVaultItemsLocked(in dir: URL) -> Int {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else {
+            return 0
+        }
+        var seen = Set<String>()
+        for name in names where name.hasSuffix(".owoe") || name.hasSuffix(".json") {
+            let base = String(name.dropLast(5))
+            if (try? validateFilenameID(base)) != nil {
+                seen.insert(base)
+            }
+        }
+        return seen.count
     }
 
     private func subdirectory(for kind: SpeakRecord.Kind) throws -> URL {
         let name = kind == .dictation ? "dictations" : "meetings"
         let dir = rootDirectory.appendingPathComponent(name, isDirectory: true)
+        try SpeakPathPolicy.ensureSecureDirectory(dir.path)
+        return dir
+    }
+
+    private func snippetsDirectory() throws -> URL {
+        let dir = rootDirectory.appendingPathComponent("snippets", isDirectory: true)
         try SpeakPathPolicy.ensureSecureDirectory(dir.path)
         return dir
     }

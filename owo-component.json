@@ -80,6 +80,18 @@
         "default": false,
         "x-owo-scope": "product",
         "x-owo-widget": "toggle"
+      },
+      "speak.auto_paste": {
+        "type": "boolean",
+        "default": true,
+        "x-owo-scope": "product",
+        "x-owo-widget": "toggle"
+      },
+      "speak.language": {
+        "type": "string",
+        "default": "en-US",
+        "x-owo-scope": "product",
+        "x-owo-widget": "text"
       }
     }
   }

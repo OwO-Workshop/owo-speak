@@ -170,6 +170,13 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertTrue(names.contains("speak.dictation_delete"))
         XCTAssertTrue(names.contains("speak.meeting_start"))
         XCTAssertTrue(names.contains("speak.meeting_stop"))
+        XCTAssertTrue(names.contains("speak.meeting_delete"))
+        XCTAssertTrue(names.contains("speak.snippet_list"))
+        XCTAssertTrue(names.contains("speak.snippet_read"))
+        XCTAssertTrue(names.contains("speak.snippet_upsert"))
+        XCTAssertTrue(names.contains("speak.snippet_delete"))
+        XCTAssertTrue(names.contains("speak.panel_open"))
+        XCTAssertTrue(names.contains("speak.panel_close"))
         XCTAssertTrue(names.contains("speak.capture"))
         XCTAssertTrue(names.contains("speak.inject"))
 
@@ -214,6 +221,8 @@ final class OwoCtlAndSocketTests: XCTestCase {
         let props = try XCTUnwrap(obj["settings_meta"]?.objectValue?["properties"]?.objectValue)
         XCTAssertEqual(props["speak.encrypt"]?.objectValue?["default"]?.boolValue, false)
         XCTAssertEqual(props["speak.position"]?.objectValue?["default"]?.stringValue, "bottom")
+        XCTAssertEqual(props["speak.auto_paste"]?.objectValue?["default"]?.boolValue, true)
+        XCTAssertEqual(props["speak.language"]?.objectValue?["default"]?.stringValue, "en-US")
     }
 
     func testAll15InjectEventVariantsRoundTrip() throws {
@@ -785,6 +794,85 @@ final class OwoCtlAndSocketTests: XCTestCase {
         try SpeakRuntimeConfig.saveLKG(flatTop, to: roundTripURL)
         XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: roundTripURL), flatTop)
         XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: roundTripURL)?.panelPosition, "top")
+    }
+
+    func testSpeakRuntimeConfigAutoPasteLanguageDirtyKeysAndReconciliation() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-cfg-sync-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        // Defaults: auto_paste=true, language="en-US", standaloneDirtyKeys=[]
+        XCTAssertTrue(SpeakRuntimeConfig.defaultConfig.autoPaste)
+        XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.language, "en-US")
+        XCTAssertEqual(SpeakRuntimeConfig.defaultConfig.standaloneDirtyKeys, [])
+
+        // Backward-compatible decoding of legacy LKG lacking auto_paste, language, standalone_dirty_keys.
+        let legacyJSON = """
+        {
+          "speak.encrypt": true,
+          "speak.position": "top"
+        }
+        """
+        let legacyURL = tmpDir.appendingPathComponent("legacy-sync-lkg.json")
+        try SpeakVault.atomicWrite0600(data: Data(legacyJSON.utf8), to: legacyURL, ensureSecureParent: true)
+        let decoded = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: legacyURL))
+        XCTAssertTrue(decoded.autoPaste)
+        XCTAssertEqual(decoded.language, "en-US")
+        XCTAssertEqual(decoded.standaloneDirtyKeys, [])
+
+        // Updating speak.* settings standalone marks them dirty; display.* writes fail closed.
+        var local = try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
+            key: "speak.auto_paste",
+            value: .bool(false),
+            markStandaloneDirty: true
+        )
+        local = try local.updatingSpeakSetting(
+            key: "speak.language",
+            value: .string("de-DE"),
+            markStandaloneDirty: true
+        )
+        local = try local.updatingSpeakSetting(
+            key: "speak.encrypt",
+            value: .bool(true),
+            markStandaloneDirty: true
+        )
+        XCTAssertThrowsError(try local.updatingSpeakSetting(
+            key: "display.mode",
+            value: .string("fun"),
+            markStandaloneDirty: true
+        ))
+        XCTAssertEqual(local.standaloneDirtyKeys, ["speak.auto_paste", "speak.encrypt", "speak.language"])
+
+        // Persist and reload dirty keys cleanly.
+        let lkgURL = tmpDir.appendingPathComponent("dirty-lkg.json")
+        try SpeakRuntimeConfig.saveLKG(local, to: lkgURL)
+        let reloaded = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        XCTAssertEqual(reloaded, local)
+        XCTAssertEqual(reloaded.standaloneDirtyKeys, ["speak.auto_paste", "speak.encrypt", "speak.language"])
+
+        // Reconciliation: owod has explicit speak.encrypt=false (owod wins!), but lacks speak.auto_paste and speak.language (local seeds!).
+        let plan = SpeakRuntimeConfig.reconcileStandalone(
+            localLKG: reloaded,
+            remoteConfigResult: [
+                "config": .object([
+                    "speak.encrypt": .bool(false),
+                    "display.mode": .string("fun"),
+                ]),
+            ]
+        )
+        XCTAssertEqual(
+            plan.entriesToSeed,
+            [
+                SpeakConfigEntry(key: "speak.auto_paste", value: .bool(false)),
+                SpeakConfigEntry(key: "speak.language", value: .string("de-DE")),
+            ]
+        )
+        XCTAssertFalse(plan.mergedConfig.encrypt, "explicit owod value must win over standalone dirty key")
+        XCTAssertFalse(plan.mergedConfig.autoPaste, "unset owod key must keep seeded standalone value")
+        XCTAssertEqual(plan.mergedConfig.language, "de-DE")
+        XCTAssertEqual(plan.mergedConfig.displayMode, "fun")
+        XCTAssertEqual(plan.mergedConfig.standaloneDirtyKeys, [])
     }
 
     func testGoertzelVoiceBandExtractionAndPerceptualDBScaling() {
