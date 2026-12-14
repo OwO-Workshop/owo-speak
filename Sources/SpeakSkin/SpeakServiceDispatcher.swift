@@ -22,6 +22,7 @@ public struct SpeakCLIOptions: Sendable, Equatable {
     public var phaseMs: UInt64 = 0
     public var state: String = "idle"
     public var collapsed = false
+    public var pillMode: String?
     public var outPath: String?
     public var nativeMinimalOnly = false
     public var doctorFix = false
@@ -106,9 +107,15 @@ public struct SpeakCLIOptions: Sendable, Equatable {
                 opts.nativeMinimalOnly = true
             case "--collapsed":
                 opts.collapsed = true
+            case "--pill-mode":
+                guard idx + 1 < args.count, !args[idx + 1].hasPrefix("--") else {
+                    throw SpeakCLIParseError.usage("Missing value for --pill-mode")
+                }
+                idx += 1
+                opts.pillMode = args[idx]
             default:
                 throw SpeakCLIParseError.usage(
-                    "Unknown argument '\(arg)'. Expected --headless | --window | --doctor [--fix] | --manifest | --self-capture [path] [--skin <id>] [--biome <slug>] [--palette <slug>] [--phase-ms <n>] [--state <idle|listening|transcribing|done|error>] [--collapsed] [--native-minimal-only] [--live-audio] [--fixture-audio] [--xpc-asr]"
+                    "Unknown argument '\(arg)'. Expected --headless | --window | --doctor [--fix] | --manifest | --self-capture [path] [--skin <id>] [--biome <slug>] [--palette <slug>] [--phase-ms <n>] [--state <idle|listening|transcribing|done|error>] [--collapsed] [--pill-mode <minimized|hover_actions|expanded>] [--native-minimal-only] [--live-audio] [--fixture-audio] [--xpc-asr]"
                 )
             }
             idx += 1

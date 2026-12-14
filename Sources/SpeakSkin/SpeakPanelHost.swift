@@ -56,22 +56,16 @@ private final class MainAnimationTimerBox: @unchecked Sendable {
     }
 }
 
-/// Docked vertical anchor for the floating `OwO Speak` pill (`speak.position` config key).
-public enum SpeakPanelPosition: String, Sendable, Equatable, Codable {
-    case bottom
-    case top
-
-    public static func resolve(_ raw: String?) -> SpeakPanelPosition {
-        guard let raw else { return .bottom }
-        return SpeakPanelPosition(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .bottom
-    }
-}
-
 /// Adapter A (Live Display): floating non-activating `NSPanel` host bound strictly to `SpeakSkin` + `SpeakState`.
 ///
 /// Zero coupling to ASR, XPC, audio capture, or vault modules — communicates back only via action closures.
 @MainActor
 public final class SpeakPanelHost {
+    public static let envelopeWidth: CGFloat = 336.0
+    public static let envelopeHeight: CGFloat = 80.0
+    public static let canvasInsetX: CGFloat = 8.0
+    public static let canvasInsetY: CGFloat = 8.0
+    public static let morphFrameIntervalMs = 16
     public static let activeFrameIntervalMs = 33
     public static let idleFrameIntervalMs = 166
     public static let idlePanelAlpha: CGFloat = 0.72
@@ -79,6 +73,7 @@ public final class SpeakPanelHost {
     public static let wakeTransitionDuration: TimeInterval = 0.18
     public static let settleTransitionDuration: TimeInterval = 0.35
     public static let defaultAlphaTransitionDuration: TimeInterval = 0.20
+    public static let hoverExitGraceDuration: TimeInterval = 0.18
     public static let listeningLiftOffsetY: CGFloat = 4.0
     public static let dragThresholdPoints: CGFloat = 4.0
 
@@ -86,26 +81,43 @@ public final class SpeakPanelHost {
     private let vibrancyView: NSVisualEffectView
     private let canvasView: SpeakSkinCanvasView
     private let layout: SpeakSkinLayout
+    private let hoverExitDelaySeconds: TimeInterval
+    private let hoverExitTimerFactory: DoneAutoResetScheduler.TimerFactory
     private var currentSkin: any SpeakSkin
     private var currentState: SpeakState = .idle
+    private var currentMeetingActive = false
     private var currentPosition: SpeakPanelPosition
-    private var currentPresentation: SpeakPillPresentation = .full
+    private var morphAnimator: SpeakPillMorphAnimator
+    private var latestMorphSnapshot: SpeakPillMorphSnapshot
     private var isVisible = false
     private var isPointerHovered = false
+    private var hoverExitGeneration: UInt64 = 0
+    private var cancelPendingHoverExit: (@MainActor () -> Void)?
     private var appliedLiftOffsetY: CGFloat = 0.0
     private var restingOriginY: CGFloat
     private var stateChangedAtNs: UInt64 = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
     private var animationTimer: MainAnimationTimerBox?
     private var waveformSmoother = WaveformBandSmoother()
     private var targetListeningBands: [Float] = [Float](repeating: 0.0, count: 8)
+    private var shadowNeedsInvalidationOnSettle = false
 
     public var onCancelTap: @MainActor () -> Void
     public var onStatusTap: @MainActor () -> Void
+    public var onStartDictation: @MainActor () -> Void
+    public var onStartMeeting: @MainActor () -> Void
 
     public var appliedSkinID: SpeakSkinID { currentSkin.id }
     public var appliedState: SpeakState { currentState }
+    public var isMeetingActive: Bool { currentMeetingActive }
     public var appliedPosition: SpeakPanelPosition { currentPosition }
-    public var appliedPresentation: SpeakPillPresentation { currentPresentation }
+    public var appliedPresentationMode: SpeakPillPresentationMode { morphAnimator.targetMode }
+    public var appliedPresentation: SpeakPillPresentation {
+        morphAnimator.targetMode == .minimized ? .collapsed : .full
+    }
+    public var currentMorphSnapshot: SpeakPillMorphSnapshot { latestMorphSnapshot }
+    public var lastMorphTimestampMs: UInt64 { morphAnimator.lastTimestampMs }
+    public var isMorphAnimating: Bool { morphAnimator.isAnimating(at: Self.nowUptimeMs()) }
+    public var hasPendingHoverExit: Bool { cancelPendingHoverExit != nil }
     public var appliedLiftOffset: CGFloat { appliedLiftOffsetY }
     public var currentPanelAlpha: CGFloat { panel.alphaValue }
     public var isHovered: Bool { isPointerHovered }
@@ -115,6 +127,10 @@ public final class SpeakPanelHost {
     public var isAnimationTimerRunning: Bool { animationTimer != nil }
     public var activeAnimationIntervalMs: Int? { animationTimer?.intervalMs }
     public var displayedWaveformBands: [Float] { waveformSmoother.bands }
+
+    private static func nowUptimeMs() -> UInt64 {
+        Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1_000_000
+    }
 
     /// Computes a cleanly centered frame near the bottom edge of `visibleFrame` (above the Dock, clamped inside `visibleFrame`).
     public static func bottomCenterFrame(
@@ -142,9 +158,29 @@ public final class SpeakPanelHost {
         return NSRect(x: x, y: y, width: layout.width, height: layout.height)
     }
 
-    /// Pure Wispr Flow-style opacity policy: `0.72` while `.idle` and unhovered, `1.0` on hover or any active state.
-    public static func targetPanelAlpha(state: SpeakState, isHovered: Bool) -> CGFloat {
-        if isHovered {
+    /// Computes the fixed `336×80` outer `NSPanel` envelope centered on the bottom/top docked `320×64` canvas.
+    public static func panelEnvelopeFrame(
+        for layout: SpeakSkinLayout,
+        position: SpeakPanelPosition,
+        in visibleFrame: NSRect
+    ) -> NSRect {
+        let inner = dockedFrame(for: position, layout: layout, in: visibleFrame)
+        let width = max(envelopeWidth, CGFloat(layout.width) + canvasInsetX * 2.0)
+        let height = max(envelopeHeight, CGFloat(layout.height) + canvasInsetY * 2.0)
+        let rawX = (inner.midX - width / 2.0).rounded()
+        let rawY = (inner.midY - height / 2.0).rounded()
+        let clampedX = max(visibleFrame.minX, min(max(visibleFrame.minX, visibleFrame.maxX - width), rawX))
+        let clampedY = max(visibleFrame.minY, min(max(visibleFrame.minY, visibleFrame.maxY - height), rawY))
+        return NSRect(x: clampedX, y: clampedY, width: width, height: height)
+    }
+
+    /// Pure Wispr Flow-style opacity policy: `0.72` while `.idle` (no meeting) and unhovered, `1.0` on hover or any active state.
+    public static func targetPanelAlpha(
+        state: SpeakState,
+        isHovered: Bool,
+        isMeetingActive: Bool = false
+    ) -> CGFloat {
+        if isHovered || isMeetingActive {
             return activePanelAlpha
         }
         if case .idle = state {
@@ -164,15 +200,28 @@ public final class SpeakPanelHost {
         return defaultAlphaTransitionDuration
     }
 
-    /// Compact `.collapsed` pill during quiet unhovered `.idle`; `.full` on hover or any active state.
+    /// Explicit 3-state presentation mode driven cleanly from `(SpeakState, isMeetingActive, isHovered)`.
+    public static func targetPresentationMode(
+        state: SpeakState,
+        isMeetingActive: Bool = false,
+        isHovered: Bool
+    ) -> SpeakPillPresentationMode {
+        if isMeetingActive {
+            return .expanded
+        }
+        switch state {
+        case .listening, .transcribing, .done, .error:
+            return .expanded
+        case .idle:
+            return isHovered ? .hoverActions : .minimized
+        }
+    }
+
+    /// Legacy 2-state presentation helper backed by `targetPresentationMode`.
     public static func targetPresentation(state: SpeakState, isHovered: Bool) -> SpeakPillPresentation {
-        if isHovered {
-            return .full
-        }
-        if case .idle = state {
-            return .collapsed
-        }
-        return .full
+        targetPresentationMode(state: state, isMeetingActive: false, isHovered: isHovered) == .minimized
+            ? .collapsed
+            : .full
     }
 
     /// Subtle `+4pt` upward float while `.listening` (zero when `reduceMotion`).
@@ -207,20 +256,44 @@ public final class SpeakPanelHost {
         layout: SpeakSkinLayout = SpeakSkinLayout(),
         position: SpeakPanelPosition = .bottom,
         onCancelTap: @escaping @MainActor () -> Void = {},
-        onStatusTap: @escaping @MainActor () -> Void = {}
+        onStatusTap: @escaping @MainActor () -> Void = {},
+        onStartDictation: @escaping @MainActor () -> Void = {},
+        onStartMeeting: @escaping @MainActor () -> Void = {},
+        hoverExitDelaySeconds: TimeInterval = SpeakPanelHost.hoverExitGraceDuration,
+        hoverExitTimerFactory: @escaping DoneAutoResetScheduler.TimerFactory = DoneAutoResetScheduler.defaultTimerFactory
     ) {
         self.currentSkin = skin
         self.layout = layout
         self.currentPosition = position
+        self.hoverExitDelaySeconds = hoverExitDelaySeconds
+        self.hoverExitTimerFactory = hoverExitTimerFactory
         self.onCancelTap = onCancelTap
         self.onStatusTap = onStatusTap
+        self.onStartDictation = onStartDictation
+        self.onStartMeeting = onStartMeeting
 
-        let localBounds = NSRect(x: 0, y: 0, width: layout.width, height: layout.height)
+        let nowMs = Self.nowUptimeMs()
+        let initialAnimator = SpeakPillMorphAnimator(
+            initialMode: .expanded,
+            isFun: skin.usesPixelAssets,
+            anchor: position,
+            nowMs: nowMs
+        )
+        let initialMorph = initialAnimator.evaluate(at: nowMs)
+        self.morphAnimator = initialAnimator
+        self.latestMorphSnapshot = initialMorph
+
+        let envelopeBounds = NSRect(
+            x: 0,
+            y: 0,
+            width: max(Self.envelopeWidth, CGFloat(layout.width) + Self.canvasInsetX * 2.0),
+            height: max(Self.envelopeHeight, CGFloat(layout.height) + Self.canvasInsetY * 2.0)
+        )
         let initialFrame: NSRect
         if let visibleFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
-            initialFrame = Self.dockedFrame(for: position, layout: layout, in: visibleFrame)
+            initialFrame = Self.panelEnvelopeFrame(for: layout, position: position, in: visibleFrame)
         } else {
-            initialFrame = localBounds
+            initialFrame = envelopeBounds
         }
         let panel = NSPanel(
             contentRect: initialFrame,
@@ -234,31 +307,31 @@ public final class SpeakPanelHost {
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.alphaValue = Self.targetPanelAlpha(state: .idle, isHovered: false)
+        panel.alphaValue = Self.targetPanelAlpha(state: .idle, isHovered: false, isMeetingActive: false)
 
-        let pill = layout.pillContainer
-        let pillFrame = NSRect(
-            x: pill.x,
-            y: layout.height - pill.y - pill.height,
-            width: pill.width,
-            height: pill.height
-        )
+        let pill = layout.morphPillRect(for: initialMorph)
+        let pillFrame = Self.appKitRect(forCanvasRect: pill, inEnvelopeHeight: envelopeBounds.height)
         let vibrancy = NSVisualEffectView(frame: pillFrame)
         vibrancy.material = .hudWindow
         vibrancy.blendingMode = .behindWindow
         vibrancy.state = .active
         vibrancy.wantsLayer = true
-        vibrancy.layer?.cornerRadius = CGFloat(pill.height / 2.0)
+        vibrancy.layer?.cornerRadius = CGFloat(initialMorph.cornerRadius)
         vibrancy.layer?.masksToBounds = true
         vibrancy.appearance = NSAppearance(named: skin.isLightAppearance ? .aqua : .darkAqua)
         vibrancy.isHidden = !skin.prefersVibrancy
 
-        let canvas = SpeakSkinCanvasView(frame: localBounds, layout: layout)
+        let canvas = SpeakSkinCanvasView(
+            frame: envelopeBounds,
+            layout: layout,
+            canvasInsetX: Self.canvasInsetX,
+            canvasInsetY: Self.canvasInsetY
+        )
         canvas.wantsLayer = true
         canvas.layer?.backgroundColor = NSColor.clear.cgColor
-        canvas.update(skin: skin, state: .idle, phaseMs: 0, presentation: .full)
+        canvas.update(skin: skin, state: .idle, phaseMs: 0, morph: initialMorph)
 
-        let root = NSView(frame: localBounds)
+        let root = SpeakPanelRootView(frame: envelopeBounds, canvasView: canvas)
         root.wantsLayer = true
         root.addSubview(vibrancy)
         root.addSubview(canvas)
@@ -270,11 +343,25 @@ public final class SpeakPanelHost {
         self.restingOriginY = initialFrame.origin.y
         canvas.onCancelTap = { [weak self] in self?.onCancelTap() }
         canvas.onStatusTap = { [weak self] in self?.onStatusTap() }
-        canvas.onHoverChange = { [weak self] hovered in self?.setHovered(hovered) }
+        canvas.onStartDictation = { [weak self] in self?.onStartDictation() }
+        canvas.onStartMeeting = { [weak self] in self?.onStartMeeting() }
+        canvas.onHoverChange = { [weak self] hovered in self?.handlePointerHoverChanged(hovered) }
+        canvas.onHoverActionChange = { [weak self] actionID in self?.setHoveredActionID(actionID) }
         canvas.onWindowOriginDragged = { [weak self] origin in
             guard let self else { return }
             self.restingOriginY = origin.y - self.appliedLiftOffsetY
         }
+    }
+
+    private static func appKitRect(forCanvasRect rect: LayoutRect, inEnvelopeHeight envelopeHeight: CGFloat) -> NSRect {
+        let flippedX = canvasInsetX + CGFloat(rect.x)
+        let flippedY = canvasInsetY + CGFloat(rect.y)
+        return NSRect(
+            x: flippedX,
+            y: envelopeHeight - flippedY - CGFloat(rect.height),
+            width: CGFloat(rect.width),
+            height: CGFloat(rect.height)
+        )
     }
 
     public func positionTopCenter(on screen: NSScreen? = NSScreen.main ?? NSScreen.screens.first) {
@@ -290,18 +377,122 @@ public final class SpeakPanelHost {
         on screen: NSScreen? = NSScreen.main ?? NSScreen.screens.first
     ) {
         currentPosition = position
+        let nowMs = Self.nowUptimeMs()
+        morphAnimator.setStyle(
+            isFun: currentSkin.usesPixelAssets,
+            anchor: position,
+            reduceMotion: currentSkin.reduceMotion,
+            nowMs: nowMs
+        )
+        latestMorphSnapshot = morphAnimator.snapshot(at: nowMs)
+        syncVibrancyGeometry(for: latestMorphSnapshot)
+        redrawCurrentFrame()
+
         guard let visibleFrame = screen?.visibleFrame else { return }
-        var target = Self.dockedFrame(for: position, layout: layout, in: visibleFrame)
+        var target = Self.panelEnvelopeFrame(for: layout, position: position, in: visibleFrame)
         restingOriginY = target.origin.y
         target.origin.y += appliedLiftOffsetY
         panel.setFrame(target, display: false)
     }
 
-    public func setHovered(_ hovered: Bool) {
+    /// Handles pointer hover enter/exit from the tracking area with ~`180ms` hover-exit hysteresis.
+    public func handlePointerHoverChanged(_ hovered: Bool) {
+        if hovered {
+            cancelHoverExitGraceTimer()
+            applyHoverState(true)
+            return
+        }
+        guard isPointerHovered else { return }
+        scheduleHoverExitGraceTimer()
+    }
+
+    /// Sets hovered state directly (`immediate: true` cancels hysteresis for deterministic synchronous callers).
+    public func setHovered(_ hovered: Bool, immediate: Bool = true) {
+        if !immediate {
+            handlePointerHoverChanged(hovered)
+            return
+        }
+        cancelHoverExitGraceTimer()
+        applyHoverState(hovered)
+    }
+
+    private func applyHoverState(_ hovered: Bool) {
         guard isPointerHovered != hovered else { return }
         isPointerHovered = hovered
-        syncPresentationAndVibrancy(animated: true)
+        if !hovered {
+            morphAnimator.setHoveredActionID(nil)
+        }
+        syncPresentationMorph(animated: true)
         syncPanelAlpha(from: currentState, to: currentState, animated: true)
+        syncAnimationTimer()
+        redrawCurrentFrame()
+    }
+
+    private func scheduleHoverExitGraceTimer() {
+        cancelHoverExitGraceTimer()
+        hoverExitGeneration &+= 1
+        let expected = hoverExitGeneration
+        cancelPendingHoverExit = hoverExitTimerFactory(hoverExitDelaySeconds) { [weak self] in
+            guard let self, self.hoverExitGeneration == expected else { return }
+            self.cancelPendingHoverExit = nil
+            self.applyHoverState(false)
+        }
+    }
+
+    private func cancelHoverExitGraceTimer() {
+        hoverExitGeneration &+= 1
+        let pending = cancelPendingHoverExit
+        cancelPendingHoverExit = nil
+        pending?()
+    }
+
+    private func setHoveredActionID(_ actionID: String?) {
+        guard morphAnimator.hoveredActionID != actionID else { return }
+        morphAnimator.setHoveredActionID(actionID)
+        latestMorphSnapshot = morphAnimator.snapshot(at: Self.nowUptimeMs())
+        redrawCurrentFrame()
+    }
+
+    /// Deterministic click dispatcher in canonical `320×64` canvas coordinates (reused by tests and `mouseDown`).
+    @discardableResult
+    public func handleClick(atCanvasPoint point: CGPoint) -> String? {
+        guard let hit = layout.hitTest(
+            x: Double(point.x),
+            y: Double(point.y),
+            mode: morphAnimator.targetMode,
+            anchor: currentPosition
+        ) else {
+            return nil
+        }
+        switch hit.id {
+        case SpeakSkinLayout.hoverDictateButtonID:
+            onStartDictation()
+        case SpeakSkinLayout.hoverMeetingButtonID:
+            onStartMeeting()
+        case "cancel_button":
+            onCancelTap()
+        case "status_badge":
+            onStatusTap()
+        case "pill_container":
+            if morphAnimator.targetMode != .hoverActions {
+                onStatusTap()
+            }
+        default:
+            break
+        }
+        return hit.id
+    }
+
+    /// Advances the morph interpolator to an explicit uptime timestamp (used by the 60fps tick and unit tests).
+    public func advanceMorph(toUptimeMs nowMs: UInt64) {
+        let wasAnimating = !latestMorphSnapshot.isSettled
+        latestMorphSnapshot = morphAnimator.snapshot(at: nowMs)
+        syncVibrancyGeometry(for: latestMorphSnapshot)
+        if wasAnimating && latestMorphSnapshot.isSettled && shadowNeedsInvalidationOnSettle {
+            shadowNeedsInvalidationOnSettle = false
+            panel.invalidateShadow()
+        }
+        syncAnimationTimer(nowMs: nowMs)
         redrawCurrentFrame()
     }
 
@@ -320,16 +511,24 @@ public final class SpeakPanelHost {
         if skin.reduceMotion {
             waveformSmoother.snap(to: targetListeningBands)
         }
-        syncAnimationTimer()
-        syncPresentationAndVibrancy(animated: false)
+        let nowMs = Self.nowUptimeMs()
+        morphAnimator.setStyle(
+            isFun: skin.usesPixelAssets,
+            anchor: currentPosition,
+            reduceMotion: skin.reduceMotion,
+            nowMs: nowMs
+        )
+        syncPresentationMorph(animated: false)
         syncLiftOffset(from: currentState, to: currentState, animated: false)
         syncPanelAlpha(from: currentState, to: currentState, animated: false)
+        syncAnimationTimer(nowMs: nowMs)
         redrawCurrentFrame()
     }
 
-    public func apply(state: SpeakState) {
+    public func apply(state: SpeakState, isMeetingActive: Bool = false) {
         let previous = currentState
         currentState = state
+        currentMeetingActive = isMeetingActive
         if state.kindName != previous.kindName {
             stateChangedAtNs = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         }
@@ -344,17 +543,17 @@ public final class SpeakPanelHost {
             targetListeningBands = [Float](repeating: 0.0, count: 8)
             waveformSmoother.reset()
         }
-        syncAnimationTimer()
-        syncPresentationAndVibrancy(animated: true)
+        syncPresentationMorph(animated: true)
         syncLiftOffset(from: previous, to: state, animated: true)
         syncPanelAlpha(from: previous, to: state, animated: true)
+        syncAnimationTimer()
         redrawCurrentFrame()
     }
 
     public func show() {
         isVisible = true
         stateChangedAtNs = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        syncPresentationAndVibrancy(animated: false)
+        syncPresentationMorph(animated: false)
         syncLiftOffset(from: currentState, to: currentState, animated: false)
         syncPanelAlpha(from: currentState, to: currentState, animated: false)
         panel.orderFrontRegardless()
@@ -364,15 +563,23 @@ public final class SpeakPanelHost {
 
     public func hide() {
         isVisible = false
+        cancelHoverExitGraceTimer()
         isPointerHovered = false
+        morphAnimator.setHoveredActionID(nil)
         stopAnimationTimer()
         syncLiftOffset(from: currentState, to: .idle, animated: false)
         syncPanelAlpha(from: currentState, to: currentState, animated: false)
         panel.orderOut(nil)
     }
 
-    private func desiredIntervalMs() -> Int? {
+    private func desiredIntervalMs(nowMs: UInt64) -> Int? {
         guard isVisible, !currentSkin.reduceMotion else { return nil }
+        if morphAnimator.isAnimating(at: nowMs) {
+            return Self.morphFrameIntervalMs
+        }
+        if currentMeetingActive {
+            return Self.activeFrameIntervalMs
+        }
         switch currentState {
         case .idle:
             return Self.idleFrameIntervalMs
@@ -381,8 +588,8 @@ public final class SpeakPanelHost {
         }
     }
 
-    private func syncAnimationTimer() {
-        guard let desired = desiredIntervalMs() else {
+    private func syncAnimationTimer(nowMs: UInt64 = SpeakPanelHost.nowUptimeMs()) {
+        guard let desired = desiredIntervalMs(nowMs: nowMs) else {
             stopAnimationTimer()
             return
         }
@@ -408,7 +615,7 @@ public final class SpeakPanelHost {
         if case .listening = currentState {
             waveformSmoother.step(toward: targetListeningBands)
         }
-        redrawCurrentFrame()
+        advanceMorph(toUptimeMs: Self.nowUptimeMs())
     }
 
     private func currentPhaseMs() -> UInt64 {
@@ -424,42 +631,45 @@ public final class SpeakPanelHost {
         return currentState
     }
 
-    private func syncPresentationAndVibrancy(animated: Bool) {
-        let target: SpeakPillPresentation = isVisible
-            ? Self.targetPresentation(state: currentState, isHovered: isPointerHovered)
-            : .full
-        let targetRect: LayoutRect
-        switch target {
-        case .collapsed:
-            let c = currentSkin.visualSpec.collapsed
-            targetRect = layout.collapsedRect(width: c.width, height: c.height)
-        case .full:
-            targetRect = layout.pillContainer
+    private func syncPresentationMorph(animated: Bool) {
+        let nowMs = Self.nowUptimeMs()
+        let target: SpeakPillPresentationMode = isVisible
+            ? Self.targetPresentationMode(
+                state: currentState,
+                isMeetingActive: currentMeetingActive,
+                isHovered: isPointerHovered
+            )
+            : .expanded
+        let previousTarget = morphAnimator.targetMode
+        if target != .hoverActions {
+            morphAnimator.setHoveredActionID(nil)
         }
-        let appKitFrame = NSRect(
-            x: targetRect.x,
-            y: layout.height - targetRect.y - targetRect.height,
-            width: targetRect.width,
-            height: targetRect.height
-        )
-        let targetRadius = CGFloat(targetRect.height / 2.0)
-        let presentationChanged = (target != currentPresentation)
-        currentPresentation = target
-
-        if !animated || currentSkin.reduceMotion || !isVisible {
-            vibrancyView.frame = appKitFrame
-            vibrancyView.layer?.cornerRadius = targetRadius
-        } else if vibrancyView.frame != appKitFrame {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = Self.wakeTransitionDuration
-                context.allowsImplicitAnimation = true
-                vibrancyView.animator().frame = appKitFrame
+        let shouldSnap = !animated || currentSkin.reduceMotion || !isVisible
+        if shouldSnap {
+            morphAnimator.snap(to: target, nowMs: nowMs)
+            shadowNeedsInvalidationOnSettle = false
+        } else {
+            morphAnimator.transition(to: target, nowMs: nowMs, reduceMotion: false)
+            if target != previousTarget {
+                shadowNeedsInvalidationOnSettle = true
             }
-            vibrancyView.layer?.cornerRadius = targetRadius
         }
-        if presentationChanged {
+        latestMorphSnapshot = morphAnimator.snapshot(at: nowMs)
+        syncVibrancyGeometry(for: latestMorphSnapshot)
+        if target != previousTarget && latestMorphSnapshot.isSettled {
             panel.invalidateShadow()
         }
+    }
+
+    private func syncVibrancyGeometry(for morph: SpeakPillMorphSnapshot) {
+        let drawnRect = layout.morphPillRect(for: morph)
+        let envelopeH = panel.contentView?.bounds.height ?? Self.envelopeHeight
+        let appKitFrame = Self.appKitRect(forCanvasRect: drawnRect, inEnvelopeHeight: envelopeH)
+        let clampedRadius = CGFloat(min(morph.cornerRadius, drawnRect.height / 2.0))
+        vibrancyView.frame = appKitFrame
+        vibrancyView.layer?.cornerRadius = clampedRadius
+        // Hide macOS vibrancy during settled deep-obsidian `.minimized` bar so light wallpapers cannot bleed through.
+        vibrancyView.isHidden = !currentSkin.prefersVibrancy || (morph.isSettled && morph.mode == .minimized)
     }
 
     private func syncLiftOffset(from previous: SpeakState, to next: SpeakState, animated: Bool) {
@@ -481,7 +691,11 @@ public final class SpeakPanelHost {
     }
 
     private func syncPanelAlpha(from previous: SpeakState, to next: SpeakState, animated: Bool) {
-        let target = Self.targetPanelAlpha(state: next, isHovered: isPointerHovered)
+        let target = Self.targetPanelAlpha(
+            state: next,
+            isHovered: isPointerHovered,
+            isMeetingActive: currentMeetingActive
+        )
         if !animated || currentSkin.reduceMotion || !isVisible {
             panel.alphaValue = target
             return
@@ -499,8 +713,30 @@ public final class SpeakPanelHost {
             skin: currentSkin,
             state: renderStateForDisplay(),
             phaseMs: currentPhaseMs(),
-            presentation: currentPresentation
+            morph: latestMorphSnapshot
         )
+    }
+}
+
+/// Root content view that forwards clicks outside the active pill/hover-trigger region straight through to apps below.
+@MainActor
+private final class SpeakPanelRootView: NSView {
+    private unowned let canvasView: SpeakSkinCanvasView
+
+    init(frame: NSRect, canvasView: SpeakSkinCanvasView) {
+        self.canvasView = canvasView
+        super.init(frame: frame)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        return nil
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        let canvasPt = canvasView.convert(local, from: self)
+        return canvasView.containsInteractivePoint(canvasPt) ? canvasView : nil
     }
 }
 
@@ -509,22 +745,33 @@ private final class SpeakSkinCanvasView: NSView {
     private struct PillDragSession {
         let initialMouseScreen: NSPoint
         let initialWindowOrigin: NSPoint
+        let allowTapOnRelease: Bool
         var didExceedThreshold: Bool = false
     }
 
     private let layout: SpeakSkinLayout
+    private let canvasInsetX: CGFloat
+    private let canvasInsetY: CGFloat
     var onCancelTap: @MainActor () -> Void = {}
     var onStatusTap: @MainActor () -> Void = {}
+    var onStartDictation: @MainActor () -> Void = {}
+    var onStartMeeting: @MainActor () -> Void = {}
     var onHoverChange: @MainActor (Bool) -> Void = { _ in }
+    var onHoverActionChange: @MainActor (String?) -> Void = { _ in }
     var onWindowOriginDragged: @MainActor (NSPoint) -> Void = { _ in }
     private var primitives: [SpeakDrawPrimitive] = []
+    private var activeMode: SpeakPillPresentationMode = .expanded
+    private var activeAnchor: SpeakPanelPosition = .bottom
+    private var activeTriggerViewRect: NSRect = .zero
     private var hoverTrackingArea: NSTrackingArea?
     private var dragSession: PillDragSession?
 
-    init(frame: NSRect, layout: SpeakSkinLayout) {
+    init(frame: NSRect, layout: SpeakSkinLayout, canvasInsetX: CGFloat, canvasInsetY: CGFloat) {
         self.layout = layout
+        self.canvasInsetX = canvasInsetX
+        self.canvasInsetY = canvasInsetY
         super.init(frame: frame)
-        installHoverTrackingArea()
+        syncTriggerRectAndTrackingArea(mode: .expanded, anchor: .bottom)
     }
 
     @available(*, unavailable)
@@ -536,18 +783,56 @@ private final class SpeakSkinCanvasView: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        installHoverTrackingArea()
+    func containsInteractivePoint(_ pointInCanvasView: NSPoint) -> Bool {
+        activeTriggerViewRect.contains(pointInCanvasView)
     }
 
-    private func installHoverTrackingArea() {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        return activeTriggerViewRect.contains(local) ? self : nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        reinstallHoverTrackingArea()
+    }
+
+    private func viewRect(forLayoutRect rect: LayoutRect) -> NSRect {
+        NSRect(
+            x: canvasInsetX + CGFloat(rect.x),
+            y: canvasInsetY + CGFloat(rect.y),
+            width: CGFloat(rect.width),
+            height: CGFloat(rect.height)
+        )
+    }
+
+    private func syncTriggerRectAndTrackingArea(mode: SpeakPillPresentationMode, anchor: SpeakPanelPosition) {
+        activeMode = mode
+        activeAnchor = anchor
+        let trigger = layout.hoverTriggerRect(for: mode, anchor: anchor)
+        let nextRect = viewRect(forLayoutRect: trigger).intersection(bounds)
+        if nextRect != activeTriggerViewRect {
+            activeTriggerViewRect = nextRect
+            reinstallHoverTrackingArea()
+        }
+    }
+
+    private func reinstallHoverTrackingArea() {
         if let existing = hoverTrackingArea {
             removeTrackingArea(existing)
         }
+        let areaRect = activeTriggerViewRect.isEmpty ? bounds : activeTriggerViewRect
+        var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .mouseMoved, .activeAlways]
+        if let window {
+            let winLoc = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+            let viewLoc = convert(winLoc, from: nil)
+            if areaRect.contains(viewLoc) {
+                options.insert(.assumeInside)
+            }
+        }
         let area = NSTrackingArea(
-            rect: .zero,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            rect: areaRect,
+            options: options,
             owner: self,
             userInfo: nil
         )
@@ -559,48 +844,97 @@ private final class SpeakSkinCanvasView: NSView {
         skin: any SpeakSkin,
         state: SpeakState,
         phaseMs: UInt64,
-        presentation: SpeakPillPresentation
+        morph: SpeakPillMorphSnapshot
     ) {
-        self.primitives = skin.renderPrimitives(state: state, layout: layout, phaseMs: phaseMs, presentation: presentation)
+        syncTriggerRectAndTrackingArea(mode: morph.mode, anchor: morph.anchor)
+        self.primitives = skin.renderPrimitives(state: state, layout: layout, phaseMs: phaseMs, morph: morph)
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        // Tiny sub-visible hit-catcher strictly inside the active hover trigger strip so macOS WindowServer
+        // delivers hover/click events around the 76x10 bar while outside pixels stay 0-alpha click-through.
+        if activeMode == .minimized || activeMode == .hoverActions, !activeTriggerViewRect.isEmpty {
+            ctx.saveGState()
+            ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 4.0 / 255.0))
+            ctx.fill(activeTriggerViewRect)
+            ctx.restoreGState()
+        }
+        ctx.saveGState()
+        ctx.translateBy(x: canvasInsetX, y: canvasInsetY)
         SpeakOffscreenRenderer.draw(primitives: primitives, in: ctx)
+        ctx.restoreGState()
     }
 
     override func mouseEntered(with event: NSEvent) {
         onHoverChange(true)
+        updateHoveredAction(for: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateHoveredAction(for: event)
     }
 
     override func mouseExited(with event: NSEvent) {
+        onHoverActionChange(nil)
         onHoverChange(false)
     }
 
-    override func mouseDown(with event: NSEvent) {
+    private func canvasPoint(for event: NSEvent) -> NSPoint {
         let pt = convert(event.locationInWindow, from: nil)
-        guard let hit = layout.hitTest(x: Double(pt.x), y: Double(pt.y)) else {
+        return NSPoint(x: pt.x - canvasInsetX, y: pt.y - canvasInsetY)
+    }
+
+    private func updateHoveredAction(for event: NSEvent) {
+        guard activeMode == .hoverActions else {
+            onHoverActionChange(nil)
+            return
+        }
+        let pt = canvasPoint(for: event)
+        let hit = layout.hitTest(x: Double(pt.x), y: Double(pt.y), mode: .hoverActions, anchor: activeAnchor)
+        if hit?.id == SpeakSkinLayout.hoverDictateButtonID || hit?.id == SpeakSkinLayout.hoverMeetingButtonID {
+            onHoverActionChange(hit?.id)
+        } else {
+            onHoverActionChange(nil)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = canvasPoint(for: event)
+        guard let hit = layout.hitTest(x: Double(pt.x), y: Double(pt.y), mode: activeMode, anchor: activeAnchor) else {
             dragSession = nil
             return
         }
-        if hit.id == "cancel_button" {
+        switch hit.id {
+        case SpeakSkinLayout.hoverDictateButtonID:
+            dragSession = nil
+            onStartDictation()
+        case SpeakSkinLayout.hoverMeetingButtonID:
+            dragSession = nil
+            onStartMeeting()
+        case "cancel_button":
             dragSession = nil
             onCancelTap()
-        } else if hit.id == "status_badge" {
+        case "status_badge":
             dragSession = nil
             onStatusTap()
-        } else if hit.id == "pill_container" {
+        case "pill_container":
             if let window {
                 let mouseScreen = window.convertPoint(toScreen: event.locationInWindow)
                 dragSession = PillDragSession(
                     initialMouseScreen: mouseScreen,
-                    initialWindowOrigin: window.frame.origin
+                    initialWindowOrigin: window.frame.origin,
+                    allowTapOnRelease: activeMode != .hoverActions
                 )
             } else {
                 dragSession = nil
-                onStatusTap()
+                if activeMode != .hoverActions {
+                    onStatusTap()
+                }
             }
+        default:
+            dragSession = nil
         }
     }
 
@@ -627,7 +961,7 @@ private final class SpeakSkinCanvasView: NSView {
     override func mouseUp(with event: NSEvent) {
         guard let session = dragSession else { return }
         dragSession = nil
-        if !session.didExceedThreshold {
+        if !session.didExceedThreshold && session.allowTapOnRelease {
             onStatusTap()
         }
     }

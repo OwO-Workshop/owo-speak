@@ -37,6 +37,29 @@ public enum SpeakOffscreenRenderer {
         phaseMs: UInt64 = 0,
         presentation: SpeakPillPresentation = .full
     ) throws -> (pngData: Data, layout: SpeakSkinLayout, renderMs: UInt64) {
+        try renderPNGBytes(
+            skin: skin,
+            state: state,
+            width: width,
+            height: height,
+            scale: scale,
+            phaseMs: phaseMs,
+            mode: presentation.mode
+        )
+    }
+
+    /// Renders any of the 3 pill presentation modes (`.minimized`, `.hoverActions`, `.expanded`) into a deterministic RGBA8 PNG.
+    public static func renderPNGBytes(
+        skin: any SpeakSkin,
+        state: SpeakState,
+        width: UInt32 = SpeakSkinLayout.canonicalWidth,
+        height: UInt32 = SpeakSkinLayout.canonicalHeight,
+        scale: Double = 2.0,
+        phaseMs: UInt64 = 0,
+        mode: SpeakPillPresentationMode,
+        anchor: SpeakPanelPosition = .bottom,
+        hoveredActionID: String? = nil
+    ) throws -> (pngData: Data, layout: SpeakSkinLayout, renderMs: UInt64) {
         let startNs = Darwin.clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let pixelW = Int((Double(width) * scale).rounded())
         let pixelH = Int((Double(height) * scale).rounded())
@@ -49,7 +72,14 @@ public enum SpeakOffscreenRenderer {
         }
 
         let layout = SpeakSkinLayout(width: width, height: height)
-        let primitives = skin.renderPrimitives(state: state, layout: layout, phaseMs: phaseMs, presentation: presentation)
+        let primitives = skin.renderPrimitives(
+            state: state,
+            layout: layout,
+            phaseMs: phaseMs,
+            mode: mode,
+            anchor: anchor,
+            hoveredActionID: hoveredActionID
+        )
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
@@ -481,6 +511,8 @@ public enum SpeakOffscreenRenderer {
         capturesRoot: URL? = nil,
         phaseMs: UInt64 = 0,
         presentation: SpeakPillPresentation = .full,
+        mode: SpeakPillPresentationMode? = nil,
+        anchor: SpeakPanelPosition = .bottom,
         studioSnapshot: SpeakStudioCaptureSnapshot? = nil
     ) throws -> CaptureResult {
         let isStudioPanel = (request.surface == studioPanelSurface)
@@ -523,7 +555,8 @@ public enum SpeakOffscreenRenderer {
                 height: height,
                 scale: scale,
                 phaseMs: phaseMs,
-                presentation: presentation
+                mode: mode ?? presentation.mode,
+                anchor: anchor
             )
             pngData = rendered.pngData
             layoutRects = request.includeLayoutRects ? rendered.layout.allRects : nil
