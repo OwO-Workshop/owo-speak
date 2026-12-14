@@ -741,26 +741,127 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
             throw CoreMLASRError.modelNotLoaded(searchedPaths: searchedModelPaths)
         }
 
-        let inputProvider = try Self.makeInputFeatureProvider(
-            for: model.modelDescription,
-            samples: samples,
-            sampleRateHz: sampleRateHz,
-            language: language
-        )
-        let output: any MLFeatureProvider
-        do {
-            output = try model.prediction(from: inputProvider)
-        } catch {
-            throw CoreMLASRError.predictionFailed(error.localizedDescription)
+        let chunks: [[Float]]
+        if let fixedWindow = Self.fixedMultiArrayWindowSize(for: model.modelDescription),
+           fixedWindow >= max(800, sampleRateHz / 10),
+           samples.count > fixedWindow {
+            chunks = Self.chunkSamplesForFixedWindow(
+                samples: samples,
+                sampleRateHz: sampleRateHz,
+                windowSize: fixedWindow
+            )
+        } else {
+            chunks = [samples]
         }
 
-        let (text, confidence) = try Self.extractTranscript(from: output, description: model.modelDescription)
+        var transcripts: [String] = []
+        var confidences: [Double] = []
+        for chunk in chunks where !chunk.isEmpty {
+            if chunks.count > 1, chunk.count >= 160, !VoiceActivityDetector.analyze(samples: chunk).speechDetected {
+                continue
+            }
+            let inputProvider = try Self.makeInputFeatureProvider(
+                for: model.modelDescription,
+                samples: chunk,
+                sampleRateHz: sampleRateHz,
+                language: language
+            )
+            let output: any MLFeatureProvider
+            do {
+                output = try model.prediction(from: inputProvider)
+            } catch {
+                throw CoreMLASRError.predictionFailed(error.localizedDescription)
+            }
+
+            let (text, confidence) = try Self.extractTranscript(from: output, description: model.modelDescription)
+            if !text.isEmpty {
+                transcripts.append(text)
+                confidences.append(confidence)
+            }
+        }
+
+        let joinedText = AppleOnDeviceASREngine.joinTranscripts(transcripts)
+        let avgConfidence = confidences.isEmpty
+            ? 1.0
+            : confidences.reduce(0.0, +) / Double(confidences.count)
         return TranscriptionResult(
-            text: text,
+            text: joinedText,
             language: language,
             computeUnits: mode.rawValue,
-            confidence: confidence
+            confidence: avgConfidence
         )
+    }
+
+    /// Splits `samples` into chunks that never exceed `windowSize` samples, preferring silence valleys when `windowSize >= 2s`.
+    public static func chunkSamplesForFixedWindow(
+        samples: [Float],
+        sampleRateHz: Int,
+        windowSize: Int
+    ) -> [[Float]] {
+        guard !samples.isEmpty else { return [] }
+        let safeWindow = max(1, windowSize)
+        if samples.count <= safeWindow {
+            return [samples]
+        }
+
+        let maxChunkSec = sampleRateHz > 0 ? Double(safeWindow) / Double(sampleRateHz) : 0.0
+        let rawChunks: [[Float]]
+        if maxChunkSec >= 2.0 {
+            rawChunks = AudioChunker.splitAtSilenceValleys(
+                samples: samples,
+                sampleRateHz: Double(sampleRateHz),
+                targetChunkSec: maxChunkSec * 0.8,
+                maxChunkSec: maxChunkSec,
+                searchWindowSec: min(5.0, maxChunkSec * 0.2),
+                valleyFrameSec: min(0.15, maxChunkSec * 0.05)
+            )
+        } else {
+            rawChunks = [samples]
+        }
+
+        var bounded: [[Float]] = []
+        for chunk in rawChunks where !chunk.isEmpty {
+            if chunk.count <= safeWindow {
+                bounded.append(chunk)
+            } else {
+                var idx = 0
+                while idx < chunk.count {
+                    let end = min(chunk.count, idx + safeWindow)
+                    bounded.append(Array(chunk[idx..<end]))
+                    idx = end
+                }
+            }
+        }
+        return bounded
+    }
+
+    private static func fixedMultiArrayWindowSize(for description: MLModelDescription) -> Int? {
+        var minWindow: Int?
+        for (_, desc) in description.inputDescriptionsByName where desc.type == .multiArray {
+            guard let rawShape = desc.multiArrayConstraint?.shape, !rawShape.isEmpty else {
+                continue
+            }
+            guard rawShape.allSatisfy({ $0.intValue > 0 }) else {
+                continue
+            }
+            var capacity = 1
+            var overflowed = false
+            for dim in rawShape {
+                let (next, overflow) = capacity.multipliedReportingOverflow(by: dim.intValue)
+                if overflow {
+                    overflowed = true
+                    break
+                }
+                capacity = next
+            }
+            guard !overflowed, capacity > 0 else { continue }
+            if let existing = minWindow {
+                minWindow = min(existing, capacity)
+            } else {
+                minWindow = capacity
+            }
+        }
+        return minWindow
     }
 
     private static func loadCompiledModel(at url: URL, computeMode: ComputeMode) throws -> MLModel {
@@ -962,6 +1063,286 @@ public enum AppleASRError: Error, Sendable, Equatable, CustomStringConvertible {
     }
 }
 
+/// Pure silence-aware audio chunker that splits long recordings at lowest-RMS valleys
+/// without dropping a single sample.
+public enum AudioChunker {
+    public static func splitAtSilenceValleys(
+        samples: [Float],
+        sampleRateHz: Double,
+        targetChunkSec: Double = 22.0,
+        maxChunkSec: Double = 28.0,
+        searchWindowSec: Double = 5.0,
+        valleyFrameSec: Double = 0.15
+    ) -> [[Float]] {
+        guard !samples.isEmpty else { return [] }
+        guard sampleRateHz.isFinite, sampleRateHz > 0 else { return [samples] }
+
+        let safeMaxSec = (maxChunkSec.isFinite && maxChunkSec > 0) ? maxChunkSec : 28.0
+        let safeTargetSec = (targetChunkSec.isFinite && targetChunkSec > 0)
+            ? min(targetChunkSec, safeMaxSec)
+            : min(22.0, safeMaxSec)
+        let safeSearchSec = (searchWindowSec.isFinite && searchWindowSec >= 0) ? searchWindowSec : 5.0
+        let safeValleySec = (valleyFrameSec.isFinite && valleyFrameSec > 0) ? valleyFrameSec : 0.15
+
+        let maxSamples = max(1, Int((safeMaxSec * sampleRateHz).rounded()))
+        let targetSamples = max(1, min(maxSamples, Int((safeTargetSec * sampleRateHz).rounded())))
+        let searchSamples = max(0, Int((safeSearchSec * sampleRateHz).rounded()))
+        let valleySamples = max(1, Int((safeValleySec * sampleRateHz).rounded()))
+        let tinyRemainderSamples = min(maxSamples / 2, max(1, Int((1.0 * sampleRateHz).rounded())))
+
+        if samples.count <= maxSamples {
+            return [samples]
+        }
+
+        var chunks: [[Float]] = []
+        var offset = 0
+
+        while samples.count - offset > maxSamples {
+            let searchStart = min(samples.count, offset + max(1, targetSamples - searchSamples))
+            let searchEnd = min(samples.count, offset + maxSamples)
+            let targetIdx = min(searchEnd, offset + targetSamples)
+
+            let splitIdx: Int
+            if searchStart >= searchEnd {
+                splitIdx = max(offset + 1, searchEnd)
+            } else {
+                splitIdx = findLowestRMSValleySplit(
+                    samples: samples,
+                    searchStart: searchStart,
+                    searchEnd: searchEnd,
+                    targetIdx: targetIdx,
+                    valleySamples: valleySamples
+                )
+            }
+
+            let clampedSplit = min(samples.count, max(offset + 1, splitIdx))
+            chunks.append(Array(samples[offset..<clampedSplit]))
+            offset = clampedSplit
+        }
+
+        if offset < samples.count {
+            let remainder = samples[offset..<samples.count]
+            if !chunks.isEmpty && remainder.count < tinyRemainderSamples {
+                chunks[chunks.count - 1].append(contentsOf: remainder)
+            } else {
+                chunks.append(Array(remainder))
+            }
+        }
+
+        return chunks
+    }
+
+    private static func findLowestRMSValleySplit(
+        samples: [Float],
+        searchStart: Int,
+        searchEnd: Int,
+        targetIdx: Int,
+        valleySamples: Int
+    ) -> Int {
+        let span = searchEnd - searchStart
+        let frameLen = min(valleySamples, max(1, span))
+        let maxFrameStart = searchEnd - frameLen
+        let hop = max(1, frameLen / 4)
+
+        var bestSplit = min(searchEnd, max(searchStart, targetIdx))
+        var bestRMS = Double.greatestFiniteMagnitude
+        var bestDistToTarget = Int.max
+
+        func evaluate(frameStart: Int) {
+            let frameEnd = frameStart + frameLen
+            var sumSq = 0.0
+            for idx in frameStart..<frameEnd {
+                let raw = samples[idx]
+                let s = raw.isFinite ? Double(raw) : 0.0
+                sumSq += s * s
+            }
+            let rms = sqrt(sumSq / Double(frameLen))
+            let center = frameStart + frameLen / 2
+            let dist = abs(center - targetIdx)
+            if rms + 1e-7 < bestRMS || (abs(rms - bestRMS) <= 1e-7 && dist < bestDistToTarget) {
+                bestRMS = rms
+                bestSplit = center
+                bestDistToTarget = dist
+            }
+        }
+
+        var frameStart = searchStart
+        while frameStart <= maxFrameStart {
+            evaluate(frameStart: frameStart)
+            frameStart += hop
+        }
+        if frameStart - hop < maxFrameStart {
+            evaluate(frameStart: maxFrameStart)
+        }
+
+        return bestSplit
+    }
+}
+
+/// Pure utterance-reset-safe transcript accumulator for Apple `Speech.framework` recognition callbacks.
+///
+/// Commits prior utterances when `SFSpeechRecognizer` resets `bestTranscription.formattedString` after a pause
+/// or endpointing event, while replacing live refinements of the current utterance without duplication.
+public struct AppleTranscriptAccumulator: Sendable, Equatable {
+    private var committedUtterances: [String] = []
+    private var currentUtterance: String = ""
+    private var currentFirstTimestamp: TimeInterval?
+    private var lastMaxSegmentEndTime: TimeInterval?
+    private var currentHasMetadata: Bool = false
+
+    public init() {}
+
+    public mutating func observe(
+        text: String,
+        firstSegmentTimestamp: TimeInterval?,
+        maxSegmentEndTime: TimeInterval?,
+        hasMetadata: Bool
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if !currentUtterance.isEmpty {
+                committedUtterances.append(currentUtterance)
+                currentUtterance = ""
+                currentFirstTimestamp = nil
+                currentHasMetadata = false
+            }
+            return
+        }
+
+        if currentUtterance.isEmpty {
+            currentUtterance = trimmed
+            currentFirstTimestamp = firstSegmentTimestamp
+            lastMaxSegmentEndTime = maxSegmentEndTime
+            currentHasMetadata = hasMetadata
+            return
+        }
+
+        let prevWords = Self.normalizedWords(currentUtterance)
+        let newWords = Self.normalizedWords(trimmed)
+
+        if Self.isUtteranceReset(
+            prevWords: prevWords,
+            newWords: newWords,
+            prevFirstTimestamp: currentFirstTimestamp,
+            lastMaxSegmentEndTime: lastMaxSegmentEndTime,
+            prevHasMetadata: currentHasMetadata,
+            newFirstTimestamp: firstSegmentTimestamp,
+            newHasMetadata: hasMetadata
+        ) {
+            committedUtterances.append(currentUtterance)
+            currentUtterance = trimmed
+            currentFirstTimestamp = firstSegmentTimestamp
+            lastMaxSegmentEndTime = maxSegmentEndTime
+            currentHasMetadata = hasMetadata
+        } else {
+            currentUtterance = trimmed
+            if currentFirstTimestamp == nil {
+                currentFirstTimestamp = firstSegmentTimestamp
+            }
+            if let maxSegmentEndTime {
+                if let existing = lastMaxSegmentEndTime {
+                    lastMaxSegmentEndTime = max(existing, maxSegmentEndTime)
+                } else {
+                    lastMaxSegmentEndTime = maxSegmentEndTime
+                }
+            }
+            if hasMetadata {
+                currentHasMetadata = true
+            }
+        }
+    }
+
+    public func combinedTranscript() -> String {
+        var parts = committedUtterances
+        if !currentUtterance.isEmpty {
+            parts.append(currentUtterance)
+        }
+        return AppleOnDeviceASREngine.joinTranscripts(parts)
+    }
+
+    private static func isUtteranceReset(
+        prevWords: [String],
+        newWords: [String],
+        prevFirstTimestamp: TimeInterval?,
+        lastMaxSegmentEndTime: TimeInterval?,
+        prevHasMetadata: Bool,
+        newFirstTimestamp: TimeInterval?,
+        newHasMetadata: Bool
+    ) -> Bool {
+        let sharedPrefix = sharedPrefixWordCount(prevWords, newWords)
+        let overlapRatio = orderedWordOverlapRatio(prev: prevWords, new: newWords)
+        let isPrefixOrOverlapRefinement =
+            (sharedPrefix >= 1 && (newWords.count >= prevWords.count || sharedPrefix >= min(2, prevWords.count) || Double(sharedPrefix) / Double(max(1, prevWords.count)) >= 0.5))
+            || (prevWords.count >= 2 && newWords.count >= prevWords.count - 1 && overlapRatio >= 0.5)
+
+        if let newFirst = newFirstTimestamp, let prevEnd = lastMaxSegmentEndTime,
+           newFirst.isFinite, prevEnd.isFinite,
+           newFirst > prevEnd - 0.1 {
+            let startAdvanced = prevFirstTimestamp.map { newFirst > $0 + 0.1 } ?? true
+            let extendedPrevious = sharedPrefix == prevWords.count && newWords.count > prevWords.count
+            if startAdvanced && !extendedPrevious {
+                return true
+            }
+        }
+
+        if prevHasMetadata {
+            if prevWords != newWords {
+                return true
+            }
+        } else if newHasMetadata && !isPrefixOrOverlapRefinement {
+            return true
+        }
+
+        if prevWords.count >= 3 {
+            let lostLeadingPrefix = sharedPrefix == 0 && overlapRatio < 0.5
+            let substantiallyShorter = newWords.count < prevWords.count
+                && (newWords.count * 2 <= prevWords.count || (prevWords.count - newWords.count >= 3))
+            let shortenedAndDiverged = substantiallyShorter
+                && (sharedPrefix < min(2, newWords.count) || overlapRatio < 0.5)
+            if lostLeadingPrefix || shortenedAndDiverged {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private static func normalizedWords(_ text: String) -> [String] {
+        text.lowercased()
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { String($0.trimmingCharacters(in: .punctuationCharacters)) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func sharedPrefixWordCount(_ lhs: [String], _ rhs: [String]) -> Int {
+        let limit = min(lhs.count, rhs.count)
+        var count = 0
+        while count < limit && lhs[count] == rhs[count] {
+            count += 1
+        }
+        return count
+    }
+
+    private static func orderedWordOverlapRatio(prev: [String], new: [String]) -> Double {
+        guard !prev.isEmpty, !new.isEmpty else { return 0.0 }
+        var matched = 0
+        var newIdx = 0
+        for word in prev {
+            var scan = newIdx
+            while scan < new.count {
+                if new[scan] == word {
+                    matched += 1
+                    newIdx = scan + 1
+                    break
+                }
+                scan += 1
+            }
+            if newIdx >= new.count { break }
+        }
+        return Double(matched) / Double(prev.count)
+    }
+}
+
 /// Real 100% local on-device Apple `Speech.framework` recognizer (`requiresOnDeviceRecognition = true`).
 ///
 /// Never calls `SFSpeechRecognizer.requestAuthorization` so `swift test` and `--headless` never trigger OS TCC.
@@ -969,12 +1350,36 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
     public let computeUnitsName: String = "appleOnDeviceANE"
     public let timeoutSeconds: TimeInterval
 
-    public init(timeoutSeconds: TimeInterval = 12.0) {
+    public init(timeoutSeconds: TimeInterval = 15.0) {
         self.timeoutSeconds = max(1.0, timeoutSeconds)
+    }
+
+    /// Joins non-empty trimmed chunk/utterance transcripts with single-space separation.
+    public static func joinTranscripts(_ parts: [String]) -> String {
+        parts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    /// Computes dynamic per-chunk recognition timeout `max(15.0, chunkDurationSec * 1.5)` (never flat 12s).
+    public static func perChunkTimeoutSeconds(
+        chunkSampleCount: Int,
+        sampleRateHz: Int,
+        minimumTimeoutSeconds: TimeInterval = 15.0
+    ) -> TimeInterval {
+        let floorSec = max(15.0, minimumTimeoutSeconds)
+        guard sampleRateHz > 0, chunkSampleCount > 0 else { return floorSec }
+        let chunkDurationSec = Double(chunkSampleCount) / Double(sampleRateHz)
+        return max(floorSec, chunkDurationSec * 1.5)
     }
 
     /// Converts mono Float32 PCM samples at `sampleRateHz` into an `AVAudioPCMBuffer` (zero OS TCC).
     public static func makePCMBuffer(samples: [Float], sampleRateHz: Int) throws -> AVAudioPCMBuffer {
+        try makePCMBuffer(samples: samples[...], sampleRateHz: sampleRateHz)
+    }
+
+    private static func makePCMBuffer(samples: ArraySlice<Float>, sampleRateHz: Int) throws -> AVAudioPCMBuffer {
         guard (8_000...384_000).contains(sampleRateHz) else {
             throw AppleASRError.invalidSampleRate(sampleRateHz)
         }
@@ -990,14 +1395,18 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
             throw AppleASRError.audioBufferCreationFailed
         }
         buffer.frameLength = AVAudioFrameCount(samples.count)
+        let base = samples.startIndex
         for idx in 0..<samples.count {
-            let s = samples[idx]
+            let s = samples[base + idx]
             dst[idx] = s.isFinite ? min(max(s, -1.0), 1.0) : 0.0
         }
         return buffer
     }
 
     public func transcribe(samples: [Float], sampleRateHz: Int, language: String) throws -> TranscriptionResult {
+        guard (8_000...384_000).contains(sampleRateHz) else {
+            throw AppleASRError.invalidSampleRate(sampleRateHz)
+        }
         guard !samples.isEmpty else {
             return TranscriptionResult(text: "", language: language, computeUnits: computeUnitsName, confidence: 1.0)
         }
@@ -1012,8 +1421,77 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
         callbackQueue.maxConcurrentOperationCount = 1
         recognizer.queue = callbackQueue
 
-        let buffer = try Self.makePCMBuffer(samples: samples, sampleRateHz: sampleRateHz)
+        let chunks = AudioChunker.splitAtSilenceValleys(samples: samples, sampleRateHz: Double(sampleRateHz))
+        let resolvedLocaleID = recognizer.locale.identifier
+        let units = computeUnitsName
+        let sliceFrames = max(1, Int((Double(sampleRateHz) * 0.25).rounded()))
 
+        var chunkTranscripts: [String] = []
+        var chunkConfidences: [Double] = []
+        var lastEmptyTimeoutSec: TimeInterval?
+
+        for (chunkIdx, chunk) in chunks.enumerated() where !chunk.isEmpty {
+            let chunkTimeout = Self.perChunkTimeoutSeconds(
+                chunkSampleCount: chunk.count,
+                sampleRateHz: sampleRateHz,
+                minimumTimeoutSeconds: timeoutSeconds
+            )
+            let chunkOutcome = try recognizeChunk(
+                chunk: chunk,
+                sampleRateHz: sampleRateHz,
+                sliceFrames: sliceFrames,
+                chunkTimeout: chunkTimeout,
+                recognizer: recognizer,
+                callbackQueue: callbackQueue,
+                resolvedLocaleID: resolvedLocaleID,
+                units: units
+            )
+
+            switch chunkOutcome {
+            case .completed(let text, let confidence):
+                if !text.isEmpty {
+                    chunkTranscripts.append(text)
+                    chunkConfidences.append(confidence)
+                }
+            case .timedOutEmpty(let waitedSeconds):
+                lastEmptyTimeoutSec = waitedSeconds
+                if VoiceActivityDetector.analyze(samples: chunk).speechDetected {
+                    let msg = "[owo-speak] WARNING: AppleOnDeviceASREngine chunk \(chunkIdx + 1)/\(chunks.count) timed out after \(String(format: "%.1f", waitedSeconds))s with empty transcript on non-silent audio.\n"
+                    FileHandle.standardError.write(Data(msg.utf8))
+                }
+            }
+        }
+
+        let joinedText = Self.joinTranscripts(chunkTranscripts)
+        if joinedText.isEmpty, let timedOutAfter = lastEmptyTimeoutSec {
+            throw AppleASRError.timeout(timedOutAfter)
+        }
+        let avgConfidence = chunkConfidences.isEmpty
+            ? 1.0
+            : chunkConfidences.reduce(0.0, +) / Double(chunkConfidences.count)
+        return TranscriptionResult(
+            text: joinedText,
+            language: resolvedLocaleID,
+            computeUnits: units,
+            confidence: avgConfidence
+        )
+    }
+
+    private enum ChunkRecognitionOutcome {
+        case completed(text: String, confidence: Double)
+        case timedOutEmpty(TimeInterval)
+    }
+
+    private func recognizeChunk(
+        chunk: [Float],
+        sampleRateHz: Int,
+        sliceFrames: Int,
+        chunkTimeout: TimeInterval,
+        recognizer: SFSpeechRecognizer,
+        callbackQueue: OperationQueue,
+        resolvedLocaleID: String,
+        units: String
+    ) throws -> ChunkRecognitionOutcome {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
@@ -1021,26 +1499,34 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
 
         let sem = DispatchSemaphore(value: 0)
         let stateBox = AppleRecognitionStateBox()
-        let resolvedLocaleID = recognizer.locale.identifier
-        let units = computeUnitsName
 
         let task = recognizer.recognitionTask(with: request) { result, error in
             if let result {
                 let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
                 let segments = result.bestTranscription.segments
+                let firstTimestamp = segments.first?.timestamp
+                let maxEndTime = segments.last.map { $0.timestamp + $0.duration }
+                let hasMetadata = result.speechRecognitionMetadata != nil
                 let avgConfidence: Double
                 if segments.isEmpty {
                     avgConfidence = 1.0
                 } else {
                     avgConfidence = segments.reduce(0.0) { $0 + Double($1.confidence) } / Double(segments.count)
                 }
-                stateBox.recordPartial(text: text, confidence: avgConfidence)
+                stateBox.observe(
+                    text: text,
+                    firstSegmentTimestamp: firstTimestamp,
+                    maxSegmentEndTime: maxEndTime,
+                    hasMetadata: hasMetadata,
+                    confidence: avgConfidence
+                )
                 if result.isFinal {
+                    let latest = stateBox.latestSnapshot()
                     if stateBox.finish(.success(TranscriptionResult(
-                        text: text,
+                        text: latest.text,
                         language: resolvedLocaleID,
                         computeUnits: units,
-                        confidence: avgConfidence
+                        confidence: latest.confidence
                     ))) {
                         sem.signal()
                     }
@@ -1050,7 +1536,7 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
             if let error {
                 let nsErr = error as NSError
                 let desc = error.localizedDescription
-                // Speech.framework emits code 1110 ("No speech detected") for silent audio; return empty transcript cleanly.
+                // Speech.framework emits code 1110 ("No speech detected") for silent audio; return accumulated transcript cleanly.
                 if nsErr.code == 1110 || desc.lowercased().contains("no speech") {
                     let latest = stateBox.latestSnapshot()
                     if stateBox.finish(.success(TranscriptionResult(
@@ -1067,31 +1553,40 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
             }
         }
 
-        // Attach the task before feeding audio and EOF so early final/error callbacks cannot race.
-        request.append(buffer)
+        // Attach the task before feeding ~0.25s slices and EOF so early final/error callbacks cannot race.
+        var sliceStart = 0
+        while sliceStart < chunk.count {
+            let sliceEnd = min(chunk.count, sliceStart + sliceFrames)
+            let sliceBuffer = try Self.makePCMBuffer(samples: chunk[sliceStart..<sliceEnd], sampleRateHz: sampleRateHz)
+            request.append(sliceBuffer)
+            sliceStart = sliceEnd
+        }
         request.endAudio()
 
         let waitResult = withExtendedLifetime((recognizer, request, task, callbackQueue)) {
-            sem.wait(timeout: .now() + timeoutSeconds)
+            sem.wait(timeout: .now() + chunkTimeout)
         }
         if waitResult == .timedOut {
             let latest = stateBox.latestSnapshot()
-            let timeoutOutcome: Result<TranscriptionResult, AppleASRError> = latest.text.isEmpty
-                ? .failure(.timeout(timeoutSeconds))
-                : .success(TranscriptionResult(
-                    text: latest.text,
-                    language: resolvedLocaleID,
-                    computeUnits: units,
-                    confidence: latest.confidence
-                ))
-            _ = stateBox.finish(timeoutOutcome)
+            if latest.text.isEmpty {
+                _ = stateBox.finish(.failure(.timeout(chunkTimeout)))
+                task.cancel()
+                return .timedOutEmpty(chunkTimeout)
+            }
+            _ = stateBox.finish(.success(TranscriptionResult(
+                text: latest.text,
+                language: resolvedLocaleID,
+                computeUnits: units,
+                confidence: latest.confidence
+            )))
             task.cancel()
         }
 
         guard let outcome = stateBox.result else {
             throw AppleASRError.recognitionFailed("recognition task ended without producing a result")
         }
-        return try outcome.get()
+        let res = try outcome.get()
+        return .completed(text: res.text, confidence: res.confidence)
     }
 
     private func resolveOnDeviceRecognizer(language: String) throws -> SFSpeechRecognizer {
@@ -1129,21 +1624,32 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
 private final class AppleRecognitionStateBox: @unchecked Sendable {
     private let lock = NSLock()
     private var finished = false
-    private var latestText: String = ""
+    private var accumulator = AppleTranscriptAccumulator()
     private var latestConfidence: Double = 1.0
     private var outcome: Result<TranscriptionResult, AppleASRError>?
 
-    func recordPartial(text: String, confidence: Double) {
+    func observe(
+        text: String,
+        firstSegmentTimestamp: TimeInterval?,
+        maxSegmentEndTime: TimeInterval?,
+        hasMetadata: Bool,
+        confidence: Double
+    ) {
         lock.withLock {
+            accumulator.observe(
+                text: text,
+                firstSegmentTimestamp: firstSegmentTimestamp,
+                maxSegmentEndTime: maxSegmentEndTime,
+                hasMetadata: hasMetadata
+            )
             if !text.isEmpty {
-                latestText = text
                 latestConfidence = confidence
             }
         }
     }
 
     func latestSnapshot() -> (text: String, confidence: Double) {
-        lock.withLock { (latestText, latestConfidence) }
+        lock.withLock { (accumulator.combinedTranscript(), latestConfidence) }
     }
 
     func finish(_ value: Result<TranscriptionResult, AppleASRError>) -> Bool {
