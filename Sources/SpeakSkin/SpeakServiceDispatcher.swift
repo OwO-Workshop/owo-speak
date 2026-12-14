@@ -22,29 +22,47 @@ public struct SpeakCLIOptions: Sendable, Equatable {
     public var nativeMinimalOnly = false
     public var doctorFix = false
     public var useLiveAudio = false
+    public var useFixtureAudio = false
+    public var useXpcAsr = false
 
     public init() {}
 
     public static func parse(_ args: [String]) throws -> SpeakCLIOptions {
         var opts = SpeakCLIOptions()
+        var modeWasExplicit = false
+        var explicitLiveAudio = false
         var idx = 1
         while idx < args.count {
             let arg = args[idx]
+            if arg.hasPrefix("-psn_") {
+                // Ignore macOS LaunchServices process serial number flag when opened as a `.app` bundle.
+                idx += 1
+                continue
+            }
             switch arg {
             case "--headless":
                 opts.mode = .headless
+                modeWasExplicit = true
             case "--window":
                 opts.mode = .window
+                modeWasExplicit = true
             case "--doctor":
                 opts.mode = .doctor
+                modeWasExplicit = true
             case "--fix":
                 opts.doctorFix = true
             case "--manifest":
                 opts.mode = .manifest
+                modeWasExplicit = true
             case "--live-audio":
-                opts.useLiveAudio = true
+                explicitLiveAudio = true
+            case "--fixture-audio":
+                opts.useFixtureAudio = true
+            case "--xpc-asr":
+                opts.useXpcAsr = true
             case "--self-capture":
                 opts.mode = .selfCapture
+                modeWasExplicit = true
                 if idx + 1 < args.count, !args[idx + 1].hasPrefix("--") {
                     idx += 1
                     opts.outPath = args[idx]
@@ -66,10 +84,20 @@ public struct SpeakCLIOptions: Sendable, Equatable {
                 opts.nativeMinimalOnly = true
             default:
                 throw SpeakCLIParseError.usage(
-                    "Unknown argument '\(arg)'. Expected --headless | --window | --doctor [--fix] | --manifest | --self-capture [path] [--skin <id>] [--state <idle|listening|transcribing|done|error>] [--native-minimal-only] [--live-audio]"
+                    "Unknown argument '\(arg)'. Expected --headless | --window | --doctor [--fix] | --manifest | --self-capture [path] [--skin <id>] [--state <idle|listening|transcribing|done|error>] [--native-minimal-only] [--live-audio] [--fixture-audio] [--xpc-asr]"
                 )
             }
             idx += 1
+        }
+        if !modeWasExplicit, let argv0 = args.first, argv0.contains(".app/Contents/MacOS/") {
+            opts.mode = .window
+        }
+        if explicitLiveAudio {
+            opts.useLiveAudio = true
+        } else if opts.mode == .window && !opts.useFixtureAudio && !opts.useXpcAsr {
+            opts.useLiveAudio = true
+        } else {
+            opts.useLiveAudio = false
         }
         return opts
     }
@@ -406,23 +434,145 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     }
 }
 
-/// Live or standalone assembled OwO Speak daemon stack.
-public struct SpeakDaemonStack: @unchecked Sendable {
-    public let inboundSession: OwoSpeakCtlSession<UnixSocketStream>?
-    public let outboundSession: OwoSpeakCtlSession<UnixSocketStream>?
-    public let hello: HelloResult?
-    public let registration: RegisterResult?
+/// Thread-safe holder enabling atomic live swap of `owod` sessions across `ReconnectMachine` reconnects.
+private final class SpeakSessionBridge: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _inbound: OwoSpeakCtlSession<UnixSocketStream>?
+    private var _outbound: OwoSpeakCtlSession<UnixSocketStream>?
+    private var _hello: HelloResult?
+    private var _registration: RegisterResult?
+
+    init(
+        inbound: OwoSpeakCtlSession<UnixSocketStream>?,
+        outbound: OwoSpeakCtlSession<UnixSocketStream>?,
+        hello: HelloResult?,
+        registration: RegisterResult?
+    ) {
+        self._inbound = inbound
+        self._outbound = outbound
+        self._hello = hello
+        self._registration = registration
+    }
+
+    var inbound: OwoSpeakCtlSession<UnixSocketStream>? { lock.withLock { _inbound } }
+    var outbound: OwoSpeakCtlSession<UnixSocketStream>? { lock.withLock { _outbound } }
+    var hello: HelloResult? { lock.withLock { _hello } }
+    var registration: RegisterResult? { lock.withLock { _registration } }
+
+    func replace(
+        inbound: OwoSpeakCtlSession<UnixSocketStream>?,
+        outbound: OwoSpeakCtlSession<UnixSocketStream>?,
+        hello: HelloResult?,
+        registration: RegisterResult?
+    ) {
+        let old = lock.withLock { () -> (OwoSpeakCtlSession<UnixSocketStream>?, OwoSpeakCtlSession<UnixSocketStream>?) in
+            let prev = (_inbound, _outbound)
+            _inbound = inbound
+            _outbound = outbound
+            _hello = hello
+            _registration = registration
+            return prev
+        }
+        old.0?.close()
+        old.1?.close()
+    }
+}
+
+/// Live or standalone assembled OwO Speak daemon stack with live `ReconnectMachine` session reattachment.
+public final class SpeakDaemonStack: @unchecked Sendable {
+    private let sessionBridge: SpeakSessionBridge
+    private let dynamicBroker: DynamicHardwareOverlayBroker
+    private let lkgConfigURL: URL
+    private let onStartupWarning: (@Sendable (String) -> Void)?
+
+    public let resolvedSocketPath: String
     public let initialConfig: SpeakRuntimeConfig
     public let rmsShmSlot: RmsShmSlot
     public let controller: SpeakController
     public let skinRegistry: SpeakSkinRegistry
     public let dispatcher: SpeakServiceDispatcher
 
+    fileprivate init(
+        sessionBridge: SpeakSessionBridge,
+        dynamicBroker: DynamicHardwareOverlayBroker,
+        resolvedSocketPath: String,
+        lkgConfigURL: URL,
+        onStartupWarning: (@Sendable (String) -> Void)?,
+        initialConfig: SpeakRuntimeConfig,
+        rmsShmSlot: RmsShmSlot,
+        controller: SpeakController,
+        skinRegistry: SpeakSkinRegistry,
+        dispatcher: SpeakServiceDispatcher
+    ) {
+        self.sessionBridge = sessionBridge
+        self.dynamicBroker = dynamicBroker
+        self.resolvedSocketPath = resolvedSocketPath
+        self.lkgConfigURL = lkgConfigURL
+        self.onStartupWarning = onStartupWarning
+        self.initialConfig = initialConfig
+        self.rmsShmSlot = rmsShmSlot
+        self.controller = controller
+        self.skinRegistry = skinRegistry
+        self.dispatcher = dispatcher
+    }
+
+    public var inboundSession: OwoSpeakCtlSession<UnixSocketStream>? { sessionBridge.inbound }
+    public var outboundSession: OwoSpeakCtlSession<UnixSocketStream>? { sessionBridge.outbound }
+    public var hello: HelloResult? { sessionBridge.hello }
+    public var registration: RegisterResult? { sessionBridge.registration }
     public var isStandalone: Bool { inboundSession == nil }
 
+    /// Closes active `owod` sessions and falls back to standalone local overlay leases until reconnected.
+    public func detachSessions() {
+        dynamicBroker.setLiveBroker(nil)
+        sessionBridge.replace(inbound: nil, outbound: nil, hello: nil, registration: nil)
+    }
+
+    /// Attempts a full `owod` reconnect (`hello` -> `config.get` -> `event.subscribe` -> `register` -> outbound `hello`),
+    /// advancing `ReconnectMachine` and halting fail-closed on host-security violations.
+    public func reconnectToOwod(
+        socketPath: String? = nil,
+        machine: inout ReconnectMachine
+    ) throws -> (inbound: OwoSpeakCtlSession<UnixSocketStream>, hello: HelloResult, registration: RegisterResult) {
+        guard !machine.isSecurityHalted else {
+            throw OwoCtlError.peerAuth("reconnect halted due to prior security violation")
+        }
+        let targetPath = socketPath ?? resolvedSocketPath
+        machine.onConnectStart()
+        do {
+            let connected = try SpeakDaemonBootstrap.connectSessions(
+                socketPath: targetPath,
+                lkgConfigURL: lkgConfigURL,
+                onTransportConnected: { machine.onTransportConnected() },
+                onStartupWarning: onStartupWarning
+            )
+            machine.onHandshakeComplete()
+            let liveBroker = OwoCtlHardwareOverlayBroker(
+                transport: connected.outbound,
+                stateTransport: connected.inbound,
+                onFallbackWarning: onStartupWarning
+            )
+            dynamicBroker.setLiveBroker(liveBroker)
+            sessionBridge.replace(
+                inbound: connected.inbound,
+                outbound: connected.outbound,
+                hello: connected.hello,
+                registration: connected.registration
+            )
+            dispatcher.applyRuntimeConfig(connected.config)
+            controller.republishCurrentState()
+            return (connected.inbound, connected.hello, connected.registration)
+        } catch let ctlErr as OwoCtlError {
+            _ = machine.onError(ctlErr)
+            throw ctlErr
+        } catch {
+            _ = machine.onFailure()
+            throw error
+        }
+    }
+
     public func close() {
-        inboundSession?.close()
-        outboundSession?.close()
+        detachSessions()
     }
 }
 
@@ -431,9 +581,70 @@ public struct SpeakDaemonStack: @unchecked Sendable {
 /// LKG mode when `owod.sock` is absent (`ENOENT`/`ECONNREFUSED`), while staying strictly fail-closed on
 /// symlink/mode tampering.
 ///
-/// Defaults runtime ASR execution to `SpeakXPCClient(mode: .liveXPC(serviceName: ...))` (reserving `.inProcess`
-/// strictly for explicit test injection via `asrEngineFactory`).
+/// Defaults `--window` to live on-device audio (`AVAudioEngineCaptureSource` + `AppleOnDeviceASREngine`) unless
+/// `--fixture-audio` or `--xpc-asr` is passed, while keeping `--headless` deterministic on fixture audio + XPC.
 public enum SpeakDaemonBootstrap {
+    fileprivate struct ConnectedSessions {
+        let inbound: OwoSpeakCtlSession<UnixSocketStream>
+        let outbound: OwoSpeakCtlSession<UnixSocketStream>
+        let hello: HelloResult
+        let registration: RegisterResult
+        let config: SpeakRuntimeConfig
+    }
+
+    fileprivate static func connectSessions(
+        socketPath: String,
+        lkgConfigURL: URL,
+        onTransportConnected: () -> Void = {},
+        onStartupWarning: (@Sendable (String) -> Void)?
+    ) throws -> ConnectedSessions {
+        let inbound = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: socketPath)
+        onTransportConnected()
+        do {
+            let helloRes = try inbound.handshake(.speakDefault())
+
+            // Hydrate config and subscribe BEFORE `register` so inbound `service.call` never races startup RPCs.
+            let hydratedConfig: SpeakRuntimeConfig
+            do {
+                let fetched = try inbound.fetchConfig(file: "config")
+                try SpeakRuntimeConfig.saveLKG(fetched, to: lkgConfigURL)
+                hydratedConfig = fetched
+            } catch OwoCtlError.remoteError {
+                hydratedConfig = try SpeakRuntimeConfig.loadLKG(from: lkgConfigURL) ?? .defaultConfig
+            }
+            do {
+                _ = try inbound.subscribeEvents(EventSubscribeParams(topics: ["config.changed"]))
+            } catch {
+                onStartupWarning?("Warning: owo-speak failed to subscribe to config.changed: \(error)")
+            }
+
+            let manifest = SpeakController.buildAbilityManifest()
+            let reg = try inbound.register(.speakDefault(abilities: manifest))
+
+            // Dedicated outbound session keeps `hw.*` and `config.changed` re-fetch RPCs off the inbound serve loop.
+            let outbound = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: socketPath)
+            do {
+                _ = try outbound.handshake(
+                    .speakDefault(instanceId: "speak-outbound-\(UUID().uuidString.prefix(8).lowercased())")
+                )
+            } catch {
+                outbound.close()
+                throw error
+            }
+
+            return ConnectedSessions(
+                inbound: inbound,
+                outbound: outbound,
+                hello: helloRes,
+                registration: reg,
+                config: hydratedConfig
+            )
+        } catch {
+            inbound.close()
+            throw error
+        }
+    }
+
     public static func build(
         options: SpeakCLIOptions,
         socketPath: String? = nil,
@@ -451,55 +662,17 @@ public enum SpeakDaemonBootstrap {
             ?? vaultRoot?.appendingPathComponent("lkg-config.json", isDirectory: false)
             ?? SpeakRuntimeConfig.defaultLKGURL(environment: environment)
 
-        var inboundSession: OwoSpeakCtlSession<UnixSocketStream>?
-        var outboundSession: OwoSpeakCtlSession<UnixSocketStream>?
-        var hello: HelloResult?
-        var registration: RegisterResult?
+        var connected: ConnectedSessions?
         let runtimeConfig: SpeakRuntimeConfig
 
         do {
-            let inbound = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: resolvedSockPath)
-            do {
-                let helloRes = try inbound.handshake(.speakDefault())
-
-                // Hydrate config and subscribe BEFORE `register` so inbound `service.call` never races startup RPCs.
-                let hydratedConfig: SpeakRuntimeConfig
-                do {
-                    let fetched = try inbound.fetchConfig(file: "config")
-                    try SpeakRuntimeConfig.saveLKG(fetched, to: resolvedLKGURL)
-                    hydratedConfig = fetched
-                } catch OwoCtlError.remoteError {
-                    hydratedConfig = try SpeakRuntimeConfig.loadLKG(from: resolvedLKGURL) ?? .defaultConfig
-                }
-                do {
-                    _ = try inbound.subscribeEvents(EventSubscribeParams(topics: ["config.changed"]))
-                } catch {
-                    onStartupWarning?("Warning: owo-speak failed to subscribe to config.changed: \(error)")
-                }
-
-                let manifest = SpeakController.buildAbilityManifest()
-                let reg = try inbound.register(.speakDefault(abilities: manifest))
-
-                // Dedicated outbound session keeps `hw.*` and `config.changed` re-fetch RPCs off the inbound serve loop.
-                let outbound = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: resolvedSockPath)
-                do {
-                    _ = try outbound.handshake(
-                        .speakDefault(instanceId: "speak-outbound-\(UUID().uuidString.prefix(8).lowercased())")
-                    )
-                } catch {
-                    outbound.close()
-                    throw error
-                }
-
-                inboundSession = inbound
-                outboundSession = outbound
-                hello = helloRes
-                registration = reg
-                runtimeConfig = hydratedConfig
-            } catch {
-                inbound.close()
-                throw error
-            }
+            let sessions = try connectSessions(
+                socketPath: resolvedSockPath,
+                lkgConfigURL: resolvedLKGURL,
+                onStartupWarning: onStartupWarning
+            )
+            connected = sessions
+            runtimeConfig = sessions.config
         } catch OwoCtlError.ioError(_, let code, _) where code == ENOENT || code == ECONNREFUSED {
             // Standalone LKG fallback when `owod.sock` does not exist or no listener is active.
             // Symlink and permission violations from `verifySocketFile` are NEVER caught here (fail closed).
@@ -508,8 +681,10 @@ public enum SpeakDaemonBootstrap {
 
         do {
             let clock = SystemUptimeClock()
-            let fixtureAudio = options.useLiveAudio ? nil : FixtureAudioCaptureSource()
-            let audioSource: any AudioCaptureSource = options.useLiveAudio
+            let useLiveCapture = options.useLiveAudio && !options.useFixtureAudio
+            let useAppleOnDeviceASR = options.useLiveAudio && !options.useXpcAsr
+            let fixtureAudio = useLiveCapture ? nil : FixtureAudioCaptureSource()
+            let audioSource: any AudioCaptureSource = useLiveCapture
                 ? AVAudioEngineCaptureSource()
                 : (fixtureAudio ?? FixtureAudioCaptureSource())
 
@@ -521,21 +696,27 @@ public enum SpeakDaemonBootstrap {
             let shmDir = vault.rootDirectory.appendingPathComponent("shm", isDirectory: true)
             let (rmsSlot, _) = try RmsShmSlot.createUnlinked(in: shmDir)
 
-            let broker: any HardwareOverlayBroker
-            if let outbound = outboundSession, let inbound = inboundSession {
-                broker = OwoCtlHardwareOverlayBroker(transport: outbound, stateTransport: inbound)
-            } else {
-                broker = StandaloneHardwareOverlayBroker()
+            let sessionBridge = SpeakSessionBridge(
+                inbound: connected?.inbound,
+                outbound: connected?.outbound,
+                hello: connected?.hello,
+                registration: connected?.registration
+            )
+            let initialLiveBroker = connected.map {
+                OwoCtlHardwareOverlayBroker(
+                    transport: $0.outbound,
+                    stateTransport: $0.inbound,
+                    onFallbackWarning: onStartupWarning
+                )
             }
+            let dynamicBroker = DynamicHardwareOverlayBroker(live: initialLiveBroker)
             let leaseCfg = try OverlayLeaseConfig(ttlMs: runtimeConfig.overlayTTLMs)
-            let hardMute = HardMuteCoordinator(broker: broker, clock: clock, config: leaseCfg)
+            let hardMute = HardMuteCoordinator(broker: dynamicBroker, clock: clock, config: leaseCfg)
 
-            // Default runtime CoreML/ANE inference goes over live XPC (`owo-core-xpc`);
-            // `.inProcess` is reserved strictly for explicit test injection via `asrEngineFactory`.
             let asrEngine: any ASREngine
             if let asrEngineFactory {
                 asrEngine = try asrEngineFactory(runtimeConfig)
-            } else if options.useLiveAudio {
+            } else if useAppleOnDeviceASR {
                 asrEngine = AppleOnDeviceASREngine()
             } else {
                 asrEngine = SpeakXPCClient(
@@ -545,20 +726,16 @@ public enum SpeakDaemonBootstrap {
                 )
             }
 
-            let statePublisher: (@Sendable (StatePublishParams) -> Void)?
-            if let inbound = inboundSession {
-                let publishQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.state-publish")
-                statePublisher = { params in
-                    publishQueue.async {
-                        do {
-                            try inbound.publishState(params)
-                        } catch {
-                            onStatePublishError?(error)
-                        }
+            let publishQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.state-publish")
+            let statePublisher: @Sendable (StatePublishParams) -> Void = { params in
+                guard let inbound = sessionBridge.inbound else { return }
+                publishQueue.async {
+                    do {
+                        try inbound.publishState(params)
+                    } catch {
+                        onStatePublishError?(error)
                     }
                 }
-            } else {
-                statePublisher = nil
             }
 
             let controller = SpeakController(
@@ -582,11 +759,11 @@ public enum SpeakDaemonBootstrap {
                 skinRegistry: skinRegistry,
                 fixtureAudio: fixtureAudio
             )
-            let refresher: (@Sendable () throws -> SpeakRuntimeConfig)?
-            if let outbound = outboundSession {
-                refresher = { try outbound.fetchConfig(file: "config") }
-            } else {
-                refresher = nil
+            let refresher: @Sendable () throws -> SpeakRuntimeConfig = {
+                guard let outbound = sessionBridge.outbound else {
+                    throw OwoCtlError.ioError(context: "config.get", code: ENOTCONN, message: "owod disconnected")
+                }
+                return try outbound.fetchConfig(file: "config")
             }
             let dispatcher = SpeakServiceDispatcher(
                 controller: controller,
@@ -598,10 +775,11 @@ public enum SpeakDaemonBootstrap {
             )
 
             return SpeakDaemonStack(
-                inboundSession: inboundSession,
-                outboundSession: outboundSession,
-                hello: hello,
-                registration: registration,
+                sessionBridge: sessionBridge,
+                dynamicBroker: dynamicBroker,
+                resolvedSocketPath: resolvedSockPath,
+                lkgConfigURL: resolvedLKGURL,
+                onStartupWarning: onStartupWarning,
                 initialConfig: runtimeConfig,
                 rmsShmSlot: rmsSlot,
                 controller: controller,
@@ -609,8 +787,8 @@ public enum SpeakDaemonBootstrap {
                 dispatcher: dispatcher
             )
         } catch {
-            inboundSession?.close()
-            outboundSession?.close()
+            connected?.inbound.close()
+            connected?.outbound.close()
             throw error
         }
     }

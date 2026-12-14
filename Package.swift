@@ -16,7 +16,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/OwO-Workshop/owo-macros-v2.git",
-            revision: "04bddc4dfa157002b7f0675f70a5b28defbf5b8a"
+            revision: "e7fa91f056853c1b36b6eccd14722fbad791689b"
         ),
     ],
     targets: [

@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Foundation
 import OwoSpeakCore
 
@@ -159,24 +160,60 @@ public enum LiveHotkeyAction: Sendable, Equatable {
     case cancelDictation
 }
 
-/// Pure, testable push-to-talk (`Fn` hold) and hands-free toggle (`⌘O`) state machine matching `v2-master.md`.
+/// Decision emitted for a `keyDown` event, pairing the controller action with whether `CGEventTap` must swallow the event.
+public struct LiveHotkeyDecision: Sendable, Equatable {
+    public let action: LiveHotkeyAction
+    public let shouldConsume: Bool
+
+    public init(action: LiveHotkeyAction, shouldConsume: Bool) {
+        self.action = action
+        self.shouldConsume = shouldConsume
+    }
+}
+
+/// Pure, testable push-to-talk (`Fn` hold), toggle/double-tap hands-free (`⌘O`), and `Esc` cancel state machine.
 public struct LiveHotkeyStateMachine: Sendable, Equatable {
     public static let fnKeyCode: UInt16 = 63
     public static let oKeyCode: UInt16 = 31
+    public static let escKeyCode: UInt16 = 53
     public static let defaultMinHoldDurationMs: UInt64 = 180
+    public static let defaultDoubleTapWindowMs: UInt64 = 350
     private static let relevantModifiers: NSEvent.ModifierFlags = [.function, .option, .command, .control, .shift]
 
     private enum Mode: Sendable, Equatable {
         case idle
         case holdFn(pressedAtMs: UInt64)
-        case handsFreeToggle
+        case cmdOToggle(startedAtMs: UInt64?, lockedHandsFree: Bool)
     }
 
     public let minHoldDurationMs: UInt64
+    public let doubleTapWindowMs: UInt64
     private var mode: Mode = .idle
 
-    public init(minHoldDurationMs: UInt64 = LiveHotkeyStateMachine.defaultMinHoldDurationMs) {
+    public init(
+        minHoldDurationMs: UInt64 = LiveHotkeyStateMachine.defaultMinHoldDurationMs,
+        doubleTapWindowMs: UInt64 = LiveHotkeyStateMachine.defaultDoubleTapWindowMs
+    ) {
         self.minHoldDurationMs = minHoldDurationMs
+        self.doubleTapWindowMs = doubleTapWindowMs
+    }
+
+    public var isLockedHandsFree: Bool {
+        if case .cmdOToggle(_, let locked) = mode {
+            return locked
+        }
+        return false
+    }
+
+    /// Maps `CGEventFlags` onto the `NSEvent.ModifierFlags` bits evaluated by `LiveHotkeyStateMachine`.
+    public static func modifierFlags(from cgFlags: CGEventFlags) -> NSEvent.ModifierFlags {
+        var flags: NSEvent.ModifierFlags = []
+        if cgFlags.contains(.maskCommand) { flags.insert(.command) }
+        if cgFlags.contains(.maskShift) { flags.insert(.shift) }
+        if cgFlags.contains(.maskAlternate) { flags.insert(.option) }
+        if cgFlags.contains(.maskControl) { flags.insert(.control) }
+        if cgFlags.contains(.maskSecondaryFn) { flags.insert(.function) }
+        return flags
     }
 
     public mutating func reset() {
@@ -186,7 +223,7 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
     public mutating func syncExternalState(isListening: Bool) {
         if isListening {
             if mode == .idle {
-                mode = .handsFreeToggle
+                mode = .cmdOToggle(startedAtMs: nil, lockedHandsFree: true)
             }
         } else {
             mode = .idle
@@ -213,25 +250,310 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
         return .none
     }
 
+    public mutating func evaluateKeyDown(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        isRepeat: Bool,
+        nowMs: UInt64
+    ) -> LiveHotkeyDecision {
+        let masked = modifiers.intersection(Self.relevantModifiers)
+
+        // Esc cancels active dictation without pasting (only intercepted while listening).
+        if keyCode == Self.escKeyCode && masked.isEmpty {
+            guard mode != .idle else {
+                return LiveHotkeyDecision(action: .none, shouldConsume: false)
+            }
+            if isRepeat {
+                return LiveHotkeyDecision(action: .none, shouldConsume: true)
+            }
+            mode = .idle
+            return LiveHotkeyDecision(action: .cancelDictation, shouldConsume: true)
+        }
+
+        // Strict ⌘O interception: plain 'o' and multi-modifier chords (⌘⇧O, ⌘⌥O, etc.) always pass through.
+        let isHoldingFn: Bool
+        if case .holdFn = mode { isHoldingFn = true } else { isHoldingFn = false }
+        let isCmdO = (keyCode == Self.oKeyCode) && (masked == .command || (isHoldingFn && masked == [.command, .function]))
+        guard isCmdO else {
+            return LiveHotkeyDecision(action: .none, shouldConsume: false)
+        }
+
+        // Always swallow ⌘O (including repeats and double-tap lock) so the focused app never triggers File->Open.
+        guard !isRepeat else {
+            return LiveHotkeyDecision(action: .none, shouldConsume: true)
+        }
+
+        switch mode {
+        case .idle:
+            mode = .cmdOToggle(startedAtMs: nowMs, lockedHandsFree: false)
+            return LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_o"), shouldConsume: true)
+        case .holdFn:
+            // Promote to hands-free locked toggle so releasing Fn does not cut off dictation.
+            mode = .cmdOToggle(startedAtMs: nowMs, lockedHandsFree: true)
+            return LiveHotkeyDecision(action: .none, shouldConsume: true)
+        case .cmdOToggle(let startedAtMs, let lockedHandsFree):
+            // 2nd ⌘O (or 2nd O while holding ⌘) within doubleTapWindowMs locks hands-free instead of immediately stopping.
+            if !lockedHandsFree,
+               let startMs = startedAtMs,
+               nowMs >= startMs,
+               (nowMs - startMs) <= doubleTapWindowMs
+            {
+                mode = .cmdOToggle(startedAtMs: startMs, lockedHandsFree: true)
+                return LiveHotkeyDecision(action: .none, shouldConsume: true)
+            }
+            mode = .idle
+            return LiveHotkeyDecision(action: .stopDictation, shouldConsume: true)
+        }
+    }
+
     public mutating func handleKeyDown(
         keyCode: UInt16,
         modifiers: NSEvent.ModifierFlags,
-        isRepeat: Bool
+        isRepeat: Bool,
+        nowMs: UInt64 = 0
     ) -> LiveHotkeyAction {
-        let masked = modifiers.intersection(Self.relevantModifiers)
-        guard !isRepeat, keyCode == Self.oKeyCode, masked == .command else { return .none }
-        switch mode {
-        case .idle:
-            mode = .handsFreeToggle
-            return .startDictation(trigger: "hotkey:cmd_o")
-        case .holdFn:
-            // Promote to hands-free toggle if ⌘O fires during hold so releasing Fn does not cut off dictation.
-            mode = .handsFreeToggle
-            return .none
-        case .handsFreeToggle:
-            mode = .idle
-            return .stopDictation
+        evaluateKeyDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat, nowMs: nowMs).action
+    }
+}
+
+/// Active global hotkey monitor backed by `CGEventTap` (swallowing `⌘O` and active `Esc` before focused apps see them),
+/// with automatic graceful fallback to `NSEvent` global/local monitors when `CGEventTap` cannot be created.
+@MainActor
+public final class LiveHotkeyMonitor {
+    private final class TapCallbackBox {
+        weak var monitor: LiveHotkeyMonitor?
+        var tapPort: CFMachPort?
+
+        init(monitor: LiveHotkeyMonitor) {
+            self.monitor = monitor
         }
+    }
+
+    private var machine = LiveHotkeyStateMachine()
+    private var pendingStarts = 0
+    private var clock: (any SpeakClock)?
+    private var onAction: (@MainActor (LiveHotkeyAction) -> Void)?
+
+    private var tapPort: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var retainedBox: Unmanaged<TapCallbackBox>?
+
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+
+    public private(set) var isUsingEventTap = false
+
+    public init() {}
+
+    public func syncState(_ state: SpeakState) {
+        switch state {
+        case .listening:
+            machine.syncExternalState(isListening: true)
+        case .idle, .transcribing, .done, .error:
+            if pendingStarts == 0 {
+                machine.syncExternalState(isListening: false)
+            }
+        }
+    }
+
+    public func beginStart() {
+        pendingStarts += 1
+    }
+
+    public func finishStart(isListening: Bool) {
+        pendingStarts = max(0, pendingStarts - 1)
+        if !isListening && pendingStarts == 0 {
+            machine.syncExternalState(isListening: false)
+        }
+    }
+
+    @discardableResult
+    public func start(
+        clock: any SpeakClock,
+        onAction: @escaping @MainActor (LiveHotkeyAction) -> Void,
+        onFallbackWarning: ((String) -> Void)? = nil
+    ) -> Bool {
+        stop()
+        self.clock = clock
+        self.onAction = onAction
+
+        if installCGEventTap() {
+            isUsingEventTap = true
+            return true
+        }
+
+        isUsingEventTap = false
+        onFallbackWarning?(
+            "Warning: CGEventTap unavailable (grant Accessibility permission to swallow ⌘O); falling back to NSEvent monitor."
+        )
+        installNSEventFallbackMonitors()
+        return false
+    }
+
+    public func stop() {
+        if let port = tapPort {
+            CGEvent.tapEnable(tap: port, enable: false)
+            CFMachPortInvalidate(port)
+            tapPort = nil
+        }
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            runLoopSource = nil
+        }
+        if let boxRef = retainedBox {
+            retainedBox = nil
+            boxRef.release()
+        }
+        if let token = globalMonitor {
+            NSEvent.removeMonitor(token)
+            globalMonitor = nil
+        }
+        if let token = localMonitor {
+            NSEvent.removeMonitor(token)
+            localMonitor = nil
+        }
+        isUsingEventTap = false
+        onAction = nil
+        clock = nil
+    }
+
+    private func installCGEventTap() -> Bool {
+        let box = TapCallbackBox(monitor: self)
+        let retained = Unmanaged.passRetained(box)
+        let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
+
+        let callback: CGEventTapCallBack = { _, type, event, refcon in
+            guard let refcon else { return Unmanaged.passUnretained(event) }
+            let box = Unmanaged<TapCallbackBox>.fromOpaque(refcon).takeUnretainedValue()
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                if let port = box.tapPort {
+                    CGEvent.tapEnable(tap: port, enable: true)
+                }
+                return Unmanaged.passUnretained(event)
+            }
+            let rawKeyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            guard rawKeyCode >= 0, rawKeyCode <= Int64(UInt16.max) else {
+                return Unmanaged.passUnretained(event)
+            }
+            let keyCode = UInt16(rawKeyCode)
+            let modifiers = LiveHotkeyStateMachine.modifierFlags(from: event.flags)
+            let isRepeat = (type == .keyDown) ? (event.getIntegerValueField(.keyboardEventAutorepeat) != 0) : false
+
+            let shouldConsume = MainActor.assumeIsolated { () -> Bool in
+                guard let monitor = box.monitor else { return false }
+                return monitor.handleCGEvent(type: type, keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
+            }
+            return shouldConsume ? nil : Unmanaged.passUnretained(event)
+        }
+
+        // `.defaultTap` is required so returning `nil` swallows ⌘O before focused apps see File->Open.
+        guard let port = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: retained.toOpaque()
+        ) else {
+            retained.release()
+            return false
+        }
+
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
+            CFMachPortInvalidate(port)
+            retained.release()
+            return false
+        }
+
+        box.tapPort = port
+        self.tapPort = port
+        self.runLoopSource = source
+        self.retainedBox = retained
+
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: port, enable: true)
+        return true
+    }
+
+    private func handleCGEvent(
+        type: CGEventType,
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        isRepeat: Bool
+    ) -> Bool {
+        switch type {
+        case .flagsChanged:
+            return dispatchFlagsChanged(keyCode: keyCode, modifiers: modifiers)
+        case .keyDown:
+            return dispatchKeyDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
+        default:
+            return false
+        }
+    }
+
+    private func installNSEventFallbackMonitors() {
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
+            let type = event.type
+            let keyCode = event.keyCode
+            let flags = event.modifierFlags
+            let isRepeat = (type == .keyDown) ? event.isARepeat : false
+            MainActor.assumeIsolated {
+                _ = self?.handleNSEvent(type: type, keyCode: keyCode, modifiers: flags, isRepeat: isRepeat)
+            }
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
+            let type = event.type
+            let keyCode = event.keyCode
+            let flags = event.modifierFlags
+            let isRepeat = (type == .keyDown) ? event.isARepeat : false
+            let consume = MainActor.assumeIsolated { () -> Bool in
+                self?.handleNSEvent(type: type, keyCode: keyCode, modifiers: flags, isRepeat: isRepeat) ?? false
+            }
+            return consume ? nil : event
+        }
+    }
+
+    private func handleNSEvent(
+        type: NSEvent.EventType,
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        isRepeat: Bool
+    ) -> Bool {
+        switch type {
+        case .flagsChanged:
+            return dispatchFlagsChanged(keyCode: keyCode, modifiers: modifiers)
+        case .keyDown:
+            return dispatchKeyDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
+        default:
+            return false
+        }
+    }
+
+    private func dispatchFlagsChanged(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        guard let clock, let onAction else { return false }
+        let action = machine.handleFlagsChanged(keyCode: keyCode, modifiers: modifiers, nowMs: clock.nowMs())
+        if action != .none {
+            onAction(action)
+        }
+        return false
+    }
+
+    private func dispatchKeyDown(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        isRepeat: Bool
+    ) -> Bool {
+        guard let clock, let onAction else { return false }
+        let decision = machine.evaluateKeyDown(
+            keyCode: keyCode,
+            modifiers: modifiers,
+            isRepeat: isRepeat,
+            nowMs: clock.nowMs()
+        )
+        if decision.action != .none {
+            onAction(decision.action)
+        }
+        return decision.shouldConsume
     }
 }
 

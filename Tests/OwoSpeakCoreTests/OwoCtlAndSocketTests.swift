@@ -204,7 +204,13 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertEqual(obj["schema_version"]?.intValue, 2)
         XCTAssertEqual(obj["service_id"]?.stringValue, "speak")
         XCTAssertEqual(obj["display_name"]?.stringValue, "OwO Speak")
+        XCTAssertEqual(obj["bundle_name"]?.stringValue, "OwO Speak.app")
+        XCTAssertEqual(obj["executable_rel"]?.stringValue, "Contents/MacOS/owo-speak")
         XCTAssertTrue(OwoCtlValidators.isValidServiceID(try XCTUnwrap(obj["service_id"]?.stringValue)))
+        let validatedManifest = try ComponentManifest.loadAndValidate(data: raw)
+        XCTAssertEqual(validatedManifest.serviceId, "speak")
+        XCTAssertEqual(validatedManifest.launch.bundleName, "OwO Speak.app")
+        XCTAssertEqual(validatedManifest.launch.executableRel, "Contents/MacOS/owo-speak")
         let props = try XCTUnwrap(obj["settings_meta"]?.objectValue?["properties"]?.objectValue)
         XCTAssertEqual(props["speak.encrypt"]?.objectValue?["default"]?.boolValue, false)
     }

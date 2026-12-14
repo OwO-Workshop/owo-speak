@@ -359,6 +359,42 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(defaultOpts.state, "idle")
         XCTAssertFalse(defaultOpts.nativeMinimalOnly)
         XCTAssertFalse(defaultOpts.useLiveAudio)
+        XCTAssertFalse(defaultOpts.useFixtureAudio)
+        XCTAssertFalse(defaultOpts.useXpcAsr)
+
+        // --window defaults to live on-device audio without needing --live-audio.
+        let bareWindowOpts = try SpeakCLIOptions.parse(["owo-speak", "--window"])
+        XCTAssertEqual(bareWindowOpts.mode, .window)
+        XCTAssertTrue(bareWindowOpts.useLiveAudio)
+        XCTAssertFalse(bareWindowOpts.useFixtureAudio)
+        XCTAssertFalse(bareWindowOpts.useXpcAsr)
+
+        // --window with --fixture-audio or --xpc-asr disables live-audio default for CI/XPC testing.
+        let windowFixtureOpts = try SpeakCLIOptions.parse(["owo-speak", "--window", "--fixture-audio"])
+        XCTAssertEqual(windowFixtureOpts.mode, .window)
+        XCTAssertFalse(windowFixtureOpts.useLiveAudio)
+        XCTAssertTrue(windowFixtureOpts.useFixtureAudio)
+
+        let windowXpcOpts = try SpeakCLIOptions.parse(["owo-speak", "--window", "--xpc-asr"])
+        XCTAssertEqual(windowXpcOpts.mode, .window)
+        XCTAssertFalse(windowXpcOpts.useLiveAudio)
+        XCTAssertTrue(windowXpcOpts.useXpcAsr)
+
+        // Launching inside a .app bundle with no mode flag defaults to --window + live audio.
+        let appBundleOpts = try SpeakCLIOptions.parse([
+            "/Applications/OwO Speak.app/Contents/MacOS/owo-speak",
+            "-psn_0_12345",
+        ])
+        XCTAssertEqual(appBundleOpts.mode, .window)
+        XCTAssertTrue(appBundleOpts.useLiveAudio)
+
+        // Explicit --headless inside a .app bundle stays deterministic on fixture audio.
+        let appHeadlessOpts = try SpeakCLIOptions.parse([
+            "/Applications/OwO Speak.app/Contents/MacOS/owo-speak",
+            "--headless",
+        ])
+        XCTAssertEqual(appHeadlessOpts.mode, .headless)
+        XCTAssertFalse(appHeadlessOpts.useLiveAudio)
 
         let windowOpts = try SpeakCLIOptions.parse([
             "owo-speak",
@@ -564,8 +600,8 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(panelHost.appliedState, .idle)
     }
 
-    func testLiveHotkeyStateMachineFnHoldCmdOToggleShortTapAndOptionRejection() {
-        var machine = LiveHotkeyStateMachine(minHoldDurationMs: 180)
+    func testLiveHotkeyStateMachineFnHoldCmdOToggleDoubleTapEscAndPlainOPassthrough() {
+        var machine = LiveHotkeyStateMachine(minHoldDurationMs: 180, doubleTapWindowMs: 350)
 
         // 1. Fn hold >= 180ms starts on press and stops on release.
         XCTAssertEqual(
@@ -597,54 +633,143 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             .stopDictation
         )
 
-        // 4. ⌘O toggles start/stop and ignores key repeats or extra modifiers.
+        // 4. Plain 'o' and extra-modifier ⌘O chords MUST NEVER be intercepted or consumed.
+        for mods in [NSEvent.ModifierFlags([]), [.shift], [.option], [.control], [.command, .shift], [.command, .option]] {
+            let decision = machine.evaluateKeyDown(
+                keyCode: LiveHotkeyStateMachine.oKeyCode,
+                modifiers: mods,
+                isRepeat: false,
+                nowMs: 3_000
+            )
+            XCTAssertEqual(decision, LiveHotkeyDecision(action: .none, shouldConsume: false))
+        }
+
+        // 5. Single ⌘O starts immediately (zero lag), consumes key repeats, and stops after > 350ms.
+        let singleStart = machine.evaluateKeyDown(
+            keyCode: LiveHotkeyStateMachine.oKeyCode,
+            modifiers: [.command],
+            isRepeat: false,
+            nowMs: 3_100
+        )
+        XCTAssertEqual(singleStart, LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_o"), shouldConsume: true))
+        XCTAssertFalse(machine.isLockedHandsFree)
+
+        let repeatDecision = machine.evaluateKeyDown(
+            keyCode: LiveHotkeyStateMachine.oKeyCode,
+            modifiers: [.command],
+            isRepeat: true,
+            nowMs: 3_200
+        )
+        XCTAssertEqual(repeatDecision, LiveHotkeyDecision(action: .none, shouldConsume: true))
+
+        let singleStop = machine.evaluateKeyDown(
+            keyCode: LiveHotkeyStateMachine.oKeyCode,
+            modifiers: [.command],
+            isRepeat: false,
+            nowMs: 4_000
+        )
+        XCTAssertEqual(singleStop, LiveHotkeyDecision(action: .stopDictation, shouldConsume: true))
+
+        // 6. Double-tap ⌘O while holding ⌘ (⌘+O, O within 350ms) starts on 1st tap, locks hands-free on 2nd tap (consumed!),
+        //    and stops on subsequent ⌘O after > 350ms.
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command, .shift], isRepeat: false),
-            .none
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 5_000),
+            LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_o"), shouldConsume: true)
         )
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false),
-            .startDictation(trigger: "hotkey:cmd_o")
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 5_180),
+            LiveHotkeyDecision(action: .none, shouldConsume: true)
         )
+        XCTAssertTrue(machine.isLockedHandsFree)
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: true),
-            .none
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 6_200),
+            LiveHotkeyDecision(action: .stopDictation, shouldConsume: true)
         )
+        XCTAssertFalse(machine.isLockedHandsFree)
+
+        // 7. Double-tap ⌘O releasing ⌘ between taps (⌘O, release ⌘, ⌘O within 350ms) also locks hands-free cleanly.
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false),
-            .stopDictation
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 7_000),
+            LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_o"), shouldConsume: true)
+        )
+        XCTAssertEqual(machine.handleFlagsChanged(keyCode: 55, modifiers: [], nowMs: 7_090), .none)
+        XCTAssertEqual(machine.handleFlagsChanged(keyCode: 55, modifiers: [.command], nowMs: 7_200), .none)
+        XCTAssertEqual(
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 7_300),
+            LiveHotkeyDecision(action: .none, shouldConsume: true)
+        )
+        XCTAssertTrue(machine.isLockedHandsFree)
+        XCTAssertEqual(
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 8_500),
+            LiveHotkeyDecision(action: .stopDictation, shouldConsume: true)
         )
 
-        // 5. Legacy Right Option (keyCode 61) and Option+Space (keyCode 49) MUST return .none!
+        // 8. Esc cancels active dictation (both ⌘O and Fn hold) and consumes Esc, but passes through when idle!
         XCTAssertEqual(
-            machine.handleFlagsChanged(keyCode: 61, modifiers: [.option], nowMs: 4_000),
-            .none
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.escKeyCode, modifiers: [], isRepeat: false, nowMs: 9_000),
+            LiveHotkeyDecision(action: .none, shouldConsume: false)
         )
         XCTAssertEqual(
-            machine.handleFlagsChanged(keyCode: 61, modifiers: [], nowMs: 4_300),
-            .none
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 9_100),
+            LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_o"), shouldConsume: true)
         )
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: 49, modifiers: [.option], isRepeat: false),
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.escKeyCode, modifiers: [], isRepeat: false, nowMs: 9_300),
+            LiveHotkeyDecision(action: .cancelDictation, shouldConsume: true)
+        )
+        XCTAssertEqual(
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.escKeyCode, modifiers: [], isRepeat: false, nowMs: 9_400),
+            LiveHotkeyDecision(action: .none, shouldConsume: false)
+        )
+
+        // Esc during Fn hold cancels and prevents Fn release from double-stopping.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 10_000),
+            .startDictation(trigger: "hotkey:fn_hold")
+        )
+        XCTAssertEqual(
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.escKeyCode, modifiers: [], isRepeat: false, nowMs: 10_200),
+            LiveHotkeyDecision(action: .cancelDictation, shouldConsume: true)
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 10_500),
             .none
         )
 
-        // 6. External cancel resets active state cleanly; external pill start lets ⌘O stop it.
+        // 9. Legacy Right Option (keyCode 61) and Option+Space (keyCode 49) MUST return .none and not consume!
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false),
+            machine.handleFlagsChanged(keyCode: 61, modifiers: [.option], nowMs: 11_000),
+            .none
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: 61, modifiers: [], nowMs: 11_300),
+            .none
+        )
+        XCTAssertEqual(
+            machine.evaluateKeyDown(keyCode: 49, modifiers: [.option], isRepeat: false, nowMs: 11_400),
+            LiveHotkeyDecision(action: .none, shouldConsume: false)
+        )
+
+        // 10. External cancel resets active state cleanly; external pill start lets ⌘O stop immediately.
+        XCTAssertEqual(
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 12_000),
             .startDictation(trigger: "hotkey:cmd_o")
         )
         machine.reset()
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false),
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 12_100),
             .startDictation(trigger: "hotkey:cmd_o")
         )
         machine.syncExternalState(isListening: false)
         machine.syncExternalState(isListening: true)
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false),
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 12_150),
             .stopDictation
         )
+
+        // 11. CGEventFlags -> NSEvent.ModifierFlags mapping preserves Command/Shift/Option/Control/Fn cleanly.
+        let cgMods = LiveHotkeyStateMachine.modifierFlags(from: [.maskCommand, .maskSecondaryFn])
+        XCTAssertEqual(cgMods, [.command, .function])
     }
 
     @MainActor
@@ -1023,6 +1148,130 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 return XCTFail("expected insecurePermissions for 0666 owod.sock, got \(err)")
             }
         }
+    }
+
+    func testWindowModeDefaultsToLiveAudioAndReconnectMachineRecoversAndHaltsOnSecurityError() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-reconn-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let vaultRoot = tmpDir.appendingPathComponent("products/speak", isDirectory: true)
+        let lkgURL = vaultRoot.appendingPathComponent("lkg-config.json")
+        let sockPath = tmpDir.appendingPathComponent("run/owod.sock").path
+
+        // 1. Bare `--window` defaults to AVAudioEngineCaptureSource + AppleOnDeviceASREngine.
+        let windowOpts = try SpeakCLIOptions.parse(["owo-speak", "--window"])
+        let windowStack = try SpeakDaemonBootstrap.build(
+            options: windowOpts,
+            socketPath: sockPath,
+            vaultRoot: vaultRoot,
+            lkgConfigURL: lkgURL,
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path]
+        )
+        defer { windowStack.close() }
+        XCTAssertTrue(windowStack.controller.audioSource is AVAudioEngineCaptureSource)
+        XCTAssertTrue(windowStack.controller.asrEngine is AppleOnDeviceASREngine)
+
+        // `--window --fixture-audio` switches back to deterministic FixtureAudioCaptureSource + SpeakXPCClient.
+        let fixtureOpts = try SpeakCLIOptions.parse(["owo-speak", "--window", "--fixture-audio"])
+        let fixtureStack = try SpeakDaemonBootstrap.build(
+            options: fixtureOpts,
+            socketPath: sockPath,
+            vaultRoot: vaultRoot,
+            lkgConfigURL: lkgURL,
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path]
+        )
+        defer { fixtureStack.close() }
+        XCTAssertTrue(fixtureStack.controller.audioSource is FixtureAudioCaptureSource)
+        XCTAssertTrue(fixtureStack.controller.asrEngine is SpeakXPCClient)
+
+        // 2. ReconnectMachine reconnects when owod restarts on the same socket path.
+        func runMockOwodOneShot(sessionId: String, rev: Int64, done: XCTestExpectation, errBox: LockedStringBox) throws -> UnixSocketListener {
+            let listener = try UnixSocketListener.bind(path: sockPath)
+            DispatchQueue.global().async {
+                do {
+                    let inConn = try listener.acceptVerified(timeoutMs: 5_000)
+                    defer { inConn.close() }
+                    let env1 = try Self.readEnvelope(from: inConn)
+                    guard case .req(let id1, "hello", _) = env1 else { throw OwoCtlError.invalidFrame("expected hello") }
+                    try Self.writeEnvelope(.resOk(id: id1, result: Self.helloResultPayload(sessionId: sessionId)), to: inConn)
+
+                    let env2 = try Self.readEnvelope(from: inConn)
+                    guard case .req(let id2, "config.get", _) = env2 else { throw OwoCtlError.invalidFrame("expected config.get") }
+                    try Self.writeEnvelope(.resOk(id: id2, result: [
+                        "config_rev": .int(rev),
+                        "file": .string("config"),
+                        "config": .object([:]),
+                    ]), to: inConn)
+
+                    let env3 = try Self.readEnvelope(from: inConn)
+                    guard case .req(let id3, "event.subscribe", _) = env3 else { throw OwoCtlError.invalidFrame("expected subscribe") }
+                    try Self.writeEnvelope(.resOk(id: id3, result: ["subscribed": .array([.string("config.changed")])]), to: inConn)
+
+                    let env4 = try Self.readEnvelope(from: inConn)
+                    guard case .req(let id4, "register", _) = env4 else { throw OwoCtlError.invalidFrame("expected register") }
+                    try Self.writeEnvelope(.resOk(id: id4, result: [
+                        "registered": .bool(true),
+                        "service_id": .string("speak"),
+                        "registry_rev": .int(rev),
+                    ]), to: inConn)
+
+                    let outConn = try listener.acceptVerified(timeoutMs: 5_000)
+                    defer { outConn.close() }
+                    let outHello = try Self.readEnvelope(from: outConn)
+                    guard case .req(let oid, "hello", _) = outHello else { throw OwoCtlError.invalidFrame("expected outbound hello") }
+                    try Self.writeEnvelope(.resOk(id: oid, result: Self.helloResultPayload(sessionId: "ses_00000000000000ff")), to: outConn)
+                } catch {
+                    errBox.set(String(describing: error))
+                }
+                done.fulfill()
+            }
+            return listener
+        }
+
+        let err1 = LockedStringBox()
+        let done1 = expectation(description: "mock owod #1 completed")
+        let server1 = try runMockOwodOneShot(sessionId: "ses_0000000000000001", rev: 1, done: done1, errBox: err1)
+        var machine = ReconnectMachine(config: BackoffConfig(initialMs: 10, maxMs: 50, jitterPct: 0), seed: 42)
+
+        let conn1 = try windowStack.reconnectToOwod(socketPath: sockPath, machine: &machine)
+        XCTAssertEqual(conn1.hello.sessionId, "ses_0000000000000001")
+        XCTAssertEqual(conn1.registration.registryRev, 1)
+        XCTAssertEqual(machine.state, .connected)
+        wait(for: [done1], timeout: 5.0)
+        XCTAssertNil(err1.get())
+        server1.close()
+        windowStack.detachSessions()
+
+        // Simulate disconnect failure -> backoff -> owod #2 comes back -> reconnects cleanly!
+        let delayMs = machine.onFailure()
+        XCTAssertEqual(delayMs, 10)
+        if case .waitingBackoff(let attempt, _) = machine.state {
+            XCTAssertEqual(attempt, 1)
+        } else {
+            XCTFail("expected waitingBackoff, got \(machine.state)")
+        }
+
+        let err2 = LockedStringBox()
+        let done2 = expectation(description: "mock owod #2 completed")
+        let server2 = try runMockOwodOneShot(sessionId: "ses_0000000000000002", rev: 2, done: done2, errBox: err2)
+        defer { server2.close() }
+        let conn2 = try windowStack.reconnectToOwod(socketPath: sockPath, machine: &machine)
+        XCTAssertEqual(conn2.hello.sessionId, "ses_0000000000000002")
+        XCTAssertEqual(conn2.registration.registryRev, 2)
+        XCTAssertEqual(machine.state, .connected)
+        XCTAssertEqual(machine.attempt, 0)
+        wait(for: [done2], timeout: 5.0)
+        XCTAssertNil(err2.get())
+
+        // 3. Security violation (0666 socket) transitions ReconnectMachine into terminal `.securityHalted` (zero retry).
+        windowStack.detachSessions()
+        XCTAssertEqual(Darwin.chmod(sockPath, 0o666), 0)
+        XCTAssertThrowsError(try windowStack.reconnectToOwod(socketPath: sockPath, machine: &machine))
+        XCTAssertTrue(machine.isSecurityHalted)
     }
 
     private static func helloResultPayload(sessionId: String) -> [String: JSONValue] {
