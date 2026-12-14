@@ -930,6 +930,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public static let defaultPanelPosition = "bottom"
     public static let defaultAutoPaste = true
     public static let defaultLanguage = "en-US"
+    public static let defaultCameraOverlay = false
     public static let supportedBiomes: Set<String> = [
         "ancient-temple", "space", "christmas", "cozy-studio", "deep-ocean",
         "sakura-shrine", "cyber-arcade", "enchanted-forest", "fourth-of-july", "halloween",
@@ -948,6 +949,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         ("speak.native_minimal_only", "native_minimal_only"),
         ("speak.auto_paste", "auto_paste"),
         ("speak.language", "language"),
+        ("speak.camera_overlay", "camera_overlay"),
     ]
 
     /// Explicit `speak.skin` override when configured (and not `"auto"` / empty); `nil` defers to `display.mode`.
@@ -963,6 +965,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public let panelPosition: String
     public let autoPaste: Bool
     public let language: String
+    public let cameraOverlay: Bool
     public let standaloneDirtyKeys: [String]
 
     /// Resolved skin slug before `NATIVE_MINIMAL_ONLY` enforcement (`skinOverride` else `display.mode`).
@@ -987,6 +990,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         case panelPosition = "speak.position"
         case autoPaste = "speak.auto_paste"
         case language = "speak.language"
+        case cameraOverlay = "speak.camera_overlay"
         case standaloneDirtyKeys = "standalone_dirty_keys"
     }
 
@@ -1003,6 +1007,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         panelPosition: String = SpeakRuntimeConfig.defaultPanelPosition,
         autoPaste: Bool = SpeakRuntimeConfig.defaultAutoPaste,
         language: String = SpeakRuntimeConfig.defaultLanguage,
+        cameraOverlay: Bool = SpeakRuntimeConfig.defaultCameraOverlay,
         standaloneDirtyKeys: [String] = []
     ) {
         self.skinOverride = Self.normalizeSkinOverride(skinOverride)
@@ -1017,6 +1022,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         self.panelPosition = Self.normalizePanelPosition(panelPosition)
         self.autoPaste = autoPaste
         self.language = Self.normalizeLanguage(language)
+        self.cameraOverlay = cameraOverlay
         self.standaloneDirtyKeys = Self.normalizeDirtyKeys(standaloneDirtyKeys)
     }
 
@@ -1030,6 +1036,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         panelPosition: String = SpeakRuntimeConfig.defaultPanelPosition,
         autoPaste: Bool = SpeakRuntimeConfig.defaultAutoPaste,
         language: String = SpeakRuntimeConfig.defaultLanguage,
+        cameraOverlay: Bool = SpeakRuntimeConfig.defaultCameraOverlay,
         standaloneDirtyKeys: [String] = []
     ) {
         self.init(
@@ -1045,6 +1052,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             panelPosition: panelPosition,
             autoPaste: autoPaste,
             language: language,
+            cameraOverlay: cameraOverlay,
             standaloneDirtyKeys: standaloneDirtyKeys
         )
     }
@@ -1066,6 +1074,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         let rawPosition = try c.decodeIfPresent(String.self, forKey: .panelPosition) ?? Self.defaultPanelPosition
         let rawAutoPaste = try c.decodeIfPresent(Bool.self, forKey: .autoPaste) ?? Self.defaultAutoPaste
         let rawLanguage = try c.decodeIfPresent(String.self, forKey: .language) ?? Self.defaultLanguage
+        let rawCameraOverlay = try c.decodeIfPresent(Bool.self, forKey: .cameraOverlay) ?? Self.defaultCameraOverlay
         let rawDirty = try c.decodeIfPresent([String].self, forKey: .standaloneDirtyKeys) ?? []
         self.init(
             skinOverride: rawSkin,
@@ -1080,6 +1089,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             panelPosition: rawPosition,
             autoPaste: rawAutoPaste,
             language: rawLanguage,
+            cameraOverlay: rawCameraOverlay,
             standaloneDirtyKeys: rawDirty
         )
     }
@@ -1098,6 +1108,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         try c.encode(panelPosition, forKey: .panelPosition)
         try c.encode(autoPaste, forKey: .autoPaste)
         try c.encode(language, forKey: .language)
+        try c.encode(cameraOverlay, forKey: .cameraOverlay)
         if !standaloneDirtyKeys.isEmpty {
             try c.encode(standaloneDirtyKeys, forKey: .standaloneDirtyKeys)
         }
@@ -1147,6 +1158,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             ?? defaults.autoPaste
         let language = lookupSpeak("speak.language", shortKey: "language")?.stringValue
             ?? defaults.language
+        let cameraOverlay = lookupSpeak("speak.camera_overlay", shortKey: "camera_overlay")?.boolValue
+            ?? defaults.cameraOverlay
 
         return SpeakRuntimeConfig(
             skinOverride: skinOverride,
@@ -1160,7 +1173,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             nativeMinimalOnly: nativeMinimalOnly,
             panelPosition: panelPosition,
             autoPaste: autoPaste,
-            language: language
+            language: language,
+            cameraOverlay: cameraOverlay
         )
     }
 
@@ -1189,6 +1203,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         case "speak.native_minimal_only": return .bool(nativeMinimalOnly)
         case "speak.auto_paste": return .bool(autoPaste)
         case "speak.language": return .string(language)
+        case "speak.camera_overlay": return .bool(cameraOverlay)
         default: return nil
         }
     }
@@ -1211,6 +1226,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         var nextPanelPosition = panelPosition
         var nextAutoPaste = autoPaste
         var nextLanguage = language
+        var nextCameraOverlay = cameraOverlay
 
         switch key {
         case "speak.skin":
@@ -1263,6 +1279,11 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             try OwoCtlValidators.validatePrintableField(trimmed, field: "speak.language", maxLen: 32)
             nextLanguage = trimmed
+        case "speak.camera_overlay":
+            guard let b = value.boolValue else {
+                throw OwoCtlError.invalidParams("speak.camera_overlay requires a boolean value")
+            }
+            nextCameraOverlay = b
         default:
             throw OwoCtlError.invalidParams("unsupported speak setting '\(key)'")
         }
@@ -1285,6 +1306,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             panelPosition: nextPanelPosition,
             autoPaste: nextAutoPaste,
             language: nextLanguage,
+            cameraOverlay: nextCameraOverlay,
             standaloneDirtyKeys: nextDirty
         )
     }
@@ -1303,6 +1325,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             panelPosition: panelPosition,
             autoPaste: autoPaste,
             language: language,
+            cameraOverlay: cameraOverlay,
             standaloneDirtyKeys: keys
         )
     }

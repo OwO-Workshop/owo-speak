@@ -40,6 +40,10 @@ public final class SpeakController: @unchecked Sendable {
     private var lastOledDrawMs: UInt64 = 0
     private var activeMeeting: MeetingSession?
     private var activeSkinID: String = "native-minimal"
+    private var activeBiomeID: String = SpeakRuntimeConfig.defaultDisplayBiome
+    private var activePaletteID: String = SpeakRuntimeConfig.defaultDisplayPalette
+    private var reduceMotionEnabled: Bool = false
+    private var cameraOverlayEnabled: Bool = false
     private var attachedRmsStreams: [UInt32: RmsShmSlot] = [:]
 
     public static let maxAttachedRmsStreams = 32
@@ -114,6 +118,48 @@ public final class SpeakController: @unchecked Sendable {
 
     public var currentMeeting: MeetingSession? {
         stateLock.withLock { activeMeeting }
+    }
+
+    public var isCameraOverlayEnabled: Bool {
+        stateLock.withLock { cameraOverlayEnabled }
+    }
+
+    public func setCameraOverlayEnabled(_ enabled: Bool) {
+        let snapshot = stateLock.withLock { () -> (SpeakState, String, String?) in
+            cameraOverlayEnabled = enabled
+            return (state, activeSkinID, activeMeeting?.id)
+        }
+        publishStateProjection(snapshot.0, skin: snapshot.1, meetingID: snapshot.2)
+    }
+
+    public func setCameraOverlayAppearance(
+        skin: String,
+        biome: String,
+        palette: String,
+        reduceMotion: Bool
+    ) {
+        stateLock.withLock {
+            activeSkinID = skin
+            activeBiomeID = biome
+            activePaletteID = palette
+            reduceMotionEnabled = reduceMotion
+        }
+    }
+
+    public func currentCameraOverlayState(nativeMinimalOnly: Bool = false) -> CameraOverlayState {
+        let snap = stateLock.withLock {
+            (state, activeMeeting, cameraOverlayEnabled, activeSkinID, activeBiomeID, activePaletteID, reduceMotionEnabled)
+        }
+        return CameraOverlayState.from(
+            speakState: snap.0,
+            activeMeeting: snap.1,
+            enabled: snap.2,
+            skin: snap.3,
+            biome: snap.4,
+            palette: snap.5,
+            reduceMotion: snap.6,
+            nativeMinimalOnly: nativeMinimalOnly
+        )
     }
 
     public func setActiveSkinID(_ skinID: String) {
@@ -415,6 +461,27 @@ public final class SpeakController: @unchecked Sendable {
                     "additionalProperties": .bool(false),
                     "required": .array([.string("skin")]),
                     "properties": .object(["skin": .object(["type": .string("string")])]),
+                ],
+                outputSchema: [:],
+                riskTier: .write,
+                idempotent: true
+            ),
+            CommandSpec(
+                name: "speak.camera_status",
+                description: "Return current virtual camera overlay state and active appearance metadata.",
+                inputSchema: emptyObjectSchema,
+                outputSchema: [:],
+                riskTier: .readOnly,
+                idempotent: true
+            ),
+            CommandSpec(
+                name: "speak.camera_overlay_set",
+                description: "Enable or disable the local virtual camera overlay.",
+                inputSchema: [
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "required": .array([.string("enabled")]),
+                    "properties": .object(["enabled": .object(["type": .string("boolean")])]),
                 ],
                 outputSchema: [:],
                 riskTier: .write,
@@ -822,6 +889,7 @@ public final class SpeakController: @unchecked Sendable {
                 "state": .string(currentState.kindName),
                 "skin": .string(currentSkinID),
                 "encrypt": .bool(vault.isEncryptionEnabled),
+                "camera_overlay": .bool(isCameraOverlayEnabled),
                 "hard_muted": .bool(muteSnap.isMuted),
                 "overlay_lease_id": muteSnap.activeLease.map { .string($0.leaseId) } ?? .null,
                 "active_meeting_id": currentMeeting.map { .string($0.id) } ?? .null,
@@ -829,6 +897,14 @@ public final class SpeakController: @unchecked Sendable {
                 "meeting_count": .int(Int64(vault.countRecords(kind: .meeting))),
                 "snippet_count": .int(Int64(vault.countSnippets())),
             ]
+        case "speak.camera_status", "camera.status":
+            return try JSONValue.fromEncodable(currentCameraOverlayState())
+        case "speak.camera_overlay_set", "camera.overlay_set":
+            guard let enabled = arguments["enabled"]?.boolValue else {
+                throw OwoCtlError.invalidParams("speak.camera_overlay_set requires boolean 'enabled'")
+            }
+            setCameraOverlayEnabled(enabled)
+            return try JSONValue.fromEncodable(currentCameraOverlayState())
         default:
             throw OwoCtlError.invalidParams("unsupported command '\(command)'")
         }

@@ -11,18 +11,26 @@ public struct SpeakPermissionsSnapshot: Sendable, Equatable, Hashable {
     public let micGranted: Bool
     public let speechGranted: Bool
     public let accessibilityTrusted: Bool
+    public let cameraGranted: Bool
 
-    public init(micGranted: Bool, speechGranted: Bool, accessibilityTrusted: Bool) {
+    public init(
+        micGranted: Bool,
+        speechGranted: Bool,
+        accessibilityTrusted: Bool,
+        cameraGranted: Bool = false
+    ) {
         self.micGranted = micGranted
         self.speechGranted = speechGranted
         self.accessibilityTrusted = accessibilityTrusted
+        self.cameraGranted = cameraGranted
     }
 
     public static func current() -> SpeakPermissionsSnapshot {
         SpeakPermissionsSnapshot(
             micGranted: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
             speechGranted: SFSpeechRecognizer.authorizationStatus() == .authorized,
-            accessibilityTrusted: AXIsProcessTrusted()
+            accessibilityTrusted: AXIsProcessTrusted(),
+            cameraGranted: AVCaptureDevice.authorizationStatus(for: .video) == .authorized
         )
     }
 }
@@ -39,6 +47,7 @@ public struct SpeakStudioCaptureSnapshot: Sendable, Equatable {
     public let config: SpeakRuntimeConfig
     public let isNativeMinimalOnlyEnforced: Bool
     public let permissions: SpeakPermissionsSnapshot
+    public let cameraExtensionStatus: CameraExtensionStatus
     public let vaultDisplayPath: String
 
     public init(
@@ -54,8 +63,10 @@ public struct SpeakStudioCaptureSnapshot: Sendable, Equatable {
         permissions: SpeakPermissionsSnapshot = SpeakPermissionsSnapshot(
             micGranted: true,
             speechGranted: true,
-            accessibilityTrusted: true
+            accessibilityTrusted: true,
+            cameraGranted: true
         ),
+        cameraExtensionStatus: CameraExtensionStatus = .devBuildNoExtension,
         vaultDisplayPath: String = "~/.owo/products/speak"
     ) {
         self.selectedTab = selectedTab
@@ -68,6 +79,7 @@ public struct SpeakStudioCaptureSnapshot: Sendable, Equatable {
         self.config = config
         self.isNativeMinimalOnlyEnforced = isNativeMinimalOnlyEnforced
         self.permissions = permissions
+        self.cameraExtensionStatus = cameraExtensionStatus
         self.vaultDisplayPath = vaultDisplayPath
     }
 }
@@ -91,10 +103,12 @@ public final class SpeakStudioViewModel {
     public private(set) var skin: any SpeakSkin
     public private(set) var isNativeMinimalOnlyEnforced: Bool
     public private(set) var permissions: SpeakPermissionsSnapshot
+    public private(set) var cameraExtensionStatus: CameraExtensionStatus
     public private(set) var lastCopiedText: String?
     public private(set) var lastErrorMessage: String?
 
     private let permissionsProvider: @MainActor () -> SpeakPermissionsSnapshot
+    private let cameraExtensionStatusProvider: @MainActor () -> CameraExtensionStatus
     private let copyToClipboard: @MainActor (String) -> Bool
     private let onVaultMutated: @MainActor () -> Void
     private let onToggleDictationAction: @MainActor () -> Void
@@ -102,6 +116,7 @@ public final class SpeakStudioViewModel {
     private let onUpdateSettingAction: @MainActor (String, JSONValue) throws -> SpeakRuntimeConfig
     private let onOpenSystemSettingsAction: @MainActor () -> Void
     private let onRevealVaultAction: @MainActor (URL) -> Void
+    private let onCameraOverlayActionHandler: @MainActor () -> Void
 
     public var onDidChange: (@MainActor () -> Void)?
 
@@ -111,20 +126,24 @@ public final class SpeakStudioViewModel {
         config: SpeakRuntimeConfig,
         isNativeMinimalOnlyEnforced: Bool = false,
         permissionsProvider: @escaping @MainActor () -> SpeakPermissionsSnapshot = SpeakPermissionsSnapshot.current,
+        cameraExtensionStatusProvider: @escaping @MainActor () -> CameraExtensionStatus = { CameraExtensionActivationGuard.evaluateCurrentBundle() },
         copyToClipboard: @escaping @MainActor (String) -> Bool = SpeakStudioViewModel.defaultCopyToClipboard,
         onVaultMutated: @escaping @MainActor () -> Void = {},
         onToggleDictation: @escaping @MainActor () -> Void = {},
         onToggleMeeting: @escaping @MainActor () -> Void = {},
         onUpdateSetting: @escaping @MainActor (String, JSONValue) throws -> SpeakRuntimeConfig,
         onOpenSystemSettings: @escaping @MainActor () -> Void = SpeakStudioViewModel.defaultOpenSystemSettings,
-        onRevealVault: @escaping @MainActor (URL) -> Void = SpeakStudioViewModel.defaultRevealVault
+        onRevealVault: @escaping @MainActor (URL) -> Void = SpeakStudioViewModel.defaultRevealVault,
+        onCameraOverlayAction: @escaping @MainActor () -> Void = SpeakStudioViewModel.defaultOpenCameraSettings
     ) {
         self.vault = vault
         self.skin = skin
         self.config = config
         self.isNativeMinimalOnlyEnforced = isNativeMinimalOnlyEnforced
         self.permissionsProvider = permissionsProvider
+        self.cameraExtensionStatusProvider = cameraExtensionStatusProvider
         self.permissions = permissionsProvider()
+        self.cameraExtensionStatus = cameraExtensionStatusProvider()
         self.copyToClipboard = copyToClipboard
         self.onVaultMutated = onVaultMutated
         self.onToggleDictationAction = onToggleDictation
@@ -132,6 +151,7 @@ public final class SpeakStudioViewModel {
         self.onUpdateSettingAction = onUpdateSetting
         self.onOpenSystemSettingsAction = onOpenSystemSettings
         self.onRevealVaultAction = onRevealVault
+        self.onCameraOverlayActionHandler = onCameraOverlayAction
         refreshVault()
     }
 
@@ -165,6 +185,32 @@ public final class SpeakStudioViewModel {
 
     public var showAppearanceSetting: Bool {
         !isNativeMinimalOnlyEnforced
+    }
+
+    public var cameraExtensionStatusLabel: String {
+        switch cameraExtensionStatus {
+        case .active:
+            return "Active"
+        case .needsApproval:
+            return "Needs Approval"
+        case .notInstalled:
+            return "Not Installed"
+        case .unsupportedLocation:
+            return "Move to /Applications"
+        case .devBuildNoExtension:
+            return "Dev Build"
+        }
+    }
+
+    public var cameraExtensionActionTitle: String? {
+        switch cameraExtensionStatus {
+        case .notInstalled:
+            return "Enable"
+        case .needsApproval:
+            return "Approve"
+        case .active, .unsupportedLocation, .devBuildNoExtension:
+            return nil
+        }
     }
 
     public var meetingElapsedMMSS: String? {
@@ -226,6 +272,7 @@ public final class SpeakStudioViewModel {
         isVisible = visible
         if visible {
             permissions = permissionsProvider()
+            cameraExtensionStatus = cameraExtensionStatusProvider()
             refreshVault()
         }
         onDidChange?()
@@ -236,6 +283,7 @@ public final class SpeakStudioViewModel {
         lastErrorMessage = nil
         if tab == .settings {
             permissions = permissionsProvider()
+            cameraExtensionStatus = cameraExtensionStatusProvider()
         } else {
             refreshVault()
         }
@@ -435,6 +483,10 @@ public final class SpeakStudioViewModel {
         onRevealVaultAction(vault.rootDirectory)
     }
 
+    public func triggerCameraOverlayAction() {
+        onCameraOverlayActionHandler()
+    }
+
     public func makeCaptureSnapshot() -> SpeakStudioCaptureSnapshot {
         SpeakStudioCaptureSnapshot(
             selectedTab: selectedTab,
@@ -447,6 +499,7 @@ public final class SpeakStudioViewModel {
             config: config,
             isNativeMinimalOnlyEnforced: isNativeMinimalOnlyEnforced,
             permissions: permissions,
+            cameraExtensionStatus: cameraExtensionStatus,
             vaultDisplayPath: vaultDisplayPath
         )
     }
@@ -477,6 +530,12 @@ public final class SpeakStudioViewModel {
 
     public static func defaultRevealVault(_ url: URL) {
         NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    public static func defaultOpenCameraSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+            NSWorkspace.shared.open(url)
+        }
     }
 }
 
@@ -893,8 +952,10 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
         hasher.combine(viewModel.config.encrypt)
         hasher.combine(viewModel.config.computeUnits)
         hasher.combine(viewModel.config.skin)
+        hasher.combine(viewModel.config.cameraOverlay)
         hasher.combine(viewModel.isNativeMinimalOnlyEnforced)
         hasher.combine(viewModel.permissions)
+        hasher.combine(viewModel.cameraExtensionStatus)
         hasher.combine(viewModel.skin.id)
         hasher.combine(viewModel.skin.visualSpec.slug)
         return hasher.finalize()
@@ -1206,6 +1267,14 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
 
     private func buildSettingsView(tokens: SpeakThemeTokens, isFun: Bool, controlRadius: CGFloat) {
         let paneW = contentHostView.bounds.width
+        let paneH = contentHostView.bounds.height
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: paneW, height: paneH))
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+
+        let docView = FlippedStudioView(frame: NSRect(x: 0, y: 0, width: paneW, height: paneH))
         let rowW = paneW - 28
         var y: CGFloat = 14
         let rowH: CGFloat = 38
@@ -1224,7 +1293,7 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
             label.textColor = Self.nsColor(tokens.text)
             row.addSubview(label)
             row.addSubview(control)
-            contentHostView.addSubview(row)
+            docView.addSubview(row)
             y += rowH + 8
         }
 
@@ -1260,7 +1329,65 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
             addRow(title: "Appearance", control: skinSeg)
         }
 
-        // 6. Read-only Permissions row + System Settings button
+        // 6. Camera Overlay (speak.camera_overlay) + extension readiness status & optional action button
+        let camRow = FlippedStudioView(frame: NSRect(x: 14, y: y, width: rowW, height: rowH))
+        camRow.wantsLayer = true
+        camRow.layer?.backgroundColor = Self.cgColor(tokens.panel)
+        camRow.layer?.cornerRadius = controlRadius
+        camRow.layer?.borderWidth = CGFloat(tokens.borderPx)
+        camRow.layer?.borderColor = Self.cgColor(tokens.border)
+
+        let camLabel = Self.makeLabel(frame: NSRect(x: 12, y: 10, width: 136, height: 18))
+        camLabel.stringValue = "Camera Overlay"
+        camLabel.font = Self.bodyFont(size: 12.5, monospace: isFun, bold: false)
+        camLabel.textColor = Self.nsColor(tokens.text)
+        camRow.addSubview(camLabel)
+
+        let camToggle = NSButton(checkboxWithTitle: "", target: self, action: #selector(handleCameraOverlayChanged(_:)))
+        camToggle.frame = NSRect(x: rowW - 34, y: 9, width: 22, height: 20)
+        camToggle.state = viewModel.config.cameraOverlay ? .on : .off
+        camRow.addSubview(camToggle)
+
+        var statusRightEdge = rowW - 44
+        if let actionTitle = viewModel.cameraExtensionActionTitle {
+            let actionW: CGFloat = 72
+            let actionBtn = Self.makeActionButton(
+                title: actionTitle,
+                frame: NSRect(x: statusRightEdge - actionW, y: 6, width: actionW, height: 26)
+            )
+            actionBtn.target = self
+            actionBtn.action = #selector(handleCameraOverlayActionTap(_:))
+            Self.styleButton(
+                actionBtn,
+                fill: tokens.panel2,
+                border: tokens.borderHi,
+                borderWidth: CGFloat(tokens.borderPx),
+                textColor: tokens.text,
+                font: Self.bodyFont(size: 11, monospace: isFun, bold: false),
+                cornerRadius: controlRadius
+            )
+            camRow.addSubview(actionBtn)
+            statusRightEdge -= (actionW + 8)
+        }
+
+        let statusX: CGFloat = 150
+        let statusLbl = Self.makeLabel(frame: NSRect(x: statusX, y: 11, width: max(60, statusRightEdge - statusX), height: 16))
+        statusLbl.stringValue = viewModel.cameraExtensionStatusLabel
+        statusLbl.alignment = .right
+        statusLbl.font = Self.bodyFont(size: 11, monospace: isFun, bold: false)
+        let camStatusColor: RGBA8Color
+        switch viewModel.cameraExtensionStatus {
+        case .active: camStatusColor = tokens.ok
+        case .needsApproval, .unsupportedLocation: camStatusColor = tokens.warn
+        case .notInstalled, .devBuildNoExtension: camStatusColor = tokens.muted
+        }
+        statusLbl.textColor = Self.nsColor(camStatusColor)
+        camRow.addSubview(statusLbl)
+
+        docView.addSubview(camRow)
+        y += rowH + 8
+
+        // 7. Read-only Permissions row (Mic, Speech, Camera, Accessibility) + System Settings button
         let permRow = FlippedStudioView(frame: NSRect(x: 14, y: y, width: rowW, height: 42))
         permRow.wantsLayer = true
         permRow.layer?.backgroundColor = Self.cgColor(tokens.panel)
@@ -1268,28 +1395,29 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
         permRow.layer?.borderWidth = CGFloat(tokens.borderPx)
         permRow.layer?.borderColor = Self.cgColor(tokens.border)
 
-        let permSpecs: [(String, Bool, CGFloat)] = [
-            ("Mic", viewModel.permissions.micGranted, 12),
-            ("Speech", viewModel.permissions.speechGranted, 86),
-            ("Accessibility", viewModel.permissions.accessibilityTrusted, 180),
+        let permSpecs: [(String, Bool, CGFloat, CGFloat)] = [
+            ("Mic", viewModel.permissions.micGranted, 10, 34),
+            ("Speech", viewModel.permissions.speechGranted, 60, 52),
+            ("Camera", viewModel.permissions.cameraGranted, 130, 54),
+            ("Accessibility", viewModel.permissions.accessibilityTrusted, 202, 86),
         ]
-        for (name, granted, xPos) in permSpecs {
+        for (name, granted, xPos, labelW) in permSpecs {
             let dot = NSView(frame: NSRect(x: xPos, y: 16, width: 8, height: 8))
             dot.wantsLayer = true
             dot.layer?.backgroundColor = Self.cgColor(granted ? tokens.ok : tokens.warn)
             dot.layer?.cornerRadius = isFun ? 0 : 4
             permRow.addSubview(dot)
 
-            let lbl = Self.makeLabel(frame: NSRect(x: xPos + 13, y: 12, width: 96, height: 18))
+            let lbl = Self.makeLabel(frame: NSRect(x: xPos + 12, y: 12, width: labelW, height: 18))
             lbl.stringValue = name
-            lbl.font = Self.bodyFont(size: 11.5, monospace: isFun, bold: false)
+            lbl.font = Self.bodyFont(size: 11, monospace: isFun, bold: false)
             lbl.textColor = Self.nsColor(tokens.text)
             permRow.addSubview(lbl)
         }
 
         let sysSettingsBtn = Self.makeActionButton(
             title: "System Settings",
-            frame: NSRect(x: rowW - 122, y: 8, width: 112, height: 26)
+            frame: NSRect(x: rowW - 114, y: 8, width: 104, height: 26)
         )
         sysSettingsBtn.target = self
         sysSettingsBtn.action = #selector(handleOpenSystemSettingsTap(_:))
@@ -1299,14 +1427,14 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
             border: tokens.border,
             borderWidth: CGFloat(tokens.borderPx),
             textColor: tokens.text,
-            font: Self.bodyFont(size: 11, monospace: isFun, bold: false),
+            font: Self.bodyFont(size: 10.5, monospace: isFun, bold: false),
             cornerRadius: controlRadius
         )
         permRow.addSubview(sysSettingsBtn)
-        contentHostView.addSubview(permRow)
+        docView.addSubview(permRow)
         y += 50
 
-        // 7. Vault path row (`~/.owo/products/speak`) + Reveal button
+        // 8. Vault path row (`~/.owo/products/speak`) + Reveal button
         let vaultRow = FlippedStudioView(frame: NSRect(x: 14, y: y, width: rowW, height: 38))
         vaultRow.wantsLayer = true
         vaultRow.layer?.backgroundColor = Self.cgColor(tokens.panel)
@@ -1334,7 +1462,12 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
             cornerRadius: controlRadius
         )
         vaultRow.addSubview(revealBtn)
-        contentHostView.addSubview(vaultRow)
+        docView.addSubview(vaultRow)
+        y += 52
+
+        docView.frame = NSRect(x: 0, y: 0, width: paneW, height: max(scroll.bounds.height, y))
+        scroll.documentView = docView
+        contentHostView.addSubview(scroll)
     }
 
     private func flashCopiedFeedback() {
@@ -1448,6 +1581,14 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
     @objc private func handleSkinChanged(_ sender: NSSegmentedControl) {
         let raw = (sender.selectedSegment == 1) ? SpeakSkinID.pixelBiome.rawValue : SpeakSkinID.nativeMinimal.rawValue
         _ = viewModel.updateSetting(key: "speak.skin", value: .string(raw))
+    }
+
+    @objc private func handleCameraOverlayChanged(_ sender: NSButton) {
+        _ = viewModel.updateSetting(key: "speak.camera_overlay", value: .bool(sender.state == .on))
+    }
+
+    @objc private func handleCameraOverlayActionTap(_ sender: Any?) {
+        viewModel.triggerCameraOverlayAction()
     }
 
     @objc private func handleOpenSystemSettingsTap(_ sender: Any?) {

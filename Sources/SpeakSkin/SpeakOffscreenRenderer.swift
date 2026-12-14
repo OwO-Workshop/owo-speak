@@ -392,12 +392,32 @@ public enum SpeakOffscreenRenderer {
             if !snapshot.isNativeMinimalOnlyEnforced {
                 settingRows.append(("Appearance", isFun ? "Fun" : "Boring"))
             }
+            settingRows.append(("Camera Overlay", snapshot.config.cameraOverlay ? "On" : "Off"))
             for (k, v) in settingRows {
                 prims.append(.fillRoundedRect(x: paneX, y: rowY, width: paneW, height: 38, radius: controlRadius, color: tokens.panel))
                 prims.append(.strokeRoundedRect(x: paneX, y: rowY, width: paneW, height: 38, radius: controlRadius, lineWidth: tokens.borderPx, color: tokens.border))
                 prims.append(.text(x: paneX + 12, y: rowY + 10, width: 220, height: 18, content: k, fontSize: 12, monospace: isFun, bold: false, alignment: .left, color: tokens.text))
                 prims.append(.text(x: paneX + paneW - 120, y: rowY + 10, width: 108, height: 18, content: v, fontSize: 11.5, monospace: isFun, bold: true, alignment: .center, color: tokens.accent))
                 rowY += 46
+            }
+            // Permissions summary parity row (Mic, Speech, Camera, Accessibility)
+            prims.append(.fillRoundedRect(x: paneX, y: rowY, width: paneW, height: 38, radius: controlRadius, color: tokens.panel))
+            prims.append(.strokeRoundedRect(x: paneX, y: rowY, width: paneW, height: 38, radius: controlRadius, lineWidth: tokens.borderPx, color: tokens.border))
+            let permItems: [(String, Bool, Double)] = [
+                ("Mic", snapshot.permissions.micGranted, 12),
+                ("Speech", snapshot.permissions.speechGranted, 76),
+                ("Camera", snapshot.permissions.cameraGranted, 158),
+                ("Accessibility", snapshot.permissions.accessibilityTrusted, 240),
+            ]
+            for (name, granted, offsetX) in permItems {
+                prims.append(.fillRoundedRect(
+                    x: paneX + offsetX, y: rowY + 15, width: 8, height: 8,
+                    radius: isFun ? 0 : 4, color: granted ? tokens.ok : tokens.warn
+                ))
+                prims.append(.text(
+                    x: paneX + offsetX + 12, y: rowY + 11, width: 92, height: 16,
+                    content: name, fontSize: 11, monospace: isFun, bold: false, alignment: .left, color: tokens.text
+                ))
             }
         }
 

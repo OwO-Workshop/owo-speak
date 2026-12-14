@@ -1,0 +1,553 @@
+import AppKit
+import CoreGraphics
+import CoreVideo
+import CryptoKit
+import Foundation
+import OwoCtlSwift
+import OwoSpeakCore
+import SpeakSkin
+import XCTest
+
+final class CameraOverlayCompositorTests: XCTestCase {
+    // MARK: - Pixel Buffer Helpers
+
+    private func makeTestPixelBuffer(width: Int = 1280, height: Int = 720, fill: (UInt8, UInt8, UInt8, UInt8) = (0x24, 0x36, 0x48, 0xFF)) throws -> CVPixelBuffer {
+        var pb: CVPixelBuffer?
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+            kCVPixelBufferMetalCompatibilityKey: true,
+        ]
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &pb
+        )
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let buffer = try XCTUnwrap(pb)
+
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt8.self)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        for y in 0..<height {
+            let row = base + y * bytesPerRow
+            for x in 0..<width {
+                // BGRA layout
+                row[x * 4 + 0] = fill.2
+                row[x * 4 + 1] = fill.1
+                row[x * 4 + 2] = fill.0
+                row[x * 4 + 3] = fill.3
+            }
+        }
+        return buffer
+    }
+
+    private func snapshotPixelBufferBytes(_ buffer: CVPixelBuffer) throws -> Data {
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer))
+        let height = CVPixelBufferGetHeight(buffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        return Data(bytes: base, count: height * bytesPerRow)
+    }
+
+    private func rgbaBytes(from cgImage: CGImage) throws -> (bytes: [UInt8], width: Int, height: Int) {
+        let w = cgImage.width
+        let h = cgImage.height
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let drawn = buf.withUnsafeMutableBytes { rawPtr -> Bool in
+            guard let ctx = CGContext(
+                data: rawPtr.baseAddress,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ) else {
+                return false
+            }
+            ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        XCTAssertTrue(drawn)
+        return (buf, w, h)
+    }
+
+    private func sha256Hex(_ bytes: [UInt8]) -> String {
+        SHA256.hash(data: Data(bytes)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func countNonZeroAlphaPixels(in rgba: [UInt8], width: Int, rect: CGRect) -> Int {
+        let x0 = max(0, Int(rect.minX))
+        let y0 = max(0, Int(rect.minY))
+        let x1 = min(width, Int(rect.maxX))
+        let y1 = min(rgba.count / (width * 4), Int(rect.maxY))
+        var count = 0
+        for y in y0..<y1 {
+            for x in x0..<x1 {
+                if rgba[(y * width + x) * 4 + 3] > 0 {
+                    count += 1
+                }
+            }
+        }
+        return count
+    }
+
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    // MARK: - 1. All 10 Biome Specs & Distinct Face-Safe Visual Output
+
+    func testAllTenBiomesHaveDistinctSpecsAndFaceSafeVisualOutput() throws {
+        XCTAssertEqual(SpeakBiomeID.allCases.count, 10)
+        XCTAssertEqual(CameraOverlayBiomeSpec.allFunSpecs.count, 10)
+
+        var frameStyles = Set<CameraOverlayFrameStyle>()
+        var cornerAccents = Set<CameraOverlayCornerAccent>()
+        var badgeTags = Set<String>()
+        for biome in SpeakBiomeID.allCases {
+            let spec = CameraOverlayBiomeSpec.fun(biome)
+            XCTAssertEqual(spec.biome, biome)
+            XCTAssertEqual(SpeakBiomeVisualSpec.fun(biome).cameraOverlay, spec)
+            XCTAssertGreaterThan(spec.idleCornerAlpha, 0.0)
+            XCTAssertLessThanOrEqual(spec.idleCornerAlpha, 1.0)
+            frameStyles.insert(spec.frameStyle)
+            cornerAccents.insert(spec.cornerAccent)
+            badgeTags.insert(spec.badgeTag)
+        }
+        XCTAssertEqual(frameStyles.count, 10, "each biome must have a unique frameStyle")
+        XCTAssertEqual(cornerAccents.count, 10, "each biome must have a unique cornerAccent")
+        XCTAssertEqual(badgeTags.count, 10, "each biome must have a unique badgeTag")
+
+        guard !SpeakSkinGuard.isCompileTimeNativeMinimalOnly else {
+            // Under -DNATIVE_MINIMAL_ONLY, Fun biome rendering is intentionally clamped to native-minimal.
+            let compositor = CameraOverlayCompositor()
+            let state = CameraOverlayState(enabled: true, recording: false, meeting: false, skin: "pixel-biome", biome: "space")
+            XCTAssertTrue(compositor.isPassthrough(state: state))
+            XCTAssertNil(compositor.renderOverlayCGImage(state: state, width: 640, height: 360))
+            return
+        }
+
+        let compositor = CameraOverlayCompositor(skinGuard: SpeakSkinGuard(runtimeNativeMinimalOnly: false, environment: [:]))
+        var renderedHashes = Set<String>()
+        let w = 640
+        let h = 360
+        let faceSafeCenter = CGRect(x: Double(w) * 0.20, y: Double(h) * 0.20, width: Double(w) * 0.60, height: Double(h) * 0.60)
+
+        for biome in SpeakBiomeID.allCases {
+            let idleState = CameraOverlayState(
+                enabled: true,
+                recording: false,
+                meeting: false,
+                skin: "pixel-biome",
+                biome: biome.rawValue,
+                palette: "slate-dark",
+                elapsedSec: 0,
+                reduceMotion: false
+            )
+            let cgImage = try XCTUnwrap(compositor.renderOverlayCGImage(state: idleState, width: w, height: h))
+            let (rgba, imgW, imgH) = try rgbaBytes(from: cgImage)
+            XCTAssertEqual(imgW, w)
+            XCTAssertEqual(imgH, h)
+
+            // Center 60%x60% face-safe zone must have ZERO non-transparent pixels.
+            let centerNonZero = countNonZeroAlphaPixels(in: rgba, width: w, rect: faceSafeCenter)
+            XCTAssertEqual(centerNonZero, 0, "biome \(biome.rawValue) obscured face-safe center region")
+
+            // Outer frame must actually draw corner artwork.
+            let totalNonZero = countNonZeroAlphaPixels(in: rgba, width: w, rect: CGRect(x: 0, y: 0, width: w, height: h))
+            XCTAssertGreaterThan(totalNonZero, 200, "biome \(biome.rawValue) drew too few corner pixels")
+
+            let digest = sha256Hex(rgba)
+            XCTAssertTrue(renderedHashes.insert(digest).inserted, "biome \(biome.rawValue) collided visually with another biome")
+
+            // Active meeting state must also leave face-safe center 100% transparent.
+            let activeState = CameraOverlayState(
+                enabled: true,
+                recording: true,
+                meeting: true,
+                skin: "pixel-biome",
+                biome: biome.rawValue,
+                palette: "slate-dark",
+                elapsedSec: 42,
+                reduceMotion: false
+            )
+            let activeImg = try XCTUnwrap(compositor.renderOverlayCGImage(state: activeState, width: w, height: h))
+            let (activeRgba, _, _) = try rgbaBytes(from: activeImg)
+            XCTAssertEqual(
+                countNonZeroAlphaPixels(in: activeRgba, width: w, rect: faceSafeCenter),
+                0,
+                "active biome \(biome.rawValue) obscured face-safe center region"
+            )
+        }
+        XCTAssertEqual(renderedHashes.count, 10)
+    }
+
+    // MARK: - 2. All 4 Enterprise Boring Palettes & NATIVE_MINIMAL_ONLY Clamp
+
+    func testEnterpriseBoringFourPalettesIdlePassthroughAndZeroOwOChrome() throws {
+        XCTAssertEqual(SpeakBoringPaletteID.allCases.count, 4)
+        XCTAssertEqual(CameraOverlayEnterpriseSpec.allBoringSpecs.count, 4)
+
+        let compositor = CameraOverlayCompositor(skinGuard: SpeakSkinGuard(runtimeNativeMinimalOnly: false, environment: [:]))
+        var paletteDigests = Set<String>()
+        let w = 640
+        let h = 360
+        let faceSafeCenter = CGRect(x: Double(w) * 0.20, y: Double(h) * 0.20, width: Double(w) * 0.60, height: Double(h) * 0.60)
+        let topLeftRect = CGRect(x: 0, y: 0, width: Double(w) * 0.35, height: Double(h) * 0.25)
+
+        for palette in SpeakBoringPaletteID.allCases {
+            XCTAssertNil(SpeakBiomeVisualSpec.boring(palette).cameraOverlay)
+
+            // Idle Boring frame is 100% zero-work passthrough.
+            let idleState = CameraOverlayState(
+                enabled: true,
+                recording: false,
+                meeting: false,
+                skin: "native-minimal",
+                biome: "ancient-temple",
+                palette: palette.rawValue,
+                elapsedSec: 0,
+                reduceMotion: false
+            )
+            XCTAssertTrue(compositor.isPassthrough(state: idleState))
+            XCTAssertTrue(CameraOverlayCompositor.overlayPrimitives(for: idleState, width: w, height: h).isEmpty)
+
+            let idlePB = try makeTestPixelBuffer(width: 320, height: 180)
+            let before = try snapshotPixelBufferBytes(idlePB)
+            XCTAssertFalse(compositor.composite(onto: idlePB, state: idleState))
+            let after = try snapshotPixelBufferBytes(idlePB)
+            XCTAssertEqual(before, after, "Boring idle must leave CVPixelBuffer byte-for-byte untouched")
+
+            // Active Meeting ("REC 01:05") & Active Dictation ("DICTATING") omit all OwO/Buddy/biome chrome.
+            let meetingState = CameraOverlayState(
+                enabled: true,
+                recording: true,
+                meeting: true,
+                skin: "native-minimal",
+                biome: "cyber-arcade",
+                palette: palette.rawValue,
+                elapsedSec: 65,
+                reduceMotion: true
+            )
+            let meetingPrims = CameraOverlayCompositor.overlayPrimitives(for: meetingState, width: w, height: h)
+            let meetingTexts = meetingPrims.compactMap { prim -> String? in
+                if case .text(_, _, _, _, let content, _, _, _, _, _) = prim { return content }
+                return nil
+            }
+            XCTAssertEqual(meetingTexts, ["REC 01:05"])
+            for text in meetingTexts {
+                XCTAssertFalse(text.localizedCaseInsensitiveContains("owo"))
+                XCTAssertFalse(text.localizedCaseInsensitiveContains("buddy"))
+                XCTAssertFalse(text.localizedCaseInsensitiveContains("arcade"))
+            }
+
+            let dictState = CameraOverlayState(
+                enabled: true,
+                recording: true,
+                meeting: false,
+                skin: "native-minimal",
+                biome: "halloween",
+                palette: palette.rawValue,
+                elapsedSec: 12,
+                reduceMotion: true
+            )
+            let dictTexts = CameraOverlayCompositor.overlayPrimitives(for: dictState, width: w, height: h).compactMap { prim -> String? in
+                if case .text(_, _, _, _, let content, _, _, _, _, _) = prim { return content }
+                return nil
+            }
+            XCTAssertEqual(dictTexts, ["DICTATING"])
+
+            // Render active meeting pill and verify top-left placement, face-safe center, and distinct palette tokens.
+            let img = try XCTUnwrap(compositor.renderOverlayCGImage(state: meetingState, width: w, height: h))
+            let (rgba, _, _) = try rgbaBytes(from: img)
+            XCTAssertEqual(countNonZeroAlphaPixels(in: rgba, width: w, rect: faceSafeCenter), 0)
+            XCTAssertGreaterThan(countNonZeroAlphaPixels(in: rgba, width: w, rect: topLeftRect), 100)
+            XCTAssertTrue(paletteDigests.insert(sha256Hex(rgba)).inserted, "Boring palette \(palette.rawValue) should produce distinct overlay pixels")
+        }
+        XCTAssertEqual(paletteDigests.count, 4)
+
+        // Runtime NATIVE_MINIMAL_ONLY guard clamps Fun pixel-biome request to Enterprise Boring.
+        let enforcedGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: true, environment: [:])
+        let enforcedCompositor = CameraOverlayCompositor(skinGuard: enforcedGuard)
+        let funIdleRequest = CameraOverlayState(enabled: true, recording: false, meeting: false, skin: "pixel-biome", biome: "space")
+        XCTAssertTrue(enforcedCompositor.isPassthrough(state: funIdleRequest))
+
+        let funActiveRequest = CameraOverlayState(enabled: true, recording: true, meeting: true, skin: "pixel-biome", biome: "space", elapsedSec: 5)
+        let enforcedPrims = CameraOverlayCompositor.overlayPrimitives(for: funActiveRequest, width: w, height: h, skinGuard: enforcedGuard)
+        let enforcedTexts = enforcedPrims.compactMap { prim -> String? in
+            if case .text(_, _, _, _, let content, _, _, _, _, _) = prim { return content }
+            return nil
+        }
+        XCTAssertEqual(enforcedTexts, ["REC 00:05"], "enforced guard must suppress biome tag and Fun chrome")
+    }
+
+    // MARK: - 3. Cache Hits, State-Change Invalidation, and Zero-Work Passthrough
+
+    func testCompositorCacheHitInvalidationAndDisabledPassthrough() throws {
+        let compositor = CameraOverlayCompositor()
+        let pb = try makeTestPixelBuffer(width: 1280, height: 720)
+        let originalBytes = try snapshotPixelBufferBytes(pb)
+
+        // 1. Disabled overlay is zero-work passthrough with zero pixel modification.
+        let disabledState = CameraOverlayState(
+            enabled: false,
+            recording: true,
+            meeting: true,
+            skin: "native-minimal",
+            biome: "ancient-temple",
+            palette: "slate-dark",
+            elapsedSec: 10
+        )
+        XCTAssertFalse(compositor.composite(onto: pb, state: disabledState))
+        XCTAssertEqual(compositor.passthroughCount, 1)
+        XCTAssertEqual(compositor.overlayRenderCount, 0)
+        XCTAssertEqual(compositor.cacheHitCount, 0)
+        XCTAssertEqual(try snapshotPixelBufferBytes(pb), originalBytes)
+
+        // 2. Active state renders overlay once and hits cache on subsequent frames.
+        let activeT10 = CameraOverlayState(
+            enabled: true,
+            recording: true,
+            meeting: true,
+            skin: "native-minimal",
+            biome: "ancient-temple",
+            palette: "slate-dark",
+            elapsedSec: 10,
+            reduceMotion: false
+        )
+        XCTAssertTrue(compositor.composite(onto: pb, state: activeT10))
+        let afterT10 = try snapshotPixelBufferBytes(pb)
+        XCTAssertNotEqual(afterT10, originalBytes, "active overlay must composite onto CVPixelBuffer")
+        XCTAssertEqual(compositor.overlayRenderCount, 1)
+        XCTAssertEqual(compositor.cacheHitCount, 0)
+
+        let pb2 = try makeTestPixelBuffer(width: 1280, height: 720)
+        let pb3 = try makeTestPixelBuffer(width: 1280, height: 720)
+        XCTAssertTrue(compositor.composite(onto: pb2, state: activeT10))
+        XCTAssertTrue(compositor.composite(onto: pb3, state: activeT10))
+        XCTAssertEqual(compositor.overlayRenderCount, 1, "identical state must reuse cached CIImage")
+        XCTAssertEqual(compositor.cacheHitCount, 2)
+        XCTAssertEqual(try snapshotPixelBufferBytes(pb2), afterT10, "cached compositing must be deterministic")
+
+        // 3. 1 Hz elapsedSec tick invalidates cache and updates rendered timer pixels.
+        let activeT11 = CameraOverlayState(
+            enabled: true,
+            recording: true,
+            meeting: true,
+            skin: "native-minimal",
+            biome: "ancient-temple",
+            palette: "slate-dark",
+            elapsedSec: 11,
+            reduceMotion: false
+        )
+        let pb4 = try makeTestPixelBuffer(width: 1280, height: 720)
+        XCTAssertTrue(compositor.composite(onto: pb4, state: activeT11))
+        XCTAssertEqual(compositor.overlayRenderCount, 2)
+        XCTAssertEqual(compositor.cacheHitCount, 2)
+        XCTAssertNotEqual(try snapshotPixelBufferBytes(pb4), afterT10, "1 Hz elapsedSec update must refresh pill pixels")
+
+        // 4. Separate source -> destination compositing reuses cache cleanly.
+        let srcPB = try makeTestPixelBuffer(width: 1280, height: 720)
+        let dstPB = try makeTestPixelBuffer(width: 1280, height: 720, fill: (0, 0, 0, 0xFF))
+        XCTAssertTrue(compositor.composite(source: srcPB, destination: dstPB, state: activeT11))
+        XCTAssertEqual(compositor.overlayRenderCount, 2)
+        XCTAssertEqual(compositor.cacheHitCount, 3)
+        XCTAssertEqual(try snapshotPixelBufferBytes(dstPB), try snapshotPixelBufferBytes(pb4))
+    }
+
+    // MARK: - 4. CameraExtensionActivationGuard
+
+    func testCameraExtensionActivationGuardAllFiveStates() throws {
+        let tmp = try makeTempDir("owo-cam-ext-guard")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let fakeApps = tmp.appendingPathComponent("Applications", isDirectory: true)
+        let fakeDownloads = tmp.appendingPathComponent("Downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeApps, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeDownloads, withIntermediateDirectories: true)
+
+        let guardCheck = CameraExtensionActivationGuard(applicationsPrefix: fakeApps.path)
+
+        // 1. App in Applications without embedded .systemextension -> .devBuildNoExtension
+        let devApp = fakeApps.appendingPathComponent("OwO Speak.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: devApp.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        XCTAssertEqual(guardCheck.evaluate(bundleURL: devApp), .devBuildNoExtension)
+        XCTAssertFalse(CameraExtensionActivationGuard.canActivate(.devBuildNoExtension))
+
+        // 2. App outside Applications WITH embedded .systemextension -> .unsupportedLocation
+        let downloadsApp = fakeDownloads.appendingPathComponent("OwO Speak.app", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: downloadsApp.appendingPathComponent("Contents/Library/SystemExtensions/dev.owo-workshop.camera.systemextension"),
+            withIntermediateDirectories: true
+        )
+        XCTAssertEqual(guardCheck.evaluate(bundleURL: downloadsApp), .unsupportedLocation)
+        XCTAssertFalse(CameraExtensionActivationGuard.canActivate(.unsupportedLocation))
+
+        // 3. App inside Applications WITH embedded .systemextension -> .notInstalled / .needsApproval / .active
+        let installedExt = devApp.appendingPathComponent("Contents/Library/SystemExtensions/dev.owo-workshop.camera.systemextension")
+        try FileManager.default.createDirectory(at: installedExt, withIntermediateDirectories: true)
+        XCTAssertEqual(guardCheck.evaluate(bundleURL: devApp, isExtensionActive: false, needsUserApproval: false), .notInstalled)
+        XCTAssertTrue(CameraExtensionActivationGuard.canActivate(.notInstalled))
+
+        XCTAssertEqual(guardCheck.evaluate(bundleURL: devApp, isExtensionActive: false, needsUserApproval: true), .needsApproval)
+        XCTAssertTrue(CameraExtensionActivationGuard.canActivate(.needsApproval))
+
+        XCTAssertEqual(guardCheck.evaluate(bundleURL: devApp, isExtensionActive: true, needsUserApproval: false), .active)
+        XCTAssertFalse(CameraExtensionActivationGuard.canActivate(.active))
+    }
+
+    // MARK: - 5. Dispatcher RPCs + Studio Settings Row & Offscreen Parity
+
+    @MainActor
+    func testDispatcherCameraRPCsAndStudioSettingsCameraOverlayRow() throws {
+        let tmp = try makeTempDir("owo-cam-studio")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let vaultRoot = tmp.appendingPathComponent("vault", isDirectory: true)
+        let lkgURL = vaultRoot.appendingPathComponent("lkg-config.json", isDirectory: false)
+        let vault = try SpeakVault(rootDirectory: vaultRoot, encrypt: false, keyStore: InMemoryKeyStore())
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let hardMute = HardMuteCoordinator(broker: StubSkinOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
+        let audio = FixtureAudioCaptureSource()
+        let controller = SpeakController(vault: vault, hardMute: hardMute, audioSource: audio, asrEngine: StubSkinASREngine(), clock: clock)
+        let registry = SpeakSkinRegistry(initialSkin: "pixel-biome", initialBiome: "space", initialPalette: "nord-clean")
+        let injector = SpeakInputInjector(controller: controller, skinRegistry: registry, fixtureAudio: audio)
+        let dispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: registry,
+            injector: injector,
+            capturesRoot: tmp.appendingPathComponent("captures"),
+            lkgConfigURL: lkgURL,
+            isStandaloneProvider: { true },
+            initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayMode: "fun", displayBiome: "space", displayPalette: "nord-clean")
+        )
+
+        // Initial RPC state.
+        let statusBefore = try dispatcher.dispatchRequest(method: "speak.camera_status", params: [:])
+        XCTAssertEqual(statusBefore["enabled"]?.boolValue, false)
+        XCTAssertEqual(statusBefore["biome"]?.stringValue, "space")
+        XCTAssertEqual(statusBefore["palette"]?.stringValue, "nord-clean")
+        let expectedSkin = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? "native-minimal" : "pixel-biome"
+        XCTAssertEqual(statusBefore["skin"]?.stringValue, expectedSkin)
+
+        // Toggle via speak.camera_overlay_set -> persists LKG & updates speak.status.
+        let setOn = try dispatcher.dispatchRequest(method: "speak.camera_overlay_set", params: ["enabled": .bool(true)])
+        XCTAssertEqual(setOn["enabled"]?.boolValue, true)
+        let lkg = try XCTUnwrap(SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        XCTAssertTrue(lkg.cameraOverlay)
+        XCTAssertTrue(lkg.standaloneDirtyKeys.contains("speak.camera_overlay"))
+
+        let speakStatus = try dispatcher.dispatchRequest(method: "speak.status", params: [:])
+        XCTAssertEqual(speakStatus["camera_overlay"]?.boolValue, true)
+
+        // Studio ViewModel + WindowController Settings tab wraps in NSScrollView & reflects Camera Overlay + Camera permission.
+        var cameraActionCalls = 0
+        let vm = SpeakStudioViewModel(
+            vault: vault,
+            skin: NativeMinimalSkin(palette: .nordClean),
+            config: dispatcher.latestConfig,
+            isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced,
+            permissionsProvider: {
+                SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true, cameraGranted: true)
+            },
+            cameraExtensionStatusProvider: { .notInstalled },
+            onUpdateSetting: { key, value in
+                try dispatcher.applyLocalUserSetting(key: key, value: value)
+            },
+            onCameraOverlayAction: {
+                cameraActionCalls += 1
+            }
+        )
+        XCTAssertTrue(vm.permissions.cameraGranted)
+        XCTAssertEqual(vm.cameraExtensionStatus, .notInstalled)
+        XCTAssertEqual(vm.cameraExtensionStatusLabel, "Not Installed")
+        XCTAssertEqual(vm.cameraExtensionActionTitle, "Enable")
+        vm.triggerCameraOverlayAction()
+        XCTAssertEqual(cameraActionCalls, 1)
+
+        XCTAssertTrue(vm.updateSetting(key: "speak.camera_overlay", value: .bool(false)))
+        XCTAssertFalse(vm.config.cameraOverlay)
+        XCTAssertFalse(dispatcher.latestConfig.cameraOverlay)
+
+        // WindowController Settings tab uses NSScrollView so rows never clip.
+        vm.selectTab(.settings)
+        let windowController = SpeakStudioWindowController(viewModel: vm)
+        XCTAssertEqual(windowController.windowFrame.size, NSSize(width: 660, height: 462))
+
+        // Offscreen `speak-panel` Settings parity includes Camera Overlay & Camera permission, with zero OwO/Buddy brand jargon in Boring.
+        let snap = vm.makeCaptureSnapshot()
+        let prims = SpeakOffscreenRenderer.renderStudioPanelPrimitives(
+            skin: NativeMinimalSkin(palette: .nordClean),
+            layout: SpeakStudioLayout(),
+            snapshot: snap
+        )
+        let texts = prims.compactMap { prim -> String? in
+            if case .text(_, _, _, _, let content, _, _, _, _, _) = prim { return content }
+            return nil
+        }
+        XCTAssertTrue(texts.contains("Speak"))
+        XCTAssertFalse(texts.contains("OWO SPEAK"))
+        XCTAssertTrue(texts.contains("Camera Overlay"))
+        XCTAssertTrue(texts.contains("Camera"))
+        XCTAssertFalse(texts.contains(where: { $0.localizedCaseInsensitiveContains("owo speak") || $0.localizedCaseInsensitiveContains("buddy") }))
+    }
+}
+
+private final class StubSkinOverlayBroker: HardwareOverlayBroker, @unchecked Sendable {
+    func acquireOverlayLease(
+        config: OverlayLeaseConfig,
+        title: String,
+        activeTarget: String?,
+        nowMs: UInt64,
+        context: CallContext?
+    ) throws -> ActiveOverlayLease {
+        ActiveOverlayLease(
+            leaseId: "skin-stub-\(nowMs)",
+            tier: config.tier,
+            layer: config.layer,
+            audioPolicy: config.audioPolicy,
+            acquiredAtMs: nowMs,
+            ttlMs: config.ttlMs
+        )
+    }
+
+    func renewOverlayLease(
+        leaseId: String,
+        config: OverlayLeaseConfig,
+        nowMs: UInt64,
+        context: CallContext?
+    ) throws -> ActiveOverlayLease {
+        ActiveOverlayLease(
+            leaseId: leaseId,
+            tier: config.tier,
+            layer: config.layer,
+            audioPolicy: config.audioPolicy,
+            acquiredAtMs: nowMs,
+            ttlMs: config.ttlMs
+        )
+    }
+
+    func releaseOverlayLease(leaseId: String, owner: String) throws {}
+    func setMuxHardMute(muted: Bool, reason: String, context: CallContext?) throws {}
+    func setHardwareHardMute(muted: Bool, reason: String, context: CallContext?) throws {}
+    func publishAudioMuteState(muted: Bool, reason: String, leaseId: String?) throws {}
+}
+
+private struct StubSkinASREngine: ASREngine {
+    let computeUnitsName = "cpuAndNeuralEngine"
+    func transcribe(samples: [Float], sampleRateHz: Int, language: String) throws -> TranscriptionResult {
+        TranscriptionResult(text: "hello", language: language, computeUnits: computeUnitsName, confidence: 1.0)
+    }
+}
