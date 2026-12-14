@@ -1148,6 +1148,18 @@ public enum SpeakDetachedDispatch {
         return timer
     }
 
+    public static func bridgeToMainActor(
+        _ onMain: @escaping @MainActor @Sendable () -> Void
+    ) -> @Sendable () -> Void {
+        {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    onMain()
+                }
+            }
+        }
+    }
+
     public static func bridgeToMainActor<T>(
         _ onMain: @escaping @MainActor @Sendable () -> Void
     ) -> @Sendable (T) -> Void {
@@ -1155,6 +1167,18 @@ public enum SpeakDetachedDispatch {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     onMain()
+                }
+            }
+        }
+    }
+
+    public static func bridgeToMainActorValue<T: Sendable>(
+        _ onMain: @escaping @MainActor @Sendable (T) -> Void
+    ) -> @Sendable (T) -> Void {
+        { value in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    onMain(value)
                 }
             }
         }

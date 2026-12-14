@@ -157,6 +157,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     private var _onConfigRefreshError: (@Sendable (any Error) -> Void)?
     private var _onPanelOpen: (@Sendable (SpeakPanelTab?) -> Void)?
     private var _onPanelClose: (@Sendable () -> Void)?
+    private var _lastPanelTab: SpeakPanelTab = .dictations
 
     public init(
         controller: SpeakController,
@@ -407,11 +408,32 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         switch commandName {
         case "speak.capture":
             let req = try JSONValue.object(arguments).decode(CaptureRequest.self)
+            let studioSnapshot: SpeakStudioCaptureSnapshot?
+            if req.surface == SpeakOffscreenRenderer.studioPanelSurface {
+                let (tab, cfg) = callbackLock.withLock { (_lastPanelTab, _latestConfig) }
+                let dictations = (try? controller.vault.listRecords(kind: .dictation)) ?? []
+                let meetings = (try? controller.vault.listRecords(kind: .meeting)) ?? []
+                let snippets = (try? controller.vault.listSnippets()) ?? []
+                studioSnapshot = SpeakStudioCaptureSnapshot(
+                    selectedTab: tab,
+                    isPinned: false,
+                    state: controller.currentState,
+                    activeMeeting: controller.currentMeeting,
+                    dictations: dictations.sorted { $0.createdAtMs > $1.createdAtMs },
+                    meetings: meetings.sorted { $0.createdAtMs > $1.createdAtMs },
+                    snippets: snippets.sorted { $0.updated_at_ms > $1.updated_at_ms },
+                    config: cfg,
+                    isNativeMinimalOnlyEnforced: skinRegistry.isNativeMinimalOnlyEnforced
+                )
+            } else {
+                studioSnapshot = nil
+            }
             let res = try SpeakOffscreenRenderer.capture(
                 request: req,
                 skin: skinRegistry.currentSkin,
                 state: controller.currentState,
-                capturesRoot: capturesRoot
+                capturesRoot: capturesRoot,
+                studioSnapshot: studioSnapshot
             )
             return try JSONValue.fromEncodable(res)
 
@@ -448,7 +470,12 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             } else {
                 parsedTab = nil
             }
-            let callback = callbackLock.withLock { _onPanelOpen }
+            let callback = callbackLock.withLock { () -> (@Sendable (SpeakPanelTab?) -> Void)? in
+                if let parsedTab {
+                    _lastPanelTab = parsedTab
+                }
+                return _onPanelOpen
+            }
             callback?(parsedTab)
             return [
                 "open": .bool(true),
