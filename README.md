@@ -52,6 +52,11 @@ swift build -c release -Xswiftc -DNATIVE_MINIMAL_ONLY
   - `Esc` — cancel active dictation
 
 ### Menu Bar & Studio Window
+
+When connected, the pill, hotkeys, menu and Studio send recording and history actions through OwO Control. Standalone mode uses the same local action handlers. Speak never repeats a rejected or timed-out Control action locally. Refresh history to check the result before retrying.
+
+The dictation, meeting and snippet lists return a page that fits the 256 KiB Control frame. Pass each returned `next_offset` as `offset` until it is absent. An individual item larger than the page budget cannot be shown through this interface. Studio displays the affected category’s error and keeps other categories available.
+
 - Native `NSStatusItem` menu-bar icon with instant dictation/meeting controls.
 - Pinnable Variant C **Studio Window** with four tabs:
   - **Dictations** — browse transcripts, Copy/Delete, Start/End Dictation

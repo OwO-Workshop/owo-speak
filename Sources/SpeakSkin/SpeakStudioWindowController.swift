@@ -89,7 +89,8 @@ public struct SpeakStudioCaptureSnapshot: Sendable, Equatable {
 public final class SpeakStudioViewModel {
     public static let navigationOrder: [SpeakPanelTab] = SpeakStudioLayout.navigationOrder
 
-    public let vault: SpeakVault
+    private let actions: SpeakUIActions
+    private var refreshRevision = 0
     public private(set) var selectedTab: SpeakPanelTab = .dictations
     public private(set) var isPinned: Bool = false
     public private(set) var isVisible: Bool = false
@@ -121,7 +122,7 @@ public final class SpeakStudioViewModel {
     public var onDidChange: (@MainActor () -> Void)?
 
     public init(
-        vault: SpeakVault,
+        actions: SpeakUIActions,
         skin: any SpeakSkin,
         config: SpeakRuntimeConfig,
         isNativeMinimalOnlyEnforced: Bool = false,
@@ -136,7 +137,7 @@ public final class SpeakStudioViewModel {
         onRevealVault: @escaping @MainActor (URL) -> Void = SpeakStudioViewModel.defaultRevealVault,
         onCameraOverlayAction: @escaping @MainActor () -> Void = SpeakStudioViewModel.defaultOpenCameraSettings
     ) {
-        self.vault = vault
+        self.actions = actions
         self.skin = skin
         self.config = config
         self.isNativeMinimalOnlyEnforced = isNativeMinimalOnlyEnforced
@@ -152,7 +153,6 @@ public final class SpeakStudioViewModel {
         self.onOpenSystemSettingsAction = onOpenSystemSettings
         self.onRevealVaultAction = onRevealVault
         self.onCameraOverlayActionHandler = onCameraOverlayAction
-        refreshVault()
     }
 
     public var windowLevel: NSWindow.Level {
@@ -249,7 +249,7 @@ public final class SpeakStudioViewModel {
 
     public var vaultDisplayPath: String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let path = vault.rootDirectory.path
+        let path = actions.vaultDirectory.path
         if path == home {
             return "~"
         }
@@ -273,7 +273,7 @@ public final class SpeakStudioViewModel {
         if visible {
             permissions = permissionsProvider()
             cameraExtensionStatus = cameraExtensionStatusProvider()
-            refreshVault()
+            requestVaultRefresh()
         }
         onDidChange?()
     }
@@ -285,7 +285,7 @@ public final class SpeakStudioViewModel {
             permissions = permissionsProvider()
             cameraExtensionStatus = cameraExtensionStatusProvider()
         } else {
-            refreshVault()
+            requestVaultRefresh()
         }
         onDidChange?()
     }
@@ -307,7 +307,7 @@ public final class SpeakStudioViewModel {
         self.speakState = state
         self.activeMeeting = activeMeeting
         if case .done = state, previousKind != "done" {
-            refreshVault()
+            requestVaultRefresh()
         }
         onDidChange?()
     }
@@ -323,32 +323,34 @@ public final class SpeakStudioViewModel {
         onDidChange?()
     }
 
-    public func refreshVault() {
+    private func requestVaultRefresh() {
+        Task { [weak self] in await self?.refreshVault() }
+    }
+
+    public func refreshVault() async {
+        refreshRevision += 1
+        let revision = refreshRevision
+        let dictationResult: Result<[SpeakRecord], Error> = await actions.list("dictation_list", key: "records")
+        let meetingResult: Result<[SpeakRecord], Error> = await actions.list("meeting_list", key: "records")
+        let snippetResult: Result<[SpeakSnippetRecord], Error> = await actions.list("snippet_list", key: "snippets")
+        guard revision == refreshRevision else { return }
+        var errors: [String] = []
         do {
-            let loadedDictations = try vault.listRecords(kind: .dictation)
-            let loadedMeetings = try vault.listRecords(kind: .meeting)
-            let loadedSnippets = try vault.listSnippets()
-            dictations = loadedDictations.sorted { lhs, rhs in
-                if lhs.createdAtMs != rhs.createdAtMs { return lhs.createdAtMs > rhs.createdAtMs }
-                return lhs.id > rhs.id
-            }
-            meetings = loadedMeetings.sorted { lhs, rhs in
-                if lhs.createdAtMs != rhs.createdAtMs { return lhs.createdAtMs > rhs.createdAtMs }
-                return lhs.id > rhs.id
-            }
-            snippets = loadedSnippets.sorted { lhs, rhs in
-                if lhs.updated_at_ms != rhs.updated_at_ms { return lhs.updated_at_ms > rhs.updated_at_ms }
-                return lhs.id > rhs.id
-            }
-            if let sel = selectedRecordID,
-               !dictations.contains(where: { $0.id == sel }),
-               !meetings.contains(where: { $0.id == sel }) {
-                selectedRecordID = nil
-            }
-            lastErrorMessage = nil
-        } catch {
-            lastErrorMessage = "Vault read failed: \(error)"
+            dictations = try dictationResult.get().sorted { ($0.createdAtMs, $0.id) > ($1.createdAtMs, $1.id) }
+        } catch { errors.append("Dictations: \(error)") }
+        do {
+            meetings = try meetingResult.get().sorted { ($0.createdAtMs, $0.id) > ($1.createdAtMs, $1.id) }
+        } catch { errors.append("Meetings: \(error)") }
+        do {
+            snippets = try snippetResult.get().sorted { ($0.updated_at_ms, $0.id) > ($1.updated_at_ms, $1.id) }
+        } catch { errors.append("Snippets: \(error)") }
+        if let sel = selectedRecordID,
+           !dictations.contains(where: { $0.id == sel }),
+           !meetings.contains(where: { $0.id == sel }) {
+            selectedRecordID = nil
         }
+        lastErrorMessage = errors.isEmpty ? nil : errors.joined(separator: " · ")
+        onDidChange?()
     }
 
     @discardableResult
@@ -357,21 +359,22 @@ public final class SpeakStudioViewModel {
         return performCopy(rec.text)
     }
 
-    @discardableResult
-    public func deleteDictation(id: String) -> Bool {
+    private func delete(_ action: String, id: String) async -> Bool {
         do {
-            let deleted = try vault.deleteRecord(id: id, kind: .dictation)
-            if deleted {
-                onVaultMutated()
-            }
-            refreshVault()
-            onDidChange?()
+            let deleted = try await actions.delete(action, id: id)
+            if deleted { onVaultMutated() }
+            await refreshVault()
             return deleted
         } catch {
             lastErrorMessage = "Delete failed: \(error)"
             onDidChange?()
             return false
         }
+    }
+
+    @discardableResult
+    public func deleteDictation(id: String) async -> Bool {
+        await delete("dictation_delete", id: id)
     }
 
     @discardableResult
@@ -381,44 +384,22 @@ public final class SpeakStudioViewModel {
     }
 
     @discardableResult
-    public func deleteMeeting(id: String) -> Bool {
-        do {
-            let deleted = try vault.deleteRecord(id: id, kind: .meeting)
-            if deleted {
-                onVaultMutated()
-            }
-            refreshVault()
-            onDidChange?()
-            return deleted
-        } catch {
-            lastErrorMessage = "Delete failed: \(error)"
-            onDidChange?()
-            return false
-        }
+    public func deleteMeeting(id: String) async -> Bool {
+        await delete("meeting_delete", id: id)
     }
 
     @discardableResult
-    public func addSnippet(trigger: String, expansion: String) -> SpeakSnippetRecord? {
+    public func addSnippet(trigger: String, expansion: String) async -> SpeakSnippetRecord? {
         let trimmedTrigger = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedTrigger.isEmpty else {
             lastErrorMessage = "Trigger cannot be empty."
             onDidChange?()
             return nil
         }
-        let nowMs = Int64(SpeakWallClock.nowUnixMs())
-        let snippet = SpeakSnippetRecord(
-            id: "snip-\(nowMs)-\(UUID().uuidString.prefix(8).lowercased())",
-            trigger: trimmedTrigger,
-            expansion: expansion,
-            enabled: true,
-            created_at_ms: nowMs,
-            updated_at_ms: nowMs
-        )
         do {
-            try vault.upsertSnippet(snippet)
+            let snippet = try await actions.addSnippet(trigger: trimmedTrigger, expansion: expansion)
             onVaultMutated()
-            refreshVault()
-            onDidChange?()
+            await refreshVault()
             return snippet
         } catch {
             lastErrorMessage = "Save snippet failed: \(error)"
@@ -434,20 +415,8 @@ public final class SpeakStudioViewModel {
     }
 
     @discardableResult
-    public func deleteSnippet(id: String) -> Bool {
-        do {
-            let deleted = try vault.deleteSnippet(id: id)
-            if deleted {
-                onVaultMutated()
-            }
-            refreshVault()
-            onDidChange?()
-            return deleted
-        } catch {
-            lastErrorMessage = "Delete snippet failed: \(error)"
-            onDidChange?()
-            return false
-        }
+    public func deleteSnippet(id: String) async -> Bool {
+        await delete("snippet_delete", id: id)
     }
 
     public func toggleDictation() {
@@ -480,7 +449,7 @@ public final class SpeakStudioViewModel {
     }
 
     public func revealVault() {
-        onRevealVaultAction(vault.rootDirectory)
+        onRevealVaultAction(actions.vaultDirectory)
     }
 
     public func triggerCameraOverlayAction() {
@@ -1532,7 +1501,7 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
 
     @objc private func handleDeleteDictationTap(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
-        _ = viewModel.deleteDictation(id: id)
+        Task { await viewModel.deleteDictation(id: id) }
     }
 
     @objc private func handleCopyMeetingTap(_ sender: NSButton) {
@@ -1544,13 +1513,16 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
 
     @objc private func handleDeleteMeetingTap(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
-        _ = viewModel.deleteMeeting(id: id)
+        Task { await viewModel.deleteMeeting(id: id) }
     }
 
     @objc private func handleAddSnippetTap(_ sender: Any?) {
         let trigger = snippetTriggerField?.stringValue ?? ""
         let expansion = snippetExpansionField?.stringValue ?? ""
-        if viewModel.addSnippet(trigger: trigger, expansion: expansion) != nil {
+        Task {
+            guard await viewModel.addSnippet(trigger: trigger, expansion: expansion) != nil,
+                  snippetTriggerField?.stringValue == trigger,
+                  snippetExpansionField?.stringValue == expansion else { return }
             snippetTriggerField?.stringValue = ""
             snippetExpansionField?.stringValue = ""
         }
@@ -1565,7 +1537,7 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
 
     @objc private func handleDeleteSnippetTap(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
-        _ = viewModel.deleteSnippet(id: id)
+        Task { await viewModel.deleteSnippet(id: id) }
     }
 
     @objc private func handlePositionChanged(_ sender: NSSegmentedControl) {

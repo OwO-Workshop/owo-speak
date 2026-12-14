@@ -432,7 +432,7 @@ public final class SpeakVault: @unchecked Sendable {
         try lock.withLock {
             let dir = try subdirectory(for: kind)
             let records = try listVaultItemsLocked(SpeakRecord.self, aadPrefix: kind.rawValue, in: dir)
-            return records.sorted { $0.createdAtMs < $1.createdAtMs }
+            return records.sorted { ($0.createdAtMs, $0.id) < ($1.createdAtMs, $1.id) }
         }
     }
 
