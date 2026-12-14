@@ -120,12 +120,21 @@ private func runSelfCapture(_ opts: SpeakCLIOptions) throws {
         scale: 2.0,
         includeLayoutRects: true
     )
+    let resolvedPillMode: SpeakPillPresentationMode
+    if let rawMode = opts.pillMode {
+        guard let parsed = SpeakPillPresentationMode.resolve(rawMode) else {
+            throw SpeakCLIParseError.usage("Unknown --pill-mode '\(rawMode)'")
+        }
+        resolvedPillMode = parsed
+    } else {
+        resolvedPillMode = opts.collapsed ? .minimized : .expanded
+    }
     let result = try SpeakOffscreenRenderer.capture(
         request: req,
         skin: registry.currentSkin,
         state: sampleState,
         phaseMs: opts.phaseMs,
-        presentation: opts.collapsed ? .collapsed : .full
+        mode: resolvedPillMode
     )
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -415,6 +424,37 @@ private func enqueueToggleMeeting(
     }
 }
 
+private func enqueueStartMeetingIfIdle(
+    on queue: DispatchQueue,
+    controller: SpeakController,
+    language: String
+) {
+    SpeakDetachedDispatch.async(on: queue) {
+        guard controller.currentMeeting == nil, !controller.currentState.isListening else { return }
+        do {
+            _ = try controller.startMeeting(title: "Local Meeting", language: language)
+        } catch {
+            logStderr("Error: owo-speak pill start meeting failed: \(error)")
+        }
+    }
+}
+
+private func enqueueStartDictationIfIdle(
+    on queue: DispatchQueue,
+    controller: SpeakController,
+    language: String,
+    activeTarget: String
+) {
+    SpeakDetachedDispatch.async(on: queue) {
+        guard !controller.currentState.isListening else { return }
+        do {
+            _ = try controller.startDictation(activeTarget: activeTarget, language: language)
+        } catch {
+            logStderr("Error: owo-speak pill start dictation failed: \(error)")
+        }
+    }
+}
+
 private func enqueueStartDictation(
     on queue: DispatchQueue,
     controller: SpeakController,
@@ -483,6 +523,21 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             },
             onStatusTap: {
                 enqueueToggleDictation(
+                    on: actionQueue,
+                    controller: controller,
+                    language: dispatcher.latestConfig.language
+                )
+            },
+            onStartDictation: {
+                enqueueStartDictationIfIdle(
+                    on: actionQueue,
+                    controller: controller,
+                    language: dispatcher.latestConfig.language,
+                    activeTarget: "pill:hover_dictate"
+                )
+            },
+            onStartMeeting: {
+                enqueueStartMeetingIfIdle(
                     on: actionQueue,
                     controller: controller,
                     language: dispatcher.latestConfig.language
@@ -583,7 +638,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             guard let controller else { return }
             let latest = controller.currentState
             let meeting = controller.currentMeeting
-            panelHost?.apply(state: latest)
+            panelHost?.apply(state: latest, isMeetingActive: meeting != nil)
             statusItemController?.apply(state: latest, activeMeeting: meeting)
             studioController?.apply(state: latest, activeMeeting: meeting)
             hotkeyMonitor.syncState(latest)

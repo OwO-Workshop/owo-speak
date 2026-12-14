@@ -412,6 +412,23 @@ public struct RGBA8Color: Sendable, Equatable {
     public func withAlpha(_ alpha: UInt8) -> RGBA8Color {
         RGBA8Color(r: r, g: g, b: b, a: alpha)
     }
+
+    public func scaledAlpha(_ factor: Double) -> RGBA8Color {
+        let clamped = min(max(factor, 0.0), 1.0)
+        let scaled = UInt8((Double(a) * clamped).rounded())
+        return RGBA8Color(r: r, g: g, b: b, a: scaled)
+    }
+}
+
+/// Docked vertical anchor for the floating `OwO Speak` pill (`speak.position` config key).
+public enum SpeakPanelPosition: String, Sendable, Equatable, Codable {
+    case bottom
+    case top
+
+    public static func resolve(_ raw: String?) -> SpeakPanelPosition {
+        guard let raw else { return .bottom }
+        return SpeakPanelPosition(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .bottom
+    }
 }
 
 /// Horizontal text alignment inside a `SpeakDrawPrimitive.text` bounding rect.
@@ -440,6 +457,29 @@ public enum SpeakDrawPrimitive: Sendable, Equatable {
         alignment: SpeakTextAlignment = .left,
         color: RGBA8Color
     )
+
+    public func scaledAlpha(_ factor: Double) -> SpeakDrawPrimitive {
+        guard factor < 0.999 else { return self }
+        switch self {
+        case .fillRoundedRect(let x, let y, let w, let h, let r, let c):
+            return .fillRoundedRect(x: x, y: y, width: w, height: h, radius: r, color: c.scaledAlpha(factor))
+        case .strokeRoundedRect(let x, let y, let w, let h, let r, let lw, let c):
+            return .strokeRoundedRect(x: x, y: y, width: w, height: h, radius: r, lineWidth: lw, color: c.scaledAlpha(factor))
+        case .fillRect(let x, let y, let w, let h, let c):
+            return .fillRect(x: x, y: y, width: w, height: h, color: c.scaledAlpha(factor))
+        case .strokeRect(let x, let y, let w, let h, let lw, let c):
+            return .strokeRect(x: x, y: y, width: w, height: h, lineWidth: lw, color: c.scaledAlpha(factor))
+        case .strokeArc(let cx, let cy, let r, let sa, let ea, let lw, let c):
+            return .strokeArc(cx: cx, cy: cy, radius: r, startAngle: sa, endAngle: ea, lineWidth: lw, color: c.scaledAlpha(factor))
+        case .strokeLine(let x1, let y1, let x2, let y2, let lw, let c):
+            return .strokeLine(x1: x1, y1: y1, x2: x2, y2: y2, lineWidth: lw, color: c.scaledAlpha(factor))
+        case .text(let x, let y, let w, let h, let content, let fs, let mono, let bold, let align, let c):
+            return .text(
+                x: x, y: y, width: w, height: h, content: content,
+                fontSize: fs, monospace: mono, bold: bold, alignment: align, color: c.scaledAlpha(factor)
+            )
+        }
+    }
 }
 
 /// Pure, skin-invariant layout geometry for the `OwO Speak` pill (`v2-master.md` §3.4 Strict Layout Invariant).
@@ -541,13 +581,201 @@ public struct SpeakSkinLayout: Sendable, Equatable {
         return nil
     }
 
-    /// Computes a horizontally centered compact capsule rect anchored to the bottom of `pillContainer` for `.collapsed` mode.
-    public func collapsedRect(width: Double = 132.0, height: Double = 24.0) -> LayoutRect {
-        let w = min(pillContainer.width, max(64.0, width))
-        let h = min(pillContainer.height, max(16.0, height))
-        let cx = ((self.width - w) / 2.0).rounded()
-        let cy = (pillContainer.y + pillContainer.height - h).rounded()
+    public static let minimizedWidth: Double = 76.0
+    public static let minimizedHeight: Double = 10.0
+    public static let hoverActionsWidth: Double = 204.0
+    public static let hoverActionsHeight: Double = 32.0
+    public static let expandedWidth: Double = Double(canonicalWidth)
+    public static let expandedHeight: Double = Double(canonicalHeight)
+    public static let minimizedHitStripWidth: Double = 100.0
+    public static let minimizedHitStripHeight: Double = 24.0
+    public static let hoverDictateButtonID = "hover_dictate_btn"
+    public static let hoverMeetingButtonID = "hover_meeting_btn"
+
+    /// Canonical target `(width, height)` for each of the 3 Wispr Flow-style pill presentation modes.
+    public static func targetSize(for mode: SpeakPillPresentationMode) -> (width: Double, height: Double) {
+        switch mode {
+        case .minimized:
+            return (minimizedWidth, minimizedHeight)
+        case .hoverActions:
+            return (hoverActionsWidth, hoverActionsHeight)
+        case .expanded:
+            return (expandedWidth, expandedHeight)
+        }
+    }
+
+    /// Drawn container `(width, height)` inside the `320×64` logical canvas (expanded uses `pillContainer` `308×52`).
+    public static func drawnContainerSize(for mode: SpeakPillPresentationMode) -> (width: Double, height: Double) {
+        switch mode {
+        case .minimized:
+            return (minimizedWidth, minimizedHeight)
+        case .hoverActions:
+            return (hoverActionsWidth, hoverActionsHeight)
+        case .expanded:
+            return (expandedWidth - 12.0, expandedHeight - 12.0)
+        }
+    }
+
+    /// Target corner radius for each mode across Boring (`isFun == false`) and Fun (`isFun == true`).
+    public static func cornerRadius(for mode: SpeakPillPresentationMode, isFun: Bool) -> Double {
+        switch mode {
+        case .minimized:
+            return isFun ? 2.0 : 5.0
+        case .hoverActions:
+            return isFun ? 4.0 : 16.0
+        case .expanded:
+            return isFun ? 0.0 : 26.0
+        }
+    }
+
+    /// Computes a horizontally centered pill rect pinned to the bottom (or top) edge of `pillContainer`.
+    public func anchoredPillRect(
+        width: Double,
+        height: Double,
+        anchor: SpeakPanelPosition = .bottom
+    ) -> LayoutRect {
+        let w = min(pillContainer.width, max(24.0, width))
+        let h = min(pillContainer.height, max(6.0, height))
+        let cx = (self.width - w) / 2.0
+        let cy: Double
+        switch anchor {
+        case .bottom:
+            cy = pillContainer.y + pillContainer.height - h
+        case .top:
+            cy = pillContainer.y
+        }
         return LayoutRect(id: "pill_container", x: cx, y: cy, width: w, height: h, kind: "container")
+    }
+
+    /// Exact drawn pill container rect for any of the 3 states (identical across Boring & Fun).
+    public func pillRect(
+        for mode: SpeakPillPresentationMode,
+        anchor: SpeakPanelPosition = .bottom
+    ) -> LayoutRect {
+        switch mode {
+        case .expanded:
+            return pillContainer
+        case .minimized:
+            return anchoredPillRect(width: Self.minimizedWidth, height: Self.minimizedHeight, anchor: anchor)
+        case .hoverActions:
+            return anchoredPillRect(width: Self.hoverActionsWidth, height: Self.hoverActionsHeight, anchor: anchor)
+        }
+    }
+
+    /// Interpolated drawn pill rect during a smooth morph frame.
+    public func morphPillRect(for morph: SpeakPillMorphSnapshot) -> LayoutRect {
+        if morph.isSettled && morph.mode == .expanded {
+            return pillContainer
+        }
+        return anchoredPillRect(width: morph.drawnWidth, height: morph.drawnHeight, anchor: morph.anchor)
+    }
+
+    /// Skin-invariant `Dictate` & `Meeting` button rects inside the `204×32` `.hoverActions` pill.
+    public func hoverActionButtons(
+        anchor: SpeakPanelPosition = .bottom
+    ) -> (dictate: LayoutRect, meeting: LayoutRect) {
+        hoverActionButtons(inside: pillRect(for: .hoverActions, anchor: anchor))
+    }
+
+    /// Computes the two action buttons inside an arbitrary hover-actions container rect (supports smooth morphing).
+    public func hoverActionButtons(
+        inside container: LayoutRect
+    ) -> (dictate: LayoutRect, meeting: LayoutRect) {
+        let padX: Double = 4.0
+        let padY: Double = 4.0
+        let gap: Double = 4.0
+        let btnW = max(24.0, (container.width - padX * 2.0 - gap) / 2.0)
+        let btnH = max(12.0, container.height - padY * 2.0)
+        let dictate = LayoutRect(
+            id: Self.hoverDictateButtonID,
+            x: container.x + padX,
+            y: container.y + padY,
+            width: btnW,
+            height: btnH,
+            kind: "button"
+        )
+        let meeting = LayoutRect(
+            id: Self.hoverMeetingButtonID,
+            x: container.x + padX + btnW + gap,
+            y: container.y + padY,
+            width: btnW,
+            height: btnH,
+            kind: "button"
+        )
+        return (dictate, meeting)
+    }
+
+    /// Generous invisible hover/hit strip for each mode so approaching the tiny `76×10` bar feels effortless
+    /// while everything outside stays click-through.
+    public func hoverTriggerRect(
+        for mode: SpeakPillPresentationMode,
+        anchor: SpeakPanelPosition = .bottom
+    ) -> LayoutRect {
+        switch mode {
+        case .minimized:
+            let bar = pillRect(for: .minimized, anchor: anchor)
+            let w = Self.minimizedHitStripWidth
+            let h = Self.minimizedHitStripHeight
+            return LayoutRect(
+                id: "hover_trigger",
+                x: (bar.centerX - w / 2.0).rounded(),
+                y: (bar.centerY - h / 2.0).rounded(),
+                width: w,
+                height: h,
+                kind: "container"
+            )
+        case .hoverActions:
+            let pill = pillRect(for: .hoverActions, anchor: anchor)
+            let pad: Double = 6.0
+            return LayoutRect(
+                id: "hover_trigger",
+                x: pill.x - pad,
+                y: pill.y - pad,
+                width: pill.width + pad * 2.0,
+                height: pill.height + pad * 2.0,
+                kind: "container"
+            )
+        case .expanded:
+            return LayoutRect(
+                id: "hover_trigger",
+                x: 0.0,
+                y: 0.0,
+                width: width,
+                height: height,
+                kind: "container"
+            )
+        }
+    }
+
+    /// Mode-aware hit-testing in canonical `320×64` canvas coordinates (returns `nil` outside active pill/strip).
+    public func hitTest(
+        x: Double,
+        y: Double,
+        mode: SpeakPillPresentationMode,
+        anchor: SpeakPanelPosition = .bottom
+    ) -> LayoutRect? {
+        switch mode {
+        case .expanded:
+            return hitTest(x: x, y: y)
+        case .hoverActions:
+            let pill = pillRect(for: .hoverActions, anchor: anchor)
+            let buttons = hoverActionButtons(inside: pill)
+            if buttons.dictate.contains(x: x, y: y) { return buttons.dictate }
+            if buttons.meeting.contains(x: x, y: y) { return buttons.meeting }
+            if pill.contains(x: x, y: y) { return pill }
+            return nil
+        case .minimized:
+            let trigger = hoverTriggerRect(for: .minimized, anchor: anchor)
+            if trigger.contains(x: x, y: y) {
+                return pillRect(for: .minimized, anchor: anchor)
+            }
+            return nil
+        }
+    }
+
+    /// Computes a horizontally centered compact capsule rect anchored to the bottom of `pillContainer`.
+    public func collapsedRect(width: Double = SpeakSkinLayout.minimizedWidth, height: Double = SpeakSkinLayout.minimizedHeight) -> LayoutRect {
+        anchoredPillRect(width: width, height: height, anchor: .bottom)
     }
 }
 
@@ -664,10 +892,306 @@ public struct SpeakStudioLayout: Sendable, Equatable {
     }
 }
 
-/// Compact resting vs expanded active presentation inside the canonical `320x64` canvas.
+/// Explicit 3-state Wispr Flow-style floating pill presentation mode.
+public enum SpeakPillPresentationMode: String, Sendable, Equatable, Codable, CaseIterable {
+    /// Quiet idle dark capsule (`76 × 10` pt).
+    case minimized
+    /// Idle + pointer hovered compact quick-action pill (`204 × 32` pt) with Dictate & Meeting buttons.
+    case hoverActions = "hover_actions"
+    /// Full live pill (`320 × 64` pt) for Listening, Transcribing, Done, Error, or Active Meeting.
+    case expanded
+
+    public static func resolve(_ raw: String?) -> SpeakPillPresentationMode? {
+        guard let raw else { return nil }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "minimized", "collapsed", "bar":
+            return .minimized
+        case "hover", "hover_actions", "hover-actions", "actions":
+            return .hoverActions
+        case "expanded", "full":
+            return .expanded
+        default:
+            return nil
+        }
+    }
+}
+
+/// Pure frame snapshot describing the pill's current animated geometry & opacity across all 3 states.
+public struct SpeakPillMorphSnapshot: Sendable, Equatable {
+    public let mode: SpeakPillPresentationMode
+    public let fromMode: SpeakPillPresentationMode
+    public let progress: Double
+    public let width: Double
+    public let height: Double
+    public let drawnWidth: Double
+    public let drawnHeight: Double
+    public let cornerRadius: Double
+    public let contentAlpha: Double
+    public let anchor: SpeakPanelPosition
+    public let hoveredActionID: String?
+
+    public var isSettled: Bool {
+        progress >= 1.0 && fromMode == mode
+    }
+
+    public init(
+        mode: SpeakPillPresentationMode,
+        fromMode: SpeakPillPresentationMode? = nil,
+        progress: Double = 1.0,
+        width: Double,
+        height: Double,
+        drawnWidth: Double,
+        drawnHeight: Double,
+        cornerRadius: Double,
+        contentAlpha: Double = 1.0,
+        anchor: SpeakPanelPosition = .bottom,
+        hoveredActionID: String? = nil
+    ) {
+        self.mode = mode
+        self.fromMode = fromMode ?? mode
+        self.progress = min(max(progress, 0.0), 1.0)
+        self.width = width
+        self.height = height
+        self.drawnWidth = drawnWidth
+        self.drawnHeight = drawnHeight
+        self.cornerRadius = cornerRadius
+        self.contentAlpha = min(max(contentAlpha, 0.0), 1.0)
+        self.anchor = anchor
+        self.hoveredActionID = hoveredActionID
+    }
+
+    public static func settled(
+        mode: SpeakPillPresentationMode,
+        isFun: Bool,
+        anchor: SpeakPanelPosition = .bottom,
+        hoveredActionID: String? = nil
+    ) -> SpeakPillMorphSnapshot {
+        let target = SpeakSkinLayout.targetSize(for: mode)
+        let drawn = SpeakSkinLayout.drawnContainerSize(for: mode)
+        let radius = SpeakSkinLayout.cornerRadius(for: mode, isFun: isFun)
+        return SpeakPillMorphSnapshot(
+            mode: mode,
+            fromMode: mode,
+            progress: 1.0,
+            width: target.width,
+            height: target.height,
+            drawnWidth: drawn.width,
+            drawnHeight: drawn.height,
+            cornerRadius: radius,
+            contentAlpha: 1.0,
+            anchor: anchor,
+            hoveredActionID: hoveredActionID
+        )
+    }
+}
+
+/// Pure deterministic cubic ease-out (`180ms` hover / `200ms` expand, `0ms` under `reduceMotion`) morph interpolator.
+public struct SpeakPillMorphAnimator: Sendable, Equatable {
+    public static let hoverMorphDurationMs: UInt64 = 180
+    public static let expandMorphDurationMs: UInt64 = 200
+
+    public private(set) var targetMode: SpeakPillPresentationMode
+    public private(set) var fromMode: SpeakPillPresentationMode
+    public private(set) var isFun: Bool
+    public private(set) var anchor: SpeakPanelPosition
+    public private(set) var hoveredActionID: String?
+    public private(set) var lastTimestampMs: UInt64
+
+    private var startWidth: Double
+    private var startHeight: Double
+    private var startDrawnWidth: Double
+    private var startDrawnHeight: Double
+    private var startRadius: Double
+    private var startedAtMs: UInt64
+    private var durationMs: UInt64
+
+    public init(
+        initialMode: SpeakPillPresentationMode = .minimized,
+        isFun: Bool = false,
+        anchor: SpeakPanelPosition = .bottom,
+        nowMs: UInt64 = 0
+    ) {
+        let target = SpeakSkinLayout.targetSize(for: initialMode)
+        let drawn = SpeakSkinLayout.drawnContainerSize(for: initialMode)
+        let radius = SpeakSkinLayout.cornerRadius(for: initialMode, isFun: isFun)
+        self.targetMode = initialMode
+        self.fromMode = initialMode
+        self.isFun = isFun
+        self.anchor = anchor
+        self.hoveredActionID = nil
+        self.lastTimestampMs = nowMs
+        self.startWidth = target.width
+        self.startHeight = target.height
+        self.startDrawnWidth = drawn.width
+        self.startDrawnHeight = drawn.height
+        self.startRadius = radius
+        self.startedAtMs = nowMs
+        self.durationMs = 0
+    }
+
+    public static func durationMs(
+        from previous: SpeakPillPresentationMode,
+        to next: SpeakPillPresentationMode,
+        reduceMotion: Bool
+    ) -> UInt64 {
+        guard !reduceMotion, previous != next else { return 0 }
+        if previous == .expanded || next == .expanded {
+            return expandMorphDurationMs
+        }
+        return hoverMorphDurationMs
+    }
+
+    public static func easeOutCubic(_ linearT: Double) -> Double {
+        let u = min(max(linearT, 0.0), 1.0)
+        let inv = 1.0 - u
+        return 1.0 - inv * inv * inv
+    }
+
+    public func isAnimating(at nowMs: UInt64) -> Bool {
+        guard durationMs > 0 else { return false }
+        let elapsed = nowMs >= startedAtMs ? (nowMs - startedAtMs) : 0
+        return elapsed < durationMs
+    }
+
+    public mutating func setStyle(isFun: Bool, anchor: SpeakPanelPosition, reduceMotion: Bool, nowMs: UInt64) {
+        self.isFun = isFun
+        self.anchor = anchor
+        if reduceMotion {
+            snap(to: targetMode, nowMs: nowMs)
+        }
+    }
+
+    public mutating func setHoveredActionID(_ id: String?) {
+        self.hoveredActionID = id
+    }
+
+    public mutating func snap(to mode: SpeakPillPresentationMode, nowMs: UInt64) {
+        let target = SpeakSkinLayout.targetSize(for: mode)
+        let drawn = SpeakSkinLayout.drawnContainerSize(for: mode)
+        let radius = SpeakSkinLayout.cornerRadius(for: mode, isFun: isFun)
+        self.fromMode = mode
+        self.targetMode = mode
+        self.startWidth = target.width
+        self.startHeight = target.height
+        self.startDrawnWidth = drawn.width
+        self.startDrawnHeight = drawn.height
+        self.startRadius = radius
+        self.startedAtMs = nowMs
+        self.durationMs = 0
+        self.lastTimestampMs = nowMs
+    }
+
+    public mutating func transition(
+        to nextMode: SpeakPillPresentationMode,
+        nowMs: UInt64,
+        reduceMotion: Bool
+    ) {
+        if reduceMotion {
+            snap(to: nextMode, nowMs: nowMs)
+            return
+        }
+        guard nextMode != targetMode else {
+            lastTimestampMs = nowMs
+            return
+        }
+        let current = snapshot(at: nowMs)
+        self.fromMode = current.mode
+        self.startWidth = current.width
+        self.startHeight = current.height
+        self.startDrawnWidth = current.drawnWidth
+        self.startDrawnHeight = current.drawnHeight
+        self.startRadius = current.cornerRadius
+        self.targetMode = nextMode
+        self.startedAtMs = nowMs
+        self.durationMs = Self.durationMs(from: current.mode, to: nextMode, reduceMotion: false)
+        self.lastTimestampMs = nowMs
+    }
+
+    public mutating func snapshot(at nowMs: UInt64) -> SpeakPillMorphSnapshot {
+        lastTimestampMs = nowMs
+        let snap = evaluate(at: nowMs)
+        if snap.isSettled && durationMs > 0 {
+            durationMs = 0
+            fromMode = targetMode
+        }
+        return snap
+    }
+
+    public func evaluate(at nowMs: UInt64) -> SpeakPillMorphSnapshot {
+        let endSize = SpeakSkinLayout.targetSize(for: targetMode)
+        let endDrawn = SpeakSkinLayout.drawnContainerSize(for: targetMode)
+        let endRadius = SpeakSkinLayout.cornerRadius(for: targetMode, isFun: isFun)
+
+        guard durationMs > 0 else {
+            return SpeakPillMorphSnapshot(
+                mode: targetMode,
+                fromMode: targetMode,
+                progress: 1.0,
+                width: endSize.width,
+                height: endSize.height,
+                drawnWidth: endDrawn.width,
+                drawnHeight: endDrawn.height,
+                cornerRadius: endRadius,
+                contentAlpha: 1.0,
+                anchor: anchor,
+                hoveredActionID: hoveredActionID
+            )
+        }
+
+        let elapsed = nowMs >= startedAtMs ? (nowMs - startedAtMs) : 0
+        if elapsed >= durationMs {
+            return SpeakPillMorphSnapshot(
+                mode: targetMode,
+                fromMode: targetMode,
+                progress: 1.0,
+                width: endSize.width,
+                height: endSize.height,
+                drawnWidth: endDrawn.width,
+                drawnHeight: endDrawn.height,
+                cornerRadius: endRadius,
+                contentAlpha: 1.0,
+                anchor: anchor,
+                hoveredActionID: hoveredActionID
+            )
+        }
+
+        let linear = Double(elapsed) / Double(durationMs)
+        let eased = Self.easeOutCubic(linear)
+        let lerp: (Double, Double) -> Double = { a, b in a + (b - a) * eased }
+        let contentAlpha: Double
+        if targetMode == .minimized {
+            contentAlpha = max(0.0, 1.0 - eased / 0.35)
+        } else {
+            contentAlpha = min(1.0, max(0.0, (eased - 0.30) / 0.70))
+        }
+
+        return SpeakPillMorphSnapshot(
+            mode: targetMode,
+            fromMode: fromMode,
+            progress: eased,
+            width: lerp(startWidth, endSize.width),
+            height: lerp(startHeight, endSize.height),
+            drawnWidth: lerp(startDrawnWidth, endDrawn.width),
+            drawnHeight: lerp(startDrawnHeight, endDrawn.height),
+            cornerRadius: lerp(startRadius, endRadius),
+            contentAlpha: contentAlpha,
+            anchor: anchor,
+            hoveredActionID: hoveredActionID
+        )
+    }
+}
+
+/// Legacy 2-state compact vs full presentation alias (maps to `SpeakPillPresentationMode`).
 public enum SpeakPillPresentation: String, Sendable, Equatable, Codable {
     case collapsed
     case full
+
+    public var mode: SpeakPillPresentationMode {
+        switch self {
+        case .collapsed: return .minimized
+        case .full: return .expanded
+        }
+    }
 }
 
 public struct SpeakCollapsedSpec: Sendable, Equatable {
@@ -676,7 +1200,12 @@ public struct SpeakCollapsedSpec: Sendable, Equatable {
     public let idleMotif: String
     public let hintText: String
 
-    public init(width: Double = 132.0, height: Double = 24.0, idleMotif: String, hintText: String = "⌘O") {
+    public init(
+        width: Double = SpeakSkinLayout.minimizedWidth,
+        height: Double = SpeakSkinLayout.minimizedHeight,
+        idleMotif: String,
+        hintText: String = "⌘O"
+    ) {
         self.width = width
         self.height = height
         self.idleMotif = idleMotif
@@ -899,6 +1428,12 @@ public protocol SpeakSkin: Sendable {
         phaseMs: UInt64,
         presentation: SpeakPillPresentation
     ) -> [SpeakDrawPrimitive]
+    func renderPrimitives(
+        state: SpeakState,
+        layout: SpeakSkinLayout,
+        phaseMs: UInt64,
+        morph: SpeakPillMorphSnapshot
+    ) -> [SpeakDrawPrimitive]
 }
 
 public extension SpeakSkin {
@@ -908,7 +1443,7 @@ public extension SpeakSkin {
     var visualSpec: SpeakBiomeVisualSpec { .boring(.slateDark) }
 
     func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout) -> [SpeakDrawPrimitive] {
-        renderPrimitives(state: state, layout: layout, phaseMs: 0, presentation: .full)
+        renderPrimitives(state: state, layout: layout, phaseMs: 0, mode: .expanded)
     }
 
     func renderPrimitives(
@@ -916,6 +1451,36 @@ public extension SpeakSkin {
         layout: SpeakSkinLayout,
         phaseMs: UInt64,
         presentation: SpeakPillPresentation
+    ) -> [SpeakDrawPrimitive] {
+        renderPrimitives(state: state, layout: layout, phaseMs: phaseMs, mode: presentation.mode)
+    }
+
+    func renderPrimitives(
+        state: SpeakState,
+        layout: SpeakSkinLayout,
+        phaseMs: UInt64,
+        mode: SpeakPillPresentationMode,
+        anchor: SpeakPanelPosition = .bottom,
+        hoveredActionID: String? = nil
+    ) -> [SpeakDrawPrimitive] {
+        renderPrimitives(
+            state: state,
+            layout: layout,
+            phaseMs: phaseMs,
+            morph: SpeakPillMorphSnapshot.settled(
+                mode: mode,
+                isFun: usesPixelAssets,
+                anchor: anchor,
+                hoveredActionID: hoveredActionID
+            )
+        )
+    }
+
+    func renderPrimitives(
+        state: SpeakState,
+        layout: SpeakSkinLayout,
+        phaseMs: UInt64,
+        morph: SpeakPillMorphSnapshot
     ) -> [SpeakDrawPrimitive] {
         renderPrimitives(state: state, layout: layout, phaseMs: phaseMs)
     }
@@ -948,7 +1513,7 @@ public struct NativeMinimalSkin: SpeakSkin {
     }
 
     public func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout, phaseMs: UInt64) -> [SpeakDrawPrimitive] {
-        renderPrimitives(state: state, layout: layout, phaseMs: phaseMs, presentation: .full)
+        renderPrimitives(state: state, layout: layout, phaseMs: phaseMs, mode: .expanded)
     }
 
     public func renderPrimitives(
@@ -957,13 +1522,184 @@ public struct NativeMinimalSkin: SpeakSkin {
         phaseMs: UInt64,
         presentation: SpeakPillPresentation
     ) -> [SpeakDrawPrimitive] {
+        renderPrimitives(state: state, layout: layout, phaseMs: phaseMs, mode: presentation.mode)
+    }
+
+    public func renderPrimitives(
+        state: SpeakState,
+        layout: SpeakSkinLayout,
+        phaseMs: UInt64,
+        morph: SpeakPillMorphSnapshot
+    ) -> [SpeakDrawPrimitive] {
         let tokens = SpeakThemeTokens.boring(palette)
         let effectivePhaseMs = reduceMotion ? 0 : phaseMs
         let tSec = Double(effectivePhaseMs) / 1_000.0
-        let spec = visualSpec
-        if presentation == .collapsed, case .idle = state {
-            return renderCollapsedIdle(layout: layout, tokens: tokens, spec: spec, tSec: tSec)
+
+        if morph.mode == .minimized {
+            return renderMinimizedOrCollapsing(layout: layout, morph: morph)
         }
+        if morph.mode == .hoverActions {
+            return renderHoverActions(layout: layout, tokens: tokens, morph: morph)
+        }
+        if !morph.isSettled {
+            return renderMorphingToExpanded(
+                state: state,
+                layout: layout,
+                tokens: tokens,
+                phaseMs: effectivePhaseMs,
+                tSec: tSec,
+                morph: morph
+            )
+        }
+        return renderExpandedFull(
+            state: state,
+            layout: layout,
+            tokens: tokens,
+            effectivePhaseMs: effectivePhaseMs,
+            tSec: tSec
+        )
+    }
+
+    private func renderMinimizedOrCollapsing(
+        layout: SpeakSkinLayout,
+        morph: SpeakPillMorphSnapshot
+    ) -> [SpeakDrawPrimitive] {
+        let r = layout.morphPillRect(for: morph)
+        let radius = min(morph.cornerRadius, r.height / 2.0)
+        // Sleek Wispr Flow obsidian dark bar (#0B0D12) + crisp 1px rgba(255,255,255,0.24) outline. Zero text clutter.
+        let obsidian = RGBA8Color(r: 0x0B, g: 0x0D, b: 0x12, a: 245)
+        let outline = RGBA8Color(r: 255, g: 255, b: 255, a: 61)
+        return [
+            .fillRoundedRect(x: r.x, y: r.y, width: r.width, height: r.height, radius: radius, color: obsidian),
+            .strokeRoundedRect(x: r.x + 0.5, y: r.y + 0.5, width: max(1.0, r.width - 1.0), height: max(1.0, r.height - 1.0), radius: max(0.5, radius - 0.5), lineWidth: 1.0, color: outline),
+        ]
+    }
+
+    private func renderHoverActions(
+        layout: SpeakSkinLayout,
+        tokens: SpeakThemeTokens,
+        morph: SpeakPillMorphSnapshot
+    ) -> [SpeakDrawPrimitive] {
+        let r = layout.morphPillRect(for: morph)
+        let radius = min(morph.cornerRadius, r.height / 2.0)
+        let surfaceAlpha: UInt8 = tokens.isLight ? 242 : 232
+        let topHairline = tokens.isLight
+            ? RGBA8Color(r: 255, g: 255, b: 255, a: 170)
+            : RGBA8Color(r: 255, g: 255, b: 255, a: 36)
+
+        var prims: [SpeakDrawPrimitive] = [
+            .fillRoundedRect(
+                x: r.x, y: r.y, width: r.width, height: r.height,
+                radius: radius, color: tokens.panel.withAlpha(surfaceAlpha)
+            ),
+            .strokeRoundedRect(
+                x: r.x + 0.5, y: r.y + 0.5,
+                width: max(1.0, r.width - 1.0), height: max(1.0, r.height - 1.0),
+                radius: max(0.5, radius - 0.5),
+                lineWidth: 1.0,
+                color: tokens.borderHi.withAlpha(tokens.isLight ? 210 : 185)
+            ),
+        ]
+        if r.width > radius * 2.0 + 4.0 {
+            prims.append(.strokeLine(
+                x1: r.x + radius,
+                y1: r.y + 1.0,
+                x2: r.x + r.width - radius,
+                y2: r.y + 1.0,
+                lineWidth: 1.0,
+                color: topHairline
+            ))
+        }
+
+        guard morph.contentAlpha > 0.05 else { return prims }
+        let buttons = layout.hoverActionButtons(inside: r)
+        let entries: [(LayoutRect, String, RGBA8Color)] = [
+            (buttons.dictate, "Dictate", tokens.accent),
+            (buttons.meeting, "Meeting", tokens.accent2),
+        ]
+        var contentPrims: [SpeakDrawPrimitive] = []
+        for (btn, title, dotColor) in entries {
+            let isHot = (morph.hoveredActionID == btn.id)
+            let btnRadius = min(12.0, btn.height / 2.0)
+            let fill = isHot ? tokens.accent.withAlpha(235) : tokens.panel2.withAlpha(220)
+            let border = isHot ? tokens.accent : tokens.border.withAlpha(200)
+            let labelColor = isHot ? RGBA8Color(r: 0x0B, g: 0x0D, b: 0x12) : tokens.text
+            let pipColor = isHot ? RGBA8Color(r: 0x0B, g: 0x0D, b: 0x12, a: 220) : dotColor
+
+            contentPrims.append(.fillRoundedRect(
+                x: btn.x, y: btn.y, width: btn.width, height: btn.height,
+                radius: btnRadius, color: fill
+            ))
+            contentPrims.append(.strokeRoundedRect(
+                x: btn.x + 0.5, y: btn.y + 0.5,
+                width: max(1.0, btn.width - 1.0), height: max(1.0, btn.height - 1.0),
+                radius: max(0.5, btnRadius - 0.5), lineWidth: 1.0, color: border
+            ))
+            if btn.width >= 56.0 {
+                contentPrims.append(.fillRoundedRect(
+                    x: btn.x + 10.0, y: btn.centerY - 2.5,
+                    width: 5.0, height: 5.0, radius: 2.5, color: pipColor
+                ))
+            }
+            contentPrims.append(.text(
+                x: btn.x + 8.0,
+                y: btn.y,
+                width: max(12.0, btn.width - 10.0),
+                height: btn.height,
+                content: title,
+                fontSize: 11.5,
+                monospace: false,
+                bold: true,
+                alignment: .center,
+                color: labelColor
+            ))
+        }
+        prims.append(contentsOf: contentPrims.map { $0.scaledAlpha(morph.contentAlpha) })
+        return prims
+    }
+
+    private func renderMorphingToExpanded(
+        state: SpeakState,
+        layout: SpeakSkinLayout,
+        tokens: SpeakThemeTokens,
+        phaseMs: UInt64,
+        tSec: Double,
+        morph: SpeakPillMorphSnapshot
+    ) -> [SpeakDrawPrimitive] {
+        let r = layout.morphPillRect(for: morph)
+        let radius = min(morph.cornerRadius, r.height / 2.0)
+        let surfaceAlpha: UInt8 = tokens.isLight ? 236 : 216
+        var prims: [SpeakDrawPrimitive] = [
+            .fillRoundedRect(
+                x: r.x, y: r.y, width: r.width, height: r.height,
+                radius: radius, color: tokens.panel.withAlpha(surfaceAlpha)
+            ),
+            .strokeRoundedRect(
+                x: r.x, y: r.y, width: r.width, height: r.height,
+                radius: radius, lineWidth: 1.0, color: tokens.borderHi.withAlpha(tokens.isLight ? 210 : 185)
+            ),
+        ]
+        if r.width >= layout.pillContainer.width - 14.0 && r.height >= layout.pillContainer.height - 8.0 && morph.contentAlpha > 0.20 {
+            let fullPrims = renderExpandedFull(
+                state: state,
+                layout: layout,
+                tokens: tokens,
+                effectivePhaseMs: phaseMs,
+                tSec: tSec
+            )
+            // Skip the first 3 shell primitives so the morphing capsule owns the outer frame.
+            prims.append(contentsOf: fullPrims.dropFirst(3).map { $0.scaledAlpha(morph.contentAlpha) })
+        }
+        return prims
+    }
+
+    private func renderExpandedFull(
+        state: SpeakState,
+        layout: SpeakSkinLayout,
+        tokens: SpeakThemeTokens,
+        effectivePhaseMs: UInt64,
+        tSec: Double
+    ) -> [SpeakDrawPrimitive] {
         let capsuleRadius = layout.pillContainer.height / 2.0
         let accent = accentColor(for: state, tokens: tokens)
         let bands = animatedBands(for: state, phaseMs: effectivePhaseMs, tSec: tSec)
@@ -1117,57 +1853,6 @@ public struct NativeMinimalSkin: SpeakSkin {
             color: tokens.text.withAlpha(220)
         ))
 
-        return prims
-    }
-
-    private func renderCollapsedIdle(
-        layout: SpeakSkinLayout,
-        tokens: SpeakThemeTokens,
-        spec: SpeakBiomeVisualSpec,
-        tSec: Double
-    ) -> [SpeakDrawPrimitive] {
-        let r = layout.collapsedRect(width: spec.collapsed.width, height: spec.collapsed.height)
-        let radius = r.height / 2.0
-        let breath = 0.5 + 0.5 * sin(tSec * 2.2)
-        let dotAlpha = UInt8(140 + Int(breath * 95))
-        var prims: [SpeakDrawPrimitive] = [
-            .fillRoundedRect(
-                x: r.x, y: r.y, width: r.width, height: r.height,
-                radius: radius, color: tokens.panel.withAlpha(tokens.isLight ? 236 : 216)
-            ),
-            .strokeRoundedRect(
-                x: r.x, y: r.y, width: r.width, height: r.height,
-                radius: radius, lineWidth: 1.0, color: tokens.borderHi.withAlpha(tokens.isLight ? 200 : 175)
-            ),
-            .fillRoundedRect(
-                x: r.x + 11.0, y: r.centerY - 3.5, width: 7.0, height: 7.0,
-                radius: 3.5, color: tokens.accent.withAlpha(dotAlpha)
-            ),
-        ]
-        for idx in 0..<4 {
-            let wave = 0.5 + 0.5 * sin(tSec * 2.2 + Double(idx) * 0.65)
-            let h = 4.0 + wave * 6.0
-            prims.append(.fillRoundedRect(
-                x: r.x + 30.0 + Double(idx) * 8.0,
-                y: r.centerY - h / 2.0,
-                width: 3.0,
-                height: h,
-                radius: 1.5,
-                color: tokens.idle.withAlpha(185)
-            ))
-        }
-        prims.append(.text(
-            x: r.x + r.width - 36.0,
-            y: r.y + (r.height - 14.0) / 2.0,
-            width: 28.0,
-            height: 14.0,
-            content: spec.collapsed.hintText,
-            fontSize: 10.5,
-            monospace: false,
-            bold: false,
-            alignment: .center,
-            color: tokens.muted
-        ))
         return prims
     }
 
@@ -1386,7 +2071,7 @@ public struct PixelBiomeSkin: SpeakSkin {
     }
 
     public func renderPrimitives(state: SpeakState, layout: SpeakSkinLayout, phaseMs: UInt64) -> [SpeakDrawPrimitive] {
-        renderPrimitives(state: state, layout: layout, phaseMs: phaseMs, presentation: .full)
+        renderPrimitives(state: state, layout: layout, phaseMs: phaseMs, mode: .expanded)
     }
 
     public func renderPrimitives(
@@ -1395,13 +2080,194 @@ public struct PixelBiomeSkin: SpeakSkin {
         phaseMs: UInt64,
         presentation: SpeakPillPresentation
     ) -> [SpeakDrawPrimitive] {
+        renderPrimitives(state: state, layout: layout, phaseMs: phaseMs, mode: presentation.mode)
+    }
+
+    public func renderPrimitives(
+        state: SpeakState,
+        layout: SpeakSkinLayout,
+        phaseMs: UInt64,
+        morph: SpeakPillMorphSnapshot
+    ) -> [SpeakDrawPrimitive] {
         let tokens = SpeakThemeTokens.fun(biome)
         let spec = visualSpec
         let effectivePhaseMs = reduceMotion ? 0 : phaseMs
         let tSec = Double(effectivePhaseMs) / 1_000.0
-        if presentation == .collapsed, case .idle = state {
-            return renderCollapsedIdle(layout: layout, tokens: tokens, spec: spec, phaseMs: effectivePhaseMs, tSec: tSec)
+
+        if morph.mode == .minimized {
+            return renderMinimizedOrCollapsing(layout: layout, tokens: tokens, morph: morph)
         }
+        if morph.mode == .hoverActions {
+            return renderHoverActions(layout: layout, tokens: tokens, morph: morph)
+        }
+        if !morph.isSettled {
+            return renderMorphingToExpanded(
+                state: state,
+                layout: layout,
+                tokens: tokens,
+                spec: spec,
+                effectivePhaseMs: effectivePhaseMs,
+                tSec: tSec,
+                morph: morph
+            )
+        }
+        return renderExpandedFull(
+            state: state,
+            layout: layout,
+            tokens: tokens,
+            spec: spec,
+            effectivePhaseMs: effectivePhaseMs,
+            tSec: tSec
+        )
+    }
+
+    private func renderMinimizedOrCollapsing(
+        layout: SpeakSkinLayout,
+        tokens: SpeakThemeTokens,
+        morph: SpeakPillMorphSnapshot
+    ) -> [SpeakDrawPrimitive] {
+        let r = layout.morphPillRect(for: morph)
+        let radius = min(morph.cornerRadius, r.height / 2.0)
+        // Sleek dark biome bar (`tokens.bg`) + crisp subtle 1px biome accent/border outline. Zero text clutter.
+        return [
+            .fillRoundedRect(x: r.x, y: r.y, width: r.width, height: r.height, radius: radius, color: tokens.bg.withAlpha(248)),
+            .strokeRoundedRect(
+                x: r.x + 0.5, y: r.y + 0.5,
+                width: max(1.0, r.width - 1.0), height: max(1.0, r.height - 1.0),
+                radius: max(0.5, radius - 0.5), lineWidth: 1.0, color: tokens.borderHi.withAlpha(140)
+            ),
+        ]
+    }
+
+    private func renderHoverActions(
+        layout: SpeakSkinLayout,
+        tokens: SpeakThemeTokens,
+        morph: SpeakPillMorphSnapshot
+    ) -> [SpeakDrawPrimitive] {
+        let r = layout.morphPillRect(for: morph)
+        let radius = min(morph.cornerRadius, r.height / 2.0)
+        let bw = min(tokens.borderPx, 2.0)
+
+        var prims: [SpeakDrawPrimitive] = [
+            .fillRoundedRect(
+                x: r.x + 2.0, y: r.y + 2.0, width: r.width, height: r.height,
+                radius: radius, color: RGBA8Color(r: 0, g: 0, b: 0, a: 135)
+            ),
+            .fillRoundedRect(
+                x: r.x, y: r.y, width: r.width, height: r.height,
+                radius: radius, color: tokens.panel.withAlpha(252)
+            ),
+            .strokeRoundedRect(
+                x: r.x + bw / 2.0, y: r.y + bw / 2.0,
+                width: max(1.0, r.width - bw), height: max(1.0, r.height - bw),
+                radius: max(0.5, radius - bw / 2.0), lineWidth: bw, color: tokens.border
+            ),
+        ]
+        if r.width > bw * 2.0 + 4.0 {
+            prims.append(.fillRect(
+                x: r.x + bw, y: r.y + bw,
+                width: r.width - bw * 2.0, height: 1.0,
+                color: tokens.borderHi.withAlpha(195)
+            ))
+        }
+
+        guard morph.contentAlpha > 0.05 else { return prims }
+        let buttons = layout.hoverActionButtons(inside: r)
+        let entries: [(LayoutRect, String, RGBA8Color)] = [
+            (buttons.dictate, "Dictate", tokens.accent),
+            (buttons.meeting, "Meeting", tokens.accent2),
+        ]
+        var contentPrims: [SpeakDrawPrimitive] = []
+        for (btn, title, pipColor) in entries {
+            let isHot = (morph.hoveredActionID == btn.id)
+            let btnRadius = min(2.0, btn.height / 2.0)
+            let fill = isHot ? tokens.accent.withAlpha(235) : tokens.panel2
+            let border = isHot ? tokens.accent : tokens.borderHi.withAlpha(175)
+            let labelColor = isHot ? tokens.bg : tokens.text
+            let dotCol = isHot ? tokens.bg : pipColor
+
+            contentPrims.append(.fillRoundedRect(
+                x: btn.x, y: btn.y, width: btn.width, height: btn.height,
+                radius: btnRadius, color: fill
+            ))
+            contentPrims.append(.strokeRoundedRect(
+                x: btn.x + 0.5, y: btn.y + 0.5,
+                width: max(1.0, btn.width - 1.0), height: max(1.0, btn.height - 1.0),
+                radius: max(0.5, btnRadius - 0.5), lineWidth: 1.0, color: border
+            ))
+            if btn.width >= 56.0 {
+                contentPrims.append(.fillRect(
+                    x: btn.x + 8.0, y: btn.centerY - 2.0,
+                    width: 4.0, height: 4.0, color: dotCol
+                ))
+            }
+            contentPrims.append(.text(
+                x: btn.x + 7.0,
+                y: btn.y,
+                width: max(12.0, btn.width - 9.0),
+                height: btn.height,
+                content: title,
+                fontSize: 10.5,
+                monospace: true,
+                bold: true,
+                alignment: .center,
+                color: labelColor
+            ))
+        }
+        prims.append(contentsOf: contentPrims.map { $0.scaledAlpha(morph.contentAlpha) })
+        return prims
+    }
+
+    private func renderMorphingToExpanded(
+        state: SpeakState,
+        layout: SpeakSkinLayout,
+        tokens: SpeakThemeTokens,
+        spec: SpeakBiomeVisualSpec,
+        effectivePhaseMs: UInt64,
+        tSec: Double,
+        morph: SpeakPillMorphSnapshot
+    ) -> [SpeakDrawPrimitive] {
+        let r = layout.morphPillRect(for: morph)
+        let radius = min(morph.cornerRadius, r.height / 2.0)
+        let bw = tokens.borderPx
+        var prims: [SpeakDrawPrimitive] = [
+            .fillRoundedRect(
+                x: r.x + 3.0, y: r.y + 3.0, width: r.width, height: r.height,
+                radius: radius, color: RGBA8Color(r: 0, g: 0, b: 0, a: 140)
+            ),
+            .fillRoundedRect(
+                x: r.x, y: r.y, width: r.width, height: r.height,
+                radius: radius, color: tokens.panel.withAlpha(252)
+            ),
+            .strokeRoundedRect(
+                x: r.x + bw / 2.0, y: r.y + bw / 2.0,
+                width: max(1.0, r.width - bw), height: max(1.0, r.height - bw),
+                radius: radius, lineWidth: bw, color: tokens.border
+            ),
+        ]
+        if r.width >= layout.pillContainer.width - 14.0 && r.height >= layout.pillContainer.height - 8.0 && morph.contentAlpha > 0.20 {
+            let fullPrims = renderExpandedFull(
+                state: state,
+                layout: layout,
+                tokens: tokens,
+                spec: spec,
+                effectivePhaseMs: effectivePhaseMs,
+                tSec: tSec
+            )
+            // Skip the first 8 shell/bevel primitives so the morphing card owns the outer frame.
+            prims.append(contentsOf: fullPrims.dropFirst(8).map { $0.scaledAlpha(morph.contentAlpha) })
+        }
+        return prims
+    }
+
+    private func renderExpandedFull(
+        state: SpeakState,
+        layout: SpeakSkinLayout,
+        tokens: SpeakThemeTokens,
+        spec: SpeakBiomeVisualSpec,
+        effectivePhaseMs: UInt64,
+        tSec: Double
+    ) -> [SpeakDrawPrimitive] {
         let accent = accentColor(for: state, tokens: tokens)
         let bands = animatedBands(for: state, phaseMs: effectivePhaseMs, tSec: tSec)
         let wakeProgress = state.isListening
@@ -1572,103 +2438,6 @@ public struct PixelBiomeSkin: SpeakSkin {
             color: tokens.text
         ))
 
-        return prims
-    }
-
-    private func renderCollapsedIdle(
-        layout: SpeakSkinLayout,
-        tokens: SpeakThemeTokens,
-        spec: SpeakBiomeVisualSpec,
-        phaseMs: UInt64,
-        tSec: Double
-    ) -> [SpeakDrawPrimitive] {
-        let r = layout.collapsedRect(width: spec.collapsed.width, height: spec.collapsed.height)
-        let bw = tokens.borderPx
-        let pulse = 0.5 + 0.5 * sin(tSec * 2.4)
-        let twinkle = !reduceMotion && ((phaseMs / 480) % 2 == 1)
-
-        var prims: [SpeakDrawPrimitive] = [
-            .fillRect(x: r.x + 3.0, y: r.y + 3.0, width: r.width, height: r.height, color: RGBA8Color(r: 0, g: 0, b: 0, a: 135)),
-            .fillRect(x: r.x, y: r.y, width: r.width, height: r.height, color: tokens.panel.withAlpha(248)),
-            .strokeRect(x: r.x + bw / 2.0, y: r.y + bw / 2.0, width: r.width - bw, height: r.height - bw, lineWidth: bw, color: tokens.border),
-            .fillRect(x: r.x + bw, y: r.y + bw, width: r.width - bw * 2.0, height: 1.0, color: tokens.borderHi.withAlpha(195)),
-            // Compact corner studs matching biome palette.
-            .fillRect(x: r.x + 2.0, y: r.y + 2.0, width: 2.0, height: 2.0, color: twinkle ? tokens.accent2 : tokens.accent),
-            .fillRect(x: r.x + r.width - 4.0, y: r.y + 2.0, width: 2.0, height: 2.0, color: twinkle ? tokens.accent : tokens.accent2),
-            // Tiny 8x8 pixel status emblem on the left.
-            .fillRect(x: r.x + 9.0, y: r.centerY - 4.0, width: 8.0, height: 8.0, color: tokens.accent),
-            .fillRect(x: r.x + 11.0, y: r.centerY - 2.0, width: 2.0, height: 2.0, color: tokens.bg),
-            .fillRect(x: r.x + 14.0, y: r.centerY - 2.0, width: 2.0, height: 2.0, color: tokens.bg),
-        ]
-
-        // Per-biome compact idle motif in the middle of the resting pill (`x: r.x + 26 ..< r.x + 86`).
-        let mx = r.x + 28.0
-        let my = r.centerY
-        let stepIdx = reduceMotion ? 1 : Int((phaseMs / 360) % 4)
-        switch biome {
-        case .ancientTemple:
-            for i in 0..<4 {
-                let lift = (i == stepIdx) ? -2.0 : 0.0
-                prims.append(.fillRect(x: mx + Double(i) * 12.0, y: my - 1.0 + lift, width: 3.0, height: 3.0, color: i == stepIdx ? tokens.accent : tokens.borderHi))
-            }
-        case .space:
-            for i in 0..<4 {
-                let bright = (i == stepIdx)
-                prims.append(.fillRect(x: mx + Double(i) * 13.0, y: my + (i % 2 == 0 ? -3.0 : 2.0), width: bright ? 3.0 : 2.0, height: bright ? 3.0 : 2.0, color: bright ? tokens.accent2 : tokens.muted))
-            }
-        case .christmas:
-            for i in 0..<4 {
-                let isAccent = ((i + (twinkle ? 1 : 0)) % 2 == 0)
-                prims.append(.fillRect(x: mx + Double(i) * 12.0, y: my - 1.5, width: 4.0, height: 3.0, color: isAccent ? tokens.accent : tokens.accent2))
-            }
-        case .cozyStudio:
-            let glowW = 14.0 + pulse * 18.0
-            prims.append(.fillRect(x: mx + 6.0, y: my - 1.0, width: glowW, height: 2.0, color: tokens.accent.withAlpha(220)))
-            prims.append(.fillRect(x: mx + 6.0, y: my + 2.0, width: glowW * 0.7, height: 1.0, color: tokens.accent2.withAlpha(170)))
-        case .deepOcean:
-            let pingX = mx + Double(stepIdx) * 12.0
-            prims.append(.strokeRect(x: pingX, y: my - 4.0, width: 8.0, height: 8.0, lineWidth: 1.0, color: tokens.accent2.withAlpha(200)))
-            prims.append(.fillRect(x: pingX + 3.0, y: my - 1.0, width: 2.0, height: 2.0, color: tokens.accent))
-        case .sakuraShrine:
-            for i in 0..<3 {
-                let driftX = mx + Double((i * 15 + stepIdx * 4) % 44)
-                let driftY = my + ((i + stepIdx) % 2 == 0 ? -3.0 : 2.0)
-                prims.append(.fillRect(x: driftX, y: driftY, width: 4.0, height: 2.0, color: i == 0 ? tokens.accent : tokens.accent2))
-            }
-        case .cyberArcade:
-            let scanX = mx + Double(stepIdx) * 11.0
-            prims.append(.fillRect(x: mx, y: my - 1.0, width: 44.0, height: 2.0, color: tokens.panel2))
-            prims.append(.fillRect(x: scanX, y: my - 2.0, width: 10.0, height: 4.0, color: tokens.accent2))
-        case .enchantedForest:
-            for i in 0..<4 {
-                let flyY = my + (i == stepIdx ? -4.0 : 1.0)
-                prims.append(.fillRect(x: mx + Double(i) * 12.0, y: flyY, width: 2.0, height: 2.0, color: i == stepIdx ? tokens.accent2 : tokens.accent.withAlpha(160)))
-            }
-        case .fourthOfJuly:
-            let cx = mx + 22.0
-            let spread = 3.0 + Double(stepIdx) * 2.0
-            prims.append(.fillRect(x: cx - spread, y: my - 1.0, width: 2.0, height: 2.0, color: tokens.accent))
-            prims.append(.fillRect(x: cx + spread, y: my - 1.0, width: 2.0, height: 2.0, color: tokens.accent2))
-            prims.append(.fillRect(x: cx - 1.0, y: my - spread * 0.6, width: 2.0, height: 2.0, color: tokens.text))
-        case .halloween:
-            let flickAlpha = UInt8(150 + Int(pulse * 95))
-            prims.append(.fillRect(x: mx + 12.0, y: my - 3.0, width: 18.0, height: 6.0, color: tokens.accent.withAlpha(flickAlpha)))
-            prims.append(.fillRect(x: mx + 15.0, y: my - 1.0, width: 3.0, height: 2.0, color: tokens.bg))
-            prims.append(.fillRect(x: mx + 24.0, y: my - 1.0, width: 3.0, height: 2.0, color: tokens.bg))
-        }
-
-        prims.append(.text(
-            x: r.x + r.width - 34.0,
-            y: r.y + (r.height - 12.0) / 2.0,
-            width: 28.0,
-            height: 12.0,
-            content: spec.collapsed.hintText,
-            fontSize: 8.5,
-            monospace: true,
-            bold: true,
-            alignment: .center,
-            color: tokens.muted
-        ))
         return prims
     }
 

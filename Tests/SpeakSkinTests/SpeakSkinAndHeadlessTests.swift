@@ -1535,8 +1535,10 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
         let layout = SpeakSkinLayout()
         let host = SpeakPanelHost(skin: NativeMinimalSkin(palette: .slateDark, reduceMotion: false), layout: layout)
-        XCTAssertEqual(host.vibrancyFrame.origin.x, layout.pillContainer.x, accuracy: 0.01)
-        XCTAssertEqual(host.vibrancyFrame.origin.y, layout.pillContainer.y, accuracy: 0.01)
+        XCTAssertEqual(host.panelFrame.size.width, SpeakPanelHost.envelopeWidth, accuracy: 0.01)
+        XCTAssertEqual(host.panelFrame.size.height, SpeakPanelHost.envelopeHeight, accuracy: 0.01)
+        XCTAssertEqual(host.vibrancyFrame.origin.x, SpeakPanelHost.canvasInsetX + layout.pillContainer.x, accuracy: 0.01)
+        XCTAssertEqual(host.vibrancyFrame.origin.y, SpeakPanelHost.canvasInsetY + layout.pillContainer.y, accuracy: 0.01)
         XCTAssertEqual(host.vibrancyFrame.size.width, layout.pillContainer.width, accuracy: 0.01)
         XCTAssertEqual(host.vibrancyFrame.size.height, layout.pillContainer.height, accuracy: 0.01)
         XCTAssertEqual(host.vibrancyCornerRadius, 26.0, accuracy: 0.01)
@@ -1547,6 +1549,9 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(host.activeAnimationIntervalMs, 166)
 
         host.apply(state: .listening(rmsBands: [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1], elapsedMs: 250, activeTarget: nil))
+        // Immediately during active morph transition timer runs at 60fps (16ms), then settles to 33ms active cadence.
+        XCTAssertEqual(host.activeAnimationIntervalMs, SpeakPanelHost.morphFrameIntervalMs)
+        host.advanceMorph(toUptimeMs: host.lastMorphTimestampMs + SpeakPillMorphAnimator.expandMorphDurationMs)
         XCTAssertEqual(host.activeAnimationIntervalMs, 33)
 
         // Switching to reduceMotion stops the timer cleanly.
@@ -1758,9 +1763,9 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         for biome in SpeakBiomeID.allCases {
             let spec = SpeakBiomeVisualSpec.fun(biome)
             XCTAssertEqual(spec.slug, biome.rawValue)
-            XCTAssertGreaterThanOrEqual(spec.collapsed.width, 100.0)
+            XCTAssertEqual(spec.collapsed.width, SpeakSkinLayout.minimizedWidth, accuracy: 0.001)
+            XCTAssertEqual(spec.collapsed.height, SpeakSkinLayout.minimizedHeight, accuracy: 0.001)
             XCTAssertLessThan(spec.collapsed.width, layout.pillContainer.width)
-            XCTAssertGreaterThanOrEqual(spec.collapsed.height, 18.0)
             XCTAssertLessThan(spec.collapsed.height, layout.pillContainer.height)
             XCTAssertFalse(spec.collapsed.idleMotif.isEmpty)
             XCTAssertFalse(spec.full.cornerStyle.isEmpty)
@@ -1773,9 +1778,12 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
             let skin = PixelBiomeSkin(biome: biome, reduceMotion: false)
             XCTAssertEqual(skin.visualSpec, spec)
-            let collapsed = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 120, presentation: .collapsed)
-            let full = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 120, presentation: .full)
-            XCTAssertNotEqual(collapsed, full, "Biome \(biome.rawValue) collapsed idle must differ from full idle")
+            let minimized = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 120, mode: .minimized)
+            let hoverActions = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 120, mode: .hoverActions)
+            let expanded = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 120, mode: .expanded)
+            XCTAssertNotEqual(minimized, hoverActions, "Biome \(biome.rawValue) minimized idle must differ from hoverActions")
+            XCTAssertNotEqual(hoverActions, expanded, "Biome \(biome.rawValue) hoverActions must differ from expanded")
+            XCTAssertNotEqual(minimized, expanded, "Biome \(biome.rawValue) minimized idle must differ from expanded")
 
             let wake = skin.renderPrimitives(state: .listening(rmsBands: [], elapsedMs: 60, activeTarget: nil), layout: layout, phaseMs: 100, presentation: .full)
             let steady = skin.renderPrimitives(state: .listening(rmsBands: [], elapsedMs: 60, activeTarget: nil), layout: layout, phaseMs: 600, presentation: .full)
@@ -1787,9 +1795,9 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
             let frozen = PixelBiomeSkin(biome: biome, reduceMotion: true)
             XCTAssertEqual(
-                frozen.renderPrimitives(state: .idle, layout: layout, phaseMs: 0, presentation: .collapsed),
-                frozen.renderPrimitives(state: .idle, layout: layout, phaseMs: 900, presentation: .collapsed),
-                "Biome \(biome.rawValue) collapsed idle must freeze under reduceMotion"
+                frozen.renderPrimitives(state: .idle, layout: layout, phaseMs: 0, mode: .minimized),
+                frozen.renderPrimitives(state: .idle, layout: layout, phaseMs: 900, mode: .minimized),
+                "Biome \(biome.rawValue) minimized idle must freeze under reduceMotion"
             )
         }
 
@@ -1804,13 +1812,18 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             XCTAssertEqual(spec.slug, palette.rawValue)
             let skin = NativeMinimalSkin(palette: palette, reduceMotion: false)
             XCTAssertEqual(skin.visualSpec, spec)
-            let collapsed = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 0, presentation: .collapsed)
-            let full = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 0, presentation: .full)
-            XCTAssertNotEqual(collapsed, full)
+            let minimized = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 0, mode: .minimized)
+            let hoverActions = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 0, mode: .hoverActions)
+            let expanded = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 0, mode: .expanded)
+            XCTAssertNotEqual(minimized, hoverActions)
+            XCTAssertNotEqual(hoverActions, expanded)
+            XCTAssertNotEqual(minimized, expanded)
         }
 
         let opts = try SpeakCLIOptions.parse(["owo-speak", "--self-capture", "--collapsed", "--biome", "sakura-shrine"])
         XCTAssertTrue(opts.collapsed)
+        let hoverOpts = try SpeakCLIOptions.parse(["owo-speak", "--self-capture", "--pill-mode", "hover_actions"])
+        XCTAssertEqual(hoverOpts.pillMode, "hover_actions")
     }
 
     @MainActor
@@ -1825,9 +1838,13 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             0.35,
             accuracy: 0.001
         )
-        XCTAssertEqual(SpeakPanelHost.targetPresentation(state: .idle, isHovered: false), .collapsed)
-        XCTAssertEqual(SpeakPanelHost.targetPresentation(state: .idle, isHovered: true), .full)
-        XCTAssertEqual(SpeakPanelHost.targetPresentation(state: .listening(rmsBands: [], elapsedMs: 0, activeTarget: nil), isHovered: false), .full)
+        XCTAssertEqual(SpeakPanelHost.targetPresentationMode(state: .idle, isMeetingActive: false, isHovered: false), .minimized)
+        XCTAssertEqual(SpeakPanelHost.targetPresentationMode(state: .idle, isMeetingActive: false, isHovered: true), .hoverActions)
+        XCTAssertEqual(SpeakPanelHost.targetPresentationMode(state: .idle, isMeetingActive: true, isHovered: false), .expanded)
+        XCTAssertEqual(
+            SpeakPanelHost.targetPresentationMode(state: .listening(rmsBands: [], elapsedMs: 0, activeTarget: nil), isMeetingActive: false, isHovered: false),
+            .expanded
+        )
 
         XCTAssertEqual(SpeakPanelHost.targetLiftOffsetY(for: .listening(rmsBands: [], elapsedMs: 0, activeTarget: nil), reduceMotion: false), 4.0, accuracy: 0.001)
         XCTAssertEqual(SpeakPanelHost.targetLiftOffsetY(for: .listening(rmsBands: [], elapsedMs: 0, activeTarget: nil), reduceMotion: true), 0.0, accuracy: 0.001)
@@ -1845,16 +1862,18 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let host = SpeakPanelHost(skin: NativeMinimalSkin(reduceMotion: false))
         let restingY = host.panelFrame.origin.y
         host.show()
+        XCTAssertEqual(host.appliedPresentationMode, .minimized)
         XCTAssertEqual(host.appliedPresentation, .collapsed)
         XCTAssertEqual(host.appliedLiftOffset, 0.0, accuracy: 0.001)
 
         host.setHovered(true)
-        XCTAssertEqual(host.appliedPresentation, .full)
+        XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
 
         host.setHovered(false)
-        XCTAssertEqual(host.appliedPresentation, .collapsed)
+        XCTAssertEqual(host.appliedPresentationMode, .minimized)
 
         host.apply(state: .listening(rmsBands: [0.4], elapsedMs: 80, activeTarget: nil))
+        XCTAssertEqual(host.appliedPresentationMode, .expanded)
         XCTAssertEqual(host.appliedPresentation, .full)
         XCTAssertEqual(host.appliedLiftOffset, 4.0, accuracy: 0.001)
 
@@ -1864,13 +1883,261 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(host.panelFrame.origin.y, restingY, accuracy: 0.01)
 
         host.apply(state: .done(charCount: 18, inserted: true))
-        XCTAssertEqual(host.appliedPresentation, .full)
+        XCTAssertEqual(host.appliedPresentationMode, .expanded)
         XCTAssertEqual(host.currentPanelAlpha, 1.0, accuracy: 0.001)
 
         host.apply(state: .idle)
-        XCTAssertEqual(host.appliedPresentation, .collapsed)
+        XCTAssertEqual(host.appliedPresentationMode, .minimized)
         XCTAssertEqual(host.currentPanelAlpha, 0.72, accuracy: 0.001)
         host.hide()
+    }
+
+    func testThreeStatePillStrictLayoutInvariantAcrossBoringAndFunSkins() {
+        let layout = SpeakSkinLayout()
+
+        // Verify exact canonical target sizes for all 3 states.
+        XCTAssertEqual(SpeakSkinLayout.targetSize(for: .minimized).width, 76.0, accuracy: 0.001)
+        XCTAssertEqual(SpeakSkinLayout.targetSize(for: .minimized).height, 10.0, accuracy: 0.001)
+        XCTAssertEqual(SpeakSkinLayout.targetSize(for: .hoverActions).width, 204.0, accuracy: 0.001)
+        XCTAssertEqual(SpeakSkinLayout.targetSize(for: .hoverActions).height, 32.0, accuracy: 0.001)
+        XCTAssertEqual(SpeakSkinLayout.targetSize(for: .expanded).width, 320.0, accuracy: 0.001)
+        XCTAssertEqual(SpeakSkinLayout.targetSize(for: .expanded).height, 64.0, accuracy: 0.001)
+
+        // Verify exact corner radii for Boring vs Fun.
+        XCTAssertEqual(SpeakSkinLayout.cornerRadius(for: .minimized, isFun: false), 5.0, accuracy: 0.001)
+        XCTAssertEqual(SpeakSkinLayout.cornerRadius(for: .minimized, isFun: true), 2.0, accuracy: 0.001)
+
+        for anchor in [SpeakPanelPosition.bottom, SpeakPanelPosition.top] {
+            let minRect = layout.pillRect(for: .minimized, anchor: anchor)
+            let hoverRect = layout.pillRect(for: .hoverActions, anchor: anchor)
+            let expRect = layout.pillRect(for: .expanded, anchor: anchor)
+            XCTAssertEqual(minRect.width, 76.0, accuracy: 0.001)
+            XCTAssertEqual(minRect.height, 10.0, accuracy: 0.001)
+            XCTAssertEqual(hoverRect.width, 204.0, accuracy: 0.001)
+            XCTAssertEqual(hoverRect.height, 32.0, accuracy: 0.001)
+            XCTAssertEqual(expRect, layout.pillContainer)
+
+            // Horizontal centering & exact edge pinning across all 3 states.
+            XCTAssertEqual(minRect.centerX, layout.width / 2.0, accuracy: 0.5)
+            XCTAssertEqual(hoverRect.centerX, layout.width / 2.0, accuracy: 0.5)
+            if anchor == .bottom {
+                let bottomEdge = layout.pillContainer.y + layout.pillContainer.height
+                XCTAssertEqual(minRect.y + minRect.height, bottomEdge, accuracy: 0.001)
+                XCTAssertEqual(hoverRect.y + hoverRect.height, bottomEdge, accuracy: 0.001)
+            } else {
+                let topEdge = layout.pillContainer.y
+                XCTAssertEqual(minRect.y, topEdge, accuracy: 0.001)
+                XCTAssertEqual(hoverRect.y, topEdge, accuracy: 0.001)
+            }
+
+            // Generous minimized hover trigger strip (`100 × 24`) encloses the `76 × 10` bar.
+            let minTrigger = layout.hoverTriggerRect(for: .minimized, anchor: anchor)
+            XCTAssertEqual(minTrigger.width, 100.0, accuracy: 0.001)
+            XCTAssertEqual(minTrigger.height, 24.0, accuracy: 0.001)
+            XCTAssertTrue(minTrigger.contains(x: minRect.centerX, y: minRect.centerY))
+
+            // Identical Dictate & Meeting button hit targets.
+            let buttons = layout.hoverActionButtons(anchor: anchor)
+            XCTAssertEqual(buttons.dictate.id, SpeakSkinLayout.hoverDictateButtonID)
+            XCTAssertEqual(buttons.meeting.id, SpeakSkinLayout.hoverMeetingButtonID)
+            XCTAssertEqual(layout.hitTest(x: buttons.dictate.centerX, y: buttons.dictate.centerY, mode: .hoverActions, anchor: anchor)?.id, "hover_dictate_btn")
+            XCTAssertEqual(layout.hitTest(x: buttons.meeting.centerX, y: buttons.meeting.centerY, mode: .hoverActions, anchor: anchor)?.id, "hover_meeting_btn")
+            XCTAssertNil(layout.hitTest(x: 2.0, y: 2.0, mode: .hoverActions, anchor: anchor))
+            XCTAssertNil(layout.hitTest(x: 2.0, y: 2.0, mode: .minimized, anchor: anchor))
+        }
+
+        // Strict Layout Invariant + zero text clutter in .minimized + exact 2 buttons in .hoverActions across ALL skins.
+        let allSkins: [any SpeakSkin] = SpeakBoringPaletteID.allCases.map { NativeMinimalSkin(palette: $0) }
+            + SpeakBiomeID.allCases.map { PixelBiomeSkin(biome: $0) }
+        for skin in allSkins {
+            let minPrims = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 0, mode: .minimized)
+            let hasMinText = minPrims.contains {
+                if case .text = $0 { return true }
+                return false
+            }
+            XCTAssertFalse(hasMinText, "Minimized state must have zero text clutter for \(skin.id.rawValue)")
+
+            let hoverPrims = skin.renderPrimitives(state: .idle, layout: layout, phaseMs: 0, mode: .hoverActions)
+            let hoverTexts: [String] = hoverPrims.compactMap {
+                if case .text(_, _, _, _, let content, _, _, _, _, _) = $0 { return content }
+                return nil
+            }
+            XCTAssertEqual(hoverTexts, ["Dictate", "Meeting"], "Hover actions must show ONLY Dictate & Meeting buttons for \(skin.id.rawValue)")
+        }
+    }
+
+    func testThreeStatePillMorphInterpolationAndReduceMotionInstantSnap() {
+        var animator = SpeakPillMorphAnimator(initialMode: .minimized, isFun: false, anchor: .bottom, nowMs: 1_000)
+        let start = animator.snapshot(at: 1_000)
+        XCTAssertEqual(start.mode, .minimized)
+        XCTAssertEqual(start.width, 76.0, accuracy: 0.001)
+        XCTAssertEqual(start.height, 10.0, accuracy: 0.001)
+        XCTAssertEqual(start.cornerRadius, 5.0, accuracy: 0.001)
+        XCTAssertTrue(start.isSettled)
+
+        // Morph .minimized -> .hoverActions over 180ms cubic ease-out.
+        animator.transition(to: .hoverActions, nowMs: 1_000, reduceMotion: false)
+        XCTAssertTrue(animator.isAnimating(at: 1_060))
+        let midHover = animator.snapshot(at: 1_090)
+        XCTAssertFalse(midHover.isSettled)
+        XCTAssertGreaterThan(midHover.progress, 0.0)
+        XCTAssertLessThan(midHover.progress, 1.0)
+        // Ease-out cubic at u = 0.5 is 1 - 0.125 = 0.875.
+        XCTAssertEqual(midHover.progress, 0.875, accuracy: 0.001)
+        XCTAssertGreaterThan(midHover.width, 76.0)
+        XCTAssertLessThan(midHover.width, 204.0)
+        XCTAssertGreaterThan(midHover.height, 10.0)
+        XCTAssertLessThan(midHover.height, 32.0)
+
+        let endHover = animator.snapshot(at: 1_180)
+        XCTAssertTrue(endHover.isSettled)
+        XCTAssertFalse(animator.isAnimating(at: 1_180))
+        XCTAssertEqual(endHover.width, 204.0, accuracy: 0.001)
+        XCTAssertEqual(endHover.height, 32.0, accuracy: 0.001)
+        XCTAssertEqual(endHover.contentAlpha, 1.0, accuracy: 0.001)
+
+        // Morph .hoverActions -> .expanded over 200ms cubic ease-out.
+        animator.transition(to: .expanded, nowMs: 2_000, reduceMotion: false)
+        let midExpand = animator.snapshot(at: 2_050)
+        XCTAssertFalse(midExpand.isSettled)
+        XCTAssertGreaterThan(midExpand.width, 204.0)
+        XCTAssertLessThan(midExpand.width, 320.0)
+        XCTAssertGreaterThan(midExpand.height, 32.0)
+        XCTAssertLessThan(midExpand.height, 64.0)
+
+        let endExpand = animator.snapshot(at: 2_200)
+        XCTAssertTrue(endExpand.isSettled)
+        XCTAssertEqual(endExpand.width, 320.0, accuracy: 0.001)
+        XCTAssertEqual(endExpand.height, 64.0, accuracy: 0.001)
+
+        // Under reduce_motion == true: instant 0ms snap with zero intermediate frames!
+        animator.transition(to: .minimized, nowMs: 3_000, reduceMotion: true)
+        XCTAssertFalse(animator.isAnimating(at: 3_000))
+        let snapped = animator.snapshot(at: 3_000)
+        XCTAssertTrue(snapped.isSettled)
+        XCTAssertEqual(snapped.width, 76.0, accuracy: 0.001)
+        XCTAssertEqual(snapped.height, 10.0, accuracy: 0.001)
+        XCTAssertEqual(snapped.contentAlpha, 1.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testThreeStatePillHoverHysteresisClickCallbacksAndActiveMeetingTransitions() {
+        var pendingTimers: [(delay: TimeInterval, cancelled: Bool, action: @MainActor () -> Void)] = []
+        let timerFactory: DoneAutoResetScheduler.TimerFactory = { delay, action in
+            let index = pendingTimers.count
+            pendingTimers.append((delay: delay, cancelled: false, action: action))
+            return {
+                pendingTimers[index].cancelled = true
+            }
+        }
+
+        var dictateClicks = 0
+        var meetingClicks = 0
+        var cancelClicks = 0
+        var statusClicks = 0
+        let layout = SpeakSkinLayout()
+        let host = SpeakPanelHost(
+            skin: NativeMinimalSkin(palette: .slateDark, reduceMotion: false),
+            layout: layout,
+            position: .bottom,
+            onCancelTap: { cancelClicks += 1 },
+            onStatusTap: { statusClicks += 1 },
+            onStartDictation: { dictateClicks += 1 },
+            onStartMeeting: { meetingClicks += 1 },
+            hoverExitTimerFactory: timerFactory
+        )
+        host.show()
+        let fixedPanelSize = host.panelFrame.size
+        XCTAssertEqual(fixedPanelSize.width, SpeakPanelHost.envelopeWidth, accuracy: 0.01)
+        XCTAssertEqual(fixedPanelSize.height, SpeakPanelHost.envelopeHeight, accuracy: 0.01)
+        XCTAssertEqual(host.appliedPresentationMode, .minimized)
+
+        // 1. Hover entry immediately morphs into .hoverActions.
+        host.handlePointerHoverChanged(true)
+        XCTAssertTrue(host.isHovered)
+        XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
+        XCTAssertEqual(host.panelFrame.size, fixedPanelSize)
+
+        // 2. Hover exit schedules 180ms grace timer — stays in .hoverActions (no flicker!).
+        host.handlePointerHoverChanged(false)
+        XCTAssertTrue(host.hasPendingHoverExit)
+        XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
+        XCTAssertEqual(pendingTimers.count, 1)
+        XCTAssertEqual(pendingTimers[0].delay, SpeakPanelHost.hoverExitGraceDuration, accuracy: 0.001)
+
+        // 3. Re-entering before 180ms cancels the grace timer and prevents flicker.
+        host.handlePointerHoverChanged(true)
+        XCTAssertFalse(host.hasPendingHoverExit)
+        XCTAssertTrue(pendingTimers[0].cancelled)
+        XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
+
+        // 4. Clicking Dictate & Meeting buttons in .hoverActions invokes dedicated callbacks; outside clicks pass through.
+        let buttons = layout.hoverActionButtons(anchor: .bottom)
+        XCTAssertEqual(host.handleClick(atCanvasPoint: CGPoint(x: buttons.dictate.centerX, y: buttons.dictate.centerY)), "hover_dictate_btn")
+        XCTAssertEqual(dictateClicks, 1)
+        XCTAssertEqual(meetingClicks, 0)
+
+        XCTAssertEqual(host.handleClick(atCanvasPoint: CGPoint(x: buttons.meeting.centerX, y: buttons.meeting.centerY)), "hover_meeting_btn")
+        XCTAssertEqual(meetingClicks, 1)
+        XCTAssertEqual(dictateClicks, 1)
+
+        XCTAssertNil(host.handleClick(atCanvasPoint: CGPoint(x: 4.0, y: 4.0)))
+        XCTAssertEqual(cancelClicks, 0)
+        XCTAssertEqual(statusClicks, 0)
+
+        // 5. Exiting and letting the 180ms grace timer fire transitions smoothly back to .minimized.
+        host.handlePointerHoverChanged(false)
+        XCTAssertEqual(pendingTimers.count, 2)
+        XCTAssertFalse(pendingTimers[1].cancelled)
+        pendingTimers[1].action()
+        XCTAssertFalse(host.isHovered)
+        XCTAssertEqual(host.appliedPresentationMode, .minimized)
+
+        // 6. Active meeting (even while idle) and listening expand to .expanded, then return cleanly to .minimized / .hoverActions.
+        host.apply(state: .idle, isMeetingActive: true)
+        XCTAssertEqual(host.appliedPresentationMode, .expanded)
+        XCTAssertEqual(host.panelFrame.size, fixedPanelSize)
+
+        host.apply(state: .listening(rmsBands: [0.5, 0.7], elapsedMs: 300, activeTarget: nil), isMeetingActive: false)
+        XCTAssertEqual(host.appliedPresentationMode, .expanded)
+
+        // Returning to idle while hovered lands in .hoverActions; unhovered lands in .minimized.
+        host.handlePointerHoverChanged(true)
+        host.apply(state: .idle, isMeetingActive: false)
+        XCTAssertEqual(host.appliedPresentationMode, .hoverActions)
+
+        host.setHovered(false)
+        XCTAssertEqual(host.appliedPresentationMode, .minimized)
+        XCTAssertEqual(host.panelFrame.size, fixedPanelSize)
+        host.hide()
+    }
+
+    func testOffscreenRenderAllThreePillStatesAcrossBoringAndFunSkins() throws {
+        let skins: [any SpeakSkin] = [
+            NativeMinimalSkin(palette: .slateDark),
+            PixelBiomeSkin(biome: .sakuraShrine),
+        ]
+        for skin in skins {
+            let (minPng, minLayout, _) = try SpeakOffscreenRenderer.renderPNGBytes(skin: skin, state: .idle, mode: .minimized)
+            let (hoverPng, hoverLayout, _) = try SpeakOffscreenRenderer.renderPNGBytes(skin: skin, state: .idle, mode: .hoverActions)
+            let (expPng, expLayout, _) = try SpeakOffscreenRenderer.renderPNGBytes(
+                skin: skin,
+                state: .listening(rmsBands: [0.3, 0.6, 0.9, 0.7, 0.5, 0.4, 0.3, 0.2], elapsedMs: 1_200, activeTarget: nil),
+                mode: .expanded
+            )
+            XCTAssertEqual(minLayout.allRects.count, 12)
+            XCTAssertEqual(minLayout.allRects, hoverLayout.allRects)
+            XCTAssertEqual(hoverLayout.allRects, expLayout.allRects)
+
+            // Valid PNG magic header & distinct renders for all 3 states.
+            let pngMagic = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+            XCTAssertEqual(minPng.prefix(8), pngMagic)
+            XCTAssertEqual(hoverPng.prefix(8), pngMagic)
+            XCTAssertEqual(expPng.prefix(8), pngMagic)
+            XCTAssertNotEqual(minPng, hoverPng)
+            XCTAssertNotEqual(hoverPng, expPng)
+            XCTAssertNotEqual(minPng, expPng)
+        }
     }
 
     func testPanelOpenCloseAndSnippetMeetingRPCsThroughServiceDispatcher() throws {
