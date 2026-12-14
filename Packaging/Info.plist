@@ -24,9 +24,13 @@
 	<string>15.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>OwO Speak captures local camera frames only while a video call app actively subscribes to OwO Speak Camera, with zero network traffic.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>OwO Speak captures microphone audio locally on your Mac for 100% on-device voice dictation.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>OwO Speak transcribes speech locally on your Mac using on-device Apple Silicon speech recognition with zero network traffic.</string>
+	<key>NSSystemExtensionUsageDescription</key>
+	<string>OwO Speak installs a sandboxed, zero-network virtual camera extension so video call apps can display optional local recording overlays.</string>
 </dict>
 </plist>

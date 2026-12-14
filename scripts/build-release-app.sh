@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PROJECT_PATH="$ROOT_DIR/Xcode/OwOSpeak.xcodeproj"
+SCHEME="OwO Speak"
+CONFIGURATION="Release"
+
+UNSIGNED=0
+OUT_DIR="$ROOT_DIR/.build/xcode-release"
+DERIVED_DATA=""
+BUNDLE_VERSION="${OWO_RELEASE_VERSION:-}"
+TEAM_ID="${OWO_DEVELOPMENT_TEAM:-${APPLE_TEAM_ID:-}}"
+SIGN_IDENTITY="${OWO_CODESIGN_IDENTITY:-}"
+NOTARIZE_PROFILE="${OWO_NOTARIZE_PROFILE:-}"
+LINT_ENTITLEMENTS_PATH=""
+RUN_LINT=0
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/build-release-app.sh [OPTIONS]
+
+Builds OwO Speak.app (with embedded owo-core-xpc.xpc and OwO Speak Camera Extension .systemextension)
+via Xcode/OwOSpeak.xcodeproj.
+
+Options:
+  --unsigned                      Build without code signing (CI / local compile verification)
+  --out <dir>                     Output directory for OwO Speak.app (default: .build/xcode-release)
+  --version <ver>                 Set CFBundleShortVersionString and CFBundleVersion across bundles
+  --team-id <id>                  Override DEVELOPMENT_TEAM (or set OWO_DEVELOPMENT_TEAM / APPLE_TEAM_ID)
+  --sign-identity <identity>      Developer ID Application identity for inside-out Hardened Runtime signing
+  --notarize-profile <profile>    keychain profile for xcrun notarytool submit --wait + stapler staple
+  --lint-entitlements [script]    Run lint-entitlements.sh --artifacts against the built app output dir
+  --configuration <Debug|Release> Xcode build configuration (default: Release)
+  -h, --help                      Show this help message
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --unsigned)
+      UNSIGNED=1
+      shift
+      ;;
+    --out)
+      [ "$#" -ge 2 ] || { echo "ERROR: --out requires a directory" >&2; exit 2; }
+      OUT_DIR="$2"
+      shift 2
+      ;;
+    --version)
+      [ "$#" -ge 2 ] || { echo "ERROR: --version requires a version string" >&2; exit 2; }
+      BUNDLE_VERSION="$2"
+      shift 2
+      ;;
+    --team-id)
+      [ "$#" -ge 2 ] || { echo "ERROR: --team-id requires a Team ID" >&2; exit 2; }
+      TEAM_ID="$2"
+      shift 2
+      ;;
+    --sign-identity)
+      [ "$#" -ge 2 ] || { echo "ERROR: --sign-identity requires a signing identity" >&2; exit 2; }
+      SIGN_IDENTITY="$2"
+      shift 2
+      ;;
+    --notarize-profile)
+      [ "$#" -ge 2 ] || { echo "ERROR: --notarize-profile requires a notarytool keychain profile" >&2; exit 2; }
+      NOTARIZE_PROFILE="$2"
+      shift 2
+      ;;
+    --lint-entitlements)
+      RUN_LINT=1
+      if [ "$#" -ge 2 ] && [[ "$2" != --* ]]; then
+        LINT_ENTITLEMENTS_PATH="$2"
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --configuration)
+      [ "$#" -ge 2 ] || { echo "ERROR: --configuration requires Debug or Release" >&2; exit 2; }
+      CONFIGURATION="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown option '$1'" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+[ -d "$PROJECT_PATH" ] || { echo "ERROR: Xcode project not found at $PROJECT_PATH" >&2; exit 1; }
+command -v xcodebuild >/dev/null 2>&1 || { echo "ERROR: xcodebuild not found on PATH" >&2; exit 1; }
+
+DERIVED_DATA="$(mktemp -d "${TMPDIR:-/tmp}/owo-speak-xcode-XXXXXX")"
+cleanup() {
+  rm -rf "$DERIVED_DATA"
+}
+trap cleanup EXIT
+
+XCODE_ARGS=(
+  -project "$PROJECT_PATH"
+  -scheme "$SCHEME"
+  -configuration "$CONFIGURATION"
+  -derivedDataPath "$DERIVED_DATA"
+)
+
+if [ -n "$TEAM_ID" ]; then
+  XCODE_ARGS+=("OWO_DEVELOPMENT_TEAM=$TEAM_ID" "DEVELOPMENT_TEAM=$TEAM_ID")
+fi
+
+if [ "$UNSIGNED" -eq 1 ]; then
+  XCODE_ARGS+=(CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="")
+elif [ -n "$SIGN_IDENTITY" ]; then
+  XCODE_ARGS+=("CODE_SIGN_IDENTITY=$SIGN_IDENTITY")
+fi
+
+xcodebuild "${XCODE_ARGS[@]}" build
+
+BUILT_APP="$DERIVED_DATA/Build/Products/$CONFIGURATION/OwO Speak.app"
+[ -d "$BUILT_APP" ] || { echo "ERROR: built app bundle not found at $BUILT_APP" >&2; exit 1; }
+
+mkdir -p "$OUT_DIR"
+DEST_APP="$OUT_DIR/OwO Speak.app"
+rm -rf "$DEST_APP"
+cp -R "$BUILT_APP" "$DEST_APP"
+
+XPC_BUNDLE="$DEST_APP/Contents/XPCServices/dev.owo-workshop.owo-core-xpc.xpc"
+SYSX_BUNDLE="$DEST_APP/Contents/Library/SystemExtensions/dev.owo-workshop.owo-speak.camera-extension.systemextension"
+
+# Verify embedded bundle layout.
+[ -x "$DEST_APP/Contents/MacOS/owo-speak" ] || { echo "ERROR: missing main executable $DEST_APP/Contents/MacOS/owo-speak" >&2; exit 1; }
+[ -f "$DEST_APP/Contents/Resources/owo-component.json" ] || { echo "ERROR: missing owo-component.json in Resources" >&2; exit 1; }
+[ -x "$XPC_BUNDLE/Contents/MacOS/owo-core-xpc" ] || { echo "ERROR: missing embedded XPC service at $XPC_BUNDLE" >&2; exit 1; }
+[ -x "$SYSX_BUNDLE/Contents/MacOS/dev.owo-workshop.owo-speak.camera-extension" ] || { echo "ERROR: missing embedded Camera System Extension at $SYSX_BUNDLE" >&2; exit 1; }
+
+if [ -n "$BUNDLE_VERSION" ]; then
+  for plist in \
+    "$DEST_APP/Contents/Info.plist" \
+    "$XPC_BUNDLE/Contents/Info.plist" \
+    "$SYSX_BUNDLE/Contents/Info.plist"; do
+    plutil -replace CFBundleShortVersionString -string "$BUNDLE_VERSION" "$plist"
+    plutil -replace CFBundleVersion -string "$BUNDLE_VERSION" "$plist"
+    chmod 0644 "$plist"
+  done
+fi
+
+plutil -lint "$DEST_APP/Contents/Info.plist"
+plutil -lint "$XPC_BUNDLE/Contents/Info.plist"
+plutil -lint "$SYSX_BUNDLE/Contents/Info.plist"
+chmod -R go-w "$DEST_APP"
+# Strip macOS provenance/Finder xattrs AFTER plutil edits so downstream codesign never sees detritus.
+xattr -cr "$DEST_APP"
+
+if [ "$UNSIGNED" -eq 0 ] && [ -n "$SIGN_IDENTITY" ]; then
+  CODESIGN_BASE=(--force --options runtime --timestamp --sign "$SIGN_IDENTITY")
+  codesign "${CODESIGN_BASE[@]}" "$XPC_BUNDLE"
+  codesign --verify --strict "$XPC_BUNDLE"
+
+  if codesign -d --entitlements - --xml "$SYSX_BUNDLE" 2>/dev/null | grep -q "<plist"; then
+    codesign "${CODESIGN_BASE[@]}" --preserve-metadata=entitlements "$SYSX_BUNDLE"
+  else
+    codesign "${CODESIGN_BASE[@]}" --entitlements "$ROOT_DIR/Packaging/OwOSpeakCameraExtension.entitlements" "$SYSX_BUNDLE"
+  fi
+  codesign --verify --strict "$SYSX_BUNDLE"
+
+  if codesign -d --entitlements - --xml "$DEST_APP" 2>/dev/null | grep -q "<plist"; then
+    codesign "${CODESIGN_BASE[@]}" --preserve-metadata=entitlements "$DEST_APP"
+  else
+    codesign "${CODESIGN_BASE[@]}" --entitlements "$ROOT_DIR/Packaging/OwOSpeak.entitlements" "$DEST_APP"
+  fi
+  codesign --verify --deep --strict "$DEST_APP"
+fi
+
+if [ "$RUN_LINT" -eq 1 ]; then
+  if [ -z "$LINT_ENTITLEMENTS_PATH" ]; then
+    LINT_ENTITLEMENTS_PATH="$ROOT_DIR/../homebrew-owo-v2/scripts/lint-entitlements.sh"
+  fi
+  [ -f "$LINT_ENTITLEMENTS_PATH" ] || { echo "ERROR: lint-entitlements.sh not found at $LINT_ENTITLEMENTS_PATH" >&2; exit 1; }
+  bash "$LINT_ENTITLEMENTS_PATH" --artifacts "$OUT_DIR"
+fi
+
+if [ -n "$NOTARIZE_PROFILE" ]; then
+  [ "$UNSIGNED" -eq 0 ] || { echo "ERROR: cannot notarize an --unsigned build" >&2; exit 2; }
+  NOTARY_ZIP="$DERIVED_DATA/OwO-Speak-notarize.zip"
+  ditto -c -k --keepParent "$DEST_APP" "$NOTARY_ZIP"
+  xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$NOTARIZE_PROFILE" --wait
+  xcrun stapler staple "$DEST_APP"
+  xcrun stapler validate "$DEST_APP"
+fi
+
+echo "Built release bundle: $DEST_APP"

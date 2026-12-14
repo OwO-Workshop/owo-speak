@@ -487,6 +487,12 @@ public final class SpeakStudioViewModel {
         onCameraOverlayActionHandler()
     }
 
+    public func refreshCameraExtensionStatus() {
+        permissions = permissionsProvider()
+        cameraExtensionStatus = cameraExtensionStatusProvider()
+        onDidChange?()
+    }
+
     public func makeCaptureSnapshot() -> SpeakStudioCaptureSnapshot {
         SpeakStudioCaptureSnapshot(
             selectedTab: selectedTab,
@@ -800,6 +806,10 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
     public func apply(config: SpeakRuntimeConfig, isNativeMinimalOnlyEnforced: Bool) {
         viewModel.apply(config: config, isNativeMinimalOnlyEnforced: isNativeMinimalOnlyEnforced)
         renderAll(forceContentRebuild: true)
+    }
+
+    public func refreshCameraExtensionStatus() {
+        viewModel.refreshCameraExtensionStatus()
     }
 
     // MARK: - Rendering
