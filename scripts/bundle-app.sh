@@ -64,6 +64,11 @@ if [ ! -x "$XPC_BINARY_PATH" ]; then
   exit 1
 fi
 
+if [ ! -f "$ROOT_DIR/Packaging/AppIcon.icns" ]; then
+  echo "ERROR: AppIcon.icns not found at $ROOT_DIR/Packaging/AppIcon.icns" >&2
+  exit 1
+fi
+
 rm -rf "$BUNDLE_DIR"
 install -d -m 0755 \
   "$BUNDLE_DIR" \
@@ -77,6 +82,7 @@ install -d -m 0755 \
 
 install -m 0755 "$BINARY_PATH" "$BUNDLE_DIR/Contents/MacOS/owo-speak"
 install -m 0644 "$ROOT_DIR/Packaging/Info.plist" "$BUNDLE_DIR/Contents/Info.plist"
+install -m 0644 "$ROOT_DIR/Packaging/AppIcon.icns" "$BUNDLE_DIR/Contents/Resources/AppIcon.icns"
 install -m 0644 "$ROOT_DIR/owo-component.json" "$BUNDLE_DIR/Contents/Resources/owo-component.json"
 
 install -m 0755 "$XPC_BINARY_PATH" "$XPC_BUNDLE_DIR/Contents/MacOS/owo-core-xpc"
@@ -90,6 +96,7 @@ if [ -n "$BUNDLE_VERSION" ]; then
   chmod 0644 "$BUNDLE_DIR/Contents/Info.plist" "$XPC_BUNDLE_DIR/Contents/Info.plist"
 fi
 
+[ -s "$BUNDLE_DIR/Contents/Resources/AppIcon.icns" ] || { echo "ERROR: missing AppIcon.icns in $BUNDLE_DIR/Contents/Resources" >&2; exit 1; }
 plutil -lint "$BUNDLE_DIR/Contents/Info.plist"
 plutil -lint "$XPC_BUNDLE_DIR/Contents/Info.plist"
 

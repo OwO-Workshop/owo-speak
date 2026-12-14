@@ -510,6 +510,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     MainActor.assumeIsolated {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
+        app.applicationIconImage = SpeakAppIcon.resolveApplicationIcon()
 
         if opts.useLiveAudio {
             requestLiveAudioPermissions()

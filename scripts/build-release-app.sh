@@ -94,6 +94,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -d "$PROJECT_PATH" ] || { echo "ERROR: Xcode project not found at $PROJECT_PATH" >&2; exit 1; }
+[ -s "$ROOT_DIR/Packaging/AppIcon.icns" ] || { echo "ERROR: AppIcon.icns not found at $ROOT_DIR/Packaging/AppIcon.icns" >&2; exit 1; }
 command -v xcodebuild >/dev/null 2>&1 || { echo "ERROR: xcodebuild not found on PATH" >&2; exit 1; }
 
 DERIVED_DATA="$(mktemp -d "${TMPDIR:-/tmp}/owo-speak-xcode-XXXXXX")"
@@ -132,8 +133,12 @@ cp -R "$BUILT_APP" "$DEST_APP"
 XPC_BUNDLE="$DEST_APP/Contents/XPCServices/dev.owo-workshop.owo-core-xpc.xpc"
 SYSX_BUNDLE="$DEST_APP/Contents/Library/SystemExtensions/dev.owo-workshop.owo-speak.camera-extension.systemextension"
 
+install -d -m 0755 "$DEST_APP/Contents/Resources"
+install -m 0644 "$ROOT_DIR/Packaging/AppIcon.icns" "$DEST_APP/Contents/Resources/AppIcon.icns"
+
 # Verify embedded bundle layout.
 [ -x "$DEST_APP/Contents/MacOS/owo-speak" ] || { echo "ERROR: missing main executable $DEST_APP/Contents/MacOS/owo-speak" >&2; exit 1; }
+[ -s "$DEST_APP/Contents/Resources/AppIcon.icns" ] || { echo "ERROR: missing AppIcon.icns in Resources" >&2; exit 1; }
 [ -f "$DEST_APP/Contents/Resources/owo-component.json" ] || { echo "ERROR: missing owo-component.json in Resources" >&2; exit 1; }
 [ -x "$XPC_BUNDLE/Contents/MacOS/owo-core-xpc" ] || { echo "ERROR: missing embedded XPC service at $XPC_BUNDLE" >&2; exit 1; }
 [ -x "$SYSX_BUNDLE/Contents/MacOS/dev.owo-workshop.owo-speak.camera-extension" ] || { echo "ERROR: missing embedded Camera System Extension at $SYSX_BUNDLE" >&2; exit 1; }

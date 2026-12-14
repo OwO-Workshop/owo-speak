@@ -193,7 +193,7 @@ public final class SpeakStatusItemController: NSObject {
         return menu
     }
 
-    /// Programmatically renders a crisp `16x16` menu-bar icon for Boring (`native-minimal`) or Fun (`pixel-biome`).
+    /// Programmatically renders a crisp `16x16` minimalist monochrome waveform glyph for the top menu bar.
     public static func renderGlyphImage(
         presentation: SpeakStatusBarPresentation,
         pulseHigh: Bool
@@ -205,41 +205,18 @@ public final class SpeakStatusItemController: NSObject {
             let fg: NSColor = isTemplate ? .black : .labelColor
             ctx.setFillColor(fg.cgColor)
 
-            if presentation.isFunSkin {
-                // Crisp 16x16 pixel-aligned Fun silhouette (ears + studio head + mini wave bars).
-                let pixels: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
-                    // Left & right pixel ears
-                    (2, 2, 2, 3),
-                    (12, 2, 2, 3),
-                    // Top head crown
-                    (3, 4, 10, 2),
-                    // Side walls
-                    (2, 6, 2, 6),
-                    (12, 6, 2, 6),
-                    // Bottom chin
-                    (3, 12, 10, 2),
-                    // Inner 3-bar pixel wave motif
-                    (5, 8, 1, 3),
-                    (7, 7, 2, 4),
-                    (10, 8, 1, 3),
-                ]
-                for (x, y, w, h) in pixels {
-                    ctx.fill(CGRect(x: x, y: y, width: w, height: h))
-                }
-            } else {
-                // Clean 16x16 monochrome 4-bar waveform glyph for Boring (`native-minimal`).
-                let bars: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
-                    (2.0, 6.0, 2.0, 4.0),
-                    (5.5, 3.0, 2.0, 10.0),
-                    (9.0, 4.5, 2.0, 7.0),
-                    (12.5, 6.5, 2.0, 3.0),
-                ]
-                for (x, y, w, h) in bars {
-                    let rect = CGRect(x: x, y: y, width: w, height: h)
-                    let path = CGPath(roundedRect: rect, cornerWidth: 1.0, cornerHeight: 1.0, transform: nil)
-                    ctx.addPath(path)
-                    ctx.fillPath()
-                }
+            // Strictly Boring 16x16 monochrome 4-bar wave-line glyph in the top menu bar across all skins.
+            let bars: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+                (2.0, 6.0, 2.0, 4.0),
+                (5.5, 3.0, 2.0, 10.0),
+                (9.0, 4.5, 2.0, 7.0),
+                (12.5, 6.5, 2.0, 3.0),
+            ]
+            for (x, y, w, h) in bars {
+                let rect = CGRect(x: x, y: y, width: w, height: h)
+                let path = CGPath(roundedRect: rect, cornerWidth: 1.0, cornerHeight: 1.0, transform: nil)
+                ctx.addPath(path)
+                ctx.fillPath()
             }
 
             switch presentation.indicator {

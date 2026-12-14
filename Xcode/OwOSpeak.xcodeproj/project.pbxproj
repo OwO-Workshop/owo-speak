@@ -19,6 +19,7 @@
 		A10000100000000000000001 /* OwoSpeakCore in Frameworks */ = {isa = PBXBuildFile; productRef = A90000040000000000000001 /* OwoSpeakCore */; };
 		A10000110000000000000001 /* OwoSpeakXPC in Frameworks */ = {isa = PBXBuildFile; productRef = A90000050000000000000001 /* OwoSpeakXPC */; };
 		A10000120000000000000001 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000050000000000000001 /* main.swift */; };
+		A10000130000000000000001 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = A20000130000000000000001 /* AppIcon.icns */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -77,6 +78,7 @@
 		A20000100000000000000002 /* OwO Speak.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "OwO Speak.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000110000000000000001 /* dev.owo-workshop.owo-core-xpc.xpc */ = {isa = PBXFileReference; explicitFileType = "wrapper.xpc-service"; includeInIndex = 0; path = "dev.owo-workshop.owo-core-xpc.xpc"; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000120000000000000001 /* dev.owo-workshop.owo-speak.camera-extension.systemextension */ = {isa = PBXFileReference; explicitFileType = "wrapper.system-extension"; includeInIndex = 0; path = "dev.owo-workshop.owo-speak.camera-extension.systemextension"; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000130000000000000001 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; name = AppIcon.icns; path = ../Packaging/AppIcon.icns; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -133,6 +135,7 @@
 			isa = PBXGroup;
 			children = (
 				A20000030000000000000001 /* owo-component.json */,
+				A20000130000000000000001 /* AppIcon.icns */,
 				A20000060000000000000001 /* Info.plist */,
 				A20000070000000000000001 /* XPC-Info.plist */,
 				A20000080000000000000001 /* CameraExtension-Info.plist */,
@@ -255,6 +258,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000030000000000000001 /* owo-component.json in Resources */,
+				A10000130000000000000001 /* AppIcon.icns in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

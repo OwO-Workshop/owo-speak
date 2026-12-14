@@ -327,11 +327,58 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
             ["Start Dictation (⌘O)", "End Meeting", "Open OwO Speak", "Quit"]
         )
 
-        // Switching to Fun skin flips glyph style cleanly
+        // Top menu-bar icon remains strictly Boring (minimalist monochrome template waveform) even under Fun skins.
         controller.apply(state: .idle, activeMeeting: nil)
+        let boringIdleTIFF = controller.currentGlyphImage.tiffRepresentation
         controller.apply(skin: PixelBiomeSkin(biome: .cyberArcade))
         XCTAssertTrue(controller.currentPresentation.isFunSkin)
         XCTAssertTrue(controller.currentGlyphImage.isTemplate)
+        XCTAssertNotNil(boringIdleTIFF)
+        XCTAssertEqual(controller.currentGlyphImage.tiffRepresentation, boringIdleTIFF)
+    }
+
+    func testOfficialAppIconResolvesFromBundleAndFallback() throws {
+        // Programmatic fallback (used during raw CLI/dev launches outside OwO Speak.app) matches official pixel-head spec.
+        let fallback = SpeakAppIcon.renderOfficialFallbackIcon(size: NSSize(width: 256, height: 256))
+        XCTAssertEqual(fallback.size, NSSize(width: 256, height: 256))
+        XCTAssertFalse(fallback.isTemplate)
+        let rep = try XCTUnwrap(fallback.representations.first as? NSBitmapImageRep)
+        XCTAssertEqual(rep.pixelsWide, 256)
+        XCTAssertEqual(rep.pixelsHigh, 256)
+        // Outer corner is transparent; tile interior is #141923; pixel-head body is #cbd5e1.
+        let corner = try XCTUnwrap(rep.colorAt(x: 2, y: 2))
+        XCTAssertEqual(corner.alphaComponent, 0.0, accuracy: 0.01)
+        let tile = try XCTUnwrap(rep.colorAt(x: 50, y: 128))
+        XCTAssertEqual(tile.alphaComponent, 1.0, accuracy: 0.01)
+        XCTAssertLessThan(tile.redComponent, 0.15)
+        let head = try XCTUnwrap(rep.colorAt(x: 128, y: 128))
+        XCTAssertEqual(head.alphaComponent, 1.0, accuracy: 0.01)
+        XCTAssertGreaterThan(head.redComponent, 0.70)
+
+        // Bundle resolution loads AppIcon.icns when present and falls back cleanly when missing.
+        let tmpDir = try makeTempDir("owo-appicon-bundle")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let emptyBundleURL = tmpDir.appendingPathComponent("Empty.bundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyBundleURL, withIntermediateDirectories: true)
+        let emptyBundle = try XCTUnwrap(Bundle(url: emptyBundleURL))
+        let resolvedFallback = SpeakAppIcon.resolveApplicationIcon(bundle: emptyBundle)
+        XCTAssertEqual(resolvedFallback.size, SpeakAppIcon.defaultFallbackSize)
+        XCTAssertFalse(resolvedFallback.isTemplate)
+
+        let iconBundleURL = tmpDir.appendingPathComponent("WithIcon.bundle", isDirectory: true)
+        let resourcesURL = iconBundleURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try FileManager.default.createDirectory(at: resourcesURL, withIntermediateDirectories: true)
+        let repoIconURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Packaging/AppIcon.icns")
+        try FileManager.default.copyItem(at: repoIconURL, to: resourcesURL.appendingPathComponent("AppIcon.icns"))
+        let iconBundle = try XCTUnwrap(Bundle(url: iconBundleURL))
+        let resolvedBundled = SpeakAppIcon.resolveApplicationIcon(bundle: iconBundle)
+        XCTAssertGreaterThan(resolvedBundled.size.width, 0)
+        XCTAssertGreaterThan(resolvedBundled.size.height, 0)
+        XCTAssertFalse(resolvedBundled.isTemplate)
     }
 
     @MainActor
