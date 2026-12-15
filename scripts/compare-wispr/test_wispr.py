@@ -1,6 +1,8 @@
 """Tests for the Wispr Flow adapter. Run: python3 -m unittest discover -s scripts/compare-wispr"""
 
+import contextlib
 import hashlib
+import io
 import json
 import sqlite3
 import tempfile
@@ -121,6 +123,51 @@ class ReadEntriesTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
 
 
+    def test_row_only_in_write_ahead_log_is_read(self):
+        with sqlite3.connect(self.fixture.db_path) as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+        writer = sqlite3.connect(self.fixture.db_path)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "INSERT INTO History (transcriptEntityId, asrText, formattedText, timestamp, app) VALUES (?, ?, ?, ?, ?)",
+            ("wal-only", "fresh", "Fresh.", "2026-12-15 16:00:30.000 +00:00", "com.apple.TextEdit"),
+        )
+        writer.commit()
+        try:
+            self.assertTrue(self.fixture.db_path.with_name("flow.sqlite-wal").stat().st_size > 0)
+            entries = wispr.read_entries(self.fixture.db_path, self.since, self.until)
+        finally:
+            writer.close()
+        self.assertEqual([entry["transcriptEntityId"] for entry in entries], ["wal-only"])
+
+
+class CommandLineTests(unittest.TestCase):
+    def run_main(self, arguments):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            exit_code = wispr.main(arguments)
+        return exit_code, stdout.getvalue(), stderr.getvalue()
+
+    def test_bad_time_is_a_json_error(self):
+        exit_code, _, stderr = self.run_main(["read", "--since", "yesterday", "--until", "2026-12-15T16:00:00Z"])
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(json.loads(stderr)["kind"], "bad_arguments")
+
+    def test_time_without_offset_is_a_json_error(self):
+        exit_code, _, stderr = self.run_main(["read", "--since", "2026-12-15T16:00:00", "--until", "2026-12-15T16:01:00Z"])
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(json.loads(stderr)["kind"], "bad_arguments")
+
+    def test_non_finite_wait_is_a_json_error(self):
+        exit_code, _, stderr = self.run_main(
+            ["read", "--since", "2026-12-15T16:00:00Z", "--until", "2026-12-15T16:01:00Z", "--wait-seconds", "nan"])
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(json.loads(stderr)["kind"], "bad_arguments")
+
+    def test_z_suffix_parses_on_every_python(self):
+        self.assertEqual(wispr.parse_utc("2026-12-15T16:00:00Z"), utc("2026-12-15T16:00:00"))
+
+
 class ShortcutTests(unittest.TestCase):
     def setUp(self):
         self.temporary_directory = tempfile.TemporaryDirectory()
@@ -161,6 +208,11 @@ class ShortcutTests(unittest.TestCase):
     def test_wispr_without_hands_free_shortcut_refuses(self):
         self.write_configs("2+55+59", {"53": "dismiss"})
         with self.assertRaisesRegex(wispr.ShortcutError, "no hands-free shortcut"):
+            self.load()
+
+    def test_wispr_shortcuts_not_a_mapping_is_a_format_error(self):
+        self.write_configs("2+55+59", ["2+55+59"])
+        with self.assertRaises(wispr.FormatError):
             self.load()
 
     def test_shortcut_needs_exactly_one_non_modifier_key(self):

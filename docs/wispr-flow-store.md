@@ -43,7 +43,7 @@ Not yet checked against a real row (History was empty when this was written): th
 {"53": "dismiss", "63": "ptt", "49+63": "popo", "59+63": "lens"}
 ```
 
-`popo` is the hands-free toggle. Its default, `49+63`, is Space+Fn. Fn (63) can't be posted as a synthetic key event, so the adapter needs a hands-free shortcut without Fn, set in Wispr and copied to `~/.owo/products/speak/compare/wispr.json`:
+`popo` is the hands-free toggle (one keypress starts, the next stops, so `start` while Wispr is already listening turns it off). Its default, `49+63`, is Space+Fn. Fn (63) can't be posted as a synthetic key event, so the adapter needs a hands-free shortcut without Fn, set in Wispr and copied to `~/.owo/products/speak/compare/wispr.json`:
 
 ```json
 {"hands_free_shortcut": "2+55+58+59"}

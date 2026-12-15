@@ -8,14 +8,20 @@ Commands (each prints one JSON object on stdout; on failure prints {"error", "ki
   wispr.py read --since T --until T [--wait-seconds N]
                                       -> {"store": <path>, "since", "until", "entries": [<History row>, ...]}
 
+start and stop post the same toggle keypress: if Wispr is already in hands-free mode, start turns it off.
+Errors: kind is one of shortcut_not_usable, wispr_not_running, no_entry_in_window, store_format_changed,
+bad_arguments, wispr_error, unexpected.
+
 Each entry holds every column of Wispr's History row (asrText, formattedText, app, timestamp, ...), plus
 "timestamp_utc". BLOB columns (audio, screenshot, builtInAudio) come back as {"bytes", "sha256"}.
 The store layout is written up in docs/wispr-flow-store.md. Never writes to Wispr's files.
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
+import math
 import shutil
 import sqlite3
 import subprocess
@@ -34,6 +40,7 @@ ADAPTER_CONFIG_PATH = Path.home() / ".owo" / "products" / "speak" / "compare" / 
 
 REQUIRED_HISTORY_COLUMNS = {"transcriptEntityId", "asrText", "formattedText", "timestamp", "app"}
 WISPR_TIMESTAMP_FORMATS = ("%Y-%m-%d %H:%M:%S.%f %z", "%Y-%m-%d %H:%M:%S %z")
+COPY_ATTEMPTS = 3
 FN_KEY_CODE = 63
 MODIFIER_NAMES_BY_KEY_CODE = {
     54: "command", 55: "command",
@@ -70,6 +77,10 @@ class FormatError(WisprError):
     kind = "store_format_changed"
 
 
+class ArgumentsError(WisprError):
+    kind = "bad_arguments"
+
+
 # ---- shortcut ----------------------------------------------------------------------------------
 
 
@@ -99,6 +110,8 @@ def load_hands_free_shortcut(adapter_config_path=ADAPTER_CONFIG_PATH, wispr_conf
         wispr_shortcuts = json.loads(Path(wispr_config_path).read_text())["prefs"]["user"]["shortcuts"]
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise FormatError(f"cannot read prefs.user.shortcuts from {wispr_config_path}: {error}") from error
+    if not isinstance(wispr_shortcuts, dict):
+        raise FormatError(f"prefs.user.shortcuts in {wispr_config_path} is no longer a key-codes-to-action mapping")
     wispr_bindings = [keys for keys, action in wispr_shortcuts.items() if action == WISPR_HANDS_FREE_ACTION]
     if not wispr_bindings:
         raise ShortcutError(f"Wispr has no hands-free shortcut bound. {how_to}")
@@ -172,20 +185,28 @@ def read_entries(store_path, since, until):
     store_path = Path(store_path)
     if not store_path.is_file():
         raise FormatError(f"Wispr store {store_path} not found")
-    with tempfile.TemporaryDirectory() as copy_directory:
-        copy_path = Path(copy_directory) / store_path.name
-        write_ahead_log = store_path.with_name(store_path.name + "-wal")
+    last_error = None
+    for _attempt in range(COPY_ATTEMPTS):  # a copy taken mid-checkpoint can be torn; a fresh copy fixes it
         try:
+            return read_entries_from_copy(store_path, since, until)
+        except sqlite3.DatabaseError as error:
+            last_error = error
+            time.sleep(0.2)
+    raise FormatError(f"cannot read History from {store_path}: {last_error}") from last_error
+
+
+def read_entries_from_copy(store_path, since, until):
+    try:
+        with tempfile.TemporaryDirectory() as copy_directory:
+            copy_path = Path(copy_directory) / store_path.name
+            write_ahead_log = store_path.with_name(store_path.name + "-wal")
             shutil.copy2(store_path, copy_path)
             if write_ahead_log.is_file():
                 shutil.copy2(write_ahead_log, copy_path.with_name(copy_path.name + "-wal"))
-        except OSError as error:
-            raise WisprError(f"cannot copy Wispr store {store_path}: {error}") from error
-        try:
-            with sqlite3.connect(copy_path) as connection:
+            with contextlib.closing(sqlite3.connect(copy_path)) as connection:
                 return select_window(connection, since, until)
-        except sqlite3.DatabaseError as error:
-            raise FormatError(f"cannot read History from {store_path}: {error}") from error
+    except OSError as error:
+        raise WisprError(f"cannot copy Wispr store {store_path}: {error}") from error
 
 
 def select_window(connection, since, until):
@@ -231,9 +252,16 @@ def wait_for_entries(store_path, since, until, wait_seconds):
 # ---- command line ------------------------------------------------------------------------------
 
 
+class JsonErrorArgumentParser(argparse.ArgumentParser):
+    """Bad arguments raise ArgumentsError, so they come out as the same JSON error as everything else."""
+
+    def error(self, message):
+        raise ArgumentsError(message)
+
+
 def parse_utc(text):
     try:
-        moment = datetime.fromisoformat(text)
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))  # Python < 3.11 rejects a trailing Z
     except ValueError as error:
         raise argparse.ArgumentTypeError(f"not an ISO 8601 time: {text!r}") from error
     if moment.tzinfo is None:
@@ -241,27 +269,40 @@ def parse_utc(text):
     return moment.astimezone(timezone.utc)
 
 
+def parse_wait_seconds(text):
+    try:
+        seconds = float(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from error
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError(f"--wait-seconds must be a finite number >= 0, got {text!r}")
+    return seconds
+
+
 def main(arguments=None):
-    parser = argparse.ArgumentParser(description="Wispr Flow adapter (see module docstring).")
+    parser = JsonErrorArgumentParser(description="Wispr Flow adapter (see module docstring).")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("start", help="start Wispr hands-free dictation")
     commands.add_parser("stop", help="stop Wispr hands-free dictation")
     read = commands.add_parser("read", help="print Wispr History entries in a time window as JSON")
     read.add_argument("--since", type=parse_utc, required=True, help="window start, ISO 8601 with offset")
     read.add_argument("--until", type=parse_utc, required=True, help="window end (the run's stop time)")
-    read.add_argument("--wait-seconds", type=float, default=20, help="extra time past --until to wait for Wispr's entry")
-    read.add_argument("--store", type=Path, default=WISPR_STORE_PATH, help=argparse.SUPPRESS)
-    options = parser.parse_args(arguments)
+    read.add_argument("--wait-seconds", type=parse_wait_seconds, default=20,
+                      help="extra time past --until to wait for Wispr's entry")
 
     try:
+        options = parser.parse_args(arguments)
         if options.command == "read":
-            entries = wait_for_entries(options.store, options.since, options.until, options.wait_seconds)
-            output = {"store": str(options.store), "since": options.since.isoformat(),
+            entries = wait_for_entries(WISPR_STORE_PATH, options.since, options.until, options.wait_seconds)
+            output = {"store": str(WISPR_STORE_PATH), "since": options.since.isoformat(),
                       "until": options.until.isoformat(), "entries": entries}
         else:
             output = toggle_hands_free(options.command)
     except WisprError as error:
         print(json.dumps({"error": str(error), "kind": error.kind}), file=sys.stderr)
+        return 1
+    except Exception as error:  # last resort: callers parse stderr as JSON, so never let a traceback out
+        print(json.dumps({"error": f"{type(error).__name__}: {error}", "kind": "unexpected"}), file=sys.stderr)
         return 1
     print(json.dumps(output, indent=2))
     return 0
