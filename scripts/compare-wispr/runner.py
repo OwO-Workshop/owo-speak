@@ -24,6 +24,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -37,7 +38,10 @@ MODES = ("dictation", "meeting")
 WISPR_WINDOW_LEAD_SECONDS = 2  # Wispr stamps History.timestamp at its own start, a little before our toggle returns
 WISPR_WAIT_SECONDS = 20
 OWOD_SOCKET_PATH = Path(os.environ.get("OWO_HOME", Path.home() / ".owo")) / "global" / "run" / "owod.sock"
-SPEAK_STOP_TIMEOUT_SECONDS = 180  # stop returns after Speak finishes transcribing
+OWOD_MAX_CALL_SECONDS = 30  # owod rejects a service.call timeout_ms above 30000
+SPEAK_TRANSCRIBE_WAIT_SECONDS = 600  # how long stop waits for a transcription that outlasts one owod call
+SPEAK_BUSY_STATES = ("listening", "transcribing")
+FRAME_KIND_BITS = 0xC0000000  # owo-ctl marks inband and CBOR frames in the top two header bits
 FFMPEG_START_CHECK_SECONDS = 1.0
 FFMPEG_STOP_TIMEOUT_SECONDS = 10
 SPEAK_APP_PATHS = (Path("/Applications/OwO Speak.app"), Path.home() / "Applications" / "OwO Speak.app")
@@ -193,47 +197,46 @@ def read_state(compare_directory):
 def start_run(mode, services, compare_directory, now):
     if read_state(compare_directory) is not None:
         raise RunnerError("a compare run is already live; run `compare-wispr stop` first", "already_running")
+    environment = services.describe_environment()  # before the clock: system_profiler can take seconds
     started_at = now()
     folder = compare_directory / f"{started_at:%Y%m%dT%H%M%SZ}-{mode}"
     try:
         folder.mkdir(mode=0o700)
     except FileExistsError as error:
         raise RunnerError(f"run folder {folder} already exists; wait a second and retry", "folder_exists") from error
-    os.chmod(folder, 0o700)
-    state = {"folder": str(folder), "mode": mode, "started_at": started_at.isoformat(), "environment": {},
-             "auto_paste_before": None, "recorder_pid": None, "speak_started": False, "wispr_started": False}
+    state = {"folder": str(folder), "mode": mode, "started_at": started_at.isoformat(), "environment": environment,
+             "auto_paste_undo_batch": None, "recorder_pid": None, "speak_started": False, "wispr_started": False}
     state_path = compare_directory / STATE_FILE_NAME
-    write_json(state_path, state)
+
+    def start_speak():
+        state["speak_started"] = True  # a start that errors may still have started Speak, so cleanup cancels it
+        write_json(state_path, state)
+        services.start_speak(mode)
 
     steps = [
-        ("read run environment", lambda: state.update(environment=services.describe_environment())),
-        ("turn Speak auto-paste off", lambda: turn_auto_paste_off(services, state, state_path)),
+        ("save run state", lambda: None),
+        ("turn Speak auto-paste off", lambda: state.update(auto_paste_undo_batch=services.turn_auto_paste_off())),
         ("start ffmpeg", lambda: state.update(recorder_pid=services.start_recorder(folder / "audio.wav"))),
-        ("start OwO Speak", lambda: (services.start_speak(mode), state.update(speak_started=True))),
+        ("start OwO Speak", start_speak),
         ("start Wispr", lambda: (services.toggle_wispr("start"), state.update(wispr_started=True))),
     ]
     for label, step in steps:
         try:
             step()
+            write_json(state_path, state)
         except RECOVERABLE_ERRORS as error:
             message = f"{label}: {error_kind(error)}: {error}"
             index_path = finish_run(state, services, compare_directory, now, [message], completed=False)
             raise RunnerError(f"start failed ({message}); stopped what had started, see {index_path}",
                               error_kind(error)) from error
-        write_json(state_path, state)
     return {"action": "start", "mode": mode, "folder": str(folder)}
-
-
-def turn_auto_paste_off(services, state, state_path):
-    state["auto_paste_before"] = services.get_auto_paste()
-    write_json(state_path, state)  # saved before the change, so a crash right after still knows what to restore
-    services.set_auto_paste(False)
 
 
 def finish_run(state, services, compare_directory, now, errors, completed):
     """Stop everything the state says started, write the run folder, drop the state. Returns index.md's path.
 
-    completed=False (a failed start) cancels Speak and skips reading results.
+    completed=False (a failed start) cancels Speak and skips reading results. The state goes as soon as everything
+    is stopped, so a retry after a failed write can't press Wispr's toggle again and start it.
     """
     folder = Path(state["folder"])
     mode = state["mode"]
@@ -254,12 +257,18 @@ def finish_run(state, services, compare_directory, now, errors, completed):
     if state["speak_started"] and not completed:
         attempt("cancel OwO Speak", lambda: services.cancel_speak(mode))
     if state["speak_started"] and completed:
-        speak_raw = attempt("stop OwO Speak", lambda: services.stop_speak(mode))
+        speak_raw = attempt("stop OwO Speak",
+                            lambda: services.stop_speak(mode, datetime.fromisoformat(state["started_at"])))
         if isinstance(speak_raw, dict) and speak_raw.get("id"):
             full_record = attempt("read OwO Speak record", lambda: services.read_speak(mode, speak_raw["id"]))
             speak_raw = full_record if isinstance(full_record, dict) else speak_raw
-    if state["auto_paste_before"] is not None:
-        attempt("restore Speak auto-paste", lambda: services.set_auto_paste(state["auto_paste_before"]))
+    speak_still_busy = error_kind(speak_raw) == "speak_still_busy"
+    if state["auto_paste_undo_batch"] and speak_still_busy:
+        errors.append("restore Speak auto-paste: skipped, Speak is still transcribing and would paste into the "
+                      "focused app; turn Auto-Paste back on in OwO Speak's settings once it finishes")
+    elif state["auto_paste_undo_batch"]:
+        attempt("restore Speak auto-paste", lambda: services.restore_auto_paste(state["auto_paste_undo_batch"]))
+    (compare_directory / STATE_FILE_NAME).unlink(missing_ok=True)
     if state["wispr_started"] and completed:
         since = datetime.fromisoformat(state["started_at"]) - timedelta(seconds=WISPR_WINDOW_LEAD_SECONDS)
         wispr_raw = attempt("read Wispr History", lambda: services.read_wispr(since, stopped_at))
@@ -283,7 +292,6 @@ def finish_run(state, services, compare_directory, now, errors, completed):
     index_path = folder / "index.md"
     index_path.write_text(render_index(run))
     os.chmod(index_path, 0o600)
-    (compare_directory / STATE_FILE_NAME).unlink(missing_ok=True)
     return index_path
 
 
@@ -328,9 +336,17 @@ def owod_call(method, params, timeout_seconds=10):
                     header = stream.read(4)
                     if len(header) != 4:
                         raise RunnerError(f"owod closed the connection during {request_method}", "owod_error")
-                    reply = json.loads(stream.read(int.from_bytes(header, "big")))
+                    header_word = int.from_bytes(header, "big")
+                    if header_word & FRAME_KIND_BITS:
+                        raise RunnerError(f"owod sent a non-JSON frame during {request_method}", "owod_error")
+                    reply = json.loads(stream.read(header_word))
+                    if reply.get("type") != "res" or reply.get("id") != request_id:
+                        raise RunnerError(f"owod sent an unexpected frame during {request_method}: "
+                                          f"{str(reply)[:200]}", "owod_error")
                     if not reply.get("ok"):
-                        raise RunnerError(f"owod {request_method} failed: {reply.get('error')}", "owod_error")
+                        error = reply.get("error") or {}
+                        kind = "owod_timeout" if error.get("code") == "TIMEOUT" else "owod_error"
+                        raise RunnerError(f"owod {request_method} failed: {error}", kind)
                     return reply.get("result", {})
 
                 request(1, "hello", {"protocol": "owo-ctl", "protocol_version": "2.0.0",
@@ -356,16 +372,14 @@ class LiveServices:
     def __init__(self):
         self.recorder_processes = {}
 
-    def get_auto_paste(self):
-        result = owod_call("config.get", {"key": "speak.auto_paste"})
-        if not result.get("found"):
-            return True  # owo-component.json default
-        if not isinstance(result.get("value"), bool):
-            raise RunnerError(f"speak.auto_paste is not a boolean: {result.get('value')!r}", "owod_error")
-        return result["value"]
+    def turn_auto_paste_off(self):
+        """Returns the config batch id; undoing it later puts back exactly what was there, including no value."""
+        batch_id = f"compare-wispr-{uuid.uuid4().hex}"
+        owod_call("config.set", {"entries": [{"key": "speak.auto_paste", "value": False}], "batch_id": batch_id})
+        return batch_id
 
-    def set_auto_paste(self, value):
-        owod_call("config.set", {"entries": [{"key": "speak.auto_paste", "value": value}]})
+    def restore_auto_paste(self, batch_id):
+        owod_call("config.undo", {"batch_id": batch_id})  # fails with a Conflict if someone changed it mid-run
 
     def speak_action(self, action, arguments=None, timeout_seconds=10):
         return owod_call("service.call", {"service_id": "speak", "action": action, "arguments": arguments or {},
@@ -376,10 +390,35 @@ class LiveServices:
 
     def cancel_speak(self, mode):
         return self.speak_action("dictation_cancel" if mode == "dictation" else "meeting_stop",
-                                 timeout_seconds=SPEAK_STOP_TIMEOUT_SECONDS)
+                                 timeout_seconds=OWOD_MAX_CALL_SECONDS)
 
-    def stop_speak(self, mode):
-        return self.speak_action(f"{mode}_stop", timeout_seconds=SPEAK_STOP_TIMEOUT_SECONDS)
+    def stop_speak(self, mode, started_at):
+        try:
+            return self.speak_action(f"{mode}_stop", timeout_seconds=OWOD_MAX_CALL_SECONDS)
+        except RunnerError as error:
+            if error.kind != "owod_timeout":
+                raise
+        # owod gave up after 30 s but Speak keeps transcribing: wait for it, then find the record it wrote
+        give_up_at = time.monotonic() + SPEAK_TRANSCRIBE_WAIT_SECONDS
+        while self.speak_action("status").get("state") in SPEAK_BUSY_STATES:
+            if time.monotonic() > give_up_at:
+                raise RunnerError(f"OwO Speak still busy {SPEAK_TRANSCRIBE_WAIT_SECONDS} s after stop",
+                                  "speak_still_busy")
+            time.sleep(1)
+        return self.newest_record_since(mode, started_at)
+
+    def newest_record_since(self, mode, started_at):
+        records, offset = [], 0
+        while offset is not None:
+            page = self.speak_action(f"{mode}_list", {"offset": offset})
+            records += page.get("records", [])
+            offset = page.get("next_offset")
+        started_ms = started_at.timestamp() * 1000
+        matches = [record for record in records if record.get("created_at_ms", 0) >= started_ms]
+        if not matches:
+            raise RunnerError(f"OwO Speak stop timed out and no {mode} record was written after the run started",
+                              "speak_error")
+        return matches[-1]  # Speak lists records oldest first
 
     def read_speak(self, mode, record_id):
         return self.speak_action(f"{mode}_read", {"id": record_id})
@@ -410,7 +449,10 @@ class LiveServices:
         deadline = time.monotonic() + FFMPEG_STOP_TIMEOUT_SECONDS
         while (process.poll() is None) if process else is_running(process_id):
             if time.monotonic() > deadline:
-                os.kill(process_id, signal.SIGKILL)
+                try:
+                    os.kill(process_id, signal.SIGKILL)
+                except ProcessLookupError:
+                    return  # it finished on its own just now
                 raise RunnerError(f"ffmpeg (pid {process_id}) ignored SIGINT and was killed; audio.wav may be broken",
                                   "ffmpeg_failed")
             time.sleep(0.1)
@@ -469,7 +511,8 @@ def run(arguments, services, compare_directory, now):
     try:
         options = parser.parse_args(arguments)
         compare_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with open(compare_directory / LOCK_FILE_NAME, "w") as lock_file:
+        lock_descriptor = os.open(compare_directory / LOCK_FILE_NAME, os.O_WRONLY | os.O_CREAT, 0o600)
+        with os.fdopen(lock_descriptor, "w") as lock_file:
             try:
                 fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:

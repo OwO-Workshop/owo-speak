@@ -8,6 +8,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -31,15 +32,18 @@ class FakeServices:
     def _call(self, name, *arguments):
         self.calls.append((name, *arguments))
         if self.fail_at == name:
-            raise runner.RunnerError(f"{name} broke", "speak_error")
+            raise runner.RunnerError(f"{name} broke", self.fail_kind)
 
-    def get_auto_paste(self):
-        self._call("get_auto_paste")
-        return self.auto_paste
+    fail_kind = "speak_error"
 
-    def set_auto_paste(self, value):
-        self._call("set_auto_paste", value)
-        self.auto_paste = value
+    def turn_auto_paste_off(self):
+        self._call("turn_auto_paste_off")
+        self.auto_paste_before, self.auto_paste = self.auto_paste, False
+        return "compare-wispr-batch"
+
+    def restore_auto_paste(self, batch_id):
+        self._call("restore_auto_paste", batch_id)
+        self.auto_paste = self.auto_paste_before
 
     def start_recorder(self, audio_path):
         self._call("start_recorder", audio_path)
@@ -57,8 +61,8 @@ class FakeServices:
     def cancel_speak(self, mode):
         self._call("cancel_speak", mode)
 
-    def stop_speak(self, mode):
-        self._call("stop_speak", mode)
+    def stop_speak(self, mode, started_at):
+        self._call("stop_speak", mode, started_at)
         return {"id": "record-1", "kind": mode, "text": self.speak_text}
 
     def read_speak(self, mode, record_id):
@@ -211,9 +215,10 @@ class RunStateTests(RunnerTestCase):
         self.run_command(services, "start", "meeting")
         self.run_command(services, "stop")
         names = [call[0] for call in services.calls]
-        self.assertEqual(names, ["get_auto_paste", "set_auto_paste", "start_recorder", "start_speak", "toggle_wispr",
-                                 "toggle_wispr", "stop_recorder", "stop_speak", "read_speak", "set_auto_paste",
+        self.assertEqual(names, ["turn_auto_paste_off", "start_recorder", "start_speak", "toggle_wispr",
+                                 "toggle_wispr", "stop_recorder", "stop_speak", "read_speak", "restore_auto_paste",
                                  "read_wispr"])
+        self.assertIn(("restore_auto_paste", "compare-wispr-batch"), services.calls)
         self.assertIn(("start_speak", "meeting"), services.calls)
         self.assertIn(("read_speak", "meeting", "record-1"), services.calls)
 
@@ -284,9 +289,9 @@ class FailureCleanupTests(RunnerTestCase):
         self.assertIn("cancel_speak", names)
         self.assertIn("stop_recorder", names)
 
-    def test_speak_start_failure_stops_recorder(self):
+    def test_speak_start_failure_stops_recorder_and_still_cancels_speak(self):
         names = self.assert_cleaned_up_after_failed_start(FakeServices(fail_at="start_speak"), "start_speak broke")
-        self.assertNotIn("cancel_speak", names)
+        self.assertIn("cancel_speak", names)  # an errored start may still have started Speak
         self.assertNotIn("toggle_wispr", names)
 
     def test_recorder_failure_restores_auto_paste(self):
@@ -323,11 +328,85 @@ class FailureCleanupTests(RunnerTestCase):
     def test_failed_auto_paste_restore_is_reported(self):
         services = FakeServices()
         self.run_command(services, "start", "dictation")
-        services.fail_at = "set_auto_paste"
+        services.fail_at = "restore_auto_paste"
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.run_command(services, "stop"), 1)
         self.assertIn("restore Speak auto-paste", (self.only_run_folder() / "index.md").read_text())
 
+    def test_auto_paste_stays_off_while_speak_is_still_transcribing(self):
+        services = FakeServices()
+        self.run_command(services, "start", "dictation")
+        services.fail_at, services.fail_kind = "stop_speak", "speak_still_busy"
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_command(services, "stop"), 1)
+        self.assertNotIn("restore_auto_paste", [call[0] for call in services.calls])
+        self.assertIn("turn Auto-Paste back on", (self.only_run_folder() / "index.md").read_text())
+
+    def test_failed_output_write_never_leaves_a_state_that_toggles_wispr_again(self):
+        services = FakeServices()
+        self.run_command(services, "start", "dictation")
+        folder = self.only_run_folder()
+        original_read_wispr = services.read_wispr
+
+        def read_wispr_then_lose_folder(since, until):
+            result = original_read_wispr(since, until)
+            for path in folder.iterdir():
+                path.unlink()
+            folder.rmdir()
+            return result
+
+        services.read_wispr = read_wispr_then_lose_folder
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_command(services, "stop"), 1)
+        wispr_toggles = [call for call in services.calls if call[0] == "toggle_wispr"]
+        self.assertFalse(self.state_path().exists())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_command(services, "stop"), 1)
+        self.assertEqual([call for call in services.calls if call[0] == "toggle_wispr"], wispr_toggles)
+        self.assertTrue(services.auto_paste)
+
+
+
+class ScriptedSpeak(runner.LiveServices):
+    """LiveServices with owod replaced by scripted speak_action replies."""
+
+    def __init__(self, replies):
+        super().__init__()
+        self.replies = replies
+        self.actions = []
+
+    def speak_action(self, action, arguments=None, timeout_seconds=10):
+        self.actions.append((action, arguments))
+        reply = self.replies[action].pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+class SlowSpeakStopTests(unittest.TestCase):
+    def test_stop_returns_speaks_reply_when_it_fits_in_one_owod_call(self):
+        speak = ScriptedSpeak({"dictation_stop": [{"id": "dict-1", "text": "hi"}]})
+        self.assertEqual(speak.stop_speak("dictation", START)["id"], "dict-1")
+
+    def test_stop_that_outlasts_owod_waits_for_speak_and_finds_the_new_record(self):
+        started_ms = START.timestamp() * 1000
+        speak = ScriptedSpeak({
+            "meeting_stop": [runner.RunnerError("owod service.call failed: TIMEOUT", "owod_timeout")],
+            "status": [{"state": "transcribing"}, {"state": "done"}],
+            "meeting_list": [
+                {"records": [{"id": "old", "created_at_ms": started_ms - 1}], "next_offset": 1},
+                {"records": [{"id": "new", "created_at_ms": started_ms + 5000}]},
+            ],
+        })
+        with unittest.mock.patch.object(runner.time, "sleep"):
+            self.assertEqual(speak.stop_speak("meeting", START)["id"], "new")
+        self.assertIn(("meeting_list", {"offset": 1}), speak.actions)
+
+    def test_other_stop_errors_are_not_retried(self):
+        speak = ScriptedSpeak({"dictation_stop": [runner.RunnerError("no active dictation", "owod_error")]})
+        with self.assertRaises(runner.RunnerError):
+            speak.stop_speak("dictation", START)
+        self.assertEqual(speak.actions, [("dictation_stop", None)])
 
 
 class BundleTests(unittest.TestCase):

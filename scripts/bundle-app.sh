@@ -84,11 +84,7 @@ install -m 0755 "$BINARY_PATH" "$BUNDLE_DIR/Contents/MacOS/owo-speak"
 install -m 0644 "$ROOT_DIR/Packaging/Info.plist" "$BUNDLE_DIR/Contents/Info.plist"
 install -m 0644 "$ROOT_DIR/Packaging/AppIcon.icns" "$BUNDLE_DIR/Contents/Resources/AppIcon.icns"
 install -m 0644 "$ROOT_DIR/owo-component.json" "$BUNDLE_DIR/Contents/Resources/owo-component.json"
-# compare-wispr: the file OwO Macros' ⌘O ×2 runs, plus the modules it imports from compare-wispr-lib/.
-install -d -m 0755 "$BUNDLE_DIR/Contents/Resources/scripts/compare-wispr-lib"
-install -m 0755 "$ROOT_DIR/scripts/compare-wispr/compare-wispr" "$BUNDLE_DIR/Contents/Resources/scripts/compare-wispr"
-install -m 0644 "$ROOT_DIR/scripts/compare-wispr/runner.py" "$ROOT_DIR/scripts/compare-wispr/wispr.py" \
-  "$BUNDLE_DIR/Contents/Resources/scripts/compare-wispr-lib/"
+bash "$ROOT_DIR/scripts/compare-wispr/install-into-app.sh" "$BUNDLE_DIR"
 
 install -m 0755 "$XPC_BINARY_PATH" "$XPC_BUNDLE_DIR/Contents/MacOS/owo-core-xpc"
 install -m 0644 "$ROOT_DIR/Packaging/XPC-Info.plist" "$XPC_BUNDLE_DIR/Contents/Info.plist"
