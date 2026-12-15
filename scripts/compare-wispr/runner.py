@@ -6,7 +6,7 @@
   compare-wispr status                     exit 0 if a run is active, 3 if not; reads run.json only
   compare-wispr toggle                     stop if a run is live, else start dictation
 
-Each run gets ~/.owo/products/speak/compare/<UTC timestamp>-<mode>/ (0700) holding audio.wav, ffmpeg.log,
+Each run gets ~/Documents/owo-compare/<UTC timestamp>-<mode>/ (0700; $OWO_COMPARE_DIR overrides the root) holding audio.wav, ffmpeg.log,
 owo-speak-raw.json, wispr-raw.json and index.md. Run state lives in run.json next to the run folders, so stop and
 toggle work from a hotkey with no terminal open. Success prints one JSON object on stdout. Failure prints
 {"error", "kind"} on stderr and exits 1, after stopping whatever had started and writing index.md with the error.

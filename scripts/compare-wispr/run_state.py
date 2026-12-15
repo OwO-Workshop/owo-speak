@@ -3,10 +3,12 @@ path without starting Python; this module serves `runner.py status` and the runn
 """
 
 import json
+import os
 import sys
 from pathlib import Path
 
-COMPARE_DIRECTORY = Path.home() / ".owo" / "products" / "speak" / "compare"
+# Run folders, run.json and run.lock. Must match the compare-wispr sh entry point.
+COMPARE_DIRECTORY = Path(os.environ.get("OWO_COMPARE_DIR") or Path.home() / "Documents" / "owo-compare")
 STATE_FILE_NAME = "run.json"
 EXIT_NO_ACTIVE_RUN = 3
 

@@ -20,19 +20,19 @@ compare-wispr toggle            # stop if a run is live, else start dictation
 
 Output is one JSON object on stdout. Errors (exit 1) print `{"error", "kind"}` on stderr.
 
-Live-run state is the file `~/.owo/products/speak/compare/run.json`. It exists only while a run is active, and a run counts as active while it exists, even if ffmpeg died: `stop` is what cleans a broken run up. `compare-wispr` is a POSIX sh script that answers `status` itself by checking that file, with no Python, no owod and no Wispr: 8.2 ms median and 13.2 ms max over 50 runs on an M-series Mac, and a test holds it under 20 ms. OwO Macros calls it on every ⌘O with a 100 ms timeout. Every other command runs `runner.py` with `python3`.
+Runs go under `~/Documents/owo-compare/`, or `$OWO_COMPARE_DIR` when set. OwO Macros runs the command with `zsh -lc`, so set `OWO_COMPARE_DIR` in `~/.zshenv` or `~/.zprofile`, not `~/.zshrc`. Live-run state is the file `run.json` in that root. It exists only while a run is active, and a run counts as active while it exists, even if ffmpeg died: `stop` is what cleans a broken run up. `compare-wispr` is a POSIX sh script that answers `status` itself by checking that file, with no Python, no owod and no Wispr: 8.2 ms median and 13.2 ms max over 50 runs on an M-series Mac, and a test holds it under 20 ms. OwO Macros calls it on every ⌘O with a 100 ms timeout. Every other command runs `runner.py` with `python3`.
 
 OwO Macros finds the command in `$OWO_COMPARE_WISPR`, then `PATH`, then `OwO Speak.app/Contents/Resources/scripts/compare-wispr`, which `scripts/bundle-app.sh` and `scripts/build-release-app.sh` install. The planned hotkey: ⌘O ×2 runs `start`, and a single ⌘O runs `status` first, then `stop` when it exits 0, and otherwise passes ⌘O on to the app. From a checkout, run `scripts/compare-wispr/compare-wispr`.
 
 ## What a run does
 
-- **start:** makes `~/.owo/products/speak/compare/<UTC timestamp>-<mode>/` (0700), turns Speak's `speak.auto_paste` off so text doesn't land twice, starts `ffmpeg` on the default mic, starts Speak (`dictation_start` or `meeting_start`), then toggles Wispr hands-free on.
+- **start:** makes `<root>/<UTC timestamp>-<mode>/` (0700), turns Speak's `speak.auto_paste` off so text doesn't land twice, starts `ffmpeg` on the default mic, starts Speak (`dictation_start` or `meeting_start`), then toggles Wispr hands-free on.
 - **stop:** toggles Wispr off, stops `ffmpeg`, stops Speak and reads its record, puts auto-paste back, then reads Wispr's History rows from 2 s before start to stop (waiting up to 20 s for Wispr to write them).
 - **On failure:** stops whatever had started, puts auto-paste back, still writes `index.md` with the error, and exits 1. A failed meeting start stops Speak's meeting, which leaves a short meeting record in Speak.
 - **Auto-paste:** turned off as one owod config batch and put back with `config.undo`, so it returns to exactly what it was. If you change it during a run, the undo fails and your setting stays. If Speak is still transcribing 10 minutes after stop, auto-paste stays off (it would paste into the focused app) and `index.md` says to turn it back on.
 - **Long transcriptions:** owod caps one call at 30 s. When Speak's stop takes longer, the runner waits for Speak to go idle and takes the newest record written since the run started.
 
-Run state lives in `~/.owo/products/speak/compare/run.json`, so `stop` and `toggle` work from a hotkey with no terminal open. If a run crashed, `compare-wispr stop` cleans it up.
+Run state lives in `<root>/run.json`, so `stop` and `toggle` work from a hotkey with no terminal open. If a run crashed, `compare-wispr stop` cleans it up.
 
 ## The run folder
 

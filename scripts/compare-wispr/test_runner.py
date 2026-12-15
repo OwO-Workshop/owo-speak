@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -465,26 +466,41 @@ class ShellStatusTests(unittest.TestCase):
 
     entry_point = Path(__file__).resolve().parent / "compare-wispr"
 
-    def run_status(self, home):
+    def run_status(self, home, extra_environment=None):
         started = time.perf_counter()
         result = subprocess.run([str(self.entry_point), "status"], capture_output=True, text=True,
-                                env={"HOME": str(home), "PATH": "/usr/bin:/bin"})
+                                env={"HOME": str(home), "PATH": "/usr/bin:/bin", **(extra_environment or {})})
         return result, time.perf_counter() - started
+
+    def python_state_path(self, environment):
+        """Where run_state.py puts run.json under this environment, from a fresh interpreter."""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", "import run_state; print(run_state.COMPARE_DIRECTORY / run_state.STATE_FILE_NAME)"],
+            capture_output=True, text=True, cwd=Path(__file__).resolve().parent, env=environment, check=True)
+        return Path(result.stdout.strip())
 
     def test_status_follows_the_state_file_run_state_py_uses(self):
         with tempfile.TemporaryDirectory() as home:
             result, _seconds = self.run_status(home)
             self.assertEqual((result.returncode, json.loads(result.stdout)), (3, {"active": False}))
-            with unittest.mock.patch.object(Path, "home", return_value=Path(home)):
-                state_path = Path.home() / ".owo" / "products" / "speak" / "compare" / runner.STATE_FILE_NAME
-            self.assertEqual(state_path.relative_to(home), runner.COMPARE_DIRECTORY.relative_to(Path.home()) /
-                             runner.STATE_FILE_NAME)
+            state_path = self.python_state_path({"HOME": home})
+            self.assertEqual(state_path, Path(home) / "Documents" / "owo-compare" / "run.json")
             state_path.parent.mkdir(parents=True)
             state_path.write_text("{}")
             result, _seconds = self.run_status(home)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(json.loads(result.stdout)["active"])
             self.assertEqual(sorted(path.name for path in state_path.parent.iterdir()), ["run.json"])
+
+    def test_owo_compare_dir_overrides_the_root_for_sh_and_python(self):
+        with tempfile.TemporaryDirectory() as home:
+            override = Path(home) / "elsewhere"
+            self.assertEqual(self.python_state_path({"HOME": home, "OWO_COMPARE_DIR": str(override)}),
+                             override / "run.json")
+            override.mkdir()
+            (override / "run.json").write_text("{}")
+            result, _seconds = self.run_status(home, {"OWO_COMPARE_DIR": str(override)})
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_status_runs_in_under_20_ms(self):
         with tempfile.TemporaryDirectory() as home:

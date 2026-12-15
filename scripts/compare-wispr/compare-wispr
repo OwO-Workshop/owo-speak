@@ -2,7 +2,7 @@
 # compare-wispr start [dictation|meeting] | stop | status | toggle. Exit codes and the state file: README.md.
 # status is answered here, without Python start-up, because OwO Macros calls it on every ⌘O with a 100 ms timeout.
 # A run is active while run.json exists, even if ffmpeg died: stop is what cleans a broken run up.
-state_file="$HOME/.owo/products/speak/compare/run.json"  # must match run_state.py
+state_file="${OWO_COMPARE_DIR:-$HOME/Documents/owo-compare}/run.json"  # must match run_state.py
 if [ "$#" -eq 1 ] && [ "$1" = status ]; then
   if [ -f "$state_file" ]; then
     printf '{"active": true, "state_file": "%s"}\n' "$state_file"
