@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Wispr Flow adapter for side-by-side dictation comparison.
+
+Commands (each prints one JSON object on stdout; on failure prints {"error", "kind"} on stderr and exits 1):
+
+  wispr.py start                      toggle Wispr hands-free dictation on   -> {"action": "start", "at": <UTC ISO>}
+  wispr.py stop                       toggle Wispr hands-free dictation off  -> {"action": "stop", "at": <UTC ISO>}
+  wispr.py read --since T --until T [--wait-seconds N]
+                                      -> {"store": <path>, "since", "until", "entries": [<History row>, ...]}
+
+Each entry holds every column of Wispr's History row (asrText, formattedText, app, timestamp, ...), plus
+"timestamp_utc". BLOB columns (audio, screenshot, builtInAudio) come back as {"bytes", "sha256"}.
+The store layout is written up in docs/wispr-flow-store.md. Never writes to Wispr's files.
+"""
+
+import argparse
+import hashlib
+import json
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+WISPR_DIRECTORY = Path.home() / "Library" / "Application Support" / "Wispr Flow"
+WISPR_STORE_PATH = WISPR_DIRECTORY / "flow.sqlite"
+WISPR_CONFIG_PATH = WISPR_DIRECTORY / "config.json"
+WISPR_PROCESS_NAME = "Wispr Flow"
+WISPR_HANDS_FREE_ACTION = "popo"  # Wispr's internal name for the hands-free toggle; default binding is Fn+Space
+ADAPTER_CONFIG_PATH = Path.home() / ".owo" / "products" / "speak" / "compare" / "wispr.json"
+
+REQUIRED_HISTORY_COLUMNS = {"transcriptEntityId", "asrText", "formattedText", "timestamp", "app"}
+WISPR_TIMESTAMP_FORMATS = ("%Y-%m-%d %H:%M:%S.%f %z", "%Y-%m-%d %H:%M:%S %z")
+FN_KEY_CODE = 63
+MODIFIER_NAMES_BY_KEY_CODE = {
+    54: "command", 55: "command",
+    56: "shift", 60: "shift",
+    58: "option", 61: "option",
+    59: "control", 62: "control",
+}
+
+HOW_TO_SET_SHORTCUT = (
+    "In Wispr Flow open Settings > Shortcuts > Hands-free mode and record a shortcut without Fn, "
+    "for example Control+Option+Command+D. Then write the same keys, as macOS key codes joined by '+' "
+    "(Wispr's own format, e.g. \"2+55+58+59\"), to {path} as {{\"hands_free_shortcut\": \"2+55+58+59\"}}. "
+    "Wispr keeps its binding under prefs.user.shortcuts in {wispr_config}."
+)
+
+
+class WisprError(Exception):
+    kind = "wispr_error"
+
+
+class ShortcutError(WisprError):
+    kind = "shortcut_not_usable"
+
+
+class NotRunningError(WisprError):
+    kind = "wispr_not_running"
+
+
+class NoEntryError(WisprError):
+    kind = "no_entry_in_window"
+
+
+class FormatError(WisprError):
+    kind = "store_format_changed"
+
+
+# ---- shortcut ----------------------------------------------------------------------------------
+
+
+def parse_key_codes(shortcut_text):
+    try:
+        return sorted(int(part) for part in str(shortcut_text).split("+"))
+    except ValueError as error:
+        raise ShortcutError(f"shortcut {shortcut_text!r} is not key codes joined by '+': {error}") from error
+
+
+def load_hands_free_shortcut(adapter_config_path=ADAPTER_CONFIG_PATH, wispr_config_path=WISPR_CONFIG_PATH):
+    """Return (key_code, [modifier names]) for Wispr's hands-free toggle, or raise ShortcutError saying how to fix it."""
+    how_to = HOW_TO_SET_SHORTCUT.format(path=adapter_config_path, wispr_config=wispr_config_path)
+    try:
+        adapter_shortcut = json.loads(Path(adapter_config_path).read_text()).get("hands_free_shortcut")
+    except FileNotFoundError:
+        adapter_shortcut = None
+    except (OSError, ValueError, AttributeError) as error:
+        raise ShortcutError(f"cannot read {adapter_config_path}: {error}. {how_to}") from error
+    if not adapter_shortcut:
+        raise ShortcutError(f"Hands-free shortcut is not set. {how_to}")
+    key_codes = parse_key_codes(adapter_shortcut)
+    if FN_KEY_CODE in key_codes:
+        raise ShortcutError(f"shortcut {adapter_shortcut} uses Fn, which can't be posted reliably. {how_to}")
+
+    try:
+        wispr_shortcuts = json.loads(Path(wispr_config_path).read_text())["prefs"]["user"]["shortcuts"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise FormatError(f"cannot read prefs.user.shortcuts from {wispr_config_path}: {error}") from error
+    wispr_bindings = [keys for keys, action in wispr_shortcuts.items() if action == WISPR_HANDS_FREE_ACTION]
+    if not wispr_bindings:
+        raise ShortcutError(f"Wispr has no hands-free shortcut bound. {how_to}")
+    if key_codes not in [parse_key_codes(keys) for keys in wispr_bindings]:
+        raise ShortcutError(
+            f"shortcut {adapter_shortcut} does not match Wispr's hands-free binding {wispr_bindings}. {how_to}"
+        )
+
+    modifiers = sorted({MODIFIER_NAMES_BY_KEY_CODE[code] for code in key_codes if code in MODIFIER_NAMES_BY_KEY_CODE})
+    other_keys = [code for code in key_codes if code not in MODIFIER_NAMES_BY_KEY_CODE]
+    if len(other_keys) != 1:
+        raise ShortcutError(f"shortcut {adapter_shortcut} must have exactly one non-modifier key. {how_to}")
+    return other_keys[0], modifiers
+
+
+def applescript_for_shortcut(key_code, modifiers):
+    using = ", ".join(f"{modifier} down" for modifier in modifiers)
+    suffix = f" using {{{using}}}" if using else ""
+    return f'tell application "System Events" to key code {key_code}{suffix}'
+
+
+def run_command(command):
+    try:
+        return subprocess.run(command, capture_output=True, text=True)
+    except OSError as error:
+        raise WisprError(f"cannot run {command[0]}: {error}") from error
+
+
+def ensure_wispr_running():
+    result = run_command(["pgrep", "-x", WISPR_PROCESS_NAME])
+    if result.returncode != 0:
+        raise NotRunningError(f"Wispr Flow is not running (pgrep -x {WISPR_PROCESS_NAME!r} found nothing). Open it first.")
+
+
+def toggle_hands_free(action):
+    """Post Wispr's hands-free shortcut once. start and stop are the same keypress; the name is for the log."""
+    key_code, modifiers = load_hands_free_shortcut()
+    ensure_wispr_running()
+    result = run_command(["osascript", "-e", applescript_for_shortcut(key_code, modifiers)])
+    if result.returncode != 0:
+        raise WisprError(
+            f"posting the shortcut failed: {result.stderr.strip()}. "
+            "The app running this script needs Accessibility access (System Settings > Privacy & Security > Accessibility)."
+        )
+    return {"action": action, "at": datetime.now(timezone.utc).isoformat()}
+
+
+# ---- history -----------------------------------------------------------------------------------
+
+
+def parse_wispr_timestamp(text):
+    for timestamp_format in WISPR_TIMESTAMP_FORMATS:
+        try:
+            return datetime.strptime(str(text), timestamp_format).astimezone(timezone.utc)
+        except ValueError:
+            continue
+    raise FormatError(f"History.timestamp {text!r} is not in a known format {WISPR_TIMESTAMP_FORMATS}")
+
+
+def json_value(value):
+    if isinstance(value, bytes):
+        return {"bytes": len(value), "sha256": hashlib.sha256(value).hexdigest()}
+    return value
+
+
+def read_entries(store_path, since, until):
+    """Return every History row whose timestamp is in [since, until] (aware datetimes), oldest first.
+
+    Reads a private copy of the store and its WAL, so Wispr's files (even flow.sqlite-shm) are never opened for writing.
+    """
+    store_path = Path(store_path)
+    if not store_path.is_file():
+        raise FormatError(f"Wispr store {store_path} not found")
+    with tempfile.TemporaryDirectory() as copy_directory:
+        copy_path = Path(copy_directory) / store_path.name
+        write_ahead_log = store_path.with_name(store_path.name + "-wal")
+        try:
+            shutil.copy2(store_path, copy_path)
+            if write_ahead_log.is_file():
+                shutil.copy2(write_ahead_log, copy_path.with_name(copy_path.name + "-wal"))
+        except OSError as error:
+            raise WisprError(f"cannot copy Wispr store {store_path}: {error}") from error
+        try:
+            with sqlite3.connect(copy_path) as connection:
+                return select_window(connection, since, until)
+        except sqlite3.DatabaseError as error:
+            raise FormatError(f"cannot read History from {store_path}: {error}") from error
+
+
+def select_window(connection, since, until):
+    columns = {row[1] for row in connection.execute("SELECT * FROM pragma_table_info('History')")}
+    missing = REQUIRED_HISTORY_COLUMNS - columns
+    if missing:
+        raise FormatError(f"History table missing or changed: no column(s) {sorted(missing)}")
+    # shortcut: parses every row's timestamp in Python; push the filter into SQL if History grows past ~100k rows.
+    ids_in_window = [
+        entity_id
+        for entity_id, timestamp_text in connection.execute("SELECT transcriptEntityId, timestamp FROM History")
+        if timestamp_text is not None and since <= parse_wispr_timestamp(timestamp_text) <= until
+    ]
+    if not ids_in_window:
+        raise NoEntryError(f"no Wispr History entry between {since.isoformat()} and {until.isoformat()}")
+    placeholders = ",".join("?" * len(ids_in_window))
+    cursor = connection.execute(f"SELECT * FROM History WHERE transcriptEntityId IN ({placeholders})", ids_in_window)
+    names = [description[0] for description in cursor.description]
+    entries = [
+        {**{name: json_value(value) for name, value in zip(names, row)},
+         "timestamp_utc": parse_wispr_timestamp(row[names.index("timestamp")]).isoformat()}
+        for row in cursor
+    ]
+    return sorted(entries, key=lambda entry: entry["timestamp_utc"])
+
+
+def wait_for_entries(store_path, since, until, wait_seconds):
+    """read_entries over [since, until + wait_seconds], polling for at most wait_seconds from now.
+
+    Wispr writes the History row after it finishes transcribing, which can be a few seconds after stop.
+    """
+    window_end = until + timedelta(seconds=wait_seconds)
+    give_up_at = time.monotonic() + wait_seconds
+    while True:
+        try:
+            return read_entries(store_path, since, window_end)
+        except NoEntryError:
+            if time.monotonic() >= give_up_at:
+                raise
+            time.sleep(1)
+
+
+# ---- command line ------------------------------------------------------------------------------
+
+
+def parse_utc(text):
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"not an ISO 8601 time: {text!r}") from error
+    if moment.tzinfo is None:
+        raise argparse.ArgumentTypeError(f"time {text!r} needs a UTC offset, e.g. 2026-12-15T16:00:00Z")
+    return moment.astimezone(timezone.utc)
+
+
+def main(arguments=None):
+    parser = argparse.ArgumentParser(description="Wispr Flow adapter (see module docstring).")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("start", help="start Wispr hands-free dictation")
+    commands.add_parser("stop", help="stop Wispr hands-free dictation")
+    read = commands.add_parser("read", help="print Wispr History entries in a time window as JSON")
+    read.add_argument("--since", type=parse_utc, required=True, help="window start, ISO 8601 with offset")
+    read.add_argument("--until", type=parse_utc, required=True, help="window end (the run's stop time)")
+    read.add_argument("--wait-seconds", type=float, default=20, help="extra time past --until to wait for Wispr's entry")
+    read.add_argument("--store", type=Path, default=WISPR_STORE_PATH, help=argparse.SUPPRESS)
+    options = parser.parse_args(arguments)
+
+    try:
+        if options.command == "read":
+            entries = wait_for_entries(options.store, options.since, options.until, options.wait_seconds)
+            output = {"store": str(options.store), "since": options.since.isoformat(),
+                      "until": options.until.isoformat(), "entries": entries}
+        else:
+            output = toggle_hands_free(options.command)
+    except WisprError as error:
+        print(json.dumps({"error": str(error), "kind": error.kind}), file=sys.stderr)
+        return 1
+    print(json.dumps(output, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
