@@ -1204,7 +1204,7 @@ public struct SpeakCollapsedSpec: Sendable, Equatable {
         width: Double = SpeakSkinLayout.minimizedWidth,
         height: Double = SpeakSkinLayout.minimizedHeight,
         idleMotif: String,
-        hintText: String = "⌘O"
+        hintText: String = "⌘⇧D"
     ) {
         self.width = width
         self.height = height
@@ -1596,7 +1596,7 @@ public struct SpeakBiomeVisualSpec: Sendable, Equatable {
         return 1.0 - (1.0 - linear) * (1.0 - linear)
     }
 
-    /// Left-to-right warm-up bar wave during the first `280ms` of `.listening` so pressing `⌘O` feels alive immediately.
+    /// Left-to-right warm-up bar wave during the first `280ms` of `.listening` so pressing `⌘⇧D` feels alive immediately.
     public static func listeningWarmupBand(index: Int, phaseMs: UInt64, reduceMotion: Bool) -> Float {
         guard let progress = entryProgress(phaseMs: phaseMs, durationMs: 280, reduceMotion: reduceMotion) else {
             return 0.0
@@ -2928,7 +2928,7 @@ public struct PixelBiomeSkin: SpeakSkin {
 
     private func subLabelText(for state: SpeakState) -> String {
         switch state {
-        case .idle: return "\(biome.shortTag) · ⌘O"
+        case .idle: return "\(biome.shortTag) · ⌘⇧D"
         case .listening: return "ESC CANCEL"
         case .transcribing: return "LOCAL ANE"
         case .done: return biome.shortTag

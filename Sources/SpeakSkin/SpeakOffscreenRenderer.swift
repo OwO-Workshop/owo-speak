@@ -288,7 +288,7 @@ public enum SpeakOffscreenRenderer {
         }
 
         // Persistent 2-button dock
-        let dictTitle = isDictating ? "End Dictation" : "Start Dictation (⌘O)"
+        let dictTitle = isDictating ? "End Dictation" : "Start Dictation (⌘⇧D)"
         prims.append(.fillRoundedRect(
             x: layout.dockDictationButton.x, y: layout.dockDictationButton.y,
             width: layout.dockDictationButton.width, height: layout.dockDictationButton.height,

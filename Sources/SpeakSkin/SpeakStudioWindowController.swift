@@ -145,7 +145,7 @@ public final class SpeakStudioViewModel {
     }
 
     public var dictationButtonTitle: String {
-        isDictating ? "End Dictation" : "Start Dictation (⌘O)"
+        isDictating ? "End Dictation" : "Start Dictation (⌘⇧D)"
     }
 
     public var meetingButtonTitle: String {
@@ -922,7 +922,7 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
             buildRecordsList(
                 records: viewModel.dictations,
                 isMeetingTab: false,
-                emptyMessage: "No saved dictations yet. Press ⌘O or Start Dictation.",
+                emptyMessage: "No saved dictations yet. Press ⌘⇧D or Start Dictation.",
                 tokens: tokens,
                 isFun: isFun,
                 controlRadius: controlRadius

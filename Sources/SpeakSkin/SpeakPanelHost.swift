@@ -1032,10 +1032,11 @@ public struct LiveHotkeyDecision: Sendable, Equatable {
     }
 }
 
-/// Pure, testable push-to-talk (`Fn` hold), toggle/double-tap hands-free (`⌘O`), and `Esc` cancel state machine.
+/// Pure, testable push-to-talk (`Fn` hold), toggle/double-tap hands-free (`⌘⇧D`), and `Esc` cancel state machine.
 public struct LiveHotkeyStateMachine: Sendable, Equatable {
     public static let fnKeyCode: UInt16 = 63
-    public static let oKeyCode: UInt16 = 31
+    /// `D`: ⌘⇧D toggles dictation. ⌘O belongs to OwO Macros, so Speak never touches it.
+    public static let dictationKeyCode: UInt16 = 2
     public static let escKeyCode: UInt16 = 53
     public static let defaultMinHoldDurationMs: UInt64 = 180
     public static let defaultDoubleTapWindowMs: UInt64 = 350
@@ -1044,7 +1045,7 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
     private enum Mode: Sendable, Equatable {
         case idle
         case holdFn(pressedAtMs: UInt64)
-        case cmdOToggle(startedAtMs: UInt64?, lockedHandsFree: Bool)
+        case dictationChordToggle(startedAtMs: UInt64?, lockedHandsFree: Bool)
     }
 
     public let minHoldDurationMs: UInt64
@@ -1060,7 +1061,7 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
     }
 
     public var isLockedHandsFree: Bool {
-        if case .cmdOToggle(_, let locked) = mode {
+        if case .dictationChordToggle(_, let locked) = mode {
             return locked
         }
         return false
@@ -1084,7 +1085,7 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
     public mutating func syncExternalState(isListening: Bool) {
         if isListening {
             if mode == .idle {
-                mode = .cmdOToggle(startedAtMs: nil, lockedHandsFree: true)
+                mode = .dictationChordToggle(startedAtMs: nil, lockedHandsFree: true)
             }
         } else {
             mode = .idle
@@ -1131,35 +1132,37 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
             return LiveHotkeyDecision(action: .cancelDictation, shouldConsume: true)
         }
 
-        // Strict ⌘O interception: plain 'o' and multi-modifier chords (⌘⇧O, ⌘⌥O, etc.) always pass through.
+        // Strict ⌘⇧D interception: plain 'd' and every other D chord (⌘D, ⌘⌥⇧D, etc.) always pass through.
         let isHoldingFn: Bool
         if case .holdFn = mode { isHoldingFn = true } else { isHoldingFn = false }
-        let isCmdO = (keyCode == Self.oKeyCode) && (masked == .command || (isHoldingFn && masked == [.command, .function]))
-        guard isCmdO else {
+        let dictationModifiers: NSEvent.ModifierFlags = [.command, .shift]
+        let isDictationChord = (keyCode == Self.dictationKeyCode)
+            && (masked == dictationModifiers || (isHoldingFn && masked == dictationModifiers.union(.function)))
+        guard isDictationChord else {
             return LiveHotkeyDecision(action: .none, shouldConsume: false)
         }
 
-        // Always swallow ⌘O (including repeats and double-tap lock) so the focused app never triggers File->Open.
+        // Always swallow ⌘⇧D (including repeats and double-tap lock) so the focused app never sees it.
         guard !isRepeat else {
             return LiveHotkeyDecision(action: .none, shouldConsume: true)
         }
 
         switch mode {
         case .idle:
-            mode = .cmdOToggle(startedAtMs: nowMs, lockedHandsFree: false)
-            return LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_o"), shouldConsume: true)
+            mode = .dictationChordToggle(startedAtMs: nowMs, lockedHandsFree: false)
+            return LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_shift_d"), shouldConsume: true)
         case .holdFn:
             // Promote to hands-free locked toggle so releasing Fn does not cut off dictation.
-            mode = .cmdOToggle(startedAtMs: nowMs, lockedHandsFree: true)
+            mode = .dictationChordToggle(startedAtMs: nowMs, lockedHandsFree: true)
             return LiveHotkeyDecision(action: .none, shouldConsume: true)
-        case .cmdOToggle(let startedAtMs, let lockedHandsFree):
-            // 2nd ⌘O (or 2nd O while holding ⌘) within doubleTapWindowMs locks hands-free instead of immediately stopping.
+        case .dictationChordToggle(let startedAtMs, let lockedHandsFree):
+            // 2nd ⌘⇧D (or 2nd D while holding ⌘⇧) within doubleTapWindowMs locks hands-free instead of immediately stopping.
             if !lockedHandsFree,
                let startMs = startedAtMs,
                nowMs >= startMs,
                (nowMs - startMs) <= doubleTapWindowMs
             {
-                mode = .cmdOToggle(startedAtMs: startMs, lockedHandsFree: true)
+                mode = .dictationChordToggle(startedAtMs: startMs, lockedHandsFree: true)
                 return LiveHotkeyDecision(action: .none, shouldConsume: true)
             }
             mode = .idle
@@ -1177,7 +1180,7 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
     }
 }
 
-/// Active global hotkey monitor backed by `CGEventTap` (swallowing `⌘O` and active `Esc` before focused apps see them),
+/// Active global hotkey monitor backed by `CGEventTap` (swallowing `⌘⇧D` and active `Esc` before focused apps see them),
 /// with automatic graceful fallback to `NSEvent` global/local monitors when `CGEventTap` cannot be created.
 @MainActor
 public final class LiveHotkeyMonitor {
@@ -1245,7 +1248,7 @@ public final class LiveHotkeyMonitor {
 
         isUsingEventTap = false
         onFallbackWarning?(
-            "Warning: CGEventTap unavailable (grant Accessibility permission to swallow ⌘O); falling back to NSEvent monitor."
+            "Warning: CGEventTap unavailable (grant Accessibility permission to swallow ⌘⇧D); falling back to NSEvent monitor."
         )
         installNSEventFallbackMonitors()
         return false
@@ -1307,7 +1310,7 @@ public final class LiveHotkeyMonitor {
             return shouldConsume ? nil : Unmanaged.passUnretained(event)
         }
 
-        // `.defaultTap` is required so returning `nil` swallows ⌘O before focused apps see File->Open.
+        // `.defaultTap` is required so returning `nil` swallows ⌘⇧D before focused apps see it.
         guard let port = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
