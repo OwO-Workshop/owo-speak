@@ -188,11 +188,15 @@ class ShortcutTests(unittest.TestCase):
 
     def test_matching_shortcut_loads(self):
         self.write_configs("59+55+2", {"58+55+59+2": "dismiss", "2+55+59": "popo"})
-        self.assertEqual(self.load(), (2, ["command", "control"]))
+        self.assertEqual(self.load(), (2, [55, 59]))
 
-    def test_unset_adapter_shortcut_refuses_and_says_how(self):
-        self.write_configs(None, {"2+55+59": "popo"})
-        with self.assertRaisesRegex(wispr.ShortcutError, "Hands-free"):
+    def test_unset_adapter_shortcut_defaults_to_control_option_command_space(self):
+        self.write_configs(None, {"49+63": "popo", "49+55+58+59": "popo"})
+        self.assertEqual(self.load(), (49, [55, 58, 59]))
+
+    def test_default_shortcut_not_bound_in_wispr_refuses_and_says_how(self):
+        self.write_configs(None, {"49+63": "popo"})
+        with self.assertRaisesRegex(wispr.ShortcutError, "Hands-free mode"):
             self.load()
 
     def test_fn_shortcut_refuses(self):
@@ -220,10 +224,18 @@ class ShortcutTests(unittest.TestCase):
         with self.assertRaisesRegex(wispr.ShortcutError, "one non-modifier key"):
             self.load()
 
-    def test_applescript_for_shortcut(self):
+    def test_key_events_press_modifiers_then_key_then_release_in_reverse(self):
+        command, control = 0x100000, 0x40000
         self.assertEqual(
-            wispr.applescript_for_shortcut(2, ["command", "control"]),
-            'tell application "System Events" to key code 2 using {command down, control down}',
+            wispr.key_events_for_shortcut(2, [55, 59]),
+            [
+                (55, True, command),
+                (59, True, command | control),
+                (2, True, command | control),
+                (2, False, command | control),
+                (59, False, command),
+                (55, False, 0),
+            ],
         )
 
 

@@ -37,16 +37,18 @@ Not yet checked against a real row (History was empty when this was written): th
 
 ## Shortcuts: `config.json`
 
-`prefs.user.shortcuts` maps macOS key codes joined by `+` (sorted) to an action, e.g.:
+`prefs.user.shortcuts` maps macOS key codes joined by `+` (sorted) to an action. One action can have several bindings, e.g.:
 
 ```json
-{"53": "dismiss", "63": "ptt", "49+63": "popo", "59+63": "lens"}
+{"53": "dismiss", "63": "ptt", "49+63": "popo", "49+55+58+59": "popo", "46+58": "open_meeting_recorder"}
 ```
 
-`popo` is the hands-free toggle (one keypress starts, the next stops, so `start` while Wispr is already listening turns it off). Its default, `49+63`, is Space+Fn. Fn (63) can't be posted as a synthetic key event, so the adapter needs a hands-free shortcut without Fn, set in Wispr and copied to `~/.owo/products/speak/compare/wispr.json`:
+`popo` is the hands-free toggle. One keypress starts and the next stops, so `start` while Wispr is already listening turns it off. Its default binding, `49+63`, is Space+Fn. Fn (63) can't be posted as a synthetic key event, so the adapter posts a second binding without Fn. By default that is Control+Option+Command+Space (`49+55+58+59`). To use another one, bind it to hands-free in Wispr and name it in `~/.owo/products/speak/compare/wispr.json`:
 
 ```json
 {"hands_free_shortcut": "2+55+58+59"}
 ```
+
+The adapter refuses to post a shortcut that Wispr doesn't bind to `popo`. It posts keyboard CGEvents (modifiers down, key down and up, modifiers up) to the HID event tap. The app that runs it, a terminal or owod, needs Accessibility access. Without it, `start` fails before posting anything.
 
 Common key codes: 55/54 Command, 56/60 Shift, 58/61 Option, 59/62 Control, 63 Fn, 49 Space, 2 D.

@@ -19,6 +19,8 @@ The store layout is written up in docs/wispr-flow-store.md. Never writes to Wisp
 
 import argparse
 import contextlib
+import ctypes
+import ctypes.util
 import hashlib
 import json
 import math
@@ -41,19 +43,22 @@ ADAPTER_CONFIG_PATH = Path.home() / ".owo" / "products" / "speak" / "compare" / 
 REQUIRED_HISTORY_COLUMNS = {"transcriptEntityId", "asrText", "formattedText", "timestamp", "app"}
 WISPR_TIMESTAMP_FORMATS = ("%Y-%m-%d %H:%M:%S.%f %z", "%Y-%m-%d %H:%M:%S %z")
 COPY_ATTEMPTS = 3
+DEFAULT_HANDS_FREE_SHORTCUT = "49+55+58+59"  # Control+Option+Command+Space
 FN_KEY_CODE = 63
-MODIFIER_NAMES_BY_KEY_CODE = {
-    54: "command", 55: "command",
-    56: "shift", 60: "shift",
-    58: "option", 61: "option",
-    59: "control", 62: "control",
+COMMAND_FLAG, SHIFT_FLAG, OPTION_FLAG, CONTROL_FLAG = 0x100000, 0x20000, 0x80000, 0x40000  # CGEventFlags
+EVENT_FLAG_BY_MODIFIER_KEY_CODE = {
+    54: COMMAND_FLAG, 55: COMMAND_FLAG,
+    56: SHIFT_FLAG, 60: SHIFT_FLAG,
+    58: OPTION_FLAG, 61: OPTION_FLAG,
+    59: CONTROL_FLAG, 62: CONTROL_FLAG,
 }
+HID_EVENT_TAP = 0
 
 HOW_TO_SET_SHORTCUT = (
-    "In Wispr Flow open Settings > Shortcuts > Hands-free mode and record a shortcut without Fn, "
-    "for example Control+Option+Command+D. Then write the same keys, as macOS key codes joined by '+' "
-    "(Wispr's own format, e.g. \"2+55+58+59\"), to {path} as {{\"hands_free_shortcut\": \"2+55+58+59\"}}. "
-    "Wispr keeps its binding under prefs.user.shortcuts in {wispr_config}."
+    "In Wispr Flow open Settings > Shortcuts > Hands-free mode and add a shortcut without Fn. The adapter "
+    "uses Control+Option+Command+Space (\"49+55+58+59\") unless {path} names another as "
+    "{{\"hands_free_shortcut\": \"<macOS key codes joined by '+'>\"}}, Wispr's own format. "
+    "Wispr keeps its bindings under prefs.user.shortcuts in {wispr_config}."
 )
 
 
@@ -92,7 +97,7 @@ def parse_key_codes(shortcut_text):
 
 
 def load_hands_free_shortcut(adapter_config_path=ADAPTER_CONFIG_PATH, wispr_config_path=WISPR_CONFIG_PATH):
-    """Return (key_code, [modifier names]) for Wispr's hands-free toggle, or raise ShortcutError saying how to fix it."""
+    """Return (key_code, [modifier key codes]) for Wispr's hands-free toggle, or raise ShortcutError saying how to fix it."""
     how_to = HOW_TO_SET_SHORTCUT.format(path=adapter_config_path, wispr_config=wispr_config_path)
     try:
         adapter_shortcut = json.loads(Path(adapter_config_path).read_text()).get("hands_free_shortcut")
@@ -100,8 +105,7 @@ def load_hands_free_shortcut(adapter_config_path=ADAPTER_CONFIG_PATH, wispr_conf
         adapter_shortcut = None
     except (OSError, ValueError, AttributeError) as error:
         raise ShortcutError(f"cannot read {adapter_config_path}: {error}. {how_to}") from error
-    if not adapter_shortcut:
-        raise ShortcutError(f"Hands-free shortcut is not set. {how_to}")
+    adapter_shortcut = adapter_shortcut or DEFAULT_HANDS_FREE_SHORTCUT
     key_codes = parse_key_codes(adapter_shortcut)
     if FN_KEY_CODE in key_codes:
         raise ShortcutError(f"shortcut {adapter_shortcut} uses Fn, which can't be posted reliably. {how_to}")
@@ -120,17 +124,54 @@ def load_hands_free_shortcut(adapter_config_path=ADAPTER_CONFIG_PATH, wispr_conf
             f"shortcut {adapter_shortcut} does not match Wispr's hands-free binding {wispr_bindings}. {how_to}"
         )
 
-    modifiers = sorted({MODIFIER_NAMES_BY_KEY_CODE[code] for code in key_codes if code in MODIFIER_NAMES_BY_KEY_CODE})
-    other_keys = [code for code in key_codes if code not in MODIFIER_NAMES_BY_KEY_CODE]
+    modifiers = [code for code in key_codes if code in EVENT_FLAG_BY_MODIFIER_KEY_CODE]
+    other_keys = [code for code in key_codes if code not in EVENT_FLAG_BY_MODIFIER_KEY_CODE]
     if len(other_keys) != 1:
         raise ShortcutError(f"shortcut {adapter_shortcut} must have exactly one non-modifier key. {how_to}")
     return other_keys[0], modifiers
 
 
-def applescript_for_shortcut(key_code, modifiers):
-    using = ", ".join(f"{modifier} down" for modifier in modifiers)
-    suffix = f" using {{{using}}}" if using else ""
-    return f'tell application "System Events" to key code {key_code}{suffix}'
+def key_events_for_shortcut(key_code, modifier_key_codes):
+    """(key code, is key down, flags) for a real-looking chord: modifiers down, key down/up, modifiers up in reverse."""
+    held_flags = [0]
+    for code in modifier_key_codes:
+        held_flags.append(held_flags[-1] | EVENT_FLAG_BY_MODIFIER_KEY_CODE[code])
+    all_flags = held_flags[-1]
+    presses = [(code, True, flags) for code, flags in zip(modifier_key_codes, held_flags[1:])]
+    releases = [(code, False, flags) for code, flags in reversed(list(zip(modifier_key_codes, held_flags[:-1])))]
+    return presses + [(key_code, True, all_flags), (key_code, False, all_flags)] + releases
+
+
+def post_key_events(key_events):
+    """Post keyboard CGEvents to the HID tap. The calling app (terminal, owod) needs Accessibility access."""
+    core_graphics_path = ctypes.util.find_library("CoreGraphics")
+    core_foundation_path = ctypes.util.find_library("CoreFoundation")
+    if not core_graphics_path or not core_foundation_path:
+        raise WisprError("CoreGraphics not found; posting key events needs macOS")
+    try:
+        core_graphics = ctypes.CDLL(core_graphics_path)
+        core_foundation = ctypes.CDLL(core_foundation_path)
+    except OSError as error:
+        raise WisprError(f"cannot load CoreGraphics: {error}") from error
+    core_graphics.CGPreflightPostEventAccess.restype = ctypes.c_bool
+    core_graphics.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
+    core_graphics.CGEventCreateKeyboardEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool]
+    core_graphics.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    core_graphics.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    core_foundation.CFRelease.argtypes = [ctypes.c_void_p]
+    if not core_graphics.CGPreflightPostEventAccess():
+        raise WisprError(
+            "this process may not post key events. Give the app running it (your terminal, or owod) Accessibility "
+            "access in System Settings > Privacy & Security > Accessibility, then restart that app."
+        )
+    for key_code, is_key_down, flags in key_events:
+        event = core_graphics.CGEventCreateKeyboardEvent(None, key_code, is_key_down)
+        if not event:
+            raise WisprError(f"CGEventCreateKeyboardEvent failed for key code {key_code}")
+        core_graphics.CGEventSetFlags(event, flags)
+        core_graphics.CGEventPost(HID_EVENT_TAP, event)
+        core_foundation.CFRelease(event)
+        time.sleep(0.01)
 
 
 def run_command(command):
@@ -150,12 +191,7 @@ def toggle_hands_free(action):
     """Post Wispr's hands-free shortcut once. start and stop are the same keypress; the name is for the log."""
     key_code, modifiers = load_hands_free_shortcut()
     ensure_wispr_running()
-    result = run_command(["osascript", "-e", applescript_for_shortcut(key_code, modifiers)])
-    if result.returncode != 0:
-        raise WisprError(
-            f"posting the shortcut failed: {result.stderr.strip()}. "
-            "The app running this script needs Accessibility access (System Settings > Privacy & Security > Accessibility)."
-        )
+    post_key_events(key_events_for_shortcut(key_code, modifiers))
     return {"action": action, "at": datetime.now(timezone.utc).isoformat()}
 
 
