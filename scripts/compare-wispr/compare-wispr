@@ -1,18 +1,30 @@
-#!/usr/bin/env python3
-"""compare-wispr entry point. Usage: compare-wispr start dictation|meeting | stop | toggle (see runner.py)."""
+#!/bin/sh
+# compare-wispr start [dictation|meeting] | stop | status | toggle. Exit codes and the state file: README.md.
+# status is answered here, without Python start-up, because OwO Macros calls it on every ⌘O with a 100 ms timeout.
+# A run is active while run.json exists, even if ffmpeg died: stop is what cleans a broken run up.
+state_file="$HOME/.owo/products/speak/compare/run.json"  # must match run_state.py
+if [ "$#" -eq 1 ] && [ "$1" = status ]; then
+  if [ -f "$state_file" ]; then
+    printf '{"active": true, "state_file": "%s"}\n' "$state_file"
+    exit 0
+  fi
+  printf '{"active": false}\n'
+  exit 3
+fi
 
-import sys
-from pathlib import Path
-
-sys.dont_write_bytecode = True  # no __pycache__ inside the signed app bundle
-here = Path(__file__).resolve().parent
-sys.path[:0] = [str(here), str(here / "compare-wispr-lib")]  # repo layout, then the app bundle's layout
-
-import run_state  # noqa: E402
-
-if sys.argv[1:] == ["status"]:  # OwO Macros calls this on every ⌘O, so skip runner.py's slower imports
-    sys.exit(run_state.status_main())
-
-import runner  # noqa: E402
-
-sys.exit(runner.main())
+entry_point="$0"
+while [ -L "$entry_point" ]; do  # installed on PATH as a symlink: find the real file next to its modules
+  link_target=$(readlink "$entry_point")
+  case "$link_target" in
+    /*) entry_point="$link_target" ;;
+    *) entry_point="$(dirname "$entry_point")/$link_target" ;;
+  esac
+done
+script_directory=$(cd "$(dirname "$entry_point")" && pwd -P)
+for module_directory in "$script_directory" "$script_directory/compare-wispr-lib"; do  # repo layout, then app bundle
+  if [ -f "$module_directory/runner.py" ]; then
+    exec /usr/bin/env python3 -B "$module_directory/runner.py" "$@"  # -B: no __pycache__ inside the signed app
+  fi
+done
+printf '{"error": "runner.py not found next to %s", "kind": "install_broken"}\n' "$entry_point" >&2
+exit 1

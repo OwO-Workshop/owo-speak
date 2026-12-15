@@ -1,6 +1,5 @@
-"""Where compare-wispr keeps its live-run state, and the cheap `status` check OwO Macros runs on every ⌘O.
-
-Imports only json and pathlib, so `compare-wispr status` doesn't pay for runner.py's imports.
+"""Where compare-wispr keeps its live-run state. The `compare-wispr` sh entry point answers `status` from the same
+path without starting Python; this module serves `runner.py status` and the runner itself.
 """
 
 import json

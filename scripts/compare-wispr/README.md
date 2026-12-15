@@ -20,7 +20,7 @@ compare-wispr toggle            # stop if a run is live, else start dictation
 
 Output is one JSON object on stdout. Errors (exit 1) print `{"error", "kind"}` on stderr.
 
-Live-run state is the file `~/.owo/products/speak/compare/run.json`. It exists only while a run is active. `status` reads only that file (no owod, no Wispr) and takes about 30 ms with Homebrew's `python3`, so it's cheap enough to call on every keypress.
+Live-run state is the file `~/.owo/products/speak/compare/run.json`. It exists only while a run is active, and a run counts as active while it exists, even if ffmpeg died: `stop` is what cleans a broken run up. `compare-wispr` is a POSIX sh script that answers `status` itself by checking that file, with no Python, no owod and no Wispr: 8.2 ms median and 13.2 ms max over 50 runs on an M-series Mac, and a test holds it under 20 ms. OwO Macros calls it on every ⌘O with a 100 ms timeout. Every other command runs `runner.py` with `python3`.
 
 OwO Macros finds the command in `$OWO_COMPARE_WISPR`, then `PATH`, then `OwO Speak.app/Contents/Resources/scripts/compare-wispr`, which `scripts/bundle-app.sh` and `scripts/build-release-app.sh` install. The planned hotkey: ⌘O ×2 runs `start`, and a single ⌘O runs `status` first, then `stop` when it exits 0, and otherwise passes ⌘O on to the app. From a checkout, run `scripts/compare-wispr/compare-wispr`.
 

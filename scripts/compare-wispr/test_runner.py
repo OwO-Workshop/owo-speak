@@ -7,6 +7,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 import unittest.mock
 from datetime import datetime, timedelta, timezone
@@ -457,6 +458,38 @@ class AutoPasteOwodCallTests(unittest.TestCase):
                                               "batch_id": batch_id}),
             unittest.mock.call("config.undo", {"batch_id": batch_id}),
         ])
+
+
+class ShellStatusTests(unittest.TestCase):
+    """`compare-wispr status` is answered in sh, so OwO Macros' 100 ms timeout on every ⌘O never fires."""
+
+    entry_point = Path(__file__).resolve().parent / "compare-wispr"
+
+    def run_status(self, home):
+        started = time.perf_counter()
+        result = subprocess.run([str(self.entry_point), "status"], capture_output=True, text=True,
+                                env={"HOME": str(home), "PATH": "/usr/bin:/bin"})
+        return result, time.perf_counter() - started
+
+    def test_status_follows_the_state_file_run_state_py_uses(self):
+        with tempfile.TemporaryDirectory() as home:
+            result, _seconds = self.run_status(home)
+            self.assertEqual((result.returncode, json.loads(result.stdout)), (3, {"active": False}))
+            with unittest.mock.patch.object(Path, "home", return_value=Path(home)):
+                state_path = Path.home() / ".owo" / "products" / "speak" / "compare" / runner.STATE_FILE_NAME
+            self.assertEqual(state_path.relative_to(home), runner.COMPARE_DIRECTORY.relative_to(Path.home()) /
+                             runner.STATE_FILE_NAME)
+            state_path.parent.mkdir(parents=True)
+            state_path.write_text("{}")
+            result, _seconds = self.run_status(home)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(json.loads(result.stdout)["active"])
+            self.assertEqual(sorted(path.name for path in state_path.parent.iterdir()), ["run.json"])
+
+    def test_status_runs_in_under_20_ms(self):
+        with tempfile.TemporaryDirectory() as home:
+            fastest = min(self.run_status(home)[1] for _attempt in range(5))
+        self.assertLess(fastest, 0.020, f"fastest of 5 status runs took {fastest * 1000:.1f} ms")
 
 
 class BundleTests(unittest.TestCase):
