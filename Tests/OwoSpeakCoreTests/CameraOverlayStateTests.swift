@@ -165,6 +165,9 @@ final class CameraOverlayStateTests: XCTestCase {
         XCTAssertEqual(camStatusSpec.riskTier, .readOnly)
         XCTAssertEqual(camStatusSpec.idempotent, true)
 
+        let request = try XCTUnwrap(manifest.commands.first { $0.name == "speak.setup_request" })
+        XCTAssertEqual(request.riskTier, .write)
+        XCTAssertNotEqual(request.idempotent, true)
         let camSetSpec = try XCTUnwrap(manifest.commands.first { $0.name == "speak.camera_overlay_set" })
         XCTAssertEqual(camSetSpec.riskTier, .write)
         XCTAssertEqual(camSetSpec.idempotent, true)

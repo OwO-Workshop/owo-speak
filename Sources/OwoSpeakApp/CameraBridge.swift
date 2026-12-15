@@ -7,6 +7,7 @@ import Foundation
 import OwoSpeakCore
 import SpeakSkin
 @preconcurrency import SystemExtensions
+@preconcurrency import Speech
 
 // MARK: - Live Physical Camera Capture Backend (AVCaptureSession)
 
@@ -81,6 +82,9 @@ private final class LiveAVCaptureBackend: NSObject, CameraCaptureBackend, AVCapt
             self.onFrame = onFrame
             self.session = captureSession
             captureSession.startRunning()
+            guard captureSession.isRunning else {
+                throw CameraBridgeError.captureSetupFailed("camera session did not start")
+            }
         }
     }
 
@@ -484,8 +488,8 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
     private var bridgeController: CameraBridgeController?
     private let onWarning: (@Sendable (String) -> Void)?
 
-    private var _isExtensionActive = false
-    private var _needsUserApproval = false
+    private var activation: CameraExtensionStatus = .notInstalled
+    private var stopped = false
     private var _onStatusChanged: (@MainActor @Sendable () -> Void)?
 
     init(
@@ -500,13 +504,19 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
 
         let compositor = CameraOverlayCompositor(skinGuard: skinGuard)
         let sink = LiveCMIOSinkBackend(
+            // CMIO delivers these on the sink's serial queue. Both handlers call
+            // back into that queue synchronously, so deliver in order on main.
             onSubscriberCountChanged: { [weak self] count in
-                self?.bridgeController?.updateSubscriberCount(count)
+                DispatchQueue.main.async {
+                    guard let self, !self.stopped else { return }
+                    self.bridgeController?.updateSubscriberCount(count)
+                }
             },
             onDevicePresenceChanged: { [weak self] present in
-                self?.setExtensionRuntimeFlags(active: present, needsApproval: present ? false : nil)
-                if present {
-                    self?.bridgeController?.republishOverlayState()
+                DispatchQueue.main.async {
+                    guard let self, !self.stopped else { return }
+                    self.setActivation(present ? .active : .notInstalled)
+                    if present { self.bridgeController?.republishOverlayState() }
                 }
             }
         )
@@ -517,7 +527,10 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
             compositor: compositor,
             onWarning: onWarning
         )
-        sink.startObserving()
+    }
+
+    func startObserving() {
+        sinkBackend?.startObserving()
     }
 
     var onStatusChanged: (@MainActor @Sendable () -> Void)? {
@@ -525,43 +538,79 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
         set { stateLock.withLock { _onStatusChanged = newValue } }
     }
 
-    func currentExtensionStatus(bundleURL: URL = Bundle.main.bundleURL) -> CameraExtensionStatus {
-        let (active, needsApproval) = stateLock.withLock { (_isExtensionActive, _needsUserApproval) }
-        return activationGuard.evaluate(
-            bundleURL: bundleURL,
-            isExtensionActive: active || (sinkBackend?.isVirtualDevicePresent ?? false),
-            needsUserApproval: needsApproval
-        )
+    func setupStatus() -> SpeakSetupStatus {
+        let present = sinkBackend?.isVirtualDevicePresent ?? false
+        let eligible = activationGuard.evaluate(bundleURL: Bundle.main.bundleURL, isExtensionActive: present)
+        let state = stateLock.withLock { activation }
+        let status = eligible == .notInstalled && state != .active ? state : eligible
+        return SpeakSetupStatus(permissions: .current(), extensionStatus: status, devicePresent: present,
+                                capturing: bridgeController?.isCapturing ?? false,
+                                subscribers: bridgeController?.subscriberCount ?? 0)
     }
 
     func updateOverlayState(_ state: CameraOverlayState) {
         bridgeController?.updateOverlayState(state)
     }
 
-    /// Invoked from Studio Settings (`Enable` / `Approve` action button).
-    func handleStudioAction(bundleURL: URL = Bundle.main.bundleURL) {
-        let status = currentExtensionStatus(bundleURL: bundleURL)
-        switch status {
-        case .notInstalled:
-            requestCameraPermissionIfNeeded()
-            requestActivation(bundleURL: bundleURL)
-        case .needsApproval:
-            openCameraExtensionApprovalSettings()
-        case .unsupportedLocation:
-            onWarning?("Warning: OwO Speak Camera Extension requires OwO Speak.app to be installed in /Applications/.")
-        case .devBuildNoExtension:
-            onWarning?("Warning: OwO Speak Camera Extension is not embedded in this dev build.")
-        case .active:
-            break
+    func performSetup(_ target: SpeakSetupTarget, completion: @escaping @Sendable () -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.stopped else { completion(); return }
+            let finish: @Sendable () -> Void = { [weak self] in
+                completion()
+                DispatchQueue.main.async {
+                    guard let self, !self.stopped else { return }
+                    self.recheckCameraAccess()
+                    self.onStatusChanged?()
+                }
+            }
+            let state = self.setupStatus()
+            switch target {
+            case .camera, .microphone:
+                let camera = target == .camera
+                let permission = camera ? state.permissions.camera : state.permissions.microphone
+                if permission == .notDetermined {
+                    AVCaptureDevice.requestAccess(for: camera ? .video : .audio) { _ in finish() }
+                    return
+                }
+                if permission == .denied { self.openSettings(camera ? "Camera" : "Microphone") }
+            case .speech:
+                if state.permissions.speech == .notDetermined {
+                    SFSpeechRecognizer.requestAuthorization { _ in finish() }
+                    return
+                }
+                if state.permissions.speech == .denied { self.openSettings("SpeechRecognition") }
+            case .accessibility:
+                self.openSettings("Accessibility")
+            case .cameraExtension:
+                if state.extensionStatus == .needsApproval {
+                    self.openSettings(nil)
+                } else if state.permissions.cameraGranted && CameraExtensionActivationGuard.canActivate(state.extensionStatus) {
+                    self.requestActivation()
+                }
+            }
+            finish()
         }
     }
 
-    func requestActivation(bundleURL: URL = Bundle.main.bundleURL) {
-        let status = currentExtensionStatus(bundleURL: bundleURL)
-        guard CameraExtensionActivationGuard.canActivate(status) else {
-            onWarning?("Warning: refusing camera extension activation in status '\(status.rawValue)'.")
+    @MainActor
+    private func openSettings(_ privacy: String?) {
+        let destination = privacy.map { "com.apple.preference.security?Privacy_\($0)" } ?? "com.apple.LoginItems-Settings.extension"
+        guard let url = URL(string: "x-apple.systempreferences:\(destination)"), NSWorkspace.shared.open(url) else {
+            onWarning?("Warning: could not open System Settings for \(destination)")
             return
         }
+    }
+
+    @MainActor
+    func recheckCameraAccess() {
+        if !stopped, let bridgeController, bridgeController.subscriberCount > 0, !bridgeController.isCapturing,
+           AVCaptureDevice.authorizationStatus(for: .video) == .authorized {
+            bridgeController.updateSubscriberCount(bridgeController.subscriberCount)
+        }
+    }
+
+    private func requestActivation() {
+        setActivation(.activating)
         let req = OSSystemExtensionRequest.activationRequest(
             forExtensionWithIdentifier: CameraBridgeConstants.extensionBundleIdentifier,
             queue: extensionQueue
@@ -570,16 +619,9 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
         OSSystemExtensionManager.shared.submitRequest(req)
     }
 
-    func requestDeactivation() {
-        let req = OSSystemExtensionRequest.deactivationRequest(
-            forExtensionWithIdentifier: CameraBridgeConstants.extensionBundleIdentifier,
-            queue: extensionQueue
-        )
-        req.delegate = self
-        OSSystemExtensionManager.shared.submitRequest(req)
-    }
-
+    @MainActor
     func stop() {
+        stopped = true
         bridgeController?.shutdown()
         sinkBackend?.stopObserving()
     }
@@ -597,7 +639,7 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
 
     func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
         _ = request
-        setExtensionRuntimeFlags(active: false, needsApproval: true)
+        setActivation(.needsApproval)
         onWarning?("owo-speak camera extension awaiting user approval in System Settings -> Login Items & Extensions.")
     }
 
@@ -605,57 +647,28 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
         _ = request
         switch result {
         case .completed:
-            setExtensionRuntimeFlags(active: true, needsApproval: false)
+            setActivation(sinkBackend?.isVirtualDevicePresent == true ? .active : .activating)
         case .willCompleteAfterReboot:
-            setExtensionRuntimeFlags(active: false, needsApproval: false)
+            setActivation(.restartRequired)
             onWarning?("owo-speak camera extension update will complete after reboot.")
         @unknown default:
-            setExtensionRuntimeFlags(active: false, needsApproval: false)
+            setActivation(.activationFailed)
         }
     }
 
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: any Error) {
         _ = request
-        setExtensionRuntimeFlags(active: false, needsApproval: false)
+        setActivation(.activationFailed)
         onWarning?("Warning: owo-speak camera extension request failed: \(error)")
     }
 
     // MARK: - Helpers
 
-    private func setExtensionRuntimeFlags(active: Bool, needsApproval: Bool?) {
-        let callback: (@MainActor @Sendable () -> Void)? = stateLock.withLock {
-            _isExtensionActive = active
-            if let needsApproval {
-                _needsUserApproval = needsApproval
-            }
+    private func setActivation(_ status: CameraExtensionStatus) {
+        let callback = stateLock.withLock {
+            activation = status
             return _onStatusChanged
         }
-        if let callback {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    callback()
-                }
-            }
-        }
-    }
-
-    private func requestCameraPermissionIfNeeded() {
-        guard AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined else { return }
-        AVCaptureDevice.requestAccess(for: .video) { [weak self] _ in
-            guard let callback = self?.onStatusChanged else { return }
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    callback()
-                }
-            }
-        }
-    }
-
-    private func openCameraExtensionApprovalSettings() {
-        DispatchQueue.main.async {
-            if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
-                NSWorkspace.shared.open(url)
-            }
-        }
+        if let callback { DispatchQueue.main.async { callback() } }
     }
 }

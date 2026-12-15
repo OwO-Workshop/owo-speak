@@ -476,11 +476,26 @@ public final class SpeakController: @unchecked Sendable {
             ),
             CommandSpec(
                 name: "speak.camera_status",
-                description: "Return current virtual camera overlay state and active appearance metadata.",
+                description: "Read overlay preferences and live window setup, camera discovery, permission and capture states.",
                 inputSchema: emptyObjectSchema,
                 outputSchema: [:],
                 riskTier: .readOnly,
                 idempotent: true
+            ),
+            CommandSpec(
+                name: "speak.setup_request",
+                description: "Ask macOS for a permission, open its settings or activate the camera extension. Check camera_status after user approval.",
+                inputSchema: [
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "required": .array([.string("target")]),
+                    "properties": .object(["target": .object([
+                        "type": .string("string"),
+                        "enum": .array(["microphone", "speech", "camera", "accessibility", "camera_extension"].map(JSONValue.string)),
+                    ])]),
+                ],
+                outputSchema: [:],
+                riskTier: .write
             ),
             CommandSpec(
                 name: "speak.camera_overlay_set",

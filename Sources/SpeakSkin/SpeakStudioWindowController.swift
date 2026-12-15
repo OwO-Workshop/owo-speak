@@ -1,37 +1,20 @@
 import AppKit
-import ApplicationServices
-@preconcurrency import AVFoundation
 import CoreGraphics
 import Foundation
 import OwoSpeakCore
-@preconcurrency import Speech
 
-/// Read-only macOS privacy permission statuses displayed in the Settings tab.
-public struct SpeakPermissionsSnapshot: Sendable, Equatable, Hashable {
-    public let micGranted: Bool
-    public let speechGranted: Bool
-    public let accessibilityTrusted: Bool
-    public let cameraGranted: Bool
-
-    public init(
-        micGranted: Bool,
-        speechGranted: Bool,
-        accessibilityTrusted: Bool,
-        cameraGranted: Bool = false
-    ) {
-        self.micGranted = micGranted
-        self.speechGranted = speechGranted
-        self.accessibilityTrusted = accessibilityTrusted
-        self.cameraGranted = cameraGranted
-    }
-
-    public static func current() -> SpeakPermissionsSnapshot {
-        SpeakPermissionsSnapshot(
-            micGranted: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
-            speechGranted: SFSpeechRecognizer.authorizationStatus() == .authorized,
-            accessibilityTrusted: AXIsProcessTrusted(),
-            cameraGranted: AVCaptureDevice.authorizationStatus(for: .video) == .authorized
-        )
+extension CameraExtensionStatus {
+    func label(permissions: SpeakPermissionsSnapshot) -> String {
+        switch self {
+        case .active: return permissions.cameraGranted ? "Available" : "Camera access needed"
+        case .needsApproval: return "Approval needed"
+        case .notInstalled: return permissions.cameraGranted ? "Not Installed" : "Allow camera first"
+        case .unsupportedLocation: return "Move app to /Applications"
+        case .devBuildNoExtension: return "Install full app in /Applications"
+        case .activating: return "Waiting for camera"
+        case .activationFailed: return "Could not activate"
+        case .restartRequired: return "Restart Mac"
+        }
     }
 }
 
@@ -115,9 +98,7 @@ public final class SpeakStudioViewModel {
     private let onToggleDictationAction: @MainActor () -> Void
     private let onToggleMeetingAction: @MainActor () -> Void
     private let onUpdateSettingAction: @MainActor (String, JSONValue) throws -> SpeakRuntimeConfig
-    private let onOpenSystemSettingsAction: @MainActor () -> Void
     private let onRevealVaultAction: @MainActor (URL) -> Void
-    private let onCameraOverlayActionHandler: @MainActor () -> Void
 
     public var onDidChange: (@MainActor () -> Void)?
 
@@ -133,9 +114,7 @@ public final class SpeakStudioViewModel {
         onToggleDictation: @escaping @MainActor () -> Void = {},
         onToggleMeeting: @escaping @MainActor () -> Void = {},
         onUpdateSetting: @escaping @MainActor (String, JSONValue) throws -> SpeakRuntimeConfig,
-        onOpenSystemSettings: @escaping @MainActor () -> Void = SpeakStudioViewModel.defaultOpenSystemSettings,
-        onRevealVault: @escaping @MainActor (URL) -> Void = SpeakStudioViewModel.defaultRevealVault,
-        onCameraOverlayAction: @escaping @MainActor () -> Void = SpeakStudioViewModel.defaultOpenCameraSettings
+        onRevealVault: @escaping @MainActor (URL) -> Void = SpeakStudioViewModel.defaultRevealVault
     ) {
         self.actions = actions
         self.skin = skin
@@ -150,9 +129,7 @@ public final class SpeakStudioViewModel {
         self.onToggleDictationAction = onToggleDictation
         self.onToggleMeetingAction = onToggleMeeting
         self.onUpdateSettingAction = onUpdateSetting
-        self.onOpenSystemSettingsAction = onOpenSystemSettings
         self.onRevealVaultAction = onRevealVault
-        self.onCameraOverlayActionHandler = onCameraOverlayAction
     }
 
     public var windowLevel: NSWindow.Level {
@@ -188,28 +165,16 @@ public final class SpeakStudioViewModel {
     }
 
     public var cameraExtensionStatusLabel: String {
-        switch cameraExtensionStatus {
-        case .active:
-            return "Active"
-        case .needsApproval:
-            return "Needs Approval"
-        case .notInstalled:
-            return "Not Installed"
-        case .unsupportedLocation:
-            return "Move to /Applications"
-        case .devBuildNoExtension:
-            return "Dev Build"
-        }
+        cameraExtensionStatus.label(permissions: permissions)
     }
 
     public var cameraExtensionActionTitle: String? {
+        guard permissions.cameraGranted else { return nil }
         switch cameraExtensionStatus {
-        case .notInstalled:
-            return "Enable"
-        case .needsApproval:
-            return "Approve"
-        case .active, .unsupportedLocation, .devBuildNoExtension:
-            return nil
+        case .notInstalled: return "Enable"
+        case .needsApproval: return "Approve"
+        case .activationFailed: return "Retry"
+        default: return nil
         }
     }
 
@@ -444,16 +409,28 @@ public final class SpeakStudioViewModel {
         }
     }
 
-    public func openSystemSettings() {
-        onOpenSystemSettingsAction()
-    }
-
     public func revealVault() {
         onRevealVaultAction(actions.vaultDirectory)
     }
 
-    public func triggerCameraOverlayAction() {
-        onCameraOverlayActionHandler()
+    public func requestSetup(_ target: SpeakSetupTarget) async {
+        do {
+            try await actions.requestSetup(target)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = "Setup failed: \(error)"
+        }
+        refreshCameraExtensionStatus()
+    }
+
+    public func setOverlay(_ enabled: Bool) async {
+        do {
+            try await actions.setOverlay(enabled)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = "Camera overlay failed: \(error)"
+        }
+        onDidChange?()
     }
 
     public func refreshCameraExtensionStatus() {
@@ -497,20 +474,8 @@ public final class SpeakStudioViewModel {
         return pb.setString(text, forType: .string)
     }
 
-    public static func defaultOpenSystemSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
     public static func defaultRevealVault(_ url: URL) {
         NSWorkspace.shared.activateFileViewerSelecting([url])
-    }
-
-    public static func defaultOpenCameraSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
-            NSWorkspace.shared.open(url)
-        }
     }
 }
 
@@ -717,6 +682,9 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
         rootView.addSubview(dividerView)
         rootView.addSubview(headerDividerView)
         panel.contentView = rootView
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(recheckPermissions), name: NSWindow.didBecomeKeyNotification, object: panel
+        )
 
         if let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
             let x = (visible.midX - layout.width / 2.0).rounded()
@@ -941,6 +909,8 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
     }
 
     private func rebuildContentPane(tokens: SpeakThemeTokens, isFun: Bool, controlRadius: CGFloat) {
+        let settingsOffset = (contentHostView.subviews.first as? NSScrollView)
+            .flatMap { $0.identifier?.rawValue == "settings" ? $0.contentView.bounds.origin : nil }
         for subview in contentHostView.subviews {
             subview.removeFromSuperview()
         }
@@ -970,6 +940,13 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
             buildSnippetsView(tokens: tokens, isFun: isFun, controlRadius: controlRadius)
         case .settings:
             buildSettingsView(tokens: tokens, isFun: isFun, controlRadius: controlRadius)
+            if let scroll = contentHostView.subviews.first as? NSScrollView {
+                let permissions = viewModel.permissions
+                let needsAudio = !permissions.micGranted || !permissions.speechGranted
+                let initialY = needsAudio ? max(0, scroll.documentView?.bounds.height ?? 0) - scroll.bounds.height : 0
+                scroll.contentView.scroll(to: settingsOffset ?? NSPoint(x: 0, y: max(0, initialY)))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
         }
     }
 
@@ -1308,110 +1285,47 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
             addRow(title: "Appearance", control: skinSeg)
         }
 
-        // 6. Camera Overlay (speak.camera_overlay) + extension readiness status & optional action button
-        let camRow = FlippedStudioView(frame: NSRect(x: 14, y: y, width: rowW, height: rowH))
-        camRow.wantsLayer = true
-        camRow.layer?.backgroundColor = Self.cgColor(tokens.panel)
-        camRow.layer?.cornerRadius = controlRadius
-        camRow.layer?.borderWidth = CGFloat(tokens.borderPx)
-        camRow.layer?.borderColor = Self.cgColor(tokens.border)
-
-        let camLabel = Self.makeLabel(frame: NSRect(x: 12, y: 10, width: 136, height: 18))
-        camLabel.stringValue = "Camera Overlay"
-        camLabel.font = Self.bodyFont(size: 12.5, monospace: isFun, bold: false)
-        camLabel.textColor = Self.nsColor(tokens.text)
-        camRow.addSubview(camLabel)
-
+        scroll.identifier = NSUserInterfaceItemIdentifier("settings")
         let camToggle = NSButton(checkboxWithTitle: "", target: self, action: #selector(handleCameraOverlayChanged(_:)))
         camToggle.frame = NSRect(x: rowW - 34, y: 9, width: 22, height: 20)
         camToggle.state = viewModel.config.cameraOverlay ? .on : .off
-        camRow.addSubview(camToggle)
+        camToggle.setAccessibilityLabel("Camera Overlay")
+        addRow(title: "Camera Overlay", control: camToggle)
 
-        var statusRightEdge = rowW - 44
-        if let actionTitle = viewModel.cameraExtensionActionTitle {
-            let actionW: CGFloat = 72
-            let actionBtn = Self.makeActionButton(
-                title: actionTitle,
-                frame: NSRect(x: statusRightEdge - actionW, y: 6, width: actionW, height: 26)
-            )
-            actionBtn.target = self
-            actionBtn.action = #selector(handleCameraOverlayActionTap(_:))
-            Self.styleButton(
-                actionBtn,
-                fill: tokens.panel2,
-                border: tokens.borderHi,
-                borderWidth: CGFloat(tokens.borderPx),
-                textColor: tokens.text,
-                font: Self.bodyFont(size: 11, monospace: isFun, bold: false),
-                cornerRadius: controlRadius
-            )
-            camRow.addSubview(actionBtn)
-            statusRightEdge -= (actionW + 8)
+        func setupRow(_ title: String, status: String, target: SpeakSetupTarget, action: String?) {
+            let area = FlippedStudioView(frame: NSRect(x: 153, y: 0, width: rowW - 165, height: rowH))
+            let width = area.bounds.width
+            let label = Self.makeLabel(frame: NSRect(x: 0, y: 10, width: width - (action == nil ? 0 : 92), height: 18))
+            label.stringValue = status
+            label.alignment = .right
+            label.font = Self.bodyFont(size: 11, monospace: isFun, bold: false)
+            label.textColor = Self.nsColor(tokens.text)
+            area.addSubview(label)
+            if let action {
+                let button = Self.makeActionButton(title: action, frame: NSRect(x: width - 84, y: 6, width: 84, height: 26))
+                button.identifier = NSUserInterfaceItemIdentifier(target.rawValue)
+                button.setAccessibilityLabel("\(title) · \(action)")
+                button.target = self
+                button.action = #selector(handleSetup(_:))
+                Self.styleButton(button, fill: tokens.panel2, border: tokens.borderHi,
+                                 borderWidth: CGFloat(tokens.borderPx), textColor: tokens.text,
+                                 font: Self.bodyFont(size: 11, monospace: isFun, bold: false), cornerRadius: controlRadius)
+                area.addSubview(button)
+            }
+            addRow(title: title, control: area)
         }
-
-        let statusX: CGFloat = 150
-        let statusLbl = Self.makeLabel(frame: NSRect(x: statusX, y: 11, width: max(60, statusRightEdge - statusX), height: 16))
-        statusLbl.stringValue = viewModel.cameraExtensionStatusLabel
-        statusLbl.alignment = .right
-        statusLbl.font = Self.bodyFont(size: 11, monospace: isFun, bold: false)
-        let camStatusColor: RGBA8Color
-        switch viewModel.cameraExtensionStatus {
-        case .active: camStatusColor = tokens.ok
-        case .needsApproval, .unsupportedLocation: camStatusColor = tokens.warn
-        case .notInstalled, .devBuildNoExtension: camStatusColor = tokens.muted
-        }
-        statusLbl.textColor = Self.nsColor(camStatusColor)
-        camRow.addSubview(statusLbl)
-
-        docView.addSubview(camRow)
-        y += rowH + 8
-
-        // 7. Read-only Permissions row (Mic, Speech, Camera, Accessibility) + System Settings button
-        let permRow = FlippedStudioView(frame: NSRect(x: 14, y: y, width: rowW, height: 42))
-        permRow.wantsLayer = true
-        permRow.layer?.backgroundColor = Self.cgColor(tokens.panel)
-        permRow.layer?.cornerRadius = controlRadius
-        permRow.layer?.borderWidth = CGFloat(tokens.borderPx)
-        permRow.layer?.borderColor = Self.cgColor(tokens.border)
-
-        let permSpecs: [(String, Bool, CGFloat, CGFloat)] = [
-            ("Mic", viewModel.permissions.micGranted, 10, 34),
-            ("Speech", viewModel.permissions.speechGranted, 60, 52),
-            ("Camera", viewModel.permissions.cameraGranted, 130, 54),
-            ("Accessibility", viewModel.permissions.accessibilityTrusted, 202, 86),
+        setupRow("Virtual Camera", status: viewModel.cameraExtensionStatusLabel, target: .cameraExtension,
+                 action: viewModel.cameraExtensionActionTitle)
+        let permissions = viewModel.permissions
+        let rows: [(String, SpeakSetupTarget, SpeakPermission)] = [
+            ("Camera", .camera, permissions.camera),
+            ("Microphone", .microphone, permissions.microphone),
+            ("Speech Recognition", .speech, permissions.speech),
+            ("Accessibility", .accessibility, permissions.accessibility),
         ]
-        for (name, granted, xPos, labelW) in permSpecs {
-            let dot = NSView(frame: NSRect(x: xPos, y: 16, width: 8, height: 8))
-            dot.wantsLayer = true
-            dot.layer?.backgroundColor = Self.cgColor(granted ? tokens.ok : tokens.warn)
-            dot.layer?.cornerRadius = isFun ? 0 : 4
-            permRow.addSubview(dot)
-
-            let lbl = Self.makeLabel(frame: NSRect(x: xPos + 12, y: 12, width: labelW, height: 18))
-            lbl.stringValue = name
-            lbl.font = Self.bodyFont(size: 11, monospace: isFun, bold: false)
-            lbl.textColor = Self.nsColor(tokens.text)
-            permRow.addSubview(lbl)
+        for (title, target, permission) in rows {
+            setupRow(title, status: permission.label, target: target, action: permission.actionTitle)
         }
-
-        let sysSettingsBtn = Self.makeActionButton(
-            title: "System Settings",
-            frame: NSRect(x: rowW - 114, y: 8, width: 104, height: 26)
-        )
-        sysSettingsBtn.target = self
-        sysSettingsBtn.action = #selector(handleOpenSystemSettingsTap(_:))
-        Self.styleButton(
-            sysSettingsBtn,
-            fill: tokens.panel2,
-            border: tokens.border,
-            borderWidth: CGFloat(tokens.borderPx),
-            textColor: tokens.text,
-            font: Self.bodyFont(size: 10.5, monospace: isFun, bold: false),
-            cornerRadius: controlRadius
-        )
-        permRow.addSubview(sysSettingsBtn)
-        docView.addSubview(permRow)
-        y += 50
 
         // 8. Vault path row (`~/.owo/products/speak`) + Reveal button
         let vaultRow = FlippedStudioView(frame: NSRect(x: 14, y: y, width: rowW, height: 38))
@@ -1566,15 +1480,18 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
     }
 
     @objc private func handleCameraOverlayChanged(_ sender: NSButton) {
-        _ = viewModel.updateSetting(key: "speak.camera_overlay", value: .bool(sender.state == .on))
+        let enabled = sender.state == .on
+        sender.state = viewModel.config.cameraOverlay ? .on : .off
+        Task { await viewModel.setOverlay(enabled) }
     }
 
-    @objc private func handleCameraOverlayActionTap(_ sender: Any?) {
-        viewModel.triggerCameraOverlayAction()
+    @objc private func recheckPermissions() {
+        if viewModel.selectedTab == .settings { viewModel.refreshCameraExtensionStatus() }
     }
 
-    @objc private func handleOpenSystemSettingsTap(_ sender: Any?) {
-        viewModel.openSystemSettings()
+    @objc private func handleSetup(_ sender: NSButton) {
+        guard let raw = sender.identifier?.rawValue, let target = SpeakSetupTarget(rawValue: raw) else { return }
+        Task { await viewModel.requestSetup(target) }
     }
 
     @objc private func handleRevealVaultTap(_ sender: Any?) {

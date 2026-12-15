@@ -157,6 +157,16 @@ fi
 plutil -lint "$DEST_APP/Contents/Info.plist"
 plutil -lint "$XPC_BUNDLE/Contents/Info.plist"
 plutil -lint "$SYSX_BUNDLE/Contents/Info.plist"
+# Match Xcode's camera extension template. Compile-only builds have no signing team.
+if [ "$UNSIGNED" -eq 0 ]; then
+  extension_id=$(plutil -extract CFBundleIdentifier raw "$SYSX_BUNDLE/Contents/Info.plist")
+  service=$(plutil -extract CMIOExtension.CMIOExtensionMachServiceName raw "$SYSX_BUNDLE/Contents/Info.plist")
+  team=$(codesign -dv "$SYSX_BUNDLE" 2>&1 | sed -n 's/^TeamIdentifier=//p')
+  if [ -z "$team" ] || [ "$team" = "not set" ] || [ "$service" != "$team.$extension_id" ]; then
+    echo "ERROR: camera extension Mach service must use the signing team and bundle identifier" >&2
+    exit 1
+  fi
+fi
 chmod -R go-w "$DEST_APP"
 # Strip macOS provenance/Finder xattrs AFTER plutil edits so downstream codesign never sees detritus.
 xattr -cr "$DEST_APP"

@@ -65,6 +65,8 @@ The dictation, meeting and snippet lists return a page that fits the 256 KiB Con
   - **Settings** — configure skin/biome/palette, pill position, encryption, and virtual camera overlay
 
 ### Virtual Camera Overlay (`CMIOExtension`)
+
+[Set up permissions, activate the camera and test a preview](docs/feature-map.md#virtual-camera-and-permissions).
 - **`CameraOverlayCompositor`**: Metal-accelerated per-biome Fun and Enterprise Boring overlays composited onto live video frames.
 - **Sandboxed `OwO Speak Camera` system extension**: Sink→Source `CMIOExtension` (`dev.owo-workshop.owo-speak.camera-extension.systemextension`).
 - **Demand-gated capture (`'owoc'`)**: Host webcam capture activates only while an external video app subscribes to `OwO Speak Camera` — **zero webcam LED when idle**.
@@ -74,7 +76,7 @@ The dictation, meeting and snippet lists return a page that fits the 256 KiB Con
 - **Isolated local vault**: Stored under `~/.owo/products/speak/` (`0700` directories, `0600` files) for dictations, meetings, and snippets.
 - **Snippets & trigger expansion**: Deterministic phrase-trigger replacement applied to transcripts.
 - **Opt-in encryption**: `AES-256-GCM` `.owoe` vault encryption backed by macOS Keychain.
-- **`owod` control plane (`OwoCtlSwift`)**: Exposes 26 `speak.*` RPC commands over `0600` `AF_UNIX` (`owod.sock`) — dictation, meetings, snippets, panel, skin, camera overlay, capture, inject, and status — plus lock-free `rms.f32x32.v1` shared-memory audio meter streaming (`4 KiB` seqlock slot over `SCM_RIGHTS`).
+- **`owod` control plane (`OwoCtlSwift`)**: Exposes 27 `speak.*` RPC commands over `0600` `AF_UNIX` (`owod.sock`) — dictation, meetings, snippets, panel, skin, camera overlay, capture, inject, and status — plus lock-free `rms.f32x32.v1` shared-memory audio meter streaming (`4 KiB` seqlock slot over `SCM_RIGHTS`).
 
 ## Verification
 

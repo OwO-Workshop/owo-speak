@@ -23,7 +23,7 @@
 	<key>CMIOExtension</key>
 	<dict>
 		<key>CMIOExtensionMachServiceName</key>
-		<string>dev.owo-workshop.owo-speak.camera-extension.cmio</string>
+		<string>$(TeamIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	</dict>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
