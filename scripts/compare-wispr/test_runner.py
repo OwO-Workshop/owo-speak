@@ -160,7 +160,7 @@ class RenderIndexTests(unittest.TestCase):
         index = runner.render_index(self.make_run())
         for expected in ["Mode | dictation", "2026-12-15T17:14:00+00:00", "Duration | 65.0 s",
                          "MacBook Pro Microphone", "OwO Speak version | 2.0.0", "Wispr Flow version | 1.6.1834",
-                         "Host | test-host", "[audio.wav](audio.wav)", "[owo-speak-raw.json](owo-speak-raw.json)",
+                         "Host | test-host", "| paste_source | wispr |", "[audio.wav](audio.wav)", "[owo-speak-raw.json](owo-speak-raw.json)",
                          "[wispr-raw.json](wispr-raw.json)", "| hello there world | hello their world |",
                          "hello [-their-] {+there+} world", "33.3%"]:
             self.assertIn(expected, index)
@@ -443,6 +443,20 @@ class SlowSpeakStopTests(unittest.TestCase):
         with self.assertRaises(runner.RunnerError):
             speak.stop_speak("dictation", START)
         self.assertEqual(speak.actions, [("dictation_stop", None)])
+
+
+class AutoPasteOwodCallTests(unittest.TestCase):
+    def test_auto_paste_is_turned_off_as_one_batch_and_restored_by_undoing_that_batch(self):
+        with unittest.mock.patch.object(runner, "owod_call", return_value={}) as owod_call:
+            services = runner.LiveServices()
+            batch_id = services.turn_auto_paste_off()
+            services.restore_auto_paste(batch_id)
+        self.assertRegex(batch_id, r"^compare-wispr-[0-9a-f]{32}$")  # owod batch ids: lowercase, digits, '-', <= 64
+        self.assertEqual(owod_call.call_args_list, [
+            unittest.mock.call("config.set", {"entries": [{"key": "speak.auto_paste", "value": False}],
+                                              "batch_id": batch_id}),
+            unittest.mock.call("config.undo", {"batch_id": batch_id}),
+        ])
 
 
 class BundleTests(unittest.TestCase):

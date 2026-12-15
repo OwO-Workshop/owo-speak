@@ -40,6 +40,7 @@ EXIT_NO_ACTIVE_RUN = run_state.EXIT_NO_ACTIVE_RUN
 read_state = run_state.read_state
 LOCK_FILE_NAME = "run.lock"
 MODES = ("dictation", "meeting")
+PASTE_SOURCE = "wispr"  # Wispr always pastes and can't be told not to, so Speak's auto-paste is off for the run
 WISPR_WINDOW_LEAD_SECONDS = 2  # Wispr stamps History.timestamp at its own start, a little before our toggle returns
 WISPR_WAIT_SECONDS = 20
 OWOD_SOCKET_PATH = Path(os.environ.get("OWO_HOME", Path.home() / ".owo")) / "global" / "run" / "owod.sock"
@@ -150,6 +151,7 @@ def render_index(run):
         f"| OwO Speak version | {table_cell(environment.get('speak_version'))} |",
         f"| Wispr Flow version | {table_cell(environment.get('wispr_version'))} |",
         f"| Host | {table_cell(environment.get('host'))} |",
+        f"| paste_source | {PASTE_SOURCE} |",
         f"| Word error rate | {rate_text} |",
         "",
         "Word error rate is OwO Speak measured against Wispr's raw `asrText`, after lowercasing and dropping punctuation.",

@@ -47,6 +47,10 @@ Run state lives in `~/.owo/products/speak/compare/run.json`, so `stop` and `togg
 
 The word error rate is Speak measured against Wispr's raw `asrText`, after lowercasing and dropping punctuation.
 
+## Who pastes
+
+Only one tool pastes into the focused text field during a run, and it's Wispr: Wispr has no setting to stop pasting. Speak's auto-paste is off for the whole run and restored on stop and on every failure path. The runner and OwO Macros never paste. `index.md` records `paste_source | wispr`. When Speak replaces Wispr later, Speak becomes the paster and Wispr leaves the loop.
+
 ## Meeting mode
 
 Meeting mode uses Wispr's hands-free toggle too, not its meeting recorder. The recorder shortcut (⌥M) only opens a window that needs a click to start, and its output (`meetings/<uuid>/refined.ndjson`) isn't read by the adapter yet.
