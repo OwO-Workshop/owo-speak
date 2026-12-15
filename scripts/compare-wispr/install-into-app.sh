@@ -9,5 +9,5 @@ SCRIPTS_DIR="$APP_DIR/Contents/Resources/scripts"
 
 install -d -m 0755 "$SCRIPTS_DIR" "$SCRIPTS_DIR/compare-wispr-lib"
 install -m 0755 "$SOURCE_DIR/compare-wispr" "$SCRIPTS_DIR/compare-wispr"
-install -m 0644 "$SOURCE_DIR/runner.py" "$SOURCE_DIR/wispr.py" "$SCRIPTS_DIR/compare-wispr-lib/"
+install -m 0644 "$SOURCE_DIR/run_state.py" "$SOURCE_DIR/runner.py" "$SOURCE_DIR/wispr.py" "$SCRIPTS_DIR/compare-wispr-lib/"
 [ -x "$SCRIPTS_DIR/compare-wispr" ] || { echo "ERROR: compare-wispr missing from $SCRIPTS_DIR" >&2; exit 1; }

@@ -8,6 +8,11 @@ sys.dont_write_bytecode = True  # no __pycache__ inside the signed app bundle
 here = Path(__file__).resolve().parent
 sys.path[:0] = [str(here), str(here / "compare-wispr-lib")]  # repo layout, then the app bundle's layout
 
+import run_state  # noqa: E402
+
+if sys.argv[1:] == ["status"]:  # OwO Macros calls this on every ⌘O, so skip runner.py's slower imports
+    sys.exit(run_state.status_main())
+
 import runner  # noqa: E402
 
 sys.exit(runner.main())

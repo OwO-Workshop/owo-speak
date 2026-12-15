@@ -1,8 +1,10 @@
 """compare-wispr runner: record one speech with OwO Speak and Wispr Flow at once, into one folder.
 
-  compare-wispr start dictation|meeting   start ffmpeg (default mic), Speak and Wispr hands-free; Speak auto-paste off
-  compare-wispr stop                      stop all three, restore auto-paste, write the run folder
-  compare-wispr toggle                    stop if a run is live, else start dictation (OwO Macros' ⌘O ×2)
+  compare-wispr start [dictation|meeting]  start ffmpeg (default mic), Speak and Wispr hands-free; Speak auto-paste
+                                           off. Default dictation. With a run already active: does nothing, exits 0
+  compare-wispr stop                       stop all three, restore auto-paste, write the run folder. No run: exit 3
+  compare-wispr status                     exit 0 if a run is active, 3 if not; reads run.json only
+  compare-wispr toggle                     stop if a run is live, else start dictation
 
 Each run gets ~/.owo/products/speak/compare/<UTC timestamp>-<mode>/ (0700) holding audio.wav, ffmpeg.log,
 owo-speak-raw.json, wispr-raw.json and index.md. Run state lives in run.json next to the run folders, so stop and
@@ -29,10 +31,13 @@ from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 
+import run_state
 import wispr
 
-COMPARE_DIRECTORY = Path.home() / ".owo" / "products" / "speak" / "compare"
-STATE_FILE_NAME = "run.json"
+COMPARE_DIRECTORY = run_state.COMPARE_DIRECTORY
+STATE_FILE_NAME = run_state.STATE_FILE_NAME
+EXIT_NO_ACTIVE_RUN = run_state.EXIT_NO_ACTIVE_RUN
+read_state = run_state.read_state
 LOCK_FILE_NAME = "run.lock"
 MODES = ("dictation", "meeting")
 WISPR_WINDOW_LEAD_SECONDS = 2  # Wispr stamps History.timestamp at its own start, a little before our toggle returns
@@ -183,20 +188,10 @@ def write_json(path, value):
     temporary_path.replace(path)
 
 
-def read_state(compare_directory):
-    state_path = compare_directory / STATE_FILE_NAME
-    try:
-        return json.loads(state_path.read_text())
-    except FileNotFoundError:
-        return None
-    except ValueError as error:
-        raise RunnerError(f"{state_path} is not valid JSON ({error}); delete it once nothing is recording",
-                          "state_corrupt") from error
-
-
 def start_run(mode, services, compare_directory, now):
     if read_state(compare_directory) is not None:
-        raise RunnerError("a compare run is already live; run `compare-wispr stop` first", "already_running")
+        _exit_code, live_run = run_state.status(compare_directory)
+        return {"action": "start", "already_running": True, **live_run}
     environment = services.describe_environment()  # before the clock: system_profiler can take seconds
     started_at = now()
     folder = compare_directory / f"{started_at:%Y%m%dT%H%M%SZ}-{mode}"
@@ -506,11 +501,18 @@ def default_input_device():
 def run(arguments, services, compare_directory, now):
     parser = wispr.JsonErrorArgumentParser(prog="compare-wispr", description="Speak vs Wispr compare runs.")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("start", help="start a run").add_argument("mode", choices=MODES)
+    commands.add_parser("start", help="start a run").add_argument("mode", choices=MODES, nargs="?",
+                                                                  default="dictation")
     commands.add_parser("stop", help="stop the live run and write its folder")
+    commands.add_parser("status", help="exit 0 if a run is active, 3 if not")
     commands.add_parser("toggle", help="stop the live run, or start a dictation run")
     try:
         options = parser.parse_args(arguments)
+        if options.command == "status":
+            return run_state.status_main(compare_directory)
+        if options.command == "stop" and read_state(compare_directory) is None:
+            print(json.dumps({"action": "stop", "active": False, "message": "no active run; nothing touched"}))
+            return EXIT_NO_ACTIVE_RUN
         compare_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock_descriptor = os.open(compare_directory / LOCK_FILE_NAME, os.O_WRONLY | os.O_CREAT, 0o600)
         with os.fdopen(lock_descriptor, "w") as lock_file:

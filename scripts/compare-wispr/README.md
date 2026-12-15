@@ -5,14 +5,24 @@ Records one stretch of speech with OwO Speak and Wispr Flow at the same time, an
 ## Run it
 
 ```sh
-compare-wispr start dictation   # or: start meeting
+compare-wispr start             # dictation; or: start meeting
 compare-wispr stop
+compare-wispr status            # is a run active?
 compare-wispr toggle            # stop if a run is live, else start dictation
 ```
 
-OwO Macros binds ⌘O ×2 to `compare-wispr toggle`. It finds the command in `$OWO_COMPARE_WISPR`, then `PATH`, then `OwO Speak.app/Contents/Resources/scripts/compare-wispr`, which `scripts/bundle-app.sh` installs. From a checkout, run `scripts/compare-wispr/compare-wispr`.
+| Command | Exit 0 | Exit 3 | Exit 1 |
+|---|---|---|---|
+| `start [dictation\|meeting]` | run started, or a run was already active (prints `"already_running": true`, changes nothing) | - | start failed; whatever started is stopped and `index.md` holds the error |
+| `stop` | run stopped and its folder written | no active run; touches nothing | stopped, but a step failed; see `index.md` |
+| `status` | a run is active (prints its folder, mode and start) | no active run | `run.json` is unreadable |
+| `toggle` | started or stopped | - | as `start` / `stop` |
 
-Each command prints one JSON object. On failure it prints `{"error", "kind"}` on stderr and exits 1.
+Output is one JSON object on stdout. Errors (exit 1) print `{"error", "kind"}` on stderr.
+
+Live-run state is the file `~/.owo/products/speak/compare/run.json`. It exists only while a run is active. `status` reads only that file (no owod, no Wispr) and takes about 30 ms with Homebrew's `python3`, so it's cheap enough to call on every keypress.
+
+OwO Macros finds the command in `$OWO_COMPARE_WISPR`, then `PATH`, then `OwO Speak.app/Contents/Resources/scripts/compare-wispr`, which `scripts/bundle-app.sh` and `scripts/build-release-app.sh` install. The planned hotkey: ⌘O ×2 runs `start`, and a single ⌘O runs `status` first, then `stop` when it exits 0, and otherwise passes ⌘O on to the app. From a checkout, run `scripts/compare-wispr/compare-wispr`.
 
 ## What a run does
 

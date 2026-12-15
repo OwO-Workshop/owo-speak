@@ -249,24 +249,57 @@ class RunStateTests(RunnerTestCase):
         self.assertFalse(self.state_path().exists())
         self.assertTrue((self.only_run_folder() / "index.md").is_file())
 
-    def test_stop_with_no_run_fails_cleanly(self):
-        services = FakeServices()
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            self.assertEqual(self.run_command(services, "stop"), 1)
-        self.assertEqual(json.loads(stderr.getvalue())["kind"], "not_running")
-        self.assertEqual(services.calls, [])
+    def run_with_output(self, services, *arguments):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            exit_code = runner.run(list(arguments), services, self.compare_directory, self.clock)
+        return exit_code, json.loads(stdout.getvalue())
 
-    def test_start_while_running_is_refused(self):
+    def test_stop_with_no_run_exits_3_and_touches_nothing(self):
+        services = FakeServices()
+        exit_code, output = self.run_with_output(services, "stop")
+        self.assertEqual(exit_code, runner.EXIT_NO_ACTIVE_RUN)
+        self.assertEqual(exit_code, 3)
+        self.assertFalse(output["active"])
+        self.assertEqual(services.calls, [])
+        self.assertFalse(self.compare_directory.exists())
+
+    def test_start_while_running_is_a_no_op_that_exits_0(self):
         services = FakeServices()
         self.run_command(services, "start", "dictation")
         calls_before = list(services.calls)
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr):
-            self.assertEqual(self.run_command(services, "start", "meeting"), 1)
-        self.assertEqual(json.loads(stderr.getvalue())["kind"], "already_running")
+        exit_code, output = self.run_with_output(services, "start", "meeting")
+        self.assertEqual(exit_code, 0)
+        self.assertTrue(output["already_running"])
+        self.assertEqual(output["mode"], "dictation")
         self.assertEqual(services.calls, calls_before)
+        self.assertTrue(services.recording)
+        self.assertTrue(self.state_path().is_file())
         self.only_run_folder()
+
+    def test_start_without_mode_starts_dictation(self):
+        services = FakeServices()
+        self.assertEqual(self.run_command(services, "start"), 0)
+        self.assertIn(("start_speak", "dictation"), services.calls)
+
+    def test_status_exits_0_when_active_and_3_when_not_without_side_effects(self):
+        services = FakeServices()
+        exit_code, output = self.run_with_output(services, "status")
+        self.assertEqual((exit_code, output), (3, {"active": False}))
+        self.assertFalse(self.compare_directory.exists())
+        self.run_command(services, "start", "meeting")
+        calls_before = list(services.calls)
+        exit_code, output = self.run_with_output(services, "status")
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(output["mode"], "meeting")
+        self.assertEqual(services.calls, calls_before)
+
+    def test_status_with_a_corrupt_state_file_is_an_error(self):
+        self.compare_directory.mkdir(parents=True)
+        self.state_path().write_text("{not json")
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(self.run_command(FakeServices(), "status"), 1)
+        self.assertEqual(json.loads(stderr.getvalue())["kind"], "state_corrupt")
 
     def test_bad_arguments_are_json_errors(self):
         stderr = io.StringIO()
@@ -364,8 +397,7 @@ class FailureCleanupTests(RunnerTestCase):
             self.assertEqual(self.run_command(services, "stop"), 1)
         wispr_toggles = [call for call in services.calls if call[0] == "toggle_wispr"]
         self.assertFalse(self.state_path().exists())
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(self.run_command(services, "stop"), 1)
+        self.assertEqual(self.run_command(services, "stop"), runner.EXIT_NO_ACTIVE_RUN)
         self.assertEqual([call for call in services.calls if call[0] == "toggle_wispr"], wispr_toggles)
         self.assertTrue(services.auto_paste)
 
@@ -428,11 +460,13 @@ class BundleTests(unittest.TestCase):
             self.assertTrue(entry_point.is_file() and os.access(entry_point, os.X_OK))
             home = Path(directory) / "home"
             home.mkdir()
-            result = subprocess.run([str(entry_point), "stop"], capture_output=True, text=True,
-                                    env={**os.environ, "HOME": str(home)})
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertEqual(json.loads(result.stderr)["kind"], "not_running")
+            environment = {**os.environ, "HOME": str(home)}
+            for command in ("stop", "status"):
+                result = subprocess.run([str(entry_point), command], capture_output=True, text=True, env=environment)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertFalse(json.loads(result.stdout)["active"])
             self.assertEqual(list(entry_point.parent.rglob("__pycache__")), [])
+            self.assertEqual(list(home.iterdir()), [], "stop and status with no run must not create files")
 
 
 if __name__ == "__main__":
