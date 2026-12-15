@@ -47,6 +47,8 @@ class FakeServices:
 
     def start_recorder(self, audio_path):
         self._call("start_recorder", audio_path)
+        audio_path.write_bytes(b"RIFF")
+        audio_path.chmod(0o644)  # ffmpeg writes with the default umask
         self.recording = True
         return 4242
 
@@ -209,6 +211,8 @@ class RunStateTests(RunnerTestCase):
         index = (folder / "index.md").read_text()
         self.assertIn("hello [-their-] {+there+} world", index)
         self.assertNotIn("## Errors", index)
+        self.assertEqual({path.name: stat.S_IMODE(path.stat().st_mode) for path in folder.iterdir()},
+                         {name: 0o600 for name in ["audio.wav", "owo-speak-raw.json", "wispr-raw.json", "index.md"]})
 
     def test_start_order_and_stop_order(self):
         services = FakeServices()

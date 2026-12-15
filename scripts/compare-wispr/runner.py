@@ -291,7 +291,8 @@ def finish_run(state, services, compare_directory, now, errors, completed):
     }
     index_path = folder / "index.md"
     index_path.write_text(render_index(run))
-    os.chmod(index_path, 0o600)
+    for path in folder.iterdir():
+        os.chmod(path, 0o600)  # ffmpeg writes audio.wav and ffmpeg.log with the default umask
     return index_path
 
 
