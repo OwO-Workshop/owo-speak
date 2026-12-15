@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""compare-wispr entry point. Usage: compare-wispr start dictation|meeting | stop | toggle (see runner.py)."""
+
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True  # no __pycache__ inside the signed app bundle
+here = Path(__file__).resolve().parent
+sys.path[:0] = [str(here), str(here / "compare-wispr-lib")]  # repo layout, then the app bundle's layout
+
+import runner  # noqa: E402
+
+sys.exit(runner.main())
