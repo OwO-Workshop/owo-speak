@@ -143,6 +143,45 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         }
     }
 
+    func testInjectedKeyTapTogglesOnCmdShiftDAndIgnoresCmdO() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-inj-keys-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let hardMute = HardMuteCoordinator(broker: NoopOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(
+            rootDirectory: tmpDir.appendingPathComponent("vault", isDirectory: true),
+            encrypt: false,
+            keyStore: InMemoryKeyStore()
+        )
+        let audio = FixtureAudioCaptureSource()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: hardMute,
+            audioSource: audio,
+            asrEngine: FixtureASREngine(),
+            clock: clock
+        )
+        let injector = SpeakInputInjector(
+            controller: controller,
+            skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
+            fixtureAudio: audio,
+            manualClock: clock
+        )
+
+        let commandOReport = try injector.inject(batch: SpeakInjectBatchParams(events: [
+            .keyTap(key: "o", modifiers: ["cmd"], count: 2),
+        ]))
+        XCTAssertEqual(commandOReport.state, "idle")
+
+        let commandShiftDReport = try injector.inject(batch: SpeakInjectBatchParams(events: [
+            .keyTap(key: "d", modifiers: ["cmd", "shift"], count: 1),
+        ]))
+        XCTAssertEqual(commandShiftDReport.state, "listening")
+    }
+
     func testHeadlessSpeakInjectWavFixtureClockAndHitTestZeroTCC() throws {
         let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("owo-inj-\(UUID().uuidString.prefix(8))", isDirectory: true)
@@ -647,7 +686,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             XCTAssertEqual(decision, LiveHotkeyDecision(action: .none, shouldConsume: false))
         }
 
-        // 4b. ⌘O and ⌘O ×2 belong to OwO Macros: Speak neither swallows nor acts on them.
+        // 4b. ⌘O and ⌘O ×2 belong to OwO Macros, and ⌘⇧O is not ours: Speak neither swallows nor acts on them.
         for (offsetMs, mods) in [(UInt64(0), NSEvent.ModifierFlags([.command])), (150, [.command]), (300, [.command, .shift])] {
             XCTAssertEqual(
                 machine.evaluateKeyDown(keyCode: Self.oKeyCode, modifiers: mods, isRepeat: false, nowMs: 3_010 + offsetMs),
@@ -686,7 +725,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         )
         XCTAssertEqual(singleStop, LiveHotkeyDecision(action: .stopDictation, shouldConsume: true))
 
-        // 6. Double-tap ⌘⇧D while holding ⌘ (⌘+O, O within 350ms) starts on 1st tap, locks hands-free on 2nd tap (consumed!),
+        // 6. Double-tap ⌘⇧D while holding ⌘ (⌘⇧D, D within 350ms) starts on 1st tap, locks hands-free on 2nd tap (consumed!),
         //    and stops on subsequent ⌘⇧D after > 350ms.
         XCTAssertEqual(
             machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false, nowMs: 5_000),
@@ -736,6 +775,34 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(
             machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.escKeyCode, modifiers: [], isRepeat: false, nowMs: 9_400),
             LiveHotkeyDecision(action: .none, shouldConsume: false)
+        )
+
+        // ⌘⇧D during Fn hold promotes to a locked toggle; ⌘O during the hold still passes through.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 9_500),
+            .startDictation(trigger: "hotkey:fn_hold")
+        )
+        XCTAssertEqual(
+            machine.evaluateKeyDown(keyCode: Self.oKeyCode, modifiers: [.command, .function], isRepeat: false, nowMs: 9_550),
+            LiveHotkeyDecision(action: .none, shouldConsume: false)
+        )
+        XCTAssertEqual(
+            machine.evaluateKeyDown(
+                keyCode: LiveHotkeyStateMachine.dictationKeyCode,
+                modifiers: [.command, .shift, .function],
+                isRepeat: false,
+                nowMs: 9_600
+            ),
+            LiveHotkeyDecision(action: .none, shouldConsume: true)
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 9_700),
+            .none
+        )
+        XCTAssertTrue(machine.isLockedHandsFree)
+        XCTAssertEqual(
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false, nowMs: 9_800),
+            LiveHotkeyDecision(action: .stopDictation, shouldConsume: true)
         )
 
         // Esc during Fn hold cancels and prevents Fn release from double-stopping.

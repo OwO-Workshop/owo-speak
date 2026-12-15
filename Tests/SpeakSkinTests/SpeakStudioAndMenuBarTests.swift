@@ -477,7 +477,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         )
 
         // Listening state
-        controller.apply(state: .listening(rmsBands: [0.4], elapsedMs: 3_000, activeTarget: "cmd_o"), activeMeeting: nil)
+        controller.apply(state: .listening(rmsBands: [0.4], elapsedMs: 3_000, activeTarget: "hotkey:cmd_shift_d"), activeMeeting: nil)
         XCTAssertEqual(controller.currentPresentation.indicator, .listening)
         XCTAssertNil(controller.currentPresentation.compactTimerText)
         XCTAssertFalse(controller.currentGlyphImage.isTemplate)
