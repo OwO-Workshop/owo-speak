@@ -8,6 +8,9 @@ import SpeakSkin
 import XCTest
 
 final class SpeakSkinAndHeadlessTests: XCTestCase {
+    /// Virtual key code of `O`; ⌘O belongs to OwO Macros, so Speak must pass it through.
+    private static let oKeyCode: UInt16 = 31
+
     func testSpeakSkinDecouplingAndStrictLayoutInvariant() throws {
         let minimal = NativeMinimalSkin()
         let biome = PixelBiomeSkin()
@@ -600,7 +603,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(panelHost.appliedState, .idle)
     }
 
-    func testLiveHotkeyStateMachineFnHoldCmdOToggleDoubleTapEscAndPlainOPassthrough() {
+    func testLiveHotkeyStateMachineFnHoldCmdShiftDToggleDoubleTapEscAndCmdOPassthrough() {
         var machine = LiveHotkeyStateMachine(minHoldDurationMs: 180, doubleTapWindowMs: 350)
 
         // 1. Fn hold >= 180ms starts on press and stops on release.
@@ -633,10 +636,10 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             .stopDictation
         )
 
-        // 4. Plain 'o' and extra-modifier ⌘O chords MUST NEVER be intercepted or consumed.
-        for mods in [NSEvent.ModifierFlags([]), [.shift], [.option], [.control], [.command, .shift], [.command, .option]] {
+        // 4. Plain 'd' and any other D chord MUST NEVER be intercepted or consumed.
+        for mods in [NSEvent.ModifierFlags([]), [.shift], [.option], [.control], [.command], [.command, .option], [.command, .shift, .option]] {
             let decision = machine.evaluateKeyDown(
-                keyCode: LiveHotkeyStateMachine.oKeyCode,
+                keyCode: LiveHotkeyStateMachine.dictationKeyCode,
                 modifiers: mods,
                 isRepeat: false,
                 nowMs: 3_000
@@ -644,74 +647,87 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             XCTAssertEqual(decision, LiveHotkeyDecision(action: .none, shouldConsume: false))
         }
 
-        // 5. Single ⌘O starts immediately (zero lag), consumes key repeats, and stops after > 350ms.
+        // 4b. ⌘O and ⌘O ×2 belong to OwO Macros: Speak neither swallows nor acts on them.
+        for (offsetMs, mods) in [(UInt64(0), NSEvent.ModifierFlags([.command])), (150, [.command]), (300, [.command, .shift])] {
+            XCTAssertEqual(
+                machine.evaluateKeyDown(keyCode: Self.oKeyCode, modifiers: mods, isRepeat: false, nowMs: 3_010 + offsetMs),
+                LiveHotkeyDecision(action: .none, shouldConsume: false)
+            )
+        }
+
+        // 5. Single ⌘⇧D starts immediately (zero lag), consumes key repeats, and stops after > 350ms.
         let singleStart = machine.evaluateKeyDown(
-            keyCode: LiveHotkeyStateMachine.oKeyCode,
-            modifiers: [.command],
+            keyCode: LiveHotkeyStateMachine.dictationKeyCode,
+            modifiers: [.command, .shift],
             isRepeat: false,
             nowMs: 3_100
         )
-        XCTAssertEqual(singleStart, LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_o"), shouldConsume: true))
+        XCTAssertEqual(singleStart, LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_shift_d"), shouldConsume: true))
+        XCTAssertFalse(machine.isLockedHandsFree)
+        XCTAssertEqual(
+            machine.evaluateKeyDown(keyCode: Self.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 3_150),
+            LiveHotkeyDecision(action: .none, shouldConsume: false)
+        )
         XCTAssertFalse(machine.isLockedHandsFree)
 
         let repeatDecision = machine.evaluateKeyDown(
-            keyCode: LiveHotkeyStateMachine.oKeyCode,
-            modifiers: [.command],
+            keyCode: LiveHotkeyStateMachine.dictationKeyCode,
+            modifiers: [.command, .shift],
             isRepeat: true,
             nowMs: 3_200
         )
         XCTAssertEqual(repeatDecision, LiveHotkeyDecision(action: .none, shouldConsume: true))
 
         let singleStop = machine.evaluateKeyDown(
-            keyCode: LiveHotkeyStateMachine.oKeyCode,
-            modifiers: [.command],
+            keyCode: LiveHotkeyStateMachine.dictationKeyCode,
+            modifiers: [.command, .shift],
             isRepeat: false,
             nowMs: 4_000
         )
         XCTAssertEqual(singleStop, LiveHotkeyDecision(action: .stopDictation, shouldConsume: true))
 
-        // 6. Double-tap ⌘O while holding ⌘ (⌘+O, O within 350ms) starts on 1st tap, locks hands-free on 2nd tap (consumed!),
-        //    and stops on subsequent ⌘O after > 350ms.
+        // 6. Double-tap ⌘⇧D while holding ⌘ (⌘+O, O within 350ms) starts on 1st tap, locks hands-free on 2nd tap (consumed!),
+        //    and stops on subsequent ⌘⇧D after > 350ms.
         XCTAssertEqual(
-            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 5_000),
-            LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_o"), shouldConsume: true)
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false, nowMs: 5_000),
+            LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_shift_d"), shouldConsume: true)
         )
         XCTAssertEqual(
-            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 5_180),
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false, nowMs: 5_180),
             LiveHotkeyDecision(action: .none, shouldConsume: true)
         )
         XCTAssertTrue(machine.isLockedHandsFree)
         XCTAssertEqual(
-            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 6_200),
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false, nowMs: 6_200),
             LiveHotkeyDecision(action: .stopDictation, shouldConsume: true)
         )
         XCTAssertFalse(machine.isLockedHandsFree)
 
-        // 7. Double-tap ⌘O releasing ⌘ between taps (⌘O, release ⌘, ⌘O within 350ms) also locks hands-free cleanly.
+        // 7. Double-tap ⌘⇧D releasing ⌘ between taps (⌘⇧D, release ⌘, ⌘⇧D within 350ms) also locks hands-free cleanly.
         XCTAssertEqual(
-            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 7_000),
-            LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_o"), shouldConsume: true)
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false, nowMs: 7_000),
+            LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_shift_d"), shouldConsume: true)
         )
-        XCTAssertEqual(machine.handleFlagsChanged(keyCode: 55, modifiers: [], nowMs: 7_090), .none)
-        XCTAssertEqual(machine.handleFlagsChanged(keyCode: 55, modifiers: [.command], nowMs: 7_200), .none)
+        XCTAssertEqual(machine.handleFlagsChanged(keyCode: 55, modifiers: [.shift], nowMs: 7_090), .none)
+        XCTAssertEqual(machine.handleFlagsChanged(keyCode: 55, modifiers: [.command, .shift], nowMs: 7_200), .none)
         XCTAssertEqual(
-            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 7_300),
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false, nowMs: 7_300),
             LiveHotkeyDecision(action: .none, shouldConsume: true)
         )
         XCTAssertTrue(machine.isLockedHandsFree)
         XCTAssertEqual(
-            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 8_500),
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false, nowMs: 8_500),
             LiveHotkeyDecision(action: .stopDictation, shouldConsume: true)
         )
 
-        // 8. Esc cancels active dictation (both ⌘O and Fn hold) and consumes Esc, but passes through when idle!
+        // 8. Esc cancels active dictation (both ⌘⇧D and Fn hold) and consumes Esc, but passes through when idle!
         XCTAssertEqual(
             machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.escKeyCode, modifiers: [], isRepeat: false, nowMs: 9_000),
             LiveHotkeyDecision(action: .none, shouldConsume: false)
         )
         XCTAssertEqual(
-            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 9_100),
-            LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_o"), shouldConsume: true)
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false, nowMs: 9_100),
+            LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_shift_d"), shouldConsume: true)
         )
         XCTAssertEqual(
             machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.escKeyCode, modifiers: [], isRepeat: false, nowMs: 9_300),
@@ -750,26 +766,29 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
             LiveHotkeyDecision(action: .none, shouldConsume: false)
         )
 
-        // 10. External cancel resets active state cleanly; external pill start lets ⌘O stop immediately.
+        // 10. External cancel resets active state cleanly; external pill start lets ⌘⇧D stop immediately.
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 12_000),
-            .startDictation(trigger: "hotkey:cmd_o")
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false, nowMs: 12_000),
+            .startDictation(trigger: "hotkey:cmd_shift_d")
         )
         machine.reset()
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 12_100),
-            .startDictation(trigger: "hotkey:cmd_o")
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false, nowMs: 12_100),
+            .startDictation(trigger: "hotkey:cmd_shift_d")
         )
         machine.syncExternalState(isListening: false)
         machine.syncExternalState(isListening: true)
         XCTAssertEqual(
-            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.oKeyCode, modifiers: [.command], isRepeat: false, nowMs: 12_150),
+            machine.handleKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false, nowMs: 12_150),
             .stopDictation
         )
 
         // 11. CGEventFlags -> NSEvent.ModifierFlags mapping preserves Command/Shift/Option/Control/Fn cleanly.
         let cgMods = LiveHotkeyStateMachine.modifierFlags(from: [.maskCommand, .maskSecondaryFn])
         XCTAssertEqual(cgMods, [.command, .function])
+
+        // 12. The pill's default hint names the ⌘⇧D shortcut.
+        XCTAssertEqual(SpeakCollapsedSpec(idleMotif: "waveform").hintText, "⌘⇧D")
     }
 
     @MainActor
