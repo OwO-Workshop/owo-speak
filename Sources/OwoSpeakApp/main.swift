@@ -461,7 +461,8 @@ private func enqueueResetDoneToIdle(on queue: DispatchQueue, controller: SpeakCo
 
 private func makeDictationDeliveryHandler(dispatcher: SpeakServiceDispatcher) -> @Sendable (SpeakRecord) -> Bool {
     { record in
-        deliverTranscriptToClipboardAndApp(record.text, autoPaste: dispatcher.latestConfig.autoPaste)
+        if ShadowCapture.shouldSkipDelivery(for: record) { return false }
+        return deliverTranscriptToClipboardAndApp(record.text, autoPaste: dispatcher.latestConfig.autoPaste)
     }
 }
 

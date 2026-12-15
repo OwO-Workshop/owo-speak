@@ -1060,6 +1060,7 @@ public final class SpeakController: @unchecked Sendable {
                 resolvedLang = res.language
             } catch {
                 writeRecoveryWavBestEffort(recordID: recordID, samples: samples, sampleRateHz: sampleRate, reason: "asr_failed")
+                if kind == .dictation { ShadowCapture.writeBestEffort(activeTarget: target, recordID: recordID, createdAtMs: createdAtMs, durationMs: duration, sampleRateHz: sampleRate, samples: samples, language: lang, rawText: nil, expandedText: nil, asrError: String(describing: error)) }
                 transition(to: .error(code: .asrFailed, plainMessage: "ASR transcription failed: \(error)"))
                 throw error
             }
@@ -1095,6 +1096,7 @@ public final class SpeakController: @unchecked Sendable {
             transition(to: .error(code: .vaultFailed, plainMessage: "Vault write failed: \(error)"))
             throw error
         }
+        if kind == .dictation { ShadowCapture.writeBestEffort(activeTarget: target, recordID: recordID, createdAtMs: createdAtMs, durationMs: duration, sampleRateHz: sampleRate, samples: samples, language: resolvedLang, rawText: rawTranscriptText, expandedText: transcriptText, asrError: nil) }
 
         if overrideText == nil,
            Self.shouldWriteRecoveryWavForTranscript(
