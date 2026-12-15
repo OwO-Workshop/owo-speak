@@ -43,7 +43,6 @@ ADAPTER_CONFIG_PATH = Path.home() / ".owo" / "products" / "speak" / "compare" / 
 REQUIRED_HISTORY_COLUMNS = {"transcriptEntityId", "asrText", "formattedText", "timestamp", "app"}
 WISPR_TIMESTAMP_FORMATS = ("%Y-%m-%d %H:%M:%S.%f %z", "%Y-%m-%d %H:%M:%S %z")
 COPY_ATTEMPTS = 3
-DEFAULT_HANDS_FREE_SHORTCUT = "49+55+58+59"  # Control+Option+Command+Space
 FN_KEY_CODE = 63
 COMMAND_FLAG, SHIFT_FLAG, OPTION_FLAG, CONTROL_FLAG = 0x100000, 0x20000, 0x80000, 0x40000  # CGEventFlags
 EVENT_FLAG_BY_MODIFIER_KEY_CODE = {
@@ -55,10 +54,10 @@ EVENT_FLAG_BY_MODIFIER_KEY_CODE = {
 HID_EVENT_TAP = 0
 
 HOW_TO_SET_SHORTCUT = (
-    "In Wispr Flow open Settings > Shortcuts > Hands-free mode and add a shortcut without Fn. The adapter "
-    "uses Control+Option+Command+Space (\"49+55+58+59\") unless {path} names another as "
-    "{{\"hands_free_shortcut\": \"<macOS key codes joined by '+'>\"}}, Wispr's own format. "
-    "Wispr keeps its bindings under prefs.user.shortcuts in {wispr_config}."
+    "In Wispr Flow open Settings > Shortcuts > Hands-free mode and add a shortcut without Fn, for example "
+    "Control+Option+Command+Space. The adapter uses Wispr's one hands-free binding without Fn, read from "
+    "prefs.user.shortcuts in {wispr_config}. To pick a binding yourself, write it to {path} as "
+    "{{\"hands_free_shortcut\": \"<macOS key codes joined by '+'>\"}}, Wispr's own format, e.g. \"49+55+58+59\"."
 )
 
 
@@ -105,10 +104,6 @@ def load_hands_free_shortcut(adapter_config_path=ADAPTER_CONFIG_PATH, wispr_conf
         adapter_shortcut = None
     except (OSError, ValueError, AttributeError) as error:
         raise ShortcutError(f"cannot read {adapter_config_path}: {error}. {how_to}") from error
-    adapter_shortcut = adapter_shortcut or DEFAULT_HANDS_FREE_SHORTCUT
-    key_codes = parse_key_codes(adapter_shortcut)
-    if FN_KEY_CODE in key_codes:
-        raise ShortcutError(f"shortcut {adapter_shortcut} uses Fn, which can't be posted reliably. {how_to}")
 
     try:
         wispr_shortcuts = json.loads(Path(wispr_config_path).read_text())["prefs"]["user"]["shortcuts"]
@@ -117,6 +112,17 @@ def load_hands_free_shortcut(adapter_config_path=ADAPTER_CONFIG_PATH, wispr_conf
     if not isinstance(wispr_shortcuts, dict):
         raise FormatError(f"prefs.user.shortcuts in {wispr_config_path} is no longer a key-codes-to-action mapping")
     wispr_bindings = [keys for keys, action in wispr_shortcuts.items() if action == WISPR_HANDS_FREE_ACTION]
+    postable_bindings = [keys for keys in wispr_bindings if FN_KEY_CODE not in parse_key_codes(keys)]
+
+    if not adapter_shortcut:
+        if not postable_bindings:
+            raise ShortcutError(f"Wispr has no hands-free shortcut without Fn (bindings: {wispr_bindings}). {how_to}")
+        if len(postable_bindings) > 1:
+            raise ShortcutError(f"Wispr has more than one hands-free shortcut without Fn {postable_bindings}. {how_to}")
+        adapter_shortcut = postable_bindings[0]
+    key_codes = parse_key_codes(adapter_shortcut)
+    if FN_KEY_CODE in key_codes:
+        raise ShortcutError(f"shortcut {adapter_shortcut} uses Fn, which can't be posted reliably. {how_to}")
     if not wispr_bindings:
         raise ShortcutError(f"Wispr has no hands-free shortcut bound. {how_to}")
     if key_codes not in [parse_key_codes(keys) for keys in wispr_bindings]:

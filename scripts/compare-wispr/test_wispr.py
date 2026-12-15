@@ -190,13 +190,18 @@ class ShortcutTests(unittest.TestCase):
         self.write_configs("59+55+2", {"58+55+59+2": "dismiss", "2+55+59": "popo"})
         self.assertEqual(self.load(), (2, [55, 59]))
 
-    def test_unset_adapter_shortcut_defaults_to_control_option_command_space(self):
-        self.write_configs(None, {"49+63": "popo", "49+55+58+59": "popo"})
+    def test_unset_adapter_shortcut_uses_wispr_hands_free_binding_without_fn(self):
+        self.write_configs(None, {"49+63": "popo", "47+55": "ptt", "49+55+58+59": "popo"})
         self.assertEqual(self.load(), (49, [55, 58, 59]))
 
-    def test_default_shortcut_not_bound_in_wispr_refuses_and_says_how(self):
-        self.write_configs(None, {"49+63": "popo"})
+    def test_unset_adapter_shortcut_with_only_fn_binding_refuses_and_says_how(self):
+        self.write_configs(None, {"49+63": "popo", "47+55": "ptt"})
         with self.assertRaisesRegex(wispr.ShortcutError, "Hands-free mode"):
+            self.load()
+
+    def test_unset_adapter_shortcut_with_two_non_fn_bindings_refuses(self):
+        self.write_configs(None, {"2+55+59": "popo", "49+55+58+59": "popo"})
+        with self.assertRaisesRegex(wispr.ShortcutError, "more than one"):
             self.load()
 
     def test_fn_shortcut_refuses(self):

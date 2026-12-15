@@ -40,15 +40,15 @@ Not yet checked against a real row (History was empty when this was written): th
 `prefs.user.shortcuts` maps macOS key codes joined by `+` (sorted) to an action. One action can have several bindings, e.g.:
 
 ```json
-{"53": "dismiss", "63": "ptt", "49+63": "popo", "49+55+58+59": "popo", "46+58": "open_meeting_recorder"}
+{"53": "dismiss", "47+55": "ptt", "49+63": "popo", "49+55+58+59": "popo", "46+58": "open_meeting_recorder"}
 ```
 
-`popo` is the hands-free toggle. One keypress starts and the next stops, so `start` while Wispr is already listening turns it off. Its default binding, `49+63`, is Space+Fn. Fn (63) can't be posted as a synthetic key event, so the adapter posts a second binding without Fn. By default that is Control+Option+Command+Space (`49+55+58+59`). To use another one, bind it to hands-free in Wispr and name it in `~/.owo/products/speak/compare/wispr.json`:
+`popo` is the hands-free toggle. One keypress starts and the next stops, so `start` while Wispr is already listening turns it off. Its default binding, `49+63`, is Space+Fn. Fn (63) can't be posted as a synthetic key event, so the adapter reads Wispr's one `popo` binding without Fn and posts that, e.g. Control+Option+Command+Space (`49+55+58+59`). If Wispr has none, or more than one, the adapter refuses and says how to fix it. To choose one yourself, name it in `~/.owo/products/speak/compare/wispr.json`:
 
 ```json
 {"hands_free_shortcut": "2+55+58+59"}
 ```
 
-The adapter refuses to post a shortcut that Wispr doesn't bind to `popo`. It posts keyboard CGEvents (modifiers down, key down and up, modifiers up) to the HID event tap. The app that runs it, a terminal or owod, needs Accessibility access. Without it, `start` fails before posting anything.
+The adapter refuses to post a shortcut that Wispr doesn't bind to `popo`. It never uses `ptt` (push-to-talk), because holding a synthetic key down for a whole run breaks easily. It posts keyboard CGEvents (modifiers down, key down and up, modifiers up) to the HID event tap. The app that runs it, a terminal or owod, needs Accessibility access. Without it, `start` fails before posting anything.
 
 Common key codes: 55/54 Command, 56/60 Shift, 58/61 Option, 59/62 Control, 63 Fn, 49 Space, 2 D.
