@@ -73,15 +73,14 @@ public final class SpeakInputInjector: @unchecked Sendable {
 
             case .keyTap(let key, let modifiers, let count):
                 let lower = key.lowercased()
-                let hasCmd = modifiers.contains {
-                    let m = $0.lowercased()
-                    return m == "cmd" || m == "meta" || m == "command"
-                }
+                let lowerModifiers = modifiers.map { $0.lowercased() }
+                let hasCmd = lowerModifiers.contains { $0 == "cmd" || $0 == "meta" || $0 == "command" }
+                let hasShift = lowerModifiers.contains("shift")
                 for _ in 0..<count {
                     if lower == "escape" || lower == "esc" {
                         controller.cancelDictation()
                         dispatched.append("key_tap:escape->idle")
-                    } else if (hasCmd && lower == "o") || lower == "fn" {
+                    } else if (hasCmd && hasShift && lower == "d") || lower == "fn" {
                         if controller.currentState.isListening {
                             let rec = try controller.stopDictation()
                             lastRecordID = rec.id

@@ -46,8 +46,8 @@ swift build -c release -Xswiftc -DNATIVE_MINIMAL_ONLY
   - **4 Enterprise Boring palettes**: `slate-dark`, `graphite`, `paper-light`, `nord-clean` (`-DNATIVE_MINIMAL_ONLY` builds compile Boring-only)
   - **10 Fun Biomes**: `ancient-temple`, `space`, `christmas`, `cozy-studio`, `deep-ocean`, `sakura-shrine`, `cyber-arcade`, `enchanted-forest`, `fourth-of-july`, `halloween`
 - **Global hotkeys**:
-  - `⌘O` — toggle dictation
-  - Double-tap `⌘O` — continuous dictation lock
+  - `⌘⇧D` — toggle dictation
+  - Double-tap `⌘⇧D` — continuous dictation lock
   - Hold `Fn` — push-to-talk
   - `Esc` — cancel active dictation
 

@@ -58,7 +58,7 @@ public struct SpeakStatusBarPresentation: Sendable, Equatable {
             isFunSkin: isFun,
             reduceMotion: skin.reduceMotion,
             accentColor: skin.themeTokens.accent,
-            dictationMenuTitle: isDictating ? "End Dictation (⌘O)" : "Start Dictation (⌘O)",
+            dictationMenuTitle: isDictating ? "End Dictation (⌘⇧D)" : "Start Dictation (⌘⇧D)",
             meetingMenuTitle: isMeeting ? "End Meeting" : "Start Meeting",
             openWindowMenuTitle: "Open OwO Speak"
         )
@@ -151,7 +151,7 @@ public final class SpeakStatusItemController: NSObject {
         onToggleStudioWindow()
     }
 
-    /// Builds the minimal 4-item rescue menu (`Start/End Dictation (⌘O)`, `Start/End Meeting`, `Open OwO Speak`, `Quit`).
+    /// Builds the minimal 4-item rescue menu (`Start/End Dictation (⌘⇧D)`, `Start/End Meeting`, `Open OwO Speak`, `Quit`).
     public func buildRescueMenu() -> NSMenu {
         let menu = NSMenu(title: "OwO Speak")
         menu.autoenablesItems = false

@@ -318,7 +318,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertEqual(windowController.windowLevel, .normal)
 
         // Idle -> Start Dictation allowed
-        XCTAssertEqual(vm.dictationButtonTitle, "Start Dictation (⌘O)")
+        XCTAssertEqual(vm.dictationButtonTitle, "Start Dictation (⌘⇧D)")
         XCTAssertEqual(vm.meetingButtonTitle, "Start Meeting")
         vm.toggleDictation()
         XCTAssertEqual(dictationToggles, 1)
@@ -473,17 +473,17 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         let idleMenu = controller.buildRescueMenu()
         XCTAssertEqual(
             idleMenu.items.map(\.title),
-            ["Start Dictation (⌘O)", "Start Meeting", "Open OwO Speak", "Quit"]
+            ["Start Dictation (⌘⇧D)", "Start Meeting", "Open OwO Speak", "Quit"]
         )
 
         // Listening state
-        controller.apply(state: .listening(rmsBands: [0.4], elapsedMs: 3_000, activeTarget: "cmd_o"), activeMeeting: nil)
+        controller.apply(state: .listening(rmsBands: [0.4], elapsedMs: 3_000, activeTarget: "hotkey:cmd_shift_d"), activeMeeting: nil)
         XCTAssertEqual(controller.currentPresentation.indicator, .listening)
         XCTAssertNil(controller.currentPresentation.compactTimerText)
         XCTAssertFalse(controller.currentGlyphImage.isTemplate)
         XCTAssertEqual(
             controller.buildRescueMenu().items.map(\.title),
-            ["End Dictation (⌘O)", "Start Meeting", "Open OwO Speak", "Quit"]
+            ["End Dictation (⌘⇧D)", "Start Meeting", "Open OwO Speak", "Quit"]
         )
 
         // Recording Meeting state shows live MM:SS timer and pulses red dot
@@ -494,7 +494,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertFalse(controller.currentGlyphImage.isTemplate)
         XCTAssertEqual(
             controller.buildRescueMenu().items.map(\.title),
-            ["Start Dictation (⌘O)", "End Meeting", "Open OwO Speak", "Quit"]
+            ["Start Dictation (⌘⇧D)", "End Meeting", "Open OwO Speak", "Quit"]
         )
 
         // Top menu-bar icon remains strictly Boring (minimalist monochrome template waveform) even under Fun skins.
