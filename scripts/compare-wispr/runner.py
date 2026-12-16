@@ -45,7 +45,7 @@ WISPR_WAIT_SECONDS = 20
 OWOD_MAX_CALL_SECONDS = 30  # owod caps service.call timeout_ms at 30000
 SPEAK_TRANSCRIBE_WAIT_SECONDS = 600  # how long stop waits for a transcription that outlasts one owod call
 SPEAK_BUSY_STATES = ("listening", "transcribing")
-OWO_TIMEOUT_PATTERN = re.compile(r"\bTIMEOUT\b|timed out", re.IGNORECASE)
+OWO_TIMEOUT_PATTERN = re.compile(r"\bTIMEOUT\b|(?i:timed out)")
 FFMPEG_START_CHECK_SECONDS = 1.0
 FFMPEG_STOP_TIMEOUT_SECONDS = 10
 SPEAK_APP_PATHS = (Path("/Applications/OwO Speak.app"), Path.home() / "Applications" / "OwO Speak.app")
@@ -264,6 +264,9 @@ def finish_run(state, services, compare_directory, now, errors, completed):
                       "focused app; turn Auto-Paste back on in OwO Speak's settings once it finishes")
     elif auto_paste_restore:
         attempt("restore Speak auto-paste", lambda: services.restore_auto_paste(auto_paste_restore))
+    elif state.get("auto_paste_undo_batch"):
+        errors.append("restore Speak auto-paste: skipped, run.json came from an older runner; check Auto-Paste in "
+                      "OwO Speak's settings")
     (compare_directory / STATE_FILE_NAME).unlink(missing_ok=True)
     if state["wispr_started"] and completed:
         since = datetime.fromisoformat(state["started_at"]) - timedelta(seconds=WISPR_WINDOW_LEAD_SECONDS)
@@ -329,15 +332,16 @@ def resolve_owo_bin():
     if override:
         override_path = Path(override).expanduser()
         if is_executable_file(override_path):
-            return str(override_path)
+            return os.path.abspath(override_path)
         raise RunnerError(f"OWO_BIN points to a missing or non-executable binary: {override}", "owo_missing")
     on_path = shutil.which("owo")
     if on_path:
         return on_path
-    owo_home = Path(os.environ.get("OWO_HOME") or (Path.home() / ".owo")).expanduser()
+    owo_home_env = os.environ.get("OWO_HOME", "").strip()
+    owo_home = Path(owo_home_env).expanduser() if owo_home_env else Path.home() / ".owo"
     for candidate in (Path.home() / ".local" / "bin" / "owo", owo_home / "global" / "releases" / "current" / "owo"):
         if is_executable_file(candidate):
-            return str(candidate)
+            return os.path.abspath(candidate)
     raise RunnerError(
         "owo CLI not found (checked OWO_BIN, PATH, ~/.local/bin/owo, ~/.owo/global/releases/current/owo)",
         "owo_missing",
@@ -349,13 +353,20 @@ def owo_call(arguments, timeout_seconds=10):
     owo_bin = resolve_owo_bin()
     label = " ".join(arguments[:2])
     try:
-        result = subprocess.run([owo_bin, *arguments], capture_output=True, text=True, timeout=timeout_seconds)
+        result = subprocess.run(
+            [owo_bin, *arguments],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+        )
     except subprocess.TimeoutExpired as error:
         raise RunnerError(f"owo {label} timed out after {timeout_seconds} s", "owod_timeout") from error
     except OSError as error:
         raise RunnerError(f"cannot run owo ({owo_bin}) for {label}: {error}", "owod_error") from error
     if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
+        detail = "\n".join(part for part in (result.stderr.strip(), result.stdout.strip()) if part)
+        detail = detail or f"exit {result.returncode}"
         kind = "owod_timeout" if OWO_TIMEOUT_PATTERN.search(detail) else "owod_error"
         raise RunnerError(f"owo {label} failed (exit {result.returncode}): {detail}", kind)
     try:
@@ -383,11 +394,18 @@ class LiveServices:
     def __init__(self):
         self.recorder_processes = {}
 
+    def _auto_paste_is_explicitly_off(self):
+        response = owo_call(["config", "get", "speak.auto_paste"])
+        if not isinstance(response.get("found"), bool):
+            raise RunnerError(
+                f"owo config get speak.auto_paste returned unexpected response: {str(response)[:200]}",
+                "owod_error",
+            )
+        return response["found"] and response.get("value") is False
+
     def turn_auto_paste_off(self):
         """Save prior speak.auto_paste (default True if unset) and set it to false; returns None if already off."""
-        before = owo_call(["config", "get", "speak.auto_paste"])
-        previous = before["value"] if (before.get("found") and isinstance(before.get("value"), bool)) else True
-        if not previous:
+        if self._auto_paste_is_explicitly_off():
             return None
         updated = owo_call(["config", "set", "speak.auto_paste=false"])
         return {"previous_auto_paste": True, "changed_rev": updated.get("config_rev")}
@@ -395,8 +413,7 @@ class LiveServices:
     def restore_auto_paste(self, saved):
         if not isinstance(saved, dict) or not saved.get("previous_auto_paste"):
             return
-        current = owo_call(["config", "get", "speak.auto_paste"])
-        if not (current.get("found") and current.get("value") is False):
+        if not self._auto_paste_is_explicitly_off():
             return  # user already changed speak.auto_paste mid-run
         owo_call(["config", "set", "speak.auto_paste=true"])
 
