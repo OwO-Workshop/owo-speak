@@ -40,12 +40,15 @@ class FakeServices:
 
     def turn_auto_paste_off(self):
         self._call("turn_auto_paste_off")
-        self.auto_paste_before, self.auto_paste = self.auto_paste, False
-        return "compare-wispr-batch"
+        if not self.auto_paste:
+            return None
+        self.auto_paste = False
+        return {"previous_auto_paste": True, "changed_rev": 10}
 
-    def restore_auto_paste(self, batch_id):
-        self._call("restore_auto_paste", batch_id)
-        self.auto_paste = self.auto_paste_before
+    def restore_auto_paste(self, saved):
+        self._call("restore_auto_paste", saved)
+        if isinstance(saved, dict) and saved.get("previous_auto_paste"):
+            self.auto_paste = True
 
     def start_recorder(self, audio_path):
         self._call("start_recorder", audio_path)
@@ -224,7 +227,7 @@ class RunStateTests(RunnerTestCase):
         self.assertEqual(names, ["turn_auto_paste_off", "start_recorder", "start_speak", "toggle_wispr",
                                  "toggle_wispr", "stop_recorder", "stop_speak", "read_speak", "restore_auto_paste",
                                  "read_wispr"])
-        self.assertIn(("restore_auto_paste", "compare-wispr-batch"), services.calls)
+        self.assertIn(("restore_auto_paste", {"previous_auto_paste": True, "changed_rev": 10}), services.calls)
         self.assertIn(("start_speak", "meeting"), services.calls)
         self.assertIn(("read_speak", "meeting", "record-1"), services.calls)
 
@@ -381,6 +384,26 @@ class FailureCleanupTests(RunnerTestCase):
         self.assertNotIn("restore_auto_paste", [call[0] for call in services.calls])
         self.assertIn("turn Auto-Paste back on", (self.only_run_folder() / "index.md").read_text())
 
+    def test_legacy_run_state_with_undo_batch_warns_instead_of_silently_skipping_restore(self):
+        services = FakeServices()
+        self.compare_directory.mkdir(parents=True)
+        folder = self.compare_directory / "20261215T171400Z-dictation"
+        folder.mkdir(mode=0o700)
+        runner.write_json(self.state_path(), {
+            "folder": str(folder),
+            "mode": "dictation",
+            "started_at": START.isoformat(),
+            "environment": services.describe_environment(),
+            "auto_paste_undo_batch": "compare-wispr-legacy",
+            "recorder_pid": None,
+            "speak_started": False,
+            "wispr_started": False,
+        })
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_command(services, "stop"), 1)
+        self.assertNotIn("restore_auto_paste", [call[0] for call in services.calls])
+        self.assertIn("older runner", (folder / "index.md").read_text())
+
     def test_failed_output_write_never_leaves_a_state_that_toggles_wispr_again(self):
         services = FakeServices()
         self.run_command(services, "start", "dictation")
@@ -447,18 +470,255 @@ class SlowSpeakStopTests(unittest.TestCase):
         self.assertEqual(speak.actions, [("dictation_stop", None)])
 
 
-class AutoPasteOwodCallTests(unittest.TestCase):
-    def test_auto_paste_is_turned_off_as_one_batch_and_restored_by_undoing_that_batch(self):
-        with unittest.mock.patch.object(runner, "owod_call", return_value={}) as owod_call:
+class OwoCliTransportTests(unittest.TestCase):
+    def make_executable(self, path, body="#!/bin/sh\necho '{}'\n"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+        path.chmod(0o755)
+        return path
+
+    @contextlib.contextmanager
+    def patched_lookup(self, fake_home, which_result=None, owo_bin="", owo_home=""):
+        with unittest.mock.patch.dict(os.environ, {"OWO_BIN": owo_bin, "OWO_HOME": owo_home}, clear=False), \
+                unittest.mock.patch.object(runner.Path, "home", return_value=fake_home), \
+                unittest.mock.patch.object(runner.shutil, "which", return_value=which_result):
+            yield
+
+    def test_resolve_owo_bin_honors_owo_bin_env_override_including_relative_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            custom_bin = self.make_executable(
+                Path(directory) / "custom-owo",
+                "#!/bin/sh\nprintf '{\"ok\": true}\\n'\n",
+            )
+            with unittest.mock.patch.dict(os.environ, {"OWO_BIN": str(custom_bin)}, clear=False):
+                self.assertEqual(runner.resolve_owo_bin(), os.path.abspath(custom_bin))
+
+            original_cwd = os.getcwd()
+            try:
+                os.chdir(directory)
+                with unittest.mock.patch.dict(os.environ, {"OWO_BIN": "./custom-owo"}, clear=False):
+                    resolved = runner.resolve_owo_bin()
+                    self.assertTrue(os.path.isabs(resolved))
+                    self.assertEqual(runner.owo_call(["speak", "status"]), {"ok": True})
+            finally:
+                os.chdir(original_cwd)
+
+    def test_resolve_owo_bin_fails_closed_when_owo_bin_env_is_invalid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "does-not-exist"
+            non_exec = Path(directory) / "not-executable"
+            non_exec.write_text("#!/bin/sh\n")
+            non_exec.chmod(0o644)
+            for bad_path in (missing, non_exec):
+                with self.subTest(bad_path=bad_path.name), \
+                        self.patched_lookup(Path(directory), which_result="/fake/bin/owo", owo_bin=str(bad_path)):
+                    with self.assertRaises(runner.RunnerError) as context:
+                        runner.resolve_owo_bin()
+                self.assertEqual(context.exception.kind, "owo_missing")
+
+    def test_resolve_owo_bin_falls_back_through_path_local_bin_and_owo_home(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_home = root / "home"
+            local_bin = fake_home / ".local" / "bin" / "owo"
+            release_bin = fake_home / ".owo" / "global" / "releases" / "current" / "owo"
+
+            with self.patched_lookup(fake_home, which_result="/fake/bin/owo"):
+                self.assertEqual(runner.resolve_owo_bin(), "/fake/bin/owo")
+
+            self.make_executable(release_bin)
+            with self.patched_lookup(fake_home, owo_home="   "):
+                self.assertEqual(runner.resolve_owo_bin(), os.path.abspath(release_bin))
+
+            custom_owo_home = root / "custom-owo-home"
+            custom_release_bin = self.make_executable(
+                custom_owo_home / "global" / "releases" / "current" / "owo"
+            )
+            with self.patched_lookup(fake_home, owo_home=str(custom_owo_home)):
+                self.assertEqual(runner.resolve_owo_bin(), os.path.abspath(custom_release_bin))
+
+            self.make_executable(local_bin)
+            with self.patched_lookup(fake_home):
+                self.assertEqual(runner.resolve_owo_bin(), os.path.abspath(local_bin))
+
+    def test_resolve_owo_bin_raises_owo_missing_when_absent_everywhere(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.patched_lookup(Path(directory) / "empty-home"):
+                with self.assertRaises(runner.RunnerError) as context:
+                    runner.resolve_owo_bin()
+            self.assertEqual(context.exception.kind, "owo_missing")
+
+    def test_owo_call_parses_json_stdout_from_real_executable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake_owo = self.make_executable(
+                Path(directory) / "owo",
+                "#!/bin/sh\nprintf '{\"state\": \"idle\", \"argv\": \"%s\"}\\n' \"$*\"\n",
+            )
+            with unittest.mock.patch.dict(os.environ, {"OWO_BIN": str(fake_owo)}, clear=False):
+                result = runner.owo_call(["speak", "status"])
+            self.assertEqual(result, {"state": "idle", "argv": "speak status"})
+
+    def test_owo_call_error_and_timeout_classification_matrix(self):
+        cases = [
+            (
+                "owod_timeout_code",
+                subprocess.CompletedProcess(
+                    ["/fake/owo"], 1, stdout="", stderr="Error: RPC call failed.\nCause: TIMEOUT: exceeded 30000ms\n"
+                ),
+                "owod_timeout",
+            ),
+            (
+                "io_timed_out",
+                subprocess.CompletedProcess(
+                    ["/fake/owo"], 1, stdout="", stderr="Error: RPC call failed.\nCause: I/O error: timed out\n"
+                ),
+                "owod_timeout",
+            ),
+            (
+                "whitespace_stderr_timeout_on_stdout",
+                subprocess.CompletedProcess(
+                    ["/fake/owo"], 1, stdout="Cause: TIMEOUT: slow stop\n", stderr="  \n"
+                ),
+                "owod_timeout",
+            ),
+            ("subprocess_timeout_expired", subprocess.TimeoutExpired(["/fake/owo"], 35), "owod_timeout"),
+            (
+                "lowercase_timeout_in_arg_error_is_not_owod_timeout",
+                subprocess.CompletedProcess(
+                    ["/fake/owo"], 1, stdout="", stderr="Error: Invalid CLI argument.\nCause: unknown flag timeout\n"
+                ),
+                "owod_error",
+            ),
+            (
+                "service_offline",
+                subprocess.CompletedProcess(["/fake/owo"], 1, stdout="", stderr="Error: Service 'speak' is offline.\n"),
+                "owod_error",
+            ),
+            (
+                "non_json_stdout",
+                subprocess.CompletedProcess(["/fake/owo"], 0, stdout="not-json\n", stderr=""),
+                "owod_error",
+            ),
+            (
+                "non_dict_json_stdout",
+                subprocess.CompletedProcess(["/fake/owo"], 0, stdout="[]\n", stderr=""),
+                "owod_error",
+            ),
+            ("os_error", OSError("exec format error"), "owod_error"),
+        ]
+        with unittest.mock.patch.object(runner, "resolve_owo_bin", return_value="/fake/owo"):
+            for name, outcome, expected_kind in cases:
+                with self.subTest(case=name):
+                    patch_kwargs = {"side_effect": outcome} if isinstance(outcome, Exception) else {"return_value": outcome}
+                    with unittest.mock.patch.object(runner.subprocess, "run", **patch_kwargs):
+                        with self.assertRaises(runner.RunnerError) as context:
+                            runner.owo_call(["speak", "dictation_stop"], timeout_seconds=35)
+                    self.assertEqual(context.exception.kind, expected_kind)
+
+    def test_stop_speak_recovers_from_owo_cli_timeout_stderr(self):
+        started_ms = START.timestamp() * 1000
+        completed = [
+            subprocess.CompletedProcess(
+                ["/fake/owo", "speak", "dictation_stop"],
+                1,
+                stdout="",
+                stderr="Error: RPC call failed.\nCause: TIMEOUT: service call timed out\nFix: Retry.\n",
+            ),
+            subprocess.CompletedProcess(["/fake/owo", "speak", "status"], 0, stdout='{"state": "transcribing"}\n', stderr=""),
+            subprocess.CompletedProcess(["/fake/owo", "speak", "status"], 0, stdout='{"state": "idle"}\n', stderr=""),
+            subprocess.CompletedProcess(
+                ["/fake/owo", "speak", "dictation_list"],
+                0,
+                stdout=json.dumps({"records": [{"id": "dict-after", "created_at_ms": started_ms + 1000}]}),
+                stderr="",
+            ),
+        ]
+        with unittest.mock.patch.object(runner, "resolve_owo_bin", return_value="/fake/owo"), \
+                unittest.mock.patch.object(runner.subprocess, "run", side_effect=completed), \
+                unittest.mock.patch.object(runner.time, "sleep"):
+            record = runner.LiveServices().stop_speak("dictation", START)
+        self.assertEqual(record["id"], "dict-after")
+
+    def test_speak_action_passes_json_arguments_and_timeout_budget(self):
+        with unittest.mock.patch.object(runner, "owo_call", return_value={"state": "idle"}) as owo_call:
             services = runner.LiveServices()
-            batch_id = services.turn_auto_paste_off()
-            services.restore_auto_paste(batch_id)
-        self.assertRegex(batch_id, r"^compare-wispr-[0-9a-f]{32}$")  # owod batch ids: lowercase, digits, '-', <= 64
-        self.assertEqual(owod_call.call_args_list, [
-            unittest.mock.call("config.set", {"entries": [{"key": "speak.auto_paste", "value": False}],
-                                              "batch_id": batch_id}),
-            unittest.mock.call("config.undo", {"batch_id": batch_id}),
+            services.speak_action("status")
+            services.speak_action("meeting_start", {"title": "compare-wispr"})
+            services.speak_action("dictation_stop", timeout_seconds=runner.OWOD_MAX_CALL_SECONDS)
+        self.assertEqual(owo_call.call_args_list, [
+            unittest.mock.call(["speak", "status"], timeout_seconds=15),
+            unittest.mock.call(["speak", "meeting_start", "--json", '{"title": "compare-wispr"}'], timeout_seconds=15),
+            unittest.mock.call(["speak", "dictation_stop"], timeout_seconds=35),
         ])
+
+
+class AutoPasteOwoCliTests(unittest.TestCase):
+    def test_unset_auto_paste_defaults_to_true_turns_off_and_restores(self):
+        replies = [
+            {"config_rev": 527, "found": False, "key": "speak.auto_paste", "value": None},
+            {"config_rev": 528, "changed_keys": ["speak.auto_paste"], "no_op": False},
+            {"config_rev": 528, "found": True, "key": "speak.auto_paste", "value": False},
+            {"config_rev": 529, "changed_keys": ["speak.auto_paste"], "no_op": False},
+        ]
+        with unittest.mock.patch.object(runner, "owo_call", side_effect=replies) as owo_call:
+            services = runner.LiveServices()
+            saved = services.turn_auto_paste_off()
+            services.restore_auto_paste(saved)
+        self.assertEqual(saved, {"previous_auto_paste": True, "changed_rev": 528})
+        self.assertEqual(owo_call.call_args_list, [
+            unittest.mock.call(["config", "get", "speak.auto_paste"]),
+            unittest.mock.call(["config", "set", "speak.auto_paste=false"]),
+            unittest.mock.call(["config", "get", "speak.auto_paste"]),
+            unittest.mock.call(["config", "set", "speak.auto_paste=true"]),
+        ])
+
+    def test_explicit_true_restores_even_after_unrelated_config_rev_bump(self):
+        replies = [
+            {"config_rev": 10, "found": True, "key": "speak.auto_paste", "value": True},
+            {"config_rev": 11, "changed_keys": ["speak.auto_paste"], "no_op": False},
+            {"config_rev": 15, "found": True, "key": "speak.auto_paste", "value": False},
+            {"config_rev": 16, "changed_keys": ["speak.auto_paste"], "no_op": False},
+        ]
+        with unittest.mock.patch.object(runner, "owo_call", side_effect=replies) as owo_call:
+            services = runner.LiveServices()
+            saved = services.turn_auto_paste_off()
+            services.restore_auto_paste(saved)
+        self.assertEqual(saved, {"previous_auto_paste": True, "changed_rev": 11})
+        self.assertEqual(owo_call.call_args_list[-1], unittest.mock.call(["config", "set", "speak.auto_paste=true"]))
+
+    def test_already_false_auto_paste_skips_set_and_restore(self):
+        with unittest.mock.patch.object(
+            runner,
+            "owo_call",
+            return_value={"config_rev": 20, "found": True, "key": "speak.auto_paste", "value": False},
+        ) as owo_call:
+            services = runner.LiveServices()
+            saved = services.turn_auto_paste_off()
+            services.restore_auto_paste(saved)
+        self.assertIsNone(saved)
+        self.assertEqual(owo_call.call_args_list, [unittest.mock.call(["config", "get", "speak.auto_paste"])])
+
+    def test_mid_run_user_change_to_true_skips_restore(self):
+        replies = [
+            {"config_rev": 30, "found": True, "key": "speak.auto_paste", "value": True},
+            {"config_rev": 31, "changed_keys": ["speak.auto_paste"], "no_op": False},
+            {"config_rev": 32, "found": True, "key": "speak.auto_paste", "value": True},
+        ]
+        with unittest.mock.patch.object(runner, "owo_call", side_effect=replies) as owo_call:
+            services = runner.LiveServices()
+            saved = services.turn_auto_paste_off()
+            services.restore_auto_paste(saved)
+        self.assertEqual(owo_call.call_args_list, [
+            unittest.mock.call(["config", "get", "speak.auto_paste"]),
+            unittest.mock.call(["config", "set", "speak.auto_paste=false"]),
+            unittest.mock.call(["config", "get", "speak.auto_paste"]),
+        ])
+
+    def test_config_get_missing_found_bool_fails_closed(self):
+        with unittest.mock.patch.object(runner, "owo_call", return_value={"config_rev": 40}):
+            with self.assertRaises(runner.RunnerError) as context:
+                runner.LiveServices().turn_auto_paste_off()
+        self.assertEqual(context.exception.kind, "owod_error")
 
 
 class ShellStatusTests(unittest.TestCase):
