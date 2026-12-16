@@ -727,7 +727,7 @@ public final class SpeakDaemonStack: @unchecked Sendable {
         sessionBridge.replace(inbound: nil, outbound: nil, hello: nil, registration: nil)
     }
 
-    /// Attempts a full `owod` reconnect (`hello` -> `config.get` -> `event.subscribe` -> `register` -> outbound `hello`),
+    /// Attempts a full `owod` reconnect (`hello` -> `config.get` -> `events.subscribe` -> `service.register` -> outbound `hello`),
     /// advancing `ReconnectMachine` and halting fail-closed on host-security violations.
     public func reconnectToOwod(
         socketPath: String? = nil,
@@ -802,7 +802,7 @@ public enum SpeakDaemonBootstrap {
         do {
             let helloRes = try inbound.handshake(.speakDefault())
 
-            // Hydrate config and subscribe BEFORE `register` so inbound `service.call` never races startup RPCs.
+            // Hydrate config and subscribe BEFORE `service.register` so inbound `service.call` never races startup RPCs.
             let localLKG = try SpeakRuntimeConfig.loadLKG(from: lkgConfigURL)
             let rawRemoteConfig: [String: JSONValue]?
             let fetchedConfig: SpeakRuntimeConfig
@@ -823,7 +823,7 @@ public enum SpeakDaemonBootstrap {
             let manifest = SpeakController.buildAbilityManifest()
             let reg = try inbound.register(.speakDefault(abilities: manifest))
 
-            // First-connect reconciliation runs AFTER `register` (owod requires registered role=product for config.set).
+            // First-connect reconciliation runs AFTER `service.register` (owod requires registered role=product for config.set).
             let hydratedConfig: SpeakRuntimeConfig
             if let rawRemoteConfig {
                 if let localLKG, !localLKG.standaloneDirtyKeys.isEmpty {

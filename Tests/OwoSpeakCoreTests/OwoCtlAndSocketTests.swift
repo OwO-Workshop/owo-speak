@@ -395,7 +395,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertEqual(Darwin.lstat(sockPath, &sockStat), 0)
         XCTAssertEqual(sockStat.st_mode & 0o777, 0o600)
 
-        let serverDone = expectation(description: "server handled odd-ID hello + register + interleaved ping + state.publish + service.call")
+        let serverDone = expectation(description: "server handled odd-ID hello + service.register + interleaved ping + state.publish + service.call")
         let serverError = LockedErrorBox()
 
         DispatchQueue.global().async {
@@ -428,10 +428,10 @@ final class OwoCtlAndSocketTests: XCTestCase {
                 ]
                 try Self.writeEnvelope(.resOk(id: id1, result: helloRes), to: conn)
 
-                // 2. register (must have odd id == 3); inject an interleaved ping before replying!
+                // 2. service.register (must have odd id == 3); inject an interleaved ping before replying!
                 let env2 = try Self.readEnvelope(from: conn)
-                guard case .req(let id2, let m2, let p2) = env2, m2 == "register", id2 == 3 else {
-                    throw OwoCtlError.invalidFrame("expected register with odd id 3")
+                guard case .req(let id2, let m2, let p2) = env2, m2 == "service.register", id2 == 3 else {
+                    throw OwoCtlError.invalidFrame("expected service.register with odd id 3")
                 }
                 guard p2["service_id"]?.stringValue == "speak" else {
                     throw OwoCtlError.invalidParams("expected service_id=speak")
@@ -547,7 +547,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
         let server = try UnixSocketListener.bind(path: sockPath)
         defer { server.close() }
 
-        let serverDone = expectation(description: "server handled hello + config.get + event.subscribe")
+        let serverDone = expectation(description: "server handled hello + config.get + events.subscribe")
         let serverErr = LockedErrorBox()
 
         DispatchQueue.global().async {
@@ -596,11 +596,11 @@ final class OwoCtlAndSocketTests: XCTestCase {
 
                 let req2 = try Self.readEnvelope(from: conn)
                 guard case .req(let id2, let m2, let p2) = req2,
-                      m2 == "event.subscribe",
+                      m2 == "events.subscribe",
                       case .array(let topics)? = p2["topics"],
                       topics.compactMap(\.stringValue) == ["config.changed"]
                 else {
-                    throw OwoCtlError.invalidFrame("expected event.subscribe topics=[config.changed]")
+                    throw OwoCtlError.invalidFrame("expected events.subscribe topics=[config.changed]")
                 }
                 try Self.writeEnvelope(.resOk(id: id2, result: [
                     "subscribed": .array([.string("config.changed")]),

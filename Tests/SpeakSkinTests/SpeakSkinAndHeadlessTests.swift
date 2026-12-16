@@ -937,7 +937,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let outboundReady = DispatchSemaphore(value: 0)
         let stopOutbound = DispatchSemaphore(value: 0)
 
-        // Connection 1 (inbound): hello -> config.get -> event.subscribe -> register -> push config.changed + events.event -> ping
+        // Connection 1 (inbound): hello -> config.get -> events.subscribe -> service.register -> push config.changed + events.event -> ping
         // Connection 2 (outbound): hello -> serve config.get hot-reload requests
         DispatchQueue.global().async {
             do {
@@ -958,22 +958,22 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 }
                 try Self.writeEnvelope(.resOk(id: id2, result: configState.wireResult()), to: inConn)
 
-                // 3. inbound event.subscribe (config.changed)
+                // 3. inbound events.subscribe (config.changed)
                 let env3 = try Self.readEnvelope(from: inConn)
-                guard case .req(let id3, "event.subscribe", let p3) = env3,
+                guard case .req(let id3, "events.subscribe", let p3) = env3,
                       case .array(let topics)? = p3["topics"],
                       topics.compactMap(\.stringValue).contains("config.changed")
                 else {
-                    throw OwoCtlError.invalidFrame("expected event.subscribe for config.changed")
+                    throw OwoCtlError.invalidFrame("expected events.subscribe for config.changed")
                 }
                 try Self.writeEnvelope(.resOk(id: id3, result: [
                     "subscribed": .array([.string("config.changed")]),
                 ]), to: inConn)
 
-                // 4. inbound register
+                // 4. inbound service.register
                 let env4 = try Self.readEnvelope(from: inConn)
-                guard case .req(let id4, "register", _) = env4 else {
-                    throw OwoCtlError.invalidFrame("expected register")
+                guard case .req(let id4, "service.register", _) = env4 else {
+                    throw OwoCtlError.invalidFrame("expected service.register")
                 }
                 try Self.writeEnvelope(.resOk(id: id4, result: [
                     "registered": .bool(true),
@@ -1294,11 +1294,11 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                     ]), to: inConn)
 
                     let env3 = try Self.readEnvelope(from: inConn)
-                    guard case .req(let id3, "event.subscribe", _) = env3 else { throw OwoCtlError.invalidFrame("expected subscribe") }
+                    guard case .req(let id3, "events.subscribe", _) = env3 else { throw OwoCtlError.invalidFrame("expected events.subscribe") }
                     try Self.writeEnvelope(.resOk(id: id3, result: ["subscribed": .array([.string("config.changed")])]), to: inConn)
 
                     let env4 = try Self.readEnvelope(from: inConn)
-                    guard case .req(let id4, "register", _) = env4 else { throw OwoCtlError.invalidFrame("expected register") }
+                    guard case .req(let id4, "service.register", _) = env4 else { throw OwoCtlError.invalidFrame("expected service.register") }
                     try Self.writeEnvelope(.resOk(id: id4, result: [
                         "registered": .bool(true),
                         "service_id": .string("speak"),
@@ -2554,15 +2554,15 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                     ]),
                 ]), to: inConn)
 
-                // 3. event.subscribe
-                guard case .req(let id3, "event.subscribe", _) = try Self.readEnvelope(from: inConn) else {
-                    throw OwoCtlError.invalidFrame("expected event.subscribe")
+                // 3. events.subscribe
+                guard case .req(let id3, "events.subscribe", _) = try Self.readEnvelope(from: inConn) else {
+                    throw OwoCtlError.invalidFrame("expected events.subscribe")
                 }
                 try Self.writeEnvelope(.resOk(id: id3, result: ["subscribed": .array([.string("config.changed")])]), to: inConn)
 
-                // 4. register (MUST occur before config.set for role=product!)
-                guard case .req(let id4, "register", _) = try Self.readEnvelope(from: inConn) else {
-                    throw OwoCtlError.invalidFrame("expected register")
+                // 4. service.register (MUST occur before config.set for role=product!)
+                guard case .req(let id4, "service.register", _) = try Self.readEnvelope(from: inConn) else {
+                    throw OwoCtlError.invalidFrame("expected service.register")
                 }
                 try Self.writeEnvelope(.resOk(id: id4, result: [
                     "registered": .bool(true),
@@ -2574,7 +2574,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 guard case .req(let id5, "config.set", let p5) = try Self.readEnvelope(from: inConn),
                       let entries = p5["entries"]?.arrayValue
                 else {
-                    throw OwoCtlError.invalidFrame("expected reconciliation config.set after register")
+                    throw OwoCtlError.invalidFrame("expected reconciliation config.set after service.register")
                 }
                 for entry in entries {
                     if let key = entry.objectValue?["key"]?.stringValue {

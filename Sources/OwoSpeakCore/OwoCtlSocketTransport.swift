@@ -135,8 +135,8 @@ public extension OwoSpeakRPCTransport {
 /// Thread-safe Speak adapter wrapping shared `OwoCtlSwift.OwoCtlClient<Transport>`.
 ///
 /// Delegates `hello` handshake (including cold `launchd` `pid == 1` post-handshake `LOCAL_PEERTOKEN`
-/// re-verification, `protocol_version`, `max_frame_bytes`, and `features[]` validation), `register`,
-/// `event.subscribe`, `service.call`, and `WireCodec` framing directly to `OwoCtlSwift`.
+/// re-verification, `protocol_version`, `max_frame_bytes`, and `features[]` validation), `service.register`,
+/// `events.subscribe`, `service.call`, and `WireCodec` framing directly to `OwoCtlSwift`.
 public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTransport, @unchecked Sendable {
     private let ioLock = NSLock()
     private let client: OwoCtlClient<Transport>
