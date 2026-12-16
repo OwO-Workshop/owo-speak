@@ -239,6 +239,18 @@ final class LongDictationAndRecoveryTests: XCTestCase {
         acc5.observe(text: "First utterance.", firstSegmentTimestamp: 0.3, maxSegmentEndTime: 1.5, hasMetadata: true)
         acc5.observe(text: "Second utterance.", firstSegmentTimestamp: 3.1, maxSegmentEndTime: 4.4, hasMetadata: true)
         XCTAssertEqual(acc5.combinedTranscript(), "First utterance. Second utterance.")
+
+        // Zero-placeholder partial followed by extended real-timestamp final refines in place.
+        var acc6 = AppleTranscriptAccumulator()
+        acc6.observe(text: "Sweet it's", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        acc6.observe(text: "Sweet, it's working.", firstSegmentTimestamp: 0.4, maxSegmentEndTime: 1.9, hasMetadata: true)
+        XCTAssertEqual(acc6.combinedTranscript(), "Sweet, it's working.")
+
+        // Repeated identical phrase after a real pause (without an empty partial) preserves both utterances.
+        var acc7 = AppleTranscriptAccumulator()
+        acc7.observe(text: "Hello there.", firstSegmentTimestamp: 0.1, maxSegmentEndTime: 1.0, hasMetadata: true)
+        acc7.observe(text: "Hello there.", firstSegmentTimestamp: 3.0, maxSegmentEndTime: 4.0, hasMetadata: true)
+        XCTAssertEqual(acc7.combinedTranscript(), "Hello there. Hello there.")
     }
 
     func testAppleTranscriptAccumulatorTransientEmptyPartialBeforeFinalDoesNotDuplicate() {
@@ -276,6 +288,34 @@ final class LongDictationAndRecoveryTests: XCTestCase {
         acc5.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
         acc5.observe(text: "Part two.", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
         XCTAssertEqual(acc5.combinedTranscript(), "Part one. Part two.")
+
+        // Finalized utterance + empty partial + zero-placeholder new utterance starting with same word must not drop utterance 1 or duplicate utterance 2.
+        var acc6 = AppleTranscriptAccumulator()
+        acc6.observe(text: "Wait.", firstSegmentTimestamp: 0.2, maxSegmentEndTime: 0.7, hasMetadata: true)
+        acc6.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc6.observe(text: "Wait a minute", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        acc6.observe(text: "Wait a minute please", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        XCTAssertEqual(acc6.combinedTranscript(), "Wait. Wait a minute please")
+
+        // Filler removal and apostrophe/word refinement across a transient empty partial must not duplicate.
+        var acc7 = AppleTranscriptAccumulator()
+        acc7.observe(text: "um sweet it's working", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        acc7.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc7.observe(text: "Sweet, it's working.", firstSegmentTimestamp: 0.4, maxSegmentEndTime: 1.9, hasMetadata: true)
+        XCTAssertEqual(acc7.combinedTranscript(), "Sweet, it's working.")
+
+        var acc8 = AppleTranscriptAccumulator()
+        acc8.observe(text: "Sweet its working", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        acc8.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc8.observe(text: "Sweet, it's working.", firstSegmentTimestamp: 0.4, maxSegmentEndTime: 1.9, hasMetadata: true)
+        XCTAssertEqual(acc8.combinedTranscript(), "Sweet, it's working.")
+
+        // Overlapping alignment shift across a transient empty partial must not duplicate.
+        var acc9 = AppleTranscriptAccumulator()
+        acc9.observe(text: "Test", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.3, hasMetadata: false)
+        acc9.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc9.observe(text: "Test.", firstSegmentTimestamp: 0.25, maxSegmentEndTime: 0.7, hasMetadata: true)
+        XCTAssertEqual(acc9.combinedTranscript(), "Test.")
     }
 
     func testAppleOnDeviceASREngineExtractSegmentTimingsNormalizesZeroPlaceholders() {

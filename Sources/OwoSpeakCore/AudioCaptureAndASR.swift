@@ -1217,33 +1217,22 @@ public struct AppleTranscriptAccumulator: Sendable, Equatable {
             currentFirstTimestamp = timings.firstSegmentTimestamp
             lastMaxSegmentEndTime = timings.maxSegmentEndTime
             currentHasMetadata = hasMetadata
-            pendingEmptyReset = false
             return
         }
 
         let prevWords = Self.normalizedWords(currentUtterance)
         let newWords = Self.normalizedWords(trimmed)
 
-        let shouldReset: Bool
-        if pendingEmptyReset {
-            shouldReset = Self.isUtteranceResetAfterEmptyPartial(
-                prevWords: prevWords,
-                newWords: newWords,
-                prevFirstTimestamp: currentFirstTimestamp,
-                lastMaxSegmentEndTime: lastMaxSegmentEndTime,
-                newFirstTimestamp: timings.firstSegmentTimestamp
-            )
-        } else {
-            shouldReset = Self.isUtteranceReset(
-                prevWords: prevWords,
-                newWords: newWords,
-                prevFirstTimestamp: currentFirstTimestamp,
-                lastMaxSegmentEndTime: lastMaxSegmentEndTime,
-                prevHasMetadata: currentHasMetadata,
-                newFirstTimestamp: timings.firstSegmentTimestamp,
-                newHasMetadata: hasMetadata
-            )
-        }
+        let shouldReset = Self.isUtteranceReset(
+            prevWords: prevWords,
+            newWords: newWords,
+            prevFirstTimestamp: currentFirstTimestamp,
+            lastMaxSegmentEndTime: lastMaxSegmentEndTime,
+            prevHasMetadata: currentHasMetadata,
+            newFirstTimestamp: timings.firstSegmentTimestamp,
+            newHasMetadata: hasMetadata,
+            afterEmptyPartial: pendingEmptyReset
+        )
         pendingEmptyReset = false
 
         if shouldReset {
@@ -1284,51 +1273,14 @@ public struct AppleTranscriptAccumulator: Sendable, Equatable {
     ) -> (firstSegmentTimestamp: TimeInterval?, maxSegmentEndTime: TimeInterval?) {
         let validFirst = firstSegmentTimestamp.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
         let validMaxEnd = maxSegmentEndTime.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
-        // Placeholder zeros (timestamp == 0 && endTime == 0) indicate unpopulated Apple partial timings.
-        if let maxEnd = validMaxEnd, maxEnd <= 0, (validFirst ?? 0) <= 0 {
+        // Placeholder zeros without a positive end time indicate unpopulated Apple partial timings.
+        if (validMaxEnd ?? 0) <= 0, (validFirst ?? 0) <= 0 {
+            return (nil, nil)
+        }
+        if let first = validFirst, let maxEnd = validMaxEnd, first > maxEnd {
             return (nil, nil)
         }
         return (validFirst, validMaxEnd)
-    }
-
-    private static func hasAdvancingPositiveTimestamp(
-        prevFirstTimestamp: TimeInterval?,
-        lastMaxSegmentEndTime: TimeInterval?,
-        newFirstTimestamp: TimeInterval?
-    ) -> Bool {
-        guard let newFirst = newFirstTimestamp,
-              let prevEnd = lastMaxSegmentEndTime,
-              newFirst.isFinite,
-              prevEnd.isFinite,
-              prevEnd > 0,
-              newFirst > prevEnd - 0.1 else {
-            return false
-        }
-        return prevFirstTimestamp.map { newFirst > $0 + 0.1 } ?? true
-    }
-
-    private static func isUtteranceResetAfterEmptyPartial(
-        prevWords: [String],
-        newWords: [String],
-        prevFirstTimestamp: TimeInterval?,
-        lastMaxSegmentEndTime: TimeInterval?,
-        newFirstTimestamp: TimeInterval?
-    ) -> Bool {
-        if hasAdvancingPositiveTimestamp(
-            prevFirstTimestamp: prevFirstTimestamp,
-            lastMaxSegmentEndTime: lastMaxSegmentEndTime,
-            newFirstTimestamp: newFirstTimestamp
-        ) {
-            return true
-        }
-        if prevWords == newWords {
-            return false
-        }
-        let sharedPrefix = sharedPrefixWordCount(prevWords, newWords)
-        if !prevWords.isEmpty && sharedPrefix == prevWords.count && newWords.count >= prevWords.count {
-            return false
-        }
-        return true
     }
 
     private static func isUtteranceReset(
@@ -1338,7 +1290,8 @@ public struct AppleTranscriptAccumulator: Sendable, Equatable {
         lastMaxSegmentEndTime: TimeInterval?,
         prevHasMetadata: Bool,
         newFirstTimestamp: TimeInterval?,
-        newHasMetadata: Bool
+        newHasMetadata: Bool,
+        afterEmptyPartial: Bool
     ) -> Bool {
         let sharedPrefix = sharedPrefixWordCount(prevWords, newWords)
         let overlapRatio = orderedWordOverlapRatio(prev: prevWords, new: newWords)
@@ -1346,15 +1299,25 @@ public struct AppleTranscriptAccumulator: Sendable, Equatable {
             (sharedPrefix >= 1 && (newWords.count >= prevWords.count || sharedPrefix >= min(2, prevWords.count) || Double(sharedPrefix) / Double(max(1, prevWords.count)) >= 0.5))
             || (prevWords.count >= 2 && newWords.count >= prevWords.count - 1 && overlapRatio >= 0.5)
 
-        if hasAdvancingPositiveTimestamp(
-            prevFirstTimestamp: prevFirstTimestamp,
-            lastMaxSegmentEndTime: lastMaxSegmentEndTime,
-            newFirstTimestamp: newFirstTimestamp
-        ) {
-            let sameOrExtendedPrevious = sharedPrefix == prevWords.count && newWords.count >= prevWords.count
-            if !sameOrExtendedPrevious {
+        if let newFirst = newFirstTimestamp, let prevEnd = lastMaxSegmentEndTime,
+           prevEnd > 0,
+           newFirst > prevEnd - 0.1 {
+            let startAdvanced = prevFirstTimestamp.map { newFirst > $0 + 0.1 } ?? true
+            let extendedPrevious = !prevWords.isEmpty && sharedPrefix == prevWords.count && newWords.count > prevWords.count
+            let overlappingSameWords = !prevHasMetadata && prevWords == newWords && newFirst <= prevEnd
+            if startAdvanced && !extendedPrevious && !overlappingSameWords {
                 return true
             }
+        }
+
+        if afterEmptyPartial {
+            if prevHasMetadata {
+                return !(newHasMetadata && prevWords == newWords)
+            }
+            let sameOrExtended = prevWords == newWords
+                || (!prevWords.isEmpty && sharedPrefix == prevWords.count && newWords.count >= prevWords.count)
+            let highOverlapRefinement = prevWords.count >= 2 && newWords.count >= prevWords.count - 1 && overlapRatio >= 0.65
+            return !(sameOrExtended || highOverlapRefinement)
         }
 
         if prevHasMetadata {
@@ -1442,6 +1405,7 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
         let populated = segments.filter {
             $0.timestamp.isFinite && $0.duration.isFinite
                 && $0.timestamp >= 0 && $0.duration >= 0
+                && ($0.timestamp + $0.duration).isFinite
                 && ($0.timestamp > 0 || $0.duration > 0)
         }
         guard let first = populated.first?.timestamp,
