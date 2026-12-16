@@ -29,7 +29,7 @@ OwO Macros finds the command in `$OWO_COMPARE_WISPR`, then `PATH`, then `OwO Spe
 - **start:** makes `<root>/<UTC timestamp>-<mode>/` (0700), turns Speak's `speak.auto_paste` off so text doesn't land twice, starts `ffmpeg` on the default mic, starts Speak (`dictation_start` or `meeting_start`), then toggles Wispr hands-free on.
 - **stop:** toggles Wispr off, stops `ffmpeg`, stops Speak and reads its record, puts auto-paste back, then reads Wispr's History rows from 2 s before start to stop (waiting up to 20 s for Wispr to write them).
 - **On failure:** stops whatever had started, puts auto-paste back, still writes `index.md` with the error, and exits 1. A failed meeting start stops Speak's meeting, which leaves a short meeting record in Speak.
-- **Auto-paste:** turned off as one owod config batch and put back with `config.undo`, so it returns to exactly what it was. If you change it during a run, the undo fails and your setting stays. If Speak is still transcribing 10 minutes after stop, auto-paste stays off (it would paste into the focused app) and `index.md` says to turn it back on.
+- **Auto-paste:** reads `speak.auto_paste` via `owo config get` (defaulting to `true` when unset), sets it to `false` if it was on, and restores it to `true` on stop or failure unless it was changed away from `false` mid-run. If Speak is still transcribing 10 minutes after stop, auto-paste stays off (it would paste into the focused app) and `index.md` says to turn it back on.
 - **Long transcriptions:** owod caps one call at 30 s. When Speak's stop takes longer, the runner waits for Speak to go idle and takes the newest record written since the run started.
 
 Run state lives in `<root>/run.json`, so `stop` and `toggle` work from a hotkey with no terminal open. If a run crashed, `compare-wispr stop` cleans it up.
@@ -60,7 +60,7 @@ Meeting mode uses Wispr's hands-free toggle too, not its meeting recorder. The r
 - `ffmpeg` on `PATH` (`brew install ffmpeg`). OwO Macros runs scripts with `zsh -lc`, so Homebrew's PATH loads.
 - Microphone access for the app that runs it (your terminal, or OwO Macros).
 - Accessibility access for the same app, so the Wispr adapter can post Wispr's shortcut. See `wispr.py` and `docs/wispr-flow-store.md`.
-- `owod` running, with OwO Speak connected.
+- Signed `owo` CLI (`$OWO_BIN`, `PATH`, `~/.local/bin/owo`, or `~/.owo/global/releases/current/owo`) and `owod` running, with OwO Speak connected.
 
 ## Test
 

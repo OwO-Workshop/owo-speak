@@ -26,7 +26,6 @@ import socket
 import subprocess
 import sys
 import time
-import uuid
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -43,11 +42,10 @@ MODES = ("dictation", "meeting")
 PASTE_SOURCE = "wispr"  # Wispr always pastes and can't be told not to, so Speak's auto-paste is off for the run
 WISPR_WINDOW_LEAD_SECONDS = 2  # Wispr stamps History.timestamp at its own start, a little before our toggle returns
 WISPR_WAIT_SECONDS = 20
-OWOD_SOCKET_PATH = Path(os.environ.get("OWO_HOME", Path.home() / ".owo")) / "global" / "run" / "owod.sock"
-OWOD_MAX_CALL_SECONDS = 30  # owod rejects a service.call timeout_ms above 30000
+OWOD_MAX_CALL_SECONDS = 30  # owod caps service.call timeout_ms at 30000
 SPEAK_TRANSCRIBE_WAIT_SECONDS = 600  # how long stop waits for a transcription that outlasts one owod call
 SPEAK_BUSY_STATES = ("listening", "transcribing")
-FRAME_KIND_BITS = 0xC0000000  # owo-ctl marks inband and CBOR frames in the top two header bits
+OWO_TIMEOUT_PATTERN = re.compile(r"\bTIMEOUT\b|timed out", re.IGNORECASE)
 FFMPEG_START_CHECK_SECONDS = 1.0
 FFMPEG_STOP_TIMEOUT_SECONDS = 10
 SPEAK_APP_PATHS = (Path("/Applications/OwO Speak.app"), Path.home() / "Applications" / "OwO Speak.app")
@@ -202,7 +200,7 @@ def start_run(mode, services, compare_directory, now):
     except FileExistsError as error:
         raise RunnerError(f"run folder {folder} already exists; wait a second and retry", "folder_exists") from error
     state = {"folder": str(folder), "mode": mode, "started_at": started_at.isoformat(), "environment": environment,
-             "auto_paste_undo_batch": None, "recorder_pid": None, "speak_started": False, "wispr_started": False}
+             "auto_paste_restore": None, "recorder_pid": None, "speak_started": False, "wispr_started": False}
     state_path = compare_directory / STATE_FILE_NAME
 
     def start_speak():
@@ -212,7 +210,7 @@ def start_run(mode, services, compare_directory, now):
 
     steps = [
         ("save run state", lambda: None),
-        ("turn Speak auto-paste off", lambda: state.update(auto_paste_undo_batch=services.turn_auto_paste_off())),
+        ("turn Speak auto-paste off", lambda: state.update(auto_paste_restore=services.turn_auto_paste_off())),
         ("start ffmpeg", lambda: state.update(recorder_pid=services.start_recorder(folder / "audio.wav"))),
         ("start OwO Speak", start_speak),
         ("start Wispr", lambda: (services.toggle_wispr("start"), state.update(wispr_started=True))),
@@ -260,11 +258,12 @@ def finish_run(state, services, compare_directory, now, errors, completed):
             full_record = attempt("read OwO Speak record", lambda: services.read_speak(mode, speak_raw["id"]))
             speak_raw = full_record if isinstance(full_record, dict) else speak_raw
     speak_still_busy = error_kind(speak_raw) == "speak_still_busy"
-    if state["auto_paste_undo_batch"] and speak_still_busy:
+    auto_paste_restore = state.get("auto_paste_restore")
+    if auto_paste_restore and speak_still_busy:
         errors.append("restore Speak auto-paste: skipped, Speak is still transcribing and would paste into the "
                       "focused app; turn Auto-Paste back on in OwO Speak's settings once it finishes")
-    elif state["auto_paste_undo_batch"]:
-        attempt("restore Speak auto-paste", lambda: services.restore_auto_paste(state["auto_paste_undo_batch"]))
+    elif auto_paste_restore:
+        attempt("restore Speak auto-paste", lambda: services.restore_auto_paste(auto_paste_restore))
     (compare_directory / STATE_FILE_NAME).unlink(missing_ok=True)
     if state["wispr_started"] and completed:
         since = datetime.fromisoformat(state["started_at"]) - timedelta(seconds=WISPR_WINDOW_LEAD_SECONDS)
@@ -320,40 +319,54 @@ def stop_run(services, compare_directory, now):
 # ---- live services -----------------------------------------------------------------------------
 
 
-def owod_call(method, params, timeout_seconds=10):
-    """One owo-ctl v2 request over owod.sock (u32 big-endian length + JSON; client request ids are odd)."""
-    try:
-        with socket.socket(socket.AF_UNIX) as connection:
-            connection.settimeout(timeout_seconds)
-            connection.connect(str(OWOD_SOCKET_PATH))
-            with connection.makefile("rb") as stream:
-                def request(request_id, request_method, request_params):
-                    payload = json.dumps({"id": request_id, "type": "req", "method": request_method,
-                                          "params": request_params}).encode()
-                    connection.sendall(len(payload).to_bytes(4, "big") + payload)
-                    header = stream.read(4)
-                    if len(header) != 4:
-                        raise RunnerError(f"owod closed the connection during {request_method}", "owod_error")
-                    header_word = int.from_bytes(header, "big")
-                    if header_word & FRAME_KIND_BITS:
-                        raise RunnerError(f"owod sent a non-JSON frame during {request_method}", "owod_error")
-                    reply = json.loads(stream.read(header_word))
-                    if reply.get("type") != "res" or reply.get("id") != request_id:
-                        raise RunnerError(f"owod sent an unexpected frame during {request_method}: "
-                                          f"{str(reply)[:200]}", "owod_error")
-                    if not reply.get("ok"):
-                        error = reply.get("error") or {}
-                        kind = "owod_timeout" if error.get("code") == "TIMEOUT" else "owod_error"
-                        raise RunnerError(f"owod {request_method} failed: {error}", kind)
-                    return reply.get("result", {})
+def is_executable_file(path):
+    return path.is_file() and os.access(path, os.X_OK)
 
-                request(1, "hello", {"protocol": "owo-ctl", "protocol_version": "2.0.0",
-                                     "min_protocol_version": "2.0.0", "role": "client",
-                                     "client": {"version": "1.0.0", "pid": os.getpid(),
-                                                "instance_id": f"compare-wispr-{os.getpid()}"}})
-                return request(3, method, params)
-    except (OSError, ValueError) as error:
-        raise RunnerError(f"cannot reach owod at {OWOD_SOCKET_PATH} for {method}: {error}", "owod_error") from error
+
+def resolve_owo_bin():
+    """Locate the signed `owo` CLI binary: $OWO_BIN, PATH, ~/.local/bin/owo, or ~/.owo/global/releases/current/owo."""
+    override = os.environ.get("OWO_BIN", "").strip()
+    if override:
+        override_path = Path(override).expanduser()
+        if is_executable_file(override_path):
+            return str(override_path)
+        raise RunnerError(f"OWO_BIN points to a missing or non-executable binary: {override}", "owo_missing")
+    on_path = shutil.which("owo")
+    if on_path:
+        return on_path
+    owo_home = Path(os.environ.get("OWO_HOME") or (Path.home() / ".owo")).expanduser()
+    for candidate in (Path.home() / ".local" / "bin" / "owo", owo_home / "global" / "releases" / "current" / "owo"):
+        if is_executable_file(candidate):
+            return str(candidate)
+    raise RunnerError(
+        "owo CLI not found (checked OWO_BIN, PATH, ~/.local/bin/owo, ~/.owo/global/releases/current/owo)",
+        "owo_missing",
+    )
+
+
+def owo_call(arguments, timeout_seconds=10):
+    """Run one signed `owo` CLI command against owod and parse its JSON object stdout."""
+    owo_bin = resolve_owo_bin()
+    label = " ".join(arguments[:2])
+    try:
+        result = subprocess.run([owo_bin, *arguments], capture_output=True, text=True, timeout=timeout_seconds)
+    except subprocess.TimeoutExpired as error:
+        raise RunnerError(f"owo {label} timed out after {timeout_seconds} s", "owod_timeout") from error
+    except OSError as error:
+        raise RunnerError(f"cannot run owo ({owo_bin}) for {label}: {error}", "owod_error") from error
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
+        kind = "owod_timeout" if OWO_TIMEOUT_PATTERN.search(detail) else "owod_error"
+        raise RunnerError(f"owo {label} failed (exit {result.returncode}): {detail}", kind)
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError as error:
+        raise RunnerError(
+            f"owo {label} returned non-JSON stdout: {result.stdout.strip()[:200]}", "owod_error"
+        ) from error
+    if not isinstance(payload, dict):
+        raise RunnerError(f"owo {label} returned unexpected JSON: {str(payload)[:200]}", "owod_error")
+    return payload
 
 
 def bundle_version(app_path):
@@ -371,17 +384,27 @@ class LiveServices:
         self.recorder_processes = {}
 
     def turn_auto_paste_off(self):
-        """Returns the config batch id; undoing it later puts back exactly what was there, including no value."""
-        batch_id = f"compare-wispr-{uuid.uuid4().hex}"
-        owod_call("config.set", {"entries": [{"key": "speak.auto_paste", "value": False}], "batch_id": batch_id})
-        return batch_id
+        """Save prior speak.auto_paste (default True if unset) and set it to false; returns None if already off."""
+        before = owo_call(["config", "get", "speak.auto_paste"])
+        previous = before["value"] if (before.get("found") and isinstance(before.get("value"), bool)) else True
+        if not previous:
+            return None
+        updated = owo_call(["config", "set", "speak.auto_paste=false"])
+        return {"previous_auto_paste": True, "changed_rev": updated.get("config_rev")}
 
-    def restore_auto_paste(self, batch_id):
-        owod_call("config.undo", {"batch_id": batch_id})  # fails with a Conflict if someone changed it mid-run
+    def restore_auto_paste(self, saved):
+        if not isinstance(saved, dict) or not saved.get("previous_auto_paste"):
+            return
+        current = owo_call(["config", "get", "speak.auto_paste"])
+        if not (current.get("found") and current.get("value") is False):
+            return  # user already changed speak.auto_paste mid-run
+        owo_call(["config", "set", "speak.auto_paste=true"])
 
     def speak_action(self, action, arguments=None, timeout_seconds=10):
-        return owod_call("service.call", {"service_id": "speak", "action": action, "arguments": arguments or {},
-                                          "timeout_ms": timeout_seconds * 1000}, timeout_seconds + 5)
+        command = ["speak", action]
+        if arguments:
+            command.extend(["--json", json.dumps(arguments)])
+        return owo_call(command, timeout_seconds=timeout_seconds + 5)
 
     def start_speak(self, mode):
         return self.speak_action(f"{mode}_start", {"title": "compare-wispr"} if mode == "meeting" else {})
