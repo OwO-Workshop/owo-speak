@@ -206,6 +206,120 @@ final class LongDictationAndRecoveryTests: XCTestCase {
         XCTAssertEqual(AppleOnDeviceASREngine.perChunkTimeoutSeconds(chunkSampleCount: 28 * 16_000, sampleRateHz: 16_000), 42.0, accuracy: 0.01)
     }
 
+    func testAppleTranscriptAccumulatorZeroPlaceholderPartialsThenRealFinalDoesNotDuplicate() {
+        // Exact live bug repro #1: Apple on-device partials emit (0.0, 0.0), then final arrives with real timestamps.
+        var acc1 = AppleTranscriptAccumulator()
+        acc1.observe(text: "Test", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        acc1.observe(text: "Test test", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        acc1.observe(text: "Test test test", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        acc1.observe(text: "Test test test.", firstSegmentTimestamp: 0.4, maxSegmentEndTime: 2.0, hasMetadata: true)
+        XCTAssertEqual(acc1.combinedTranscript(), "Test test test.")
+
+        // Exact live bug repro #2: punctuation/capitalization refinement on finalization after zero-placeholder partials.
+        var acc2 = AppleTranscriptAccumulator()
+        acc2.observe(text: "Sweet it's working", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        acc2.observe(text: "Sweet, it's working.", firstSegmentTimestamp: 0.35, maxSegmentEndTime: 1.8, hasMetadata: true)
+        XCTAssertEqual(acc2.combinedTranscript(), "Sweet, it's working.")
+
+        // Filler-removal refinement on finalization after zero-placeholder partials must also not duplicate.
+        var acc3 = AppleTranscriptAccumulator()
+        acc3.observe(text: "um sweet it's working", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        acc3.observe(text: "Sweet, it's working.", firstSegmentTimestamp: 0.4, maxSegmentEndTime: 1.9, hasMetadata: true)
+        XCTAssertEqual(acc3.combinedTranscript(), "Sweet, it's working.")
+
+        // Alignment shift on an already-timestamped single-word utterance with identical words must not duplicate.
+        var acc4 = AppleTranscriptAccumulator()
+        acc4.observe(text: "Test", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.3, hasMetadata: false)
+        acc4.observe(text: "Test.", firstSegmentTimestamp: 0.25, maxSegmentEndTime: 0.7, hasMetadata: true)
+        XCTAssertEqual(acc4.combinedTranscript(), "Test.")
+
+        // Multi-utterance dictation after an initially zero-placeholder utterance still splits cleanly at a real pause.
+        var acc5 = AppleTranscriptAccumulator()
+        acc5.observe(text: "First utterance", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        acc5.observe(text: "First utterance.", firstSegmentTimestamp: 0.3, maxSegmentEndTime: 1.5, hasMetadata: true)
+        acc5.observe(text: "Second utterance.", firstSegmentTimestamp: 3.1, maxSegmentEndTime: 4.4, hasMetadata: true)
+        XCTAssertEqual(acc5.combinedTranscript(), "First utterance. Second utterance.")
+    }
+
+    func testAppleTranscriptAccumulatorTransientEmptyPartialBeforeFinalDoesNotDuplicate() {
+        // Transient empty partial with unpopulated timings followed by identical final must refine, not duplicate.
+        var acc1 = AppleTranscriptAccumulator()
+        acc1.observe(text: "Sweet it's working", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc1.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc1.observe(text: "Sweet, it's working.", firstSegmentTimestamp: 0.4, maxSegmentEndTime: 1.9, hasMetadata: true)
+        XCTAssertEqual(acc1.combinedTranscript(), "Sweet, it's working.")
+
+        // Transient empty partial with overlapping timestamps followed by identical final must not duplicate.
+        var acc2 = AppleTranscriptAccumulator()
+        acc2.observe(text: "Test test test", firstSegmentTimestamp: 0.4, maxSegmentEndTime: 1.8, hasMetadata: false)
+        acc2.observe(text: "   ", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc2.observe(text: "Test, test, test.", firstSegmentTimestamp: 0.4, maxSegmentEndTime: 1.8, hasMetadata: true)
+        XCTAssertEqual(acc2.combinedTranscript(), "Test, test, test.")
+
+        // Transient empty partial followed by prefix-extended final without advancing timestamp must not duplicate.
+        var acc3 = AppleTranscriptAccumulator()
+        acc3.observe(text: "Sweet it's", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc3.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc3.observe(text: "Sweet, it's working.", firstSegmentTimestamp: 0.4, maxSegmentEndTime: 1.9, hasMetadata: true)
+        XCTAssertEqual(acc3.combinedTranscript(), "Sweet, it's working.")
+
+        // Legitimate pause-reset with advancing positive timestamp preserves even an identical repeated phrase.
+        var acc4 = AppleTranscriptAccumulator()
+        acc4.observe(text: "Hello there.", firstSegmentTimestamp: 0.1, maxSegmentEndTime: 1.0, hasMetadata: true)
+        acc4.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc4.observe(text: "Hello there.", firstSegmentTimestamp: 3.0, maxSegmentEndTime: 4.0, hasMetadata: true)
+        XCTAssertEqual(acc4.combinedTranscript(), "Hello there. Hello there.")
+
+        // Legitimate text-only pause-reset after empty partial with diverged words still commits prior utterance.
+        var acc5 = AppleTranscriptAccumulator()
+        acc5.observe(text: "Part one.", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc5.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc5.observe(text: "Part two.", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        XCTAssertEqual(acc5.combinedTranscript(), "Part one. Part two.")
+    }
+
+    func testAppleOnDeviceASREngineExtractSegmentTimingsNormalizesZeroPlaceholders() {
+        // Empty segments yield nil timings.
+        let empty = AppleOnDeviceASREngine.extractSegmentTimings([])
+        XCTAssertNil(empty.firstSegmentTimestamp)
+        XCTAssertNil(empty.maxSegmentEndTime)
+
+        // All-zero placeholder timings on partial results normalize to nil.
+        let placeholders = AppleOnDeviceASREngine.extractSegmentTimings([
+            (timestamp: 0.0, duration: 0.0),
+            (timestamp: 0.0, duration: 0.0),
+            (timestamp: 0.0, duration: 0.0),
+        ])
+        XCTAssertNil(placeholders.firstSegmentTimestamp)
+        XCTAssertNil(placeholders.maxSegmentEndTime)
+
+        // Legitimate speech starting at t=0.0 with positive duration preserves first=0.0 and maxEnd.
+        let startsAtZero = AppleOnDeviceASREngine.extractSegmentTimings([
+            (timestamp: 0.0, duration: 0.4),
+            (timestamp: 0.45, duration: 0.55),
+        ])
+        XCTAssertEqual(startsAtZero.firstSegmentTimestamp ?? -1, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(startsAtZero.maxSegmentEndTime ?? -1, 1.0, accuracy: 0.0001)
+
+        // Leading zero placeholder followed by populated segment ignores the placeholder.
+        let mixed = AppleOnDeviceASREngine.extractSegmentTimings([
+            (timestamp: 0.0, duration: 0.0),
+            (timestamp: 0.4, duration: 0.6),
+            (timestamp: 1.1, duration: 0.9),
+        ])
+        XCTAssertEqual(mixed.firstSegmentTimestamp ?? -1, 0.4, accuracy: 0.0001)
+        XCTAssertEqual(mixed.maxSegmentEndTime ?? -1, 2.0, accuracy: 0.0001)
+
+        // Non-finite or negative timings are ignored safely.
+        let invalid = AppleOnDeviceASREngine.extractSegmentTimings([
+            (timestamp: .nan, duration: 0.5),
+            (timestamp: .infinity, duration: 0.5),
+            (timestamp: -0.2, duration: 0.5),
+        ])
+        XCTAssertNil(invalid.firstSegmentTimestamp)
+        XCTAssertNil(invalid.maxSegmentEndTime)
+    }
+
     // MARK: - 3. CoreMLANEASREngine Multi-Chunk Windowing Tests
 
     func testCoreMLANEASREngineMultiChunkWindowingInsteadOfTruncating() throws {
