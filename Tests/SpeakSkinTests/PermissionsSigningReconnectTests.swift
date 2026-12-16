@@ -1,0 +1,884 @@
+import AppKit
+import Darwin
+import Foundation
+import OwoCtlSwift
+import OwoSpeakCore
+import SpeakSkin
+import XCTest
+
+final class PermissionsSigningReconnectTests: XCTestCase {
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func repoRootURL() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    // MARK: - 1. Action-Time Mic + Speech Pre-flight & 60s PendingUserAction Auto-Resume
+
+    func testActionTimeMicSpeechPreflightAutoResumesOnPromptGrantAndOnReturnWithinTTL() {
+        let clock = ManualSpeakClock(initialMs: 10_000)
+        let backend = MockPermissionBackend(
+            microphone: .notDetermined,
+            speech: .notDetermined,
+            accessibility: .denied,
+            camera: .notDetermined
+        )
+        let executed = LockedArray<PendingUserAction>()
+        let errors = LockedArray<String>()
+        let settingsOpened = LockedCounter()
+        let changedCount = LockedCounter()
+
+        let guardEngine = SpeakActionPermissionGuard(
+            backend: backend,
+            clock: clock,
+            onOpenSettingsTab: { settingsOpened.increment() },
+            onExecuteAction: { executed.append($0) },
+            onPermissionError: { errors.append($0) },
+            onPermissionsChanged: { changedCount.increment() }
+        )
+
+        // 1. Both notDetermined -> activates .accessory app, prompts Mic then Speech sequentially, auto-resumes on grant.
+        let startedImmediately = guardEngine.runOrRequestAudioPermissions(
+            for: .startDictation(activeTarget: "hotkey:cmd_shift_d", language: "en-US")
+        )
+        XCTAssertFalse(startedImmediately)
+        XCTAssertEqual(backend.activateCount, 1)
+        XCTAssertEqual(backend.micPromptCount, 1)
+        XCTAssertEqual(backend.speechPromptCount, 0)
+        XCTAssertEqual(executed.items, [])
+        XCTAssertEqual(guardEngine.pendingAction, .startDictation(activeTarget: "hotkey:cmd_shift_d", language: "en-US"))
+
+        // Grant Mic -> triggers Speech prompt next.
+        backend.completeMicPrompt(with: .granted)
+        XCTAssertEqual(backend.speechPromptCount, 1)
+        XCTAssertEqual(backend.activateCount, 2)
+        XCTAssertEqual(executed.items, [])
+
+        // Grant Speech -> auto-resumes immediately within 60s TTL.
+        clock.advance(byMs: 4_000)
+        backend.completeSpeechPrompt(with: .granted)
+        XCTAssertEqual(executed.items, [.startDictation(activeTarget: "hotkey:cmd_shift_d", language: "en-US")])
+        XCTAssertNil(guardEngine.pendingAction)
+        XCTAssertEqual(settingsOpened.value, 0)
+
+        // 2. Denied Mic -> opens Studio Settings + Privacy_Microphone, auto-resumes on didBecomeActive within 60s TTL.
+        backend.set(microphone: .denied, speech: .granted)
+        let startedDenied = guardEngine.runOrRequestAudioPermissions(
+            for: .startMeeting(title: "Local Meeting", language: "en-US")
+        )
+        XCTAssertFalse(startedDenied)
+        XCTAssertEqual(settingsOpened.value, 1)
+        XCTAssertEqual(backend.openedSettingsURLs.last, SpeakSetupTarget.microphone.settingsURL)
+        XCTAssertFalse(errors.items.isEmpty)
+        XCTAssertEqual(guardEngine.pendingAction, .startMeeting(title: "Local Meeting", language: "en-US"))
+
+        clock.advance(byMs: 59_000)
+        backend.set(microphone: .granted, speech: .granted)
+        XCTAssertTrue(guardEngine.recheckAndResumeIfReady())
+        XCTAssertEqual(executed.items.last, .startMeeting(title: "Local Meeting", language: "en-US"))
+        XCTAssertNil(guardEngine.pendingAction)
+
+        // 3. Denied Speech -> expires after 60s TTL and must NOT auto-resume stale action.
+        backend.set(microphone: .granted, speech: .denied)
+        _ = guardEngine.runOrRequestAudioPermissions(
+            for: .toggleDictation(activeTarget: "pill:status_badge", language: "en-US")
+        )
+        XCTAssertEqual(backend.openedSettingsURLs.last, SpeakSetupTarget.speech.settingsURL)
+
+        clock.advance(byMs: SpeakActionPermissionGuard.defaultResumeTTLMs + 1)
+        backend.set(microphone: .granted, speech: .granted)
+        XCTAssertFalse(guardEngine.recheckAndResumeIfReady())
+        XCTAssertEqual(executed.items.count, 2)
+        XCTAssertGreaterThan(changedCount.value, 0)
+    }
+
+    // MARK: - 2. Accessibility Live CGEventTap Upgrade & Auto-Paste Guidance
+
+    @MainActor
+    func testLiveHotkeyMonitorUpgradesFromNSEventFallbackToCGEventTapOnTrust() {
+        final class Box {
+            var trusted = false
+            var fallbackInstalled = 0
+            var fallbackTornDown = 0
+            var tapInstallAttempts = 0
+        }
+        let box = Box()
+
+        let monitor = LiveHotkeyMonitor(
+            trustChecker: { box.trusted },
+            eventTapInstaller: {
+                box.tapInstallAttempts += 1
+                return box.trusted
+            },
+            fallbackInstaller: { box.fallbackInstalled += 1 },
+            fallbackTeardown: { box.fallbackTornDown += 1 }
+        )
+
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        var warnings: [String] = []
+        let usedTapInitially = monitor.start(
+            clock: clock,
+            onAction: { _ in },
+            onFallbackWarning: { warnings.append($0) }
+        )
+        XCTAssertFalse(usedTapInitially)
+        XCTAssertFalse(monitor.isUsingEventTap)
+        XCTAssertEqual(box.fallbackInstalled, 1)
+        XCTAssertEqual(warnings.count, 1)
+
+        // Still untrusted -> upgrade returns false and keeps NSEvent fallback alive.
+        XCTAssertFalse(monitor.upgradeToEventTapIfTrusted())
+        XCTAssertFalse(monitor.isUsingEventTap)
+        XCTAssertEqual(box.fallbackTornDown, 0)
+
+        // Grant Accessibility trust -> live upgrade tears down NSEvent fallback and installs CGEventTap.
+        box.trusted = true
+        XCTAssertTrue(monitor.upgradeToEventTapIfTrusted())
+        XCTAssertTrue(monitor.isUsingEventTap)
+        XCTAssertEqual(box.fallbackTornDown, 1)
+        XCTAssertEqual(box.tapInstallAttempts, 2)
+
+        // Second call is idempotent.
+        XCTAssertFalse(monitor.upgradeToEventTapIfTrusted())
+        XCTAssertTrue(monitor.isUsingEventTap)
+        monitor.stop()
+    }
+
+    func testAutoPasteAccessibilityPromptRunsOncePerSessionAndCameraPromptsOnToggleOrSubscriber() {
+        let backend = MockPermissionBackend(
+            microphone: .granted,
+            speech: .granted,
+            accessibility: .denied,
+            camera: .notDetermined
+        )
+        let settingsOpened = LockedCounter()
+        let cameraGrantedCallbacks = LockedCounter()
+        let guardEngine = SpeakActionPermissionGuard(
+            backend: backend,
+            clock: ManualSpeakClock(initialMs: 1_000),
+            onOpenSettingsTab: { settingsOpened.increment() },
+            onExecuteAction: { _ in }
+        )
+
+        // Auto-Paste missing Accessibility -> prompts once with prompt: true, never spams on 2nd call.
+        XCTAssertFalse(guardEngine.handleAutoPasteAccessibilityMissing())
+        XCTAssertEqual(backend.accessibilityPromptFlags, [true])
+        XCTAssertEqual(settingsOpened.value, 1)
+
+        XCTAssertFalse(guardEngine.handleAutoPasteAccessibilityMissing())
+        XCTAssertEqual(backend.accessibilityPromptFlags, [true])
+
+        // Camera notDetermined -> prompts and invokes onGranted callback when user approves.
+        XCTAssertFalse(guardEngine.ensureCameraAccessForOverlay(isExternalSubscriber: false) {
+            cameraGrantedCallbacks.increment()
+        })
+        XCTAssertEqual(backend.cameraPromptCount, 1)
+        backend.completeCameraPrompt(with: .granted)
+        XCTAssertEqual(cameraGrantedCallbacks.value, 1)
+
+        // Camera denied + external CMIO subscriber -> opens Settings + Privacy_Camera once (debounced).
+        backend.set(camera: .denied)
+        XCTAssertFalse(guardEngine.ensureCameraAccessForOverlay(isExternalSubscriber: true))
+        XCTAssertEqual(backend.openedSettingsURLs.last, SpeakSetupTarget.camera.settingsURL)
+        let openedAfterFirst = backend.openedSettingsURLs.count
+        XCTAssertFalse(guardEngine.ensureCameraAccessForOverlay(isExternalSubscriber: true))
+        XCTAssertEqual(backend.openedSettingsURLs.count, openedAfterFirst)
+    }
+
+    // MARK: - 3. Error Auto-Reset (5s) + Human-Readable Pill & Studio Errors
+
+    @MainActor
+    func testErrorAutoResetsAfter5SecondsCancelsOnNextActionAndRendersHumanReadableLabels() throws {
+        var scheduled: [(delay: TimeInterval, fire: @MainActor () -> Void, cancelled: Bool)] = []
+        let scheduler = DoneAutoResetScheduler(delaySeconds: 1.8, errorDelaySeconds: 5.0) { delay, action in
+            let idx = scheduled.count
+            scheduled.append((delay: delay, fire: action, cancelled: false))
+            return {
+                scheduled[idx].cancelled = true
+            }
+        }
+
+        var resets = 0
+        scheduler.handleStateChange(.error(code: .audioCaptureFailed, plainMessage: "Mic unavailable")) {
+            resets += 1
+        }
+        XCTAssertTrue(scheduler.hasPendingReset)
+        XCTAssertEqual(scheduled.count, 1)
+        XCTAssertEqual(scheduled[0].delay, 5.0, accuracy: 0.001)
+
+        // Firing the 5s timer triggers reset.
+        scheduled[0].fire()
+        XCTAssertEqual(resets, 1)
+        XCTAssertFalse(scheduler.hasPendingReset)
+
+        // Next action (.listening) cancels a pending .error auto-reset timer.
+        scheduler.handleStateChange(.error(code: .permissionDenied, plainMessage: "Permission needed")) {
+            resets += 1
+        }
+        XCTAssertEqual(scheduled.count, 2)
+        scheduler.handleStateChange(.listening(rmsBands: [0.2], elapsedMs: 0, activeTarget: "test")) {
+            resets += 1
+        }
+        XCTAssertTrue(scheduled[1].cancelled)
+        XCTAssertFalse(scheduler.hasPendingReset)
+
+        // Pill skins render human-readable error strings (never raw snake_case error codes).
+        let layout = SpeakSkinLayout()
+        let errorState = SpeakState.error(code: .audioCaptureFailed, plainMessage: "Mic unavailable")
+        let boringPrims = NativeMinimalSkin().renderPrimitives(state: errorState, layout: layout, phaseMs: 0)
+        let boringTexts = boringPrims.compactMap { prim -> String? in
+            if case .text(_, _, _, _, let text, _, _, _, _, _) = prim { return text }
+            return nil
+        }
+        XCTAssertTrue(boringTexts.contains("Mic unavailable"), "got \(boringTexts)")
+        XCTAssertFalse(boringTexts.contains(where: { $0.contains("audio_capture_failed") }))
+
+        let funPrims = PixelBiomeSkin().renderPrimitives(state: errorState, layout: layout, phaseMs: 0)
+        let funTexts = funPrims.compactMap { prim -> String? in
+            if case .text(_, _, _, _, let text, _, _, _, _, _) = prim { return text }
+            return nil
+        }
+        XCTAssertTrue(funTexts.contains("NO MIC"), "got \(funTexts)")
+        XCTAssertFalse(funTexts.contains(where: { $0.contains("audio_capture_failed") }))
+
+        // SpeakController.resetErrorToIdleIfNeeded transitions .error -> .idle cleanly.
+        let tmpDir = try makeTempDir("owo-err-reset")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let vault = try SpeakVault(rootDirectory: tmpDir, encrypt: false, keyStore: InMemoryKeyStore())
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: HardMuteCoordinator(broker: StandaloneHardwareOverlayBroker(), clock: clock, config: try OverlayLeaseConfig()),
+            audioSource: FixtureAudioCaptureSource(),
+            asrEngine: FixtureASREngine(),
+            clock: clock
+        )
+        controller.surfaceError(code: .permissionDenied, plainMessage: "Microphone permission required.")
+        XCTAssertEqual(controller.currentState.kindName, "error")
+        XCTAssertTrue(controller.resetErrorToIdleIfNeeded())
+        XCTAssertEqual(controller.currentState, .idle)
+        XCTAssertFalse(controller.resetErrorToIdleIfNeeded())
+    }
+
+    // MARK: - 4. Unified StateTable `permissions` (schema_version: 1) + `speak.request_permission` + Alias
+
+    func testPermissionsStateTableSchemaV1AndRequestPermissionWithSetupRequestAlias() throws {
+        let tmpDir = try makeTempDir("owo-perms-rpc")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let vault = try SpeakVault(rootDirectory: tmpDir, encrypt: false, keyStore: InMemoryKeyStore())
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let published = LockedArray<StatePublishParams>()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: HardMuteCoordinator(broker: StandaloneHardwareOverlayBroker(), clock: clock, config: try OverlayLeaseConfig()),
+            audioSource: FixtureAudioCaptureSource(),
+            asrEngine: FixtureASREngine(),
+            clock: clock,
+            statePublisher: { published.append($0) }
+        )
+        let registry = SpeakSkinRegistry(initialSkin: "native-minimal")
+        let injector = SpeakInputInjector(controller: controller, skinRegistry: registry)
+        let dispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: registry,
+            injector: injector,
+            isStandaloneProvider: { true }
+        )
+
+        // AbilityManifest advertises both canonical speak.request_permission and backward-compatible speak.setup_request.
+        let manifest = SpeakController.buildAbilityManifest()
+        try manifest.validate(forServiceID: OwoCtlConstants.speakServiceID)
+        let commandNames = Set(manifest.commands.map(\.name))
+        XCTAssertTrue(commandNames.contains("speak.request_permission"))
+        XCTAssertTrue(commandNames.contains("speak.setup_request"))
+
+        // Async extension completion stays pending until completion closure fires (OSSystemExtensionRequestDelegate parity).
+        let stateBox = LockedSetupBox(
+            permissions: SpeakPermissionsSnapshot(
+                microphone: .notDetermined,
+                speech: .denied,
+                accessibility: .denied,
+                camera: .granted
+            ),
+            extensionStatus: .notInstalled
+        )
+        let pendingCompletion = LockedCompletionBox()
+        let recordedCalls = LockedArray<(SpeakSetupTarget, SpeakPermissionMode)>()
+
+        dispatcher.setup = SpeakSetupCoordinator(
+            status: { stateBox.status },
+            performWithMode: { target, mode, completion in
+                recordedCalls.append((target, mode))
+                if target == .cameraExtension {
+                    pendingCompletion.set(completion)
+                } else {
+                    if target == .microphone && mode == .prompt {
+                        stateBox.grantMic()
+                    }
+                    completion()
+                }
+            }
+        )
+
+        // Publish unified StateTable `permissions` (`schema_version: 1`)
+        dispatcher.publishPermissionsSnapshot(guiCapable: true, watchingTargets: [.accessibility], checkedAtUnixMs: 1_700_000_000_000)
+        let permPublish = try XCTUnwrap(published.items.last)
+        XCTAssertEqual(permPublish.serviceId, "speak")
+        XCTAssertEqual(permPublish.key, "permissions")
+        XCTAssertEqual(permPublish.summaryState, .alert)
+        XCTAssertEqual(permPublish.payload["schema_version"]?.intValue, 1)
+        XCTAssertEqual(permPublish.payload["service_id"]?.stringValue, "speak")
+        XCTAssertEqual(permPublish.payload["gui_capable"]?.boolValue, true)
+        let items = try XCTUnwrap(permPublish.payload["items"]?.arrayValue)
+        XCTAssertEqual(items.count, 5)
+        let itemIDs = items.compactMap { $0.objectValue?["id"]?.stringValue }
+        XCTAssertEqual(itemIDs, ["microphone", "speech", "accessibility", "camera", "camera_extension"])
+        let encodedSize = try JSONValue.object(permPublish.payload).encodeUTF8().count
+        XCTAssertLessThan(encodedSize, OwoCtlConstants.maxStatePayloadBytes)
+
+        // Canonical `speak.request_permission` prompts microphone and returns structured output.
+        let micReply = try dispatcher.dispatchRequest(
+            method: "speak.request_permission",
+            params: ["permission": .string("microphone"), "mode": .string("auto")]
+        )
+        XCTAssertEqual(micReply["permission"]?.stringValue, "microphone")
+        XCTAssertEqual(micReply["status"]?.stringValue, "granted")
+        XCTAssertEqual(micReply["action_taken"]?.stringValue, "prompted")
+        XCTAssertEqual(micReply["settings_url"]?.stringValue, SpeakSetupTarget.microphone.settingsURL)
+
+        // `open_settings` mode on denied speech opens settings cleanly.
+        let speechReply = try dispatcher.dispatchRequest(
+            method: "speak.request_permission",
+            params: ["permission": .string("speech"), "mode": .string("open_settings")]
+        )
+        XCTAssertEqual(speechReply["action_taken"]?.stringValue, "opened_settings")
+
+        // `camera_extension` stays pending until delegate completion runs.
+        let extReply = try dispatcher.dispatchRequest(
+            method: "speak.request_permission",
+            params: ["permission": .string("camera_extension")]
+        )
+        XCTAssertEqual(extReply["action_taken"]?.stringValue, "activated")
+        XCTAssertEqual(dispatcher.setup?.pendingTarget, .cameraExtension)
+        XCTAssertThrowsError(try dispatcher.dispatchRequest(
+            method: "speak.request_permission",
+            params: ["permission": .string("speech"), "mode": .string("open_settings")]
+        ))
+        pendingCompletion.complete()
+        XCTAssertNil(dispatcher.setup?.pendingTarget)
+
+        // Backward-compatible alias `speak.setup_request` still works cleanly.
+        let aliasReply = try dispatcher.dispatchRequest(
+            method: "speak.setup_request",
+            params: ["target": .string("accessibility")]
+        )
+        XCTAssertEqual(aliasReply["requested"]?.stringValue, "accessibility")
+
+        // Invalid permission / mode / extra keys fail closed.
+        XCTAssertThrowsError(try dispatcher.dispatchRequest(
+            method: "speak.request_permission",
+            params: ["permission": .string("bogus")]
+        ))
+        XCTAssertThrowsError(try dispatcher.dispatchRequest(
+            method: "speak.request_permission",
+            params: ["permission": .string("microphone"), "mode": .string("invalid")]
+        ))
+        XCTAssertThrowsError(try dispatcher.dispatchRequest(
+            method: "speak.request_permission",
+            params: ["permission": .string("microphone"), "extra": .bool(true)]
+        ))
+    }
+
+    // MARK: - 5. Single-Instance flock Lock, RMS Detach, DirWatcher, Recovery WAV & Transient Disconnect
+
+    func testSingleInstanceFlockRejectsDuplicateAndReleasesCleanly() throws {
+        let tmpDir = try makeTempDir("owo-flock")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let lockURL = tmpDir.appendingPathComponent("speak.lock")
+
+        let first = try SpeakInstanceLock.acquire(at: lockURL, pid: 4242)
+        defer { first.release() }
+
+        var st = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(lockURL.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+
+        XCTAssertThrowsError(try SpeakInstanceLock.acquire(at: lockURL, pid: 4243)) { err in
+            guard case SpeakInstanceLockError.alreadyRunning(let pid, _) = err else {
+                return XCTFail("expected alreadyRunning, got \(err)")
+            }
+            XCTAssertEqual(pid, 4242)
+        }
+
+        first.release()
+        let second = try SpeakInstanceLock.acquire(at: lockURL, pid: 4244)
+        second.release()
+    }
+
+    func testDetachAllRmsStreamsPrevents32StreamCapLeakAndDirWatcherSignalsOnEvent() throws {
+        let tmpDir = try makeTempDir("owo-rms-dir")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let vault = try SpeakVault(rootDirectory: tmpDir.appendingPathComponent("vault"), encrypt: false, keyStore: InMemoryKeyStore())
+        let shmDir = tmpDir.appendingPathComponent("shm")
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: HardMuteCoordinator(broker: StandaloneHardwareOverlayBroker(), clock: clock, config: try OverlayLeaseConfig()),
+            audioSource: FixtureAudioCaptureSource(),
+            asrEngine: FixtureASREngine(),
+            clock: clock
+        )
+
+        for sid in UInt32(1)...UInt32(SpeakController.maxAttachedRmsStreams) {
+            let (slot, _) = try RmsShmSlot.createUnlinked(in: shmDir)
+            XCTAssertTrue(controller.attachRmsShmStream(streamID: sid, slot: slot))
+        }
+        XCTAssertEqual(controller.attachedRmsStreamCount, SpeakController.maxAttachedRmsStreams)
+        let (extraSlot, _) = try RmsShmSlot.createUnlinked(in: shmDir)
+        XCTAssertFalse(controller.attachRmsShmStream(streamID: 999, slot: extraSlot))
+
+        // Detaching all streams frees all 32 slots so reconnects never leak.
+        controller.detachAllRmsShmStreams()
+        XCTAssertEqual(controller.attachedRmsStreamCount, 0)
+        XCTAssertTrue(controller.attachRmsShmStream(streamID: 999, slot: extraSlot))
+        XCTAssertEqual(controller.attachedRmsStreamCount, 1)
+
+        // SocketDirectoryWatcher fires immediately when a file appears in the watched directory.
+        let sockPath = tmpDir.appendingPathComponent("owod.sock").path
+        let dirEventFired = expectation(description: "dir watcher fires on file creation")
+        let firedOnce = LockedCounter()
+        let watcher = try XCTUnwrap(SocketDirectoryWatcher(socketPath: sockPath) {
+            if firedOnce.incrementAndGet() == 1 {
+                dirEventFired.fulfill()
+            }
+        })
+        defer { watcher.stop() }
+        try Data("wake".utf8).write(to: URL(fileURLWithPath: sockPath))
+        wait(for: [dirEventFired], timeout: 2.0)
+
+        var machine = ReconnectMachine(seed: 7)
+        _ = machine.onFailure()
+        guard case .waitingBackoff = machine.state else {
+            return XCTFail("expected waitingBackoff")
+        }
+        machine.onDirEvent()
+        XCTAssertEqual(machine.state, .disconnected)
+    }
+
+    func testTransientDisconnectDegradesGracefullyAndHardLeaseFailureSavesRecoveryWav() throws {
+        let tmpDir = try makeTempDir("owo-recovery-disconnect")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let vault = try SpeakVault(rootDirectory: tmpDir, encrypt: false, keyStore: InMemoryKeyStore())
+        let clock = ManualSpeakClock(initialMs: 1_000)
+
+        // 1. Transient EPIPE disconnect during renewOverlayLease degrades seamlessly to local lease (audio preserved!).
+        let flakyTransport = FlakyRenewTransport(mode: .transientEPIPE)
+        let liveBroker = OwoCtlHardwareOverlayBroker(transport: flakyTransport, stateTransport: flakyTransport)
+        let leaseCfg = try OverlayLeaseConfig(ttlMs: 10_000, renewAheadMs: 2_000)
+        let audio = FixtureAudioCaptureSource()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: HardMuteCoordinator(broker: liveBroker, clock: clock, config: leaseCfg),
+            audioSource: audio,
+            asrEngine: FixtureASREngine(transcript: "preserved after disconnect"),
+            clock: clock
+        )
+        _ = try controller.startDictation()
+        let samples = (0..<1_600).map { Float(sin(Double($0) * 0.1) * 0.5) }
+        audio.feed(frame: AudioFrame(samples: samples, sampleRateHz: 16_000))
+
+        // Advance past renewAheadMs -> live renew throws EPIPE -> degrades cleanly without failing!
+        clock.advance(byMs: 8_500)
+        XCTAssertNoThrow(try controller.tick())
+        XCTAssertTrue(controller.currentState.isListening)
+        let saved = try controller.stopDictation()
+        XCTAssertEqual(saved.text, "preserved after disconnect")
+
+        // 2. Hard lease rejection (CONFLICT) during tick saves recovery WAV before transitioning to .error!
+        let conflictTransport = FlakyRenewTransport(mode: .hardConflict)
+        let conflictBroker = OwoCtlHardwareOverlayBroker(transport: conflictTransport, stateTransport: conflictTransport)
+        let conflictAudio = FixtureAudioCaptureSource()
+        let conflictController = SpeakController(
+            vault: vault,
+            hardMute: HardMuteCoordinator(broker: conflictBroker, clock: clock, config: leaseCfg),
+            audioSource: conflictAudio,
+            asrEngine: FixtureASREngine(),
+            clock: clock
+        )
+        _ = try conflictController.startDictation()
+        conflictAudio.feed(frame: AudioFrame(samples: samples, sampleRateHz: 16_000))
+        clock.advance(byMs: 8_500)
+        XCTAssertThrowsError(try conflictController.tick())
+        XCTAssertEqual(conflictController.currentState.kindName, "error")
+
+        let recoveryDir = vault.rootDirectory.appendingPathComponent("recovery", isDirectory: true)
+        let wavs = (try? FileManager.default.contentsOfDirectory(atPath: recoveryDir.path)) ?? []
+        XCTAssertTrue(wavs.contains(where: { $0.hasSuffix(".wav") }), "expected recovery WAV in \(recoveryDir.path)")
+    }
+
+    // MARK: - 6. Global Appearance Sync (`display.mode`), `speak.skin = "auto"` Default & `speak.skin_set` Persistence
+
+    @MainActor
+    func testStudioAppearanceUpdatesGlobalDisplayModeAndSkinSetPersistsViaConfigSet() throws {
+        let tmpDir = try makeTempDir("owo-appearance")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let vault = try SpeakVault(rootDirectory: tmpDir.appendingPathComponent("vault"), encrypt: false, keyStore: InMemoryKeyStore())
+        let lkgURL = tmpDir.appendingPathComponent("lkg-config.json")
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: HardMuteCoordinator(broker: StandaloneHardwareOverlayBroker(), clock: clock, config: try OverlayLeaseConfig()),
+            audioSource: FixtureAudioCaptureSource(),
+            asrEngine: FixtureASREngine(),
+            clock: clock
+        )
+        let registry = SpeakSkinRegistry(initialSkin: "native-minimal")
+        let injector = SpeakInputInjector(controller: controller, skinRegistry: registry)
+
+        let speakWrites = LockedArray<SpeakConfigEntry>()
+        let globalWrites = LockedArray<SpeakConfigEntry>()
+        let dispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: registry,
+            injector: injector,
+            lkgConfigURL: lkgURL,
+            configWriter: { entries in
+                for e in entries { speakWrites.append(e) }
+            },
+            globalConfigWriter: { entries in
+                for e in entries { globalWrites.append(e) }
+            },
+            isStandaloneProvider: { false },
+            initialConfig: SpeakRuntimeConfig(skinOverride: "native-minimal", displayMode: "boring")
+        )
+
+        // Studio ViewModel Appearance toggle writes global `display.mode` (and resets stale `speak.skin` -> `"auto"`).
+        let vm = SpeakStudioViewModel(
+            actions: SpeakUIActions(dispatcher: dispatcher) { _ in [:] },
+            skin: registry.currentSkin,
+            config: dispatcher.latestConfig,
+            permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true) },
+            onUpdateSetting: { key, val in try dispatcher.applyLocalUserSetting(key: key, value: val) },
+            onUpdateDisplayMode: { mode in try dispatcher.applyGlobalDisplayMode(mode) }
+        )
+        XCTAssertTrue(vm.updateDisplayMode("fun"))
+        XCTAssertEqual(globalWrites.items, [
+            SpeakConfigEntry(key: "display.mode", value: .string("fun")),
+            SpeakConfigEntry(key: "speak.skin", value: .string("auto")),
+        ])
+        XCTAssertEqual(dispatcher.latestConfig.displayMode, "fun")
+        XCTAssertNil(dispatcher.latestConfig.skinOverride)
+
+        // `speak.skin_set` persists `speak.skin` via `config.set`.
+        let setReply = try dispatcher.dispatchRequest(
+            method: "speak.skin_set",
+            params: ["skin": .string("native-minimal")]
+        )
+        XCTAssertEqual(setReply["skin"]?.stringValue, "native-minimal")
+        XCTAssertEqual(speakWrites.items.last, SpeakConfigEntry(key: "speak.skin", value: .string("native-minimal")))
+
+        // `owo-component.json` defaults `speak.skin` to `"auto"` and allows `auto`, `native-minimal`, `pixel-biome`.
+        let compData = try Data(contentsOf: repoRootURL().appendingPathComponent("owo-component.json"))
+        let compJSON = try JSONDecoder().decode(JSONValue.self, from: compData)
+        let skinMeta = try XCTUnwrap(compJSON.objectValue?["settings_meta"]?.objectValue?["properties"]?.objectValue?["speak.skin"]?.objectValue)
+        XCTAssertEqual(skinMeta["default"]?.stringValue, "auto")
+        let skinEnum = skinMeta["enum"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        XCTAssertEqual(skinEnum, ["auto", "native-minimal", "pixel-biome"])
+    }
+
+    // MARK: - 7. Dev HR Entitlements, Unified Signing Scripts, Bundle Version & --doctor 5 States
+
+    func testDevEntitlementsSigningScriptsRuntimeVersionAndDoctorReport() throws {
+        // 1. OwOSpeak-Dev.entitlements strictly contains ONLY non-restricted audio-input + camera.
+        let devEntURL = repoRootURL().appendingPathComponent("Packaging/OwOSpeak-Dev.entitlements")
+        let devEntData = try Data(contentsOf: devEntURL)
+        let devEntDict = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: devEntData, options: [], format: nil) as? [String: Any]
+        )
+        XCTAssertEqual(Set(devEntDict.keys), [
+            "com.apple.security.device.audio-input",
+            "com.apple.security.device.camera",
+        ])
+        XCTAssertEqual(devEntDict["com.apple.security.device.audio-input"] as? Bool, true)
+        XCTAssertEqual(devEntDict["com.apple.security.device.camera"] as? Bool, true)
+
+        // 2. bundle-app.sh --print-signing-plan puts --sign BEFORE --options runtime, attaches Dev entitlements & unified -r DR.
+        let bundleScript = repoRootURL().appendingPathComponent("scripts/bundle-app.sh").path
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = [bundleScript, "--print-signing-plan", "--hardened-runtime"]
+        var env = ProcessInfo.processInfo.environment
+        env["OWO_CODESIGN_IDENTITY"] = "Developer ID Application: Test Org (AB12CD34EF)"
+        proc.environment = env
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        try proc.run()
+        proc.waitUntilExit()
+        XCTAssertEqual(proc.terminationStatus, 0)
+        let plan = try XCTUnwrap(String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8))
+        let signRange = try XCTUnwrap(plan.range(of: "--sign "))
+        let runtimeRange = try XCTUnwrap(plan.range(of: "--options runtime"))
+        XCTAssertLessThan(signRange.lowerBound, runtimeRange.lowerBound, "--sign must precede --options runtime")
+        XCTAssertTrue(plan.contains("Packaging/OwOSpeak-Dev.entitlements"))
+        XCTAssertTrue(plan.contains("--identifier dev.owo-workshop.owo-speak"))
+        XCTAssertTrue(plan.contains("certificate leaf[subject.OU] = \"AB12CD34EF\""))
+        XCTAssertTrue(plan.contains("1.2.840.113635.100.6.2.6"))
+        XCTAssertTrue(plan.contains("1.2.840.113635.100.6.2.1"))
+
+        // 3. build-release-app.sh places --sign BEFORE --options runtime and defines unified DR.
+        let releaseScript = try String(contentsOf: repoRootURL().appendingPathComponent("scripts/build-release-app.sh"), encoding: .utf8)
+        XCTAssertTrue(releaseScript.contains("--force --sign \"$SIGN_IDENTITY\" --options runtime --timestamp"))
+        XCTAssertTrue(releaseScript.contains("1.2.840.113635.100.6.2.6"))
+        XCTAssertTrue(releaseScript.contains("1.2.840.113635.100.6.2.1"))
+
+        // 4. OwoCtlConstants.resolveRuntimeVersion reads Bundle Info.plist version and falls back cleanly.
+        let tmpDir = try makeTempDir("owo-ver-bundle")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let bundleURL = tmpDir.appendingPathComponent("Test.bundle", isDirectory: true)
+        let contentsDir = bundleURL.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contentsDir, withIntermediateDirectories: true)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "dev.owo-workshop.owo-speak.test",
+            "CFBundleShortVersionString": "2.4.9",
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try plistData.write(to: contentsDir.appendingPathComponent("Info.plist"))
+        let testBundle = try XCTUnwrap(Bundle(url: bundleURL))
+        XCTAssertEqual(OwoCtlConstants.resolveRuntimeVersion(bundle: testBundle), "2.4.9")
+
+        // 5. --doctor report formats all 5 permission/extension states.
+        let docStatus = SpeakSetupStatus(
+            permissions: SpeakPermissionsSnapshot(
+                microphone: .granted,
+                speech: .notDetermined,
+                accessibility: .denied,
+                camera: .denied
+            ),
+            extensionStatus: .devBuildNoExtension
+        )
+        let lines = SpeakDoctorReport.formatPermissionLines(status: docStatus)
+        XCTAssertEqual(lines.count, 5)
+        XCTAssertTrue(lines.contains(where: { $0.contains("permission microphone=granted") }))
+        XCTAssertTrue(lines.contains(where: { $0.contains("permission speech=not_determined") }))
+        XCTAssertTrue(lines.contains(where: { $0.contains("permission accessibility=denied") }))
+        XCTAssertTrue(lines.contains(where: { $0.contains("permission camera=denied") }))
+        XCTAssertTrue(lines.contains(where: { $0.contains("permission camera_extension=") && $0.contains("dev_build_no_extension") }))
+    }
+}
+
+// MARK: - Test Doubles (100% Headless, Zero OS TCC)
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func increment() { lock.withLock { count += 1 } }
+    func incrementAndGet() -> Int { lock.withLock { count += 1; return count } }
+}
+
+private final class LockedArray<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [T] = []
+    var items: [T] { lock.withLock { storage } }
+    func append(_ value: T) { lock.withLock { storage.append(value) } }
+}
+
+private final class LockedSetupBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var permissions: SpeakPermissionsSnapshot
+    private var extensionStatus: CameraExtensionStatus
+
+    init(permissions: SpeakPermissionsSnapshot, extensionStatus: CameraExtensionStatus) {
+        self.permissions = permissions
+        self.extensionStatus = extensionStatus
+    }
+
+    var status: SpeakSetupStatus {
+        lock.withLock {
+            SpeakSetupStatus(permissions: permissions, extensionStatus: extensionStatus)
+        }
+    }
+
+    func grantMic() {
+        lock.withLock {
+            permissions = SpeakPermissionsSnapshot(
+                microphone: .granted,
+                speech: permissions.speech,
+                accessibility: permissions.accessibility,
+                camera: permissions.camera
+            )
+        }
+    }
+}
+
+private final class LockedCompletionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fn: (@Sendable () -> Void)?
+    func set(_ completion: @escaping @Sendable () -> Void) { lock.withLock { fn = completion } }
+    func complete() {
+        let cb = lock.withLock { () -> (@Sendable () -> Void)? in
+            let current = fn
+            fn = nil
+            return current
+        }
+        cb?()
+    }
+}
+
+private final class MockPermissionBackend: SpeakPermissionBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private var mic: SpeakPermission
+    private var speech: SpeakPermission
+    private var ax: SpeakPermission
+    private var cam: SpeakPermission
+    private var _activateCount = 0
+    private var _micPromptCount = 0
+    private var _speechPromptCount = 0
+    private var _cameraPromptCount = 0
+    private var _axPrompts: [Bool] = []
+    private var _openedURLs: [String] = []
+    private var pendingMic: (@Sendable (SpeakPermission) -> Void)?
+    private var pendingSpeech: (@Sendable (SpeakPermission) -> Void)?
+    private var pendingCam: (@Sendable (SpeakPermission) -> Void)?
+
+    init(microphone: SpeakPermission, speech: SpeakPermission, accessibility: SpeakPermission, camera: SpeakPermission) {
+        self.mic = microphone
+        self.speech = speech
+        self.ax = accessibility
+        self.cam = camera
+    }
+
+    var activateCount: Int { lock.withLock { _activateCount } }
+    var micPromptCount: Int { lock.withLock { _micPromptCount } }
+    var speechPromptCount: Int { lock.withLock { _speechPromptCount } }
+    var cameraPromptCount: Int { lock.withLock { _cameraPromptCount } }
+    var accessibilityPromptFlags: [Bool] { lock.withLock { _axPrompts } }
+    var openedSettingsURLs: [String] { lock.withLock { _openedURLs } }
+
+    func set(microphone: SpeakPermission? = nil, speech: SpeakPermission? = nil, accessibility: SpeakPermission? = nil, camera: SpeakPermission? = nil) {
+        lock.withLock {
+            if let microphone { self.mic = microphone }
+            if let speech { self.speech = speech }
+            if let accessibility { self.ax = accessibility }
+            if let camera { self.cam = camera }
+        }
+    }
+
+    func snapshot() -> SpeakPermissionsSnapshot {
+        lock.withLock { SpeakPermissionsSnapshot(microphone: mic, speech: speech, accessibility: ax, camera: cam) }
+    }
+
+    func activateAppForPrompt() {
+        lock.withLock { _activateCount += 1 }
+    }
+
+    func requestMicrophone(completion: @escaping @Sendable (SpeakPermission) -> Void) {
+        lock.withLock {
+            _micPromptCount += 1
+            pendingMic = completion
+        }
+    }
+
+    func completeMicPrompt(with next: SpeakPermission) {
+        let cb = lock.withLock { () -> (@Sendable (SpeakPermission) -> Void)? in
+            mic = next
+            let current = pendingMic
+            pendingMic = nil
+            return current
+        }
+        cb?(next)
+    }
+
+    func requestSpeech(completion: @escaping @Sendable (SpeakPermission) -> Void) {
+        lock.withLock {
+            _speechPromptCount += 1
+            pendingSpeech = completion
+        }
+    }
+
+    func completeSpeechPrompt(with next: SpeakPermission) {
+        let cb = lock.withLock { () -> (@Sendable (SpeakPermission) -> Void)? in
+            speech = next
+            let current = pendingSpeech
+            pendingSpeech = nil
+            return current
+        }
+        cb?(next)
+    }
+
+    func requestCamera(completion: @escaping @Sendable (SpeakPermission) -> Void) {
+        lock.withLock {
+            _cameraPromptCount += 1
+            pendingCam = completion
+        }
+    }
+
+    func completeCameraPrompt(with next: SpeakPermission) {
+        let cb = lock.withLock { () -> (@Sendable (SpeakPermission) -> Void)? in
+            cam = next
+            let current = pendingCam
+            pendingCam = nil
+            return current
+        }
+        cb?(next)
+    }
+
+    func requestAccessibility(prompt: Bool) -> SpeakPermission {
+        lock.withLock {
+            _axPrompts.append(prompt)
+            return ax
+        }
+    }
+
+    func openSettings(url: String) {
+        lock.withLock { _openedURLs.append(url) }
+    }
+}
+
+private final class FlakyRenewTransport: OwoSpeakRPCTransport, @unchecked Sendable {
+    enum Mode { case transientEPIPE, hardConflict }
+    private let lock = NSLock()
+    private let mode: Mode
+    private var leaseAcquires = 0
+
+    init(mode: Mode) {
+        self.mode = mode
+    }
+
+    func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue] {
+        if method == "state.publish" {
+            return ["ok": .bool(true)]
+        }
+        if method == "service.call", params["action"]?.stringValue == "lease_acquire" {
+            let count = lock.withLock { () -> Int in
+                leaseAcquires += 1
+                return leaseAcquires
+            }
+            if count == 1 {
+                return [
+                    "lease_id": .string("lease-live-1"),
+                    "tier": .int(3),
+                    "tier_name": .string("overlay"),
+                    "audio_policy": .string("mute"),
+                    "audio_muted": .bool(true),
+                    "ttl_ms": .int(10_000),
+                ]
+            }
+            switch mode {
+            case .transientEPIPE:
+                throw OwoCtlError.ioError(context: "write", code: EPIPE, message: "Broken pipe")
+            case .hardConflict:
+                throw OwoCtlError.remoteError(ErrorObject(code: .conflict, message: "lease preempted by higher tier", retryable: false))
+            }
+        }
+        return ["ok": .bool(true)]
+    }
+}

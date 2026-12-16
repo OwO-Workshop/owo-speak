@@ -25,10 +25,13 @@ Click the waveform and open **Settings**. On first launch Speak shows Settings i
 | Studio | CLI | MCP |
 | --- | --- | --- |
 | Read setup and overlay state | `owo speak camera_status` | `owo_speak_camera_status` |
-| Allow, Settings, Enable, Approve or Retry | `owo speak setup_request --json '{"target":"camera"}'` | `owo_speak_setup_request` |
+| Request permission or extension (canonical) | `owo speak request_permission --json '{"permission":"camera","mode":"auto"}'` | `owo_speak_request_permission` |
+| Allow, Settings, Enable, Approve or Retry (alias) | `owo speak setup_request --json '{"target":"camera"}'` | `owo_speak_setup_request` |
 | Camera Overlay | `owo speak camera_overlay_set --json '{"enabled":true}'` | `owo_speak_camera_overlay_set` |
 
-Use the same JSON arguments for MCP. Targets are `microphone`, `speech`, `accessibility`, `camera` and `camera_extension`. Use only targets in `setup.available_requests`. A request acknowledges dispatch. macOS controls consent. Check `camera_status` again before any retry. A headless process without a setup owner reports `setup: null`.
+Speak also publishes the unified `StateTable` key `permissions` (`schema_version: 1`, `service_id: "speak"`) covering `microphone`, `speech`, `accessibility`, `camera`, and `camera_extension` so `OwO Mux ⌘M` and `owo doctor` inspect permission readiness without triggering OS prompts.
+
+Use the same JSON arguments for MCP. Targets are `microphone`, `speech`, `accessibility`, `camera` and `camera_extension`. Modes for `request_permission` are `auto`, `prompt`, `open_settings`, and `recheck`. Use only targets in `setup.available_requests` for `setup_request`. A request acknowledges dispatch. macOS controls consent. Check `camera_status` or `permissions` StateTable again before any retry. A headless process without a setup owner reports `setup: null`.
 
 `enabled` is the saved overlay switch. `setup.camera_ready` requires discovery of the virtual device and camera permission. It does not imply the physical camera is available or delivering frames. Check `setup.subscribers` and `setup.capturing` while the preview is open and verify the image visually.
 

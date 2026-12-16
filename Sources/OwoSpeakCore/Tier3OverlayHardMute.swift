@@ -246,6 +246,20 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
         self.onFallbackWarning = onFallbackWarning
     }
 
+    /// Returns `true` when `error` indicates a transient `owod.sock` disconnect during an active recording
+    /// (never explicit `CONFLICT`/`POLICY_DENIED`/`FORBIDDEN` denials from an online broker).
+    public static func isTransientTransportDisconnect(_ error: Error) -> Bool {
+        switch error {
+        case OwoCtlError.ioError(_, let code, _):
+            return code == EPIPE || code == ECONNRESET || code == EBADF || code == ENOTCONN
+                || code == ENOENT || code == ECONNREFUSED
+        case OwoCtlError.invalidFrame(let msg):
+            return msg.contains("unexpected EOF")
+        default:
+            return false
+        }
+    }
+
     /// Returns `true` strictly when `owod` reports that service `'hw'` is offline or unregistered
     /// (never when an online `owo-hw-broker` explicitly denies or rejects a lease).
     public static func isHardwareServiceUnavailable(_ error: Error) -> Bool {
@@ -346,6 +360,18 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
         do {
             result = try transport.sendRequest(method: "service.call", params: try JSONValue.fromEncodable(call))
         } catch {
+            if Self.isTransientTransportDisconnect(error) || Self.isHardwareServiceUnavailable(error) {
+                onFallbackWarning?(
+                    "Warning: owod/hw disconnected during active recording (\(error)); degrading lease renewal to local standalone lease to preserve audio."
+                )
+                lock.withLock { _ = fallbackLeaseIDs.insert(leaseId) }
+                return try fallbackBroker.renewOverlayLease(
+                    leaseId: leaseId,
+                    config: config,
+                    nowMs: nowMs,
+                    context: context
+                )
+            }
             throw HardMuteError.leaseAcquisitionFailed("renew failed: \(error)")
         }
         return try parseVerifiedLeaseReply(result, expectedLeaseId: leaseId, config: config, nowMs: nowMs)

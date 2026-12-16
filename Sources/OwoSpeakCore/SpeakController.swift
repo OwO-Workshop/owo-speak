@@ -87,6 +87,13 @@ public final class SpeakController: @unchecked Sendable {
         }
     }
 
+    /// Detaches all `stream.open` `shm` viewer slots (called on `owod` session detach/reconnect so streams never leak past the 32-stream cap).
+    public func detachAllRmsShmStreams() {
+        stateLock.withLock {
+            attachedRmsStreams.removeAll(keepingCapacity: false)
+        }
+    }
+
     public var attachedRmsStreamCount: Int {
         stateLock.withLock { attachedRmsStreams.count }
     }
@@ -174,6 +181,19 @@ public final class SpeakController: @unchecked Sendable {
     public func republishCurrentState() {
         let snapshot = stateLock.withLock { (state, activeSkinID, activeMeeting?.id) }
         publishStateProjection(snapshot.0, skin: snapshot.1, meetingID: snapshot.2)
+    }
+
+    /// Publishes unified `StateTable` key `"permissions"` (`schema_version: 1`) under `service_id: "speak"`.
+    public func publishPermissionsState(_ payload: [String: JSONValue], allRequiredGranted: Bool) {
+        guard let statePublisher else { return }
+        let params = StatePublishParams(
+            serviceId: OwoCtlConstants.speakServiceID,
+            key: "permissions",
+            summaryState: allRequiredGranted ? .idle : .alert,
+            payload: payload,
+            hostId: "local"
+        )
+        statePublisher(params)
     }
 
     /// Builds the canonical `AbilityManifest` v2 under `service_id: "speak"` so `owo mcp` and `owo speak <action>`
@@ -483,8 +503,29 @@ public final class SpeakController: @unchecked Sendable {
                 idempotent: true
             ),
             CommandSpec(
+                name: "speak.request_permission",
+                description: "Request a macOS permission, open its System Settings pane, activate the camera extension, or recheck status.",
+                inputSchema: [
+                    "type": .string("object"),
+                    "additionalProperties": .bool(false),
+                    "required": .array([.string("permission")]),
+                    "properties": .object([
+                        "permission": .object([
+                            "type": .string("string"),
+                            "enum": .array(["microphone", "speech", "camera", "accessibility", "camera_extension"].map(JSONValue.string)),
+                        ]),
+                        "mode": .object([
+                            "type": .string("string"),
+                            "enum": .array(["auto", "prompt", "open_settings", "recheck"].map(JSONValue.string)),
+                        ]),
+                    ]),
+                ],
+                outputSchema: [:],
+                riskTier: .write
+            ),
+            CommandSpec(
                 name: "speak.setup_request",
-                description: "Ask macOS for a permission, open its settings or activate the camera extension. Check camera_status after user approval.",
+                description: "Alias for speak.request_permission. Ask macOS for a permission, open its settings or activate the camera extension.",
                 inputSchema: [
                     "type": .string("object"),
                     "additionalProperties": .bool(false),
@@ -617,6 +658,28 @@ public final class SpeakController: @unchecked Sendable {
         return true
     }
 
+    /// Transitions `.error` back to `.idle` if still in `.error` (safe no-op if a new session started).
+    @discardableResult
+    public func resetErrorToIdleIfNeeded() -> Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        let isError = stateLock.withLock {
+            if case .error = state { return true }
+            return false
+        }
+        guard isError else { return false }
+        transition(to: .idle)
+        return true
+    }
+
+    /// Surfaces a typed user-facing error state (e.g. missing permissions) without altering active leases.
+    public func surfaceError(code: SpeakErrorCode, plainMessage: String) {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        guard !stateLock.withLock({ state.isListening }) else { return }
+        transition(to: .error(code: code, plainMessage: plainMessage))
+    }
+
     /// Outcome returned by an atomic dictation toggle (`speak.dictation_toggle`).
     public enum DictationToggleOutcome: Sendable, Equatable {
         case started(ActiveOverlayLease)
@@ -674,13 +737,26 @@ public final class SpeakController: @unchecked Sendable {
         do {
             _ = try hardMute.renewIfNeeded(context: context)
         } catch {
-            _ = audioSource.stopCapture()
+            let samples = audioSource.stopCapture()
+            let sourceRate = audioSource.lastCapturedSampleRateHz
+            publishRmsSilence()
             hardMute.exitListening(reason: "listening.lease_renew_failed")
-            stateLock.withLock {
+            let (sampleRate, recordID): (Int, String) = stateLock.withLock {
+                let resolvedRate = didReceiveFrameSampleRate
+                    ? capturedSampleRateHz
+                    : (sourceRate >= 8_000 ? sourceRate : capturedSampleRateHz)
+                let id = activeMeeting?.id ?? "dict-\(wallClockMs())-\(UUID().uuidString.prefix(8).lowercased())"
                 listeningStartedAtMs = nil
                 activeMeeting = nil
+                return (resolvedRate, id)
             }
-            transition(to: .error(code: .overlayLeaseInvalid, plainMessage: "Tier 3 overlay lease renewal failed: \(error)"))
+            writeRecoveryWavBestEffort(
+                recordID: recordID,
+                samples: samples,
+                sampleRateHz: sampleRate,
+                reason: "lease_renew_failed"
+            )
+            transition(to: .error(code: .overlayLeaseInvalid, plainMessage: "Overlay lease interrupted; audio saved for recovery."))
             throw error
         }
 

@@ -41,8 +41,8 @@
     "properties": {
       "speak.skin": {
         "type": "string",
-        "enum": ["native-minimal", "pixel-biome"],
-        "default": "native-minimal",
+        "enum": ["auto", "native-minimal", "pixel-biome"],
+        "default": "auto",
         "x-owo-scope": "product",
         "x-owo-widget": "select"
       },

@@ -16,6 +16,22 @@ public enum OwoCtlConstants {
     public static let frameLenMask: UInt32 = FRAME_LEN_MASK
     public static let speakServiceID = "speak"
     public static let speakVersion = "2.0.0"
+
+    /// Resolves the live runtime version from `Bundle.main` (`CFBundleShortVersionString`),
+    /// falling back to `speakVersion` for bare SwiftPM CLI/test runs.
+    public static var runtimeVersion: String {
+        resolveRuntimeVersion(bundle: .main)
+    }
+
+    public static func resolveRuntimeVersion(bundle: Bundle = .main) -> String {
+        if let raw = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return speakVersion
+    }
     public static let maxOverlayTTLMs: UInt64 = 60_000
     public static let defaultOverlayTTLMs: UInt64 = 30_000
     public static let maxCapturePixelDimension = 8_192
@@ -169,7 +185,7 @@ public extension HelloParams {
             role: .product,
             client: ClientIdentity(
                 serviceId: OwoCtlConstants.speakServiceID,
-                version: OwoCtlConstants.speakVersion,
+                version: OwoCtlConstants.runtimeVersion,
                 pid: pid,
                 instanceId: instanceId
             ),
@@ -187,7 +203,7 @@ public extension RegisterParams {
     ) -> RegisterParams {
         RegisterParams(
             serviceId: OwoCtlConstants.speakServiceID,
-            version: OwoCtlConstants.speakVersion,
+            version: OwoCtlConstants.runtimeVersion,
             pid: pid,
             hostId: "local",
             capabilities: ["commands", "state", "events", "streams"],
@@ -1264,6 +1280,31 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             language: nextLanguage,
             cameraOverlay: nextCameraOverlay,
             standaloneDirtyKeys: nextDirty
+        )
+    }
+
+    /// Returns a validated copy with global `display.mode` updated and `speak.skin` reset to `"auto"` (`nil`),
+    /// so Studio Appearance syncs cleanly with `display.mode`.
+    public func updatingDisplayMode(_ rawMode: String) throws -> SpeakRuntimeConfig {
+        let lower = rawMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard lower == "boring" || lower == "fun" else {
+            throw OwoCtlError.invalidParams("display.mode must be 'boring' or 'fun' (got '\(rawMode)')")
+        }
+        return SpeakRuntimeConfig(
+            skinOverride: nil,
+            displayMode: lower,
+            displayBiome: displayBiome,
+            displayPalette: displayPalette,
+            reduceMotion: reduceMotion,
+            encrypt: encrypt,
+            computeUnits: computeUnits,
+            overlayTTLMs: overlayTTLMs,
+            nativeMinimalOnly: nativeMinimalOnly,
+            panelPosition: panelPosition,
+            autoPaste: autoPaste,
+            language: language,
+            cameraOverlay: cameraOverlay,
+            standaloneDirtyKeys: standaloneDirtyKeys
         )
     }
 

@@ -2,10 +2,16 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CODESIGN_IDENTITY="${OWO_CODESIGN_IDENTITY:--}"
+CODESIGN_IDENTITY="${OWO_CODESIGN_IDENTITY:-${OWO_DEV_CERT:-}}"
+TEAM_ID="${OWO_DEVELOPMENT_TEAM:-${APPLE_TEAM_ID:-}}"
+DEV_ENTITLEMENTS="$ROOT_DIR/Packaging/OwOSpeak-Dev.entitlements"
+APP_IDENTIFIER="dev.owo-workshop.owo-speak"
+XPC_IDENTIFIER="dev.owo-workshop.owo-core-xpc"
 BUNDLE_VERSION=""
 NO_SIGN=0
+ALLOW_ADHOC=0
 HARDENED_RUNTIME=0
+PRINT_SIGNING_PLAN=0
 POSITIONAL=()
 
 while [ "$#" -gt 0 ]; do
@@ -22,8 +28,24 @@ while [ "$#" -gt 0 ]; do
       NO_SIGN=1
       shift
       ;;
+    --allow-adhoc)
+      ALLOW_ADHOC=1
+      shift
+      ;;
     --hardened-runtime)
       HARDENED_RUNTIME=1
+      shift
+      ;;
+    --team-id)
+      if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "ERROR: --team-id requires a non-empty Apple Team ID" >&2
+        exit 2
+      fi
+      TEAM_ID="$2"
+      shift 2
+      ;;
+    --print-signing-plan)
+      PRINT_SIGNING_PLAN=1
       shift
       ;;
     --)
@@ -34,7 +56,7 @@ while [ "$#" -gt 0 ]; do
       done
       ;;
     -*)
-      echo "ERROR: unknown flag '$1'. Usage: $0 [--version <VER>] [--no-sign] [--hardened-runtime] [BINARY_PATH [XPC_BINARY_PATH [OUT_DIR]]]" >&2
+      echo "ERROR: unknown flag '$1'. Usage: $0 [--version <VER>] [--no-sign] [--allow-adhoc] [--hardened-runtime] [--team-id <ID>] [--print-signing-plan] [BINARY_PATH [XPC_BINARY_PATH [OUT_DIR]]]" >&2
       exit 2
       ;;
     *)
@@ -43,6 +65,86 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+resolve_codesign_identity() {
+  if [ -n "$CODESIGN_IDENTITY" ]; then
+    printf '%s\n' "$CODESIGN_IDENTITY"
+    return 0
+  fi
+  if command -v security >/dev/null 2>&1; then
+    local identities dev_id apple_dev
+    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    dev_id="$(printf '%s\n' "$identities" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
+    if [ -n "$dev_id" ]; then
+      printf '%s\n' "$dev_id"
+      return 0
+    fi
+    apple_dev="$(printf '%s\n' "$identities" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)"
+    if [ -n "$apple_dev" ]; then
+      printf '%s\n' "$apple_dev"
+      return 0
+    fi
+  fi
+  if [ "$ALLOW_ADHOC" -eq 1 ]; then
+    printf '%s\n' "-"
+    return 0
+  fi
+  echo "ERROR: No Developer ID Application or Apple Development signing identity found. Set OWO_CODESIGN_IDENTITY, pass --allow-adhoc for local smoke signing, or pass --no-sign for CI." >&2
+  return 1
+}
+
+resolve_team_id() {
+  local identity="$1"
+  if [ -n "$TEAM_ID" ]; then
+    printf '%s\n' "$TEAM_ID"
+    return 0
+  fi
+  if [ "$identity" = "-" ]; then
+    return 0
+  fi
+  local from_name
+  from_name="$(printf '%s\n' "$identity" | sed -n 's/.*(\([A-Z0-9]\{10\}\)).*/\1/p' | head -n 1)"
+  if [ -n "$from_name" ]; then
+    printf '%s\n' "$from_name"
+    return 0
+  fi
+  if command -v security >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
+    local pem ou
+    pem="$(security find-certificate -c "$identity" -p 2>/dev/null || true)"
+    if [ -n "$pem" ]; then
+      ou="$(printf '%s\n' "$pem" | openssl x509 -noout -subject 2>/dev/null | sed -n 's/.*OU *= *\([A-Z0-9]\{10\}\).*/\1/p' | head -n 1)"
+      if [ -n "$ou" ]; then
+        printf '%s\n' "$ou"
+        return 0
+      fi
+    fi
+  fi
+  return 0
+}
+
+build_unified_dr() {
+  local bundle_id="$1"
+  local team="$2"
+  printf 'designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = "%s" and ((certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]) or (certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.2]))' "$bundle_id" "$team"
+}
+
+if [ "$PRINT_SIGNING_PLAN" -eq 1 ]; then
+  [ -f "$DEV_ENTITLEMENTS" ] || { echo "ERROR: missing dev entitlements at $DEV_ENTITLEMENTS" >&2; exit 1; }
+  RESOLVED_ID="$(resolve_codesign_identity)"
+  RESOLVED_TEAM="$(resolve_team_id "$RESOLVED_ID")"
+  PLAN_ARGS=(codesign --force --sign "$RESOLVED_ID")
+  if [ "$HARDENED_RUNTIME" -eq 1 ] && [ "$RESOLVED_ID" != "-" ]; then
+    PLAN_ARGS+=(--options runtime --timestamp)
+  elif [ "$HARDENED_RUNTIME" -eq 1 ]; then
+    PLAN_ARGS+=(--options runtime)
+  fi
+  PLAN_ARGS+=(--identifier "$APP_IDENTIFIER" --entitlements "$DEV_ENTITLEMENTS")
+  if [ -n "$RESOLVED_TEAM" ] && [ "$RESOLVED_ID" != "-" ]; then
+    PLAN_ARGS+=(-r "$(build_unified_dr "$APP_IDENTIFIER" "$RESOLVED_TEAM")")
+  fi
+  printf '%s\n' "${PLAN_ARGS[*]}"
+  exit 0
+fi
 
 BINARY_PATH="${POSITIONAL[0]:-$ROOT_DIR/.build/release/owo-speak}"
 XPC_BINARY_PATH="${POSITIONAL[1]:-$ROOT_DIR/.build/release/owo-core-xpc}"
@@ -66,6 +168,11 @@ fi
 
 if [ ! -f "$ROOT_DIR/Packaging/AppIcon.icns" ]; then
   echo "ERROR: AppIcon.icns not found at $ROOT_DIR/Packaging/AppIcon.icns" >&2
+  exit 1
+fi
+
+if [ ! -f "$DEV_ENTITLEMENTS" ]; then
+  echo "ERROR: OwOSpeak-Dev.entitlements not found at $DEV_ENTITLEMENTS" >&2
   exit 1
 fi
 
@@ -103,15 +210,30 @@ plutil -lint "$XPC_BUNDLE_DIR/Contents/Info.plist"
 
 # Enforce strict 0755 dirs/executables, 0644 files, and zero group/other write bits.
 chmod -R go-w "$BUNDLE_DIR"
+xattr -cr "$BUNDLE_DIR"
 
 if [ "$NO_SIGN" -eq 0 ]; then
-  CODESIGN_ARGS=(--force --sign "$CODESIGN_IDENTITY")
-  if [ "$HARDENED_RUNTIME" -eq 1 ]; then
-    CODESIGN_ARGS+=(--options runtime --timestamp)
+  RESOLVED_ID="$(resolve_codesign_identity)"
+  RESOLVED_TEAM="$(resolve_team_id "$RESOLVED_ID")"
+
+  # macOS 15.7 codesign(1) requires --sign BEFORE --options runtime.
+  CODESIGN_BASE=(--force --sign "$RESOLVED_ID")
+  if [ "$HARDENED_RUNTIME" -eq 1 ] && [ "$RESOLVED_ID" != "-" ]; then
+    CODESIGN_BASE+=(--options runtime --timestamp)
+  elif [ "$HARDENED_RUNTIME" -eq 1 ]; then
+    CODESIGN_BASE+=(--options runtime)
   fi
+
+  XPC_SIGN_ARGS=("${CODESIGN_BASE[@]}" --identifier "$XPC_IDENTIFIER")
+  APP_SIGN_ARGS=("${CODESIGN_BASE[@]}" --identifier "$APP_IDENTIFIER" --entitlements "$DEV_ENTITLEMENTS")
+  if [ -n "$RESOLVED_TEAM" ] && [ "$RESOLVED_ID" != "-" ]; then
+    XPC_SIGN_ARGS+=(-r "$(build_unified_dr "$XPC_IDENTIFIER" "$RESOLVED_TEAM")")
+    APP_SIGN_ARGS+=(-r "$(build_unified_dr "$APP_IDENTIFIER" "$RESOLVED_TEAM")")
+  fi
+
   # Sign inner XPC service before outer app bundle so deep strict verification passes.
-  codesign "${CODESIGN_ARGS[@]}" "$XPC_BUNDLE_DIR"
-  codesign "${CODESIGN_ARGS[@]}" "$BUNDLE_DIR"
+  codesign "${XPC_SIGN_ARGS[@]}" "$XPC_BUNDLE_DIR"
+  codesign "${APP_SIGN_ARGS[@]}" "$BUNDLE_DIR"
   codesign --verify --deep --strict "$BUNDLE_DIR"
 fi
 

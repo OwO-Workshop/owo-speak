@@ -24,7 +24,7 @@ public struct SpeakUIActions: Sendable {
             )
             defer { session.close() }
             let identity = ClientIdentity(
-                serviceId: nil, version: OwoCtlConstants.speakVersion,
+                serviceId: nil, version: OwoCtlConstants.runtimeVersion,
                 pid: UInt32(ProcessInfo.processInfo.processIdentifier),
                 instanceId: "speak-ui-\(UUID().uuidString.prefix(8).lowercased())"
             )
@@ -51,6 +51,17 @@ public struct SpeakUIActions: Sendable {
 
     func requestSetup(_ target: SpeakSetupTarget) async throws {
         _ = try call("setup_request", ["target": .string(target.rawValue)])
+    }
+
+    @discardableResult
+    public func requestPermission(
+        _ target: SpeakSetupTarget,
+        mode: SpeakPermissionMode = .auto
+    ) async throws -> [String: JSONValue] {
+        try call("request_permission", [
+            "permission": .string(target.rawValue),
+            "mode": .string(mode.rawValue),
+        ])
     }
 
     func setOverlay(_ enabled: Bool) async throws {

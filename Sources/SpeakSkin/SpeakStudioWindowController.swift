@@ -98,7 +98,9 @@ public final class SpeakStudioViewModel {
     private let onToggleDictationAction: @MainActor () -> Void
     private let onToggleMeetingAction: @MainActor () -> Void
     private let onUpdateSettingAction: @MainActor (String, JSONValue) throws -> SpeakRuntimeConfig
+    private let onUpdateDisplayModeAction: (@MainActor (String) throws -> SpeakRuntimeConfig)?
     private let onRevealVaultAction: @MainActor (URL) -> Void
+    private var showingStateError = false
 
     public var onDidChange: (@MainActor () -> Void)?
 
@@ -114,6 +116,7 @@ public final class SpeakStudioViewModel {
         onToggleDictation: @escaping @MainActor () -> Void = {},
         onToggleMeeting: @escaping @MainActor () -> Void = {},
         onUpdateSetting: @escaping @MainActor (String, JSONValue) throws -> SpeakRuntimeConfig,
+        onUpdateDisplayMode: (@MainActor (String) throws -> SpeakRuntimeConfig)? = nil,
         onRevealVault: @escaping @MainActor (URL) -> Void = SpeakStudioViewModel.defaultRevealVault
     ) {
         self.actions = actions
@@ -129,6 +132,7 @@ public final class SpeakStudioViewModel {
         self.onToggleDictationAction = onToggleDictation
         self.onToggleMeetingAction = onToggleMeeting
         self.onUpdateSettingAction = onUpdateSetting
+        self.onUpdateDisplayModeAction = onUpdateDisplayMode
         self.onRevealVaultAction = onRevealVault
     }
 
@@ -271,6 +275,18 @@ public final class SpeakStudioViewModel {
         let previousKind = speakState.kindName
         self.speakState = state
         self.activeMeeting = activeMeeting
+        switch state {
+        case .error(_, let plainMessage):
+            lastErrorMessage = plainMessage
+            showingStateError = true
+        case .idle, .listening, .done:
+            if showingStateError {
+                lastErrorMessage = nil
+                showingStateError = false
+            }
+        case .transcribing:
+            break
+        }
         if case .done = state, previousKind != "done" {
             requestVaultRefresh()
         }
@@ -400,10 +416,35 @@ public final class SpeakStudioViewModel {
             let updated = try onUpdateSettingAction(key, value)
             config = updated
             lastErrorMessage = nil
+            showingStateError = false
             onDidChange?()
             return true
         } catch {
             lastErrorMessage = "Setting update failed: \(error)"
+            showingStateError = false
+            onDidChange?()
+            return false
+        }
+    }
+
+    /// Updates global Appearance (`display.mode` = `"boring"` or `"fun"`), keeping `speak.skin = "auto"`.
+    @discardableResult
+    public func updateDisplayMode(_ mode: String) -> Bool {
+        do {
+            let updated: SpeakRuntimeConfig
+            if let handler = onUpdateDisplayModeAction {
+                updated = try handler(mode)
+            } else {
+                updated = try config.updatingDisplayMode(mode)
+            }
+            config = updated
+            lastErrorMessage = nil
+            showingStateError = false
+            onDidChange?()
+            return true
+        } catch {
+            lastErrorMessage = "Appearance update failed: \(error)"
+            showingStateError = false
             onDidChange?()
             return false
         }
@@ -1277,7 +1318,7 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
         computeSeg.selectedSegment = (viewModel.config.computeMode == .cpuAndGPU) ? 1 : 0
         addRow(title: "Compute Engine", control: computeSeg)
 
-        // 5. Appearance (Boring / Fun -> speak.skin), hidden when SpeakSkinGuard enforces native-minimal
+        // 5. Appearance (Boring / Fun -> global display.mode), hidden when SpeakSkinGuard enforces native-minimal
         if viewModel.showAppearanceSetting {
             let skinSeg = NSSegmentedControl(labels: ["Boring", "Fun"], trackingMode: .selectOne, target: self, action: #selector(handleSkinChanged(_:)))
             skinSeg.frame = NSRect(x: rowW - 156, y: 7, width: 144, height: 24)
@@ -1475,8 +1516,8 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
     }
 
     @objc private func handleSkinChanged(_ sender: NSSegmentedControl) {
-        let raw = (sender.selectedSegment == 1) ? SpeakSkinID.pixelBiome.rawValue : SpeakSkinID.nativeMinimal.rawValue
-        _ = viewModel.updateSetting(key: "speak.skin", value: .string(raw))
+        let mode = (sender.selectedSegment == 1) ? "fun" : "boring"
+        _ = viewModel.updateDisplayMode(mode)
     }
 
     @objc private func handleCameraOverlayChanged(_ sender: NSButton) {

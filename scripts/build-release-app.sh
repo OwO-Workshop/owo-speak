@@ -11,10 +11,38 @@ OUT_DIR="$ROOT_DIR/.build/xcode-release"
 DERIVED_DATA=""
 BUNDLE_VERSION="${OWO_RELEASE_VERSION:-}"
 TEAM_ID="${OWO_DEVELOPMENT_TEAM:-${APPLE_TEAM_ID:-}}"
-SIGN_IDENTITY="${OWO_CODESIGN_IDENTITY:-}"
+SIGN_IDENTITY="${OWO_CODESIGN_IDENTITY:-${OWO_DEV_CERT:-}}"
 NOTARIZE_PROFILE="${OWO_NOTARIZE_PROFILE:-}"
 LINT_ENTITLEMENTS_PATH=""
 RUN_LINT=0
+
+resolve_release_identity() {
+  if [ -n "$SIGN_IDENTITY" ]; then
+    printf '%s\n' "$SIGN_IDENTITY"
+    return 0
+  fi
+  if command -v security >/dev/null 2>&1; then
+    local identities dev_id apple_dev
+    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    dev_id="$(printf '%s\n' "$identities" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
+    if [ -n "$dev_id" ]; then
+      printf '%s\n' "$dev_id"
+      return 0
+    fi
+    apple_dev="$(printf '%s\n' "$identities" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)"
+    if [ -n "$apple_dev" ]; then
+      printf '%s\n' "$apple_dev"
+      return 0
+    fi
+  fi
+  return 0
+}
+
+build_unified_dr() {
+  local bundle_id="$1"
+  local team="$2"
+  printf 'designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = "%s" and ((certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]) or (certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.2]))' "$bundle_id" "$team"
+}
 
 usage() {
   cat <<'EOF'
@@ -172,22 +200,49 @@ chmod -R go-w "$DEST_APP"
 # Strip macOS provenance/Finder xattrs AFTER plutil edits so downstream codesign never sees detritus.
 xattr -cr "$DEST_APP"
 
+if [ "$UNSIGNED" -eq 0 ] && [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY="$(resolve_release_identity)"
+fi
+
 if [ "$UNSIGNED" -eq 0 ] && [ -n "$SIGN_IDENTITY" ]; then
-  CODESIGN_BASE=(--force --options runtime --timestamp --sign "$SIGN_IDENTITY")
-  codesign "${CODESIGN_BASE[@]}" "$XPC_BUNDLE"
+  RESOLVED_TEAM="$TEAM_ID"
+  if [ -z "$RESOLVED_TEAM" ]; then
+    RESOLVED_TEAM="$(printf '%s\n' "$SIGN_IDENTITY" | sed -n 's/.*(\([A-Z0-9]\{10\}\)).*/\1/p' | head -n 1)"
+  fi
+  if [ -z "$RESOLVED_TEAM" ]; then
+    RESOLVED_TEAM="$(codesign -dv "$SYSX_BUNDLE" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+    [ "$RESOLVED_TEAM" = "not set" ] && RESOLVED_TEAM=""
+  fi
+
+  # macOS 15.7 codesign(1) requires --sign BEFORE --options runtime.
+  CODESIGN_BASE=(--force --sign "$SIGN_IDENTITY" --options runtime --timestamp)
+  XPC_ID="dev.owo-workshop.owo-core-xpc"
+  SYSX_ID="dev.owo-workshop.owo-speak.camera-extension"
+  APP_ID="dev.owo-workshop.owo-speak"
+
+  XPC_ARGS=("${CODESIGN_BASE[@]}" --identifier "$XPC_ID")
+  SYSX_ARGS=("${CODESIGN_BASE[@]}" --identifier "$SYSX_ID")
+  APP_ARGS=("${CODESIGN_BASE[@]}" --identifier "$APP_ID")
+  if [ -n "$RESOLVED_TEAM" ]; then
+    XPC_ARGS+=(-r "$(build_unified_dr "$XPC_ID" "$RESOLVED_TEAM")")
+    SYSX_ARGS+=(-r "$(build_unified_dr "$SYSX_ID" "$RESOLVED_TEAM")")
+    APP_ARGS+=(-r "$(build_unified_dr "$APP_ID" "$RESOLVED_TEAM")")
+  fi
+
+  codesign "${XPC_ARGS[@]}" "$XPC_BUNDLE"
   codesign --verify --strict "$XPC_BUNDLE"
 
   if codesign -d --entitlements - --xml "$SYSX_BUNDLE" 2>/dev/null | grep -q "<plist"; then
-    codesign "${CODESIGN_BASE[@]}" --preserve-metadata=entitlements "$SYSX_BUNDLE"
+    codesign "${SYSX_ARGS[@]}" --preserve-metadata=entitlements "$SYSX_BUNDLE"
   else
-    codesign "${CODESIGN_BASE[@]}" --entitlements "$ROOT_DIR/Packaging/OwOSpeakCameraExtension.entitlements" "$SYSX_BUNDLE"
+    codesign "${SYSX_ARGS[@]}" --entitlements "$ROOT_DIR/Packaging/OwOSpeakCameraExtension.entitlements" "$SYSX_BUNDLE"
   fi
   codesign --verify --strict "$SYSX_BUNDLE"
 
   if codesign -d --entitlements - --xml "$DEST_APP" 2>/dev/null | grep -q "<plist"; then
-    codesign "${CODESIGN_BASE[@]}" --preserve-metadata=entitlements "$DEST_APP"
+    codesign "${APP_ARGS[@]}" --preserve-metadata=entitlements "$DEST_APP"
   else
-    codesign "${CODESIGN_BASE[@]}" --entitlements "$ROOT_DIR/Packaging/OwOSpeak.entitlements" "$DEST_APP"
+    codesign "${APP_ARGS[@]}" --entitlements "$ROOT_DIR/Packaging/OwOSpeak.entitlements" "$DEST_APP"
   fi
   codesign --verify --deep --strict "$DEST_APP"
 fi
