@@ -41,7 +41,8 @@ resolve_release_identity() {
 build_unified_dr() {
   local bundle_id="$1"
   local team="$2"
-  printf 'designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = "%s" and ((certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]) or (certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.2]))' "$bundle_id" "$team"
+  # Leading '=' tells codesign(1) this -r argument is a literal requirement, not a file path.
+  printf '=designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = "%s" and ((certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]) or (certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.2]))' "$bundle_id" "$team"
 }
 
 usage() {
@@ -215,7 +216,11 @@ if [ "$UNSIGNED" -eq 0 ] && [ -n "$SIGN_IDENTITY" ]; then
   fi
 
   # macOS 15.7 codesign(1) requires --sign BEFORE --options runtime.
-  CODESIGN_BASE=(--force --sign "$SIGN_IDENTITY" --options runtime --timestamp)
+  if [ "$SIGN_IDENTITY" = "-" ]; then
+    CODESIGN_BASE=(--force --sign "$SIGN_IDENTITY" --options runtime)
+  else
+    CODESIGN_BASE=(--force --sign "$SIGN_IDENTITY" --options runtime --timestamp)
+  fi
   XPC_ID="dev.owo-workshop.owo-core-xpc"
   SYSX_ID="dev.owo-workshop.owo-speak.camera-extension"
   APP_ID="dev.owo-workshop.owo-speak"
@@ -223,7 +228,11 @@ if [ "$UNSIGNED" -eq 0 ] && [ -n "$SIGN_IDENTITY" ]; then
   XPC_ARGS=("${CODESIGN_BASE[@]}" --identifier "$XPC_ID")
   SYSX_ARGS=("${CODESIGN_BASE[@]}" --identifier "$SYSX_ID")
   APP_ARGS=("${CODESIGN_BASE[@]}" --identifier "$APP_ID")
-  if [ -n "$RESOLVED_TEAM" ]; then
+  if [ -n "$RESOLVED_TEAM" ] && [ "$SIGN_IDENTITY" != "-" ]; then
+    if [[ ! "$RESOLVED_TEAM" =~ ^[A-Z0-9]{10}$ ]]; then
+      echo "ERROR: invalid Apple Team ID '$RESOLVED_TEAM' (expected 10 uppercase alphanumeric characters)" >&2
+      exit 2
+    fi
     XPC_ARGS+=(-r "$(build_unified_dr "$XPC_ID" "$RESOLVED_TEAM")")
     SYSX_ARGS+=(-r "$(build_unified_dr "$SYSX_ID" "$RESOLVED_TEAM")")
     APP_ARGS+=(-r "$(build_unified_dr "$APP_ID" "$RESOLVED_TEAM")")

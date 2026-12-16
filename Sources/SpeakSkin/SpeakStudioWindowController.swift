@@ -249,7 +249,9 @@ public final class SpeakStudioViewModel {
 
     public func selectTab(_ tab: SpeakPanelTab) {
         selectedTab = tab
-        lastErrorMessage = nil
+        if !showingStateError {
+            lastErrorMessage = nil
+        }
         if tab == .settings {
             permissions = permissionsProvider()
             cameraExtensionStatus = cameraExtensionStatusProvider()
@@ -330,7 +332,12 @@ public final class SpeakStudioViewModel {
            !meetings.contains(where: { $0.id == sel }) {
             selectedRecordID = nil
         }
-        lastErrorMessage = errors.isEmpty ? nil : errors.joined(separator: " · ")
+        if !errors.isEmpty {
+            lastErrorMessage = errors.joined(separator: " · ")
+            showingStateError = false
+        } else if !showingStateError {
+            lastErrorMessage = nil
+        }
         onDidChange?()
     }
 
@@ -456,10 +463,13 @@ public final class SpeakStudioViewModel {
 
     public func requestSetup(_ target: SpeakSetupTarget) async {
         do {
-            try await actions.requestSetup(target)
-            lastErrorMessage = nil
+            _ = try await actions.requestPermission(target, mode: .auto)
+            if !showingStateError {
+                lastErrorMessage = nil
+            }
         } catch {
             lastErrorMessage = "Setup failed: \(error)"
+            showingStateError = false
         }
         refreshCameraExtensionStatus()
     }

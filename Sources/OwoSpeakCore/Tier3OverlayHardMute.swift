@@ -374,7 +374,8 @@ public final class OwoCtlHardwareOverlayBroker: HardwareOverlayBroker, @unchecke
             }
             throw HardMuteError.leaseAcquisitionFailed("renew failed: \(error)")
         }
-        return try parseVerifiedLeaseReply(result, expectedLeaseId: leaseId, config: config, nowMs: nowMs)
+        // Allow adopting a newly minted valid Tier 3 lease_id if `owod`/`hw` restarted mid-recording.
+        return try parseVerifiedLeaseReply(result, expectedLeaseId: nil, config: config, nowMs: nowMs)
     }
 
     private func parseVerifiedLeaseReply(
@@ -584,6 +585,7 @@ public final class DynamicHardwareOverlayBroker: HardwareOverlayBroker, @uncheck
     private let lock = NSLock()
     private let standalone = StandaloneHardwareOverlayBroker()
     private var live: OwoCtlHardwareOverlayBroker?
+    private var standaloneLeaseIDs: Set<String> = []
 
     public init(live: OwoCtlHardwareOverlayBroker? = nil) {
         self.live = live
@@ -593,10 +595,10 @@ public final class DynamicHardwareOverlayBroker: HardwareOverlayBroker, @uncheck
         lock.withLock { live = broker }
     }
 
-    private func current() -> any HardwareOverlayBroker {
-        lock.withLock { () -> any HardwareOverlayBroker in
-            if let live { return live }
-            return standalone
+    private func current() -> (broker: any HardwareOverlayBroker, isStandalone: Bool) {
+        lock.withLock {
+            if let live { return (live, false) }
+            return (standalone, true)
         }
     }
 
@@ -607,7 +609,18 @@ public final class DynamicHardwareOverlayBroker: HardwareOverlayBroker, @uncheck
         nowMs: UInt64,
         context: CallContext? = nil
     ) throws -> ActiveOverlayLease {
-        try current().acquireOverlayLease(config: config, title: title, activeTarget: activeTarget, nowMs: nowMs, context: context)
+        let target = current()
+        let lease = try target.broker.acquireOverlayLease(
+            config: config,
+            title: title,
+            activeTarget: activeTarget,
+            nowMs: nowMs,
+            context: context
+        )
+        if target.isStandalone {
+            lock.withLock { _ = standaloneLeaseIDs.insert(lease.leaseId) }
+        }
+        return lease
     }
 
     public func renewOverlayLease(
@@ -616,27 +629,37 @@ public final class DynamicHardwareOverlayBroker: HardwareOverlayBroker, @uncheck
         nowMs: UInt64,
         context: CallContext? = nil
     ) throws -> ActiveOverlayLease {
-        try current().renewOverlayLease(leaseId: leaseId, config: config, nowMs: nowMs, context: context)
+        if lock.withLock({ standaloneLeaseIDs.contains(leaseId) }) {
+            return try standalone.renewOverlayLease(leaseId: leaseId, config: config, nowMs: nowMs, context: context)
+        }
+        return try current().broker.renewOverlayLease(leaseId: leaseId, config: config, nowMs: nowMs, context: context)
     }
 
     public func releaseOverlayLease(leaseId: String, owner: String) throws {
-        try current().releaseOverlayLease(leaseId: leaseId, owner: owner)
+        if lock.withLock({ standaloneLeaseIDs.remove(leaseId) != nil }) {
+            try standalone.releaseOverlayLease(leaseId: leaseId, owner: owner)
+            return
+        }
+        try current().broker.releaseOverlayLease(leaseId: leaseId, owner: owner)
     }
 
     public func drawOverlay(leaseId: String, commands: [[String: JSONValue]]) throws {
-        try current().drawOverlay(leaseId: leaseId, commands: commands)
+        if lock.withLock({ standaloneLeaseIDs.contains(leaseId) }) {
+            return
+        }
+        try current().broker.drawOverlay(leaseId: leaseId, commands: commands)
     }
 
     public func setMuxHardMute(muted: Bool, reason: String, context: CallContext? = nil) throws {
-        try current().setMuxHardMute(muted: muted, reason: reason, context: context)
+        try current().broker.setMuxHardMute(muted: muted, reason: reason, context: context)
     }
 
     public func setHardwareHardMute(muted: Bool, reason: String, context: CallContext? = nil) throws {
-        try current().setHardwareHardMute(muted: muted, reason: reason, context: context)
+        try current().broker.setHardwareHardMute(muted: muted, reason: reason, context: context)
     }
 
     public func publishAudioMuteState(muted: Bool, reason: String, leaseId: String?) throws {
-        try current().publishAudioMuteState(muted: muted, reason: reason, leaseId: leaseId)
+        try current().broker.publishAudioMuteState(muted: muted, reason: reason, leaseId: leaseId)
     }
 }
 

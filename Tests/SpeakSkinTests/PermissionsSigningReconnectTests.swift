@@ -56,6 +56,14 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(executed.items, [])
         XCTAssertEqual(guardEngine.pendingAction, .startDictation(activeTarget: "hotkey:cmd_shift_d", language: "en-US"))
 
+        // Second tap while prompt is in flight must NOT trigger denial or duplicate prompt.
+        XCTAssertFalse(guardEngine.runOrRequestAudioPermissions(
+            for: .startDictation(activeTarget: "hotkey:cmd_shift_d", language: "en-US")
+        ))
+        XCTAssertEqual(backend.micPromptCount, 1)
+        XCTAssertEqual(settingsOpened.value, 0)
+        XCTAssertTrue(errors.items.isEmpty)
+
         // Grant Mic -> triggers Speech prompt next.
         backend.completeMicPrompt(with: .granted)
         XCTAssertEqual(backend.speechPromptCount, 1)
@@ -266,6 +274,28 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(controller.resetErrorToIdleIfNeeded())
         XCTAssertEqual(controller.currentState, .idle)
         XCTAssertFalse(controller.resetErrorToIdleIfNeeded())
+
+        // Studio ViewModel preserves state-driven .error message across selectTab(.settings) + refreshVault() and clears on .idle.
+        let reg = SpeakSkinRegistry(initialSkin: "native-minimal")
+        let disp = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: reg,
+            injector: SpeakInputInjector(controller: controller, skinRegistry: reg),
+            isStandaloneProvider: { true }
+        )
+        let vm = SpeakStudioViewModel(
+            actions: SpeakUIActions(dispatcher: disp) { _ in [:] },
+            skin: reg.currentSkin,
+            config: disp.latestConfig,
+            permissionsProvider: { SpeakPermissionsSnapshot(micGranted: false, speechGranted: true, accessibilityTrusted: false) },
+            onUpdateSetting: { key, val in try disp.applyLocalUserSetting(key: key, value: val) }
+        )
+        vm.apply(state: .error(code: .permissionDenied, plainMessage: "Microphone permission required — allow in Settings."), activeMeeting: nil)
+        XCTAssertEqual(vm.lastErrorMessage, "Microphone permission required — allow in Settings.")
+        vm.selectTab(.settings)
+        XCTAssertEqual(vm.lastErrorMessage, "Microphone permission required — allow in Settings.")
+        vm.apply(state: .idle, activeMeeting: nil)
+        XCTAssertNil(vm.lastErrorMessage)
     }
 
     // MARK: - 4. Unified StateTable `permissions` (schema_version: 1) + `speak.request_permission` + Alias
@@ -361,19 +391,38 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         )
         XCTAssertEqual(speechReply["action_taken"]?.stringValue, "opened_settings")
 
-        // `camera_extension` stays pending until delegate completion runs.
+        // `camera_extension` stays pending until delegate completion runs, and StateTable reflects watching=true.
         let extReply = try dispatcher.dispatchRequest(
             method: "speak.request_permission",
             params: ["permission": .string("camera_extension")]
         )
         XCTAssertEqual(extReply["action_taken"]?.stringValue, "activated")
         XCTAssertEqual(dispatcher.setup?.pendingTarget, .cameraExtension)
+        let afterExtPublish = try XCTUnwrap(published.items.last)
+        let afterExtItems = try XCTUnwrap(afterExtPublish.payload["items"]?.arrayValue)
+        let extItem = try XCTUnwrap(afterExtItems.first { $0.objectValue?["id"]?.stringValue == "camera_extension" }?.objectValue)
+        XCTAssertEqual(extItem["watching"]?.boolValue, true)
+        let axItem = try XCTUnwrap(afterExtItems.first { $0.objectValue?["id"]?.stringValue == "accessibility" }?.objectValue)
+        XCTAssertEqual(axItem["watching"]?.boolValue, true)
         XCTAssertThrowsError(try dispatcher.dispatchRequest(
             method: "speak.request_permission",
             params: ["permission": .string("speech"), "mode": .string("open_settings")]
         ))
         pendingCompletion.complete()
         XCTAssertNil(dispatcher.setup?.pendingTarget)
+
+        // mode == .prompt on unactivatable cameraExtension (camera not granted) returns "unavailable" (never opens Settings).
+        let unreadySetup = SpeakSetupCoordinator(
+            status: {
+                SpeakSetupStatus(
+                    permissions: SpeakPermissionsSnapshot(microphone: .granted, speech: .granted, accessibility: .denied, camera: .notDetermined),
+                    extensionStatus: .notInstalled
+                )
+            },
+            performWithMode: { _, _, done in done() }
+        )
+        let unreadyReply = try unreadySetup.requestPermission(.cameraExtension, mode: .prompt)
+        XCTAssertEqual(unreadyReply["action_taken"]?.stringValue, "unavailable")
 
         // Backward-compatible alias `speak.setup_request` still works cleanly.
         let aliasReply = try dispatcher.dispatchRequest(
@@ -421,6 +470,11 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         first.release()
         let second = try SpeakInstanceLock.acquire(at: lockURL, pid: 4244)
         second.release()
+
+        // Non-regular FIFO at lockURL must be rejected fail-closed (never hang Darwin.read).
+        let fifoURL = tmpDir.appendingPathComponent("evil.fifo")
+        XCTAssertEqual(Darwin.mkfifo(fifoURL.path, 0o600), 0)
+        XCTAssertThrowsError(try SpeakInstanceLock.acquire(at: fifoURL, pid: 4245))
     }
 
     func testDetachAllRmsStreamsPrevents32StreamCapLeakAndDirWatcherSignalsOnEvent() throws {
@@ -522,6 +576,163 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         let recoveryDir = vault.rootDirectory.appendingPathComponent("recovery", isDirectory: true)
         let wavs = (try? FileManager.default.contentsOfDirectory(atPath: recoveryDir.path)) ?? []
         XCTAssertTrue(wavs.contains(where: { $0.hasSuffix(".wav") }), "expected recovery WAV in \(recoveryDir.path)")
+
+        // 3. Mid-recording owod restart returning a new valid Tier 3 lease_id adopts cleanly without aborting capture.
+        let rotatedTransport = FlakyRenewTransport(mode: .rotatedLeaseID)
+        let rotatedBroker = OwoCtlHardwareOverlayBroker(transport: rotatedTransport, stateTransport: rotatedTransport)
+        let dynamicBroker = DynamicHardwareOverlayBroker(live: nil)
+        let dynamicAudio = FixtureAudioCaptureSource()
+        let dynamicController = SpeakController(
+            vault: vault,
+            hardMute: HardMuteCoordinator(broker: dynamicBroker, clock: clock, config: leaseCfg),
+            audioSource: dynamicAudio,
+            asrEngine: FixtureASREngine(transcript: "survived reconnect"),
+            clock: clock
+        )
+        // Start standalone, attach live broker mid-recording -> standalone lease renews seamlessly!
+        _ = try dynamicController.startDictation()
+        dynamicAudio.feed(frame: AudioFrame(samples: samples, sampleRateHz: 16_000))
+        dynamicBroker.setLiveBroker(rotatedBroker)
+        clock.advance(byMs: 8_500)
+        XCTAssertNoThrow(try dynamicController.tick())
+        XCTAssertTrue(dynamicController.currentState.isListening)
+        let dynamicSaved = try dynamicController.stopDictation()
+        XCTAssertEqual(dynamicSaved.text, "survived reconnect")
+
+        // Live recording where owod restarts and mints a fresh Tier 3 lease_id adopts cleanly!
+        _ = try dynamicController.startDictation()
+        dynamicAudio.feed(frame: AudioFrame(samples: samples, sampleRateHz: 16_000))
+        clock.advance(byMs: 8_500)
+        XCTAssertNoThrow(try dynamicController.tick())
+        XCTAssertEqual(dynamicController.hardMute.snapshot.activeLease?.leaseId, "lease-live-2")
+        _ = try dynamicController.stopDictation()
+    }
+
+    func testInboundPublishQueueSerializesBackgroundPublishesOntoServeThread() throws {
+        let tmpDir = try makeTempDir("owo-inbound-queue")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let sockPath = tmpDir.appendingPathComponent("owod.sock").path
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+
+        let receivedKeys = LockedArray<String>()
+        let serverErr = LockedArray<String>()
+        let serverDone = expectation(description: "mock owod received queued state.publish frames on inbound")
+
+        DispatchQueue.global().async {
+            func readEnv(_ stream: UnixSocketStream) throws -> WireEnvelope {
+                let hdr = try stream.readExact(count: FRAME_HEADER_LEN)
+                let word = (UInt32(hdr[0]) << 24) | (UInt32(hdr[1]) << 16) | (UInt32(hdr[2]) << 8) | UInt32(hdr[3])
+                guard case .json(let len) = try WireCodec.parseWireHeader(word) else {
+                    throw OwoCtlError.invalidFrame("expected JSON control frame")
+                }
+                return try WireCodec.decodePayload(try stream.readExact(count: len))
+            }
+            func writeEnv(_ env: WireEnvelope, to stream: UnixSocketStream) throws {
+                try stream.writeAll(try WireCodec.encodeEnvelope(env))
+            }
+
+            do {
+                let inConn = try server.acceptVerified(timeoutMs: 5_000)
+                defer { inConn.close() }
+                // 1. inbound hello -> config.get -> events.subscribe -> service.register
+                for expected in ["hello", "config.get", "events.subscribe", "service.register"] {
+                    let env = try readEnv(inConn)
+                    guard case .req(let reqID, let method, _) = env, method == expected else {
+                        throw OwoCtlError.invalidFrame("expected \(expected), got \(env)")
+                    }
+                    let reply: [String: JSONValue]
+                    switch expected {
+                    case "hello":
+                        reply = [
+                            "protocol": .string("owo-ctl"),
+                            "negotiated_protocol_version": .string("2.0.0"),
+                            "server_protocol_version": .string("2.0.0"),
+                            "server_min_protocol_version": .string("2.0.0"),
+                            "daemon_version": .string("2.0.0"),
+                            "session_id": .string("ses_0000000000000077"),
+                            "max_frame_bytes": .int(262_144),
+                            "ping_interval_ms": .int(0),
+                            "idle_timeout_ms": .int(45_000),
+                            "capabilities": .array([.string("commands"), .string("state")]),
+                            "snapshot": .object(["config_rev": .int(1)]),
+                            "features": .array([.string(FEATURE_INBAND_STREAMS)]),
+                            "hub_epoch": .int(1),
+                        ]
+                    case "config.get":
+                        reply = ["config_rev": .int(1), "file": .string("config"), "config": .object([:])]
+                    case "events.subscribe":
+                        reply = ["subscribed": .array([.string("config.changed")])]
+                    default:
+                        reply = ["registered": .bool(true), "service_id": .string("speak"), "registry_rev": .int(1)]
+                    }
+                    try writeEnv(.resOk(id: reqID, result: reply), to: inConn)
+                }
+
+                // 2. outbound hello
+                let outConn = try server.acceptVerified(timeoutMs: 5_000)
+                defer { outConn.close() }
+                if case .req(let oid, "hello", _) = try readEnv(outConn) {
+                    try writeEnv(.resOk(id: oid, result: [
+                        "protocol": .string("owo-ctl"),
+                        "negotiated_protocol_version": .string("2.0.0"),
+                        "server_protocol_version": .string("2.0.0"),
+                        "server_min_protocol_version": .string("2.0.0"),
+                        "daemon_version": .string("2.0.0"),
+                        "session_id": .string("ses_0000000000000078"),
+                        "max_frame_bytes": .int(262_144),
+                        "ping_interval_ms": .int(0),
+                        "idle_timeout_ms": .int(45_000),
+                        "capabilities": .array([.string("commands"), .string("state")]),
+                        "snapshot": .object(["config_rev": .int(1)]),
+                        "features": .array([]),
+                        "hub_epoch": .int(1),
+                    ]), to: outConn)
+                }
+
+                // 3. Receive queued state.publish frames flushed exclusively by serve(on: inbound), then send ping to terminate.
+                while !receivedKeys.items.contains("permissions") {
+                    let frame = try readEnv(inConn)
+                    if case .req(let pid, "state.publish", let p) = frame {
+                        if let k = p["key"]?.stringValue {
+                            receivedKeys.append(k)
+                        }
+                        try writeEnv(.resOk(id: pid, result: ["ok": .bool(true)]), to: inConn)
+                    }
+                }
+                try writeEnv(.ping(tsMs: 123), to: inConn)
+                _ = try readEnv(inConn)
+            } catch {
+                serverErr.append(String(describing: error))
+            }
+            serverDone.fulfill()
+        }
+
+        let stack = try SpeakDaemonBootstrap.build(
+            options: try SpeakCLIOptions.parse(["owo-speak", "--headless"]),
+            socketPath: sockPath,
+            vaultRoot: tmpDir.appendingPathComponent("vault"),
+            lkgConfigURL: tmpDir.appendingPathComponent("lkg.json"),
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path]
+        )
+        defer { stack.close() }
+        let inbound = try XCTUnwrap(stack.inboundSession)
+
+        // Enqueue a permissions publish from a background thread while serve() runs on this thread.
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30)) {
+            stack.dispatcher.publishPermissionsSnapshot(
+                status: SpeakSetupStatus(
+                    permissions: SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true),
+                    extensionStatus: .active
+                ),
+                guiCapable: true
+            )
+        }
+        try stack.dispatcher.serve(on: inbound, maxRequests: 1, pollIntervalMs: 250)
+        wait(for: [serverDone], timeout: 5.0)
+        XCTAssertTrue(serverErr.items.isEmpty, "server errors: \(serverErr.items)")
+        XCTAssertTrue(receivedKeys.items.contains("permissions"), "received: \(receivedKeys.items)")
     }
 
     // MARK: - 6. Global Appearance Sync (`display.mode`), `speak.skin = "auto"` Default & `speak.skin_set` Persistence
@@ -577,13 +788,28 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(dispatcher.latestConfig.displayMode, "fun")
         XCTAssertNil(dispatcher.latestConfig.skinOverride)
 
-        // `speak.skin_set` persists `speak.skin` via `config.set`.
+        // `speak.skin_set` persists `speak.skin` via `config.set`, and rolls back cleanly if configWriter fails.
         let setReply = try dispatcher.dispatchRequest(
             method: "speak.skin_set",
             params: ["skin": .string("native-minimal")]
         )
         XCTAssertEqual(setReply["skin"]?.stringValue, "native-minimal")
         XCTAssertEqual(speakWrites.items.last, SpeakConfigEntry(key: "speak.skin", value: .string("native-minimal")))
+
+        let failingDispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
+            injector: injector,
+            lkgConfigURL: lkgURL,
+            configWriter: { _ in throw OwoCtlError.ioError(context: "config.set", code: EPIPE, message: "simulated write error") },
+            isStandaloneProvider: { false },
+            initialConfig: SpeakRuntimeConfig(skinOverride: "native-minimal", displayMode: "boring")
+        )
+        XCTAssertThrowsError(try failingDispatcher.dispatchRequest(
+            method: "speak.skin_set",
+            params: ["skin": .string("pixel-biome")]
+        ))
+        XCTAssertEqual(failingDispatcher.skinRegistry.currentSkin.id, .nativeMinimal)
 
         // `owo-component.json` defaults `speak.skin` to `"auto"` and allows `auto`, `native-minimal`, `pixel-biome`.
         let compData = try Data(contentsOf: repoRootURL().appendingPathComponent("owo-component.json"))
@@ -629,13 +855,40 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertLessThan(signRange.lowerBound, runtimeRange.lowerBound, "--sign must precede --options runtime")
         XCTAssertTrue(plan.contains("Packaging/OwOSpeak-Dev.entitlements"))
         XCTAssertTrue(plan.contains("--identifier dev.owo-workshop.owo-speak"))
+        XCTAssertTrue(plan.contains("-r =designated =>"))
         XCTAssertTrue(plan.contains("certificate leaf[subject.OU] = \"AB12CD34EF\""))
         XCTAssertTrue(plan.contains("1.2.840.113635.100.6.2.6"))
         XCTAssertTrue(plan.contains("1.2.840.113635.100.6.2.1"))
 
-        // 3. build-release-app.sh places --sign BEFORE --options runtime and defines unified DR.
+        // Ratchet: verify macOS csreq compiles the emitted -r requirement literal cleanly.
+        if let drStart = plan.range(of: "-r =")?.upperBound {
+            let drExpr = String(plan[drStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let csreq = Process()
+            csreq.executableURL = URL(fileURLWithPath: "/usr/bin/csreq")
+            csreq.arguments = ["-r", "=\(drExpr)", "-t"]
+            csreq.standardOutput = Pipe()
+            csreq.standardError = Pipe()
+            try csreq.run()
+            csreq.waitUntilExit()
+            XCTAssertEqual(csreq.terminationStatus, 0, "csreq rejected emitted DR: \(drExpr)")
+        } else {
+            XCTFail("expected -r =designated => in signing plan: \(plan)")
+        }
+
+        // Ratchet: invalid --team-id must fail closed with exit 2.
+        let badTeamProc = Process()
+        badTeamProc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        badTeamProc.arguments = [bundleScript, "--print-signing-plan", "--team-id", "bad\"inject"]
+        badTeamProc.standardOutput = Pipe()
+        badTeamProc.standardError = Pipe()
+        try badTeamProc.run()
+        badTeamProc.waitUntilExit()
+        XCTAssertEqual(badTeamProc.terminationStatus, 2)
+
+        // 3. build-release-app.sh places --sign BEFORE --options runtime and defines =designated unified DR.
         let releaseScript = try String(contentsOf: repoRootURL().appendingPathComponent("scripts/build-release-app.sh"), encoding: .utf8)
         XCTAssertTrue(releaseScript.contains("--force --sign \"$SIGN_IDENTITY\" --options runtime --timestamp"))
+        XCTAssertTrue(releaseScript.contains("=designated =>"))
         XCTAssertTrue(releaseScript.contains("1.2.840.113635.100.6.2.6"))
         XCTAssertTrue(releaseScript.contains("1.2.840.113635.100.6.2.1"))
 
@@ -844,7 +1097,7 @@ private final class MockPermissionBackend: SpeakPermissionBackend, @unchecked Se
 }
 
 private final class FlakyRenewTransport: OwoSpeakRPCTransport, @unchecked Sendable {
-    enum Mode { case transientEPIPE, hardConflict }
+    enum Mode { case transientEPIPE, hardConflict, rotatedLeaseID }
     private let lock = NSLock()
     private let mode: Mode
     private var leaseAcquires = 0
@@ -877,6 +1130,15 @@ private final class FlakyRenewTransport: OwoSpeakRPCTransport, @unchecked Sendab
                 throw OwoCtlError.ioError(context: "write", code: EPIPE, message: "Broken pipe")
             case .hardConflict:
                 throw OwoCtlError.remoteError(ErrorObject(code: .conflict, message: "lease preempted by higher tier", retryable: false))
+            case .rotatedLeaseID:
+                return [
+                    "lease_id": .string("lease-live-2"),
+                    "tier": .int(3),
+                    "tier_name": .string("overlay"),
+                    "audio_policy": .string("mute"),
+                    "audio_muted": .bool(true),
+                    "ttl_ms": .int(10_000),
+                ]
             }
         }
         return ["ok": .bool(true)]

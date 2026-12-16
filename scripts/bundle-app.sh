@@ -14,6 +14,14 @@ HARDENED_RUNTIME=0
 PRINT_SIGNING_PLAN=0
 POSITIONAL=()
 
+validate_team_id() {
+  local candidate="$1"
+  if [[ ! "$candidate" =~ ^[A-Z0-9]{10}$ ]]; then
+    echo "ERROR: invalid Apple Team ID '$candidate' (expected 10 uppercase alphanumeric characters)" >&2
+    exit 2
+  fi
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --version)
@@ -41,6 +49,7 @@ while [ "$#" -gt 0 ]; do
         echo "ERROR: --team-id requires a non-empty Apple Team ID" >&2
         exit 2
       fi
+      validate_team_id "$2"
       TEAM_ID="$2"
       shift 2
       ;;
@@ -65,6 +74,10 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ -n "$TEAM_ID" ]; then
+  validate_team_id "$TEAM_ID"
+fi
 
 resolve_codesign_identity() {
   if [ -n "$CODESIGN_IDENTITY" ]; then
@@ -125,24 +138,44 @@ resolve_team_id() {
 build_unified_dr() {
   local bundle_id="$1"
   local team="$2"
-  printf 'designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = "%s" and ((certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]) or (certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.2]))' "$bundle_id" "$team"
+  # Leading '=' tells codesign(1) this -r argument is a literal requirement, not a file path.
+  printf '=designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = "%s" and ((certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]) or (certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.2]))' "$bundle_id" "$team"
+}
+
+# Populates SIGN_ARGS with the exact codesign argument vector used by both --print-signing-plan and live signing.
+build_signing_args() {
+  local identity="$1"
+  local team="$2"
+  local bundle_id="$3"
+  local entitlements_path="${4:-}"
+
+  # macOS 15.7 codesign(1) requires --sign BEFORE --options runtime.
+  SIGN_ARGS=(--force --sign "$identity")
+  if [ "$HARDENED_RUNTIME" -eq 1 ] && [ "$identity" != "-" ]; then
+    SIGN_ARGS+=(--options runtime --timestamp)
+  elif [ "$HARDENED_RUNTIME" -eq 1 ]; then
+    SIGN_ARGS+=(--options runtime)
+  fi
+  SIGN_ARGS+=(--identifier "$bundle_id")
+  if [ -n "$entitlements_path" ]; then
+    SIGN_ARGS+=(--entitlements "$entitlements_path")
+  fi
+  if [ -n "$team" ] && [ "$identity" != "-" ]; then
+    validate_team_id "$team"
+    SIGN_ARGS+=(-r "$(build_unified_dr "$bundle_id" "$team")")
+  fi
 }
 
 if [ "$PRINT_SIGNING_PLAN" -eq 1 ]; then
   [ -f "$DEV_ENTITLEMENTS" ] || { echo "ERROR: missing dev entitlements at $DEV_ENTITLEMENTS" >&2; exit 1; }
   RESOLVED_ID="$(resolve_codesign_identity)"
   RESOLVED_TEAM="$(resolve_team_id "$RESOLVED_ID")"
-  PLAN_ARGS=(codesign --force --sign "$RESOLVED_ID")
-  if [ "$HARDENED_RUNTIME" -eq 1 ] && [ "$RESOLVED_ID" != "-" ]; then
-    PLAN_ARGS+=(--options runtime --timestamp)
-  elif [ "$HARDENED_RUNTIME" -eq 1 ]; then
-    PLAN_ARGS+=(--options runtime)
-  fi
-  PLAN_ARGS+=(--identifier "$APP_IDENTIFIER" --entitlements "$DEV_ENTITLEMENTS")
-  if [ -n "$RESOLVED_TEAM" ] && [ "$RESOLVED_ID" != "-" ]; then
-    PLAN_ARGS+=(-r "$(build_unified_dr "$APP_IDENTIFIER" "$RESOLVED_TEAM")")
-  fi
-  printf '%s\n' "${PLAN_ARGS[*]}"
+  build_signing_args "$RESOLVED_ID" "$RESOLVED_TEAM" "$APP_IDENTIFIER" "$DEV_ENTITLEMENTS"
+  printf 'codesign'
+  for arg in "${SIGN_ARGS[@]}"; do
+    printf ' %s' "$arg"
+  done
+  printf '\n'
   exit 0
 fi
 
@@ -216,24 +249,13 @@ if [ "$NO_SIGN" -eq 0 ]; then
   RESOLVED_ID="$(resolve_codesign_identity)"
   RESOLVED_TEAM="$(resolve_team_id "$RESOLVED_ID")"
 
-  # macOS 15.7 codesign(1) requires --sign BEFORE --options runtime.
-  CODESIGN_BASE=(--force --sign "$RESOLVED_ID")
-  if [ "$HARDENED_RUNTIME" -eq 1 ] && [ "$RESOLVED_ID" != "-" ]; then
-    CODESIGN_BASE+=(--options runtime --timestamp)
-  elif [ "$HARDENED_RUNTIME" -eq 1 ]; then
-    CODESIGN_BASE+=(--options runtime)
-  fi
-
-  XPC_SIGN_ARGS=("${CODESIGN_BASE[@]}" --identifier "$XPC_IDENTIFIER")
-  APP_SIGN_ARGS=("${CODESIGN_BASE[@]}" --identifier "$APP_IDENTIFIER" --entitlements "$DEV_ENTITLEMENTS")
-  if [ -n "$RESOLVED_TEAM" ] && [ "$RESOLVED_ID" != "-" ]; then
-    XPC_SIGN_ARGS+=(-r "$(build_unified_dr "$XPC_IDENTIFIER" "$RESOLVED_TEAM")")
-    APP_SIGN_ARGS+=(-r "$(build_unified_dr "$APP_IDENTIFIER" "$RESOLVED_TEAM")")
-  fi
-
   # Sign inner XPC service before outer app bundle so deep strict verification passes.
-  codesign "${XPC_SIGN_ARGS[@]}" "$XPC_BUNDLE_DIR"
-  codesign "${APP_SIGN_ARGS[@]}" "$BUNDLE_DIR"
+  build_signing_args "$RESOLVED_ID" "$RESOLVED_TEAM" "$XPC_IDENTIFIER" ""
+  codesign "${SIGN_ARGS[@]}" "$XPC_BUNDLE_DIR"
+
+  build_signing_args "$RESOLVED_ID" "$RESOLVED_TEAM" "$APP_IDENTIFIER" "$DEV_ENTITLEMENTS"
+  codesign "${SIGN_ARGS[@]}" "$BUNDLE_DIR"
+
   codesign --verify --deep --strict "$BUNDLE_DIR"
 fi
 

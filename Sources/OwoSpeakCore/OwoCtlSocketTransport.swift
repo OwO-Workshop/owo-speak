@@ -139,7 +139,31 @@ public final class SpeakInstanceLock: @unchecked Sendable {
             throw SpeakInstanceLockError.ioError(context: "open", code: code, path: lockURL.path)
         }
 
-        _ = Darwin.fchmod(opened, mode_t(0o600))
+        var st = Darwin.stat()
+        guard Darwin.fstat(opened, &st) == 0 else {
+            let code = errno
+            _ = Darwin.close(opened)
+            throw SpeakInstanceLockError.ioError(context: "fstat", code: code, path: lockURL.path)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            _ = Darwin.close(opened)
+            throw SpeakInstanceLockError.ioError(context: "fstat(non-regular)", code: EINVAL, path: lockURL.path)
+        }
+        guard st.st_uid == Darwin.getuid() else {
+            _ = Darwin.close(opened)
+            throw OwoCtlError.insecurePermissions(
+                path: lockURL.path,
+                mode: UInt32(st.st_mode & 0o777),
+                uid: st.st_uid,
+                expectedUid: Darwin.getuid(),
+                reason: "lock file owner uid \(st.st_uid) does not match current uid \(Darwin.getuid())"
+            )
+        }
+        guard Darwin.fchmod(opened, mode_t(0o600)) == 0 else {
+            let code = errno
+            _ = Darwin.close(opened)
+            throw SpeakInstanceLockError.ioError(context: "fchmod", code: code, path: lockURL.path)
+        }
         if posixFlock(opened, LOCK_EX | LOCK_NB) != 0 {
             let code = errno
             let existingPid = Self.readPid(fd: opened)

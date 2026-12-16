@@ -49,10 +49,6 @@ public struct SpeakUIActions: Sendable {
         return try send(request)
     }
 
-    func requestSetup(_ target: SpeakSetupTarget) async throws {
-        _ = try call("setup_request", ["target": .string(target.rawValue)])
-    }
-
     @discardableResult
     public func requestPermission(
         _ target: SpeakSetupTarget,

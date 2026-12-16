@@ -159,66 +159,68 @@ private final class DaemonShutdownGate: @unchecked Sendable {
         case timedOut
     }
 
-    private let lock = NSLock()
-    private let sem = DispatchSemaphore(value: 0)
+    private let condition = NSCondition()
     private var stopping = false
     private var wakePending = false
 
-    var isStopping: Bool { lock.withLock { stopping } }
+    var isStopping: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return stopping
+    }
 
     func signalStop() {
-        let shouldSignal: Bool = lock.withLock {
-            guard !stopping else { return false }
-            stopping = true
-            return true
+        condition.lock()
+        let changed = !stopping
+        stopping = true
+        if changed {
+            condition.broadcast()
         }
-        if shouldSignal {
-            sem.signal()
-        }
+        condition.unlock()
     }
 
     /// Wakes an active reconnect backoff sleep (e.g. from `SocketDirectoryWatcher` or macOS sleep-wake)
-    /// without stopping the daemon.
+    /// without stopping the daemon or cutting short wake jitter.
     func signalWake() {
-        let shouldSignal: Bool = lock.withLock {
-            guard !stopping, !wakePending else { return false }
+        condition.lock()
+        if !stopping && !wakePending {
             wakePending = true
-            return true
+            condition.broadcast()
         }
-        if shouldSignal {
-            sem.signal()
-        }
+        condition.unlock()
     }
 
     /// Waits up to `delayMs` ms, returning `.stopped`, `.woken`, or `.timedOut`.
     func waitOrWake(delayMs: UInt64) -> WaitResult {
-        let pre: WaitResult? = lock.withLock {
-            if stopping { return .stopped }
-            if wakePending {
-                wakePending = false
-                return .woken
+        let clampedSec = Double(min(delayMs, UInt64(Int.max / 2))) / 1_000.0
+        let deadline = Date(timeIntervalSinceNow: clampedSec)
+        condition.lock()
+        defer { condition.unlock() }
+        while !stopping && !wakePending {
+            if !condition.wait(until: deadline) {
+                break
             }
-            return nil
         }
-        if let pre { return pre }
-        let clampedMs = Int(min(delayMs, UInt64(Int.max / 2)))
-        let waitOutcome = sem.wait(timeout: .now() + .milliseconds(clampedMs))
-        return lock.withLock {
-            if stopping { return .stopped }
-            if wakePending {
-                wakePending = false
-                return .woken
-            }
-            return waitOutcome == .timedOut ? .timedOut : .woken
+        if stopping { return .stopped }
+        if wakePending {
+            wakePending = false
+            return .woken
         }
+        return .timedOut
     }
 
-    /// Waits up to `delayMs` ms, returning `true` immediately if shutdown was requested.
+    /// Waits up to `delayMs` ms ignoring `signalWake()`, returning `true` immediately if shutdown was requested.
     func waitOrStopped(delayMs: UInt64) -> Bool {
-        if isStopping { return true }
-        let clampedMs = Int(min(delayMs, UInt64(Int.max / 2)))
-        _ = sem.wait(timeout: .now() + .milliseconds(clampedMs))
-        return isStopping
+        let clampedSec = Double(min(delayMs, UInt64(Int.max / 2))) / 1_000.0
+        let deadline = Date(timeIntervalSinceNow: clampedSec)
+        condition.lock()
+        defer { condition.unlock() }
+        while !stopping {
+            if !condition.wait(until: deadline) {
+                break
+            }
+        }
+        return stopping
     }
 }
 
@@ -384,6 +386,17 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
     }
 
     let errorTracker = HeadlessErrorResetTracker()
+    if !opts.useFixtureAudio {
+        let headlessPerms = SpeakSetupStatus(
+            permissions: SpeakPermissionsSnapshot.current(),
+            extensionStatus: CameraExtensionActivationGuard.evaluateCurrentBundle()
+        )
+        stack.dispatcher.publishPermissionsSnapshot(
+            status: headlessPerms,
+            guiCapable: false,
+            watchingTargets: []
+        )
+    }
     runOwodReconnectLoop(stack: stack, modeLabel: "headless", shutdownGate: shutdownGate) {
         if stack.controller.currentState.isListening {
             do {
@@ -643,7 +656,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         }
         pushCameraOverlayState()
 
-        var studioControllerRef: SpeakStudioWindowController?
+        weak var studioControllerRef: SpeakStudioWindowController?
         let openSettingsTab: @Sendable () -> Void = {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -653,17 +666,8 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         }
         let publishPermissions: @Sendable () -> Void = { [weak dispatcher, weak cameraBridge] in
             guard let dispatcher else { return }
-            var watching: Set<SpeakSetupTarget> = [.accessibility]
-            if let pending = dispatcher.setup?.pendingTarget {
-                watching.insert(pending)
-            }
             let st = cameraBridge?.setupStatus()
-            dispatcher.publishPermissionsSnapshot(status: st, guiCapable: true, watchingTargets: watching)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    studioControllerRef?.refreshCameraExtensionStatus()
-                }
-            }
+            dispatcher.publishPermissionsSnapshot(status: st, guiCapable: true)
         }
 
         let executePendingAction: @Sendable (PendingUserAction) -> Void = { pendingAction in
@@ -829,8 +833,12 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             }
             cameraBridge?.recheckCameraAccess()
             studioController?.refreshCameraExtensionStatus()
-            publishPermissions()
-            _ = permissionGuard?.recheckAndResumeIfReady()
+            if let permissionGuard {
+                // `recheckAndResumeIfReady()` invokes `onPermissionsChanged` (`publishPermissions`) once.
+                _ = permissionGuard.recheckAndResumeIfReady()
+            } else {
+                publishPermissions()
+            }
         }
 
         let recheck = NotificationCenter.default.addObserver(
@@ -961,6 +969,9 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             studioController?.close()
         }
 
+        if !opts.useFixtureAudio {
+            publishPermissions()
+        }
         if opts.useLiveAudio {
             let permissions = SpeakPermissionsSnapshot.current()
             if !permissions.micGranted || !permissions.speechGranted {
@@ -973,7 +984,6 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             )
             let backend = usingTap ? "CGEventTap" : "NSEvent fallback"
             logStderr("owo-speak live-audio: hotkeys armed via \(backend) (⌘⇧D / double-tap ⌘⇧D, hold Fn, Esc cancel, or click pill)")
-            publishPermissions()
         }
 
         var didStop = false

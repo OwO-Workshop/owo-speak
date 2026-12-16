@@ -102,16 +102,6 @@ public struct SpeakPermissionsSnapshot: Sendable, Hashable {
                   accessibility: accessibilityTrusted ? .granted : .denied, camera: cameraGranted ? .granted : .denied)
     }
 
-    public func permission(for target: SpeakSetupTarget) -> SpeakPermission {
-        switch target {
-        case .microphone: return microphone
-        case .speech: return speech
-        case .accessibility: return accessibility
-        case .camera: return camera
-        case .cameraExtension: return .notDetermined
-        }
-    }
-
     public static func current() -> Self {
         func media(_ type: AVMediaType) -> SpeakPermission {
             switch AVCaptureDevice.authorizationStatus(for: type) {
@@ -160,22 +150,26 @@ public final class LiveMacOSPermissionBackend: SpeakPermissionBackend, @unchecke
     }
 
     public func activateAppForPrompt() {
-        DispatchQueue.main.async {
+        if Thread.isMainThread {
             MainActor.assumeIsolated {
                 NSApp.activate(ignoringOtherApps: true)
+            }
+        } else {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    NSApp.activate(ignoringOtherApps: true)
+                }
             }
         }
     }
 
     public func requestMicrophone(completion: @escaping @Sendable (SpeakPermission) -> Void) {
-        activateAppForPrompt()
         AVCaptureDevice.requestAccess(for: .audio) { granted in
             completion(granted ? .granted : SpeakPermissionsSnapshot.current().microphone)
         }
     }
 
     public func requestSpeech(completion: @escaping @Sendable (SpeakPermission) -> Void) {
-        activateAppForPrompt()
         SFSpeechRecognizer.requestAuthorization { status in
             let mapped: SpeakPermission
             switch status {
@@ -190,7 +184,6 @@ public final class LiveMacOSPermissionBackend: SpeakPermissionBackend, @unchecke
     }
 
     public func requestCamera(completion: @escaping @Sendable (SpeakPermission) -> Void) {
-        activateAppForPrompt()
         AVCaptureDevice.requestAccess(for: .video) { granted in
             completion(granted ? .granted : SpeakPermissionsSnapshot.current().camera)
         }
@@ -198,9 +191,6 @@ public final class LiveMacOSPermissionBackend: SpeakPermissionBackend, @unchecke
 
     @discardableResult
     public func requestAccessibility(prompt: Bool) -> SpeakPermission {
-        if prompt {
-            activateAppForPrompt()
-        }
         let options = ["AXTrustedCheckOptionPrompt": prompt] as CFDictionary
         return AXIsProcessTrustedWithOptions(options) ? .granted : .denied
     }
@@ -436,8 +426,11 @@ public final class SpeakSetupCoordinator: @unchecked Sendable {
             actionTaken = "opened_settings"
         case .prompt:
             guard current.canPrompt(target) else {
-                effectiveMode = .openSettings
-                actionTaken = permStatus == .restricted ? "unavailable" : "opened_settings"
+                let canOpenSettings = target == .cameraExtension
+                    ? current.extensionStatus == .needsApproval
+                    : permStatus == .denied
+                effectiveMode = canOpenSettings ? .openSettings : .recheck
+                actionTaken = canOpenSettings ? "opened_settings" : "unavailable"
                 break
             }
             effectiveMode = .prompt
@@ -569,12 +562,6 @@ public final class SpeakActionPermissionGuard: @unchecked Sendable {
         }
     }
 
-    public func clearPendingAction() {
-        lock.withLock {
-            pendingEntry = nil
-        }
-    }
-
     /// Pre-flights BOTH Microphone and Speech Recognition before starting dictation or meeting capture.
     /// - Returns `true` if both are already granted and `action` was dispatched immediately.
     /// - Returns `false` if a permission prompt or System Settings deep-link was triggered (with 60s auto-resume).
@@ -591,25 +578,30 @@ public final class SpeakActionPermissionGuard: @unchecked Sendable {
         let (expiresAt, overflow) = now.addingReportingOverflow(resumeTTLMs)
         let deadline = overflow ? UInt64.max : expiresAt
 
-        let shouldStartPromptFlow: Bool = lock.withLock {
+        enum AudioPreflightDecision {
+            case startPrompt
+            case alreadyInFlight
+            case denied
+        }
+
+        let decision: AudioPreflightDecision = lock.withLock {
             pendingEntry = PendingEntry(action: action, expiresAtMs: deadline)
             if audioPromptInFlight {
-                return false
+                return .alreadyInFlight
             }
             if snap.microphone == .notDetermined || snap.speech == .notDetermined {
                 audioPromptInFlight = true
-                return true
+                return .startPrompt
             }
-            return false
+            return .denied
         }
 
-        if shouldStartPromptFlow {
+        switch decision {
+        case .startPrompt:
             runSequentialAudioPrompts(initialSnapshot: snap)
-            return false
-        }
-
-        // Neither is .notDetermined (at least one is denied/restricted) — guide user directly to Settings.
-        if !lock.withLock({ audioPromptInFlight }) {
+        case .alreadyInFlight:
+            break
+        case .denied:
             handleAudioDenial(snapshot: snap)
         }
         return false

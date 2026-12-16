@@ -166,7 +166,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     private var _onPanelOpen: (@Sendable (SpeakPanelTab?) -> Void)?
     private var _onCameraOverlayChanged: (@Sendable (Bool) -> Void)?
     private var _setup: SpeakSetupCoordinator?
-    fileprivate let inboundPublishQueue: InboundPublishQueue?
+    fileprivate var inboundPublishQueue: InboundPublishQueue?
     public var setup: SpeakSetupCoordinator? {
         get { callbackLock.withLock { _setup } }
         set { callbackLock.withLock { _setup = newValue } }
@@ -200,41 +200,6 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         self._isStandaloneProvider = isStandaloneProvider
         self._latestConfig = initialConfig
         self.inboundPublishQueue = nil
-        controller.setCameraOverlayEnabled(initialConfig.cameraOverlay)
-        controller.setCameraOverlayAppearance(
-            skin: skinRegistry.currentSkin.id.rawValue,
-            biome: skinRegistry.currentBiome.rawValue,
-            palette: skinRegistry.currentPalette.rawValue,
-            reduceMotion: skinRegistry.isReduceMotionEnabled
-        )
-    }
-
-    fileprivate init(
-        controller: SpeakController,
-        skinRegistry: SpeakSkinRegistry,
-        injector: SpeakInputInjector,
-        capturesRoot: URL? = nil,
-        lkgConfigURL: URL? = nil,
-        shmDirectory: URL? = nil,
-        configRefresher: (@Sendable () throws -> SpeakRuntimeConfig)? = nil,
-        configWriter: (@Sendable ([SpeakConfigEntry]) throws -> Void)? = nil,
-        globalConfigWriter: (@Sendable ([SpeakConfigEntry]) throws -> Void)? = nil,
-        isStandaloneProvider: (@Sendable () -> Bool)? = nil,
-        initialConfig: SpeakRuntimeConfig = .defaultConfig,
-        inboundPublishQueue: InboundPublishQueue?
-    ) {
-        self.controller = controller
-        self.skinRegistry = skinRegistry
-        self.injector = injector
-        self.capturesRoot = capturesRoot
-        self.lkgConfigURL = lkgConfigURL
-        self.shmDirectory = shmDirectory ?? controller.vault.rootDirectory.appendingPathComponent("shm", isDirectory: true)
-        self._configRefresher = configRefresher
-        self._configWriter = configWriter
-        self._globalConfigWriter = globalConfigWriter
-        self._isStandaloneProvider = isStandaloneProvider
-        self._latestConfig = initialConfig
-        self.inboundPublishQueue = inboundPublishQueue
         controller.setCameraOverlayEnabled(initialConfig.cameraOverlay)
         controller.setCameraOverlayAppearance(
             skin: skinRegistry.currentSkin.id.rawValue,
@@ -287,13 +252,26 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     public func publishPermissionsSnapshot(
         status explicitStatus: SpeakSetupStatus? = nil,
         guiCapable: Bool = true,
-        watchingTargets: Set<SpeakSetupTarget> = [],
+        watchingTargets explicitWatching: Set<SpeakSetupTarget>? = nil,
         checkedAtUnixMs: UInt64 = SpeakWallClock.nowUnixMs()
     ) {
-        guard let resolved = explicitStatus ?? setup?.currentStatus() else { return }
+        let activeSetup = setup
+        guard let resolved = explicitStatus ?? activeSetup?.currentStatus() else { return }
+        let watching: Set<SpeakSetupTarget>
+        if let explicitWatching {
+            watching = explicitWatching
+        } else if let activeSetup {
+            var set: Set<SpeakSetupTarget> = [.accessibility]
+            if let pending = activeSetup.pendingTarget {
+                set.insert(pending)
+            }
+            watching = set
+        } else {
+            watching = []
+        }
         let payload = resolved.permissionsStatePayload(
             guiCapable: guiCapable,
-            watchingTargets: watchingTargets,
+            watchingTargets: watching,
             checkedAtUnixMs: checkedAtUnixMs
         )
         controller.publishPermissionsState(payload, allRequiredGranted: resolved.allRequiredPermissionsGranted)
@@ -566,29 +544,21 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                 throw OwoCtlError.invalidParams("speak.skin_set requires string 'skin'")
             }
             let trimmed = requested.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed == "auto" {
-                let hasPersistence = isStandalone || callbackLock.withLock { _configWriter != nil }
-                if hasPersistence {
-                    _ = try applyLocalUserSetting(key: "speak.skin", value: .string("auto"))
-                }
-                let active = skinRegistry.currentSkin
-                return [
-                    "skin": .string(active.id.rawValue),
-                    "display_mode": .string(active.displayMode),
-                    "native_minimal_only": .bool(skinRegistry.isNativeMinimalOnlyEnforced),
-                ]
-            }
-            let (active, callback) = callbackLock.withLock { () -> (any SpeakSkin, (@Sendable (any SpeakSkin) -> Void)?) in
-                let selected = skinRegistry.selectSkin(requested)
-                controller.setActiveSkinID(selected.id.rawValue)
-                return (selected, _onSkinChange)
-            }
+            let settingValue: String = (trimmed == "auto")
+                ? "auto"
+                : skinRegistry.skinGuard.resolveSkinID(trimmed).rawValue
             let hasPersistence = isStandalone || callbackLock.withLock { _configWriter != nil }
             if hasPersistence {
-                _ = try applyLocalUserSetting(key: "speak.skin", value: .string(active.id.rawValue))
+                _ = try applyLocalUserSetting(key: "speak.skin", value: .string(settingValue))
             } else {
-                callback?(active)
+                let updated = try latestConfig.updatingSpeakSetting(
+                    key: "speak.skin",
+                    value: .string(settingValue),
+                    markStandaloneDirty: false
+                )
+                applyRuntimeConfig(updated)
             }
+            let active = skinRegistry.currentSkin
             return [
                 "skin": .string(active.id.rawValue),
                 "display_mode": .string(active.displayMode),
@@ -784,7 +754,6 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
 public final class SocketDirectoryWatcher: @unchecked Sendable {
     private let lock = NSLock()
     private var source: DispatchSourceFileSystemObject?
-    private var watchedFD: Int32 = -1
     private var stopped = false
 
     public init?(socketPath: String, onEvent: @escaping @Sendable () -> Void) {
@@ -796,9 +765,8 @@ public final class SocketDirectoryWatcher: @unchecked Sendable {
             dirPath = parent
         }
         guard !dirPath.isEmpty else { return nil }
-        let fd = Darwin.open(dirPath, O_EVTONLY)
+        let fd = Darwin.open(dirPath, O_EVTONLY | O_CLOEXEC)
         guard fd >= 0 else { return nil }
-        self.watchedFD = fd
 
         let src = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
@@ -821,7 +789,6 @@ public final class SocketDirectoryWatcher: @unchecked Sendable {
             stopped = true
             let s = source
             source = nil
-            watchedFD = -1
             return s
         }
         srcToCancel?.cancel()
@@ -836,12 +803,14 @@ public final class SocketDirectoryWatcher: @unchecked Sendable {
 /// session verification) while waking the poll loop via a non-blocking self-pipe so zero concurrent thread sharing occurs.
 fileprivate final class InboundPublishQueue: @unchecked Sendable {
     private struct Item {
+        let id: UInt64
         let params: StatePublishParams
         let isAsync: Bool
         let completion: (@Sendable (Result<Void, Error>) -> Void)?
     }
 
     private let lock = NSLock()
+    private var nextID: UInt64 = 1
     private var items: [Item] = []
     private var serveThread: Thread?
     private var pipeReadFD: Int32 = -1
@@ -909,13 +878,16 @@ fileprivate final class InboundPublishQueue: @unchecked Sendable {
         sessionProvider: () -> OwoSpeakCtlSession<UnixSocketStream>?,
         onError: (@Sendable (any Error) -> Void)?
     ) {
+        guard let session = sessionProvider() else { return }
         let shouldRunDirect: Bool = lock.withLock {
             if let active = serveThread, active === Thread.current {
                 return true
             }
             // Keep only the latest async snapshot per key so offline/pre-serve queues stay bounded.
             items.removeAll { $0.isAsync && $0.params.key == params.key }
-            items.append(Item(params: params, isAsync: true, completion: { result in
+            let id = nextID
+            nextID &+= 1
+            items.append(Item(id: id, params: params, isAsync: true, completion: { result in
                 if case .failure(let err) = result {
                     onError?(err)
                 }
@@ -926,7 +898,6 @@ fileprivate final class InboundPublishQueue: @unchecked Sendable {
             return false
         }
         if shouldRunDirect {
-            guard let session = sessionProvider() else { return }
             do {
                 try session.publishState(params)
             } catch {
@@ -941,32 +912,44 @@ fileprivate final class InboundPublishQueue: @unchecked Sendable {
         params: StatePublishParams,
         sessionProvider: () -> OwoSpeakCtlSession<UnixSocketStream>?
     ) throws {
-        let direct: Bool = lock.withLock {
-            guard let active = serveThread else { return true }
-            return active === Thread.current
+        let sem = DispatchSemaphore(value: 0)
+        let box = SyncResultBox()
+
+        enum SyncPlan {
+            case runDirect
+            case waitQueued(id: UInt64)
         }
-        if direct {
+
+        // Atomically check `serveThread` and enqueue under a single lock so `leaveServeThread` cannot race.
+        let plan: SyncPlan = lock.withLock {
+            guard let active = serveThread else { return .runDirect }
+            if active === Thread.current { return .runDirect }
+            let id = nextID
+            nextID &+= 1
+            items.append(Item(id: id, params: params, isAsync: false, completion: { result in
+                box.set(result)
+                sem.signal()
+            }))
+            return .waitQueued(id: id)
+        }
+
+        switch plan {
+        case .runDirect:
             guard let session = sessionProvider() else {
                 throw OwoCtlError.ioError(context: "state.publish", code: ENOTCONN, message: "owod disconnected")
             }
             try session.publishState(params)
-            return
-        }
-
-        let sem = DispatchSemaphore(value: 0)
-        let box = SyncResultBox()
-        lock.withLock {
-            items.append(Item(params: params, isAsync: false, completion: { result in
-                box.set(result)
-                sem.signal()
-            }))
-        }
-        signalWake()
-        if sem.wait(timeout: .now() + .seconds(5)) == .timedOut {
-            throw OwoCtlError.timeout("state.publish timed out waiting for inbound serve loop")
-        }
-        if let outcome = box.get() {
-            try outcome.get()
+        case .waitQueued(let itemID):
+            signalWake()
+            if sem.wait(timeout: .now() + .seconds(5)) == .timedOut {
+                lock.withLock {
+                    items.removeAll { $0.id == itemID }
+                }
+                throw OwoCtlError.timeout("state.publish timed out waiting for inbound serve loop")
+            }
+            if let outcome = box.get() {
+                try outcome.get()
+            }
         }
     }
 
@@ -1424,9 +1407,9 @@ public enum SpeakDaemonBootstrap {
                 configWriter: configWriter,
                 globalConfigWriter: globalConfigWriter,
                 isStandaloneProvider: { sessionBridge.inbound == nil },
-                initialConfig: runtimeConfig,
-                inboundPublishQueue: inboundPublishQueue
+                initialConfig: runtimeConfig
             )
+            dispatcher.inboundPublishQueue = inboundPublishQueue
 
             return SpeakDaemonStack(
                 sessionBridge: sessionBridge,
