@@ -357,6 +357,104 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
     }
 
     @MainActor
+    func testStudioSingleClickToggleRecoversHiddenPanelAndRespectsFocus() throws {
+        let tmpDir = try makeTempDir("owo-studio-toggle")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let stack = try makeTestStack(tmpDir: tmpDir)
+
+        @MainActor final class ToggleProbe {
+            var panelVisible = false
+            var appActive = false
+            var openRefreshCount = 0
+        }
+        let probe = ToggleProbe()
+        func makeVM() -> SpeakStudioViewModel {
+            SpeakStudioViewModel(
+                actions: SpeakUIActions(dispatcher: stack.dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
+                skin: NativeMinimalSkin(),
+                config: stack.dispatcher.latestConfig,
+                permissionsProvider: {
+                    probe.openRefreshCount += 1
+                    return SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true)
+                },
+                onUpdateSetting: { key, value in
+                    try stack.dispatcher.applyLocalUserSetting(key: key, value: value)
+                }
+            )
+        }
+
+        // 1. Live NSPanel must not hide on app deactivation, and stale viewModel.isVisible == true
+        // while real panel.isVisible == false must open on click 1 instead of closing.
+        let realVM = makeVM()
+        let realController = SpeakStudioWindowController(viewModel: realVM, isAppActive: { true })
+        XCTAssertFalse(realController.hidesOnDeactivate)
+        XCTAssertFalse(realController.isPanelVisible)
+        realVM.setVisible(true)
+        let refreshesBeforeRealToggle = probe.openRefreshCount
+        realController.toggle(activateApp: false)
+        XCTAssertTrue(realController.isVisible)
+        XCTAssertGreaterThan(probe.openRefreshCount, refreshesBeforeRealToggle)
+        realController.close()
+        XCTAssertFalse(realController.isVisible)
+
+        // 2. Deterministic toggle state matrix with injectable visibility & app-active predicates.
+        let vm = makeVM()
+        let controller = SpeakStudioWindowController(
+            viewModel: vm,
+            isPanelVisible: { probe.panelVisible },
+            isAppActive: { probe.appActive }
+        )
+        XCTAssertFalse(controller.hidesOnDeactivate)
+
+        // Click 1 while hidden -> opens.
+        let refreshesBeforeInitialOpen = probe.openRefreshCount
+        controller.toggle(activateApp: false)
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertGreaterThan(probe.openRefreshCount, refreshesBeforeInitialOpen)
+
+        // Simulated OS hide (panel.isVisible == false despite stale viewModel.isVisible == true) -> click 1 opens.
+        probe.panelVisible = false
+        probe.appActive = true
+        let refreshesBeforeRecovery = probe.openRefreshCount
+        controller.toggle(activateApp: false)
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertGreaterThan(probe.openRefreshCount, refreshesBeforeRecovery)
+
+        // Visible & unfocused (unpinned) -> click 1 raises via open(), does not close.
+        probe.panelVisible = true
+        probe.appActive = false
+        XCTAssertFalse(vm.isPinned)
+        let refreshesBeforeRaise = probe.openRefreshCount
+        controller.toggle(activateApp: false)
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertGreaterThan(probe.openRefreshCount, refreshesBeforeRaise)
+
+        // Visible & active -> click 1 closes.
+        probe.appActive = true
+        let refreshesBeforeActiveClose = probe.openRefreshCount
+        controller.toggle(activateApp: false)
+        XCTAssertFalse(controller.isVisible)
+        XCTAssertEqual(probe.openRefreshCount, refreshesBeforeActiveClose)
+
+        // Visible & pinned while app inactive -> click 1 closes floating Studio panel.
+        probe.panelVisible = false
+        probe.appActive = false
+        controller.toggle(activateApp: false)
+        XCTAssertTrue(controller.isVisible)
+        probe.panelVisible = true
+        _ = controller.togglePin()
+        XCTAssertTrue(vm.isPinned)
+        controller.toggle(activateApp: false)
+        XCTAssertFalse(controller.isVisible)
+
+        // OS windowWillClose syncs viewModel.isVisible back to false.
+        controller.open(activateApp: false)
+        XCTAssertTrue(controller.isVisible)
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        XCTAssertFalse(controller.isVisible)
+    }
+
+    @MainActor
     func testStudioSettingsSyncAndNativeMinimalOnlyGuard() throws {
         let tmpDir = try makeTempDir("owo-studio-settings")
         defer { try? FileManager.default.removeItem(at: tmpDir) }

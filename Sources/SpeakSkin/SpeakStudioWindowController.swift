@@ -546,11 +546,13 @@ private final class FlippedStudioView: NSView {
 ///
 /// Zero WebViews, zero external UI dependencies, zero network calls.
 @MainActor
-public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
+public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     public let layout: SpeakStudioLayout
     public let viewModel: SpeakStudioViewModel
 
     private let panel: SpeakStudioPanel
+    private let isPanelVisibleOverride: (@MainActor () -> Bool)?
+    private let isAppActiveProvider: @MainActor () -> Bool
     private let rootView: FlippedStudioView
     private let leftRailView: FlippedStudioView
     private let dividerView: NSView
@@ -578,14 +580,20 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
 
     public var windowFrame: NSRect { panel.frame }
     public var windowLevel: NSWindow.Level { panel.level }
+    public var hidesOnDeactivate: Bool { panel.hidesOnDeactivate }
+    public var isPanelVisible: Bool { panel.isVisible }
     public var isVisible: Bool { viewModel.isVisible }
 
     public init(
         viewModel: SpeakStudioViewModel,
-        layout: SpeakStudioLayout = SpeakStudioLayout()
+        layout: SpeakStudioLayout = SpeakStudioLayout(),
+        isPanelVisible: (@MainActor () -> Bool)? = nil,
+        isAppActive: @escaping @MainActor () -> Bool = { NSApp?.isActive == true }
     ) {
         self.viewModel = viewModel
         self.layout = layout
+        self.isPanelVisibleOverride = isPanelVisible
+        self.isAppActiveProvider = isAppActive
 
         let contentRect = NSRect(x: 0, y: 0, width: layout.width, height: layout.height)
         let panel = SpeakStudioPanel(
@@ -600,6 +608,7 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
         panel.hasShadow = true
         panel.isMovableByWindowBackground = true
         panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
 
         let rootView = FlippedStudioView(frame: contentRect)
@@ -733,6 +742,7 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
         rootView.addSubview(dividerView)
         rootView.addSubview(headerDividerView)
         panel.contentView = rootView
+        panel.delegate = self
         NotificationCenter.default.addObserver(
             self, selector: #selector(recheckPermissions), name: NSWindow.didBecomeKeyNotification, object: panel
         )
@@ -756,7 +766,7 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
         viewModel.setVisible(true)
         panel.level = viewModel.windowLevel
         if activateApp {
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp?.activate(ignoringOtherApps: true)
         }
         panel.makeKeyAndOrderFront(nil)
         renderAll(forceContentRebuild: true)
@@ -768,10 +778,17 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate {
     }
 
     public func toggle(activateApp: Bool = true) {
-        if viewModel.isVisible {
+        let panelVisible = isPanelVisibleOverride?() ?? panel.isVisible
+        if panelVisible && (isAppActiveProvider() || viewModel.isPinned) {
             close()
         } else {
             open(tab: nil, activateApp: activateApp)
+        }
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        if viewModel.isVisible {
+            viewModel.setVisible(false)
         }
     }
 
