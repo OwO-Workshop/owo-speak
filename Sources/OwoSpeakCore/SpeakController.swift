@@ -1146,7 +1146,8 @@ public final class SpeakController: @unchecked Sendable {
         if kind == .dictation, !rawTranscriptText.isEmpty {
             do {
                 let snippets = try vault.listSnippets()
-                transcriptText = expandSnippets(in: rawTranscriptText, snippets: snippets)
+                let expanded = expandSnippets(in: rawTranscriptText, snippets: snippets)
+                transcriptText = TranscriptPostProcessor.process(expanded)
             } catch {
                 writeRecoveryWavBestEffort(recordID: recordID, samples: samples, sampleRateHz: sampleRate, reason: "snippet_lookup_failed")
                 transition(to: .error(code: .vaultFailed, plainMessage: "Snippet lookup failed: \(error)"))
