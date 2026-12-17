@@ -1236,7 +1236,7 @@ public struct AppleTranscriptAccumulator: Sendable, Equatable {
         pendingEmptyReset = false
 
         if shouldReset {
-            committedUtterances.append(currentUtterance)
+            Self.appendDeduplicated(currentUtterance, to: &committedUtterances)
             currentUtterance = trimmed
             currentFirstTimestamp = timings.firstSegmentTimestamp
             lastMaxSegmentEndTime = timings.maxSegmentEndTime
@@ -1262,9 +1262,48 @@ public struct AppleTranscriptAccumulator: Sendable, Equatable {
     public func combinedTranscript() -> String {
         var parts = committedUtterances
         if !currentUtterance.isEmpty {
-            parts.append(currentUtterance)
+            Self.appendDeduplicated(currentUtterance, to: &parts)
         }
         return AppleOnDeviceASREngine.joinTranscripts(parts)
+    }
+
+    // Require >= 3 words and >= 2 distinct words so short/monotone repeats (e.g. "Hello there.", "Test test test.") stay intact.
+    private static let minOverlapWords: Int = 3
+    private static let minDistinctOverlapWords: Int = 2
+
+    private static func appendDeduplicated(_ utterance: String, to parts: inout [String]) {
+        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !parts.isEmpty else {
+            parts.append(trimmed)
+            return
+        }
+
+        let newTokens = tokenizedWords(trimmed)
+        let newWords = newTokens.compactMap(\.normalized)
+        guard newWords.count >= minOverlapWords else {
+            parts.append(trimmed)
+            return
+        }
+
+        let committedWords = parts.flatMap { normalizedWords($0) }
+        let overlapCount = suffixPrefixOverlapCount(previous: committedWords, next: newWords)
+        if overlapCount >= minOverlapWords,
+           Set(newWords.prefix(overlapCount)).count >= minDistinctOverlapWords {
+            let remainder = dropLeadingNormalizedWords(overlapCount, from: newTokens)
+            if !remainder.isEmpty {
+                parts.append(remainder)
+            }
+            return
+        }
+
+        if let lastCommitted = parts.last,
+           Set(newWords).count >= minDistinctOverlapWords,
+           containsContiguousSubsequence(newWords, in: normalizedWords(lastCommitted)) {
+            return
+        }
+
+        parts.append(trimmed)
     }
 
     private static func normalizeObservedTimings(
@@ -1342,11 +1381,43 @@ public struct AppleTranscriptAccumulator: Sendable, Equatable {
         return false
     }
 
+    private static func tokenizedWords(_ text: String) -> [(raw: Substring, normalized: String?)] {
+        text.split(whereSeparator: { $0.isWhitespace }).map { token in
+            let normalized = token.lowercased().trimmingCharacters(in: .punctuationCharacters)
+            return (raw: token, normalized: normalized.isEmpty ? nil : normalized)
+        }
+    }
+
     private static func normalizedWords(_ text: String) -> [String] {
-        text.lowercased()
-            .split(whereSeparator: { $0.isWhitespace })
-            .map { String($0.trimmingCharacters(in: .punctuationCharacters)) }
-            .filter { !$0.isEmpty }
+        tokenizedWords(text).compactMap(\.normalized)
+    }
+
+    private static func dropLeadingNormalizedWords(
+        _ count: Int,
+        from tokens: [(raw: Substring, normalized: String?)]
+    ) -> String {
+        let wordIndices = tokens.indices.filter { tokens[$0].normalized != nil }
+        guard count < wordIndices.count else { return "" }
+        let startIndex = count > 0 ? wordIndices[count] : tokens.startIndex
+        return tokens[startIndex...].map(\.raw).joined(separator: " ")
+    }
+
+    private static func suffixPrefixOverlapCount(previous: [String], next: [String]) -> Int {
+        let maxCandidate = min(previous.count, next.count)
+        guard maxCandidate >= minOverlapWords else { return 0 }
+        for length in stride(from: maxCandidate, through: minOverlapWords, by: -1) {
+            if previous.suffix(length).elementsEqual(next.prefix(length)) {
+                return length
+            }
+        }
+        return 0
+    }
+
+    private static func containsContiguousSubsequence(_ needle: [String], in haystack: [String]) -> Bool {
+        guard !needle.isEmpty, needle.count <= haystack.count else { return false }
+        return (0...(haystack.count - needle.count)).contains { start in
+            haystack[start..<(start + needle.count)].elementsEqual(needle)
+        }
     }
 
     private static func sharedPrefixWordCount(_ lhs: [String], _ rhs: [String]) -> Int {
