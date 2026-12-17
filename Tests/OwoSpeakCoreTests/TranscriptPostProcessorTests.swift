@@ -298,6 +298,7 @@ final class TranscriptPostProcessorTests: XCTestCase {
         XCTAssertEqual(TranscriptPostProcessor.process("When the build finishes, let me know"), "When the build finishes, let me know.")
         XCTAssertEqual(TranscriptPostProcessor.process("What we need is a faster test"), "What we need is a faster test.")
         XCTAssertEqual(TranscriptPostProcessor.process("Where it fails, log an error"), "Where it fails, log an error.")
+        XCTAssertEqual(TranscriptPostProcessor.process("Who we pick is up to you"), "Who we pick is up to you.")
     }
 
     func testRestoreTerminalPunctuationNoDoublePunctuationAndBareTokens() {
@@ -413,8 +414,10 @@ final class TranscriptPostProcessorTests: XCTestCase {
         )
         XCTAssertEqual(TranscriptPostProcessor.process("Note: owod runs locally"), "Note: owod runs locally.")
         XCTAssertEqual(TranscriptPostProcessor.process("Note: Can you verify this"), "Note: Can you verify this?")
+        XCTAssertEqual(TranscriptPostProcessor.process("Note:this is local"), "Note: This is local.")
 
         // Non-lead-in uses of "note" must not be rewritten with a colon
+        XCTAssertEqual(TranscriptPostProcessor.process("Check key: note, value"), "Check key: note, value.")
         XCTAssertEqual(TranscriptPostProcessor.process("Take a note about F 14."), "Take a note about F14.")
         XCTAssertEqual(TranscriptPostProcessor.process("Note that the build passed."), "Note that the build passed.")
         XCTAssertEqual(TranscriptPostProcessor.process("Also note that the build passed."), "Also note that the build passed.")

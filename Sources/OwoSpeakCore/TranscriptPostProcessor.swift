@@ -499,7 +499,11 @@ public enum TranscriptPostProcessor {
             case .word:
                 atBoundary = false
             case .other(let s):
-                if isSentenceOrLineBoundary(s, nextSegment: i + 1 < segments.count ? segments[i + 1] : nil) {
+                if isSentenceOrLineBoundary(
+                    s,
+                    nextSegment: i + 1 < segments.count ? segments[i + 1] : nil,
+                    treatColonAsBoundary: false
+                ) {
                     atBoundary = true
                 }
             }
@@ -616,7 +620,11 @@ public enum TranscriptPostProcessor {
             guard case .word(let word) = segments[i] else {
                 let sep = segments[i].text
                 out.append(sep)
-                if isSentenceOrLineBoundary(sep, nextSegment: i + 1 < segments.count ? segments[i + 1] : nil) {
+                if isSentenceOrLineBoundary(
+                    sep,
+                    nextSegment: i + 1 < segments.count ? segments[i + 1] : nil,
+                    treatColonAsBoundary: true
+                ) {
                     atBoundary = true
                 }
                 i += 1
@@ -1057,6 +1065,13 @@ public enum TranscriptPostProcessor {
                 return true
             }
         }
+        return isAttachedOnRightToIdentifierOrPath(segments, wordEnd: wordEnd)
+    }
+
+    private static func isAttachedOnRightToIdentifierOrPath(
+        _ segments: [Segment],
+        wordEnd: Int
+    ) -> Bool {
         if wordEnd + 1 < segments.count, case .other(let right) = segments[wordEnd + 1], let first = right.first {
             if "-/\\_@`'\u{2019}".contains(first) {
                 return true
@@ -1071,7 +1086,11 @@ public enum TranscriptPostProcessor {
         return false
     }
 
-    private static func isSentenceOrLineBoundary(_ separator: String, nextSegment: Segment?) -> Bool {
+    private static func isSentenceOrLineBoundary(
+        _ separator: String,
+        nextSegment: Segment?,
+        treatColonAsBoundary: Bool
+    ) -> Bool {
         if separator.contains("\n") || separator.contains("\r") {
             return true
         }
@@ -1087,7 +1106,10 @@ public enum TranscriptPostProcessor {
             return false
         }
         for ch in separator {
-            if ch == "." || ch == "?" || ch == "!" || ch == ":" || ch == "\u{2026}" {
+            if ch == "." || ch == "?" || ch == "!" || ch == "\u{2026}" {
+                return true
+            }
+            if treatColonAsBoundary && ch == ":" {
                 return true
             }
         }
@@ -1134,7 +1156,7 @@ public enum TranscriptPostProcessor {
            case .word(let suffix) = segments[index + 2], isAllLowercaseASCII(suffix) {
             wordEnd = index + 2
         }
-        return !isAttachedToIdentifierOrPath(segments, wordStart: index, wordEnd: wordEnd)
+        return !isAttachedOnRightToIdentifierOrPath(segments, wordEnd: wordEnd)
     }
 
     private static func isTerminalPunctuationChar(_ ch: Character) -> Bool {
@@ -1215,7 +1237,7 @@ public enum TranscriptPostProcessor {
         if whQuestionWords.contains(first) {
             guard !effectiveClause.contains(",") else { return false }
             if first == "who" || first == "whom" || first == "whose" {
-                return true
+                return !subjectPronouns.contains(second)
             }
             if whAuxiliaryFollowers.contains(second) || whDirectQuestionFollowers.contains(second) {
                 return true
