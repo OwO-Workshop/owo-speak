@@ -856,6 +856,10 @@ class BundleTests(unittest.TestCase):
         self.assertNotEqual(stamp_index, -1, "build-release-app.sh must stamp OwoBuildCommit into Info.plist")
         self.assertLess(stamp_index, lint_index, "OwoBuildCommit must be stamped before plutil -lint")
         self.assertLess(stamp_index, sign_index, "OwoBuildCommit must be stamped before codesign")
+        resolve_index = release_script.find('BUILD_COMMIT="$(resolve_build_commit)"')
+        mkdir_index = release_script.find('mkdir -p "$OUT_DIR"')
+        self.assertNotEqual(resolve_index, -1)
+        self.assertLess(resolve_index, mkdir_index, "resolve_build_commit must run before creating OUT_DIR")
 
 
 class SpeakCommitMetadataTests(unittest.TestCase):
@@ -893,6 +897,19 @@ class SpeakCommitMetadataTests(unittest.TestCase):
                 runner.bundle_commit(explicit_unknown, fallback_dir=Path(__file__).resolve().parent),
                 "unknown",
             )
+
+            malformed = Path(directory) / "Malformed.app"
+            (malformed / "Contents").mkdir(parents=True)
+            (malformed / "Contents" / "Info.plist").write_text("<plist><dict><key>unclosed")
+            self.assertEqual(runner.bundle_commit(malformed), "unknown")
+            self.assertTrue(runner.bundle_version(malformed).startswith("unknown ("))
+
+            non_dict = Path(directory) / "NonDict.app"
+            (non_dict / "Contents").mkdir(parents=True)
+            with open(non_dict / "Contents" / "Info.plist", "wb") as plist_file:
+                plistlib.dump(["not", "a", "dict"], plist_file)
+            self.assertEqual(runner.bundle_commit(non_dict), "unknown")
+            self.assertEqual(runner.bundle_version(non_dict), "unknown")
 
     def test_bundle_commit_falls_back_to_git_checkout_when_bundle_missing_else_unknown(self):
         with tempfile.TemporaryDirectory() as directory:

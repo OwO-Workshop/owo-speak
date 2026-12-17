@@ -26,6 +26,7 @@ import socket
 import subprocess
 import sys
 import time
+import xml.parsers.expat
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -384,9 +385,13 @@ def owo_call(arguments, timeout_seconds=10):
 def bundle_version(app_path):
     try:
         with open(app_path / "Contents" / "Info.plist", "rb") as plist_file:
-            return plistlib.load(plist_file).get("CFBundleShortVersionString", "unknown")
-    except (OSError, plistlib.InvalidFileException) as error:
+            data = plistlib.load(plist_file)
+    except (OSError, plistlib.InvalidFileException, xml.parsers.expat.ExpatError) as error:
         return f"unknown ({error})"
+    if not isinstance(data, dict):
+        return "unknown"
+    version = data.get("CFBundleShortVersionString")
+    return version if isinstance(version, str) and version.strip() else "unknown"
 
 
 def git_short_commit(directory):
@@ -404,9 +409,10 @@ def git_short_commit(directory):
 def bundle_commit(app_path, fallback_dir=None):
     try:
         with open(app_path / "Contents" / "Info.plist", "rb") as plist_file:
-            raw = plistlib.load(plist_file).get("OwoBuildCommit")
-    except (OSError, plistlib.InvalidFileException):
-        raw = None
+            data = plistlib.load(plist_file)
+    except (OSError, plistlib.InvalidFileException, xml.parsers.expat.ExpatError):
+        data = None
+    raw = data.get("OwoBuildCommit") if isinstance(data, dict) else None
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
     if fallback_dir is not None:

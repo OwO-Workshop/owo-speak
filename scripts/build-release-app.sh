@@ -172,6 +172,9 @@ xcodebuild "${XCODE_ARGS[@]}" build
 BUILT_APP="$DERIVED_DATA/Build/Products/$CONFIGURATION/OwO Speak.app"
 [ -d "$BUILT_APP" ] || { echo "ERROR: built app bundle not found at $BUILT_APP" >&2; exit 1; }
 
+# Resolve commit before creating $OUT_DIR so an unignored output path inside $ROOT_DIR never triggers false -dirty.
+BUILD_COMMIT="$(resolve_build_commit)"
+
 mkdir -p "$OUT_DIR"
 DEST_APP="$OUT_DIR/OwO Speak.app"
 rm -rf "$DEST_APP"
@@ -202,7 +205,6 @@ if [ -n "$BUNDLE_VERSION" ]; then
   done
 fi
 
-BUILD_COMMIT="$(resolve_build_commit)"
 plutil -replace OwoBuildCommit -string "$BUILD_COMMIT" "$DEST_APP/Contents/Info.plist"
 chmod 0644 "$DEST_APP/Contents/Info.plist"
 

@@ -227,6 +227,9 @@ if [ ! -f "$DEV_ENTITLEMENTS" ]; then
   exit 1
 fi
 
+# Resolve commit before creating $BUNDLE_DIR so an unignored output path inside $ROOT_DIR never triggers false -dirty.
+BUILD_COMMIT="$(resolve_build_commit)"
+
 rm -rf "$BUNDLE_DIR"
 install -d -m 0755 \
   "$BUNDLE_DIR" \
@@ -255,7 +258,6 @@ if [ -n "$BUNDLE_VERSION" ]; then
   chmod 0644 "$BUNDLE_DIR/Contents/Info.plist" "$XPC_BUNDLE_DIR/Contents/Info.plist"
 fi
 
-BUILD_COMMIT="$(resolve_build_commit)"
 plutil -replace OwoBuildCommit -string "$BUILD_COMMIT" "$BUNDLE_DIR/Contents/Info.plist"
 chmod 0644 "$BUNDLE_DIR/Contents/Info.plist"
 
