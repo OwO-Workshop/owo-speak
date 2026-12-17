@@ -1283,6 +1283,9 @@ public struct AppleTranscriptAccumulator: Sendable, Equatable {
         return (validFirst, validMaxEnd)
     }
 
+    // Absorbs single-slice (~0.25s) timestamp jitter on identical-word replays without merging real pauses.
+    private static let sameWordsTimestampJitterTolerance: TimeInterval = 0.25
+
     private static func isUtteranceReset(
         prevWords: [String],
         newWords: [String],
@@ -1295,36 +1298,33 @@ public struct AppleTranscriptAccumulator: Sendable, Equatable {
     ) -> Bool {
         let sharedPrefix = sharedPrefixWordCount(prevWords, newWords)
         let overlapRatio = orderedWordOverlapRatio(prev: prevWords, new: newWords)
-        let isPrefixOrOverlapRefinement =
-            (sharedPrefix >= 1 && (newWords.count >= prevWords.count || sharedPrefix >= min(2, prevWords.count) || Double(sharedPrefix) / Double(max(1, prevWords.count)) >= 0.5))
+        let isFullPrefixExtension = !prevWords.isEmpty
+            && sharedPrefix == prevWords.count
+            && newWords.count >= prevWords.count
+        let isPrefixOrOverlapRefinement = prevWords == newWords
+            || isFullPrefixExtension
+            || (sharedPrefix >= 1 && overlapRatio >= 0.5)
             || (prevWords.count >= 2 && newWords.count >= prevWords.count - 1 && overlapRatio >= 0.5)
 
         if let newFirst = newFirstTimestamp, let prevEnd = lastMaxSegmentEndTime,
            prevEnd > 0,
            newFirst > prevEnd - 0.1 {
             let startAdvanced = prevFirstTimestamp.map { newFirst > $0 + 0.1 } ?? true
-            let extendedPrevious = !prevWords.isEmpty && sharedPrefix == prevWords.count && newWords.count > prevWords.count
-            let overlappingSameWords = !prevHasMetadata && prevWords == newWords && newFirst <= prevEnd
+            let extendedPrevious = isFullPrefixExtension && newWords.count > prevWords.count
+            let overlappingSameWords = prevWords == newWords
+                && newFirst <= prevEnd + sameWordsTimestampJitterTolerance
             if startAdvanced && !extendedPrevious && !overlappingSameWords {
                 return true
             }
         }
 
         if afterEmptyPartial {
-            if prevHasMetadata {
-                return !(newHasMetadata && prevWords == newWords)
-            }
-            let sameOrExtended = prevWords == newWords
-                || (!prevWords.isEmpty && sharedPrefix == prevWords.count && newWords.count >= prevWords.count)
+            let sameOrExtended = prevWords == newWords || isFullPrefixExtension
             let highOverlapRefinement = prevWords.count >= 2 && newWords.count >= prevWords.count - 1 && overlapRatio >= 0.65
             return !(sameOrExtended || highOverlapRefinement)
         }
 
-        if prevHasMetadata {
-            if prevWords != newWords {
-                return true
-            }
-        } else if newHasMetadata && !isPrefixOrOverlapRefinement {
+        if (prevHasMetadata || newHasMetadata) && !isPrefixOrOverlapRefinement {
             return true
         }
 
