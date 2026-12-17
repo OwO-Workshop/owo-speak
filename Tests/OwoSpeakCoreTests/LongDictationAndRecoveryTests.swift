@@ -289,13 +289,13 @@ final class LongDictationAndRecoveryTests: XCTestCase {
         acc5.observe(text: "Part two.", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
         XCTAssertEqual(acc5.combinedTranscript(), "Part one. Part two.")
 
-        // Finalized utterance + empty partial + zero-placeholder new utterance starting with same word must not drop utterance 1 or duplicate utterance 2.
+        // Finalized utterance + empty partial + zero-placeholder divergent new utterance must not drop utterance 1 or duplicate utterance 2.
         var acc6 = AppleTranscriptAccumulator()
         acc6.observe(text: "Wait.", firstSegmentTimestamp: 0.2, maxSegmentEndTime: 0.7, hasMetadata: true)
         acc6.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
-        acc6.observe(text: "Wait a minute", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
-        acc6.observe(text: "Wait a minute please", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
-        XCTAssertEqual(acc6.combinedTranscript(), "Wait. Wait a minute please")
+        acc6.observe(text: "Hold on a minute", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        acc6.observe(text: "Hold on a minute please", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        XCTAssertEqual(acc6.combinedTranscript(), "Wait. Hold on a minute please")
 
         // Filler removal and apostrophe/word refinement across a transient empty partial must not duplicate.
         var acc7 = AppleTranscriptAccumulator()
@@ -316,6 +316,104 @@ final class LongDictationAndRecoveryTests: XCTestCase {
         acc9.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
         acc9.observe(text: "Test.", firstSegmentTimestamp: 0.25, maxSegmentEndTime: 0.7, hasMetadata: true)
         XCTAssertEqual(acc9.combinedTranscript(), "Test.")
+    }
+
+    func testAppleTranscriptAccumulatorMetadataDoesNotResetPrefixOrRefinement() {
+        // Observed 39d3f85 bug: metadata latches early, then prefix extension A -> A+B must not duplicate.
+        var acc1 = AppleTranscriptAccumulator()
+        acc1.observe(text: "Test", firstSegmentTimestamp: 0.2, maxSegmentEndTime: 0.5, hasMetadata: true)
+        acc1.observe(text: "Test test", firstSegmentTimestamp: 0.2, maxSegmentEndTime: 1.0, hasMetadata: true)
+        acc1.observe(text: "Test test test.", firstSegmentTimestamp: 0.2, maxSegmentEndTime: 1.6, hasMetadata: true)
+        XCTAssertEqual(acc1.combinedTranscript(), "Test test test.")
+
+        // Multi-clause A -> A+B extension after metadata (with or without metadata on later callbacks) must not duplicate.
+        var acc2 = AppleTranscriptAccumulator()
+        acc2.observe(text: "Let's check the audio pipeline", firstSegmentTimestamp: 0.1, maxSegmentEndTime: 1.8, hasMetadata: true)
+        acc2.observe(text: "Let's check the audio pipeline and verify zero duplication.", firstSegmentTimestamp: 0.1, maxSegmentEndTime: 3.5, hasMetadata: false)
+        acc2.observe(text: "Let's check the audio pipeline and verify zero duplication on macOS.", firstSegmentTimestamp: 0.1, maxSegmentEndTime: 4.2, hasMetadata: true)
+        XCTAssertEqual(acc2.combinedTranscript(), "Let's check the audio pipeline and verify zero duplication on macOS.")
+
+        // In-place minor word refinement after metadata must refine instead of committing a duplicate.
+        var acc3 = AppleTranscriptAccumulator()
+        acc3.observe(text: "Sweet its working great", firstSegmentTimestamp: 0.2, maxSegmentEndTime: 1.5, hasMetadata: true)
+        acc3.observe(text: "Sweet, it's working great.", firstSegmentTimestamp: 0.2, maxSegmentEndTime: 1.6, hasMetadata: true)
+        XCTAssertEqual(acc3.combinedTranscript(), "Sweet, it's working great.")
+
+        // Leading filler removal refinement after metadata must not duplicate.
+        var acc4 = AppleTranscriptAccumulator()
+        acc4.observe(text: "um let's test this speech model", firstSegmentTimestamp: 0.1, maxSegmentEndTime: 2.0, hasMetadata: true)
+        acc4.observe(text: "Let's test this speech model.", firstSegmentTimestamp: 0.3, maxSegmentEndTime: 2.0, hasMetadata: true)
+        XCTAssertEqual(acc4.combinedTranscript(), "Let's test this speech model.")
+
+        // Prefix extension across a transient empty partial after metadata must not duplicate.
+        var acc5 = AppleTranscriptAccumulator()
+        acc5.observe(text: "Test test", firstSegmentTimestamp: 0.2, maxSegmentEndTime: 1.0, hasMetadata: true)
+        acc5.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc5.observe(text: "Test test test.", firstSegmentTimestamp: 0.2, maxSegmentEndTime: 1.6, hasMetadata: true)
+        XCTAssertEqual(acc5.combinedTranscript(), "Test test test.")
+
+        // Prefix extension with zero-placeholder partial across an empty partial after metadata must not duplicate.
+        var acc6 = AppleTranscriptAccumulator()
+        acc6.observe(text: "Wait.", firstSegmentTimestamp: 0.2, maxSegmentEndTime: 0.7, hasMetadata: true)
+        acc6.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc6.observe(text: "Wait a minute", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        acc6.observe(text: "Wait a minute please.", firstSegmentTimestamp: 0.2, maxSegmentEndTime: 1.9, hasMetadata: true)
+        XCTAssertEqual(acc6.combinedTranscript(), "Wait a minute please.")
+
+        // High-overlap refinement across a transient empty partial after metadata must not duplicate.
+        var acc7 = AppleTranscriptAccumulator()
+        acc7.observe(text: "Sweet its working great", firstSegmentTimestamp: 0.2, maxSegmentEndTime: 1.5, hasMetadata: true)
+        acc7.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc7.observe(text: "Sweet, it's working great.", firstSegmentTimestamp: 0.2, maxSegmentEndTime: 1.6, hasMetadata: true)
+        XCTAssertEqual(acc7.combinedTranscript(), "Sweet, it's working great.")
+    }
+
+    func testAppleTranscriptAccumulatorSameWordsMetadataAndTimestampJitter() {
+        // Identical-word replay with prevHasMetadata == true and overlapping timestamp must not double.
+        var acc1 = AppleTranscriptAccumulator()
+        acc1.observe(text: "Test test test", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.3, hasMetadata: true)
+        acc1.observe(text: "Test test test.", firstSegmentTimestamp: 0.25, maxSegmentEndTime: 1.8, hasMetadata: true)
+        XCTAssertEqual(acc1.combinedTranscript(), "Test test test.")
+
+        // Identical-word replay with prevHasMetadata == true and slight timestamp jitter past prevEnd must not double.
+        var acc2 = AppleTranscriptAccumulator()
+        acc2.observe(text: "Test test test", firstSegmentTimestamp: 0.4, maxSegmentEndTime: 1.5, hasMetadata: true)
+        acc2.observe(text: "Test test test.", firstSegmentTimestamp: 1.65, maxSegmentEndTime: 2.5, hasMetadata: true)
+        XCTAssertEqual(acc2.combinedTranscript(), "Test test test.")
+
+        // Identical-word replay across an empty partial with prevHasMetadata == true and slight jitter must not double.
+        var acc3 = AppleTranscriptAccumulator()
+        acc3.observe(text: "Test test test", firstSegmentTimestamp: 0.4, maxSegmentEndTime: 1.5, hasMetadata: true)
+        acc3.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc3.observe(text: "Test test test.", firstSegmentTimestamp: 1.62, maxSegmentEndTime: 2.5, hasMetadata: true)
+        XCTAssertEqual(acc3.combinedTranscript(), "Test test test.")
+
+        // Genuine post-pause repeat well past jitter tolerance still commits both utterances.
+        var acc4 = AppleTranscriptAccumulator()
+        acc4.observe(text: "Test test test.", firstSegmentTimestamp: 0.4, maxSegmentEndTime: 1.5, hasMetadata: true)
+        acc4.observe(text: "Test test test.", firstSegmentTimestamp: 3.0, maxSegmentEndTime: 4.1, hasMetadata: true)
+        XCTAssertEqual(acc4.combinedTranscript(), "Test test test. Test test test.")
+    }
+
+    func testAppleTranscriptAccumulatorGenuinePostPauseResetStillCommits() {
+        // Divergent new utterance sharing only the first word after metadata without timestamps must still commit both.
+        var acc1 = AppleTranscriptAccumulator()
+        acc1.observe(text: "I think this works well.", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: true)
+        acc1.observe(text: "I want to go home now.", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: true)
+        XCTAssertEqual(acc1.combinedTranscript(), "I think this works well. I want to go home now.")
+
+        // Divergent new utterance after metadata with advancing timestamps must commit both clauses.
+        var acc2 = AppleTranscriptAccumulator()
+        acc2.observe(text: "First clause done.", firstSegmentTimestamp: 0.1, maxSegmentEndTime: 1.4, hasMetadata: true)
+        acc2.observe(text: "Second clause starts here.", firstSegmentTimestamp: 2.6, maxSegmentEndTime: 4.0, hasMetadata: true)
+        XCTAssertEqual(acc2.combinedTranscript(), "First clause done. Second clause starts here.")
+
+        // Divergent replacement after metadata + empty partial must commit prior clause.
+        var acc3 = AppleTranscriptAccumulator()
+        acc3.observe(text: "Check the logs.", firstSegmentTimestamp: 0.2, maxSegmentEndTime: 1.0, hasMetadata: true)
+        acc3.observe(text: "", firstSegmentTimestamp: nil, maxSegmentEndTime: nil, hasMetadata: false)
+        acc3.observe(text: "Now verify tests.", firstSegmentTimestamp: 0.0, maxSegmentEndTime: 0.0, hasMetadata: false)
+        XCTAssertEqual(acc3.combinedTranscript(), "Check the logs. Now verify tests.")
     }
 
     func testAppleOnDeviceASREngineExtractSegmentTimingsNormalizesZeroPlaceholders() {
