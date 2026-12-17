@@ -543,6 +543,13 @@ final class CameraOverlayCompositorTests: XCTestCase {
         let lkgContractions = try XCTUnwrap(SpeakRuntimeConfig.loadLKG(from: lkgURL))
         XCTAssertTrue(lkgContractions.normalizeContractions)
 
+        // Toggle speak.filter_disfluencies via applyLocalUserSetting -> persists LKG & hot-applies to controller.
+        XCTAssertFalse(controller.currentPostProcessorConfig.filterDisfluencies)
+        _ = try dispatcher.applyLocalUserSetting(key: "speak.filter_disfluencies", value: .bool(true))
+        XCTAssertTrue(controller.currentPostProcessorConfig.filterDisfluencies)
+        let lkgDisfluencies = try XCTUnwrap(SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        XCTAssertTrue(lkgDisfluencies.filterDisfluencies)
+
         // Studio ViewModel + WindowController Settings tab wraps in NSScrollView & reflects Camera Overlay + Camera permission.
         let vm = SpeakStudioViewModel(
             actions: SpeakUIActions(dispatcher: dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },

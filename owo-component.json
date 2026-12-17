@@ -103,6 +103,12 @@
         "default": false,
         "x-owo-scope": "product",
         "x-owo-widget": "toggle"
+      },
+      "speak.filter_disfluencies": {
+        "type": "boolean",
+        "default": false,
+        "x-owo-scope": "product",
+        "x-owo-widget": "toggle"
       }
     }
   }

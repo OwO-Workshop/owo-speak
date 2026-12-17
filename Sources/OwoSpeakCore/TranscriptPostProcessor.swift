@@ -1,16 +1,21 @@
 import Foundation
 
 /// Configuration for deterministic transcript post-processing stages.
-///
-/// Follow-up post-processing tickets (`#67` disfluencies) extend this value type
-/// with opt-in flags while keeping the pipeline pure and zero-network.
 public struct TranscriptPostProcessorConfig: Sendable, Equatable {
     /// Opt-in spoken contraction normalization (e.g., `wanna` -> `want to`, `gonna` -> `going to`).
     /// Defaults to `false` so spoken transcripts remain verbatim unless explicitly enabled.
     public var normalizeContractions: Bool
+    /// Opt-in deterministic disfluency filtering for standalone fillers (`um`, `uh`),
+    /// immediate accidental word stutters (`I I` -> `I`), and simple mid-sentence restarts (`X, or rather Y`, `X, I mean Y`).
+    /// Defaults to `false` so spoken transcripts remain verbatim unless explicitly enabled.
+    public var filterDisfluencies: Bool
 
-    public init(normalizeContractions: Bool = false) {
+    public init(
+        normalizeContractions: Bool = false,
+        filterDisfluencies: Bool = false
+    ) {
         self.normalizeContractions = normalizeContractions
+        self.filterDisfluencies = filterDisfluencies
     }
 }
 
@@ -22,9 +27,10 @@ public enum TranscriptPostProcessor {
     public typealias Stage = @Sendable (String, TranscriptPostProcessorConfig) -> String
 
     /// Ordered default post-processing stages.
-    /// Token stages (`#63`) run first so canonical hardware tokens, function keys, and modifier chords
-    /// are preserved by subsequent contraction, lead-in, capitalization, and punctuation stages (`#65`).
+    /// Opt-in disfluency filtering (`#67`) runs first so stripped fillers and collapsed stutters
+    /// feed clean tokens into hardware/chord normalization (`#63`) and formatting/punctuation stages (`#65`).
     public static let defaultStages: [Stage] = [
+        { text, config in config.filterDisfluencies ? filterDisfluencies(text) : text },
         { text, _ in normalizeFunctionKeys(text) },
         { text, _ in normalizeHardwareTokens(text) },
         { text, _ in normalizeModifierChords(text) },
@@ -45,6 +51,463 @@ public enum TranscriptPostProcessor {
         return stages.reduce(text) { current, stage in
             stage(current, config)
         }
+    }
+
+    // MARK: - Stage 0: Opt-In Deterministic Disfluency Filter (R-06 / #67)
+
+    private static let standaloneFillerWords: Set<String> = [
+        "um", "umm", "ummm", "uh", "uhh", "uhhh", "erm", "ermm",
+    ]
+
+    private static let sentenceStartCommaInterjections: Set<String> = [
+        "hey", "hi", "hello", "well", "wait", "yes", "no",
+        "ok", "okay", "sorry", "actually", "however", "meanwhile", "otherwise",
+    ]
+
+    private static let preservedDoubledWords: Set<String> = [
+        // Valid English grammatical doublings
+        "had", "that", "her",
+        // Intentional intensifiers and idiomatic reduplications
+        "very", "really", "so", "much", "many", "way", "far", "long", "super",
+        "no", "yes", "yeah", "okay", "ok", "wait", "stop", "go", "please",
+        "bye", "night", "ha", "heh", "ho", "blah", "yada", "knock", "chop",
+        "good", "nice", "hear", "there", "well", "now", "tut", "shh", "psst", "tsk",
+        // Spoken number sequences (PINs, codes, ratios like "fifty fifty")
+        "zero", "oh", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+        "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy",
+        "eighty", "ninety", "hundred", "thousand", "million",
+    ]
+
+    private static let reportingVerbsBeforeDoubleYou: Set<String> = [
+        "told", "tell", "reminded", "remind", "warned", "warn",
+        "promised", "promise", "assured", "assure", "showed", "show",
+        "asked", "ask", "texted", "emailed", "messaged", "taught",
+    ]
+
+    private static let restartClauseConjunctions: Set<String> = [
+        "and", "but", "because", "so", "while", "when", "if", "though", "although", "which",
+    ]
+
+    private static let orRatherBlockedPredecessors: Set<String> = [
+        "and", "but", "or", "so", "because", "if", "when", "while",
+    ]
+
+    private static let iMeanBlockedPredecessors: Set<String> = [
+        "well", "yeah", "yes", "no", "nah", "hey", "hi", "hello", "oh", "ok", "okay",
+        "wait", "sorry", "actually", "look", "listen", "honestly", "frankly",
+        "what", "which", "that", "when", "if", "because", "since", "while", "though", "although",
+        "and", "but", "or", "so",
+        "do", "did", "does", "would", "could", "should", "will", "can", "may", "might",
+        "don't", "didn't",
+        "know", "think", "guess", "suppose", "agree", "see", "understand",
+    ]
+
+    private static let iMeanLiteralFollowers: Set<String> = [
+        "to", "it", "that", "this", "well", "business", "no",
+        "nothing", "everything", "anything", "something", "what", "by", "really",
+    ]
+
+    private static let iMeanHedgeClauseStarters: Set<String> = [
+        "it's", "that's", "there's", "here's",
+        "i", "i'm", "i've", "i'll", "i'd",
+        "we", "we're", "we've", "we'll", "we'd",
+        "you", "you're", "you've", "you'll", "you'd",
+        "they", "they're", "they've", "they'll", "they'd",
+        "he", "he's", "he'll", "he'd",
+        "she", "she's", "she'll", "she'd",
+    ]
+
+    private struct WordUnit {
+        let startSeg: Int
+        let endSeg: Int
+        let text: String
+        let canonicalLower: String
+    }
+
+    /// Removes opt-in spoken disfluencies conservatively: standalone hesitation fillers (`um`, `uh`),
+    /// immediate accidental word stutters (`I I` -> `I`, `the the` -> `the`), and simple mid-sentence
+    /// spoken restarts (`X, or rather Y`, `X, I mean Y`), while preserving quoted text, valid English
+    /// doublings (`had had`, `that that`), emphasis/triplets (`Test test test`), technical sequences,
+    /// and legitimate discourse uses.
+    public static func filterDisfluencies(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        let withoutFillers = stripStandaloneFillers(text)
+        guard !withoutFillers.isEmpty else { return withoutFillers }
+        let withoutStutters = collapseImmediateStutters(withoutFillers)
+        return resolveSimpleRestarts(withoutStutters)
+    }
+
+    private static func stripStandaloneFillers(_ text: String) -> String {
+        let segments = tokenize(text)
+        let quoted = quotedSegmentFlags(segments)
+        var out = ""
+        out.reserveCapacity(text.count)
+
+        var i = 0
+        var capitalizeNextWord = false
+        var prevWordIndex: Int?
+        var prevWordWasAtSentenceStart = false
+        var atSentenceStart = true
+
+        while i < segments.count {
+            if case .word(let word) = segments[i], isStandaloneFiller(word, at: i, segments: segments, quoted: quoted) {
+                let firstFillerIdx = i
+                let firstWasCapitalized = word.first?.isUppercase == true
+                var lastFillerIdx = i
+
+                // Extend across consecutive fillers separated only by commas, ellipsis, or spaces.
+                while lastFillerIdx + 2 < segments.count,
+                      case .other(let mid) = segments[lastFillerIdx + 1],
+                      isFillerRunBridge(mid),
+                      case .word(let nextFiller) = segments[lastFillerIdx + 2],
+                      isStandaloneFiller(nextFiller, at: lastFillerIdx + 2, segments: segments, quoted: quoted) {
+                    lastFillerIdx += 2
+                }
+
+                let leftSep: String? = (firstFillerIdx > 0 && !isWordSegment(segments[firstFillerIdx - 1]))
+                    ? segments[firstFillerIdx - 1].text
+                    : nil
+                let rightSep: String? = (lastFillerIdx + 1 < segments.count && !isWordSegment(segments[lastFillerIdx + 1]))
+                    ? segments[lastFillerIdx + 1].text
+                    : nil
+                let nextWordIdx: Int? = {
+                    let candidate = rightSep != nil ? lastFillerIdx + 2 : lastFillerIdx + 1
+                    return candidate < segments.count && isWordSegment(segments[candidate]) ? candidate : nil
+                }()
+
+                // Remove the already-appended leftSep from `out` so we can replace [leftSep?, fillers, rightSep?] cleanly.
+                if let leftSep {
+                    out.removeLast(leftSep.count)
+                }
+
+                let leftIsClauseOrLineStart = (firstFillerIdx == 0)
+                    || (leftSep.map { isClauseOrLineBoundaryForFiller($0) } ?? false)
+                let leftIsSentenceStart = (firstFillerIdx == 0)
+                    || (leftSep.map { isSentenceOrLineBoundary($0, nextSegment: segments[firstFillerIdx], treatColonAsBoundary: false) } ?? false)
+
+                if leftIsClauseOrLineStart {
+                    if let nextWordIdx, let rightSep {
+                        if let nlIdx = rightSep.firstIndex(where: { $0 == "\n" || $0 == "\r" }) {
+                            if let leftSep {
+                                out.append(trimTrailingHorizontalSpaces(leftSep))
+                            }
+                            out.append(contentsOf: rightSep[nlIdx...])
+                            capitalizeNextWord = false
+                            atSentenceStart = true
+                        } else if isDroppablePostFillerSep(rightSep) {
+                            if let leftSep {
+                                out.append(leftSep)
+                            }
+                            capitalizeNextWord = firstWasCapitalized && leftIsSentenceStart
+                            atSentenceStart = leftIsSentenceStart
+                        } else {
+                            if let leftSep {
+                                out.append(leftSep)
+                            }
+                            out.append(rightSep)
+                            atSentenceStart = isSentenceOrLineBoundary(
+                                rightSep,
+                                nextSegment: segments[nextWordIdx],
+                                treatColonAsBoundary: false
+                            )
+                        }
+                        i = nextWordIdx
+                    } else if let nextWordIdx {
+                        if let leftSep {
+                            out.append(leftSep)
+                        }
+                        capitalizeNextWord = firstWasCapitalized && leftIsSentenceStart
+                        atSentenceStart = leftIsSentenceStart
+                        i = nextWordIdx
+                    } else {
+                        // Filler(s) with no following word at sentence/clause/text start (e.g., "Um", "Um, uh.").
+                        if firstFillerIdx > 0, let leftSep {
+                            out.append(trimTrailingHorizontalSpaces(leftSep))
+                        }
+                        i = segments.count
+                    }
+                    continue
+                }
+
+                // Mid-clause filler(s) with a preceding word on the same clause.
+                let rightIsTerminalOrEOF = (rightSep == nil && nextWordIdx == nil)
+                    || (rightSep.map { isTerminalOrNewlineAfterFiller($0, hasNextWord: nextWordIdx != nil) } ?? false)
+
+                if rightIsTerminalOrEOF {
+                    if let rightSep {
+                        if nextWordIdx == nil && isDroppablePostFillerSep(rightSep) {
+                            // Drop stray trailing comma/spaces at EOF.
+                        } else {
+                            let cleanedRight = rightSep.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+                            let preserveTrailing = nextWordIdx != nil ? rightSep : cleanedRight
+                            let strippedLead = dropLeadingHorizontalSpaces(preserveTrailing)
+                            out.append(strippedLead)
+                            if let nextWordIdx {
+                                atSentenceStart = isSentenceOrLineBoundary(
+                                    strippedLead,
+                                    nextSegment: segments[nextWordIdx],
+                                    treatColonAsBoundary: false
+                                )
+                            }
+                        }
+                    }
+                    i = nextWordIdx ?? segments.count
+                    continue
+                }
+
+                // Mid-sentence filler with both a preceding and following word in the same clause.
+                if let rightSep, rightSep.first == ";" || rightSep.first == ":" {
+                    out.append(rightSep)
+                } else if let prevIdx = prevWordIndex,
+                          case .word(let prevWord) = segments[prevIdx],
+                          prevWordWasAtSentenceStart,
+                          sentenceStartCommaInterjections.contains(prevWord.lowercased()),
+                          leftSep?.contains(",") == true {
+                    out.append(", ")
+                } else {
+                    out.append(" ")
+                }
+                atSentenceStart = false
+                i = nextWordIdx ?? segments.count
+                continue
+            }
+
+            switch segments[i] {
+            case .word(let word):
+                let emitted: String
+                if capitalizeNextWord && shouldCapitalizeAfterNoteLeadIn(word, at: i, segments: segments) {
+                    emitted = capitalizeFirstLetter(word)
+                } else {
+                    emitted = word
+                }
+                out.append(emitted)
+                prevWordIndex = i
+                prevWordWasAtSentenceStart = atSentenceStart
+                capitalizeNextWord = false
+                atSentenceStart = false
+                i += 1
+            case .other(let sep):
+                out.append(sep)
+                if isSentenceOrLineBoundary(
+                    sep,
+                    nextSegment: i + 1 < segments.count ? segments[i + 1] : nil,
+                    treatColonAsBoundary: false
+                ) {
+                    atSentenceStart = true
+                    prevWordIndex = nil
+                    prevWordWasAtSentenceStart = false
+                }
+                i += 1
+            }
+        }
+
+        return out
+    }
+
+    private static func collapseImmediateStutters(_ text: String) -> String {
+        let segments = tokenize(text)
+        let quoted = quotedSegmentFlags(segments)
+        let units = extractWordUnits(from: segments)
+        guard units.count >= 2 else { return text }
+
+        var out = ""
+        out.reserveCapacity(text.count)
+        var segCursor = 0
+        var uIdx = 0
+
+        while uIdx < units.count {
+            let first = units[uIdx]
+            // Emit any leading non-word segments before this word unit.
+            while segCursor < first.startSeg {
+                out.append(segments[segCursor].text)
+                segCursor += 1
+            }
+
+            // Collect maximal run of case-insensitively equal word units separated only by horizontal space.
+            var runEnd = uIdx
+            while runEnd + 1 < units.count {
+                let curr = units[runEnd]
+                let next = units[runEnd + 1]
+                guard next.startSeg == curr.endSeg + 2,
+                      case .other(let sep) = segments[curr.endSeg + 1],
+                      isHorizontalSpace(sep),
+                      next.canonicalLower == first.canonicalLower else {
+                    break
+                }
+                runEnd += 1
+            }
+
+            let runCount = runEnd - uIdx + 1
+            if runCount == 2 {
+                let second = units[uIdx + 1]
+                let prevUnit = uIdx > 0 ? units[uIdx - 1] : nil
+                let prevWordIsAdjacent: Bool = {
+                    guard let prevUnit, first.startSeg == prevUnit.endSeg + 2,
+                          case .other(let sep) = segments[prevUnit.endSeg + 1] else {
+                        return false
+                    }
+                    return isHorizontalSpace(sep)
+                }()
+                let atStart = isUnitAtSentenceStart(first, segments: segments)
+
+                if shouldCollapseStutterPair(
+                    first: first,
+                    second: second,
+                    atSentenceStart: atStart,
+                    previousWordLower: prevWordIsAdjacent ? prevUnit?.canonicalLower : nil,
+                    segments: segments,
+                    quoted: quoted
+                ) {
+                    out.append(first.canonicalLower == "i" ? "I" : first.text)
+                    segCursor = second.endSeg + 1
+                    uIdx += 2
+                    continue
+                }
+            }
+
+            // Emit the entire run unchanged.
+            let lastEndSeg = units[runEnd].endSeg
+            while segCursor <= lastEndSeg {
+                out.append(segments[segCursor].text)
+                segCursor += 1
+            }
+            uIdx = runEnd + 1
+        }
+
+        while segCursor < segments.count {
+            out.append(segments[segCursor].text)
+            segCursor += 1
+        }
+        return out
+    }
+
+    private static func resolveSimpleRestarts(_ text: String) -> String {
+        let segments = tokenize(text)
+        let quoted = quotedSegmentFlags(segments)
+        let units = extractWordUnits(from: segments)
+        guard units.count >= 4 else { return text }
+
+        struct RestartEdit {
+            let retractStartSeg: Int
+            let replacementStartSeg: Int
+            let capitalizeReplacementFirst: Bool
+        }
+
+        var edits: [RestartEdit] = []
+        var k = 1
+        while k + 2 < units.count {
+            let m1 = units[k]
+            let m2 = units[k + 1]
+
+            let isOrRather = (m1.canonicalLower == "or" && m2.canonicalLower == "rather")
+            let isIMean = (m1.canonicalLower == "i" && m2.canonicalLower == "mean")
+            guard isOrRather || isIMean else {
+                k += 1
+                continue
+            }
+
+            // Marker words must be separated by horizontal space and unquoted.
+            guard m2.startSeg == m1.endSeg + 2,
+                  case .other(let markerMid) = segments[m1.endSeg + 1],
+                  isHorizontalSpace(markerMid),
+                  !isUnitQuoted(m1, quoted: quoted),
+                  !isUnitQuoted(m2, quoted: quoted) else {
+                k += 1
+                continue
+            }
+
+            let xLast = units[k - 1]
+            let yFirst = units[k + 2]
+            guard !isUnitQuoted(xLast, quoted: quoted),
+                  !isUnitQuoted(yFirst, quoted: quoted),
+                  m1.startSeg == xLast.endSeg + 2,
+                  yFirst.startSeg == m2.endSeg + 2,
+                  case .other(let sepBefore) = segments[xLast.endSeg + 1],
+                  case .other(let sepAfter) = segments[m2.endSeg + 1],
+                  isRestartPreSeparator(sepBefore),
+                  isRestartPostSeparator(sepAfter) else {
+                k += 1
+                continue
+            }
+
+            let parallelAnchorIdx = findParallelAnchorIndex(
+                beforeMarkerIndex: k,
+                yFirstLower: yFirst.canonicalLower,
+                units: units,
+                segments: segments,
+                quoted: quoted
+            )
+
+            if isIMean {
+                guard !iMeanBlockedPredecessors.contains(xLast.canonicalLower),
+                      !iMeanLiteralFollowers.contains(yFirst.canonicalLower) else {
+                    k += 1
+                    continue
+                }
+                let hasPauseBefore = sepBefore.contains(",") || sepBefore.contains("\u{2014}") || sepBefore.contains("--")
+                let hasCommaAfter = sepAfter.contains(",")
+                if parallelAnchorIdx == nil {
+                    let bothNumeric = isNumericWordUnit(xLast) && isNumericWordUnit(yFirst)
+                    guard hasPauseBefore || bothNumeric else {
+                        k += 1
+                        continue
+                    }
+                    if hasCommaAfter && iMeanHedgeClauseStarters.contains(yFirst.canonicalLower) {
+                        k += 1
+                        continue
+                    }
+                }
+            } else {
+                // `or rather`
+                if parallelAnchorIdx == nil, orRatherBlockedPredecessors.contains(xLast.canonicalLower) {
+                    k += 1
+                    continue
+                }
+            }
+
+            let retractUnitIdx = parallelAnchorIdx ?? (k - 1)
+            let retractUnit = units[retractUnitIdx]
+
+            // Avoid overlapping an already-scheduled restart edit.
+            if let prevEdit = edits.last, retractUnit.startSeg < prevEdit.replacementStartSeg {
+                k += 1
+                continue
+            }
+
+            let preserveCap = isUnitAtSentenceStart(retractUnit, segments: segments)
+                && retractUnit.text.first?.isUppercase == true
+                && shouldCapitalizeAfterNoteLeadIn(segments[yFirst.startSeg].text, at: yFirst.startSeg, segments: segments)
+
+            edits.append(RestartEdit(
+                retractStartSeg: retractUnit.startSeg,
+                replacementStartSeg: yFirst.startSeg,
+                capitalizeReplacementFirst: preserveCap
+            ))
+            k += 3
+        }
+
+        guard !edits.isEmpty else { return text }
+
+        var out = ""
+        out.reserveCapacity(text.count)
+        var segCursor = 0
+        for edit in edits {
+            while segCursor < edit.retractStartSeg {
+                out.append(segments[segCursor].text)
+                segCursor += 1
+            }
+            segCursor = edit.replacementStartSeg
+            if edit.capitalizeReplacementFirst, case .word(let w) = segments[segCursor] {
+                out.append(capitalizeFirstLetter(w))
+                segCursor += 1
+            }
+        }
+        while segCursor < segments.count {
+            out.append(segments[segCursor].text)
+            segCursor += 1
+        }
+        return out
     }
 
     // MARK: - Stage 1: Function Keys (F1-F24)
@@ -1249,5 +1712,293 @@ public enum TranscriptPostProcessor {
             }
         }
         return false
+    }
+
+    // MARK: - Private Helpers for Stage 0 (R-06 / #67)
+
+    private static func isWordSegment(_ segment: Segment) -> Bool {
+        if case .word = segment { return true }
+        return false
+    }
+
+    private static func isAllUppercaseAcronym(_ word: String) -> Bool {
+        let letters = word.filter(\.isLetter)
+        return letters.count >= 2 && letters.allSatisfy(\.isUppercase)
+    }
+
+    private static func isStandaloneFiller(
+        _ word: String,
+        at index: Int,
+        segments: [Segment],
+        quoted: [Bool]
+    ) -> Bool {
+        guard !quoted[index],
+              !isAllUppercaseAcronym(word),
+              standaloneFillerWords.contains(word.lowercased()),
+              !isAttachedToIdentifierOrPath(segments, wordStart: index, wordEnd: index) else {
+            return false
+        }
+        return true
+    }
+
+    private static func isFillerRunBridge(_ sep: String) -> Bool {
+        guard !sep.isEmpty, !sep.contains("\n"), !sep.contains("\r") else { return false }
+        let trimmed = sep.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        return trimmed.isEmpty || trimmed == "," || trimmed == "..." || trimmed == "\u{2026}"
+    }
+
+    private static func isDroppablePostFillerSep(_ sep: String) -> Bool {
+        guard !sep.contains("\n"), !sep.contains("\r") else { return false }
+        let trimmed = sep.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        return trimmed.isEmpty || trimmed == "," || trimmed == "..." || trimmed == "\u{2026}"
+    }
+
+    private static func isClauseOrLineBoundaryForFiller(_ sep: String) -> Bool {
+        if sep.contains("\n") || sep.contains("\r") {
+            return true
+        }
+        for ch in sep {
+            if ch == "." || ch == "?" || ch == "!" || ch == "\u{2026}" || ch == ":" || ch == ";" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isTerminalOrNewlineAfterFiller(_ sep: String, hasNextWord: Bool) -> Bool {
+        if sep.contains("\n") || sep.contains("\r") {
+            return true
+        }
+        let trimmed = sep.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        if !hasNextWord {
+            return true
+        }
+        guard let first = trimmed.first else { return false }
+        if trimmed == "..." || trimmed == "\u{2026}" {
+            return false
+        }
+        return first == "." || first == "?" || first == "!"
+    }
+
+    private static func trimTrailingHorizontalSpaces(_ text: String) -> String {
+        var end = text.endIndex
+        while end > text.startIndex {
+            let prev = text.index(before: end)
+            let ch = text[prev]
+            if ch == " " || ch == "\t" {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return String(text[..<end])
+    }
+
+    private static func dropLeadingHorizontalSpaces(_ text: String) -> String {
+        var start = text.startIndex
+        while start < text.endIndex && (text[start] == " " || text[start] == "\t") {
+            start = text.index(after: start)
+        }
+        return String(text[start...])
+    }
+
+    /// Marks segment indices strictly enclosed inside matched same-line double (`"..."`, `“...”`)
+    /// or standalone single (`'...'`, `‘...’`) quote pairs, ignoring apostrophes inside contractions.
+    private static func quotedSegmentFlags(_ segments: [Segment]) -> [Bool] {
+        var flags = Array(repeating: false, count: segments.count)
+        var openDoubleSeg: Int?
+        var openSingleSeg: Int?
+
+        for idx in 0..<segments.count {
+            guard case .other(let sep) = segments[idx] else { continue }
+            var offset = sep.startIndex
+            while offset < sep.endIndex {
+                let ch = sep[offset]
+                let nextOffset = sep.index(after: offset)
+
+                if ch == "\n" || ch == "\r" {
+                    openDoubleSeg = nil
+                    openSingleSeg = nil
+                } else if ch == "\"" || ch == "\u{201C}" || ch == "\u{201D}" {
+                    if let start = openDoubleSeg {
+                        if ch != "\u{201C}" {
+                            if start + 1 < idx {
+                                for k in (start + 1)..<idx { flags[k] = true }
+                            }
+                            openDoubleSeg = nil
+                        }
+                    } else if ch != "\u{201D}" {
+                        openDoubleSeg = idx
+                    }
+                } else if ch == "'" || ch == "\u{2018}" || ch == "\u{2019}" {
+                    let prevIsWord: Bool = {
+                        if offset > sep.startIndex {
+                            return isWordChar(sep[sep.index(before: offset)])
+                        }
+                        return idx > 0 && isWordSegment(segments[idx - 1])
+                    }()
+                    let nextIsWord: Bool = {
+                        if nextOffset < sep.endIndex {
+                            return isWordChar(sep[nextOffset])
+                        }
+                        return idx + 1 < segments.count && isWordSegment(segments[idx + 1])
+                    }()
+                    // Ignore apostrophes embedded inside words (e.g. `let's`, `I'm`).
+                    if !(prevIsWord && nextIsWord) {
+                        if let start = openSingleSeg, !nextIsWord, ch != "\u{2018}" {
+                            if start + 1 < idx {
+                                for k in (start + 1)..<idx { flags[k] = true }
+                            }
+                            openSingleSeg = nil
+                        } else if openSingleSeg == nil, !prevIsWord, nextIsWord, ch != "\u{2019}" {
+                            openSingleSeg = idx
+                        }
+                    }
+                }
+
+                offset = nextOffset
+            }
+        }
+        return flags
+    }
+
+    private static func extractWordUnits(from segments: [Segment]) -> [WordUnit] {
+        var units: [WordUnit] = []
+        var i = 0
+        while i < segments.count {
+            guard case .word(let first) = segments[i] else {
+                i += 1
+                continue
+            }
+            if i + 2 < segments.count,
+               case .other(let apos) = segments[i + 1], (apos == "'" || apos == "\u{2019}"),
+               case .word(let suffix) = segments[i + 2],
+               suffix.allSatisfy(\.isLetter) {
+                let combined = first + apos + suffix
+                let canonical = (first + "'" + suffix).lowercased()
+                units.append(WordUnit(startSeg: i, endSeg: i + 2, text: combined, canonicalLower: canonical))
+                i += 3
+            } else {
+                units.append(WordUnit(startSeg: i, endSeg: i, text: first, canonicalLower: first.lowercased()))
+                i += 1
+            }
+        }
+        return units
+    }
+
+    private static func isUnitQuoted(_ unit: WordUnit, quoted: [Bool]) -> Bool {
+        for idx in unit.startSeg...unit.endSeg where quoted[idx] {
+            return true
+        }
+        return false
+    }
+
+    private static func isUnitAtSentenceStart(_ unit: WordUnit, segments: [Segment]) -> Bool {
+        guard unit.startSeg > 0 else { return true }
+        guard case .other(let left) = segments[unit.startSeg - 1] else { return false }
+        return isSentenceOrLineBoundary(left, nextSegment: segments[unit.startSeg], treatColonAsBoundary: true)
+    }
+
+    private static func isUnitAttachedToIdentifierOrPath(_ unit: WordUnit, segments: [Segment]) -> Bool {
+        isAttachedToIdentifierOrPath(segments, wordStart: unit.startSeg, wordEnd: unit.endSeg)
+    }
+
+    private static func shouldCollapseStutterPair(
+        first: WordUnit,
+        second: WordUnit,
+        atSentenceStart: Bool,
+        previousWordLower: String?,
+        segments: [Segment],
+        quoted: [Bool]
+    ) -> Bool {
+        guard !isUnitQuoted(first, quoted: quoted),
+              !isUnitQuoted(second, quoted: quoted),
+              !isUnitAttachedToIdentifierOrPath(first, segments: segments),
+              !isUnitAttachedToIdentifierOrPath(second, segments: segments) else {
+            return false
+        }
+
+        let lower = first.canonicalLower
+        if preservedDoubledWords.contains(lower) {
+            return false
+        }
+        if first.text.contains(where: \.isNumber) {
+            return false
+        }
+        if lower.count == 1 && lower != "i" && lower != "a" {
+            return false
+        }
+        if isAllUppercaseAcronym(first.text) || isAllUppercaseAcronym(second.text) {
+            return false
+        }
+        if lower == "you", let prev = previousWordLower, reportingVerbsBeforeDoubleYou.contains(prev) {
+            return false
+        }
+        if !atSentenceStart,
+           first.text != "I",
+           isStrictTitleCaseWord(first.text),
+           isAllLowercaseASCII(second.text) {
+            return false
+        }
+        return true
+    }
+
+    private static func isRestartPreSeparator(_ sep: String) -> Bool {
+        guard !sep.isEmpty, !sep.contains("\n"), !sep.contains("\r") else { return false }
+        let trimmed = sep.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        return trimmed.isEmpty || trimmed == "," || trimmed == "\u{2014}" || trimmed == "--"
+    }
+
+    private static func isRestartPostSeparator(_ sep: String) -> Bool {
+        guard !sep.isEmpty, !sep.contains("\n"), !sep.contains("\r") else { return false }
+        let trimmed = sep.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        return trimmed.isEmpty || trimmed == ","
+    }
+
+    private static func isNumericWordUnit(_ unit: WordUnit) -> Bool {
+        !unit.text.isEmpty && unit.text.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    private static func restartAnchorGroup(for lowerWord: String) -> String? {
+        switch lowerWord {
+        case "a", "an":
+            return "IND_ART"
+        case "the", "this", "that", "my", "your", "our", "their", "some", "any",
+             "to", "on", "in", "at", "for", "from", "with", "by", "of", "into", "about", "over", "under",
+             "i", "we", "you", "he", "she", "it", "they":
+            return lowerWord
+        default:
+            return nil
+        }
+    }
+
+    private static func findParallelAnchorIndex(
+        beforeMarkerIndex markerIdx: Int,
+        yFirstLower: String,
+        units: [WordUnit],
+        segments: [Segment],
+        quoted: [Bool]
+    ) -> Int? {
+        guard let targetGroup = restartAnchorGroup(for: yFirstLower) else { return nil }
+        let lowerBound = max(0, markerIdx - 4)
+        var j = markerIdx - 1
+        while j >= lowerBound {
+            if j < markerIdx - 1 {
+                guard units[j + 1].startSeg == units[j].endSeg + 2,
+                      case .other(let sep) = segments[units[j].endSeg + 1],
+                      isHorizontalSpace(sep) else {
+                    break
+                }
+            }
+            if !isUnitQuoted(units[j], quoted: quoted),
+               restartAnchorGroup(for: units[j].canonicalLower) == targetGroup {
+                return j
+            }
+            if restartClauseConjunctions.contains(units[j].canonicalLower) {
+                break
+            }
+            j -= 1
+        }
+        return nil
     }
 }
