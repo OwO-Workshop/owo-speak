@@ -42,7 +42,7 @@ Run state lives in `<root>/run.json`, so `stop` and `toggle` work from a hotkey 
   ffmpeg.log
   owo-speak-raw.json   Speak's dictation_read / meeting_read result
   wispr-raw.json       the Wispr adapter's read output
-  index.md             times, mic, versions, host, both transcripts, word diff, word error rate
+  index.md             times, mic, versions, Speak commit, host, both transcripts, word diff, word error rate
 ```
 
 The word error rate is Speak measured against Wispr's raw `asrText`, after lowercasing and dropping punctuation.

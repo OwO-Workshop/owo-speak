@@ -45,6 +45,24 @@ build_unified_dr() {
   printf '=designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = "%s" and ((certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]) or (certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.2]))' "$bundle_id" "$team"
 }
 
+resolve_build_commit() {
+  local override sha
+  override="$(printf '%s' "${OWO_BUILD_COMMIT:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  if [ -n "$override" ]; then
+    printf '%s\n' "$override"
+    return 0
+  fi
+  sha="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+  if [ -z "$sha" ]; then
+    printf '%s\n' "unknown"
+    return 0
+  fi
+  if [ -n "$(git -C "$ROOT_DIR" status --porcelain 2>/dev/null || true)" ]; then
+    sha="${sha}-dirty"
+  fi
+  printf '%s\n' "$sha"
+}
+
 usage() {
   cat <<'EOF'
 Usage: scripts/build-release-app.sh [OPTIONS]
@@ -154,6 +172,9 @@ xcodebuild "${XCODE_ARGS[@]}" build
 BUILT_APP="$DERIVED_DATA/Build/Products/$CONFIGURATION/OwO Speak.app"
 [ -d "$BUILT_APP" ] || { echo "ERROR: built app bundle not found at $BUILT_APP" >&2; exit 1; }
 
+# Resolve commit before creating $OUT_DIR so an unignored output path inside $ROOT_DIR never triggers false -dirty.
+BUILD_COMMIT="$(resolve_build_commit)"
+
 mkdir -p "$OUT_DIR"
 DEST_APP="$OUT_DIR/OwO Speak.app"
 rm -rf "$DEST_APP"
@@ -183,6 +204,9 @@ if [ -n "$BUNDLE_VERSION" ]; then
     chmod 0644 "$plist"
   done
 fi
+
+plutil -replace OwoBuildCommit -string "$BUILD_COMMIT" "$DEST_APP/Contents/Info.plist"
+chmod 0644 "$DEST_APP/Contents/Info.plist"
 
 plutil -lint "$DEST_APP/Contents/Info.plist"
 plutil -lint "$XPC_BUNDLE/Contents/Info.plist"

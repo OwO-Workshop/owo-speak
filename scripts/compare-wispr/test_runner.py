@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import plistlib
 import stat
 import subprocess
 import sys
@@ -88,8 +89,8 @@ class FakeServices:
                 "entries": [{"asrText": self.wispr_text, "formattedText": self.wispr_text.capitalize() + "."}]}
 
     def describe_environment(self):
-        return {"mic_device": "MacBook Pro Microphone", "speak_version": "2.0.0", "wispr_version": "1.6.1834",
-                "host": "test-host"}
+        return {"mic_device": "MacBook Pro Microphone", "speak_version": "2.0.0 (abc1234)",
+                "speak_commit": "abc1234", "wispr_version": "1.6.1834", "host": "test-host"}
 
 
 class Clock:
@@ -150,8 +151,8 @@ class RenderIndexTests(unittest.TestCase):
             "mode": "dictation",
             "started_at": START.isoformat(),
             "stopped_at": (START + timedelta(seconds=65)).isoformat(),
-            "environment": {"mic_device": "MacBook Pro Microphone", "speak_version": "2.0.0",
-                            "wispr_version": "1.6.1834", "host": "test-host"},
+            "environment": {"mic_device": "MacBook Pro Microphone", "speak_version": "2.0.0 (abc1234)",
+                            "speak_commit": "abc1234", "wispr_version": "1.6.1834", "host": "test-host"},
             "speak_text": "hello there world",
             "wispr_text": "hello their world",
             "wispr_formatted_text": "Hello their world.",
@@ -164,12 +165,19 @@ class RenderIndexTests(unittest.TestCase):
     def test_index_has_every_field_the_ticket_names(self):
         index = runner.render_index(self.make_run())
         for expected in ["Mode | dictation", "2026-12-15T17:14:00+00:00", "Duration | 65.0 s",
-                         "MacBook Pro Microphone", "OwO Speak version | 2.0.0", "Wispr Flow version | 1.6.1834",
+                         "MacBook Pro Microphone",
+                         "| OwO Speak version | 2.0.0 (abc1234) |\n| OwO Speak commit | abc1234 |\n| Wispr Flow version | 1.6.1834 |",
                          "Host | test-host", "| paste_source | wispr |", "[audio.wav](audio.wav)", "[owo-speak-raw.json](owo-speak-raw.json)",
                          "[wispr-raw.json](wispr-raw.json)", "| hello there world | hello their world |",
                          "hello [-their-] {+there+} world", "33.3%"]:
             self.assertIn(expected, index)
         self.assertNotIn("## Errors", index)
+
+    def test_index_shows_not_captured_when_speak_commit_missing(self):
+        environment = {"mic_device": "MacBook Pro Microphone", "speak_version": "2.0.0",
+                       "wispr_version": "1.6.1834", "host": "test-host"}
+        index = runner.render_index(self.make_run(environment=environment))
+        self.assertIn("| OwO Speak version | 2.0.0 |\n| OwO Speak commit | (not captured) |", index)
 
     def test_local_time_is_shown(self):
         local_start = START.astimezone().strftime("%Y-%m-%d %H:%M:%S")
@@ -790,6 +798,165 @@ class BundleTests(unittest.TestCase):
                 self.assertFalse(json.loads(result.stdout)["active"])
             self.assertEqual(list(entry_point.parent.rglob("__pycache__")), [])
             self.assertEqual(list(home.iterdir()), [], "stop and status with no run must not create files")
+
+    def test_bundle_app_stamps_owo_build_commit_and_honors_env_override(self):
+        repository_root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as directory:
+            fake_binary = Path(directory) / "fake-binary"
+            fake_binary.write_text("#!/bin/sh\n")
+            fake_binary.chmod(0o755)
+            out_override = Path(directory) / "override"
+            out_override.mkdir()
+            env_override = {**os.environ, "OWO_BUILD_COMMIT": "deadbee"}
+            result = subprocess.run(
+                ["bash", str(repository_root / "scripts" / "bundle-app.sh"), "--no-sign", str(fake_binary),
+                 str(fake_binary), str(out_override)],
+                capture_output=True, text=True, env=env_override,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(out_override / "OwO Speak.app" / "Contents" / "Info.plist", "rb") as plist_file:
+                plist = plistlib.load(plist_file)
+            self.assertEqual(plist.get("OwoBuildCommit"), "deadbee")
+            self.assertEqual(plist.get("CFBundleShortVersionString"), "2.0.0")
+            self.assertEqual(plist.get("CFBundleVersion"), "2.0.0")
+
+            out_git = Path(directory) / "git-default"
+            out_git.mkdir()
+            env_git = {key: value for key, value in os.environ.items() if key != "OWO_BUILD_COMMIT"}
+            result = subprocess.run(
+                ["bash", str(repository_root / "scripts" / "bundle-app.sh"), "--no-sign", "--version", "2.1.0",
+                 str(fake_binary), str(fake_binary), str(out_git)],
+                capture_output=True, text=True, env=env_git,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(out_git / "OwO Speak.app" / "Contents" / "Info.plist", "rb") as plist_file:
+                git_plist = plistlib.load(plist_file)
+            expected_sha = subprocess.run(
+                ["git", "-C", str(repository_root), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            dirty = bool(subprocess.run(
+                ["git", "-C", str(repository_root), "status", "--porcelain"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip())
+            expected_commit = f"{expected_sha}-dirty" if dirty else expected_sha
+            self.assertEqual(git_plist.get("OwoBuildCommit"), expected_commit)
+            self.assertEqual(git_plist.get("CFBundleShortVersionString"), "2.1.0")
+            self.assertEqual(git_plist.get("CFBundleVersion"), "2.1.0")
+
+    def test_build_release_app_stamps_owo_build_commit_before_lint_and_codesign(self):
+        repository_root = Path(__file__).resolve().parents[2]
+        release_script = (repository_root / "scripts" / "build-release-app.sh").read_text()
+        self.assertIn("OWO_BUILD_COMMIT", release_script)
+        self.assertIn("rev-parse --short HEAD", release_script)
+        self.assertIn("status --porcelain", release_script)
+        stamp_index = release_script.find('plutil -replace OwoBuildCommit -string "$BUILD_COMMIT" "$DEST_APP/Contents/Info.plist"')
+        lint_index = release_script.find('plutil -lint "$DEST_APP/Contents/Info.plist"')
+        sign_index = release_script.find('codesign "${APP_ARGS[@]}"')
+        self.assertNotEqual(stamp_index, -1, "build-release-app.sh must stamp OwoBuildCommit into Info.plist")
+        self.assertLess(stamp_index, lint_index, "OwoBuildCommit must be stamped before plutil -lint")
+        self.assertLess(stamp_index, sign_index, "OwoBuildCommit must be stamped before codesign")
+        resolve_index = release_script.find('BUILD_COMMIT="$(resolve_build_commit)"')
+        mkdir_index = release_script.find('mkdir -p "$OUT_DIR"')
+        self.assertNotEqual(resolve_index, -1)
+        self.assertLess(resolve_index, mkdir_index, "resolve_build_commit must run before creating OUT_DIR")
+
+
+class SpeakCommitMetadataTests(unittest.TestCase):
+    def write_app_plist(self, app_path, entries):
+        contents = app_path / "Contents"
+        contents.mkdir(parents=True, exist_ok=True)
+        with open(contents / "Info.plist", "wb") as plist_file:
+            plistlib.dump(entries, plist_file)
+
+    def test_format_speak_version_appends_commit_when_known_and_not_parenthesized(self):
+        self.assertEqual(runner.format_speak_version("2.0.0", "73de7eb"), "2.0.0 (73de7eb)")
+        self.assertEqual(runner.format_speak_version("2.0.0", "73de7eb-dirty"), "2.0.0 (73de7eb-dirty)")
+        self.assertEqual(runner.format_speak_version("2.0.0", "unknown"), "2.0.0")
+        self.assertEqual(runner.format_speak_version("2.0.0", ""), "2.0.0")
+        self.assertEqual(runner.format_speak_version("2.0.0", None), "2.0.0")
+        self.assertEqual(runner.format_speak_version("2.0.0 (73de7eb)", "73de7eb"), "2.0.0 (73de7eb)")
+        self.assertEqual(
+            runner.format_speak_version("unknown ([Errno 2] No such file)", "73de7eb"),
+            "unknown ([Errno 2] No such file)",
+        )
+
+    def test_bundle_commit_reads_info_plist_and_handles_missing_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stamped = Path(directory) / "Stamped.app"
+            self.write_app_plist(stamped, {"CFBundleShortVersionString": "2.0.0", "OwoBuildCommit": "73de7eb-dirty"})
+            self.assertEqual(runner.bundle_commit(stamped), "73de7eb-dirty")
+
+            unstamped = Path(directory) / "Unstamped.app"
+            self.write_app_plist(unstamped, {"CFBundleShortVersionString": "2.0.0"})
+            self.assertEqual(runner.bundle_commit(unstamped), "unknown")
+
+            explicit_unknown = Path(directory) / "Unknown.app"
+            self.write_app_plist(explicit_unknown, {"CFBundleShortVersionString": "2.0.0", "OwoBuildCommit": "unknown"})
+            self.assertEqual(
+                runner.bundle_commit(explicit_unknown, fallback_dir=Path(__file__).resolve().parent),
+                "unknown",
+            )
+
+            malformed = Path(directory) / "Malformed.app"
+            (malformed / "Contents").mkdir(parents=True)
+            (malformed / "Contents" / "Info.plist").write_text("<plist><dict><key>unclosed")
+            self.assertEqual(runner.bundle_commit(malformed), "unknown")
+            self.assertTrue(runner.bundle_version(malformed).startswith("unknown ("))
+
+            non_dict = Path(directory) / "NonDict.app"
+            (non_dict / "Contents").mkdir(parents=True)
+            with open(non_dict / "Contents" / "Info.plist", "wb") as plist_file:
+                plistlib.dump(["not", "a", "dict"], plist_file)
+            self.assertEqual(runner.bundle_commit(non_dict), "unknown")
+            self.assertEqual(runner.bundle_version(non_dict), "unknown")
+
+    def test_bundle_commit_falls_back_to_git_checkout_when_bundle_missing_else_unknown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing_app = Path(directory) / "Missing.app"
+            expected_sha = subprocess.run(
+                ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(
+                runner.bundle_commit(missing_app, fallback_dir=Path(__file__).resolve().parent),
+                expected_sha,
+            )
+            self.assertEqual(runner.bundle_commit(missing_app, fallback_dir=Path(directory)), "unknown")
+
+    def test_describe_environment_reads_stamped_bundle_and_keeps_unstamped_bundle_unknown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            wispr_app = Path(directory) / "Wispr Flow.app"
+            self.write_app_plist(wispr_app, {"CFBundleShortVersionString": "1.6.1869"})
+
+            stamped = Path(directory) / "Stamped.app"
+            self.write_app_plist(stamped, {"CFBundleShortVersionString": "2.0.0", "OwoBuildCommit": "73de7eb"})
+            with unittest.mock.patch.object(runner, "SPEAK_APP_PATHS", (stamped,)), \
+                    unittest.mock.patch.object(runner, "WISPR_APP_PATH", wispr_app), \
+                    unittest.mock.patch.object(runner, "default_input_device", return_value="Test Mic"):
+                environment = runner.LiveServices().describe_environment()
+            self.assertEqual(environment["speak_version"], "2.0.0 (73de7eb)")
+            self.assertEqual(environment["speak_commit"], "73de7eb")
+
+            unstamped = Path(directory) / "Unstamped.app"
+            self.write_app_plist(unstamped, {"CFBundleShortVersionString": "2.0.0"})
+            with unittest.mock.patch.object(runner, "SPEAK_APP_PATHS", (unstamped,)), \
+                    unittest.mock.patch.object(runner, "WISPR_APP_PATH", wispr_app), \
+                    unittest.mock.patch.object(runner, "default_input_device", return_value="Test Mic"):
+                environment = runner.LiveServices().describe_environment()
+            self.assertEqual(environment["speak_version"], "2.0.0")
+            self.assertEqual(environment["speak_commit"], "unknown")
+
+            missing = Path(directory) / "Missing.app"
+            expected_sha = subprocess.run(
+                ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            with unittest.mock.patch.object(runner, "SPEAK_APP_PATHS", (missing,)), \
+                    unittest.mock.patch.object(runner, "WISPR_APP_PATH", wispr_app), \
+                    unittest.mock.patch.object(runner, "default_input_device", return_value="Test Mic"):
+                environment = runner.LiveServices().describe_environment()
+            self.assertEqual(environment["speak_commit"], expected_sha)
 
 
 if __name__ == "__main__":
