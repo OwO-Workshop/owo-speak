@@ -1535,6 +1535,19 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
         case timedOutEmpty(TimeInterval)
     }
 
+    /// Builds an on-device dictation recognition request seeded with glossary hints.
+    public static func makeRecognitionRequest(
+        contextualStrings: [String] = SpeakGlossary.loadContextualStrings()
+    ) -> SFSpeechAudioBufferRecognitionRequest {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        request.taskHint = .dictation
+        request.contextualStrings = contextualStrings
+        return request
+    }
+
     private func recognizeChunk(
         chunk: [Float],
         sampleRateHz: Int,
@@ -1545,10 +1558,7 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
         resolvedLocaleID: String,
         units: String
     ) throws -> ChunkRecognitionOutcome {
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.requiresOnDeviceRecognition = true
-        request.shouldReportPartialResults = true
-        request.addsPunctuation = true
+        let request = Self.makeRecognitionRequest()
 
         let sem = DispatchSemaphore(value: 0)
         let stateBox = AppleRecognitionStateBox()
