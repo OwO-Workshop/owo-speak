@@ -142,6 +142,24 @@ build_unified_dr() {
   printf '=designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = "%s" and ((certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]) or (certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.2]))' "$bundle_id" "$team"
 }
 
+resolve_build_commit() {
+  local override sha
+  override="$(printf '%s' "${OWO_BUILD_COMMIT:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  if [ -n "$override" ]; then
+    printf '%s\n' "$override"
+    return 0
+  fi
+  sha="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+  if [ -z "$sha" ]; then
+    printf '%s\n' "unknown"
+    return 0
+  fi
+  if [ -n "$(git -C "$ROOT_DIR" status --porcelain 2>/dev/null || true)" ]; then
+    sha="${sha}-dirty"
+  fi
+  printf '%s\n' "$sha"
+}
+
 # Populates SIGN_ARGS with the exact codesign argument vector used by both --print-signing-plan and live signing.
 build_signing_args() {
   local identity="$1"
@@ -236,6 +254,10 @@ if [ -n "$BUNDLE_VERSION" ]; then
   plutil -replace CFBundleVersion -string "$BUNDLE_VERSION" "$XPC_BUNDLE_DIR/Contents/Info.plist"
   chmod 0644 "$BUNDLE_DIR/Contents/Info.plist" "$XPC_BUNDLE_DIR/Contents/Info.plist"
 fi
+
+BUILD_COMMIT="$(resolve_build_commit)"
+plutil -replace OwoBuildCommit -string "$BUILD_COMMIT" "$BUNDLE_DIR/Contents/Info.plist"
+chmod 0644 "$BUNDLE_DIR/Contents/Info.plist"
 
 [ -s "$BUNDLE_DIR/Contents/Resources/AppIcon.icns" ] || { echo "ERROR: missing AppIcon.icns in $BUNDLE_DIR/Contents/Resources" >&2; exit 1; }
 plutil -lint "$BUNDLE_DIR/Contents/Info.plist"

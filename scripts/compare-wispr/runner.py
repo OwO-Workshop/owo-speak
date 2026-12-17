@@ -147,6 +147,7 @@ def render_index(run):
         f"| Duration | {duration} |",
         f"| Mic device | {table_cell(environment.get('mic_device'))} |",
         f"| OwO Speak version | {table_cell(environment.get('speak_version'))} |",
+        f"| OwO Speak commit | {table_cell(environment.get('speak_commit'))} |",
         f"| Wispr Flow version | {table_cell(environment.get('wispr_version'))} |",
         f"| Host | {table_cell(environment.get('host'))} |",
         f"| paste_source | {PASTE_SOURCE} |",
@@ -388,6 +389,39 @@ def bundle_version(app_path):
         return f"unknown ({error})"
 
 
+def git_short_commit(directory):
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(directory), "rev-parse", "--short", "HEAD"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    commit = result.stdout.strip()
+    return commit if result.returncode == 0 and commit else None
+
+
+def bundle_commit(app_path, fallback_dir=None):
+    try:
+        with open(app_path / "Contents" / "Info.plist", "rb") as plist_file:
+            raw = plistlib.load(plist_file).get("OwoBuildCommit")
+    except (OSError, plistlib.InvalidFileException):
+        raw = None
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if fallback_dir is not None:
+        return git_short_commit(fallback_dir) or "unknown"
+    return "unknown"
+
+
+def format_speak_version(short_version, commit):
+    if not commit or commit == "unknown":
+        return short_version
+    if "(" in short_version and ")" in short_version:
+        return short_version
+    return f"{short_version} ({commit})"
+
+
 class LiveServices:
     """The real owod, ffmpeg and Wispr behind the calls the runner makes."""
 
@@ -506,8 +540,16 @@ class LiveServices:
     def describe_environment(self):
         bundle = next((path for path in Path(__file__).resolve().parents if path.suffix == ".app"), None)
         speak_app = bundle or next((path for path in SPEAK_APP_PATHS if path.is_dir()), SPEAK_APP_PATHS[0])
-        return {"mic_device": default_input_device(), "speak_version": bundle_version(speak_app),
-                "wispr_version": bundle_version(WISPR_APP_PATH), "host": socket.gethostname()}
+        short_version = bundle_version(speak_app)
+        fallback_dir = None if (bundle is not None or speak_app.is_dir()) else Path(__file__).resolve().parent
+        speak_commit = bundle_commit(speak_app, fallback_dir=fallback_dir)
+        return {
+            "mic_device": default_input_device(),
+            "speak_version": format_speak_version(short_version, speak_commit),
+            "speak_commit": speak_commit,
+            "wispr_version": bundle_version(WISPR_APP_PATH),
+            "host": socket.gethostname(),
+        }
 
 
 def is_running(process_id):
