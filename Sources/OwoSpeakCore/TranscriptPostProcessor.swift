@@ -515,7 +515,7 @@ public enum TranscriptPostProcessor {
                 let kind: ChordKeyKind = (upper == "A" || upper == "I") ? .ambiguousLetter : .singleLetter
                 return (upper, kind, index)
             }
-            if ch.isNumber {
+            if ch.isNumber, !isFollowedByDecimalFraction(segments, after: index) {
                 return (first, .digit, index)
             }
         }
@@ -546,12 +546,15 @@ public enum TranscriptPostProcessor {
         prevWord: String?,
         nextWord: String?
     ) -> Bool {
+        let hasDeterminer = prevWord.map { determinerWords.contains($0) } ?? false
         if mods.count >= 2 {
+            if keyKind == .ambiguousLetter, hasDeterminer, let nextWord, !clauseContinuations.contains(nextWord) {
+                return false
+            }
             return true
         }
         guard let mod = mods.first else { return false }
         let hasCue = prevWord.map { shortcutCueWords.contains($0) } ?? false
-        let hasDeterminer = prevWord.map { determinerWords.contains($0) } ?? false
 
         switch keyKind {
         case .namedKey:

@@ -122,6 +122,8 @@ final class TranscriptPostProcessorTests: XCTestCase {
             "took control 5 minutes ago",
             "we need more space for the command",
             "command command a",
+            "the control option a user chose",
+            "command 1.5 seconds ago",
             "the control panel is open",
             "a shift in focus",
         ]
