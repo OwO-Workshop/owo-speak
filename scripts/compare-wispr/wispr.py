@@ -96,7 +96,7 @@ def parse_key_codes(shortcut_text):
 
 
 def load_hands_free_shortcut(adapter_config_path=ADAPTER_CONFIG_PATH, wispr_config_path=WISPR_CONFIG_PATH):
-    """Return (key_code, [modifier key codes]) for Wispr's hands-free toggle, or raise ShortcutError saying how to fix it."""
+    """Return ([non-modifier key codes], [modifier key codes]) for Wispr's hands-free toggle, or raise ShortcutError saying how to fix it."""
     how_to = HOW_TO_SET_SHORTCUT.format(path=adapter_config_path, wispr_config=wispr_config_path)
     try:
         adapter_shortcut = json.loads(Path(adapter_config_path).read_text()).get("hands_free_shortcut")
@@ -132,20 +132,25 @@ def load_hands_free_shortcut(adapter_config_path=ADAPTER_CONFIG_PATH, wispr_conf
 
     modifiers = [code for code in key_codes if code in EVENT_FLAG_BY_MODIFIER_KEY_CODE]
     other_keys = [code for code in key_codes if code not in EVENT_FLAG_BY_MODIFIER_KEY_CODE]
-    if len(other_keys) != 1:
-        raise ShortcutError(f"shortcut {adapter_shortcut} must have exactly one non-modifier key. {how_to}")
-    return other_keys[0], modifiers
+    if not other_keys:
+        raise ShortcutError(f"shortcut {adapter_shortcut} must have at least one non-modifier key. {how_to}")
+    return other_keys, modifiers
 
 
-def key_events_for_shortcut(key_code, modifier_key_codes):
-    """(key code, is key down, flags) for a real-looking chord: modifiers down, key down/up, modifiers up in reverse."""
+def key_events_for_shortcut(key_codes, modifier_key_codes):
+    """(key code, is key down, flags) for a real-looking chord: modifiers down, keys down, keys up in reverse, modifiers up in reverse."""
+    keys = [key_codes] if isinstance(key_codes, int) and not isinstance(key_codes, bool) else list(key_codes)
+    if not keys:
+        raise ShortcutError("shortcut must have at least one non-modifier key")
     held_flags = [0]
     for code in modifier_key_codes:
         held_flags.append(held_flags[-1] | EVENT_FLAG_BY_MODIFIER_KEY_CODE[code])
     all_flags = held_flags[-1]
-    presses = [(code, True, flags) for code, flags in zip(modifier_key_codes, held_flags[1:])]
-    releases = [(code, False, flags) for code, flags in reversed(list(zip(modifier_key_codes, held_flags[:-1])))]
-    return presses + [(key_code, True, all_flags), (key_code, False, all_flags)] + releases
+    modifier_presses = [(code, True, flags) for code, flags in zip(modifier_key_codes, held_flags[1:])]
+    key_presses = [(code, True, all_flags) for code in keys]
+    key_releases = [(code, False, all_flags) for code in reversed(keys)]
+    modifier_releases = [(code, False, flags) for code, flags in reversed(list(zip(modifier_key_codes, held_flags[:-1])))]
+    return modifier_presses + key_presses + key_releases + modifier_releases
 
 
 def post_key_events(key_events):
@@ -195,9 +200,9 @@ def ensure_wispr_running():
 
 def toggle_hands_free(action):
     """Post Wispr's hands-free shortcut once. start and stop are the same keypress; the name is for the log."""
-    key_code, modifiers = load_hands_free_shortcut()
+    key_codes, modifiers = load_hands_free_shortcut()
     ensure_wispr_running()
-    post_key_events(key_events_for_shortcut(key_code, modifiers))
+    post_key_events(key_events_for_shortcut(key_codes, modifiers))
     return {"action": action, "at": datetime.now(timezone.utc).isoformat()}
 
 

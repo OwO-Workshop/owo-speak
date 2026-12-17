@@ -188,11 +188,19 @@ class ShortcutTests(unittest.TestCase):
 
     def test_matching_shortcut_loads(self):
         self.write_configs("59+55+2", {"58+55+59+2": "dismiss", "2+55+59": "popo"})
-        self.assertEqual(self.load(), (2, [55, 59]))
+        self.assertEqual(self.load(), ([2], [55, 59]))
 
     def test_unset_adapter_shortcut_uses_wispr_hands_free_binding_without_fn(self):
         self.write_configs(None, {"49+63": "popo", "47+55": "ptt", "49+55+58+59": "popo"})
-        self.assertEqual(self.load(), (49, [55, 58, 59]))
+        self.assertEqual(self.load(), ([49], [55, 58, 59]))
+
+    def test_multi_key_shortcut_loads(self):
+        self.write_configs("55+49+47", {"49+63": "popo", "47+49+55": "popo"})
+        self.assertEqual(self.load(), ([47, 49], [55]))
+
+    def test_unset_adapter_shortcut_uses_multi_key_hands_free_binding(self):
+        self.write_configs(None, {"49+63": "popo", "47+49+55": "popo"})
+        self.assertEqual(self.load(), ([47, 49], [55]))
 
     def test_unset_adapter_shortcut_with_only_fn_binding_refuses_and_says_how(self):
         self.write_configs(None, {"49+63": "popo", "47+55": "ptt"})
@@ -224,24 +232,52 @@ class ShortcutTests(unittest.TestCase):
         with self.assertRaises(wispr.FormatError):
             self.load()
 
-    def test_shortcut_needs_exactly_one_non_modifier_key(self):
+    def test_shortcut_needs_at_least_one_non_modifier_key(self):
         self.write_configs("55+59", {"55+59": "popo"})
-        with self.assertRaisesRegex(wispr.ShortcutError, "one non-modifier key"):
+        with self.assertRaisesRegex(wispr.ShortcutError, "at least one non-modifier key"):
             self.load()
 
     def test_key_events_press_modifiers_then_key_then_release_in_reverse(self):
         command, control = 0x100000, 0x40000
+        expected = [
+            (55, True, command),
+            (59, True, command | control),
+            (2, True, command | control),
+            (2, False, command | control),
+            (59, False, command),
+            (55, False, 0),
+        ]
+        self.assertEqual(wispr.key_events_for_shortcut(2, [55, 59]), expected)
+        self.assertEqual(wispr.key_events_for_shortcut([2], [55, 59]), expected)
+
+    def test_key_events_for_multi_key_chord(self):
+        command = 0x100000
         self.assertEqual(
-            wispr.key_events_for_shortcut(2, [55, 59]),
+            wispr.key_events_for_shortcut([47, 49], [55]),
             [
                 (55, True, command),
-                (59, True, command | control),
-                (2, True, command | control),
-                (2, False, command | control),
-                (59, False, command),
+                (47, True, command),
+                (49, True, command),
+                (49, False, command),
+                (47, False, command),
                 (55, False, 0),
             ],
         )
+
+    def test_key_events_for_multi_key_chord_without_modifiers(self):
+        self.assertEqual(
+            wispr.key_events_for_shortcut((47, 49), []),
+            [
+                (47, True, 0),
+                (49, True, 0),
+                (49, False, 0),
+                (47, False, 0),
+            ],
+        )
+
+    def test_key_events_rejects_empty_non_modifier_keys(self):
+        with self.assertRaisesRegex(wispr.ShortcutError, "at least one non-modifier key"):
+            wispr.key_events_for_shortcut([], [55])
 
 
 if __name__ == "__main__":
