@@ -416,6 +416,195 @@ final class LongDictationAndRecoveryTests: XCTestCase {
         XCTAssertEqual(acc3.combinedTranscript(), "Check the logs. Now verify tests.")
     }
 
+    func testAppleTranscriptAccumulatorSlidingWindowOverlapTrimming() {
+        // Sliding-window compaction (A+B -> B+C) at the exact 3-word overlap threshold emits A B C instead of A B B C.
+        var acc1 = AppleTranscriptAccumulator()
+        acc1.observe(
+            text: "First we opened the repository and checked the audio pipeline",
+            firstSegmentTimestamp: 0.1,
+            maxSegmentEndTime: 3.0,
+            hasMetadata: false
+        )
+        acc1.observe(
+            text: "the audio pipeline and verified zero duplication",
+            firstSegmentTimestamp: nil,
+            maxSegmentEndTime: nil,
+            hasMetadata: false
+        )
+        XCTAssertEqual(
+            acc1.combinedTranscript(),
+            "First we opened the repository and checked the audio pipeline and verified zero duplication"
+        )
+
+        // Repeated 10-word clause across a lostLeadingPrefix sliding-window pause trims cleanly.
+        var acc2 = AppleTranscriptAccumulator()
+        acc2.observe(
+            text: "Earlier today we audited the local speech pipeline on Apple Silicon and noticed that long pauses caused repeated clauses around reset boundaries",
+            firstSegmentTimestamp: 0.2,
+            maxSegmentEndTime: 6.4,
+            hasMetadata: false
+        )
+        acc2.observe(
+            text: "noticed that long pauses caused repeated clauses around reset boundaries when the live buffer compacted earlier speech",
+            firstSegmentTimestamp: nil,
+            maxSegmentEndTime: nil,
+            hasMetadata: false
+        )
+        XCTAssertEqual(
+            acc2.combinedTranscript(),
+            "Earlier today we audited the local speech pipeline on Apple Silicon and noticed that long pauses caused repeated clauses around reset boundaries when the live buffer compacted earlier speech"
+        )
+
+        // Multi-pause chained compaction (A+B -> B+C -> B2+C+D) trims even when C alone is shorter than 3 words.
+        var acc3 = AppleTranscriptAccumulator()
+        acc3.observe(
+            text: "First we prepare the input audio stream and check the capture buffer",
+            firstSegmentTimestamp: 0.1,
+            maxSegmentEndTime: 3.0,
+            hasMetadata: false
+        )
+        acc3.observe(
+            text: "check the capture buffer then split",
+            firstSegmentTimestamp: 2.0,
+            maxSegmentEndTime: 4.0,
+            hasMetadata: false
+        )
+        acc3.observe(
+            text: "the capture buffer then split into clean silence valleys",
+            firstSegmentTimestamp: 4.5,
+            maxSegmentEndTime: 7.0,
+            hasMetadata: true
+        )
+        XCTAssertEqual(
+            acc3.combinedTranscript(),
+            "First we prepare the input audio stream and check the capture buffer then split into clean silence valleys"
+        )
+
+        // Casing and punctuation differences across the overlap seam trim cleanly while preserving retained token formatting.
+        var acc4 = AppleTranscriptAccumulator()
+        acc4.observe(
+            text: "First, we opened the repo and checked the Audio Pipeline.",
+            firstSegmentTimestamp: 0.1,
+            maxSegmentEndTime: 2.8,
+            hasMetadata: true
+        )
+        acc4.observe(
+            text: "the audio pipeline, — and then we ran \"Swift\" tests!",
+            firstSegmentTimestamp: 3.4,
+            maxSegmentEndTime: 5.5,
+            hasMetadata: true
+        )
+        XCTAssertEqual(
+            acc4.combinedTranscript(),
+            "First, we opened the repo and checked the Audio Pipeline. and then we ran \"Swift\" tests!"
+        )
+
+        // Live extension of a post-reset partial that initially overlapped the prior suffix still refines cleanly.
+        var acc5 = AppleTranscriptAccumulator()
+        acc5.observe(
+            text: "First we opened the repository and checked the audio pipeline",
+            firstSegmentTimestamp: 0.1,
+            maxSegmentEndTime: 2.8,
+            hasMetadata: false
+        )
+        acc5.observe(
+            text: "the audio pipeline",
+            firstSegmentTimestamp: nil,
+            maxSegmentEndTime: nil,
+            hasMetadata: false
+        )
+        acc5.observe(
+            text: "the audio pipeline and shipped the fix.",
+            firstSegmentTimestamp: nil,
+            maxSegmentEndTime: nil,
+            hasMetadata: true
+        )
+        XCTAssertEqual(
+            acc5.combinedTranscript(),
+            "First we opened the repository and checked the audio pipeline and shipped the fix."
+        )
+    }
+
+    func testAppleTranscriptAccumulatorAdjacentClauseDedupeAndPreservesLegitimateRepeats() {
+        // Full suffix subsumption (A+B -> B with >= 3 normalized words) drops the redundant suffix clause.
+        var acc1 = AppleTranscriptAccumulator()
+        acc1.observe(
+            text: "First we opened the repo and checked the audio pipeline.",
+            firstSegmentTimestamp: 0.1,
+            maxSegmentEndTime: 2.5,
+            hasMetadata: true
+        )
+        acc1.observe(
+            text: "Checked the audio pipeline.",
+            firstSegmentTimestamp: 3.5,
+            maxSegmentEndTime: 4.5,
+            hasMetadata: true
+        )
+        XCTAssertEqual(
+            acc1.combinedTranscript(),
+            "First we opened the repo and checked the audio pipeline."
+        )
+
+        // Interior subsumed clause from the immediately preceding committed utterance is deduplicated.
+        var acc2 = AppleTranscriptAccumulator()
+        acc2.observe(
+            text: "First we opened the repo and checked the audio pipeline before running the release suite.",
+            firstSegmentTimestamp: 0.1,
+            maxSegmentEndTime: 4.0,
+            hasMetadata: true
+        )
+        acc2.observe(
+            text: "and checked the audio pipeline.",
+            firstSegmentTimestamp: 5.2,
+            maxSegmentEndTime: 6.5,
+            hasMetadata: true
+        )
+        XCTAssertEqual(
+            acc2.combinedTranscript(),
+            "First we opened the repo and checked the audio pipeline before running the release suite."
+        )
+
+        // Identical multi-word adjacent clause (>= 3 words, >= 2 distinct words) deduplicates cleanly.
+        var acc3 = AppleTranscriptAccumulator()
+        acc3.observe(
+            text: "We should check the audio pipeline before merging.",
+            firstSegmentTimestamp: 0.1,
+            maxSegmentEndTime: 2.4,
+            hasMetadata: true
+        )
+        acc3.observe(
+            text: "We should check the audio pipeline before merging.",
+            firstSegmentTimestamp: 3.5,
+            maxSegmentEndTime: 5.8,
+            hasMetadata: true
+        )
+        XCTAssertEqual(
+            acc3.combinedTranscript(),
+            "We should check the audio pipeline before merging."
+        )
+
+        // Short legitimate repetitions (<= 2 words) are never trimmed or swallowed.
+        var acc4 = AppleTranscriptAccumulator()
+        acc4.observe(text: "Hello there.", firstSegmentTimestamp: 0.1, maxSegmentEndTime: 1.0, hasMetadata: true)
+        acc4.observe(text: "Hello there.", firstSegmentTimestamp: 3.0, maxSegmentEndTime: 4.0, hasMetadata: true)
+        XCTAssertEqual(acc4.combinedTranscript(), "Hello there. Hello there.")
+
+        var acc5 = AppleTranscriptAccumulator()
+        acc5.observe(text: "First clause yes indeed.", firstSegmentTimestamp: 0.1, maxSegmentEndTime: 1.5, hasMetadata: true)
+        acc5.observe(text: "Yes indeed we should ship.", firstSegmentTimestamp: 2.5, maxSegmentEndTime: 4.0, hasMetadata: true)
+        XCTAssertEqual(acc5.combinedTranscript(), "First clause yes indeed. Yes indeed we should ship.")
+
+        // Non-adjacent legitimate clause repetitions (X -> Y -> X) remain intact.
+        var acc6 = AppleTranscriptAccumulator()
+        acc6.observe(text: "We need to check the logs.", firstSegmentTimestamp: 0.1, maxSegmentEndTime: 1.5, hasMetadata: true)
+        acc6.observe(text: "Then restart the local daemon.", firstSegmentTimestamp: 2.5, maxSegmentEndTime: 4.0, hasMetadata: true)
+        acc6.observe(text: "We need to check the logs.", firstSegmentTimestamp: 5.0, maxSegmentEndTime: 6.4, hasMetadata: true)
+        XCTAssertEqual(
+            acc6.combinedTranscript(),
+            "We need to check the logs. Then restart the local daemon. We need to check the logs."
+        )
+    }
+
     func testAppleOnDeviceASREngineExtractSegmentTimingsNormalizesZeroPlaceholders() {
         // Empty segments yield nil timings.
         let empty = AppleOnDeviceASREngine.extractSegmentTimings([])
