@@ -601,6 +601,11 @@ private func makeDictationDeliveryHandler(
     }
 }
 
+@MainActor
+private final class StudioControllerSlot {
+    weak var controller: SpeakStudioWindowController?
+}
+
 private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     let instanceLock: SpeakInstanceLock
     do {
@@ -656,11 +661,11 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         }
         pushCameraOverlayState()
 
-        weak var studioControllerRef: SpeakStudioWindowController?
+        let studioControllerSlot = StudioControllerSlot()
         let openSettingsTab: @Sendable () -> Void = {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    studioControllerRef?.open(tab: .settings, activateApp: true)
+                    studioControllerSlot.controller?.open(tab: .settings, activateApp: true)
                 }
             }
         }
@@ -797,7 +802,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             }
         )
         let studioController = SpeakStudioWindowController(viewModel: studioViewModel)
-        studioControllerRef = studioController
+        studioControllerSlot.controller = studioController
 
         dispatcher.setup?.onStatusChanged = publishPermissions
         cameraBridge.onStatusChanged = { [weak studioController] in
