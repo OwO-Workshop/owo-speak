@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Darwin
 import Foundation
@@ -1204,10 +1205,26 @@ public final class LiveHotkeyMonitor {
 
     private var globalMonitor: Any?
     private var localMonitor: Any?
+    private var hasFallbackInstalled = false
+    private let trustChecker: @MainActor () -> Bool
+    private let customTapInstaller: (@MainActor () -> Bool)?
+    private let customFallbackInstaller: (@MainActor () -> Void)?
+    private let customFallbackTeardown: (@MainActor () -> Void)?
 
     public private(set) var isUsingEventTap = false
+    public private(set) var isStarted = false
 
-    public init() {}
+    public init(
+        trustChecker: @escaping @MainActor () -> Bool = { AXIsProcessTrusted() },
+        eventTapInstaller: (@MainActor () -> Bool)? = nil,
+        fallbackInstaller: (@MainActor () -> Void)? = nil,
+        fallbackTeardown: (@MainActor () -> Void)? = nil
+    ) {
+        self.trustChecker = trustChecker
+        self.customTapInstaller = eventTapInstaller
+        self.customFallbackInstaller = fallbackInstaller
+        self.customFallbackTeardown = fallbackTeardown
+    }
 
     public func syncState(_ state: SpeakState) {
         switch state {
@@ -1240,8 +1257,10 @@ public final class LiveHotkeyMonitor {
         stop()
         self.clock = clock
         self.onAction = onAction
+        self.isStarted = true
 
-        if installCGEventTap() {
+        let installed = customTapInstaller?() ?? installCGEventTap()
+        if installed {
             isUsingEventTap = true
             return true
         }
@@ -1250,8 +1269,44 @@ public final class LiveHotkeyMonitor {
         onFallbackWarning?(
             "Warning: CGEventTap unavailable (grant Accessibility permission to swallow ⌘⇧D); falling back to NSEvent monitor."
         )
-        installNSEventFallbackMonitors()
+        if let customFallbackInstaller {
+            customFallbackInstaller()
+        } else {
+            installNSEventFallbackMonitors()
+        }
+        hasFallbackInstalled = true
         return false
+    }
+
+    /// Live-upgrades an active `NSEvent` fallback monitor to `CGEventTap` once Accessibility trust is granted,
+    /// without dropping `clock`, `onAction`, or `LiveHotkeyStateMachine` state.
+    @discardableResult
+    public func upgradeToEventTapIfTrusted() -> Bool {
+        guard isStarted, !isUsingEventTap, trustChecker() else {
+            return false
+        }
+        let installed = customTapInstaller?() ?? installCGEventTap()
+        guard installed else {
+            return false
+        }
+        teardownNSEventFallbackMonitors()
+        isUsingEventTap = true
+        return true
+    }
+
+    private func teardownNSEventFallbackMonitors() {
+        if hasFallbackInstalled {
+            hasFallbackInstalled = false
+            customFallbackTeardown?()
+        }
+        if let token = globalMonitor {
+            NSEvent.removeMonitor(token)
+            globalMonitor = nil
+        }
+        if let token = localMonitor {
+            NSEvent.removeMonitor(token)
+            localMonitor = nil
+        }
     }
 
     public func stop() {
@@ -1268,15 +1323,9 @@ public final class LiveHotkeyMonitor {
             retainedBox = nil
             boxRef.release()
         }
-        if let token = globalMonitor {
-            NSEvent.removeMonitor(token)
-            globalMonitor = nil
-        }
-        if let token = localMonitor {
-            NSEvent.removeMonitor(token)
-            localMonitor = nil
-        }
+        teardownNSEventFallbackMonitors()
         isUsingEventTap = false
+        isStarted = false
         onAction = nil
         clock = nil
     }
@@ -1421,22 +1470,25 @@ public final class LiveHotkeyMonitor {
     }
 }
 
-/// Schedules an automatic `.done` -> `.idle` pill reset after `delaySeconds` (~1.8s),
+/// Schedules an automatic `.done` -> `.idle` (~1.8s) or `.error` -> `.idle` (~5.0s) pill reset,
 /// cancelling any pending timer whenever a newer state arrives.
 @MainActor
 public final class DoneAutoResetScheduler {
     public typealias TimerFactory = @MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor () -> Void) -> @MainActor () -> Void
 
     private let delaySeconds: TimeInterval
+    private let errorDelaySeconds: TimeInterval
     private let scheduleTimer: TimerFactory
     private var generation: UInt64 = 0
     private var cancelPending: (@MainActor () -> Void)?
 
     public init(
         delaySeconds: TimeInterval = 1.8,
+        errorDelaySeconds: TimeInterval = 5.0,
         scheduleTimer: @escaping TimerFactory = DoneAutoResetScheduler.defaultTimerFactory
     ) {
         self.delaySeconds = delaySeconds
+        self.errorDelaySeconds = errorDelaySeconds
         self.scheduleTimer = scheduleTimer
     }
 
@@ -1446,10 +1498,18 @@ public final class DoneAutoResetScheduler {
 
     public func handleStateChange(_ state: SpeakState, onReset: @escaping @MainActor () -> Void) {
         cancel()
-        guard case .done = state else { return }
+        let resetDelay: TimeInterval
+        switch state {
+        case .done:
+            resetDelay = delaySeconds
+        case .error:
+            resetDelay = errorDelaySeconds
+        case .idle, .listening, .transcribing:
+            return
+        }
         generation &+= 1
         let expectedGeneration = generation
-        cancelPending = scheduleTimer(delaySeconds) { [weak self] in
+        cancelPending = scheduleTimer(resetDelay) { [weak self] in
             guard let self, self.generation == expectedGeneration else { return }
             self.cancelPending = nil
             onReset()

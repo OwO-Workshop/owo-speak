@@ -2583,36 +2583,36 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 }
                 try Self.writeEnvelope(.resOk(id: id5, result: ["config_rev": .int(3), "ok": .bool(true)]), to: inConn)
 
-                // 6. Accept outbound connection hello
+                // 6. Accept dedicated role=client outbound write socket hello
                 let outConn = try server.acceptVerified(timeoutMs: 5_000)
                 defer { outConn.close() }
-                guard case .req(let oid, "hello", _) = try Self.readEnvelope(from: outConn) else {
-                    throw OwoCtlError.invalidFrame("expected outbound hello")
+                guard case .req(let oid, "hello", let outHelloParams) = try Self.readEnvelope(from: outConn),
+                      outHelloParams["role"]?.stringValue == "client"
+                else {
+                    throw OwoCtlError.invalidFrame("expected role=client outbound hello")
                 }
                 try Self.writeEnvelope(.resOk(id: oid, result: Self.helloResultPayload(sessionId: "ses_0000000000000012")), to: outConn)
 
-                // 7. Handle subsequent state.publish / live connected config.set on inbound session.
+                // 7. Handle live connected config.set on dedicated role=client outbound write socket (never touching inbound).
                 var sawLiveConfigSet = false
-                for _ in 0..<8 {
-                    let nextEnv = try Self.readEnvelope(from: inConn)
+                for _ in 0..<4 {
+                    let nextEnv = try Self.readEnvelope(from: outConn)
                     switch nextEnv {
-                    case .req(let pid, "state.publish", _):
-                        try Self.writeEnvelope(.resOk(id: pid, result: ["ok": .bool(true)]), to: inConn)
                     case .req(let cid, "config.set", let cp):
                         for entry in cp["entries"]?.arrayValue ?? [] {
                             if let key = entry.objectValue?["key"]?.stringValue {
                                 liveSetKeysBox.append(key)
                             }
                         }
-                        try Self.writeEnvelope(.resOk(id: cid, result: ["config_rev": .int(4), "ok": .bool(true)]), to: inConn)
+                        try Self.writeEnvelope(.resOk(id: cid, result: ["config_rev": .int(4), "ok": .bool(true)]), to: outConn)
                         sawLiveConfigSet = true
                     default:
-                        throw OwoCtlError.invalidFrame("unexpected envelope: \(nextEnv)")
+                        throw OwoCtlError.invalidFrame("unexpected outbound envelope: \(nextEnv)")
                     }
                     if sawLiveConfigSet { break }
                 }
                 guard sawLiveConfigSet else {
-                    throw OwoCtlError.invalidFrame("never received live connected config.set")
+                    throw OwoCtlError.invalidFrame("never received live connected config.set on outbound socket")
                 }
             } catch {
                 serverErr.set(String(describing: error))

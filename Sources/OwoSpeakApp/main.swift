@@ -76,6 +76,14 @@ private func runDoctor(fix: Bool) {
         print("Fix: Restart owod or run owo doctor --fix to restore 0700/0600 permissions.")
     }
 
+    let permStatus = SpeakSetupStatus(
+        permissions: SpeakPermissionsSnapshot.current(),
+        extensionStatus: CameraExtensionActivationGuard.evaluateCurrentBundle()
+    )
+    for line in SpeakDoctorReport.formatPermissionLines(status: permStatus) {
+        print(line)
+    }
+
     if !ok {
         exit(1)
     }
@@ -145,34 +153,79 @@ private func runSelfCapture(_ opts: SpeakCLIOptions) throws {
 }
 
 private final class DaemonShutdownGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private let sem = DispatchSemaphore(value: 0)
-    private var stopping = false
-
-    var isStopping: Bool { lock.withLock { stopping } }
-
-    func signalStop() {
-        let shouldSignal: Bool = lock.withLock {
-            guard !stopping else { return false }
-            stopping = true
-            return true
-        }
-        if shouldSignal {
-            sem.signal()
-        }
+    enum WaitResult {
+        case stopped
+        case woken
+        case timedOut
     }
 
-    /// Waits up to `delayMs` ms, returning `true` immediately if shutdown was requested.
+    private let condition = NSCondition()
+    private var stopping = false
+    private var wakePending = false
+
+    var isStopping: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return stopping
+    }
+
+    func signalStop() {
+        condition.lock()
+        let changed = !stopping
+        stopping = true
+        if changed {
+            condition.broadcast()
+        }
+        condition.unlock()
+    }
+
+    /// Wakes an active reconnect backoff sleep (e.g. from `SocketDirectoryWatcher` or macOS sleep-wake)
+    /// without stopping the daemon or cutting short wake jitter.
+    func signalWake() {
+        condition.lock()
+        if !stopping && !wakePending {
+            wakePending = true
+            condition.broadcast()
+        }
+        condition.unlock()
+    }
+
+    /// Waits up to `delayMs` ms, returning `.stopped`, `.woken`, or `.timedOut`.
+    func waitOrWake(delayMs: UInt64) -> WaitResult {
+        let clampedSec = Double(min(delayMs, UInt64(Int.max / 2))) / 1_000.0
+        let deadline = Date(timeIntervalSinceNow: clampedSec)
+        condition.lock()
+        defer { condition.unlock() }
+        while !stopping && !wakePending {
+            if !condition.wait(until: deadline) {
+                break
+            }
+        }
+        if stopping { return .stopped }
+        if wakePending {
+            wakePending = false
+            return .woken
+        }
+        return .timedOut
+    }
+
+    /// Waits up to `delayMs` ms ignoring `signalWake()`, returning `true` immediately if shutdown was requested.
     func waitOrStopped(delayMs: UInt64) -> Bool {
-        if isStopping { return true }
-        let clampedMs = Int(min(delayMs, UInt64(Int.max / 2)))
-        _ = sem.wait(timeout: .now() + .milliseconds(clampedMs))
-        return isStopping
+        let clampedSec = Double(min(delayMs, UInt64(Int.max / 2))) / 1_000.0
+        let deadline = Date(timeIntervalSinceNow: clampedSec)
+        condition.lock()
+        defer { condition.unlock() }
+        while !stopping {
+            if !condition.wait(until: deadline) {
+                break
+            }
+        }
+        return stopping
     }
 }
 
-/// Runs the `owod` serve + `ReconnectMachine` backoff loop until `shutdownGate` signals stop or a
-/// terminal `.securityHalted` host-security violation occurs.
+/// Runs the `owod` serve + `ReconnectMachine` backoff loop with `SocketDirectoryWatcher` -> `onDirEvent()`
+/// fast wakeups until `shutdownGate` signals stop or a terminal `.securityHalted` host-security violation occurs.
 private func runOwodReconnectLoop(
     stack: SpeakDaemonStack,
     modeLabel: String,
@@ -181,6 +234,11 @@ private func runOwodReconnectLoop(
 ) {
     let seed = UInt64(max(1, ProcessInfo.processInfo.processIdentifier)) ^ SpeakWallClock.nowUnixMs()
     var reconnect = ReconnectMachine(seed: seed)
+
+    let dirWatcher = SocketDirectoryWatcher(socketPath: stack.resolvedSocketPath) {
+        shutdownGate.signalWake()
+    }
+    defer { dirWatcher?.stop() }
 
     var pendingDelayMs: UInt64?
     if let inbound = stack.inboundSession, let hello = stack.hello, let reg = stack.registration {
@@ -201,8 +259,16 @@ private func runOwodReconnectLoop(
         }
         let delayMs = pendingDelayMs ?? reconnect.onFailure()
         pendingDelayMs = nil
-        if shutdownGate.waitOrStopped(delayMs: delayMs) {
+        switch shutdownGate.waitOrWake(delayMs: delayMs) {
+        case .stopped:
             return
+        case .woken:
+            reconnect.onDirEvent()
+            if let jitterMs = reconnect.nextWakeJitterMs(), shutdownGate.waitOrStopped(delayMs: jitterMs) {
+                return
+            }
+        case .timedOut:
+            break
         }
         do {
             let conn = try stack.reconnectToOwod(machine: &reconnect)
@@ -223,7 +289,15 @@ private func runOwodReconnectLoop(
                 pendingDelayMs = nextDelay
             }
             if !shutdownGate.isStopping {
-                logStderr("Warning: owo-speak \(modeLabel) reconnect attempt \(reconnect.attempt) failed: \(err)")
+                let isExpectedOffline: Bool
+                if case .ioError(_, let code, _) = err, code == ENOENT || code == ECONNREFUSED {
+                    isExpectedOffline = true
+                } else {
+                    isExpectedOffline = false
+                }
+                if !isExpectedOffline || reconnect.attempt <= 1 {
+                    logStderr("Warning: owo-speak \(modeLabel) reconnect attempt \(reconnect.attempt) failed: \(err)")
+                }
             }
         } catch {
             if case .waitingBackoff(_, let nextDelay) = reconnect.state {
@@ -249,7 +323,45 @@ private func serveUntilDisconnect(
     }
 }
 
+private final class HeadlessErrorResetTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var errorSinceMs: UInt64?
+
+    func tick(controller: SpeakController) {
+        let state = controller.currentState
+        if case .error = state {
+            let now = controller.clock.nowMs()
+            let shouldReset: Bool = lock.withLock {
+                if let since = errorSinceMs {
+                    if now >= since && (now - since) >= 5_000 {
+                        errorSinceMs = nil
+                        return true
+                    }
+                    return false
+                }
+                errorSinceMs = now
+                return false
+            }
+            if shouldReset {
+                _ = controller.resetErrorToIdleIfNeeded()
+            }
+        } else {
+            lock.withLock { errorSinceMs = nil }
+        }
+    }
+}
+
 private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
+    let instanceLock: SpeakInstanceLock
+    do {
+        instanceLock = try SpeakInstanceLock.acquire()
+    } catch SpeakInstanceLockError.alreadyRunning(let pid, let path) {
+        let pidDesc = pid.map { " (pid \($0))" } ?? ""
+        logStderr("OwO Speak is already running\(pidDesc) holding \(path); exiting duplicate headless instance.")
+        return
+    }
+    defer { instanceLock.release() }
+
     // Headless CLI daemon avoids initializing NSApplication/WindowServer so it works cleanly over SSH and LaunchAgents.
     let stack = try buildDaemonStack(opts)
     defer { stack.close() }
@@ -273,6 +385,18 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
         sigtermSource.cancel()
     }
 
+    let errorTracker = HeadlessErrorResetTracker()
+    if !opts.useFixtureAudio {
+        let headlessPerms = SpeakSetupStatus(
+            permissions: SpeakPermissionsSnapshot.current(),
+            extensionStatus: CameraExtensionActivationGuard.evaluateCurrentBundle()
+        )
+        stack.dispatcher.publishPermissionsSnapshot(
+            status: headlessPerms,
+            guiCapable: false,
+            watchingTargets: []
+        )
+    }
     runOwodReconnectLoop(stack: stack, modeLabel: "headless", shutdownGate: shutdownGate) {
         if stack.controller.currentState.isListening {
             do {
@@ -280,6 +404,8 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
             } catch {
                 logStderr("Error: owo-speak headless tick failed: \(error)")
             }
+        } else {
+            errorTracker.tick(controller: stack.controller)
         }
     }
 }
@@ -453,20 +579,44 @@ private func enqueueStopDictation(on queue: DispatchQueue, actions: SpeakUIActio
     }
 }
 
-private func enqueueResetDoneToIdle(on queue: DispatchQueue, controller: SpeakController) {
+private func enqueueResetTerminalStateToIdle(on queue: DispatchQueue, controller: SpeakController) {
     SpeakDetachedDispatch.async(on: queue) {
-        controller.resetDoneToIdleIfNeeded()
+        if !controller.resetDoneToIdleIfNeeded() {
+            _ = controller.resetErrorToIdleIfNeeded()
+        }
     }
 }
 
-private func makeDictationDeliveryHandler(dispatcher: SpeakServiceDispatcher) -> @Sendable (SpeakRecord) -> Bool {
+private func makeDictationDeliveryHandler(
+    dispatcher: SpeakServiceDispatcher,
+    permissionGuard: SpeakActionPermissionGuard?
+) -> @Sendable (SpeakRecord) -> Bool {
     { record in
         if ShadowCapture.shouldSkipDelivery(for: record) { return false }
-        return deliverTranscriptToClipboardAndApp(record.text, autoPaste: dispatcher.latestConfig.autoPaste)
+        let autoPaste = dispatcher.latestConfig.autoPaste
+        if autoPaste && !AXIsProcessTrusted() {
+            _ = permissionGuard?.handleAutoPasteAccessibilityMissing()
+        }
+        return deliverTranscriptToClipboardAndApp(record.text, autoPaste: autoPaste)
     }
+}
+
+@MainActor
+private final class StudioControllerSlot {
+    weak var controller: SpeakStudioWindowController?
 }
 
 private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
+    let instanceLock: SpeakInstanceLock
+    do {
+        instanceLock = try SpeakInstanceLock.acquire()
+    } catch SpeakInstanceLockError.alreadyRunning(let pid, let path) {
+        let pidDesc = pid.map { " (pid \($0))" } ?? ""
+        logStderr("OwO Speak is already running\(pidDesc) holding \(path); exiting duplicate window instance.")
+        return
+    }
+    defer { instanceLock.release() }
+
     let stack = try buildDaemonStack(opts)
     let controller = stack.controller
     let dispatcher = stack.dispatcher
@@ -480,44 +630,19 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         app.setActivationPolicy(.accessory)
         app.applicationIconImage = SpeakAppIcon.resolveApplicationIcon()
 
-        let panelHost = SpeakPanelHost(
-            skin: stack.skinRegistry.currentSkin,
-            position: SpeakPanelPosition.resolve(stack.initialConfig.panelPosition),
-            onCancelTap: {
-                enqueueCancelDictation(on: actionQueue, actions: actions)
-            },
-            onStatusTap: {
-                enqueueToggleDictation(
-                    on: actionQueue,
-                    actions: actions,
-                    language: dispatcher.latestConfig.language
-                )
-            },
-            onStartDictation: {
-                enqueueStartDictationIfIdle(
-                    on: actionQueue,
-                    actions: actions,
-                    language: dispatcher.latestConfig.language,
-                    activeTarget: "pill:hover_dictate"
-                )
-            },
-            onStartMeeting: {
-                enqueueStartMeetingIfIdle(
-                    on: actionQueue,
-                    actions: actions,
-                    language: dispatcher.latestConfig.language
-                )
-            }
-        )
-
         let skinRegistry = stack.skinRegistry
         let cameraBridge = HostCameraBridge(
             skinGuard: skinRegistry.skinGuard,
             onWarning: logStderr
         )
-        if !opts.useFixtureAudio, Bundle.main.bundleURL.pathExtension == "app" {
-            cameraBridge.startObserving()
-            dispatcher.setup = SpeakSetupCoordinator(status: cameraBridge.setupStatus, perform: cameraBridge.performSetup)
+        if !opts.useFixtureAudio {
+            if Bundle.main.bundleURL.pathExtension == "app" {
+                cameraBridge.startObserving()
+            }
+            dispatcher.setup = SpeakSetupCoordinator(
+                status: cameraBridge.setupStatus,
+                performWithMode: cameraBridge.performSetup
+            )
         }
         let pushCameraOverlayState: @Sendable () -> Void = { [weak controller, weak dispatcher, weak cameraBridge] in
             guard let controller, let dispatcher, let cameraBridge else { return }
@@ -536,6 +661,125 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         }
         pushCameraOverlayState()
 
+        let studioControllerSlot = StudioControllerSlot()
+        let openSettingsTab: @Sendable () -> Void = {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    studioControllerSlot.controller?.open(tab: .settings, activateApp: true)
+                }
+            }
+        }
+        let publishPermissions: @Sendable () -> Void = { [weak dispatcher, weak cameraBridge] in
+            guard let dispatcher else { return }
+            let st = cameraBridge?.setupStatus()
+            dispatcher.publishPermissionsSnapshot(status: st, guiCapable: true)
+        }
+
+        let executePendingAction: @Sendable (PendingUserAction) -> Void = { pendingAction in
+            switch pendingAction {
+            case .startDictation(let target, let language):
+                enqueueStartDictationIfIdle(
+                    on: actionQueue,
+                    actions: actions,
+                    language: language,
+                    activeTarget: target ?? "pill:auto_resume"
+                )
+            case .toggleDictation(let target, let language):
+                enqueueToggleDictation(
+                    on: actionQueue,
+                    actions: actions,
+                    language: language,
+                    activeTarget: target ?? "pill:status_badge"
+                )
+            case .startMeeting(_, let language):
+                enqueueStartMeetingIfIdle(
+                    on: actionQueue,
+                    actions: actions,
+                    language: language
+                )
+            }
+        }
+
+        let permissionGuard: SpeakActionPermissionGuard? = opts.useLiveAudio
+            ? SpeakActionPermissionGuard(
+                backend: LiveMacOSPermissionBackend(onWarning: logStderr),
+                clock: controller.clock,
+                onOpenSettingsTab: openSettingsTab,
+                onExecuteAction: executePendingAction,
+                onPermissionError: { [weak controller] msg in
+                    controller?.surfaceError(code: .permissionDenied, plainMessage: msg)
+                },
+                onPermissionsChanged: publishPermissions
+            )
+            : nil
+
+        let triggerToggleDictation: @MainActor (String) -> Void = { activeTarget in
+            let language = dispatcher.latestConfig.language
+            if actions.isListening {
+                enqueueToggleDictation(on: actionQueue, actions: actions, language: language, activeTarget: activeTarget)
+            } else if let permissionGuard {
+                _ = permissionGuard.runOrRequestAudioPermissions(
+                    for: .toggleDictation(activeTarget: activeTarget, language: language)
+                )
+            } else {
+                enqueueToggleDictation(on: actionQueue, actions: actions, language: language, activeTarget: activeTarget)
+            }
+        }
+
+        let triggerStartDictationIfIdle: @MainActor (String) -> Void = { activeTarget in
+            guard !actions.isListening else { return }
+            let language = dispatcher.latestConfig.language
+            if let permissionGuard {
+                _ = permissionGuard.runOrRequestAudioPermissions(
+                    for: .startDictation(activeTarget: activeTarget, language: language)
+                )
+            } else {
+                enqueueStartDictationIfIdle(on: actionQueue, actions: actions, language: language, activeTarget: activeTarget)
+            }
+        }
+
+        let triggerToggleMeeting: @MainActor () -> Void = {
+            let language = dispatcher.latestConfig.language
+            if actions.hasMeeting {
+                enqueueToggleMeeting(on: actionQueue, actions: actions, language: language)
+            } else if let permissionGuard {
+                _ = permissionGuard.runOrRequestAudioPermissions(
+                    for: .startMeeting(title: "Local Meeting", language: language)
+                )
+            } else {
+                enqueueToggleMeeting(on: actionQueue, actions: actions, language: language)
+            }
+        }
+
+        let triggerStartMeetingIfIdle: @MainActor () -> Void = {
+            guard !actions.hasMeeting, !actions.isListening else { return }
+            let language = dispatcher.latestConfig.language
+            if let permissionGuard {
+                _ = permissionGuard.runOrRequestAudioPermissions(
+                    for: .startMeeting(title: "Local Meeting", language: language)
+                )
+            } else {
+                enqueueStartMeetingIfIdle(on: actionQueue, actions: actions, language: language)
+            }
+        }
+
+        let panelHost = SpeakPanelHost(
+            skin: stack.skinRegistry.currentSkin,
+            position: SpeakPanelPosition.resolve(stack.initialConfig.panelPosition),
+            onCancelTap: {
+                enqueueCancelDictation(on: actionQueue, actions: actions)
+            },
+            onStatusTap: {
+                triggerToggleDictation("pill:status_badge")
+            },
+            onStartDictation: {
+                triggerStartDictationIfIdle("pill:hover_dictate")
+            },
+            onStartMeeting: {
+                triggerStartMeetingIfIdle()
+            }
+        )
+
         let studioViewModel = SpeakStudioViewModel(
             actions: actions,
             skin: stack.skinRegistry.currentSkin,
@@ -545,36 +789,85 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 cameraBridge.setupStatus().extensionStatus
             },
             onToggleDictation: {
-                enqueueToggleDictation(
-                    on: actionQueue,
-                    actions: actions,
-                    language: dispatcher.latestConfig.language,
-                    activeTarget: "studio:dock_dictation"
-                )
+                triggerToggleDictation("studio:dock_dictation")
             },
             onToggleMeeting: {
-                enqueueToggleMeeting(
-                    on: actionQueue,
-                    actions: actions,
-                    language: dispatcher.latestConfig.language
-                )
+                triggerToggleMeeting()
             },
             onUpdateSetting: { key, value in
                 try dispatcher.applyLocalUserSetting(key: key, value: value)
+            },
+            onUpdateDisplayMode: { mode in
+                try dispatcher.applyGlobalDisplayMode(mode)
             }
         )
         let studioController = SpeakStudioWindowController(viewModel: studioViewModel)
+        studioControllerSlot.controller = studioController
+
+        dispatcher.setup?.onStatusChanged = publishPermissions
         cameraBridge.onStatusChanged = { [weak studioController] in
             studioController?.refreshCameraExtensionStatus()
+            publishPermissions()
+        }
+        cameraBridge.onCameraPermissionNeeded = { [weak cameraBridge] in
+            _ = permissionGuard?.ensureCameraAccessForOverlay(isExternalSubscriber: true) {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        cameraBridge?.recheckCameraAccess()
+                    }
+                }
+            }
+        }
+        dispatcher.onCameraOverlayChanged = { [weak cameraBridge] enabled in
+            guard enabled else { return }
+            _ = permissionGuard?.ensureCameraAccessForOverlay(isExternalSubscriber: false) {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        cameraBridge?.recheckCameraAccess()
+                    }
+                }
+            }
+        }
+
+        let doneAutoReset = DoneAutoResetScheduler()
+        let hotkeyMonitor = LiveHotkeyMonitor()
+
+        let upgradeHotkeysAndRecheck: @MainActor () -> Void = { [weak cameraBridge, weak studioController] in
+            if opts.useLiveAudio && !hotkeyMonitor.isUsingEventTap && hotkeyMonitor.upgradeToEventTapIfTrusted() {
+                logStderr("owo-speak live-audio: upgraded hotkeys to CGEventTap after Accessibility grant.")
+            }
+            cameraBridge?.recheckCameraAccess()
+            studioController?.refreshCameraExtensionStatus()
+            if let permissionGuard {
+                // `recheckAndResumeIfReady()` invokes `onPermissionsChanged` (`publishPermissions`) once.
+                _ = permissionGuard.recheckAndResumeIfReady()
+            } else {
+                publishPermissions()
+            }
         }
 
         let recheck = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: app, queue: .main
-        ) { [weak cameraBridge, weak studioController] _ in
+        ) { _ in
             MainActor.assumeIsolated {
-                cameraBridge?.recheckCameraAccess()
-                studioController?.refreshCameraExtensionStatus()
+                upgradeHotkeysAndRecheck()
             }
+        }
+        let axObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.accessibility.api"),
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                upgradeHotkeysAndRecheck()
+            }
+        }
+        let wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            shutdownGate.signalWake()
         }
 
         var quitHandler: (@MainActor () -> Void)?
@@ -587,39 +880,38 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 studioController.open()
             },
             onToggleDictation: {
-                enqueueToggleDictation(
-                    on: actionQueue,
-                    actions: actions,
-                    language: dispatcher.latestConfig.language,
-                    activeTarget: "menubar:dictation"
-                )
+                triggerToggleDictation("menubar:dictation")
             },
             onToggleMeeting: {
-                enqueueToggleMeeting(
-                    on: actionQueue,
-                    actions: actions,
-                    language: dispatcher.latestConfig.language
-                )
+                triggerToggleMeeting()
             },
             onQuit: {
                 quitHandler?()
             }
         )
 
-        let doneAutoReset = DoneAutoResetScheduler()
-        let hotkeyMonitor = LiveHotkeyMonitor()
-
         let executeHotkeyAction: @MainActor (LiveHotkeyAction) -> Void = { action in
             switch action {
             case .none:
                 break
             case .startDictation(let trigger):
+                let language = dispatcher.latestConfig.language
+                if let permissionGuard {
+                    let snap = SpeakPermissionsSnapshot.current()
+                    if !snap.micGranted || !snap.speechGranted {
+                        _ = permissionGuard.runOrRequestAudioPermissions(
+                            for: .startDictation(activeTarget: trigger, language: language)
+                        )
+                        hotkeyMonitor.syncState(controller.currentState)
+                        return
+                    }
+                }
                 hotkeyMonitor.beginStart()
                 enqueueStartDictation(
                     on: actionQueue,
                     actions: actions,
                     trigger: trigger,
-                    language: dispatcher.latestConfig.language
+                    language: language
                 ) { isListening in
                     hotkeyMonitor.finishStart(isListening: isListening)
                 }
@@ -631,7 +923,10 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         }
 
         if opts.useLiveAudio {
-            controller.onDictationDelivered = makeDictationDeliveryHandler(dispatcher: dispatcher)
+            controller.onDictationDelivered = makeDictationDeliveryHandler(
+                dispatcher: dispatcher,
+                permissionGuard: permissionGuard
+            )
         }
 
         // Read the locked current state/skin on MainActor so out-of-order background callbacks converge to latest.
@@ -647,7 +942,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             if opts.useLiveAudio {
                 doneAutoReset.handleStateChange(latest) { [weak controller] in
                     guard let controller else { return }
-                    enqueueResetDoneToIdle(on: actionQueue, controller: controller)
+                    enqueueResetTerminalStateToIdle(on: actionQueue, controller: controller)
                 }
             }
         }
@@ -679,6 +974,9 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             studioController?.close()
         }
 
+        if !opts.useFixtureAudio {
+            publishPermissions()
+        }
         if opts.useLiveAudio {
             let permissions = SpeakPermissionsSnapshot.current()
             if !permissions.micGranted || !permissions.speechGranted {
@@ -710,9 +1008,14 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             dispatcher.onConfigApplied = nil
             dispatcher.onPanelOpen = nil
             dispatcher.onPanelClose = nil
+            dispatcher.onCameraOverlayChanged = nil
+            dispatcher.setup?.onStatusChanged = nil
             dispatcher.setup = nil
             NotificationCenter.default.removeObserver(recheck)
+            DistributedNotificationCenter.default().removeObserver(axObserver)
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             cameraBridge.onStatusChanged = nil
+            cameraBridge.onCameraPermissionNeeded = nil
             cameraBridge.stop()
             hotkeyMonitor.stop()
             sigintSource.cancel()

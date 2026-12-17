@@ -85,6 +85,133 @@ public enum SpeakPathPolicy {
     }
 }
 
+@_silgen_name("flock")
+private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
+/// Errors thrown by `SpeakInstanceLock` when another `owo-speak` daemon already holds the lock.
+public enum SpeakInstanceLockError: Error, Sendable, Equatable, CustomStringConvertible {
+    case alreadyRunning(pid: Int32?, lockPath: String)
+    case ioError(context: String, code: Int32, path: String)
+
+    public var description: String {
+        switch self {
+        case .alreadyRunning(let pid, let path):
+            if let pid {
+                return "Another OwO Speak instance (pid \(pid)) already holds \(path)."
+            }
+            return "Another OwO Speak instance already holds \(path)."
+        case .ioError(let context, let code, let path):
+            return "Instance lock failed in \(context) at '\(path)': errno=\(code) (\(String(cString: Darwin.strerror(code))))"
+        }
+    }
+}
+
+/// Exclusive non-blocking POSIX `flock(2)` single-instance guard (`~/.owo/products/speak/speak.lock`, `0600`).
+public final class SpeakInstanceLock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fd: Int32
+    public let lockURL: URL
+
+    public static func defaultLockURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        SpeakPathPolicy.resolveOWOHome(environment: environment)
+            .appendingPathComponent("products", isDirectory: true)
+            .appendingPathComponent("speak", isDirectory: true)
+            .appendingPathComponent("speak.lock", isDirectory: false)
+    }
+
+    /// Acquires an exclusive `LOCK_EX | LOCK_NB` lock on `lockURL`, refusing symlinks and enforcing `0700`/`0600`.
+    public static func acquire(
+        at lockURL: URL = defaultLockURL(),
+        pid: Int32 = ProcessInfo.processInfo.processIdentifier
+    ) throws -> SpeakInstanceLock {
+        let parentDir = lockURL.deletingLastPathComponent().path
+        try SpeakPathPolicy.ensureSecureDirectory(parentDir)
+        try SpeakPathPolicy.refuseSymlinksOnAncestors(lockURL.path)
+
+        let opened = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard opened >= 0 else {
+            let code = errno
+            if code == ELOOP {
+                throw OwoCtlError.symlinkRefused(lockURL.path)
+            }
+            throw SpeakInstanceLockError.ioError(context: "open", code: code, path: lockURL.path)
+        }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(opened, &st) == 0 else {
+            let code = errno
+            _ = Darwin.close(opened)
+            throw SpeakInstanceLockError.ioError(context: "fstat", code: code, path: lockURL.path)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            _ = Darwin.close(opened)
+            throw SpeakInstanceLockError.ioError(context: "fstat(non-regular)", code: EINVAL, path: lockURL.path)
+        }
+        guard st.st_uid == Darwin.getuid() else {
+            _ = Darwin.close(opened)
+            throw OwoCtlError.insecurePermissions(
+                path: lockURL.path,
+                mode: UInt32(st.st_mode & 0o777),
+                uid: st.st_uid,
+                expectedUid: Darwin.getuid(),
+                reason: "lock file owner uid \(st.st_uid) does not match current uid \(Darwin.getuid())"
+            )
+        }
+        guard Darwin.fchmod(opened, mode_t(0o600)) == 0 else {
+            let code = errno
+            _ = Darwin.close(opened)
+            throw SpeakInstanceLockError.ioError(context: "fchmod", code: code, path: lockURL.path)
+        }
+        if posixFlock(opened, LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            let existingPid = Self.readPid(fd: opened)
+            _ = Darwin.close(opened)
+            if code == EWOULDBLOCK || code == EAGAIN {
+                throw SpeakInstanceLockError.alreadyRunning(pid: existingPid, lockPath: lockURL.path)
+            }
+            throw SpeakInstanceLockError.ioError(context: "flock", code: code, path: lockURL.path)
+        }
+
+        _ = Darwin.ftruncate(opened, 0)
+        _ = Darwin.lseek(opened, 0, SEEK_SET)
+        let pidData = Data("\(pid)\n".utf8)
+        try? SpeakPathPolicy.writeAllFD(opened, data: pidData)
+        return SpeakInstanceLock(fd: opened, lockURL: lockURL)
+    }
+
+    private static func readPid(fd: Int32) -> Int32? {
+        _ = Darwin.lseek(fd, 0, SEEK_SET)
+        var buf = [UInt8](repeating: 0, count: 64)
+        let n = Darwin.read(fd, &buf, buf.count)
+        guard n > 0 else { return nil }
+        let text = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let text, let parsed = Int32(text), parsed > 0 else { return nil }
+        return parsed
+    }
+
+    private init(fd: Int32, lockURL: URL) {
+        self.fd = fd
+        self.lockURL = lockURL
+    }
+
+    public func release() {
+        let closing: Int32 = lock.withLock {
+            let current = fd
+            fd = -1
+            return current
+        }
+        guard closing >= 0 else { return }
+        _ = posixFlock(closing, LOCK_UN)
+        _ = Darwin.close(closing)
+    }
+
+    deinit {
+        release()
+    }
+}
+
 /// Injectable RPC seam for `owod.sock` control calls (`service.call`, `state.publish`, `config.get`).
 public protocol OwoSpeakRPCTransport: Sendable {
     func sendRequest(method: String, params: [String: JSONValue]) throws -> [String: JSONValue]
@@ -116,6 +243,23 @@ public extension OwoSpeakRPCTransport {
         for entry in entries {
             guard entry.key.hasPrefix("speak.") else {
                 throw OwoCtlError.invalidParams("role=product may only write speak.* keys (refused '\(entry.key)')")
+            }
+        }
+        let wireEntries: [JSONValue] = entries.map {
+            .object(["key": .string($0.key), "value": $0.value])
+        }
+        return try sendRequest(method: "config.set", params: ["entries": .array(wireEntries)])
+    }
+
+    /// Writes `speak.*` or global `display.mode` config entries via `config.set` on a `role=client` session.
+    @discardableResult
+    func setGlobalConfigEntries(_ entries: [SpeakConfigEntry]) throws -> [String: JSONValue] {
+        guard !entries.isEmpty else {
+            throw OwoCtlError.invalidParams("config.set requires at least one entry")
+        }
+        for entry in entries {
+            guard entry.key.hasPrefix("speak.") || entry.key == "display.mode" else {
+                throw OwoCtlError.invalidParams("unsupported global config.set key '\(entry.key)'")
             }
         }
         let wireEntries: [JSONValue] = entries.map {
@@ -314,6 +458,44 @@ public extension OwoSpeakCtlSession where Transport == UnixSocketStream {
             }
         )
         return OwoSpeakCtlSession(client: client, transport: stream)
+    }
+
+    /// Polls the Unix socket and an optional self-pipe wakeup FD so queued outbound publishes
+    /// wake the `serve` thread in <1ms without concurrent socket sharing.
+    func waitForNextFrameOrWake(timeoutMs: Int32, wakeFD: Int32?) throws -> WireFrame? {
+        guard let wakeFD, wakeFD >= 0 else {
+            return try waitForNextFrame(timeoutMs: timeoutMs)
+        }
+        if hasBufferedIncoming {
+            return try waitForNextFrame(timeoutMs: 0)
+        }
+        let sockFD = ioLock.withLock { rawTransport.fd }
+        guard sockFD >= 0 else {
+            throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
+        }
+        var pfds: [pollfd] = [
+            pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0),
+            pollfd(fd: wakeFD, events: Int16(POLLIN), revents: 0),
+        ]
+        while true {
+            let rc = Darwin.poll(&pfds, nfds_t(pfds.count), timeoutMs)
+            if rc < 0 {
+                let code = errno
+                if code == EINTR { continue }
+                throw OwoCtlError.ioError(context: "poll", code: code, message: String(cString: Darwin.strerror(code)))
+            }
+            if rc == 0 {
+                return nil
+            }
+            if (pfds[1].revents & Int16(POLLIN)) != 0 {
+                var drain = [UInt8](repeating: 0, count: 64)
+                while Darwin.read(wakeFD, &drain, drain.count) > 0 {}
+            }
+            if (pfds[0].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                return try waitForNextFrame(timeoutMs: 0)
+            }
+            return nil
+        }
     }
 
     /// Sends one verified FD with its 4-byte BE `stream_id` tag via Darwin `SCM_RIGHTS`.

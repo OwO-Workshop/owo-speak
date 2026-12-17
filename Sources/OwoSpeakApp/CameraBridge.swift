@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 @preconcurrency import AVFoundation
 @preconcurrency import CoreMedia
 @preconcurrency import CoreMediaIO
@@ -491,6 +492,9 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
     private var activation: CameraExtensionStatus = .notInstalled
     private var stopped = false
     private var _onStatusChanged: (@MainActor @Sendable () -> Void)?
+    private var _onCameraPermissionNeeded: (@MainActor @Sendable () -> Void)?
+    private var pendingExtensionCompletion: (@Sendable () -> Void)?
+    private var activeExtensionRequest: OSSystemExtensionRequest?
 
     init(
         skinGuard: SpeakSkinGuard,
@@ -510,6 +514,14 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
                 DispatchQueue.main.async {
                     guard let self, !self.stopped else { return }
                     self.bridgeController?.updateSubscriberCount(count)
+                    if count > 0,
+                       self.bridgeController?.currentOverlayState.enabled == true,
+                       AVCaptureDevice.authorizationStatus(for: .video) != .authorized {
+                        let callback = self.stateLock.withLock { self._onCameraPermissionNeeded }
+                        MainActor.assumeIsolated {
+                            callback?()
+                        }
+                    }
                 }
             },
             onDevicePresenceChanged: { [weak self] present in
@@ -538,6 +550,11 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
         set { stateLock.withLock { _onStatusChanged = newValue } }
     }
 
+    var onCameraPermissionNeeded: (@MainActor @Sendable () -> Void)? {
+        get { stateLock.withLock { _onCameraPermissionNeeded } }
+        set { stateLock.withLock { _onCameraPermissionNeeded = newValue } }
+    }
+
     func setupStatus() -> SpeakSetupStatus {
         let present = sinkBackend?.isVirtualDevicePresent ?? false
         let eligible = activationGuard.evaluate(bundleURL: Bundle.main.bundleURL, isExtensionActive: present)
@@ -552,7 +569,11 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
         bridgeController?.updateOverlayState(state)
     }
 
-    func performSetup(_ target: SpeakSetupTarget, completion: @escaping @Sendable () -> Void) {
+    func performSetup(
+        _ target: SpeakSetupTarget,
+        mode: SpeakPermissionMode = .auto,
+        completion: @escaping @Sendable () -> Void
+    ) {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.stopped else { completion(); return }
             let finish: @Sendable () -> Void = { [weak self] in
@@ -563,29 +584,47 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
                     self.onStatusChanged?()
                 }
             }
+            if mode == .recheck {
+                finish()
+                return
+            }
             let state = self.setupStatus()
+            if mode == .openSettings {
+                self.openSettings(urlString: target.settingsURL)
+                finish()
+                return
+            }
             switch target {
             case .camera, .microphone:
                 let camera = target == .camera
                 let permission = camera ? state.permissions.camera : state.permissions.microphone
                 if permission == .notDetermined {
+                    NSApp.activate(ignoringOtherApps: true)
                     AVCaptureDevice.requestAccess(for: camera ? .video : .audio) { _ in finish() }
                     return
                 }
-                if permission == .denied { self.openSettings(camera ? "Camera" : "Microphone") }
+                if permission == .denied { self.openSettings(urlString: target.settingsURL) }
             case .speech:
                 if state.permissions.speech == .notDetermined {
+                    NSApp.activate(ignoringOtherApps: true)
                     SFSpeechRecognizer.requestAuthorization { _ in finish() }
                     return
                 }
-                if state.permissions.speech == .denied { self.openSettings("SpeechRecognition") }
+                if state.permissions.speech == .denied { self.openSettings(urlString: target.settingsURL) }
             case .accessibility:
-                self.openSettings("Accessibility")
+                NSApp.activate(ignoringOtherApps: true)
+                let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+                let trusted = AXIsProcessTrustedWithOptions(options)
+                if !trusted && mode != .prompt {
+                    self.openSettings(urlString: target.settingsURL)
+                }
             case .cameraExtension:
                 if state.extensionStatus == .needsApproval {
-                    self.openSettings(nil)
+                    self.openSettings(urlString: target.settingsURL)
                 } else if state.permissions.cameraGranted && CameraExtensionActivationGuard.canActivate(state.extensionStatus) {
-                    self.requestActivation()
+                    // Hold completion until OSSystemExtensionRequestDelegate finishes, fails, or requests approval.
+                    self.requestActivation(completion: finish)
+                    return
                 }
             }
             finish()
@@ -593,10 +632,9 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
     }
 
     @MainActor
-    private func openSettings(_ privacy: String?) {
-        let destination = privacy.map { "com.apple.preference.security?Privacy_\($0)" } ?? "com.apple.LoginItems-Settings.extension"
-        guard let url = URL(string: "x-apple.systempreferences:\(destination)"), NSWorkspace.shared.open(url) else {
-            onWarning?("Warning: could not open System Settings for \(destination)")
+    private func openSettings(urlString: String) {
+        guard let url = URL(string: urlString), NSWorkspace.shared.open(url) else {
+            onWarning?("Warning: could not open System Settings for \(urlString)")
             return
         }
     }
@@ -609,19 +647,47 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
         }
     }
 
-    private func requestActivation() {
-        setActivation(.activating)
+    private func requestActivation(completion: @escaping @Sendable () -> Void) {
         let req = OSSystemExtensionRequest.activationRequest(
             forExtensionWithIdentifier: CameraBridgeConstants.extensionBundleIdentifier,
             queue: extensionQueue
         )
         req.delegate = self
+        let previous = stateLock.withLock { () -> (@Sendable () -> Void)? in
+            let prev = pendingExtensionCompletion
+            pendingExtensionCompletion = completion
+            activeExtensionRequest = req
+            return prev
+        }
+        previous?()
+        setActivation(.activating)
         OSSystemExtensionManager.shared.submitRequest(req)
+    }
+
+    private func completePendingExtensionSetup(for request: OSSystemExtensionRequest? = nil) {
+        let cb = stateLock.withLock { () -> (@Sendable () -> Void)? in
+            if let request, let active = activeExtensionRequest, active !== request {
+                return nil
+            }
+            activeExtensionRequest = nil
+            let current = pendingExtensionCompletion
+            pendingExtensionCompletion = nil
+            return current
+        }
+        cb?()
+    }
+
+    private func isActiveRequest(_ request: OSSystemExtensionRequest) -> Bool {
+        stateLock.withLock {
+            guard let active = activeExtensionRequest else { return true }
+            return active === request
+        }
     }
 
     @MainActor
     func stop() {
         stopped = true
+        completePendingExtensionSetup()
         bridgeController?.shutdown()
         sinkBackend?.stopObserving()
     }
@@ -638,13 +704,14 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
     }
 
     func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
-        _ = request
+        guard isActiveRequest(request) else { return }
         setActivation(.needsApproval)
         onWarning?("owo-speak camera extension awaiting user approval in System Settings -> Login Items & Extensions.")
+        completePendingExtensionSetup(for: request)
     }
 
     func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
-        _ = request
+        guard isActiveRequest(request) else { return }
         switch result {
         case .completed:
             setActivation(sinkBackend?.isVirtualDevicePresent == true ? .active : .activating)
@@ -654,12 +721,14 @@ final class HostCameraBridge: NSObject, OSSystemExtensionRequestDelegate, @unche
         @unknown default:
             setActivation(.activationFailed)
         }
+        completePendingExtensionSetup(for: request)
     }
 
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: any Error) {
-        _ = request
+        guard isActiveRequest(request) else { return }
         setActivation(.activationFailed)
         onWarning?("Warning: owo-speak camera extension request failed: \(error)")
+        completePendingExtensionSetup(for: request)
     }
 
     // MARK: - Helpers
