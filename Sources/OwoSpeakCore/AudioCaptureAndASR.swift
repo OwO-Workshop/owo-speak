@@ -336,12 +336,16 @@ public enum WavFixtureLoader {
 /// Injectable audio capture boundary keeping `AVAudioEngine` strictly at the live macOS edge.
 public protocol AudioCaptureSource: Sendable {
     var lastCapturedSampleRateHz: Int { get }
+    func prewarm()
     func startCapture(onFrame: @escaping @Sendable (AudioFrame) -> Void) throws
     func stopCapture() -> [Float]
+    func discardCapture()
 }
 
 public extension AudioCaptureSource {
     var lastCapturedSampleRateHz: Int { 16_000 }
+    func prewarm() {}
+    func discardCapture() { _ = stopCapture() }
 }
 
 public enum AudioCaptureError: Error, Sendable, Equatable, CustomStringConvertible {
@@ -355,59 +359,134 @@ public enum AudioCaptureError: Error, Sendable, Equatable, CustomStringConvertib
     }
 }
 
-/// Live macOS `AVAudioEngine` microphone capture source (only started in live non-headless capture).
-public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Sendable {
-    private static let deliveryQueueKey = DispatchSpecificKey<UInt8>()
-    private let lock = NSLock()
-    private let deliveryQueue: DispatchQueue
-    private var engine: AVAudioEngine?
-    private var capturedSamples: [Float] = []
-    private var _lastCapturedSampleRateHz: Int = 16_000
-    private var sessionID: UInt64 = 0
+/// Internal low-level engine seam enabling deterministic headless tests of `AVAudioEngineCaptureSource` without OS mic TCC.
+protocol AudioCaptureEngineDriver: AnyObject, Sendable {
+    func setConfigurationChangeHandler(_ handler: @escaping @Sendable () -> Void)
+    func prepare() throws -> Int
+    func start(onBuffer: @escaping @Sendable ([Float], Int) -> Void) throws -> Int
+    func stopAndKeepWarm()
+    func reset()
+}
 
-    public init() {
-        let queue = DispatchQueue(label: "dev.owo-workshop.owo-speak.audio-delivery")
-        queue.setSpecific(key: Self.deliveryQueueKey, value: 1)
-        self.deliveryQueue = queue
-    }
+/// Live macOS `AVAudioEngine` driver that lazily creates, pre-warms, and reuses the AudioUnit graph across sessions.
+/// All calls are serialized by `AVAudioEngineCaptureSource.engineLock`; never locks inside notification callbacks.
+private final class LiveAVAudioEngineDriver: AudioCaptureEngineDriver, @unchecked Sendable {
+    private var engine: AVAudioEngine?
+    private var configObserver: NSObjectProtocol?
+    private var onConfigChange: (@Sendable () -> Void)?
+    private var isPrepared = false
+    private var isTapInstalled = false
 
     deinit {
-        _ = stopCapture()
+        reset()
     }
 
-    public var lastCapturedSampleRateHz: Int {
-        lock.withLock { _lastCapturedSampleRateHz }
+    func setConfigurationChangeHandler(_ handler: @escaping @Sendable () -> Void) {
+        onConfigChange = handler
     }
 
-    public func startCapture(onFrame: @escaping @Sendable (AudioFrame) -> Void) throws {
-        // Detach any prior engine and bump sessionID so queued delivery blocks from the old session are ignored.
-        let (previousEngine, activeSession): (AVAudioEngine?, UInt64) = lock.withLock {
-            let prev = engine
+    func prepare() throws -> Int {
+        // Defense-in-depth for action-time TCC: never touch AVAudioEngine.inputNode until mic access is authorized.
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            return 0
+        }
+        let audioEngine = ensureEngine()
+        let format = audioEngine.inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            reset()
+            throw AudioCaptureError.noInputDevice
+        }
+        if !isPrepared {
+            audioEngine.prepare()
+            isPrepared = true
+        }
+        return Int(format.sampleRate.rounded())
+    }
+
+    func start(onBuffer: @escaping @Sendable ([Float], Int) -> Void) throws -> Int {
+        let reusedExisting = (engine != nil)
+        do {
+            return try startEngine(onBuffer: onBuffer)
+        } catch {
+            // If a previously cached warm engine went stale (e.g., audio route switch), rebuild once cleanly.
+            reset()
+            guard reusedExisting else { throw error }
+            do {
+                return try startEngine(onBuffer: onBuffer)
+            } catch {
+                reset()
+                throw error
+            }
+        }
+    }
+
+    func stopAndKeepWarm() {
+        guard let audioEngine = engine else { return }
+        // Stop hardware I/O first so in-flight tap renders complete before detaching the bus tap.
+        audioEngine.stop()
+        if isTapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            isTapInstalled = false
+        }
+        // Keep the CoreAudio graph allocated/prepared for fast warm start on the next dictation.
+        audioEngine.prepare()
+        isPrepared = true
+    }
+
+    func reset() {
+        if let observer = configObserver {
+            NotificationCenter.default.removeObserver(observer)
+            configObserver = nil
+        }
+        if let audioEngine = engine {
+            audioEngine.stop()
+            if isTapInstalled {
+                audioEngine.inputNode.removeTap(onBus: 0)
+                isTapInstalled = false
+            }
+            audioEngine.reset()
             engine = nil
-            sessionID &+= 1
-            capturedSamples.removeAll(keepingCapacity: true)
-            return (prev, sessionID)
         }
-        if let previousEngine {
-            previousEngine.inputNode.removeTap(onBus: 0)
-            previousEngine.stop()
-        }
+        isPrepared = false
+    }
 
-        let audioEngine = AVAudioEngine()
+    private func ensureEngine() -> AVAudioEngine {
+        if let existing = engine {
+            return existing
+        }
+        let fresh = AVAudioEngine()
+        // Capture handler by value so CoreAudio's notification thread never acquires a driver lock or tears down AVAudioEngine inline.
+        let handler = onConfigChange
+        let observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: fresh,
+            queue: nil
+        ) { _ in
+            handler?()
+        }
+        self.engine = fresh
+        self.configObserver = observer
+        self.isPrepared = false
+        self.isTapInstalled = false
+        return fresh
+    }
+
+    private func startEngine(onBuffer: @escaping @Sendable ([Float], Int) -> Void) throws -> Int {
+        let audioEngine = ensureEngine()
         let input = audioEngine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw AudioCaptureError.noInputDevice
         }
         let sampleRate = Int(format.sampleRate.rounded())
-        lock.withLock {
-            if sessionID == activeSession {
-                _lastCapturedSampleRateHz = sampleRate
-            }
+        if isTapInstalled {
+            input.removeTap(onBus: 0)
+            isTapInstalled = false
         }
 
-        input.installTap(onBus: 0, bufferSize: 1_024, format: format) { [weak self] buffer, _ in
-            guard let self, let channelData = buffer.floatChannelData else { return }
+        // Passing `format: nil` adopts bus 0's native format without risking a format-mismatch ObjC exception on device switch.
+        input.installTap(onBus: 0, bufferSize: 1_024, format: nil) { buffer, _ in
+            guard let channelData = buffer.floatChannelData else { return }
             let count = Int(buffer.frameLength)
             guard count > 0 else { return }
             let channelCount = Int(buffer.format.channelCount)
@@ -424,6 +503,122 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
                 samples = Array(UnsafeBufferPointer(start: channelData[0], count: count))
             }
             let bufferRate = buffer.format.sampleRate > 0 ? Int(buffer.format.sampleRate.rounded()) : sampleRate
+            onBuffer(samples, bufferRate)
+        }
+        isTapInstalled = true
+
+        if !isPrepared {
+            audioEngine.prepare()
+            isPrepared = true
+        }
+        try audioEngine.start()
+        return sampleRate
+    }
+}
+
+/// Live macOS `AVAudioEngine` microphone capture source (only started in live non-headless capture).
+public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Sendable {
+    // shortcut: fixed 150 ms stop flush blocks caller/engineLock; replace with tap-timestamp drain if sub-50 ms stop latency becomes critical.
+    public static let defaultStopFlushGraceSeconds: TimeInterval = 0.15
+
+    private static let deliveryQueueKey = DispatchSpecificKey<UInt8>()
+    private let engineLock = NSLock()
+    private let lock = NSLock()
+    private let deliveryQueue: DispatchQueue
+    private let driver: any AudioCaptureEngineDriver
+    private let stopFlushGraceSeconds: TimeInterval
+    private var capturedSamples: [Float] = []
+    private var _lastCapturedSampleRateHz: Int = 16_000
+    private var sessionID: UInt64 = 0
+    private var isCapturing = false
+    private var isPrepared = false
+    private var needsReset = false
+
+    public convenience init() {
+        self.init(driver: LiveAVAudioEngineDriver(), stopFlushGraceSeconds: Self.defaultStopFlushGraceSeconds)
+    }
+
+    internal init(
+        driver: any AudioCaptureEngineDriver,
+        stopFlushGraceSeconds: TimeInterval = defaultStopFlushGraceSeconds
+    ) {
+        let queue = DispatchQueue(label: "dev.owo-workshop.owo-speak.audio-delivery")
+        queue.setSpecific(key: Self.deliveryQueueKey, value: 1)
+        self.deliveryQueue = queue
+        self.driver = driver
+        self.stopFlushGraceSeconds = max(0.0, stopFlushGraceSeconds)
+        driver.setConfigurationChangeHandler { [weak self] in
+            // Mark lazily without touching engineLock or deallocating AVAudioEngine on CoreAudio's notification thread.
+            self?.lock.withLock { self?.needsReset = true }
+        }
+    }
+
+    deinit {
+        _ = stopCaptureInternal(flushTrailingAudio: false)
+        driver.reset()
+    }
+
+    public var lastCapturedSampleRateHz: Int {
+        lock.withLock { _lastCapturedSampleRateHz }
+    }
+
+    /// Pre-warms the underlying `AVAudioEngine` graph without starting microphone capture (safe when mic is already authorized).
+    public func prewarm() {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+
+        let (shouldSkip, shouldReset): (Bool, Bool) = lock.withLock {
+            if isCapturing { return (true, false) }
+            if needsReset {
+                needsReset = false
+                isPrepared = false
+                return (false, true)
+            }
+            return (isPrepared, false)
+        }
+        guard !shouldSkip else { return }
+
+        if shouldReset {
+            driver.reset()
+        }
+        do {
+            let rate = try driver.prepare()
+            if rate >= 8_000 {
+                lock.withLock {
+                    _lastCapturedSampleRateHz = rate
+                    isPrepared = true
+                }
+            }
+        } catch {
+            let msg = "[owo-speak] WARNING: AVAudioEngine prewarm failed: \(error)\n"
+            FileHandle.standardError.write(Data(msg.utf8))
+        }
+    }
+
+    public func startCapture(onFrame: @escaping @Sendable (AudioFrame) -> Void) throws {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+
+        // Detach any prior active capture and bump sessionID so queued delivery blocks from old sessions are ignored.
+        let (wasCapturing, shouldReset, activeSession): (Bool, Bool, UInt64) = lock.withLock {
+            let prevCapturing = isCapturing
+            let prevReset = needsReset
+            isCapturing = false
+            needsReset = false
+            if prevReset { isPrepared = false }
+            sessionID &+= 1
+            capturedSamples.removeAll(keepingCapacity: true)
+            return (prevCapturing, prevReset, sessionID)
+        }
+
+        if shouldReset {
+            driver.reset()
+        } else if wasCapturing {
+            driver.stopAndKeepWarm()
+        }
+
+        let sampleRate = try driver.start { [weak self] samples, bufferRate in
+            guard let self else { return }
             // Keep CoreAudio real-time thread lock/I/O-free by handing samples to the serial delivery queue.
             self.deliveryQueue.async {
                 let isCurrentSession: Bool = self.lock.withLock {
@@ -445,36 +640,53 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
                 ))
             }
         }
-        do {
-            try audioEngine.start()
-        } catch {
-            input.removeTap(onBus: 0)
-            throw error
-        }
-        let installed: Bool = lock.withLock {
-            guard sessionID == activeSession else { return false }
-            self.engine = audioEngine
-            return true
-        }
-        if !installed {
-            audioEngine.inputNode.removeTap(onBus: 0)
-            audioEngine.stop()
+
+        lock.withLock {
+            if sampleRate >= 8_000 {
+                _lastCapturedSampleRateHz = sampleRate
+            }
+            isPrepared = true
+            isCapturing = true
         }
     }
 
     public func stopCapture() -> [Float] {
-        let (existing, stoppedSession): (AVAudioEngine?, UInt64) = lock.withLock {
-            let cur = engine
-            engine = nil
-            let sid = sessionID
-            return (cur, sid)
+        stopCaptureInternal(flushTrailingAudio: true)
+    }
+
+    public func discardCapture() {
+        _ = stopCaptureInternal(flushTrailingAudio: false)
+    }
+
+    private func stopCaptureInternal(flushTrailingAudio: Bool) -> [Float] {
+        let stoppedSession: UInt64 = engineLock.withLock {
+            let (wasCapturing, sid): (Bool, UInt64) = lock.withLock {
+                let active = isCapturing
+                isCapturing = false
+                return (active, sessionID)
+            }
+
+            if wasCapturing {
+                // Allow in-flight CoreAudio tap buffers (~100 ms tap cadence) to land in deliveryQueue before stopping the engine.
+                if flushTrailingAudio, stopFlushGraceSeconds > 0 {
+                    Thread.sleep(forTimeInterval: stopFlushGraceSeconds)
+                }
+                let shouldReset: Bool = lock.withLock {
+                    let resetFlag = needsReset
+                    needsReset = false
+                    if resetFlag { isPrepared = false }
+                    return resetFlag
+                }
+                if shouldReset {
+                    driver.reset()
+                } else {
+                    driver.stopAndKeepWarm()
+                }
+            }
+            return sid
         }
 
-        if let existing {
-            existing.inputNode.removeTap(onBus: 0)
-            existing.stop()
-        }
-
+        // Release engineLock before deliveryQueue.sync so callbacks on deliveryQueue can never ABBA-deadlock with engineLock.
         let drainSamples: () -> [Float] = {
             self.lock.withLock {
                 // Only harvest samples if a newer startCapture has not already started a fresh session.
@@ -1606,6 +1818,66 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
         case timedOutEmpty(TimeInterval)
     }
 
+    /// Default brief leading silence (~100 ms) prepended to ASR chunks so opening phonemes are not clipped.
+    public static let defaultLeadingSilenceSeconds: TimeInterval = 0.10
+    /// Default brief trailing silence (~250 ms) appended before `request.endAudio()` so final syllables flush cleanly.
+    public static let defaultTrailingSilenceSeconds: TimeInterval = 0.25
+    /// Upper clamp for silence padding durations to prevent `Double -> Int` overflow traps on untrusted inputs.
+    public static let maxSilencePaddingSeconds: TimeInterval = 10.0
+
+    /// Pads `samples` with brief leading and trailing zero-valued silence frames for `SFSpeechAudioBufferRecognitionRequest`.
+    public static func padChunkWithSilence(
+        samples: [Float],
+        sampleRateHz: Int,
+        leadingSilenceSeconds: TimeInterval = defaultLeadingSilenceSeconds,
+        trailingSilenceSeconds: TimeInterval = defaultTrailingSilenceSeconds
+    ) -> [Float] {
+        guard !samples.isEmpty, sampleRateHz > 0 else { return samples }
+        let clampedRate = min(sampleRateHz, 384_000)
+        let safeLeading = (leadingSilenceSeconds.isFinite && leadingSilenceSeconds > 0)
+            ? min(leadingSilenceSeconds, maxSilencePaddingSeconds)
+            : 0
+        let safeTrailing = (trailingSilenceSeconds.isFinite && trailingSilenceSeconds > 0)
+            ? min(trailingSilenceSeconds, maxSilencePaddingSeconds)
+            : 0
+        let leadingCount = Int((Double(clampedRate) * safeLeading).rounded())
+        let trailingCount = Int((Double(clampedRate) * safeTrailing).rounded())
+        guard leadingCount > 0 || trailingCount > 0 else { return samples }
+
+        let (sum1, overflow1) = leadingCount.addingReportingOverflow(samples.count)
+        let (totalCount, overflow2) = sum1.addingReportingOverflow(trailingCount)
+        guard !overflow1, !overflow2 else { return samples }
+
+        var padded = [Float]()
+        padded.reserveCapacity(totalCount)
+        if leadingCount > 0 {
+            padded.append(contentsOf: repeatElement(Float(0.0), count: leadingCount))
+        }
+        padded.append(contentsOf: samples)
+        if trailingCount > 0 {
+            padded.append(contentsOf: repeatElement(Float(0.0), count: trailingCount))
+        }
+        return padded
+    }
+
+    /// Streams silence-padded PCM slices to `append` in chunks of at most `sliceFrames` frames.
+    static func streamPaddedChunkBuffers(
+        chunk: [Float],
+        sampleRateHz: Int,
+        sliceFrames: Int,
+        append: (AVAudioPCMBuffer) -> Void
+    ) throws {
+        let padded = padChunkWithSilence(samples: chunk, sampleRateHz: sampleRateHz)
+        let effectiveSlice = max(1, sliceFrames)
+        var sliceStart = 0
+        while sliceStart < padded.count {
+            let sliceEnd = min(padded.count, sliceStart + effectiveSlice)
+            let sliceBuffer = try makePCMBuffer(samples: padded[sliceStart..<sliceEnd], sampleRateHz: sampleRateHz)
+            append(sliceBuffer)
+            sliceStart = sliceEnd
+        }
+    }
+
     /// Builds an on-device dictation recognition request seeded with glossary hints.
     public static func makeRecognitionRequest(
         contextualStrings: [String] = SpeakGlossary.loadContextualStrings()
@@ -1686,13 +1958,13 @@ public final class AppleOnDeviceASREngine: ASREngine, @unchecked Sendable {
             }
         }
 
-        // Attach the task before feeding ~0.25s slices and EOF so early final/error callbacks cannot race.
-        var sliceStart = 0
-        while sliceStart < chunk.count {
-            let sliceEnd = min(chunk.count, sliceStart + sliceFrames)
-            let sliceBuffer = try Self.makePCMBuffer(samples: chunk[sliceStart..<sliceEnd], sampleRateHz: sampleRateHz)
+        // Attach the task before feeding silence-padded ~0.25s slices and EOF so early final/error callbacks cannot race.
+        try Self.streamPaddedChunkBuffers(
+            chunk: chunk,
+            sampleRateHz: sampleRateHz,
+            sliceFrames: sliceFrames
+        ) { sliceBuffer in
             request.append(sliceBuffer)
-            sliceStart = sliceEnd
         }
         request.endAudio()
 

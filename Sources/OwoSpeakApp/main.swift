@@ -622,6 +622,11 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     let dispatcher = stack.dispatcher
     let actions = SpeakUIActions(stack: stack)
     let actionQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.ui-actions")
+    if opts.useLiveAudio && !opts.useFixtureAudio && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+        actionQueue.async {
+            controller.audioSource.prewarm()
+        }
+    }
     let serveGroup = DispatchGroup()
     let shutdownGate = DaemonShutdownGate()
 
