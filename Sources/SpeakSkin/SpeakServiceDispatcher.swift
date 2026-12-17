@@ -201,6 +201,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         self._latestConfig = initialConfig
         self.inboundPublishQueue = nil
         controller.setCameraOverlayEnabled(initialConfig.cameraOverlay)
+        controller.setPostProcessorConfig(initialConfig.postProcessorConfig)
         controller.setCameraOverlayAppearance(
             skin: skinRegistry.currentSkin.id.rawValue,
             biome: skinRegistry.currentBiome.rawValue,
@@ -332,6 +333,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     public func applyRuntimeConfig(_ config: SpeakRuntimeConfig) {
         controller.vault.setEncryptionEnabled(config.encrypt)
         controller.setCameraOverlayEnabled(config.cameraOverlay)
+        controller.setPostProcessorConfig(config.postProcessorConfig)
         if let leaseCfg = try? OverlayLeaseConfig(ttlMs: config.overlayTTLMs) {
             controller.hardMute.updateLeaseConfig(leaseCfg)
         }

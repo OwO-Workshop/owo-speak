@@ -127,7 +127,7 @@ final class ShadowCaptureTests: XCTestCase {
             _ = try controller.startDictation(activeTarget: "pill:status_badge")
             audio.feed(frame: AudioFrame(samples: [0.1, -0.1, 0.2, -0.2], sampleRateHz: 16_000))
             let rec = try controller.stopDictation()
-            XCTAssertEqual(rec.text, "normal transcript")
+            XCTAssertEqual(rec.text, "normal transcript.")
             XCTAssertFalse(ShadowCapture.shouldSkipDelivery(for: rec))
             XCTAssertEqual(controller.currentState, .done(charCount: rec.text.count, inserted: true))
             XCTAssertEqual(delivered.count, 1)
@@ -191,7 +191,7 @@ final class ShadowCaptureTests: XCTestCase {
             clock.advance(byMs: 750)
             let rec = try controller.stopDictation()
 
-            XCTAssertEqual(rec.text, "my email is team@example.com")
+            XCTAssertEqual(rec.text, "my email is team@example.com.")
             XCTAssertTrue(ShadowCapture.shouldSkipDelivery(for: rec))
             XCTAssertEqual(delivered.count, 0, "shadow run must skip clipboard/paste delivery")
             XCTAssertEqual(controller.currentState, .done(charCount: rec.text.count, inserted: false))
@@ -219,7 +219,7 @@ final class ShadowCaptureTests: XCTestCase {
         XCTAssertEqual(metaObj?["sample_rate_hz"] as? Int, 16_000)
         XCTAssertEqual(metaObj?["sample_count"] as? Int, samples.count)
         XCTAssertEqual(metaObj?["language"] as? String, "en")
-        XCTAssertEqual(metaObj?["snippet_expanded_text"] as? String, "my email is team@example.com")
+        XCTAssertEqual(metaObj?["snippet_expanded_text"] as? String, "my email is team@example.com.")
         XCTAssertNil(metaObj?["asr_error"])
     }
 
@@ -305,7 +305,7 @@ final class ShadowCaptureTests: XCTestCase {
             _ = try okController.startDictation(activeTarget: "shadow:ok_slug")
             okAudio.feed(frame: AudioFrame(samples: [0.1, -0.1], sampleRateHz: 16_000))
             let rec = try okController.stopDictation()
-            XCTAssertEqual(rec.text, "still works")
+            XCTAssertEqual(rec.text, "still works.")
         }
     }
 

@@ -580,7 +580,7 @@ final class LongDictationAndRecoveryTests: XCTestCase {
         clock.advance(byMs: 20_000)
 
         let record = try controller.stopDictation()
-        XCTAssertEqual(record.text, "only three words")
+        XCTAssertEqual(record.text, "only three words.")
         XCTAssertEqual(record.durationMs, 20_000)
 
         let recoveryDir = tmpRoot.appendingPathComponent("recovery", isDirectory: true)

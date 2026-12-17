@@ -44,6 +44,7 @@ public final class SpeakController: @unchecked Sendable {
     private var activePaletteID: String = SpeakRuntimeConfig.defaultDisplayPalette
     private var reduceMotionEnabled: Bool = false
     private var cameraOverlayEnabled: Bool = false
+    private var postProcessorConfig: TranscriptPostProcessorConfig = TranscriptPostProcessorConfig()
     private var attachedRmsStreams: [UInt32: RmsShmSlot] = [:]
 
     public static let maxAttachedRmsStreams = 32
@@ -56,7 +57,8 @@ public final class SpeakController: @unchecked Sendable {
         clock: any SpeakClock = SystemUptimeClock(),
         rmsShmSlot: RmsShmSlot? = nil,
         statePublisher: (@Sendable (StatePublishParams) -> Void)? = nil,
-        wallClockMs: @escaping @Sendable () -> UInt64 = SpeakWallClock.nowUnixMs
+        wallClockMs: @escaping @Sendable () -> UInt64 = SpeakWallClock.nowUnixMs,
+        postProcessorConfig: TranscriptPostProcessorConfig = TranscriptPostProcessorConfig()
     ) {
         self.vault = vault
         self.hardMute = hardMute
@@ -66,6 +68,7 @@ public final class SpeakController: @unchecked Sendable {
         self.rmsShmSlot = rmsShmSlot
         self.wallClockMs = wallClockMs
         self.statePublisher = statePublisher
+        self.postProcessorConfig = postProcessorConfig
     }
 
     /// Attaches a validated `stream.open` `shm` (`rms.f32x32.v1`) viewer slot to receive live 32-band RMS frames.
@@ -129,6 +132,16 @@ public final class SpeakController: @unchecked Sendable {
 
     public var isCameraOverlayEnabled: Bool {
         stateLock.withLock { cameraOverlayEnabled }
+    }
+
+    public var currentPostProcessorConfig: TranscriptPostProcessorConfig {
+        stateLock.withLock { postProcessorConfig }
+    }
+
+    public func setPostProcessorConfig(_ config: TranscriptPostProcessorConfig) {
+        stateLock.withLock {
+            postProcessorConfig = config
+        }
     }
 
     public func setCameraOverlayEnabled(_ enabled: Bool) {
@@ -1147,7 +1160,8 @@ public final class SpeakController: @unchecked Sendable {
             do {
                 let snippets = try vault.listSnippets()
                 let expanded = expandSnippets(in: rawTranscriptText, snippets: snippets)
-                transcriptText = TranscriptPostProcessor.process(expanded)
+                let ppConfig = stateLock.withLock { postProcessorConfig }
+                transcriptText = TranscriptPostProcessor.process(expanded, config: ppConfig)
             } catch {
                 writeRecoveryWavBestEffort(recordID: recordID, samples: samples, sampleRateHz: sampleRate, reason: "snippet_lookup_failed")
                 transition(to: .error(code: .vaultFailed, plainMessage: "Snippet lookup failed: \(error)"))

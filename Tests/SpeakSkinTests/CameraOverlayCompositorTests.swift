@@ -536,6 +536,13 @@ final class CameraOverlayCompositorTests: XCTestCase {
         let speakStatus = try dispatcher.dispatchRequest(method: "speak.status", params: [:])
         XCTAssertEqual(speakStatus["camera_overlay"]?.boolValue, true)
 
+        // Toggle speak.normalize_contractions via applyLocalUserSetting -> persists LKG & hot-applies to controller.
+        XCTAssertFalse(controller.currentPostProcessorConfig.normalizeContractions)
+        _ = try dispatcher.applyLocalUserSetting(key: "speak.normalize_contractions", value: .bool(true))
+        XCTAssertTrue(controller.currentPostProcessorConfig.normalizeContractions)
+        let lkgContractions = try XCTUnwrap(SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        XCTAssertTrue(lkgContractions.normalizeContractions)
+
         // Studio ViewModel + WindowController Settings tab wraps in NSScrollView & reflects Camera Overlay + Camera permission.
         let vm = SpeakStudioViewModel(
             actions: SpeakUIActions(dispatcher: dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
