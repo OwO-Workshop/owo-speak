@@ -504,7 +504,7 @@ final class HardMuteAndVaultTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(broker.state.drawCallCount, 2)
         let toggledStop = try controller.handleServiceCall(command: "speak.dictation_toggle", arguments: ["override_text": .string("k1 live dictation")])
         XCTAssertEqual(toggledStop["toggled_to"]?.stringValue, "done")
-        XCTAssertEqual(toggledStop["text"]?.stringValue, "k1 live dictation")
+        XCTAssertEqual(toggledStop["text"]?.stringValue, "k1 live dictation.")
 
         // SpeakHardwareOledRenderer builds compact (< 2 KB) 600x450 RGB565 DrawCmd batches ending in Present.
         let cmds = SpeakHardwareOledRenderer.render(state: .listening(
@@ -548,10 +548,10 @@ final class HardMuteAndVaultTests: XCTestCase {
 
         _ = try controller.startDictation(activeTarget: "live:mic")
         let rec = try controller.stopDictation()
-        XCTAssertEqual(rec.text, "hello from 48k mic")
+        XCTAssertEqual(rec.text, "hello from 48k mic.")
         XCTAssertEqual(spyASR.lastSampleRateHz, 48_000)
         XCTAssertEqual(spyASR.lastSampleCount, 4_800)
-        XCTAssertEqual(deliveredBox.items, ["hello from 48k mic"])
+        XCTAssertEqual(deliveredBox.items, ["hello from 48k mic."])
         XCTAssertEqual(controller.currentState, .done(charCount: rec.text.count, inserted: false))
 
         // 2. resetDoneToIdleIfNeeded transitions .done -> .idle and is a no-op while .listening.
@@ -778,7 +778,7 @@ final class HardMuteAndVaultTests: XCTestCase {
         let samples = (0..<1_600).map { Float(sin(Double($0) * 0.15) * 0.4) }
         audio.feed(frame: AudioFrame(samples: samples, sampleRateHz: 16_000))
         let dictRec = try controller.stopDictation()
-        XCTAssertEqual(dictRec.text, "Reach me at ada@example.com please")
+        XCTAssertEqual(dictRec.text, "Reach me at ada@example.com please.")
 
         // Meeting transcript stays verbatim without dictation snippet expansion.
         _ = try controller.startMeeting(title: "Design Sync")

@@ -97,6 +97,12 @@
         "default": false,
         "x-owo-scope": "product",
         "x-owo-widget": "toggle"
+      },
+      "speak.normalize_contractions": {
+        "type": "boolean",
+        "default": false,
+        "x-owo-scope": "product",
+        "x-owo-widget": "toggle"
       }
     }
   }

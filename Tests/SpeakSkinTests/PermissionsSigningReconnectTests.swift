@@ -554,7 +554,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertNoThrow(try controller.tick())
         XCTAssertTrue(controller.currentState.isListening)
         let saved = try controller.stopDictation()
-        XCTAssertEqual(saved.text, "preserved after disconnect")
+        XCTAssertEqual(saved.text, "preserved after disconnect.")
 
         // 2. Hard lease rejection (CONFLICT) during tick saves recovery WAV before transitioning to .error!
         let conflictTransport = FlakyRenewTransport(mode: .hardConflict)
@@ -597,7 +597,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertNoThrow(try dynamicController.tick())
         XCTAssertTrue(dynamicController.currentState.isListening)
         let dynamicSaved = try dynamicController.stopDictation()
-        XCTAssertEqual(dynamicSaved.text, "survived reconnect")
+        XCTAssertEqual(dynamicSaved.text, "survived reconnect.")
 
         // Live recording where owod restarts and mints a fresh Tier 3 lease_id adopts cleanly!
         _ = try dynamicController.startDictation()

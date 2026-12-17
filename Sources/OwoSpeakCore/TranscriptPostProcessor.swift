@@ -2,10 +2,16 @@ import Foundation
 
 /// Configuration for deterministic transcript post-processing stages.
 ///
-/// Follow-up post-processing tickets (`#65` punctuation/casing/contractions, `#67` disfluencies)
-/// extend this value type with opt-in flags while keeping the pipeline pure and zero-network.
+/// Follow-up post-processing tickets (`#67` disfluencies) extend this value type
+/// with opt-in flags while keeping the pipeline pure and zero-network.
 public struct TranscriptPostProcessorConfig: Sendable, Equatable {
-    public init() {}
+    /// Opt-in spoken contraction normalization (e.g., `wanna` -> `want to`, `gonna` -> `going to`).
+    /// Defaults to `false` so spoken transcripts remain verbatim unless explicitly enabled.
+    public var normalizeContractions: Bool
+
+    public init(normalizeContractions: Bool = false) {
+        self.normalizeContractions = normalizeContractions
+    }
 }
 
 /// Pure, deterministic, zero-network (Zone B1) transcript post-processing pipeline.
@@ -16,11 +22,17 @@ public enum TranscriptPostProcessor {
     public typealias Stage = @Sendable (String, TranscriptPostProcessorConfig) -> String
 
     /// Ordered default post-processing stages.
+    /// Token stages (`#63`) run first so canonical hardware tokens, function keys, and modifier chords
+    /// are preserved by subsequent contraction, lead-in, capitalization, and punctuation stages (`#65`).
     public static let defaultStages: [Stage] = [
         { text, _ in normalizeFunctionKeys(text) },
         { text, _ in normalizeHardwareTokens(text) },
         { text, _ in normalizeModifierChords(text) },
         { text, _ in normalizeHyphenatedModifiers(text) },
+        { text, config in config.normalizeContractions ? normalizeContractions(text) : text },
+        { text, _ in formatNoteLeadIns(text) },
+        { text, _ in suppressFalseMidSentenceCapitalization(text) },
+        { text, _ in restoreTerminalPunctuation(text) },
     ]
 
     /// Runs all configured post-processing stages in deterministic order.
@@ -367,6 +379,427 @@ public enum TranscriptPostProcessor {
         return out
     }
 
+    // MARK: - Stage 5: Opt-In Spoken Contraction Normalization (R-05 / #65)
+
+    private static let informalContractionMap: [String: String] = [
+        "wanna": "want to",
+        "gonna": "going to",
+        "gotta": "got to",
+        "kinda": "kind of",
+        "sorta": "sort of",
+        "outta": "out of",
+        "dunno": "don't know",
+        "lemme": "let me",
+        "gimme": "give me",
+        "tryna": "trying to",
+        "coulda": "could have",
+        "woulda": "would have",
+        "shoulda": "should have",
+        "musta": "must have",
+        "oughta": "ought to",
+        "hafta": "have to",
+        "betcha": "bet you",
+    ]
+
+    /// Expands informal spoken contractions (e.g., `wanna` -> `want to`, `gonna` -> `going to`)
+    /// while preserving original casing, standard English contractions (`don't`, `it's`), and identifiers/paths.
+    public static func normalizeContractions(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        let segments = tokenize(text)
+        var out = ""
+        out.reserveCapacity(text.count + 16)
+
+        for i in 0..<segments.count {
+            guard case .word(let word) = segments[i],
+                  let expansion = informalContractionMap[word.lowercased()],
+                  !isAttachedToIdentifierOrPath(segments, wordStart: i, wordEnd: i) else {
+                out.append(segments[i].text)
+                continue
+            }
+            out.append(applyWordCase(from: word, to: expansion))
+        }
+        return out
+    }
+
+    // MARK: - Stage 6: Note: and Also note: Lead-Ins (R-05 / #65)
+
+    private static let nonLeadInNoteFollowers: Set<String> = [
+        "that", "to", "taking", "pad", "pads", "app", "apps", "card", "cards",
+        "book", "books", "worthy", "paper", "sheet", "sheets", "in", "on",
+        "at", "of", "for", "from", "about", "with", "by", "as", "or", "and",
+    ]
+
+    private static let bareNoteClauseStarters: Set<String> = [
+        "this", "these", "those", "we", "it", "you", "they", "there", "here",
+        "the", "if", "when", "all", "some", "no", "not", "please", "do", "don",
+        "make", "check", "remember", "ensure", "verify", "keep", "use", "only",
+        "never", "always", "can", "could", "should", "must", "need", "needs",
+    ]
+
+    private static let lowercaseTechnicalIdentifiers: Set<String> = [
+        "owod", "xcodebuild", "launchctl", "swiftc", "swiftpm",
+    ]
+
+    /// Formats sentence- and line-initial `Note:` and `Also note:` lead-ins consistently,
+    /// preserving mid-sentence uses (`Take a note...`) and grammatical clauses (`Note that...`, `Note to self...`).
+    public static func formatNoteLeadIns(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        let segments = tokenize(text)
+        var out = ""
+        out.reserveCapacity(text.count + 8)
+        var i = 0
+        var atBoundary = true
+
+        while i < segments.count {
+            if atBoundary, case .word(let first) = segments[i] {
+                let firstLower = first.lowercased()
+                var canonicalLead: String?
+                var noteWordIndex: Int?
+
+                if firstLower == "also",
+                   i + 2 < segments.count,
+                   case .other(let midSpace) = segments[i + 1], isHorizontalSpace(midSpace),
+                   case .word(let second) = segments[i + 2], second.lowercased() == "note" {
+                    canonicalLead = "Also note"
+                    noteWordIndex = i + 2
+                } else if firstLower == "note" {
+                    canonicalLead = "Note"
+                    noteWordIndex = i
+                }
+
+                if let lead = canonicalLead,
+                   let noteIdx = noteWordIndex,
+                   noteIdx + 2 < segments.count,
+                   case .other(let sep) = segments[noteIdx + 1],
+                   case .word(let bodyWord) = segments[noteIdx + 2] {
+                    let isAlsoNote = (lead == "Also note")
+                    if shouldRewriteNoteLeadIn(
+                        sep: sep,
+                        bodyWord: bodyWord,
+                        isAlsoNote: isAlsoNote
+                    ) {
+                        out.append(lead)
+                        out.append(": ")
+                        let formattedBody = shouldCapitalizeAfterNoteLeadIn(
+                            bodyWord,
+                            at: noteIdx + 2,
+                            segments: segments
+                        ) ? capitalizeFirstLetter(bodyWord) : bodyWord
+                        out.append(formattedBody)
+                        i = noteIdx + 3
+                        atBoundary = false
+                        continue
+                    }
+                }
+            }
+
+            let seg = segments[i]
+            out.append(seg.text)
+            switch seg {
+            case .word:
+                atBoundary = false
+            case .other(let s):
+                if isSentenceOrLineBoundary(
+                    s,
+                    nextSegment: i + 1 < segments.count ? segments[i + 1] : nil,
+                    treatColonAsBoundary: false
+                ) {
+                    atBoundary = true
+                }
+            }
+            i += 1
+        }
+
+        return out
+    }
+
+    // MARK: - Stage 7: False Mid-Sentence Capitalization Suppression (R-05 / #65)
+
+    /// Closed-class function words, contractions, and common non-proper clause starters that
+    /// Apple `Speech.framework` falsely capitalizes after brief mid-sentence pauses.
+    /// Excludes `I`/`I'm`/`I've`/`I'll`/`I'd`, `May` (month), and proper nouns; `a`, `will`, and `no`
+    /// use additional contextual guards.
+    private static let falseMidSentenceCapitalWords: Set<String> = [
+        // Coordinating & subordinating conjunctions
+        "and", "but", "or", "nor", "so", "yet", "because", "although", "though",
+        "while", "whereas", "unless", "until", "since", "whether", "before",
+        "after", "once", "whenever", "wherever", "if", "as", "than", "that",
+        // Articles & determiners
+        "the", "an", "this", "these", "those", "some", "any", "every", "each",
+        "both", "either", "neither", "many", "much", "most", "several", "few",
+        "such", "another", "other",
+        // Pronouns & possessives (excluding standalone I and I-contractions)
+        "you", "your", "yours", "yourself", "he", "him", "his", "himself",
+        "she", "her", "hers", "herself", "it", "its", "itself",
+        "we", "us", "our", "ours", "ourselves",
+        "they", "them", "their", "theirs", "themselves",
+        "me", "my", "mine", "myself",
+        "who", "whom", "whose", "which", "what", "whatever", "whoever", "whichever",
+        "someone", "somebody", "something", "anyone", "anybody", "anything",
+        "everyone", "everybody", "everything", "nobody", "nothing",
+        // Prepositions
+        "in", "on", "at", "to", "for", "of", "with", "without", "by", "from",
+        "into", "onto", "about", "above", "across", "against", "along", "among",
+        "around", "behind", "below", "beneath", "beside", "between", "beyond",
+        "during", "except", "inside", "near", "off", "out", "outside", "over",
+        "past", "through", "throughout", "toward", "towards", "under",
+        "underneath", "up", "upon", "via", "within",
+        // Auxiliaries, modals & contractions (excluding May and context-guarded Will)
+        "is", "am", "are", "was", "were", "be", "been", "being",
+        "have", "has", "had", "having", "do", "does", "did", "doing",
+        "would", "shall", "should", "can", "could", "might", "must",
+        "isn't", "aren't", "wasn't", "weren't", "haven't", "hasn't", "hadn't",
+        "don't", "doesn't", "didn't", "won't", "wouldn't", "shouldn't",
+        "can't", "cannot", "couldn't", "mightn't", "mustn't",
+        "it's", "that's", "there's", "here's", "what's", "who's", "let's",
+        "we're", "we've", "we'll", "we'd", "they're", "they've", "they'll", "they'd",
+        "you're", "you've", "you'll", "you'd", "he's", "she's", "he'll", "she'll", "he'd", "she'd",
+        // Adverbs & pause connectors
+        "then", "also", "just", "only", "even", "still", "already", "always",
+        "never", "often", "usually", "sometimes", "really", "very", "quite",
+        "rather", "pretty", "too", "here", "there", "where", "when", "why",
+        "how", "now", "soon", "again", "instead", "otherwise", "however",
+        "therefore", "moreover", "furthermore", "meanwhile", "actually",
+        "basically", "probably", "definitely", "maybe", "perhaps", "not",
+        "please", "especially", "specifically", "currently", "simply",
+        "directly", "quickly", "slowly", "finally", "eventually", "immediately",
+        "automatically", "manually", "locally", "mostly", "nearly", "almost",
+        "roughly", "exactly",
+        // High-frequency non-proper clause verbs
+        "want", "wanted", "wants", "need", "needed", "needs",
+        "make", "makes", "made", "making", "take", "takes", "took", "taking",
+        "get", "gets", "got", "getting", "give", "gives", "gave", "giving",
+        "use", "uses", "used", "using", "try", "tries", "tried", "trying",
+        "keep", "keeps", "kept", "keeping", "check", "checks", "checked", "checking",
+        "run", "runs", "ran", "running", "see", "sees", "saw", "seeing",
+        "know", "knows", "knew", "think", "thinks", "thought",
+        "look", "looks", "looked", "looking", "work", "works", "worked", "working",
+        "go", "goes", "went", "going", "come", "comes", "came", "coming",
+        "put", "puts", "putting", "set", "sets", "setting", "let", "lets", "letting",
+        "add", "adds", "added", "adding", "remove", "removes", "removed", "removing",
+        "fix", "fixes", "fixed", "fixing", "build", "builds", "built", "building",
+        "test", "tests", "tested", "testing", "start", "starts", "started", "starting",
+        "stop", "stops", "stopped", "stopping", "open", "opens", "opened", "opening",
+        "close", "closes", "closed", "closing", "send", "sends", "sent", "sending",
+        "read", "reads", "reading", "write", "writes", "wrote", "writing",
+        "find", "finds", "found", "finding", "show", "shows", "showed", "showing",
+        "tell", "tells", "told", "telling", "say", "says", "said", "saying",
+        "call", "calls", "called", "calling", "move", "moves", "moved", "moving",
+        "click", "clicks", "clicked", "clicking", "press", "presses", "pressed", "pressing",
+        "type", "types", "typed", "typing", "verify", "ensure",
+    ]
+
+    private static let labelHeadNounsBeforeA: Set<String> = [
+        "option", "plan", "grade", "type", "section", "part", "model", "usb",
+        "class", "zone", "version", "test", "step", "tier", "phase", "group",
+        "team", "node", "port", "pin", "channel", "track", "slot", "column",
+        "row", "key", "level", "stage", "case", "item", "point", "line",
+        "side", "end", "list", "set", "box", "unit", "file", "tab", "mode",
+        "path", "drive", "bank", "card", "block", "field", "value", "series",
+        "format", "category", "appendix", "figure", "table", "chart", "room",
+        "gate", "terminal", "route", "suite", "floor", "wing",
+    ]
+
+    private static let subjectPronounsBeforeWill: Set<String> = [
+        "i", "we", "you", "they", "he", "she", "it", "that", "this",
+        "there", "who", "what", "which", "everyone", "somebody", "nobody",
+    ]
+
+    /// Suppresses pause-induced false mid-sentence capitalization on closed-class words and common
+    /// non-proper clause starters while preserving proper nouns, standalone `I`, acronyms,
+    /// `camelCase`/`PascalCase`, technical tokens, chords, and paths/identifiers.
+    public static func suppressFalseMidSentenceCapitalization(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        let segments = tokenize(text)
+        var out = ""
+        out.reserveCapacity(text.count)
+        var i = 0
+        var atBoundary = true
+
+        while i < segments.count {
+            guard case .word(let word) = segments[i] else {
+                let sep = segments[i].text
+                out.append(sep)
+                if isSentenceOrLineBoundary(
+                    sep,
+                    nextSegment: i + 1 < segments.count ? segments[i + 1] : nil,
+                    treatColonAsBoundary: true
+                ) {
+                    atBoundary = true
+                }
+                i += 1
+                continue
+            }
+
+            // Treat apostrophe-joined contractions ("It's", "I'm", "Sarah's") as a single unit.
+            let hasContractionSuffix: Bool
+            let wordEnd: Int
+            let fullLower: String
+            if i + 2 < segments.count,
+               case .other(let apos) = segments[i + 1], (apos == "'" || apos == "\u{2019}"),
+               case .word(let suffix) = segments[i + 2] {
+                hasContractionSuffix = true
+                wordEnd = i + 2
+                fullLower = "\(word.lowercased())'\(suffix.lowercased())"
+            } else {
+                hasContractionSuffix = false
+                wordEnd = i
+                fullLower = word.lowercased()
+            }
+
+            let shouldLowercase: Bool
+            if !atBoundary,
+               word != "I",
+               isStrictTitleCaseWord(word),
+               (!hasContractionSuffix || isAllLowercaseASCII(segments[wordEnd].text)),
+               !isAttachedToIdentifierOrPath(segments, wordStart: i, wordEnd: wordEnd) {
+                if fullLower == "a" {
+                    let prevWord = previousHorizontalWord(segments, before: i)
+                    let nextWord = nextHorizontalWord(segments, after: wordEnd)
+                    shouldLowercase = nextWord != nil && !(prevWord.map { labelHeadNounsBeforeA.contains($0) } ?? false)
+                } else if fullLower == "will" {
+                    let prevWord = previousHorizontalWord(segments, before: i)
+                    shouldLowercase = prevWord.map { subjectPronounsBeforeWill.contains($0) } ?? false
+                } else if fullLower == "no" {
+                    let nextIsDotOrDigit: Bool = {
+                        if wordEnd + 1 < segments.count,
+                           case .other(let sep) = segments[wordEnd + 1], sep.hasPrefix(".") {
+                            return true
+                        }
+                        if let nextWord = nextHorizontalWord(segments, after: wordEnd),
+                           nextWord.first?.isNumber == true {
+                            return true
+                        }
+                        return false
+                    }()
+                    shouldLowercase = !nextIsDotOrDigit
+                } else {
+                    shouldLowercase = falseMidSentenceCapitalWords.contains(fullLower)
+                }
+            } else {
+                shouldLowercase = false
+            }
+
+            if shouldLowercase {
+                out.append(word.lowercased())
+            } else {
+                out.append(word)
+            }
+            if hasContractionSuffix {
+                out.append(segments[i + 1].text)
+                out.append(segments[i + 2].text)
+                i += 3
+            } else {
+                i += 1
+            }
+            atBoundary = false
+        }
+
+        return out
+    }
+
+    // MARK: - Stage 8: Terminal Punctuation Restoration (R-05 / #65)
+
+    private static let directQuestionAuxiliaries: Set<String> = [
+        "is", "are", "was", "were", "am", "does", "did", "can", "could",
+        "will", "would", "shall", "should", "might", "has", "had",
+        "isn't", "aren't", "wasn't", "weren't", "doesn't", "didn't",
+        "can't", "couldn't", "won't", "wouldn't", "shouldn't",
+        "haven't", "hasn't", "hadn't",
+    ]
+
+    private static let doHaveQuestionSubjects: Set<String> = [
+        "you", "we", "they", "i", "it", "he", "she", "the", "this", "that",
+        "these", "those", "my", "our", "your", "their", "any", "all",
+        "people", "users", "tests",
+    ]
+
+    private static let whQuestionContractions: Set<String> = [
+        "what's", "when's", "where's", "who's", "why's", "how's",
+    ]
+
+    private static let whQuestionWords: Set<String> = [
+        "what", "when", "where", "who", "whom", "whose", "which", "why", "how",
+    ]
+
+    private static let whAuxiliaryFollowers: Set<String> = [
+        "is", "are", "was", "were", "do", "does", "did", "can", "could",
+        "will", "would", "shall", "should", "have", "has", "had",
+        "isn't", "aren't", "wasn't", "weren't", "don't", "doesn't", "didn't",
+        "can't", "couldn't", "won't", "wouldn't", "shouldn't",
+        "haven't", "hasn't", "hadn't",
+    ]
+
+    private static let whDirectQuestionFollowers: Set<String> = [
+        "about", "else", "if", "next", "now", "happened", "went", "caused",
+        "makes", "takes", "goes", "comes", "means", "gives", "needs", "works",
+        "broke", "changed", "failed", "much", "many", "long", "far", "often",
+        "fast", "soon", "old", "big", "high", "tall", "deep", "wide", "come",
+        "time", "kind", "type", "sort", "color", "version", "port", "branch",
+        "file", "model", "one", "ones", "way", "day", "year", "part", "step",
+        "key", "shortcut",
+    ]
+
+    private static let subjectPronouns: Set<String> = [
+        "i", "we", "you", "they", "he", "she", "it",
+    ]
+
+    private static let questionLeadInterjections: Set<String> = [
+        "hey", "hi", "hello", "ok", "okay", "wait", "well", "so", "actually",
+        "sorry", "btw", "excuse me", "by the way", "quick question",
+    ]
+
+    private static let questionTagEndings: [String] = [
+        ", right", ", isn't it", ", aren't they", ", aren't you",
+        ", don't you", ", doesn't it", ", didn't it", ", didn't you",
+        ", won't it", ", won't you", ", can't we", ", can't you",
+        ", shouldn't we", ", shouldn't it", ", wouldn't it", ", wouldn't you",
+        ", correct", ", huh",
+    ]
+
+    /// Restores missing terminal `.` or `?` on multi-word dictation utterances without
+    /// double-punctuating existing terminal marks or corrupting single tokens, bare chords, or trailing URLs.
+    public static func restoreTerminalPunctuation(_ text: String) -> String {
+        guard let lastNonWSIdx = text.lastIndex(where: { !$0.isWhitespace }) else {
+            return text
+        }
+        let trimmedEnd = text[...lastNonWSIdx]
+        let lastChar = text[lastNonWSIdx]
+
+        if isTerminalPunctuationChar(lastChar) {
+            return text
+        }
+        // Respect closing quotes/parens that already wrap terminal punctuation (e.g. `He said "hello."`).
+        if isClosingWrapperChar(lastChar),
+           lastNonWSIdx > text.startIndex,
+           isTerminalPunctuationChar(text[text.index(before: lastNonWSIdx)]) {
+            return text
+        }
+
+        let trimmed = trimmedEnd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return text }
+
+        // Do not append punctuation to bare trailing URLs.
+        if let lastToken = trimmed.split(whereSeparator: \.isWhitespace).last {
+            let lowerToken = lastToken.lowercased()
+            if lowerToken.hasPrefix("http://") || lowerToken.hasPrefix("https://") {
+                return text
+            }
+        }
+
+        let finalSentence = extractFinalSentence(from: trimmed)
+        let finalWordCount = finalSentence.split(whereSeparator: \.isWhitespace).count
+        // Require >= 2 whitespace-delimited tokens so bare single tokens/shortcuts (`F12`, `ESP32`, `Command-O`) stay unpunctuated.
+        guard finalWordCount >= 2 else { return text }
+
+        let mark = isQuestionClause(finalSentence) ? "?" : "."
+        let insertAt = text.index(after: lastNonWSIdx)
+        var out = String(text[..<insertAt])
+        out.append(mark)
+        out.append(contentsOf: text[insertAt...])
+        return out
+    }
+
     // MARK: - Private Tokenization & Helpers
 
     private enum Segment {
@@ -592,5 +1025,229 @@ public enum TranscriptPostProcessor {
             }
             return true
         }
+    }
+
+    // MARK: - Private Helpers for Stages 5-8 (R-05 / #65)
+
+    private static func isStrictTitleCaseWord(_ word: String) -> Bool {
+        guard let first = word.first, first.isASCII && first.isUppercase else { return false }
+        return word.dropFirst().allSatisfy { $0.isASCII && $0.isLowercase }
+    }
+
+    private static func isAllLowercaseASCII(_ word: String) -> Bool {
+        !word.isEmpty && word.allSatisfy { $0.isASCII && $0.isLowercase }
+    }
+
+    private static func applyWordCase(from source: String, to replacement: String) -> String {
+        guard !source.isEmpty else { return replacement }
+        let letters = source.filter(\.isLetter)
+        if !letters.isEmpty && letters.allSatisfy(\.isUppercase) && letters.count > 1 {
+            return replacement.uppercased()
+        }
+        if source.first?.isUppercase == true {
+            return capitalizeFirstLetter(replacement)
+        }
+        return replacement
+    }
+
+    private static func capitalizeFirstLetter(_ text: String) -> String {
+        guard let first = text.first else { return text }
+        return String(first).uppercased() + text.dropFirst()
+    }
+
+    private static func isAttachedToIdentifierOrPath(
+        _ segments: [Segment],
+        wordStart: Int,
+        wordEnd: Int
+    ) -> Bool {
+        if wordStart > 0, case .other(let left) = segments[wordStart - 1], let last = left.last {
+            if "-/\\_.@:#$`'\u{2019}".contains(last) {
+                return true
+            }
+        }
+        return isAttachedOnRightToIdentifierOrPath(segments, wordEnd: wordEnd)
+    }
+
+    private static func isAttachedOnRightToIdentifierOrPath(
+        _ segments: [Segment],
+        wordEnd: Int
+    ) -> Bool {
+        if wordEnd + 1 < segments.count, case .other(let right) = segments[wordEnd + 1], let first = right.first {
+            if "-/\\_@`'\u{2019}".contains(first) {
+                return true
+            }
+            if first == ".",
+               right.count == 1,
+               wordEnd + 2 < segments.count,
+               case .word = segments[wordEnd + 2] {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isSentenceOrLineBoundary(
+        _ separator: String,
+        nextSegment: Segment?,
+        treatColonAsBoundary: Bool
+    ) -> Bool {
+        if separator.contains("\n") || separator.contains("\r") {
+            return true
+        }
+        let endsWithSpace = separator.last?.isWhitespace == true
+        if !endsWithSpace && nextSegment != nil {
+            // Opening quote immediately after sentence/comma/colon + space (e.g. `He said, "And`).
+            if let last = separator.last, (last == "\"" || last == "\u{201C}") {
+                let beforeQuote = separator.dropLast().trimmingCharacters(in: .whitespaces)
+                if beforeQuote.isEmpty || beforeQuote.last.map({ ".?!,:".contains($0) }) == true {
+                    return true
+                }
+            }
+            return false
+        }
+        for ch in separator {
+            if ch == "." || ch == "?" || ch == "!" || ch == "\u{2026}" {
+                return true
+            }
+            if treatColonAsBoundary && ch == ":" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func shouldRewriteNoteLeadIn(
+        sep: String,
+        bodyWord: String,
+        isAlsoNote: Bool
+    ) -> Bool {
+        guard !sep.contains("\n") && !sep.contains("\r") else { return false }
+        let trimmedSep = sep.trimmingCharacters(in: .whitespaces)
+        if trimmedSep == ":" || trimmedSep == "," || trimmedSep == "." ||
+           trimmedSep == "-" || trimmedSep == "\u{2014}" || trimmedSep == "\u{2013}" {
+            return true
+        }
+        guard isHorizontalSpace(sep) else { return false }
+        let lowerBody = bodyWord.lowercased()
+        if nonLeadInNoteFollowers.contains(lowerBody) {
+            return false
+        }
+        if isAlsoNote {
+            return true
+        }
+        // Bare `Note <word>`: require a clear clause starter or capitalized pause-split word.
+        if bodyWord.first?.isUppercase == true {
+            return true
+        }
+        return bareNoteClauseStarters.contains(lowerBody)
+    }
+
+    private static func shouldCapitalizeAfterNoteLeadIn(
+        _ word: String,
+        at index: Int,
+        segments: [Segment]
+    ) -> Bool {
+        guard isAllLowercaseASCII(word), !lowercaseTechnicalIdentifiers.contains(word) else {
+            return false
+        }
+        var wordEnd = index
+        if index + 2 < segments.count,
+           case .other(let apos) = segments[index + 1], (apos == "'" || apos == "\u{2019}"),
+           case .word(let suffix) = segments[index + 2], isAllLowercaseASCII(suffix) {
+            wordEnd = index + 2
+        }
+        return !isAttachedOnRightToIdentifierOrPath(segments, wordEnd: wordEnd)
+    }
+
+    private static func isTerminalPunctuationChar(_ ch: Character) -> Bool {
+        ch == "." || ch == "?" || ch == "!" || ch == "\u{2026}" || ch == ":" || ch == ";"
+    }
+
+    private static func isClosingWrapperChar(_ ch: Character) -> Bool {
+        ch == "\"" || ch == "'" || ch == "\u{201D}" || ch == "\u{2019}" || ch == ")" || ch == "]"
+    }
+
+    private static func extractFinalSentence(from trimmed: String) -> String {
+        var boundaryAfter: String.Index = trimmed.startIndex
+        var idx = trimmed.startIndex
+        while idx < trimmed.endIndex {
+            let ch = trimmed[idx]
+            let next = trimmed.index(after: idx)
+            if ch == "\n" || ch == "\r" {
+                boundaryAfter = next
+            } else if (ch == "." || ch == "?" || ch == "!" || ch == "\u{2026}"),
+                      next < trimmed.endIndex,
+                      trimmed[next].isWhitespace {
+                boundaryAfter = next
+            }
+            idx = next
+        }
+        return trimmed[boundaryAfter...].trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isQuestionClause(_ sentence: String) -> Bool {
+        var clause = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerClause = clause.lowercased()
+        if lowerClause.hasPrefix("also note:") {
+            clause = String(clause.dropFirst("also note:".count)).trimmingCharacters(in: .whitespaces)
+        } else if lowerClause.hasPrefix("note:") {
+            clause = String(clause.dropFirst("note:".count)).trimmingCharacters(in: .whitespaces)
+        }
+        guard !clause.isEmpty else { return false }
+
+        let normalizedApostrophes = clause.replacingOccurrences(of: "\u{2019}", with: "'")
+        let lowerNormalized = normalizedApostrophes.lowercased()
+
+        // 1. Tag questions (", right", ", doesn't it", ", isn't it", etc.).
+        for tag in questionTagEndings where lowerNormalized.hasSuffix(tag) {
+            return true
+        }
+
+        // 2. Strip optional leading interjection before comma ("Hey, how does this work").
+        var effectiveClause = lowerNormalized
+        if let commaIdx = effectiveClause.firstIndex(of: ",") {
+            let lead = effectiveClause[..<commaIdx].trimmingCharacters(in: .whitespaces)
+            if questionLeadInterjections.contains(lead) {
+                effectiveClause = effectiveClause[effectiveClause.index(after: commaIdx)...]
+                    .trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        let words = effectiveClause
+            .split(whereSeparator: \.isWhitespace)
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ",;:\"'()[]{}")) }
+            .filter { !$0.isEmpty }
+        guard words.count >= 2 else { return false }
+
+        let first = words[0]
+        let second = words[1]
+
+        if directQuestionAuxiliaries.contains(first) {
+            return true
+        }
+        if first == "do" || first == "don't" || first == "have" {
+            return doHaveQuestionSubjects.contains(second)
+        }
+        if first == "may" {
+            return second == "i" || second == "we"
+        }
+        if whQuestionContractions.contains(first) {
+            return !effectiveClause.contains(",")
+        }
+        if whQuestionWords.contains(first) {
+            guard !effectiveClause.contains(",") else { return false }
+            if first == "who" || first == "whom" || first == "whose" {
+                return !subjectPronouns.contains(second)
+            }
+            if whAuxiliaryFollowers.contains(second) || whDirectQuestionFollowers.contains(second) {
+                return true
+            }
+            if words.count >= 3,
+               !subjectPronouns.contains(second),
+               whAuxiliaryFollowers.contains(words[2]) {
+                return true
+            }
+        }
+        return false
     }
 }
