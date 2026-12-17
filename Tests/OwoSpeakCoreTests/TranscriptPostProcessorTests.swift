@@ -666,7 +666,11 @@ final class TranscriptPostProcessorTests: XCTestCase {
             "First line.\nSecond line"
         )
         XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("um, let's check"), "let's check")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("  Um, let's check"), "  Let's check")
         XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Um, owod is running"), "owod is running")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("(um, check this)"), "(check this)")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Check (um, the logs) now"), "Check (the logs) now")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Check (the logs, um) now"), "Check (the logs) now")
 
         // Mid-sentence fillers leave no stray commas or double spaces
         XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I think, um, we should ship"), "I think we should ship")
@@ -781,6 +785,14 @@ final class TranscriptPostProcessorTests: XCTestCase {
         XCTAssertEqual(
             TranscriptPostProcessor.filterDisfluencies("Check the logs on the client, or rather the server"),
             "Check the logs on the server"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Deploy to foo-bar, or rather baz-qux"),
+            "Deploy to baz-qux"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Open main.swift, or rather app.swift"),
+            "Open app.swift"
         )
 
         // `I mean` self-corrections

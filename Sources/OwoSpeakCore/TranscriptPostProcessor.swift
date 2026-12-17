@@ -181,10 +181,16 @@ public enum TranscriptPostProcessor {
                     out.removeLast(leftSep.count)
                 }
 
+                let leftIsLeadingWhitespaceOnly = (prevWordIndex == nil)
+                    && (leftSep.map { isHorizontalSpace($0) } ?? false)
+                let leftIsOpeningWrapper = leftSep.map { isOpeningWrapperForFiller($0) } ?? false
                 let leftIsClauseOrLineStart = (firstFillerIdx == 0)
+                    || leftIsLeadingWhitespaceOnly
+                    || leftIsOpeningWrapper
                     || (leftSep.map { isClauseOrLineBoundaryForFiller($0) } ?? false)
                 let leftIsSentenceStart = (firstFillerIdx == 0)
-                    || (leftSep.map { isSentenceOrLineBoundary($0, nextSegment: segments[firstFillerIdx], treatColonAsBoundary: false) } ?? false)
+                    || leftIsLeadingWhitespaceOnly
+                    || (!leftIsOpeningWrapper && (leftSep.map { isSentenceOrLineBoundary($0, nextSegment: segments[firstFillerIdx], treatColonAsBoundary: false) } ?? false))
 
                 if leftIsClauseOrLineStart {
                     if let nextWordIdx, let rightSep {
@@ -468,19 +474,27 @@ public enum TranscriptPostProcessor {
 
             let retractUnitIdx = parallelAnchorIdx ?? (k - 1)
             let retractUnit = units[retractUnitIdx]
+            let retractStartSeg = parallelAnchorIdx != nil
+                ? retractUnit.startSeg
+                : expandLeftAcrossCompoundToken(segments, from: retractUnit.startSeg)
 
             // Avoid overlapping an already-scheduled restart edit.
-            if let prevEdit = edits.last, retractUnit.startSeg < prevEdit.replacementStartSeg {
+            if let prevEdit = edits.last, retractStartSeg < prevEdit.replacementStartSeg {
                 k += 1
                 continue
             }
 
-            let preserveCap = isUnitAtSentenceStart(retractUnit, segments: segments)
-                && retractUnit.text.first?.isUppercase == true
+            let retractStartsSentence: Bool = {
+                guard retractStartSeg > 0 else { return true }
+                guard case .other(let left) = segments[retractStartSeg - 1] else { return false }
+                return isSentenceOrLineBoundary(left, nextSegment: segments[retractStartSeg], treatColonAsBoundary: true)
+            }()
+            let preserveCap = retractStartsSentence
+                && segments[retractStartSeg].text.first?.isUppercase == true
                 && shouldCapitalizeAfterNoteLeadIn(segments[yFirst.startSeg].text, at: yFirst.startSeg, segments: segments)
 
             edits.append(RestartEdit(
-                retractStartSeg: retractUnit.startSeg,
+                retractStartSeg: retractStartSeg,
                 replacementStartSeg: yFirst.startSeg,
                 capitalizeReplacementFirst: preserveCap
             ))
@@ -1742,15 +1756,18 @@ public enum TranscriptPostProcessor {
     }
 
     private static func isFillerRunBridge(_ sep: String) -> Bool {
-        guard !sep.isEmpty, !sep.contains("\n"), !sep.contains("\r") else { return false }
-        let trimmed = sep.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
-        return trimmed.isEmpty || trimmed == "," || trimmed == "..." || trimmed == "\u{2026}"
+        !sep.isEmpty && isDroppablePostFillerSep(sep)
     }
 
     private static func isDroppablePostFillerSep(_ sep: String) -> Bool {
         guard !sep.contains("\n"), !sep.contains("\r") else { return false }
         let trimmed = sep.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
         return trimmed.isEmpty || trimmed == "," || trimmed == "..." || trimmed == "\u{2026}"
+    }
+
+    private static func isOpeningWrapperForFiller(_ sep: String) -> Bool {
+        guard let last = trimTrailingHorizontalSpaces(sep).last else { return false }
+        return last == "(" || last == "[" || last == "{"
     }
 
     private static func isClauseOrLineBoundaryForFiller(_ sep: String) -> Bool {
@@ -1777,7 +1794,7 @@ public enum TranscriptPostProcessor {
         if trimmed == "..." || trimmed == "\u{2026}" {
             return false
         }
-        return first == "." || first == "?" || first == "!"
+        return first == "." || first == "?" || first == "!" || first == ")" || first == "]" || first == "}"
     }
 
     private static func trimTrailingHorizontalSpaces(_ text: String) -> String {
@@ -1970,6 +1987,19 @@ public enum TranscriptPostProcessor {
         default:
             return nil
         }
+    }
+
+    private static func expandLeftAcrossCompoundToken(_ segments: [Segment], from startSeg: Int) -> Int {
+        var cursor = startSeg
+        while cursor >= 2,
+              case .other(let joiner) = segments[cursor - 1],
+              joiner.count == 1,
+              let ch = joiner.first,
+              "-./\\_@:".contains(ch),
+              isWordSegment(segments[cursor - 2]) {
+            cursor -= 2
+        }
+        return cursor
     }
 
     private static func findParallelAnchorIndex(
