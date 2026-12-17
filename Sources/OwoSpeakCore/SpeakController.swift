@@ -116,11 +116,6 @@ public final class SpeakController: @unchecked Sendable {
         hardMute.exitListening(reason: "controller.deinit")
     }
 
-    /// Pre-warms the audio capture source (no-op for fixture sources; avoids cold AVAudioEngine startup).
-    public func prewarmAudioCapture() {
-        audioSource.prewarm()
-    }
-
     public var currentState: SpeakState {
         stateLock.withLock { state }
     }
@@ -1049,63 +1044,54 @@ public final class SpeakController: @unchecked Sendable {
         context: CallContext?
     ) throws -> ActiveOverlayLease {
         let startMs = clock.nowMs()
-        stateLock.withLock {
-            listeningStartedAtMs = startMs
-            listeningTarget = activeTarget
-            listeningLanguage = language
-            capturedSampleRateHz = 16_000
-            didReceiveFrameSampleRate = false
-            activeMeeting = meeting
-        }
 
-        // Overlap Tier 3 OLED overlay lease + hard-mute acquisition with audio capture startup so
-        // leading speech is buffered immediately instead of waiting serially behind owod RPCs.
-        // Fail-closed rollback still holds strictly if either side fails.
+        // Overlap audio capture startup on `startupQueue` with Tier 3 OLED overlay lease + hard-mute
+        // acquisition on the caller thread so `InboundPublishQueue.executeSync` stays on `serveThread`
+        // (zero deadlock over `owod.sock`) while leading speech is buffered immediately.
         let group = DispatchGroup()
-        let hardMuteBox = LockedResultBox<ActiveOverlayLease>()
-        let hardMuteRef = hardMute
+        let captureBox = LockedResultBox<Void>()
+        let sourceRef = audioSource
         group.enter()
-        startupQueue.async {
-            hardMuteBox.set(Result {
-                try hardMuteRef.enterListening(title: title, activeTarget: activeTarget, context: context)
+        startupQueue.async { [weak self] in
+            captureBox.set(Result {
+                try sourceRef.startCapture { [weak self] frame in
+                    self?.onAudioFrame(frame)
+                }
             })
             group.leave()
         }
 
-        let captureResult = Result {
-            try audioSource.startCapture { [weak self] frame in
-                self?.onAudioFrame(frame)
-            }
+        let hardMuteResult = Result {
+            try hardMute.enterListening(title: title, activeTarget: activeTarget, context: context)
         }
         group.wait()
 
-        let hardMuteResult = hardMuteBox.get()
-            ?? .failure(HardMuteError.leaseAcquisitionFailed("hard-mute startup produced no result"))
+        let captureResult = captureBox.get()
+            ?? .failure(AudioCaptureError.noInputDevice)
 
         let lease: ActiveOverlayLease
         switch (hardMuteResult, captureResult) {
         case (.success(let acquiredLease), .success):
             lease = acquiredLease
-        case (.failure(let hardMuteError), .success):
-            // Fail closed: hard-mute failed after capture opened; immediately discard capture and samples.
-            audioSource.discardCapture()
-            stateLock.withLock {
-                listeningStartedAtMs = nil
-                activeMeeting = nil
+        case (.failure(let hardMuteError), _):
+            // Fail closed: hard-mute failed; discard any capture that succeeded during overlap.
+            if case .success = captureResult {
+                audioSource.discardCapture()
             }
-            transition(to: .error(code: .hardMuteUnavailable, plainMessage: String(describing: hardMuteError)))
-            throw hardMuteError
-        case (.failure(let hardMuteError), .failure):
+            publishRmsSilence()
             stateLock.withLock {
                 listeningStartedAtMs = nil
+                listeningTarget = nil
                 activeMeeting = nil
             }
             transition(to: .error(code: .hardMuteUnavailable, plainMessage: String(describing: hardMuteError)))
             throw hardMuteError
         case (.success, .failure(let captureError)):
             hardMute.exitListening(reason: "capture_start_failed")
+            publishRmsSilence()
             stateLock.withLock {
                 listeningStartedAtMs = nil
+                listeningTarget = nil
                 activeMeeting = nil
             }
             transition(to: .error(code: .audioCaptureFailed, plainMessage: "Audio capture failed: \(captureError)"))
@@ -1114,9 +1100,12 @@ public final class SpeakController: @unchecked Sendable {
 
         let initialRate = audioSource.lastCapturedSampleRateHz
         stateLock.withLock {
-            if initialRate >= 8_000 {
-                capturedSampleRateHz = initialRate
-            }
+            listeningStartedAtMs = startMs
+            listeningTarget = activeTarget
+            listeningLanguage = language
+            capturedSampleRateHz = initialRate >= 8_000 ? initialRate : 16_000
+            didReceiveFrameSampleRate = false
+            activeMeeting = meeting
             lastOledDrawMs = 0
         }
         let listeningState = SpeakState.listening(rmsBands: [Float](repeating: 0.0, count: 8), elapsedMs: 0, activeTarget: activeTarget)

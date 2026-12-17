@@ -49,6 +49,16 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
             ),
             payload16k
         )
+
+        // Huge finite durations clamp cleanly to maxSilencePaddingSeconds (zero Double->Int overflow trap).
+        let clampedHuge = AppleOnDeviceASREngine.padChunkWithSilence(
+            samples: payload16k,
+            sampleRateHz: 16_000,
+            leadingSilenceSeconds: 1e300,
+            trailingSilenceSeconds: Double.greatestFiniteMagnitude
+        )
+        let maxPadSamples = Int((16_000.0 * AppleOnDeviceASREngine.maxSilencePaddingSeconds).rounded())
+        XCTAssertEqual(clampedHuge.count, maxPadSamples + payload16k.count + maxPadSamples)
     }
 
     func testAppleOnDeviceASREngineStreamPaddedChunkBuffersPreservesLeadingPayloadTrailing() throws {
@@ -84,47 +94,57 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
         XCTAssertTrue(flattened.suffix(4_000).allSatisfy { $0 == 0.0 })
     }
 
-    // MARK: - 2. AVAudioEngineCaptureSource Pre-Warm, Reuse, & Flush Ordering (Zero OS Mic TCC)
+    // MARK: - 2. AVAudioEngineCaptureSource Pre-Warm, Reuse, & Flush (Zero OS Mic TCC)
 
-    func testAVAudioEngineCaptureSourcePrewarmReusesWarmEngineAndResetsOnConfigChange() throws {
+    func testAVAudioEngineCaptureSourcePrewarmReusesWarmEngineAndResetsLazilyOnConfigChange() throws {
         let driver = MockAudioCaptureEngineDriver(sampleRateHz: 48_000)
         let source = AVAudioEngineCaptureSource(driver: driver, stopFlushGraceSeconds: 0.01)
 
         // Action-time TCC invariant: init() must NOT touch hardware or prepare an engine.
-        XCTAssertEqual(driver.events, [])
+        XCTAssertEqual(driver.prepareCount, 0)
+        XCTAssertEqual(driver.startCount, 0)
         XCTAssertEqual(source.lastCapturedSampleRateHz, 16_000)
 
-        // Explicit prewarm() prepares the engine once and caches sample rate; repeated prewarm() is idempotent.
+        // Explicit prewarm() prepares once and caches sample rate; repeated prewarm() is idempotent in AVAudioEngineCaptureSource.
         source.prewarm()
         source.prewarm()
         XCTAssertEqual(driver.prepareCount, 1)
         XCTAssertEqual(source.lastCapturedSampleRateHz, 48_000)
 
-        // First capture reuses the already-prepared engine without recreating it.
+        // First capture reuses the prepared engine without resetting it.
         try source.startCapture { _ in }
         XCTAssertEqual(driver.startCount, 1)
         XCTAssertEqual(driver.resetCount, 0)
         driver.emitTap(samples: [0.1, 0.2, 0.3], sampleRateHz: 48_000)
-        let first = source.stopCapture()
-        XCTAssertEqual(first, [0.1, 0.2, 0.3])
+        XCTAssertEqual(source.stopCapture(), [0.1, 0.2, 0.3])
+        XCTAssertEqual(driver.stopAndKeepWarmCount, 1)
+        XCTAssertEqual(driver.resetCount, 0)
 
         // Second capture reuses the warm engine kept prepared after stopCapture().
         try source.startCapture { _ in }
         XCTAssertEqual(driver.startCount, 2)
         XCTAssertEqual(driver.resetCount, 0)
         driver.emitTap(samples: [0.4, 0.5], sampleRateHz: 48_000)
-        let second = source.stopCapture()
-        XCTAssertEqual(second, [0.4, 0.5])
+        XCTAssertEqual(source.stopCapture(), [0.4, 0.5])
+        XCTAssertEqual(driver.stopAndKeepWarmCount, 2)
 
-        // Simulated hardware config change invalidates the cached warm engine so next start rebuilds cleanly.
+        // Config change while idle marks lazily (never tears down AVAudioEngine on the notification thread);
+        // next prewarm() resets and re-prepares cleanly.
         driver.simulateConfigurationChange()
+        XCTAssertEqual(driver.resetCount, 0, "notification handler must not synchronously reset AVAudioEngine")
+        source.prewarm()
         XCTAssertEqual(driver.resetCount, 1)
+        XCTAssertEqual(driver.prepareCount, 2)
+
+        // Config change while capturing triggers reset() on stopCapture() instead of stopAndKeepWarm().
         try source.startCapture { _ in }
-        XCTAssertEqual(driver.startCount, 3)
+        driver.simulateConfigurationChange()
         _ = source.stopCapture()
+        XCTAssertEqual(driver.resetCount, 2)
+        XCTAssertEqual(driver.stopAndKeepWarmCount, 2)
     }
 
-    func testAVAudioEngineCaptureSourceStopCaptureFlushesInFlightTapBuffersAndOrdersStopBeforeRemoveTap() throws {
+    func testAVAudioEngineCaptureSourceStopCaptureFlushesInFlightTapBuffersAndFencesStaleSessions() throws {
         let driver = MockAudioCaptureEngineDriver(sampleRateHz: 16_000)
         let source = AVAudioEngineCaptureSource(driver: driver, stopFlushGraceSeconds: 0.15)
 
@@ -145,20 +165,13 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
         let captured = source.stopCapture()
         XCTAssertEqual(captured, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6], "in-flight trailing tap buffer must be flushed before stopCapture returns")
         XCTAssertEqual(deliveredFrames.totalSamples, 6)
-
-        // Verify stopEngine ran strictly BEFORE removeTap, and prepareEngine kept the engine warm afterward.
-        let stopIndex = try XCTUnwrap(driver.events.firstIndex(of: "stopEngine"))
-        let removeTapIndex = try XCTUnwrap(driver.events.firstIndex(of: "removeTap"))
-        let postPrepareIndex = try XCTUnwrap(driver.events.lastIndex(of: "prepareEngine"))
-        XCTAssertLessThan(stopIndex, removeTapIndex, "AVAudioEngine.stop() must run before removeTap(onBus: 0)")
-        XCTAssertLessThan(removeTapIndex, postPrepareIndex, "engine should be re-prepared after removing tap")
+        XCTAssertEqual(driver.stopAndKeepWarmCount, 1)
 
         // Stale tap emission after stopCapture() must NOT leak into the next session.
         driver.emitStaleTapIfCaptured(samples: [0.99, 0.99], sampleRateHz: 16_000)
         try source.startCapture { _ in }
         driver.emitTap(samples: [0.7], sampleRateHz: 16_000)
-        let nextCaptured = source.stopCapture()
-        XCTAssertEqual(nextCaptured, [0.7])
+        XCTAssertEqual(source.stopCapture(), [0.7])
     }
 
     func testAVAudioEngineCaptureSourceDiscardCaptureSkipsFlushGraceDelay() throws {
@@ -184,25 +197,28 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
 
     // MARK: - 3. SpeakController Overlapped Startup & Fail-Closed Rollback
 
-    func testSpeakControllerOverlapsHardMuteAndCaptureStartupAndPreservesLeadingAudio() throws {
+    func testSpeakControllerOverlapsHardMuteOnCallerThreadWithCaptureStartupAndPreservesLeadingAudio() throws {
         let tmpRoot = makeTempDir("overlap-startup")
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
         let clock = ManualSpeakClock(initialMs: 1_000)
-        // Deterministic two-way rendezvous barrier: both acquireOverlayLease and startCapture must
+        let callerThreadID = ObjectIdentifier(Thread.current)
+
+        // Deterministic two-way rendezvous barrier: both acquireOverlayLease (on caller thread, preserving
+        // InboundPublishQueue.executeSync serveThread semantics) and startCapture (on startupQueue) must
         // enter concurrently to cross-signal each other (serial execution would time out and fail).
         let hardMuteEntered = DispatchSemaphore(value: 0)
         let captureEntered = DispatchSemaphore(value: 0)
-        let broker = DelayedOverlayBroker(
-            acquireDelayMs: 0,
+        let broker = RendezvousOverlayBroker(
             onAcquire: {
+                let ranOnCallerThread = (ObjectIdentifier(Thread.current) == callerThreadID)
                 hardMuteEntered.signal()
-                return captureEntered.wait(timeout: .now() + 2.0) == .success
+                let overlapped = (captureEntered.wait(timeout: .now() + 2.0) == .success)
+                return (overlapped, ranOnCallerThread)
             }
         )
         let coordinator = HardMuteCoordinator(broker: broker, clock: clock, config: try OverlayLeaseConfig())
         let vault = try SpeakVault(rootDirectory: tmpRoot, encrypt: false, keyStore: InMemoryKeyStore())
-        let audio = DelayedRecordingAudioCaptureSource(
-            startDelayMs: 0,
+        let audio = RendezvousRecordingAudioCaptureSource(
             leadingSamplesOnStart: [0.3, -0.3, 0.35, -0.35],
             sampleRateHz: 48_000,
             onStart: {
@@ -226,6 +242,7 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
         XCTAssertEqual(lease.tier, 3)
         XCTAssertTrue(coordinator.snapshot.isMuted)
         XCTAssertTrue(audio.isCapturing)
+        XCTAssertTrue(broker.didRunOnCallerThread, "hardMute.enterListening must stay on caller/serveThread to preserve InboundPublishQueue direct dispatch")
         XCTAssertTrue(broker.didOverlapWithCapture, "hardMute.enterListening and audioSource.startCapture must overlap concurrently")
         XCTAssertTrue(audio.didOverlapWithHardMute, "audioSource.startCapture and hardMute.enterListening must overlap concurrently")
         XCTAssertEqual(states.items.count, 1)
@@ -246,10 +263,9 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
         let vault = try SpeakVault(rootDirectory: tmpRoot, encrypt: false, keyStore: InMemoryKeyStore())
 
         // 1. hardMute.enterListening fails after audioSource.startCapture succeeded -> discardCapture() rolls back mic immediately.
-        let failingBroker = DelayedOverlayBroker(acquireDelayMs: 40, failMuxMute: true)
+        let failingBroker = RendezvousOverlayBroker(failMuxMute: true)
         let coordinator1 = HardMuteCoordinator(broker: failingBroker, clock: clock, config: try OverlayLeaseConfig())
-        let audio1 = DelayedRecordingAudioCaptureSource(
-            startDelayMs: 10,
+        let audio1 = RendezvousRecordingAudioCaptureSource(
             leadingSamplesOnStart: [0.5, 0.5],
             sampleRateHz: 16_000
         )
@@ -266,6 +282,7 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
         XCTAssertEqual(audio1.discardCount, 1, "rollback must use discardCapture() to stop without flush delay")
         XCTAssertFalse(coordinator1.snapshot.isMuted)
         XCTAssertNil(failingBroker.activeLeaseID)
+        XCTAssertNil(controller1.currentMeeting)
         if case .error(let code, _) = controller1.currentState {
             XCTAssertEqual(code, .hardMuteUnavailable)
         } else {
@@ -273,10 +290,9 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
         }
 
         // 2. audioSource.startCapture fails after hardMute.enterListening succeeded -> hardMute rolls back lease & mute.
-        let okBroker = DelayedOverlayBroker(acquireDelayMs: 10, failMuxMute: false)
+        let okBroker = RendezvousOverlayBroker(failMuxMute: false)
         let coordinator2 = HardMuteCoordinator(broker: okBroker, clock: clock, config: try OverlayLeaseConfig())
-        let failingAudio = DelayedRecordingAudioCaptureSource(
-            startDelayMs: 40,
+        let failingAudio = RendezvousRecordingAudioCaptureSource(
             leadingSamplesOnStart: [],
             sampleRateHz: 16_000,
             failStart: true
@@ -289,10 +305,11 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
             clock: clock
         )
 
-        XCTAssertThrowsError(try controller2.startDictation(activeTarget: "Editor"))
+        XCTAssertThrowsError(try controller2.startMeeting(title: "Sync"))
         XCTAssertFalse(failingAudio.isCapturing)
         XCTAssertFalse(coordinator2.snapshot.isMuted, "hardMute lease and mute must roll back when capture fails")
         XCTAssertNil(okBroker.activeLeaseID)
+        XCTAssertNil(controller2.currentMeeting, "failed startMeeting must never leave activeMeeting set")
         if case .error(let code, _) = controller2.currentState {
             XCTAssertEqual(code, .audioCaptureFailed)
         } else {
@@ -311,23 +328,22 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
 private final class MockAudioCaptureEngineDriver: AudioCaptureEngineDriver, @unchecked Sendable {
     private let lock = NSLock()
     private let sampleRateHz: Int
-    private var prepared = false
     private var running = false
     private var activeTap: (@Sendable ([Float], Int) -> Void)?
     private var lastCapturedTap: (@Sendable ([Float], Int) -> Void)?
     private var onConfigChange: (@Sendable () -> Void)?
-    private var _events: [String] = []
     private var _prepareCount = 0
     private var _startCount = 0
+    private var _stopAndKeepWarmCount = 0
     private var _resetCount = 0
 
     init(sampleRateHz: Int) {
         self.sampleRateHz = sampleRateHz
     }
 
-    var events: [String] { lock.withLock { _events } }
     var prepareCount: Int { lock.withLock { _prepareCount } }
     var startCount: Int { lock.withLock { _startCount } }
+    var stopAndKeepWarmCount: Int { lock.withLock { _stopAndKeepWarmCount } }
     var resetCount: Int { lock.withLock { _resetCount } }
     var isRunning: Bool { lock.withLock { running } }
 
@@ -337,27 +353,17 @@ private final class MockAudioCaptureEngineDriver: AudioCaptureEngineDriver, @unc
 
     func prepare() throws -> Int {
         lock.withLock {
-            if !prepared {
-                prepared = true
-                _prepareCount += 1
-                _events.append("prepareEngine")
-            }
+            _prepareCount += 1
             return sampleRateHz
         }
     }
 
     func start(onBuffer: @escaping @Sendable ([Float], Int) -> Void) throws -> Int {
         lock.withLock {
-            if !prepared {
-                prepared = true
-                _prepareCount += 1
-                _events.append("prepareEngine")
-            }
             running = true
             activeTap = onBuffer
             lastCapturedTap = onBuffer
             _startCount += 1
-            _events.append("startEngine")
             return sampleRateHz
         }
     }
@@ -365,21 +371,16 @@ private final class MockAudioCaptureEngineDriver: AudioCaptureEngineDriver, @unc
     func stopAndKeepWarm() {
         lock.withLock {
             running = false
-            _events.append("stopEngine")
             activeTap = nil
-            _events.append("removeTap")
-            prepared = true
-            _events.append("prepareEngine")
+            _stopAndKeepWarmCount += 1
         }
     }
 
     func reset() {
         lock.withLock {
             running = false
-            prepared = false
             activeTap = nil
             _resetCount += 1
-            _events.append("resetEngine")
         }
     }
 
@@ -413,24 +414,25 @@ private final class LockedStateList: @unchecked Sendable {
     func append(_ state: SpeakState) { lock.withLock { states.append(state) } }
 }
 
-private final class DelayedOverlayBroker: HardwareOverlayBroker, @unchecked Sendable {
+private final class RendezvousOverlayBroker: HardwareOverlayBroker, @unchecked Sendable {
     private let lock = NSLock()
-    private let acquireDelayMs: Int
     private let failMuxMute: Bool
-    private let onAcquire: (@Sendable () -> Bool)?
+    private let onAcquire: (@Sendable () -> (overlapped: Bool, onCallerThread: Bool))?
     private var _activeLeaseID: String?
-    private var _muxMuted = false
-    private var _hwMuted = false
     private var _didOverlapWithCapture = false
+    private var _didRunOnCallerThread = false
 
-    init(acquireDelayMs: Int, failMuxMute: Bool = false, onAcquire: (@Sendable () -> Bool)? = nil) {
-        self.acquireDelayMs = acquireDelayMs
+    init(
+        failMuxMute: Bool = false,
+        onAcquire: (@Sendable () -> (overlapped: Bool, onCallerThread: Bool))? = nil
+    ) {
         self.failMuxMute = failMuxMute
         self.onAcquire = onAcquire
     }
 
     var activeLeaseID: String? { lock.withLock { _activeLeaseID } }
     var didOverlapWithCapture: Bool { lock.withLock { _didOverlapWithCapture } }
+    var didRunOnCallerThread: Bool { lock.withLock { _didRunOnCallerThread } }
 
     func acquireOverlayLease(
         config: OverlayLeaseConfig,
@@ -440,14 +442,14 @@ private final class DelayedOverlayBroker: HardwareOverlayBroker, @unchecked Send
         context: CallContext?
     ) throws -> ActiveOverlayLease {
         if let onAcquire {
-            let overlapped = onAcquire()
-            lock.withLock { _didOverlapWithCapture = overlapped }
-        }
-        if acquireDelayMs > 0 {
-            Thread.sleep(forTimeInterval: Double(acquireDelayMs) / 1000.0)
+            let outcome = onAcquire()
+            lock.withLock {
+                _didOverlapWithCapture = outcome.overlapped
+                _didRunOnCallerThread = outcome.onCallerThread
+            }
         }
         let lease = ActiveOverlayLease(
-            leaseId: "delayed-lease-\(nowMs)",
+            leaseId: "rendezvous-lease-\(nowMs)",
             tier: config.tier,
             layer: config.layer,
             audioPolicy: config.audioPolicy,
@@ -484,19 +486,14 @@ private final class DelayedOverlayBroker: HardwareOverlayBroker, @unchecked Send
         if muted && failMuxMute {
             throw HardMuteError.hardMuteEnforcementFailed(target: "mux", reason: "injected mux failure")
         }
-        lock.withLock { _muxMuted = muted }
     }
 
-    func setHardwareHardMute(muted: Bool, reason: String, context: CallContext?) throws {
-        lock.withLock { _hwMuted = muted }
-    }
-
+    func setHardwareHardMute(muted: Bool, reason: String, context: CallContext?) throws {}
     func publishAudioMuteState(muted: Bool, reason: String, leaseId: String?) throws {}
 }
 
-private final class DelayedRecordingAudioCaptureSource: AudioCaptureSource, @unchecked Sendable {
+private final class RendezvousRecordingAudioCaptureSource: AudioCaptureSource, @unchecked Sendable {
     private let lock = NSLock()
-    private let startDelayMs: Int
     private let leadingSamplesOnStart: [Float]
     private let sampleRateHz: Int
     private let failStart: Bool
@@ -508,13 +505,11 @@ private final class DelayedRecordingAudioCaptureSource: AudioCaptureSource, @unc
     private var _didOverlapWithHardMute = false
 
     init(
-        startDelayMs: Int,
         leadingSamplesOnStart: [Float],
         sampleRateHz: Int,
         failStart: Bool = false,
         onStart: (@Sendable () -> Bool)? = nil
     ) {
-        self.startDelayMs = startDelayMs
         self.leadingSamplesOnStart = leadingSamplesOnStart
         self.sampleRateHz = sampleRateHz
         self.failStart = failStart
@@ -530,9 +525,6 @@ private final class DelayedRecordingAudioCaptureSource: AudioCaptureSource, @unc
         if let onStart {
             let overlapped = onStart()
             lock.withLock { _didOverlapWithHardMute = overlapped }
-        }
-        if startDelayMs > 0 {
-            Thread.sleep(forTimeInterval: Double(startDelayMs) / 1000.0)
         }
         if failStart {
             throw AudioCaptureError.noInputDevice
