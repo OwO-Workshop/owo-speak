@@ -904,6 +904,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public static let defaultLanguage = "en-US"
     public static let defaultCameraOverlay = false
     public static let defaultNormalizeContractions = false
+    public static let defaultFilterDisfluencies = false
     public static let supportedBiomes: Set<String> = [
         "ancient-temple", "space", "christmas", "cozy-studio", "deep-ocean",
         "sakura-shrine", "cyber-arcade", "enchanted-forest", "fourth-of-july", "halloween",
@@ -924,6 +925,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         ("speak.language", "language"),
         ("speak.camera_overlay", "camera_overlay"),
         ("speak.normalize_contractions", "normalize_contractions"),
+        ("speak.filter_disfluencies", "filter_disfluencies"),
     ]
 
     /// Explicit `speak.skin` override when configured (and not `"auto"` / empty); `nil` defers to `display.mode`.
@@ -942,11 +944,16 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public let cameraOverlay: Bool
     /// Opt-in spoken contraction normalization (`wanna` -> `want to`, `gonna` -> `going to`); defaults to `false`.
     public let normalizeContractions: Bool
+    /// Opt-in deterministic disfluency filtering (fillers, immediate stutters, simple restarts); defaults to `false`.
+    public let filterDisfluencies: Bool
     public let standaloneDirtyKeys: [String]
 
     /// Derived post-processing configuration passed to `TranscriptPostProcessor.process`.
     public var postProcessorConfig: TranscriptPostProcessorConfig {
-        TranscriptPostProcessorConfig(normalizeContractions: normalizeContractions)
+        TranscriptPostProcessorConfig(
+            normalizeContractions: normalizeContractions,
+            filterDisfluencies: filterDisfluencies
+        )
     }
 
     /// Resolved skin slug before `NATIVE_MINIMAL_ONLY` enforcement (`skinOverride` else `display.mode`).
@@ -973,6 +980,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         case language = "speak.language"
         case cameraOverlay = "speak.camera_overlay"
         case normalizeContractions = "speak.normalize_contractions"
+        case filterDisfluencies = "speak.filter_disfluencies"
         case standaloneDirtyKeys = "standalone_dirty_keys"
     }
 
@@ -991,6 +999,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         language: String = SpeakRuntimeConfig.defaultLanguage,
         cameraOverlay: Bool = SpeakRuntimeConfig.defaultCameraOverlay,
         normalizeContractions: Bool = SpeakRuntimeConfig.defaultNormalizeContractions,
+        filterDisfluencies: Bool = SpeakRuntimeConfig.defaultFilterDisfluencies,
         standaloneDirtyKeys: [String] = []
     ) {
         self.skinOverride = Self.normalizeSkinOverride(skinOverride)
@@ -1007,6 +1016,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         self.language = Self.normalizeLanguage(language)
         self.cameraOverlay = cameraOverlay
         self.normalizeContractions = normalizeContractions
+        self.filterDisfluencies = filterDisfluencies
         self.standaloneDirtyKeys = Self.normalizeDirtyKeys(standaloneDirtyKeys)
     }
 
@@ -1022,6 +1032,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         language: String = SpeakRuntimeConfig.defaultLanguage,
         cameraOverlay: Bool = SpeakRuntimeConfig.defaultCameraOverlay,
         normalizeContractions: Bool = SpeakRuntimeConfig.defaultNormalizeContractions,
+        filterDisfluencies: Bool = SpeakRuntimeConfig.defaultFilterDisfluencies,
         standaloneDirtyKeys: [String] = []
     ) {
         self.init(
@@ -1039,6 +1050,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             language: language,
             cameraOverlay: cameraOverlay,
             normalizeContractions: normalizeContractions,
+            filterDisfluencies: filterDisfluencies,
             standaloneDirtyKeys: standaloneDirtyKeys
         )
     }
@@ -1063,6 +1075,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         let rawCameraOverlay = try c.decodeIfPresent(Bool.self, forKey: .cameraOverlay) ?? Self.defaultCameraOverlay
         let rawNormalizeContractions = try c.decodeIfPresent(Bool.self, forKey: .normalizeContractions)
             ?? Self.defaultNormalizeContractions
+        let rawFilterDisfluencies = try c.decodeIfPresent(Bool.self, forKey: .filterDisfluencies)
+            ?? Self.defaultFilterDisfluencies
         let rawDirty = try c.decodeIfPresent([String].self, forKey: .standaloneDirtyKeys) ?? []
         self.init(
             skinOverride: rawSkin,
@@ -1079,6 +1093,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             language: rawLanguage,
             cameraOverlay: rawCameraOverlay,
             normalizeContractions: rawNormalizeContractions,
+            filterDisfluencies: rawFilterDisfluencies,
             standaloneDirtyKeys: rawDirty
         )
     }
@@ -1099,6 +1114,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         try c.encode(language, forKey: .language)
         try c.encode(cameraOverlay, forKey: .cameraOverlay)
         try c.encode(normalizeContractions, forKey: .normalizeContractions)
+        try c.encode(filterDisfluencies, forKey: .filterDisfluencies)
         if !standaloneDirtyKeys.isEmpty {
             try c.encode(standaloneDirtyKeys, forKey: .standaloneDirtyKeys)
         }
@@ -1152,6 +1168,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             ?? defaults.cameraOverlay
         let normalizeContractions = lookupSpeak("speak.normalize_contractions", shortKey: "normalize_contractions")?.boolValue
             ?? defaults.normalizeContractions
+        let filterDisfluencies = lookupSpeak("speak.filter_disfluencies", shortKey: "filter_disfluencies")?.boolValue
+            ?? defaults.filterDisfluencies
 
         return SpeakRuntimeConfig(
             skinOverride: skinOverride,
@@ -1167,7 +1185,8 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             autoPaste: autoPaste,
             language: language,
             cameraOverlay: cameraOverlay,
-            normalizeContractions: normalizeContractions
+            normalizeContractions: normalizeContractions,
+            filterDisfluencies: filterDisfluencies
         )
     }
 
@@ -1198,6 +1217,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         case "speak.language": return .string(language)
         case "speak.camera_overlay": return .bool(cameraOverlay)
         case "speak.normalize_contractions": return .bool(normalizeContractions)
+        case "speak.filter_disfluencies": return .bool(filterDisfluencies)
         default: return nil
         }
     }
@@ -1222,6 +1242,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         var nextLanguage = language
         var nextCameraOverlay = cameraOverlay
         var nextNormalizeContractions = normalizeContractions
+        var nextFilterDisfluencies = filterDisfluencies
 
         switch key {
         case "speak.skin":
@@ -1284,6 +1305,11 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
                 throw OwoCtlError.invalidParams("speak.normalize_contractions requires a boolean value")
             }
             nextNormalizeContractions = b
+        case "speak.filter_disfluencies":
+            guard let b = value.boolValue else {
+                throw OwoCtlError.invalidParams("speak.filter_disfluencies requires a boolean value")
+            }
+            nextFilterDisfluencies = b
         default:
             throw OwoCtlError.invalidParams("unsupported speak setting '\(key)'")
         }
@@ -1308,6 +1334,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             language: nextLanguage,
             cameraOverlay: nextCameraOverlay,
             normalizeContractions: nextNormalizeContractions,
+            filterDisfluencies: nextFilterDisfluencies,
             standaloneDirtyKeys: nextDirty
         )
     }
@@ -1334,6 +1361,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             language: language,
             cameraOverlay: cameraOverlay,
             normalizeContractions: normalizeContractions,
+            filterDisfluencies: filterDisfluencies,
             standaloneDirtyKeys: standaloneDirtyKeys
         )
     }
@@ -1354,6 +1382,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             language: language,
             cameraOverlay: cameraOverlay,
             normalizeContractions: normalizeContractions,
+            filterDisfluencies: filterDisfluencies,
             standaloneDirtyKeys: keys
         )
     }

@@ -608,4 +608,368 @@ final class TranscriptPostProcessorTests: XCTestCase {
         let onRec = try controller.stopDictation()
         XCTAssertEqual(onRec.text, "I want to test F14 and check it.")
     }
+
+    // MARK: - 12. Opt-In Disfluency Filter (R-06 / #67)
+
+    func testFilterDisfluenciesOptInDisabledVsEnabled() {
+        let defaultCfg = TranscriptPostProcessorConfig()
+        XCTAssertFalse(defaultCfg.filterDisfluencies, "Disfluency filtering must default to false (opt-in)")
+
+        // Default off: fillers, stutters, and restarts remain verbatim
+        XCTAssertEqual(
+            TranscriptPostProcessor.process(
+                "Um, I I think we should ship on Monday, or rather Tuesday",
+                config: defaultCfg
+            ),
+            "Um, I I think we should ship on Monday, or rather Tuesday."
+        )
+
+        // Enabled: disfluency filter runs before token/chord/contraction/punctuation stages
+        let disfluencyCfg = TranscriptPostProcessorConfig(filterDisfluencies: true)
+        XCTAssertEqual(
+            TranscriptPostProcessor.process(
+                "Um, I I think we should ship on Monday, or rather Tuesday",
+                config: disfluencyCfg
+            ),
+            "I think we should ship on Tuesday."
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.process("Um, press command command space", config: disfluencyCfg),
+            "Press Command-Space."
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.process("Um, note, I I think it works", config: disfluencyCfg),
+            "Note: I think it works."
+        )
+
+        // Combined with opt-in contraction normalization
+        let bothCfg = TranscriptPostProcessorConfig(normalizeContractions: true, filterDisfluencies: true)
+        XCTAssertEqual(
+            TranscriptPostProcessor.process("Um, I I wanna test F 14", config: bothCfg),
+            "I want to test F14."
+        )
+    }
+
+    func testFilterDisfluenciesStandaloneFillers() {
+        // Sentence/line start fillers transfer capitalization and leave no stray punctuation/spaces
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Um, let's check the logs"), "Let's check the logs")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Uh check the logs"), "Check the logs")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Um, uh, we should deploy"), "We should deploy")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Um... let's check"), "Let's check")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Umm, erm, uhh, check this"), "Check this")
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("First sentence. Um, second sentence"),
+            "First sentence. Second sentence"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("First line.\nUm, second line"),
+            "First line.\nSecond line"
+        )
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("um, let's check"), "let's check")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("  Um, let's check"), "  Let's check")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Um, owod is running"), "owod is running")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("(um, check this)"), "(check this)")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Check (um, the logs) now"), "Check (the logs) now")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Check (the logs, um) now"), "Check (the logs) now")
+
+        // Mid-sentence fillers leave no stray commas or double spaces
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I think, um, we should ship"), "I think we should ship")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I think, um, uh, we should ship"), "I think we should ship")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I think um we should ship"), "I think we should ship")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I think, um we should ship"), "I think we should ship")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I think um, we should ship"), "I think we should ship")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Wait, um, what happened"), "Wait, what happened")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Well, uh, that works"), "Well, that works")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Note: um, check logs"), "Note: check logs")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("We tried; uh, it worked"), "We tried; it worked")
+
+        // Trailing and filler-only utterances
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I wanted to check, um."), "I wanted to check.")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Is it ready, uh?"), "Is it ready?")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I wanted to check, um"), "I wanted to check")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I wanted to check um"), "I wanted to check")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Um"), "")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Um, uh."), "")
+
+        // Negative cases: substrings, hyphenated interjections, acronyms, quotes, paths, discourse markers
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Bring an umbrella and aluminum foil"),
+            "Bring an umbrella and aluminum foil"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Uh-oh, uh-huh, um-hmm"),
+            "Uh-oh, uh-huh, um-hmm"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Go to UM or UH campus"),
+            "Go to UM or UH campus"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("She said \"um\" and 'uh' aloud"),
+            "She said \"um\" and 'uh' aloud"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Open um_test, /tmp/um, and um.txt"),
+            "Open um_test, /tmp/um, and um.txt"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Ah, well, like, you know, so it works"),
+            "Ah, well, like, you know, so it works"
+        )
+    }
+
+    func testFilterDisfluenciesImmediateStutters() {
+        // Immediate accidental stutters collapse cleanly
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I I think so"), "I think so")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("the the file"), "the file")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("The the file"), "The file")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("the The file"), "the file")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("a a bug"), "a bug")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("we we should ship"), "we should ship")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I'm I'm ready"), "I'm ready")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("it's it's fine"), "it's fine")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("press command command space"), "press command space")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I, um, I think so"), "I think so")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("the, uh, the server"), "the server")
+
+        // Negative cases: valid English doublings, emphasis, triplets, quotes, lists, numbers, spelled acronyms
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("She had had enough"), "She had had enough")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I know that that works"), "I know that that works")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("He gave her her book"), "He gave her her book")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I told you you could go"), "I told you you could go")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Test test test"), "Test test test")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("go go go"), "go go go")
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("He typed \"the the\" and \"I I\" as examples"),
+            "He typed \"the the\" and \"I I\" as examples"
+        )
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Say \"Test test test\""), "Say \"Test test test\"")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("It is very very fast"), "It is very very fast")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("That was really really good"), "That was really really good")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("No no I got it"), "No no I got it")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Wait wait stop"), "Wait wait stop")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Ha ha bye bye"), "Ha ha bye bye")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("No, no, wait, wait"), "No, no, wait, wait")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("test, test"), "test, test")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("My vision is 20 20"), "My vision is 20 20")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("It is fifty fifty"), "It is fifty fifty")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Code one one two"), "Code one one two")
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Use H T T P and C S S over S S H"),
+            "Use H T T P and C S S over S S H"
+        )
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Ask Will will he join"), "Ask Will will he join")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Compare foo_foo and a/a"), "Compare foo_foo and a/a")
+    }
+
+    func testFilterDisfluenciesSimpleRestarts() {
+        // `or rather` self-corrections
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Send it to Bob, or rather Alice"), "Send it to Alice")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Send it to Bob, or rather, Alice"), "Send it to Alice")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Meet on Tuesday, or rather Wednesday"), "Meet on Wednesday")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Deploy to staging or rather production"), "Deploy to production")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("We need three, or rather four servers"), "We need four servers")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Tuesday, or rather Wednesday"), "Wednesday")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Use a list, or rather a set"), "Use a set")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Use an array, or rather a map"), "Use a map")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Check the client, or rather the server"), "Check the server")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Ship on Monday, or rather on Tuesday"), "Ship on Tuesday")
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("We should ship, or rather we should wait"),
+            "We should wait"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("First we test, and then we deploy to staging, or rather production"),
+            "First we test, and then we deploy to production"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Check the logs on the client, or rather the server"),
+            "Check the logs on the server"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Deploy to foo-bar, or rather baz-qux"),
+            "Deploy to baz-qux"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Open main.swift, or rather app.swift"),
+            "Open app.swift"
+        )
+
+        // `I mean` self-corrections
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Meet at 3, I mean 4"), "Meet at 4")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Meet at 3 I mean 4"), "Meet at 4")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Call Bob, I mean Alice"), "Call Alice")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Use a list, I mean a set"), "Use a set")
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Open the left tab, I mean the right tab"),
+            "Open the right tab"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Push to main, I mean, uh, staging"),
+            "Push to staging"
+        )
+
+        // Negative cases: legitimate discourse uses, literal verb `mean`, trailing markers, quotes
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("I mean, that makes sense"),
+            "I mean, that makes sense"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("I mean it works fine"),
+            "I mean it works fine"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Or rather, let's wait until tomorrow"),
+            "Or rather, let's wait until tomorrow"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Well, I mean, it's complicated"),
+            "Well, I mean, it's complicated"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Yeah, I mean, we could try that"),
+            "Yeah, I mean, we could try that"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("I know, I mean, it's hard"),
+            "I know, I mean, it's hard"
+        )
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("You know what I mean"), "You know what I mean")
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("That's not what I mean by that"),
+            "That's not what I mean by that"
+        )
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("Sometimes I mean one thing and say another"),
+            "Sometimes I mean one thing and say another"
+        )
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I mean to finish today"), "I mean to finish today")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I mean no harm"), "I mean no harm")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("I mean it"), "I mean it")
+        XCTAssertEqual(TranscriptPostProcessor.filterDisfluencies("Let's check, or rather."), "Let's check, or rather.")
+        XCTAssertEqual(
+            TranscriptPostProcessor.filterDisfluencies("He said \"go, or rather stop\" and \"Bob, I mean Alice\""),
+            "He said \"go, or rather stop\" and \"Bob, I mean Alice\""
+        )
+    }
+
+    func testFilterDisfluenciesIdempotencyAndRuntimeConfigPlumbing() throws {
+        let cfg = TranscriptPostProcessorConfig(normalizeContractions: true, filterDisfluencies: true)
+        let utterances: [(input: String, expected: String)] = [
+            (
+                "Um, I, uh, I wanna deploy to staging, or rather production",
+                "I want to deploy to production."
+            ),
+            (
+                "Uh, press command command oh on the the ESP 32",
+                "Press Command-O on the ESP32."
+            ),
+            (
+                "Wait, um, did you say had had or that that",
+                "Wait, did you say had had or that that?"
+            ),
+        ]
+        for entry in utterances {
+            let once = TranscriptPostProcessor.process(entry.input, config: cfg)
+            XCTAssertEqual(once, entry.expected, "Unexpected result for: \(entry.input)")
+            let twice = TranscriptPostProcessor.process(once, config: cfg)
+            XCTAssertEqual(twice, entry.expected, "Pipeline must be idempotent for: \(entry.input)")
+        }
+
+        // 1. Default runtime config keeps filterDisfluencies disabled
+        XCTAssertFalse(SpeakRuntimeConfig.defaultConfig.filterDisfluencies)
+        XCTAssertFalse(SpeakRuntimeConfig.defaultConfig.postProcessorConfig.filterDisfluencies)
+
+        // 2. Flat and nested config.get parsing
+        let flat = SpeakRuntimeConfig.parse(fromConfigResult: ["speak.filter_disfluencies": .bool(true)])
+        XCTAssertTrue(flat.filterDisfluencies)
+        let nested = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "config": .object(["speak": .object(["filter_disfluencies": .bool(true)])]),
+        ])
+        XCTAssertTrue(nested.filterDisfluencies)
+
+        // 3. Validated updatingSpeakSetting + invalid type rejection
+        let dirty = try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
+            key: "speak.filter_disfluencies",
+            value: .bool(true),
+            markStandaloneDirty: true
+        )
+        XCTAssertTrue(dirty.filterDisfluencies)
+        XCTAssertEqual(dirty.standaloneDirtyKeys, ["speak.filter_disfluencies"])
+        XCTAssertEqual(dirty.jsonValue(forSpeakKey: "speak.filter_disfluencies"), .bool(true))
+        XCTAssertThrowsError(
+            try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
+                key: "speak.filter_disfluencies",
+                value: .string("true"),
+                markStandaloneDirty: false
+            )
+        )
+
+        // 4. 0600 LKG persistence round-trip and standalone reconciliation
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("owo-speak-cfg-67-\(UUID().uuidString.lowercased())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let lkgURL = tmpRoot.appendingPathComponent("lkg-config.json", isDirectory: false)
+        try SpeakRuntimeConfig.saveLKG(dirty, to: lkgURL)
+        let loaded = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        XCTAssertTrue(loaded.filterDisfluencies)
+        XCTAssertEqual(loaded.standaloneDirtyKeys, ["speak.filter_disfluencies"])
+
+        let seedPlan = SpeakRuntimeConfig.reconcileStandalone(localLKG: loaded, remoteConfigResult: [:])
+        XCTAssertEqual(seedPlan.entriesToSeed, [SpeakConfigEntry(key: "speak.filter_disfluencies", value: .bool(true))])
+        XCTAssertTrue(seedPlan.mergedConfig.filterDisfluencies)
+
+        let remoteWins = SpeakRuntimeConfig.reconcileStandalone(
+            localLKG: loaded,
+            remoteConfigResult: ["speak.filter_disfluencies": .bool(false)]
+        )
+        XCTAssertTrue(remoteWins.entriesToSeed.isEmpty)
+        XCTAssertFalse(remoteWins.mergedConfig.filterDisfluencies)
+
+        // 5. owo-component.json declares speak.filter_disfluencies boolean toggle defaulting to false
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let rawComponent = try Data(contentsOf: repoRoot.appendingPathComponent("owo-component.json"))
+        let compObj = try XCTUnwrap(try JSONDecoder().decode(JSONValue.self, from: rawComponent).objectValue)
+        let props = try XCTUnwrap(compObj["settings_meta"]?.objectValue?["properties"]?.objectValue)
+        let disfluencyMeta = try XCTUnwrap(props["speak.filter_disfluencies"]?.objectValue)
+        XCTAssertEqual(disfluencyMeta["type"]?.stringValue, "boolean")
+        XCTAssertEqual(disfluencyMeta["default"]?.boolValue, false)
+
+        // 6. SpeakController applies runtime filterDisfluencies to dictation only (meetings stay verbatim)
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let coordinator = HardMuteCoordinator(broker: MockHardwareOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(rootDirectory: tmpRoot.appendingPathComponent("vault", isDirectory: true), encrypt: false, keyStore: InMemoryKeyStore())
+        let audio = FixtureAudioCaptureSource()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: coordinator,
+            audioSource: audio,
+            asrEngine: FixtureASREngine(transcript: "Um, I I think we should use Bob, or rather Alice"),
+            clock: clock
+        )
+        let samples = (0..<1_600).map { Float(sin(Double($0) * 0.15) * 0.4) }
+
+        // Default off: disfluencies remain verbatim
+        _ = try controller.startDictation(activeTarget: "Editor")
+        audio.feed(frame: AudioFrame(samples: samples, sampleRateHz: 16_000))
+        let offRec = try controller.stopDictation()
+        XCTAssertEqual(offRec.text, "Um, I I think we should use Bob, or rather Alice.")
+
+        // Enabled via setPostProcessorConfig: disfluencies stripped on dictation
+        controller.setPostProcessorConfig(loaded.postProcessorConfig)
+        XCTAssertTrue(controller.currentPostProcessorConfig.filterDisfluencies)
+        _ = try controller.startDictation(activeTarget: "Editor")
+        audio.feed(frame: AudioFrame(samples: samples, sampleRateHz: 16_000))
+        let onRec = try controller.stopDictation()
+        XCTAssertEqual(onRec.text, "I think we should use Alice.")
+
+        // Meeting transcript stays verbatim even when filterDisfluencies is enabled
+        _ = try controller.startMeeting(title: "Sync")
+        audio.feed(frame: AudioFrame(samples: samples, sampleRateHz: 16_000))
+        let meetingRec = try controller.stopMeeting()
+        XCTAssertEqual(meetingRec.text, "Um, I I think we should use Bob, or rather Alice")
+    }
 }
