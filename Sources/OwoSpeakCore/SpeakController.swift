@@ -29,6 +29,7 @@ public final class SpeakController: @unchecked Sendable {
     public let rmsShmSlot: RmsShmSlot?
     private let wallClockMs: @Sendable () -> UInt64
     private let statePublisher: (@Sendable (StatePublishParams) -> Void)?
+    private let streamingChunkerConfig: StreamingSilenceChunkerConfig
     private var _onStateChange: (@Sendable (SpeakState) -> Void)?
     private var _onDictationDelivered: (@Sendable (SpeakRecord) -> Bool)?
 
@@ -38,6 +39,7 @@ public final class SpeakController: @unchecked Sendable {
     private var listeningLanguage: String = "en"
     private var capturedSampleRateHz: Int = 16_000
     private var didReceiveFrameSampleRate: Bool = false
+    private var activeStreamingSession: StreamingASRSession?
     private var lastOledDrawMs: UInt64 = 0
     private var activeMeeting: MeetingSession?
     private var activeSkinID: String = "native-minimal"
@@ -59,7 +61,8 @@ public final class SpeakController: @unchecked Sendable {
         rmsShmSlot: RmsShmSlot? = nil,
         statePublisher: (@Sendable (StatePublishParams) -> Void)? = nil,
         wallClockMs: @escaping @Sendable () -> UInt64 = SpeakWallClock.nowUnixMs,
-        postProcessorConfig: TranscriptPostProcessorConfig = TranscriptPostProcessorConfig()
+        postProcessorConfig: TranscriptPostProcessorConfig = TranscriptPostProcessorConfig(),
+        streamingChunkerConfig: StreamingSilenceChunkerConfig = StreamingSilenceChunkerConfig()
     ) {
         self.vault = vault
         self.hardMute = hardMute
@@ -70,6 +73,7 @@ public final class SpeakController: @unchecked Sendable {
         self.wallClockMs = wallClockMs
         self.statePublisher = statePublisher
         self.postProcessorConfig = postProcessorConfig
+        self.streamingChunkerConfig = streamingChunkerConfig
     }
 
     /// Attaches a validated `stream.open` `shm` (`rms.f32x32.v1`) viewer slot to receive live 32-band RMS frames.
@@ -115,6 +119,12 @@ public final class SpeakController: @unchecked Sendable {
     }
 
     deinit {
+        let session: StreamingASRSession? = stateLock.withLock {
+            let active = activeStreamingSession
+            activeStreamingSession = nil
+            return active
+        }
+        session?.cancel()
         audioSource.discardCapture()
         hardMute.exitListening(reason: "controller.deinit")
     }
@@ -647,14 +657,18 @@ public final class SpeakController: @unchecked Sendable {
     public func cancelDictation() {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
-        audioSource.discardCapture()
-        hardMute.exitListening(reason: "dictation.cancel")
-        publishRmsSilence()
-        stateLock.withLock {
+        let session: StreamingASRSession? = stateLock.withLock {
+            let active = activeStreamingSession
+            activeStreamingSession = nil
             listeningStartedAtMs = nil
             listeningTarget = nil
             activeMeeting = nil
+            return active
         }
+        session?.cancel()
+        audioSource.discardCapture()
+        hardMute.exitListening(reason: "dictation.cancel")
+        publishRmsSilence()
         transition(to: .idle)
     }
 
@@ -751,6 +765,12 @@ public final class SpeakController: @unchecked Sendable {
         do {
             _ = try hardMute.renewIfNeeded(context: context)
         } catch {
+            let cancelledSession: StreamingASRSession? = stateLock.withLock {
+                let active = activeStreamingSession
+                activeStreamingSession = nil
+                return active
+            }
+            cancelledSession?.cancel()
             let samples = audioSource.stopCapture()
             let sourceRate = audioSource.lastCapturedSampleRateHz
             publishRmsSilence()
@@ -1057,6 +1077,19 @@ public final class SpeakController: @unchecked Sendable {
         context: CallContext?
     ) throws -> ActiveOverlayLease {
         let startMs = clock.nowMs()
+        let preStartRate = audioSource.lastCapturedSampleRateHz
+        let streamingSession = StreamingASRSession(
+            asrEngine: asrEngine,
+            language: language,
+            chunkerConfig: streamingChunkerConfig,
+            initialSampleRateHz: preStartRate >= 8_000 ? preStartRate : 16_000
+        )
+        let previousSession: StreamingASRSession? = stateLock.withLock {
+            let prev = activeStreamingSession
+            activeStreamingSession = streamingSession
+            return prev
+        }
+        previousSession?.cancel()
 
         // Overlap audio capture startup on `startupQueue` with Tier 3 OLED overlay lease + hard-mute
         // acquisition on the caller thread so `InboundPublishQueue.executeSync` stays on `serveThread`
@@ -1068,7 +1101,7 @@ public final class SpeakController: @unchecked Sendable {
         startupQueue.async { [weak self] in
             captureBox.set(Result {
                 try sourceRef.startCapture { [weak self] frame in
-                    self?.onAudioFrame(frame)
+                    self?.onAudioFrame(frame, session: streamingSession)
                 }
             })
             group.leave()
@@ -1087,12 +1120,16 @@ public final class SpeakController: @unchecked Sendable {
         case (.success(let acquiredLease), .success):
             lease = acquiredLease
         case (.failure(let hardMuteError), _):
-            // Fail closed: hard-mute failed; discard any capture that succeeded during overlap.
+            // Fail closed: hard-mute failed; cancel background ASR and discard any capture started during overlap.
+            streamingSession.cancel()
             if case .success = captureResult {
                 audioSource.discardCapture()
             }
             publishRmsSilence()
             stateLock.withLock {
+                if activeStreamingSession === streamingSession {
+                    activeStreamingSession = nil
+                }
                 listeningStartedAtMs = nil
                 listeningTarget = nil
                 activeMeeting = nil
@@ -1100,9 +1137,13 @@ public final class SpeakController: @unchecked Sendable {
             transition(to: .error(code: .hardMuteUnavailable, plainMessage: String(describing: hardMuteError)))
             throw hardMuteError
         case (.success, .failure(let captureError)):
+            streamingSession.cancel()
             hardMute.exitListening(reason: "capture_start_failed")
             publishRmsSilence()
             stateLock.withLock {
+                if activeStreamingSession === streamingSession {
+                    activeStreamingSession = nil
+                }
                 listeningStartedAtMs = nil
                 listeningTarget = nil
                 activeMeeting = nil
@@ -1143,16 +1184,18 @@ public final class SpeakController: @unchecked Sendable {
         maybeDrawActiveOverlay(state: .transcribing(progressHint: 0.5), force: true)
         hardMute.exitListening(reason: exitReason)
 
-        let (startMs, target, lang, sampleRate) = stateLock.withLock { () -> (UInt64, String?, String, Int) in
+        let (startMs, target, lang, sampleRate, streamingSession) = stateLock.withLock { () -> (UInt64, String?, String, Int, StreamingASRSession?) in
             let s = listeningStartedAtMs ?? captureStoppedMonoMs
             let t = explicitTarget ?? listeningTarget
             let l = listeningLanguage
             let resolvedRate = didReceiveFrameSampleRate
                 ? capturedSampleRateHz
                 : (sourceSampleRate >= 8_000 ? sourceSampleRate : capturedSampleRateHz)
+            let session = activeStreamingSession
+            activeStreamingSession = nil
             listeningStartedAtMs = nil
             if kind == .meeting { activeMeeting = nil }
-            return (s, t, l, resolvedRate)
+            return (s, t, l, resolvedRate, session)
         }
 
         // Capture accurate recording duration immediately upon stopCapture(), excluding ASR latency.
@@ -1165,11 +1208,21 @@ public final class SpeakController: @unchecked Sendable {
         let rawTranscriptText: String
         let resolvedLang: String
         if let overrideText {
+            streamingSession?.cancel()
             rawTranscriptText = overrideText
             resolvedLang = lang
         } else {
             do {
-                let res = try asrEngine.transcribe(samples: samples, sampleRateHz: sampleRate, language: lang)
+                let res: TranscriptionResult
+                if let streamingSession {
+                    res = try streamingSession.finish(
+                        allCapturedSamples: samples,
+                        sampleRateHz: sampleRate,
+                        language: lang
+                    )
+                } else {
+                    res = try asrEngine.transcribe(samples: samples, sampleRateHz: sampleRate, language: lang)
+                }
                 rawTranscriptText = res.text
                 resolvedLang = res.language
             } catch {
@@ -1305,7 +1358,11 @@ public final class SpeakController: @unchecked Sendable {
         return false
     }
 
-    private func onAudioFrame(_ frame: AudioFrame) {
+    private func onAudioFrame(_ frame: AudioFrame, session: StreamingASRSession) {
+        // Feed every captured frame (including startup-overlap frames) into the session so `dispatchedSampleEnd`
+        // remains sample-exact with `audioSource.stopCapture()`.
+        session.ingest(frame: frame)
+
         // Atomically check and update only while still in `.listening` (prevents TOCTOU overwrite of `.done`/`.idle`).
         let updated = stateLock.withLock { () -> (SpeakState, [RmsShmSlot], (@Sendable (SpeakState) -> Void)?)? in
             guard case .listening(_, _, let target) = state else { return nil }

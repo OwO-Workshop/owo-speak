@@ -1344,7 +1344,7 @@ public enum AudioChunker {
         return chunks
     }
 
-    private static func findLowestRMSValleySplit(
+    static func findLowestRMSValleySplit(
         samples: [Float],
         searchStart: Int,
         searchEnd: Int,
@@ -1475,6 +1475,16 @@ public struct AppleTranscriptAccumulator: Sendable, Equatable {
         var parts = committedUtterances
         if !currentUtterance.isEmpty {
             Self.appendDeduplicated(currentUtterance, to: &parts)
+        }
+        return AppleOnDeviceASREngine.joinTranscripts(parts)
+    }
+
+    /// Joins ordered chunk or utterance transcripts while trimming `>= 3`-word (`>= 2` distinct)
+    /// suffix-to-prefix boundary overlaps and adjacent duplicate clauses.
+    public static func joinDeduplicatedTranscripts(_ chunks: [String]) -> String {
+        var parts: [String] = []
+        for chunk in chunks {
+            appendDeduplicated(chunk, to: &parts)
         }
         return AppleOnDeviceASREngine.joinTranscripts(parts)
     }
