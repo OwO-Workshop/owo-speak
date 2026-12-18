@@ -1344,7 +1344,7 @@ public enum AudioChunker {
         return chunks
     }
 
-    private static func findLowestRMSValleySplit(
+    static func findLowestRMSValleySplit(
         samples: [Float],
         searchStart: Int,
         searchEnd: Int,
@@ -1479,11 +1479,25 @@ public struct AppleTranscriptAccumulator: Sendable, Equatable {
         return AppleOnDeviceASREngine.joinTranscripts(parts)
     }
 
+    /// Joins ordered chunk or utterance transcripts while trimming `>= 3`-word (`>= 2` distinct)
+    /// suffix-to-prefix boundary overlaps without dropping repeated phrases from earlier in a chunk.
+    public static func joinDeduplicatedTranscripts(_ chunks: [String]) -> String {
+        var parts: [String] = []
+        for chunk in chunks {
+            appendDeduplicated(chunk, to: &parts, dropInteriorSubsequence: false)
+        }
+        return AppleOnDeviceASREngine.joinTranscripts(parts)
+    }
+
     // Require >= 3 words and >= 2 distinct words so short/monotone repeats (e.g. "Hello there.", "Test test test.") stay intact.
     private static let minOverlapWords: Int = 3
     private static let minDistinctOverlapWords: Int = 2
 
-    private static func appendDeduplicated(_ utterance: String, to parts: inout [String]) {
+    private static func appendDeduplicated(
+        _ utterance: String,
+        to parts: inout [String],
+        dropInteriorSubsequence: Bool = true
+    ) {
         let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard !parts.isEmpty else {
@@ -1509,7 +1523,8 @@ public struct AppleTranscriptAccumulator: Sendable, Equatable {
             return
         }
 
-        if let lastCommitted = parts.last,
+        if dropInteriorSubsequence,
+           let lastCommitted = parts.last,
            Set(newWords).count >= minDistinctOverlapWords,
            containsContiguousSubsequence(newWords, in: normalizedWords(lastCommitted)) {
             return
