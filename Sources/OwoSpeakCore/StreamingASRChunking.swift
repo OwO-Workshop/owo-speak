@@ -14,6 +14,8 @@ public struct StreamingSilenceChunkerConfig: Sendable, Equatable {
     public static let defaultValleyFrameSec: Double = 0.15
     /// RMS threshold separating silence from speech (aligned with `VoiceActivityDetector.analyze`).
     public static let defaultSilenceRMSThreshold: Float = 0.015
+    /// Upper clamp for duration fields to prevent `Double -> Int` overflow traps at up to 384 kHz.
+    public static let maxConfigDurationSec: Double = 3_600.0
 
     public let minChunkDurationSec: Double
     public let silenceValleyDurationSec: Double
@@ -31,20 +33,20 @@ public struct StreamingSilenceChunkerConfig: Sendable, Equatable {
         silenceRMSThreshold: Float = defaultSilenceRMSThreshold
     ) {
         let safeMin = (minChunkDurationSec.isFinite && minChunkDurationSec > 0)
-            ? minChunkDurationSec
+            ? min(minChunkDurationSec, Self.maxConfigDurationSec)
             : Self.defaultMinChunkDurationSec
         let safeSilence = (silenceValleyDurationSec.isFinite && silenceValleyDurationSec > 0)
-            ? silenceValleyDurationSec
+            ? min(silenceValleyDurationSec, Self.maxConfigDurationSec)
             : Self.defaultSilenceValleyDurationSec
         let safeMaxRaw = (maxChunkDurationSec.isFinite && maxChunkDurationSec > 0)
-            ? maxChunkDurationSec
+            ? min(maxChunkDurationSec, Self.maxConfigDurationSec)
             : Self.defaultMaxChunkDurationSec
         let safeMax = max(safeMin, safeMaxRaw)
         let safeSearch = (hardSplitSearchWindowSec.isFinite && hardSplitSearchWindowSec >= 0)
-            ? hardSplitSearchWindowSec
+            ? min(hardSplitSearchWindowSec, Self.maxConfigDurationSec)
             : Self.defaultHardSplitSearchWindowSec
         let safeValley = (valleyFrameSec.isFinite && valleyFrameSec > 0)
-            ? valleyFrameSec
+            ? min(valleyFrameSec, Self.maxConfigDurationSec)
             : Self.defaultValleyFrameSec
         let safeThreshold = (silenceRMSThreshold.isFinite && silenceRMSThreshold > 0)
             ? silenceRMSThreshold
@@ -71,20 +73,6 @@ public struct EmittedAudioChunk: Sendable, Equatable {
     public let startSampleOffset: Int
     public let endSampleOffset: Int
     public let reason: SplitReason
-
-    public init(
-        samples: [Float],
-        sampleRateHz: Int,
-        startSampleOffset: Int,
-        endSampleOffset: Int,
-        reason: SplitReason
-    ) {
-        self.samples = samples
-        self.sampleRateHz = sampleRateHz
-        self.startSampleOffset = startSampleOffset
-        self.endSampleOffset = endSampleOffset
-        self.reason = reason
-    }
 }
 
 /// Pure rolling silence-valley chunker that incrementally partitions live `AudioFrame`s
@@ -94,7 +82,7 @@ public struct EmittedAudioChunk: Sendable, Equatable {
 /// equals the exact concatenation of all appended frame samples, with zero dropped or duplicated samples.
 public struct StreamingSilenceChunker: Sendable, Equatable {
     /// Micro-window size (50 ms) for incremental RMS silence-valley tracking independent of tap buffer cadence.
-    private static let microWindowDurationSec: Double = 0.05
+    static let microWindowDurationSec: Double = 0.05
 
     public let config: StreamingSilenceChunkerConfig
     public private(set) var sampleRateHz: Int
@@ -115,7 +103,8 @@ public struct StreamingSilenceChunker: Sendable, Equatable {
 
     /// Appends a live `AudioFrame` and returns any completed chunks ready for background ASR.
     public mutating func append(frame: AudioFrame) -> [EmittedAudioChunk] {
-        if (8_000...384_000).contains(frame.sampleRateHz) {
+        // Only adopt a new sample rate when the buffer is empty so two rates never mix inside one chunk.
+        if bufferedSamples.isEmpty, (8_000...384_000).contains(frame.sampleRateHz) {
             sampleRateHz = frame.sampleRateHz
         }
         guard !frame.samples.isEmpty else { return [] }
@@ -154,7 +143,9 @@ public struct StreamingSilenceChunker: Sendable, Equatable {
             }
 
             if scannedOffset >= maxChunkSamples {
-                let searchEnd = min(bufferedSamples.count, scannedOffset)
+                // Clamp `searchEnd` to `maxChunkSamples` so chunks never exceed the configured cap even when
+                // `maxChunkSamples` is not an exact multiple of `microWindowSamples`.
+                let searchEnd = min(bufferedSamples.count, maxChunkSamples)
                 let boundedWindow = min(searchWindowSamples, max(0, searchEnd - 1))
                 let searchStart = max(1, searchEnd - boundedWindow)
                 let targetIdx = searchStart + (searchEnd - searchStart) / 2
@@ -171,7 +162,7 @@ public struct StreamingSilenceChunker: Sendable, Equatable {
                         valleySamples: valleyFrameSamples
                     )
                 }
-                let splitLength = min(bufferedSamples.count, max(1, rawSplit))
+                let splitLength = min(searchEnd, max(1, rawSplit))
                 emitted.append(emitPrefix(length: splitLength, reason: .maxDurationHardCap))
             }
         }
@@ -179,7 +170,28 @@ public struct StreamingSilenceChunker: Sendable, Equatable {
         return emitted
     }
 
-    public mutating func clearBuffer() {
+    /// Returns `true` if any 50 ms micro-window (or the full slice when shorter) reaches `threshold` RMS.
+    /// Avoids diluting brief valid words inside 15–35 s silence-padded chunks.
+    public static func containsSpeech(
+        samples: [Float],
+        sampleRateHz: Int,
+        threshold: Float = StreamingSilenceChunkerConfig.defaultSilenceRMSThreshold
+    ) -> Bool {
+        guard !samples.isEmpty else { return false }
+        let safeRate = (8_000...384_000).contains(sampleRateHz) ? sampleRateHz : 16_000
+        let windowLen = max(1, Int((microWindowDurationSec * Double(safeRate)).rounded()))
+        var start = 0
+        while start < samples.count {
+            let end = min(samples.count, start + windowLen)
+            if windowRMS(samples, start: start, end: end) >= threshold {
+                return true
+            }
+            start = end
+        }
+        return false
+    }
+
+    fileprivate mutating func clearBuffer() {
         bufferedSamples.removeAll(keepingCapacity: false)
         scannedOffset = 0
         bufferedHasSpeech = false
@@ -229,8 +241,8 @@ public struct StreamingSilenceChunker: Sendable, Equatable {
 /// Feeds live `AudioFrame`s into `StreamingSilenceChunker` and runs `ASREngine.transcribe` on completed
 /// chunks over a dedicated serial `DispatchQueue` while listening continues. On `finish(...)`, waits for
 /// any in-flight chunks, transcribes only the trailing non-silent slice past `dispatchedSampleEnd`, and
-/// joins transcripts with overlap deduplication.
-public final class StreamingASRSession: @unchecked Sendable {
+/// joins transcripts with suffix-prefix overlap deduplication.
+final class StreamingASRSession: @unchecked Sendable {
     private struct CompletedChunkResult {
         let index: Int
         let result: TranscriptionResult
@@ -249,11 +261,10 @@ public final class StreamingASRSession: @unchecked Sendable {
     private var isCancelled: Bool = false
     private var isFinished: Bool = false
     private var nextChunkIndex: Int = 0
-    private var enqueuedSpeechChunkCount: Int = 0
     private var completedResults: [CompletedChunkResult] = []
     private var firstError: (any Error)?
 
-    public init(
+    init(
         asrEngine: any ASREngine,
         language: String,
         chunkerConfig: StreamingSilenceChunkerConfig = StreamingSilenceChunkerConfig(),
@@ -264,13 +275,8 @@ public final class StreamingASRSession: @unchecked Sendable {
         self.chunker = StreamingSilenceChunker(config: chunkerConfig, sampleRateHz: initialSampleRateHz)
     }
 
-    /// Current cumulative sample offset already dispatched by the chunker.
-    public var dispatchedSampleEnd: Int {
-        lock.withLock { chunker.dispatchedSampleEnd }
-    }
-
     /// Ingests a live `AudioFrame` without blocking on background ASR execution.
-    public func ingest(frame: AudioFrame) {
+    func ingest(frame: AudioFrame) {
         let jobsToDispatch: [(index: Int, chunk: EmittedAudioChunk)] = lock.withLock {
             guard !isCancelled, !isFinished else { return [] }
             let emitted = chunker.append(frame: frame)
@@ -278,14 +284,14 @@ public final class StreamingASRSession: @unchecked Sendable {
 
             var jobs: [(Int, EmittedAudioChunk)] = []
             for chunk in emitted {
-                let hasSpeech = VoiceActivityDetector.analyze(
+                let hasSpeech = StreamingSilenceChunker.containsSpeech(
                     samples: chunk.samples,
+                    sampleRateHz: chunk.sampleRateHz,
                     threshold: chunker.config.silenceRMSThreshold
-                ).speechDetected
+                )
                 guard hasSpeech else { continue }
                 let idx = nextChunkIndex
                 nextChunkIndex += 1
-                enqueuedSpeechChunkCount += 1
                 workerGroup.enter()
                 jobs.append((idx, chunk))
             }
@@ -293,12 +299,14 @@ public final class StreamingASRSession: @unchecked Sendable {
         }
 
         guard !jobsToDispatch.isEmpty else { return }
+        // Capture `workerGroup` strongly so every `enter()` balances with `leave()` even if `self` deinits early.
+        let group = workerGroup
         let engine = asrEngine
         let lang = language
         for (idx, chunk) in jobsToDispatch {
             workerQueue.async { [weak self] in
+                defer { group.leave() }
                 guard let self else { return }
-                defer { self.workerGroup.leave() }
 
                 let shouldSkip: Bool = self.lock.withLock {
                     self.isCancelled || self.firstError != nil
@@ -326,7 +334,7 @@ public final class StreamingASRSession: @unchecked Sendable {
     }
 
     /// Marks the session cancelled immediately so queued chunks skip without running and late completions are ignored.
-    public func cancel() {
+    func cancel() {
         lock.withLock {
             isCancelled = true
             chunker.clearBuffer()
@@ -337,7 +345,7 @@ public final class StreamingASRSession: @unchecked Sendable {
 
     /// Completes transcription for `allCapturedSamples`, falling back to a single direct `asrEngine.transcribe`
     /// call when zero chunks were dispatched during capture (`dispatchedSampleEnd == 0`).
-    public func finish(
+    func finish(
         allCapturedSamples: [Float],
         sampleRateHz: Int,
         language: String
@@ -350,9 +358,17 @@ public final class StreamingASRSession: @unchecked Sendable {
             return (end, threshold, isCancelled)
         }
 
+        if snapshot.cancelled {
+            return TranscriptionResult(
+                text: "",
+                language: language,
+                computeUnits: asrEngine.computeUnitsName,
+                confidence: 1.0
+            )
+        }
+
         // Preserve 100% backward compatibility for short utterances and non-streaming mock capture sources.
         if snapshot.dispatchedEnd == 0 {
-            workerGroup.wait()
             return try asrEngine.transcribe(
                 samples: allCapturedSamples,
                 sampleRateHz: sampleRateHz,
@@ -362,19 +378,19 @@ public final class StreamingASRSession: @unchecked Sendable {
 
         workerGroup.wait()
 
-        let (backgroundResults, backgroundError): ([CompletedChunkResult], (any Error)?) = lock.withLock {
-            (completedResults, firstError)
+        let (backgroundResults, backgroundError, cancelledNow): ([CompletedChunkResult], (any Error)?, Bool) = lock.withLock {
+            (completedResults, firstError, isCancelled)
         }
-        if let backgroundError {
-            throw backgroundError
-        }
-        if snapshot.cancelled {
+        if cancelledNow {
             return TranscriptionResult(
                 text: "",
                 language: language,
                 computeUnits: asrEngine.computeUnitsName,
                 confidence: 1.0
             )
+        }
+        if let backgroundError {
+            throw backgroundError
         }
 
         var orderedResults = backgroundResults
@@ -385,10 +401,11 @@ public final class StreamingASRSession: @unchecked Sendable {
         let safeOffset = min(max(0, snapshot.dispatchedEnd), allCapturedSamples.count)
         let trailingSamples = Array(allCapturedSamples[safeOffset...])
         if !trailingSamples.isEmpty {
-            let tailHasSpeech = VoiceActivityDetector.analyze(
+            let tailHasSpeech = StreamingSilenceChunker.containsSpeech(
                 samples: trailingSamples,
+                sampleRateHz: sampleRateHz,
                 threshold: snapshot.silenceThreshold
-            ).speechDetected
+            )
             if tailHasSpeech {
                 let trailingResult = try asrEngine.transcribe(
                     samples: trailingSamples,

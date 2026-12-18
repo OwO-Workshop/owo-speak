@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-import OwoSpeakCore
+@testable import OwoSpeakCore
 import XCTest
 
 final class StreamingASRChunkingTests: XCTestCase {
@@ -65,8 +65,6 @@ final class StreamingASRChunkingTests: XCTestCase {
         XCTAssertEqual(emittedChunks.count, 2)
         XCTAssertEqual(emittedChunks[0].reason, .silenceValley)
         XCTAssertEqual(emittedChunks[1].reason, .silenceValley)
-
-        // Contiguous offsets & exact sample conservation.
         XCTAssertEqual(emittedChunks[0].startSampleOffset, 0)
         XCTAssertEqual(emittedChunks[0].endSampleOffset, emittedChunks[0].samples.count)
         XCTAssertEqual(emittedChunks[1].startSampleOffset, emittedChunks[0].endSampleOffset)
@@ -114,7 +112,6 @@ final class StreamingASRChunkingTests: XCTestCase {
 
         XCTAssertGreaterThanOrEqual(emittedChunks.count, 2)
         XCTAssertEqual(emittedChunks[0].reason, .maxDurationHardCap)
-        // First hard-cap split should land inside the low-RMS dip [2.00s..2.20s].
         let firstSplitSec = Double(emittedChunks[0].endSampleOffset) / Double(sampleRate)
         XCTAssertGreaterThanOrEqual(firstSplitSec, 1.95)
         XCTAssertLessThanOrEqual(firstSplitSec, 2.25)
@@ -129,6 +126,42 @@ final class StreamingASRChunkingTests: XCTestCase {
         }
         XCTAssertEqual(chunker.dispatchedSampleEnd, expectedStart)
         XCTAssertEqual(emittedChunks.flatMap(\.samples) + chunker.bufferedSamples, fullAudio)
+    }
+
+    func testStreamingSilenceChunkerNonAlignedHardCapNeverExceedsMaxSamplesAndHandlesExtremeConfig() {
+        let sampleRate = 16_000
+        // 2.52s is not divisible by 50 ms micro-window; search window 0 forces split at the exact cap.
+        let config = StreamingSilenceChunkerConfig(
+            minChunkDurationSec: 1.0,
+            silenceValleyDurationSec: 0.40,
+            maxChunkDurationSec: 2.52,
+            hardSplitSearchWindowSec: 0.0,
+            valleyFrameSec: 0.15
+        )
+        var chunker = StreamingSilenceChunker(config: config, sampleRateHz: sampleRate)
+        let audio = makeTone(durationSec: 5.5, sampleRateHz: sampleRate, amplitude: 0.35)
+        let emitted = chunker.append(frame: AudioFrame(samples: audio, sampleRateHz: sampleRate))
+        let maxSamples = Int((config.maxChunkDurationSec * Double(sampleRate)).rounded())
+
+        XCTAssertGreaterThanOrEqual(emitted.count, 2)
+        for chunk in emitted {
+            XCTAssertLessThanOrEqual(chunk.samples.count, maxSamples)
+        }
+        XCTAssertEqual(emitted.flatMap(\.samples) + chunker.bufferedSamples, audio)
+
+        // Huge finite, NaN, and negative config values clamp safely without overflowing Double -> Int.
+        let extremeConfig = StreamingSilenceChunkerConfig(
+            minChunkDurationSec: .greatestFiniteMagnitude,
+            silenceValleyDurationSec: 1e20,
+            maxChunkDurationSec: .greatestFiniteMagnitude,
+            hardSplitSearchWindowSec: .nan,
+            valleyFrameSec: -5.0,
+            silenceRMSThreshold: .infinity
+        )
+        XCTAssertEqual(extremeConfig.minChunkDurationSec, StreamingSilenceChunkerConfig.maxConfigDurationSec)
+        XCTAssertEqual(extremeConfig.maxChunkDurationSec, StreamingSilenceChunkerConfig.maxConfigDurationSec)
+        var extremeChunker = StreamingSilenceChunker(config: extremeConfig, sampleRateHz: 48_000)
+        XCTAssertTrue(extremeChunker.append(frame: AudioFrame(samples: [0.1, 0.2, 0.3], sampleRateHz: 48_000)).isEmpty)
     }
 
     func testStreamingSilenceChunkerPureSilenceWaitsForSpeechUntilHardCap() {
@@ -154,15 +187,38 @@ final class StreamingASRChunkingTests: XCTestCase {
         XCTAssertEqual(emittedAtCap.flatMap(\.samples) + chunker.bufferedSamples, silence15 + silence10)
     }
 
+    func testContainsSpeechDetectsBriefBurstInsideLongSilencePaddedChunk() {
+        let sampleRate = 16_000
+        // 0.15s quiet word (peak ~0.042 -> RMS ~0.030) inside 15s of silence would dilute below 0.015 in 32-band VAD.
+        let briefWord = makeTone(durationSec: 0.15, sampleRateHz: sampleRate, amplitude: 0.042)
+        let longChunk = makeSilence(durationSec: 7.0, sampleRateHz: sampleRate)
+            + briefWord
+            + makeSilence(durationSec: 7.85, sampleRateHz: sampleRate)
+
+        XCTAssertTrue(StreamingSilenceChunker.containsSpeech(samples: longChunk, sampleRateHz: sampleRate))
+        XCTAssertFalse(StreamingSilenceChunker.containsSpeech(
+            samples: makeSilence(durationSec: 15.0, sampleRateHz: sampleRate),
+            sampleRateHz: sampleRate
+        ))
+    }
+
     func testAppleTranscriptAccumulatorJoinDeduplicatedTranscripts() {
-        // Trims >= 3-word (>= 2 distinct) suffix-prefix overlap across chunk boundaries.
         let overlapped = AppleTranscriptAccumulator.joinDeduplicatedTranscripts([
             "We need to ship the release",
             "ship the release before Friday.",
         ])
         XCTAssertEqual(overlapped, "We need to ship the release before Friday.")
 
-        // Preserves short intentional repeats and monotone repeats.
+        // Legitimate trailing phrase repeating words from the middle of a prior disjoint chunk must be preserved.
+        let interiorRepeat = AppleTranscriptAccumulator.joinDeduplicatedTranscripts([
+            "First we agreed to ship the release and then we reviewed the metrics.",
+            "ship the release",
+        ])
+        XCTAssertEqual(
+            interiorRepeat,
+            "First we agreed to ship the release and then we reviewed the metrics. ship the release"
+        )
+
         XCTAssertEqual(
             AppleTranscriptAccumulator.joinDeduplicatedTranscripts(["Hello there.", "Hello there."]),
             "Hello there. Hello there."
@@ -171,12 +227,96 @@ final class StreamingASRChunkingTests: XCTestCase {
             AppleTranscriptAccumulator.joinDeduplicatedTranscripts(["Test test test.", "Test test test."]),
             "Test test test. Test test test."
         )
-
-        // Drops empty and whitespace-only chunks.
         XCTAssertEqual(
             AppleTranscriptAccumulator.joinDeduplicatedTranscripts(["  First sentence. ", "", "   ", "Second sentence."]),
             "First sentence. Second sentence."
         )
+    }
+
+    func testStreamingASRSessionCancellationRacesAndImmediateDeallocBalanceDispatchGroup() throws {
+        let sampleRate = 16_000
+        let config = StreamingSilenceChunkerConfig(
+            minChunkDurationSec: 1.0,
+            silenceValleyDurationSec: 0.30,
+            maxChunkDurationSec: 3.0
+        )
+
+        // (a) cancel() before finish() when dispatchedEnd == 0 skips ASR cleanly.
+        let asrZero = SequencedRecordingASREngine(responses: [.success("must not run")])
+        let sessionZero = StreamingASRSession(asrEngine: asrZero, language: "en", chunkerConfig: config, initialSampleRateHz: sampleRate)
+        sessionZero.cancel()
+        let zeroResult = try sessionZero.finish(
+            allCapturedSamples: makeTone(durationSec: 0.5, sampleRateHz: sampleRate, amplitude: 0.35),
+            sampleRateHz: sampleRate,
+            language: "en"
+        )
+        XCTAssertEqual(zeroResult.text, "")
+        XCTAssertEqual(asrZero.recordedCalls.count, 0)
+
+        // (b) cancel() while finish() is waiting in workerGroup.wait() returns empty without transcribing tail.
+        let chunkEntered = DispatchSemaphore(value: 0)
+        let releaseChunk = DispatchSemaphore(value: 0)
+        let chunkExited = DispatchSemaphore(value: 0)
+        let gatedASR = GatedASREngine(
+            blockCallIndex: 0,
+            onEnterBlockedCall: { chunkEntered.signal() },
+            gate: releaseChunk,
+            onExitBlockedCall: { chunkExited.signal() },
+            responses: ["chunk 1", "tail must not run"]
+        )
+        let sessionRace = StreamingASRSession(asrEngine: gatedASR, language: "en", chunkerConfig: config, initialSampleRateHz: sampleRate)
+        let oneChunk = makeTone(durationSec: 1.2, sampleRateHz: sampleRate, amplitude: 0.35)
+            + makeSilence(durationSec: 0.3, sampleRateHz: sampleRate)
+        let tail = makeTone(durationSec: 0.5, sampleRateHz: sampleRate, amplitude: 0.35)
+        sessionRace.ingest(frame: AudioFrame(samples: oneChunk, sampleRateHz: sampleRate))
+        XCTAssertEqual(chunkEntered.wait(timeout: .now() + 5.0), .success)
+
+        final class StringBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: String?
+            func set(_ v: String?) { lock.withLock { value = v } }
+            func get() -> String? { lock.withLock { value } }
+        }
+        let finishDone = DispatchSemaphore(value: 0)
+        let finishedText = StringBox()
+        DispatchQueue.global().async {
+            finishedText.set(try? sessionRace.finish(
+                allCapturedSamples: oneChunk + tail,
+                sampleRateHz: sampleRate,
+                language: "en"
+            ).text)
+            finishDone.signal()
+        }
+        Thread.sleep(forTimeInterval: 0.03)
+        sessionRace.cancel()
+        releaseChunk.signal()
+        XCTAssertEqual(finishDone.wait(timeout: .now() + 5.0), .success)
+        XCTAssertEqual(finishedText.get(), "")
+        XCTAssertEqual(gatedASR.totalCalls, 1)
+
+        // (c) Immediate dealloc after cancel() with multiple queued blocks balances workerGroup without crashing.
+        let enteredDealloc = DispatchSemaphore(value: 0)
+        let releaseDealloc = DispatchSemaphore(value: 0)
+        let exitedDealloc = DispatchSemaphore(value: 0)
+        let deallocASR = GatedASREngine(
+            blockCallIndex: 0,
+            onEnterBlockedCall: { enteredDealloc.signal() },
+            gate: releaseDealloc,
+            onExitBlockedCall: { exitedDealloc.signal() },
+            responses: ["in-flight", "queued-1", "queued-2"]
+        )
+        do {
+            let ephemeral = StreamingASRSession(asrEngine: deallocASR, language: "en", chunkerConfig: config, initialSampleRateHz: sampleRate)
+            ephemeral.ingest(frame: AudioFrame(samples: oneChunk, sampleRateHz: sampleRate))
+            XCTAssertEqual(enteredDealloc.wait(timeout: .now() + 5.0), .success)
+            ephemeral.ingest(frame: AudioFrame(samples: oneChunk, sampleRateHz: sampleRate))
+            ephemeral.ingest(frame: AudioFrame(samples: oneChunk, sampleRateHz: sampleRate))
+            ephemeral.cancel()
+        }
+        releaseDealloc.signal()
+        XCTAssertEqual(exitedDealloc.wait(timeout: .now() + 5.0), .success)
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertEqual(deallocASR.totalCalls, 1)
     }
 
     // MARK: - 2. SpeakController Streaming Background ASR Integration Tests
@@ -230,7 +370,6 @@ final class StreamingASRChunkingTests: XCTestCase {
 
         _ = try controller.startDictation(activeTarget: "Editor")
 
-        // Chunk 1: 1.2s speech + 0.3s silence (exact valley) -> must start and finish transcribing BEFORE stopDictation().
         let chunk1Audio = makeTone(durationSec: 1.2, sampleRateHz: sampleRate, amplitude: 0.35)
             + makeSilence(durationSec: 0.3, sampleRateHz: sampleRate)
         feedInFrames(chunk1Audio, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
@@ -238,14 +377,12 @@ final class StreamingASRChunkingTests: XCTestCase {
         XCTAssertTrue(controller.currentState.isListening)
         XCTAssertEqual(asr.recordedCalls.count, 1)
 
-        // Chunk 2: 1.2s speech + 0.3s silence -> must also finish BEFORE stopDictation().
         let chunk2Audio = makeTone(durationSec: 1.2, sampleRateHz: sampleRate, amplitude: 0.35)
             + makeSilence(durationSec: 0.3, sampleRateHz: sampleRate)
         feedInFrames(chunk2Audio, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
         XCTAssertEqual(chunk2Done.wait(timeout: .now() + 5.0), .success, "chunk 2 should finish transcribing before stop")
         XCTAssertEqual(asr.recordedCalls.count, 2)
 
-        // Trailing 0.5s speech -> stays in buffer until stopDictation().
         let tailAudio = makeTone(durationSec: 0.5, sampleRateHz: sampleRate, amplitude: 0.35)
         feedInFrames(tailAudio, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
         clock.advance(byMs: 3_500)
@@ -258,13 +395,10 @@ final class StreamingASRChunkingTests: XCTestCase {
         XCTAssertFalse(calls[0].duringStopPhase, "chunk 1 must transcribe before stopDictation")
         XCTAssertFalse(calls[1].duringStopPhase, "chunk 2 must transcribe before stopDictation")
         XCTAssertTrue(calls[2].duringStopPhase, "only trailing remainder should transcribe after stopDictation")
-
-        // Post-stop call receives strictly the trailing 0.5s slice, and all 3 calls reconstruct the full audio losslessly.
         XCTAssertEqual(calls[2].samples.count, tailAudio.count)
+
         let fullAudio = chunk1Audio + chunk2Audio + tailAudio
         XCTAssertEqual(calls.flatMap(\.samples), fullAudio)
-
-        // Snippet expansion + post-processing run once on joined dictation transcript.
         XCTAssertEqual(record.text, "welcome to OwO Workshop we build local voice tools for apple silicon.")
         XCTAssertEqual(record.durationMs, 3_500)
     }
@@ -323,7 +457,6 @@ final class StreamingASRChunkingTests: XCTestCase {
 
         let record = try controller.stopMeeting()
         XCTAssertEqual(record.kind, .meeting)
-        // Meetings stay verbatim: no snippet expansion, no filler stripping, no trailing period added.
         XCTAssertEqual(record.text, "um hello from owo closing agenda item")
     }
 
@@ -336,7 +469,6 @@ final class StreamingASRChunkingTests: XCTestCase {
         let coordinator = HardMuteCoordinator(broker: MockHardwareOverlayBroker(), clock: clock, config: try OverlayLeaseConfig())
         let vault = try SpeakVault(rootDirectory: tmpRoot, encrypt: false, keyStore: InMemoryKeyStore())
 
-        // Case A: Short live utterance (< minChunkDurationSec) stays a single direct transcribe call.
         let audio = FixtureAudioCaptureSource()
         let asrShort = SequencedRecordingASREngine(responses: [.success("short clip")])
         let shortController = SpeakController(
@@ -354,8 +486,6 @@ final class StreamingASRChunkingTests: XCTestCase {
         XCTAssertEqual(asrShort.recordedCalls[0].samples, shortAudio)
         XCTAssertEqual(shortRec.text, "short clip.")
 
-        // Case B: Non-streaming mock AudioCaptureSource (never invokes onFrame, returns 40s on stopCapture)
-        // stays a single direct transcribe call.
         let longSamples = makeTone(durationSec: 40.0, sampleRateHz: sampleRate, amplitude: 0.35)
         let nonStreamingSource = NonStreamingMockAudioSource(samplesToReturn: longSamples, sampleRateHz: sampleRate)
         let asrNonStreaming = SequencedRecordingASREngine(responses: [.success("legacy batch mock")])
@@ -410,32 +540,107 @@ final class StreamingASRChunkingTests: XCTestCase {
         let oneChunk = makeTone(durationSec: 1.2, sampleRateHz: sampleRate, amplitude: 0.35)
             + makeSilence(durationSec: 0.4, sampleRateHz: sampleRate)
 
-        // Feed chunk 1 and wait until ASR worker enters transcribe (blocked on gate).
         feedInFrames(oneChunk, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
         XCTAssertEqual(chunk1Entered.wait(timeout: .now() + 5.0), .success)
 
-        // Queue chunks 2 and 3 while chunk 1 is still in flight.
         feedInFrames(oneChunk, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
         feedInFrames(oneChunk, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
 
-        // Cancel dictation while chunk 1 is in flight and chunks 2 & 3 are queued.
         controller.cancelDictation()
         XCTAssertEqual(controller.currentState, .idle)
 
-        // Unblock chunk 1 and let background queue drain.
         releaseChunk1.signal()
         XCTAssertEqual(chunk1Exited.wait(timeout: .now() + 5.0), .success)
 
-        // Start and finish a brand-new session; chunks 2 and 3 from the cancelled session must never have run.
         _ = try controller.startDictation(activeTarget: "Editor")
         let freshAudio = makeTone(durationSec: 0.5, sampleRateHz: sampleRate, amplitude: 0.35)
         feedInFrames(freshAudio, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
         let record = try controller.stopDictation()
 
-        // Only 2 total calls: the already-in-flight chunk 1 from cancelled session + fresh session call.
-        // Queued chunks 2 and 3 were skipped cleanly.
         XCTAssertEqual(asr.totalCalls, 2)
         XCTAssertEqual(record.text, "fresh session text.")
+    }
+
+    func testSpeakControllerOverrideTextAndLeaseRenewalFailureCancelQueuedChunks() throws {
+        let tmpRoot = makeTempDir("streaming-override-tick")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let sampleRate = 16_000
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let broker = MockHardwareOverlayBroker()
+        let leaseConfig = try OverlayLeaseConfig(ttlMs: 10_000, renewAheadMs: 2_000)
+        let coordinator = HardMuteCoordinator(broker: broker, clock: clock, config: leaseConfig)
+        let vault = try SpeakVault(rootDirectory: tmpRoot, encrypt: false, keyStore: InMemoryKeyStore())
+        let audio = FixtureAudioCaptureSource()
+        let oneChunk = makeTone(durationSec: 1.2, sampleRateHz: sampleRate, amplitude: 0.35)
+            + makeSilence(durationSec: 0.3, sampleRateHz: sampleRate)
+        let chunkerConfig = StreamingSilenceChunkerConfig(
+            minChunkDurationSec: 1.0,
+            silenceValleyDurationSec: 0.30,
+            maxChunkDurationSec: 3.0
+        )
+
+        // (a) overrideText cancels queued chunks and skips trailing ASR.
+        let entered1 = DispatchSemaphore(value: 0)
+        let release1 = DispatchSemaphore(value: 0)
+        let exited1 = DispatchSemaphore(value: 0)
+        let asrOverride = GatedASREngine(
+            blockCallIndex: 0,
+            onEnterBlockedCall: { entered1.signal() },
+            gate: release1,
+            onExitBlockedCall: { exited1.signal() },
+            responses: ["chunk 1", "queued must skip"]
+        )
+        let overrideController = SpeakController(
+            vault: vault,
+            hardMute: coordinator,
+            audioSource: audio,
+            asrEngine: asrOverride,
+            clock: clock,
+            streamingChunkerConfig: chunkerConfig
+        )
+        _ = try overrideController.startDictation(activeTarget: "Editor")
+        feedInFrames(oneChunk, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
+        XCTAssertEqual(entered1.wait(timeout: .now() + 5.0), .success)
+        feedInFrames(oneChunk, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
+        let overrideRec = try overrideController.stopDictation(overrideText: "manual override")
+        release1.signal()
+        XCTAssertEqual(exited1.wait(timeout: .now() + 5.0), .success)
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertEqual(overrideRec.text, "manual override.")
+        XCTAssertEqual(asrOverride.totalCalls, 1)
+
+        // (b) tick() lease renewal failure cancels queued chunks and preserves recovery WAV.
+        let entered2 = DispatchSemaphore(value: 0)
+        let release2 = DispatchSemaphore(value: 0)
+        let exited2 = DispatchSemaphore(value: 0)
+        let asrTick = GatedASREngine(
+            blockCallIndex: 0,
+            onEnterBlockedCall: { entered2.signal() },
+            gate: release2,
+            onExitBlockedCall: { exited2.signal() },
+            responses: ["chunk 1", "queued must skip"]
+        )
+        let tickController = SpeakController(
+            vault: vault,
+            hardMute: coordinator,
+            audioSource: audio,
+            asrEngine: asrTick,
+            clock: clock,
+            streamingChunkerConfig: chunkerConfig
+        )
+        _ = try tickController.startDictation(activeTarget: "Editor")
+        feedInFrames(oneChunk, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
+        XCTAssertEqual(entered2.wait(timeout: .now() + 5.0), .success)
+        feedInFrames(oneChunk, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
+
+        broker.failRenew = true
+        clock.advance(byMs: 9_000)
+        XCTAssertThrowsError(try tickController.tick())
+        release2.signal()
+        XCTAssertEqual(exited2.wait(timeout: .now() + 5.0), .success)
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertEqual(asrTick.totalCalls, 1)
     }
 
     func testSpeakControllerBackgroundASRErrorSurfacesOnStopAndWritesFullRecoveryWav() throws {
@@ -490,10 +695,8 @@ final class StreamingASRChunkingTests: XCTestCase {
             XCTFail("expected .error(.asrFailed), got \(controller.currentState)")
         }
 
-        // Trailing slice should NOT have been transcribed once chunk 1 already failed.
         XCTAssertEqual(asr.recordedCalls.count, 1)
 
-        // Full raw recording (chunk1 + tail) must be preserved in 0600 recovery WAV.
         let recoveryDir = tmpRoot.appendingPathComponent("recovery", isDirectory: true)
         let wavFiles = try FileManager.default.contentsOfDirectory(atPath: recoveryDir.path).filter { $0.hasSuffix(".wav") }
         XCTAssertEqual(wavFiles.count, 1)
@@ -540,7 +743,6 @@ final class StreamingASRChunkingTests: XCTestCase {
         feedInFrames(chunk1, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
         XCTAssertEqual(chunk1Done.wait(timeout: .now() + 5.0), .success)
 
-        // User stays silent for 0.8s before hitting stop -> zero post-stop ASR work!
         let silentTail = makeSilence(durationSec: 0.8, sampleRateHz: sampleRate)
         feedInFrames(silentTail, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
 
@@ -587,7 +789,6 @@ final class StreamingASRChunkingTests: XCTestCase {
         )
 
         _ = try controller.startDictation(activeTarget: "Editor")
-        // 2.6s of continuous pause-free speech forces a hard max-cap split + trailing slice.
         let continuous = makeTone(durationSec: 2.6, sampleRateHz: sampleRate, amplitude: 0.35)
         feedInFrames(continuous, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
         XCTAssertEqual(chunk1Done.wait(timeout: .now() + 5.0), .success)
@@ -677,17 +878,11 @@ final class StreamingASRChunkingTests: XCTestCase {
             feedInFrames(oneChunk, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
             XCTAssertEqual(chunk1Entered.wait(timeout: .now() + 5.0), .success)
             feedInFrames(oneChunk, sampleRateHz: sampleRate, frameDurationSec: 0.1, to: audio)
-            // controller deinits at end of scope while chunk 1 is blocked and chunk 2 is queued.
         }
 
         releaseChunk1.signal()
         XCTAssertEqual(chunk1Exited.wait(timeout: .now() + 5.0), .success)
-
-        // Drain a brief sync cycle and confirm chunk 2 was skipped on deinit cancellation.
-        let deadline = Date().addingTimeInterval(0.1)
-        while Date() < deadline {
-            usleep(5_000)
-        }
+        Thread.sleep(forTimeInterval: 0.05)
         XCTAssertEqual(asr.totalCalls, 1)
     }
 
