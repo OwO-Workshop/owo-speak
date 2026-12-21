@@ -2829,15 +2829,17 @@ public struct PixelBiomeSkin: SpeakSkin {
             // Tiny serene pixel mouth.
             prims.append(.fillRect(x: ox + 7.0, y: oy + 8.0, width: 2.0, height: 1.0, color: eyeCol))
 
-        case .listening:
-            // Alert wide eyes + animated speaking mouth.
+        case .listening(let rmsBands, _, _):
+            // Alert wide eyes + waveform-driven speaking mouth.
             prims.append(.fillRect(x: ox + 3.0, y: oy + 4.0, width: 2.0, height: 3.0, color: eyeCol))
             prims.append(.fillRect(x: ox + 11.0, y: oy + 4.0, width: 2.0, height: 3.0, color: eyeCol))
-            let mouthOpen = !reduceMotion && ((phaseMs / 160) % 2 == 1)
-            if mouthOpen {
-                prims.append(.fillRect(x: ox + 6.0, y: oy + 8.0, width: 4.0, height: 3.0, color: eyeCol))
-            } else {
+            switch Self.listeningMouthShape(rmsBands: rmsBands, reduceMotion: reduceMotion) {
+            case .closed:
+                prims.append(.fillRect(x: ox + 7.0, y: oy + 8.0, width: 2.0, height: 1.0, color: eyeCol))
+            case .medium:
                 prims.append(.fillRect(x: ox + 7.0, y: oy + 8.0, width: 2.0, height: 2.0, color: eyeCol))
+            case .wide:
+                prims.append(.fillRect(x: ox + 6.0, y: oy + 8.0, width: 4.0, height: 3.0, color: eyeCol))
             }
 
         case .transcribing:
@@ -2872,6 +2874,26 @@ public struct PixelBiomeSkin: SpeakSkin {
             prims.append(.fillRect(x: ox + 10.0, y: oy + 6.0, width: 1.0, height: 1.0, color: eyeCol))
             prims.append(.fillRect(x: ox + 12.0, y: oy + 6.0, width: 1.0, height: 1.0, color: eyeCol))
             prims.append(.fillRect(x: ox + 6.0, y: oy + 9.0, width: 4.0, height: 1.0, color: eyeCol))
+        }
+    }
+
+    public enum MascotMouthShape: Equatable, Sendable {
+        case closed
+        case medium
+        case wide
+    }
+
+    public static func listeningMouthShape(rmsBands: [Float], reduceMotion: Bool) -> MascotMouthShape {
+        if reduceMotion {
+            return .medium
+        }
+        let energy = SpeakState.normalizedBands(rmsBands).max() ?? 0.0
+        if energy < 0.12 {
+            return .closed
+        } else if energy < 0.42 {
+            return .medium
+        } else {
+            return .wide
         }
     }
 
