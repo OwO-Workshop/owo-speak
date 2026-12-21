@@ -620,7 +620,8 @@ public final class SpeakPanelHost {
         }
         switch currentState {
         case .idle:
-            return Self.idleFrameIntervalMs
+            // Stop the redraw timer while idle to avoid continuous AppKit display flushes.
+            return nil
         case .listening, .transcribing, .done, .error:
             return Self.activeFrameIntervalMs
         }

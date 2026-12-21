@@ -317,7 +317,8 @@ private func serveUntilDisconnect(
     onIdleTick: (@Sendable () -> Void)?
 ) {
     do {
-        try stack.dispatcher.serve(on: inbound, pollIntervalMs: 50, onIdleTick: onIdleTick)
+        let pollIntervalMs: Int32 = onIdleTick == nil ? 1000 : 50
+        try stack.dispatcher.serve(on: inbound, pollIntervalMs: pollIntervalMs, onIdleTick: onIdleTick)
     } catch {
         logStderr("Warning: owo-speak \(modeLabel) serve loop disconnected: \(error)")
     }
@@ -934,11 +935,24 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             )
         }
 
+        var tickTimer: DispatchSourceTimer?
+        let syncTickTimer: @MainActor (Bool) -> Void = { isListening in
+            if isListening {
+                if tickTimer == nil {
+                    tickTimer = makeWindowTickTimer(queue: actionQueue, controller: controller)
+                }
+            } else {
+                tickTimer?.cancel()
+                tickTimer = nil
+            }
+        }
+
         // Read the locked current state/skin on MainActor so out-of-order background callbacks converge to latest.
         controller.onStateChange = SpeakDetachedDispatch.bridgeToMainActor { [weak controller, weak panelHost, weak statusItemController, weak studioController] in
             guard let controller else { return }
             let latest = controller.currentState
             let meeting = controller.currentMeeting
+            syncTickTimer(latest.isListening)
             panelHost?.apply(state: latest, isMeetingActive: meeting != nil)
             statusItemController?.apply(state: latest, activeMeeting: meeting)
             studioController?.apply(state: latest, activeMeeting: meeting)
@@ -999,13 +1013,14 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         var didStop = false
         let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        let tickTimer = makeWindowTickTimer(queue: actionQueue, controller: controller)
+        syncTickTimer(controller.currentState.isListening)
 
         let stopApp: @MainActor () -> Void = {
             guard !didStop else { return }
             didStop = true
             shutdownGate.signalStop()
-            tickTimer.cancel()
+            tickTimer?.cancel()
+            tickTimer = nil
             doneAutoReset.cancel()
             controller.onStateChange = nil
             controller.onDictationDelivered = nil

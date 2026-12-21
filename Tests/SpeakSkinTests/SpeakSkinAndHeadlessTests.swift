@@ -1647,8 +1647,9 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertFalse(host.isAnimationTimerRunning)
 
         host.show()
-        XCTAssertTrue(host.isAnimationTimerRunning)
-        XCTAssertEqual(host.activeAnimationIntervalMs, 166)
+        // Idle pill does not spin an animation timer when no morph or meeting is active.
+        XCTAssertFalse(host.isAnimationTimerRunning)
+        XCTAssertNil(host.activeAnimationIntervalMs)
 
         host.apply(state: .listening(rmsBands: [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1], elapsedMs: 250, activeTarget: nil))
         // Immediately during active morph transition timer runs at 60fps (16ms), then settles to 33ms active cadence.
@@ -1656,12 +1657,20 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         host.advanceMorph(toUptimeMs: host.lastMorphTimestampMs + SpeakPillMorphAnimator.expandMorphDurationMs)
         XCTAssertEqual(host.activeAnimationIntervalMs, 33)
 
-        // Switching to reduceMotion stops the timer cleanly.
+        // Returning to idle stops the animation timer once the collapse morph settles.
+        host.apply(state: .idle)
+        XCTAssertEqual(host.activeAnimationIntervalMs, SpeakPanelHost.morphFrameIntervalMs)
+        host.advanceMorph(toUptimeMs: host.lastMorphTimestampMs + SpeakPillMorphAnimator.expandMorphDurationMs)
+        XCTAssertFalse(host.isAnimationTimerRunning)
+        XCTAssertNil(host.activeAnimationIntervalMs)
+
+        // Switching to reduceMotion stops the timer cleanly during active states.
+        host.apply(state: .listening(rmsBands: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], elapsedMs: 100, activeTarget: nil))
         host.apply(skin: PixelBiomeSkin(biome: .space, reduceMotion: true))
         XCTAssertFalse(host.isAnimationTimerRunning)
         XCTAssertEqual(host.appliedSkinID, .pixelBiome)
 
-        // Re-enabling motion restarts timer; hide stops it cleanly.
+        // Re-enabling motion restarts timer in active state; hide stops it cleanly.
         host.apply(skin: PixelBiomeSkin(biome: .space, reduceMotion: false))
         XCTAssertTrue(host.isAnimationTimerRunning)
         host.hide()
