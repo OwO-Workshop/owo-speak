@@ -858,6 +858,114 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(SpeakCollapsedSpec(idleMotif: "waveform").hintText, "⌘⇧D")
     }
 
+    func testLiveHotkeyStateMachineFnDoubleTapHandsFree() {
+        var machine = LiveHotkeyStateMachine(minHoldDurationMs: 180, doubleTapWindowMs: 350)
+
+        // 1. Short Fn tap cancels dictation, arms double-tap window (preserved across syncExternalState(false)),
+        //    and 2nd Fn press within window enters locked hands-free mode.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 1_000),
+            .startDictation(trigger: "hotkey:fn_hold")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 1_080),
+            .cancelDictation
+        )
+        XCTAssertFalse(machine.isLockedHandsFree)
+        machine.syncExternalState(isListening: false)
+
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 1_250),
+            .startDictation(trigger: "hotkey:fn_double_tap")
+        )
+        XCTAssertTrue(machine.isLockedHandsFree)
+
+        // Releasing Fn does NOT stop hands-free dictation.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 1_320),
+            .none
+        )
+        XCTAssertTrue(machine.isLockedHandsFree)
+
+        // Pressing Fn again stops hands-free dictation; releasing it afterwards is a no-op.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 2_500),
+            .stopDictation
+        )
+        XCTAssertFalse(machine.isLockedHandsFree)
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 2_560),
+            .none
+        )
+
+        // 2. Hands-free via Fn double-tap can also be stopped by ⌘⇧D.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 4_000),
+            .startDictation(trigger: "hotkey:fn_hold")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 4_060),
+            .cancelDictation
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 4_200),
+            .startDictation(trigger: "hotkey:fn_double_tap")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 4_260),
+            .none
+        )
+        XCTAssertTrue(machine.isLockedHandsFree)
+        XCTAssertEqual(
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.dictationKeyCode, modifiers: [.command, .shift], isRepeat: false, nowMs: 5_000),
+            LiveHotkeyDecision(action: .stopDictation, shouldConsume: true)
+        )
+        XCTAssertFalse(machine.isLockedHandsFree)
+
+        // 3. Hands-free via Fn double-tap can be canceled by Esc.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 6_000),
+            .startDictation(trigger: "hotkey:fn_hold")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 6_070),
+            .cancelDictation
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 6_200),
+            .startDictation(trigger: "hotkey:fn_double_tap")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 6_250),
+            .none
+        )
+        XCTAssertTrue(machine.isLockedHandsFree)
+        XCTAssertEqual(
+            machine.evaluateKeyDown(keyCode: LiveHotkeyStateMachine.escKeyCode, modifiers: [], isRepeat: false, nowMs: 6_500),
+            LiveHotkeyDecision(action: .cancelDictation, shouldConsume: true)
+        )
+        XCTAssertFalse(machine.isLockedHandsFree)
+
+        // 4. Second Fn press after doubleTapWindowMs expires starts normal push-to-talk hold.
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 8_000),
+            .startDictation(trigger: "hotkey:fn_hold")
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 8_050),
+            .cancelDictation
+        )
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 8_500),
+            .startDictation(trigger: "hotkey:fn_hold")
+        )
+        XCTAssertFalse(machine.isLockedHandsFree)
+        XCTAssertEqual(
+            machine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 8_800),
+            .stopDictation
+        )
+    }
+
     @MainActor
     func testDoneAutoResetSchedulerAndCopiedLabelRendering() {
         var scheduledDelays: [TimeInterval] = []

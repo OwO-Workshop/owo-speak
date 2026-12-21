@@ -1007,7 +1007,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 onFallbackWarning: { msg in logStderr(msg) }
             )
             let backend = usingTap ? "CGEventTap" : "NSEvent fallback"
-            logStderr("owo-speak live-audio: hotkeys armed via \(backend) (⌘⇧D / double-tap ⌘⇧D, hold Fn, Esc cancel, or click pill)")
+            logStderr("owo-speak live-audio: hotkeys armed via \(backend) (⌘⇧D / double-tap ⌘⇧D, hold Fn / double-tap Fn, Esc cancel, or click pill)")
         }
 
         var didStop = false

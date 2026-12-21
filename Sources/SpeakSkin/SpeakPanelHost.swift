@@ -1053,6 +1053,7 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
     public let minHoldDurationMs: UInt64
     public let doubleTapWindowMs: UInt64
     private var mode: Mode = .idle
+    private var lastFnTapAtMs: UInt64?
 
     public init(
         minHoldDurationMs: UInt64 = LiveHotkeyStateMachine.defaultMinHoldDurationMs,
@@ -1082,6 +1083,7 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
 
     public mutating func reset() {
         mode = .idle
+        lastFnTapAtMs = nil
     }
 
     public mutating func syncExternalState(isListening: Bool) {
@@ -1104,12 +1106,32 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
         if !masked.contains(.function), case .holdFn(let pressedAtMs) = mode {
             mode = .idle
             let heldMs = nowMs >= pressedAtMs ? (nowMs - pressedAtMs) : 0
-            return heldMs < minHoldDurationMs ? .cancelDictation : .stopDictation
+            if heldMs < minHoldDurationMs {
+                lastFnTapAtMs = nowMs
+                return .cancelDictation
+            }
+            lastFnTapAtMs = nil
+            return .stopDictation
         }
         guard keyCode == Self.fnKeyCode else { return .none }
-        if masked == .function, mode == .idle {
-            mode = .holdFn(pressedAtMs: nowMs)
-            return .startDictation(trigger: "hotkey:fn_hold")
+        if masked == .function {
+            switch mode {
+            case .idle:
+                if let lastTap = lastFnTapAtMs, nowMs >= lastTap, (nowMs - lastTap) <= doubleTapWindowMs {
+                    lastFnTapAtMs = nil
+                    mode = .dictationChordToggle(startedAtMs: nowMs, lockedHandsFree: true)
+                    return .startDictation(trigger: "hotkey:fn_double_tap")
+                }
+                lastFnTapAtMs = nil
+                mode = .holdFn(pressedAtMs: nowMs)
+                return .startDictation(trigger: "hotkey:fn_hold")
+            case .dictationChordToggle(_, let lockedHandsFree) where lockedHandsFree:
+                lastFnTapAtMs = nil
+                mode = .idle
+                return .stopDictation
+            case .holdFn, .dictationChordToggle:
+                return .none
+            }
         }
         return .none
     }
@@ -1131,6 +1153,7 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
                 return LiveHotkeyDecision(action: .none, shouldConsume: true)
             }
             mode = .idle
+            lastFnTapAtMs = nil
             return LiveHotkeyDecision(action: .cancelDictation, shouldConsume: true)
         }
 
@@ -1149,6 +1172,7 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
             return LiveHotkeyDecision(action: .none, shouldConsume: true)
         }
 
+        lastFnTapAtMs = nil
         switch mode {
         case .idle:
             mode = .dictationChordToggle(startedAtMs: nowMs, lockedHandsFree: false)
