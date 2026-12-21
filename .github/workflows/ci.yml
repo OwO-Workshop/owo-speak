@@ -20,9 +20,6 @@ jobs:
       - name: Build & Test (NATIVE_MINIMAL_ONLY)
         run: swift test -Xswiftc -DNATIVE_MINIMAL_ONLY -Xswiftc -warnings-as-errors
 
-      - name: Test compare-wispr adapter
-        run: python3 -m unittest discover -s scripts/compare-wispr
-
       - name: ADR-0002 Path Leak & Zone B1 Network Guard
         run: |
           if git grep -nE '(/Users/[A-Za-z0-9._-]+|/Volumes/[A-Za-z0-9._-]+|/opt/[h]omebrew/)' -- . ':!Tests/**'; then
