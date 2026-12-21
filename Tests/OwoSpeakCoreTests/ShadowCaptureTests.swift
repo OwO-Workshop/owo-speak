@@ -308,25 +308,4 @@ final class ShadowCaptureTests: XCTestCase {
             XCTAssertEqual(rec.text, "still works.")
         }
     }
-
-    func testWisprShadowScriptSelfTestAgainstFakeReadOnlySqlite() throws {
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let testScript = repoRoot.appendingPathComponent("tools/wispr-shadow/test_owo_shadow_record.py")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: testScript.path), "missing \(testScript.path)")
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        proc.arguments = [testScript.path, "-v"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = pipe
-        try proc.run()
-        proc.waitUntilExit()
-
-        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        XCTAssertEqual(proc.terminationStatus, 0, "Python shadow script self-test failed:\n\(output)")
-    }
 }

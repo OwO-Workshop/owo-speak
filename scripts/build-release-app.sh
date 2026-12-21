@@ -185,7 +185,6 @@ SYSX_BUNDLE="$DEST_APP/Contents/Library/SystemExtensions/dev.owo-workshop.owo-sp
 
 install -d -m 0755 "$DEST_APP/Contents/Resources"
 install -m 0644 "$ROOT_DIR/Packaging/AppIcon.icns" "$DEST_APP/Contents/Resources/AppIcon.icns"
-bash "$ROOT_DIR/scripts/compare-wispr/install-into-app.sh" "$DEST_APP"
 
 # Verify embedded bundle layout.
 [ -x "$DEST_APP/Contents/MacOS/owo-speak" ] || { echo "ERROR: missing main executable $DEST_APP/Contents/MacOS/owo-speak" >&2; exit 1; }
