@@ -2,8 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=signing-common.sh
+source "$ROOT_DIR/scripts/signing-common.sh"
 CODESIGN_IDENTITY="${OWO_CODESIGN_IDENTITY:-${OWO_DEV_CERT:-}}"
-TEAM_ID="${OWO_DEVELOPMENT_TEAM:-${APPLE_TEAM_ID:-}}"
+TEAM_ID="${OWO_TEAM_ID:-${OWO_DEVELOPMENT_TEAM:-${APPLE_TEAM_ID:-}}}"
 DEV_ENTITLEMENTS="$ROOT_DIR/Packaging/OwOSpeak-Dev.entitlements"
 APP_IDENTIFIER="dev.owo-workshop.owo-speak"
 XPC_IDENTIFIER="dev.owo-workshop.owo-core-xpc"
@@ -13,14 +15,6 @@ ALLOW_ADHOC=0
 HARDENED_RUNTIME=0
 PRINT_SIGNING_PLAN=0
 POSITIONAL=()
-
-validate_team_id() {
-  local candidate="$1"
-  if [[ ! "$candidate" =~ ^[A-Z0-9]{10}$ ]]; then
-    echo "ERROR: invalid Apple Team ID '$candidate' (expected 10 uppercase alphanumeric characters)" >&2
-    exit 2
-  fi
-}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -104,35 +98,6 @@ resolve_codesign_identity() {
   fi
   echo "ERROR: No Developer ID Application or Apple Development signing identity found. Set OWO_CODESIGN_IDENTITY, pass --allow-adhoc for local smoke signing, or pass --no-sign for CI." >&2
   return 1
-}
-
-resolve_team_id() {
-  local identity="$1"
-  if [ -n "$TEAM_ID" ]; then
-    printf '%s\n' "$TEAM_ID"
-    return 0
-  fi
-  if [ "$identity" = "-" ]; then
-    return 0
-  fi
-  local from_name
-  from_name="$(printf '%s\n' "$identity" | sed -n 's/.*(\([A-Z0-9]\{10\}\)).*/\1/p' | head -n 1)"
-  if [ -n "$from_name" ]; then
-    printf '%s\n' "$from_name"
-    return 0
-  fi
-  if command -v security >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
-    local pem ou
-    pem="$(security find-certificate -c "$identity" -p 2>/dev/null || true)"
-    if [ -n "$pem" ]; then
-      ou="$(printf '%s\n' "$pem" | openssl x509 -noout -subject 2>/dev/null | sed -n 's/.*OU *= *\([A-Z0-9]\{10\}\).*/\1/p' | head -n 1)"
-      if [ -n "$ou" ]; then
-        printf '%s\n' "$ou"
-        return 0
-      fi
-    fi
-  fi
-  return 0
 }
 
 build_unified_dr() {

@@ -842,6 +842,9 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
         proc.arguments = [bundleScript, "--print-signing-plan", "--hardened-runtime"]
         var env = ProcessInfo.processInfo.environment
+        for key in ["OWO_TEAM_ID", "OWO_DEVELOPMENT_TEAM", "APPLE_TEAM_ID", "OWO_DEV_CERT"] {
+            env.removeValue(forKey: key)
+        }
         env["OWO_CODESIGN_IDENTITY"] = "Developer ID Application: Test Org (AB12CD34EF)"
         proc.environment = env
         let outPipe = Pipe()
@@ -924,6 +927,212 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(lines.contains(where: { $0.contains("permission accessibility=denied") }))
         XCTAssertTrue(lines.contains(where: { $0.contains("permission camera=denied") }))
         XCTAssertTrue(lines.contains(where: { $0.contains("permission camera_extension=") && $0.contains("dev_build_no_extension") }))
+    }
+
+    func testSigningScriptsResolveTeamIDFromCertSubjectOUBeforeCNSuffix() throws {
+        let tmpDir = try makeTempDir("owo-signing-team-id")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let binDir = tmpDir.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+
+        func makeSelfSignedCert(name: String, subject: String) throws -> URL {
+            let keyURL = tmpDir.appendingPathComponent("\(name)-key.pem")
+            let certURL = tmpDir.appendingPathComponent("\(name)-cert.pem")
+            let keyProc = Process()
+            keyProc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+            keyProc.arguments = ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", keyURL.path]
+            keyProc.standardError = Pipe()
+            try keyProc.run()
+            keyProc.waitUntilExit()
+            XCTAssertEqual(keyProc.terminationStatus, 0, "failed generating ephemeral EC key")
+
+            let reqProc = Process()
+            reqProc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+            reqProc.arguments = ["req", "-new", "-x509", "-key", keyURL.path, "-out", certURL.path, "-days", "1", "-subj", subject]
+            reqProc.standardError = Pipe()
+            try reqProc.run()
+            reqProc.waitUntilExit()
+            XCTAssertEqual(reqProc.terminationStatus, 0, "failed generating ephemeral cert for \(subject)")
+            return certURL
+        }
+
+        let targetIdentity = "Apple Development: Test User (USERID1234)"
+        let targetSHA = "0123456789ABCDEF0123456789ABCDEF01234567"
+        let decoySHA = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let decoyCert = try makeSelfSignedCert(
+            name: "decoy",
+            subject: "/CN=\(targetIdentity)/OU=WRONGTEAM0/O=Expired Org"
+        )
+        let targetCert = try makeSelfSignedCert(
+            name: "target",
+            subject: "/CN=\(targetIdentity)/O=Acme,OU=ORGFAKE123/OU=TEAMID5678"
+        )
+
+        let fakeSecurity = binDir.appendingPathComponent("security")
+        let shimBody = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        if [ "${1:-}" = "find-identity" ]; then
+          printf '  1) %s "%s"\\n' "\(targetSHA)" "\(targetIdentity)"
+          exit 0
+        fi
+        if [ "${1:-}" = "find-certificate" ]; then
+          if [ "${2:-}" = "-Z" ]; then
+            printf 'SHA-256 hash: 1111111111111111111111111111111111111111111111111111111111111111\\n'
+            printf 'SHA-1 hash: %s\\n' "\(decoySHA)"
+            cat "\(decoyCert.path)"
+            printf 'SHA-256 hash: 2222222222222222222222222222222222222222222222222222222222222222\\n'
+            printf 'SHA-1 hash: %s\\n' "\(targetSHA)"
+            cat "\(targetCert.path)"
+            exit 0
+          fi
+          if [ "${2:-}" = "-c" ] && [ "${3:-}" = "\(targetIdentity)" ]; then
+            # Simulates an older expired same-CN cert appearing first in raw -c Keychain order.
+            cat "\(decoyCert.path)"
+            exit 0
+          fi
+          exit 44
+        fi
+        exit 1
+        """
+        try Data(shimBody.utf8).write(to: fakeSecurity)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeSecurity.path)
+
+        func runSigningPlan(scriptRelativePath: String, extraArgs: [String] = [], envOverrides: [String: String]) throws -> (Int32, String, String) {
+            let scriptPath = repoRootURL().appendingPathComponent(scriptRelativePath).path
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+            proc.arguments = [scriptPath, "--print-signing-plan"] + extraArgs
+            var env = ProcessInfo.processInfo.environment
+            for key in ["OWO_TEAM_ID", "OWO_DEVELOPMENT_TEAM", "APPLE_TEAM_ID", "OWO_CODESIGN_IDENTITY", "OWO_DEV_CERT"] {
+                env.removeValue(forKey: key)
+            }
+            let basePath = env["PATH"] ?? "/usr/bin:/bin"
+            env["PATH"] = "\(binDir.path):\(basePath)"
+            for (k, v) in envOverrides {
+                env[k] = v
+            }
+            proc.environment = env
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+            try proc.run()
+            proc.waitUntilExit()
+            let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return (proc.terminationStatus, out, err)
+        }
+
+        let scripts: [(path: String, extraArgs: [String])] = [
+            ("scripts/bundle-app.sh", ["--hardened-runtime"]),
+            ("scripts/build-release-app.sh", []),
+        ]
+
+        for entry in scripts {
+            // 0. Default auto-discovery (no OWO_CODESIGN_IDENTITY) uses find-identity -> SHA-1 -> subject.OU.
+            let (autoStatus, autoPlan, autoErr) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs,
+                envOverrides: [:]
+            )
+            XCTAssertEqual(autoStatus, 0, "\(entry.path) auto-discovery failed: \(autoErr)")
+            XCTAssertTrue(autoPlan.contains("certificate leaf[subject.OU] = \"TEAMID5678\""), "\(entry.path) auto plan: \(autoPlan)")
+            XCTAssertFalse(autoPlan.contains("ORGFAKE123"), "\(entry.path) fooled by comma in O=: \(autoPlan)")
+            XCTAssertFalse(autoPlan.contains("WRONGTEAM0"), "\(entry.path) picked expired same-CN cert: \(autoPlan)")
+
+            // 1. Apple Development CN lookup prefers valid find-identity SHA-1 over expired -c cert, ignores comma-spoofed O=, and never uses CN user ID.
+            let (cnStatus, cnPlan, cnErr) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs,
+                envOverrides: ["OWO_CODESIGN_IDENTITY": targetIdentity]
+            )
+            XCTAssertEqual(cnStatus, 0, "\(entry.path) CN lookup failed: \(cnErr)")
+            XCTAssertTrue(cnPlan.contains("certificate leaf[subject.OU] = \"TEAMID5678\""), "\(entry.path) plan: \(cnPlan)")
+            XCTAssertFalse(cnPlan.contains("subject.OU] = \"USERID1234\""), "\(entry.path) leaked CN user ID: \(cnPlan)")
+            XCTAssertFalse(cnPlan.contains("ORGFAKE123"), "\(entry.path) fooled by escaped comma in O=: \(cnPlan)")
+            XCTAssertFalse(cnPlan.contains("WRONGTEAM0"), "\(entry.path) picked expired same-CN cert: \(cnPlan)")
+
+            // 2. SHA-1 hex lookup selects the matching cert's subject.OU (case-insensitive) over earlier certs.
+            let (shaStatus, shaPlan, shaErr) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs,
+                envOverrides: ["OWO_CODESIGN_IDENTITY": targetSHA.lowercased()]
+            )
+            XCTAssertEqual(shaStatus, 0, "\(entry.path) SHA-1 lookup failed: \(shaErr)")
+            XCTAssertTrue(shaPlan.contains("certificate leaf[subject.OU] = \"TEAMID5678\""), "\(entry.path) plan: \(shaPlan)")
+            XCTAssertFalse(shaPlan.contains("WRONGTEAM0"), "\(entry.path) matched wrong cert: \(shaPlan)")
+
+            // 3. Explicit --team-id and OWO_TEAM_ID / OWO_DEVELOPMENT_TEAM / APPLE_TEAM_ID precedence.
+            let (explicitStatus, explicitPlan, explicitErr) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs,
+                envOverrides: [
+                    "OWO_CODESIGN_IDENTITY": targetIdentity,
+                    "OWO_TEAM_ID": "EXPLICIT99",
+                    "OWO_DEVELOPMENT_TEAM": "DEVTEAM888",
+                    "APPLE_TEAM_ID": "APPLETEAM7",
+                ]
+            )
+            XCTAssertEqual(explicitStatus, 0, "\(entry.path) OWO_TEAM_ID override failed: \(explicitErr)")
+            XCTAssertTrue(explicitPlan.contains("certificate leaf[subject.OU] = \"EXPLICIT99\""), "\(entry.path) plan: \(explicitPlan)")
+
+            let (flagStatus, flagPlan, flagErr) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs + ["--team-id", "FLAGTEAM11"],
+                envOverrides: [
+                    "OWO_CODESIGN_IDENTITY": targetIdentity,
+                    "OWO_TEAM_ID": "EXPLICIT99",
+                ]
+            )
+            XCTAssertEqual(flagStatus, 0, "\(entry.path) --team-id override failed: \(flagErr)")
+            XCTAssertTrue(flagPlan.contains("certificate leaf[subject.OU] = \"FLAGTEAM11\""), "\(entry.path) plan: \(flagPlan)")
+
+            // 4. Apple Development identity missing from Keychain never falls back to CN parenthesized user ID.
+            let (missingStatus, missingPlan, missingErr) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs,
+                envOverrides: ["OWO_CODESIGN_IDENTITY": "Apple Development: Missing User (USERID9999)"]
+            )
+            XCTAssertEqual(missingStatus, 0, "\(entry.path) missing Apple Dev cert failed: \(missingErr)")
+            XCTAssertFalse(missingPlan.contains("USERID9999\" and"), "\(entry.path) must not use Apple Dev CN suffix: \(missingPlan)")
+            XCTAssertFalse(missingPlan.contains("subject.OU] = \"USERID9999\""), "\(entry.path) must not embed Apple Dev CN suffix as OU: \(missingPlan)")
+            XCTAssertFalse(missingPlan.contains("-r =designated =>"), "\(entry.path) should omit -r when Team ID is unknown: \(missingPlan)")
+
+            // 5. Synthetic Developer ID Application CN fallback continues to work when not in Keychain.
+            let (devIDStatus, devIDPlan, devIDErr) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs,
+                envOverrides: ["OWO_CODESIGN_IDENTITY": "Developer ID Application: Test Org (AB12CD34EF)"]
+            )
+            XCTAssertEqual(devIDStatus, 0, "\(entry.path) Developer ID fallback failed: \(devIDErr)")
+            XCTAssertTrue(devIDPlan.contains("certificate leaf[subject.OU] = \"AB12CD34EF\""), "\(entry.path) plan: \(devIDPlan)")
+
+            // 6. Invalid OWO_TEAM_ID and empty/invalid --team-id fail closed with exit 2.
+            let (badEnvStatus, _, _) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs,
+                envOverrides: [
+                    "OWO_CODESIGN_IDENTITY": targetIdentity,
+                    "OWO_TEAM_ID": "bad\"inject",
+                ]
+            )
+            XCTAssertEqual(badEnvStatus, 2, "\(entry.path) must reject invalid OWO_TEAM_ID with exit 2")
+
+            let (emptyFlagStatus, _, _) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs + ["--team-id", ""],
+                envOverrides: ["OWO_CODESIGN_IDENTITY": targetIdentity]
+            )
+            XCTAssertEqual(emptyFlagStatus, 2, "\(entry.path) must reject empty --team-id with exit 2")
+
+            let (badFlagStatus, _, _) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs + ["--team-id", "bad\"inject"],
+                envOverrides: ["OWO_CODESIGN_IDENTITY": targetIdentity]
+            )
+            XCTAssertEqual(badFlagStatus, 2, "\(entry.path) must reject invalid --team-id with exit 2")
+        }
     }
 }
 
