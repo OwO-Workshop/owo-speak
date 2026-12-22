@@ -1037,6 +1037,18 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         machine.syncExternalState(isListening: false)
         XCTAssertFalse(machine.isPendingFnDoubleTap)
         XCTAssertEqual(machine.handlePendingFnDoubleTapTimeout(nowMs: 11_500), .none)
+
+        // 8. Zero doubleTapWindowMs short-circuits short Fn release to immediate `.cancelDictation`.
+        var zeroWindowMachine = LiveHotkeyStateMachine(minHoldDurationMs: 180, doubleTapWindowMs: 0)
+        XCTAssertEqual(
+            zeroWindowMachine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function], nowMs: 1_000),
+            .startDictation(trigger: "hotkey:fn_hold")
+        )
+        XCTAssertEqual(
+            zeroWindowMachine.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [], nowMs: 1_050),
+            .cancelDictation
+        )
+        XCTAssertFalse(zeroWindowMachine.isPendingFnDoubleTap)
     }
 
     @MainActor
@@ -1048,7 +1060,6 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let monitor = LiveHotkeyMonitor(
             trustChecker: { true },
             eventTapInstaller: { true },
-            machine: LiveHotkeyStateMachine(minHoldDurationMs: 180, doubleTapWindowMs: 350),
             timerFactory: { delay, action in
                 scheduledDelays.append(delay)
                 scheduledCallbacks.append(action)
@@ -1210,7 +1221,24 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
         XCTAssertEqual(scheduledDelays.count, scheduledBeforeLongHold)
 
-        // 7. `stop()` cancels any pending timer and prevents stale callbacks from firing.
+        // 7. `finishStart(isListening: false)` cancels pending timer when start fails.
+        actions.removeAll()
+        clock.advance(byMs: 500)
+        monitor.beginStart()
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        clock.advance(byMs: 60)
+        monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
+        let failStartTimerIdx = scheduledCallbacks.count - 1
+        let cancelsBeforeFailStart = cancelCount
+        monitor.finishStart(isListening: false)
+        XCTAssertFalse(monitor.isPendingFnDoubleTap)
+        XCTAssertFalse(monitor.hasPendingFnDoubleTapTimer)
+        XCTAssertEqual(cancelCount, cancelsBeforeFailStart + 1)
+        clock.advance(byMs: 400)
+        scheduledCallbacks[failStartTimerIdx]()
+        XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold")])
+
+        // 8. `stop()` cancels any pending timer and prevents stale callbacks from firing.
         actions.removeAll()
         clock.advance(byMs: 500)
         monitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
@@ -1225,6 +1253,29 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         clock.advance(byMs: 400)
         scheduledCallbacks[stopTimerIdx]()
         XCTAssertEqual(actions, [.startDictation(trigger: "hotkey:fn_hold")])
+
+        // 9. Synchronous timerFactory firing does not leave a stale cancel handle behind.
+        var syncActions: [LiveHotkeyAction] = []
+        var syncCancelCount = 0
+        let syncClock = ManualSpeakClock(initialMs: 1_000)
+        let syncMonitor = LiveHotkeyMonitor(
+            trustChecker: { true },
+            eventTapInstaller: { true },
+            timerFactory: { _, action in
+                syncClock.advance(byMs: 350)
+                action()
+                return { syncCancelCount += 1 }
+            }
+        )
+        XCTAssertTrue(syncMonitor.start(clock: syncClock, onAction: { syncActions.append($0) }))
+        syncMonitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [.function])
+        syncClock.advance(byMs: 60)
+        syncMonitor.handleFlagsChanged(keyCode: LiveHotkeyStateMachine.fnKeyCode, modifiers: [])
+        XCTAssertEqual(syncActions, [.startDictation(trigger: "hotkey:fn_hold"), .cancelDictation])
+        XCTAssertFalse(syncMonitor.isPendingFnDoubleTap)
+        XCTAssertFalse(syncMonitor.hasPendingFnDoubleTapTimer)
+        XCTAssertEqual(syncCancelCount, 1)
+        syncMonitor.stop()
     }
 
     @MainActor

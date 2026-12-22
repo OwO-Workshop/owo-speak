@@ -1134,6 +1134,10 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
         if !masked.contains(.function), case .holdFn(let pressedAtMs) = mode {
             let heldMs = nowMs >= pressedAtMs ? (nowMs - pressedAtMs) : 0
             if heldMs < minHoldDurationMs {
+                guard doubleTapWindowMs > 0 else {
+                    mode = .idle
+                    return .cancelDictation
+                }
                 // Keep listening active across the double-tap window so a 2nd Fn press locks hands-free without bouncing.
                 mode = .pendingFnDoubleTap(releasedAtMs: nowMs)
                 return .none
@@ -1245,7 +1249,7 @@ public final class LiveHotkeyMonitor {
         }
     }
 
-    private var machine: LiveHotkeyStateMachine
+    private var machine = LiveHotkeyStateMachine()
     private var pendingStarts = 0
     private var clock: (any SpeakClock)?
     private var onAction: (@MainActor (LiveHotkeyAction) -> Void)?
@@ -1276,14 +1280,12 @@ public final class LiveHotkeyMonitor {
         eventTapInstaller: (@MainActor () -> Bool)? = nil,
         fallbackInstaller: (@MainActor () -> Void)? = nil,
         fallbackTeardown: (@MainActor () -> Void)? = nil,
-        machine: LiveHotkeyStateMachine = LiveHotkeyStateMachine(),
         timerFactory: @escaping DoneAutoResetScheduler.TimerFactory = DoneAutoResetScheduler.defaultTimerFactory
     ) {
         self.trustChecker = trustChecker
         self.customTapInstaller = eventTapInstaller
         self.customFallbackInstaller = fallbackInstaller
         self.customFallbackTeardown = fallbackTeardown
-        self.machine = machine
         self.timerFactory = timerFactory
     }
 
@@ -1395,22 +1397,6 @@ public final class LiveHotkeyMonitor {
         clock = nil
     }
 
-    /// Deterministic flags-changed entry point (reused by `CGEventTap`, `NSEvent` fallback, and unit tests).
-    @discardableResult
-    public func handleFlagsChanged(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
-        dispatchFlagsChanged(keyCode: keyCode, modifiers: modifiers)
-    }
-
-    /// Deterministic key-down entry point (reused by `CGEventTap`, `NSEvent` fallback, and unit tests).
-    @discardableResult
-    public func handleKeyDown(
-        keyCode: UInt16,
-        modifiers: NSEvent.ModifierFlags,
-        isRepeat: Bool = false
-    ) -> Bool {
-        dispatchKeyDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
-    }
-
     private func installCGEventTap() -> Bool {
         let box = TapCallbackBox(monitor: self)
         let retained = Unmanaged.passRetained(box)
@@ -1477,9 +1463,9 @@ public final class LiveHotkeyMonitor {
     ) -> Bool {
         switch type {
         case .flagsChanged:
-            return dispatchFlagsChanged(keyCode: keyCode, modifiers: modifiers)
+            return handleFlagsChanged(keyCode: keyCode, modifiers: modifiers)
         case .keyDown:
-            return dispatchKeyDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
+            return handleKeyDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
         default:
             return false
         }
@@ -1515,15 +1501,17 @@ public final class LiveHotkeyMonitor {
     ) -> Bool {
         switch type {
         case .flagsChanged:
-            return dispatchFlagsChanged(keyCode: keyCode, modifiers: modifiers)
+            return handleFlagsChanged(keyCode: keyCode, modifiers: modifiers)
         case .keyDown:
-            return dispatchKeyDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
+            return handleKeyDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
         default:
             return false
         }
     }
 
-    private func dispatchFlagsChanged(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+    /// Deterministic flags-changed entry point (reused by `CGEventTap`, `NSEvent` fallback, and unit tests).
+    @discardableResult
+    public func handleFlagsChanged(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
         guard let clock, let onAction else { return false }
         let wasPending = machine.isPendingFnDoubleTap
         let action = machine.handleFlagsChanged(keyCode: keyCode, modifiers: modifiers, nowMs: clock.nowMs())
@@ -1539,10 +1527,12 @@ public final class LiveHotkeyMonitor {
         return false
     }
 
-    private func dispatchKeyDown(
+    /// Deterministic key-down entry point (reused by `CGEventTap`, `NSEvent` fallback, and unit tests).
+    @discardableResult
+    public func handleKeyDown(
         keyCode: UInt16,
         modifiers: NSEvent.ModifierFlags,
-        isRepeat: Bool
+        isRepeat: Bool = false
     ) -> Bool {
         guard let clock, let onAction else { return false }
         let wasPending = machine.isPendingFnDoubleTap
@@ -1563,12 +1553,15 @@ public final class LiveHotkeyMonitor {
 
     private func schedulePendingFnDoubleTapTimer(delayMs: UInt64) {
         cancelPendingFnDoubleTapTimer()
-        guard machine.isPendingFnDoubleTap else { return }
-        pendingFnDoubleTapGeneration &+= 1
         let expectedGeneration = pendingFnDoubleTapGeneration
         let delaySeconds = TimeInterval(delayMs) / 1_000.0
-        cancelPendingFnDoubleTap = timerFactory(delaySeconds) { [weak self] in
+        let cancel = timerFactory(delaySeconds) { [weak self] in
             self?.handlePendingFnDoubleTapTimerFired(expectedGeneration: expectedGeneration)
+        }
+        if pendingFnDoubleTapGeneration == expectedGeneration {
+            cancelPendingFnDoubleTap = cancel
+        } else {
+            cancel()
         }
     }
 
@@ -1581,6 +1574,7 @@ public final class LiveHotkeyMonitor {
 
     private func handlePendingFnDoubleTapTimerFired(expectedGeneration: UInt64) {
         guard pendingFnDoubleTapGeneration == expectedGeneration else { return }
+        pendingFnDoubleTapGeneration &+= 1
         cancelPendingFnDoubleTap = nil
         guard let clock, let onAction else { return }
         let nowMs = clock.nowMs()
