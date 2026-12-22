@@ -1034,7 +1034,7 @@ public struct LiveHotkeyDecision: Sendable, Equatable {
     }
 }
 
-/// Pure, testable push-to-talk (`Fn` hold), toggle/double-tap hands-free (`⌘⇧D`), and `Esc` cancel state machine.
+/// Pure, testable push-to-talk (`Fn` hold), double-tap `Fn` / `⌘⇧D` hands-free toggle, and `Esc` cancel state machine.
 public struct LiveHotkeyStateMachine: Sendable, Equatable {
     public static let fnKeyCode: UInt16 = 63
     /// `D`: ⌘⇧D toggles dictation. ⌘O belongs to OwO Macros, so Speak never touches it.
@@ -1047,13 +1047,13 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
     private enum Mode: Sendable, Equatable {
         case idle
         case holdFn(pressedAtMs: UInt64)
+        case pendingFnDoubleTap(releasedAtMs: UInt64)
         case dictationChordToggle(startedAtMs: UInt64?, lockedHandsFree: Bool)
     }
 
     public let minHoldDurationMs: UInt64
     public let doubleTapWindowMs: UInt64
     private var mode: Mode = .idle
-    private var lastFnTapAtMs: UInt64?
 
     public init(
         minHoldDurationMs: UInt64 = LiveHotkeyStateMachine.defaultMinHoldDurationMs,
@@ -1070,6 +1070,24 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
         return false
     }
 
+    public var isPendingFnDoubleTap: Bool {
+        if case .pendingFnDoubleTap = mode {
+            return true
+        }
+        return false
+    }
+
+    public func pendingFnDoubleTapRemainingMs(nowMs: UInt64) -> UInt64? {
+        guard case .pendingFnDoubleTap(let releasedAtMs) = mode else {
+            return nil
+        }
+        if nowMs < releasedAtMs {
+            return doubleTapWindowMs
+        }
+        let elapsedMs = nowMs - releasedAtMs
+        return elapsedMs >= doubleTapWindowMs ? 0 : (doubleTapWindowMs - elapsedMs)
+    }
+
     /// Maps `CGEventFlags` onto the `NSEvent.ModifierFlags` bits evaluated by `LiveHotkeyStateMachine`.
     public static func modifierFlags(from cgFlags: CGEventFlags) -> NSEvent.ModifierFlags {
         var flags: NSEvent.ModifierFlags = []
@@ -1083,7 +1101,6 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
 
     public mutating func reset() {
         mode = .idle
-        lastFnTapAtMs = nil
     }
 
     public mutating func syncExternalState(isListening: Bool) {
@@ -1096,6 +1113,17 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
         }
     }
 
+    public mutating func handlePendingFnDoubleTapTimeout(nowMs: UInt64) -> LiveHotkeyAction {
+        guard case .pendingFnDoubleTap(let releasedAtMs) = mode else {
+            return .none
+        }
+        guard nowMs >= releasedAtMs, (nowMs - releasedAtMs) >= doubleTapWindowMs else {
+            return .none
+        }
+        mode = .idle
+        return .cancelDictation
+    }
+
     public mutating func handleFlagsChanged(
         keyCode: UInt16,
         modifiers: NSEvent.ModifierFlags,
@@ -1104,29 +1132,29 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
         let masked = modifiers.intersection(Self.relevantModifiers)
         // Check `.function` release before keyCode so overlapping modifier events never wedge hold mode.
         if !masked.contains(.function), case .holdFn(let pressedAtMs) = mode {
-            mode = .idle
             let heldMs = nowMs >= pressedAtMs ? (nowMs - pressedAtMs) : 0
             if heldMs < minHoldDurationMs {
-                lastFnTapAtMs = nowMs
-                return .cancelDictation
+                // Keep listening active across the double-tap window so a 2nd Fn press locks hands-free without bouncing.
+                mode = .pendingFnDoubleTap(releasedAtMs: nowMs)
+                return .none
             }
-            lastFnTapAtMs = nil
+            mode = .idle
             return .stopDictation
         }
         guard keyCode == Self.fnKeyCode else { return .none }
         if masked == .function {
             switch mode {
             case .idle:
-                if let lastTap = lastFnTapAtMs, nowMs >= lastTap, (nowMs - lastTap) <= doubleTapWindowMs {
-                    lastFnTapAtMs = nil
-                    mode = .dictationChordToggle(startedAtMs: nowMs, lockedHandsFree: true)
-                    return .startDictation(trigger: "hotkey:fn_double_tap")
-                }
-                lastFnTapAtMs = nil
                 mode = .holdFn(pressedAtMs: nowMs)
                 return .startDictation(trigger: "hotkey:fn_hold")
+            case .pendingFnDoubleTap(let releasedAtMs):
+                if nowMs >= releasedAtMs, (nowMs - releasedAtMs) <= doubleTapWindowMs {
+                    mode = .dictationChordToggle(startedAtMs: nowMs, lockedHandsFree: true)
+                    return .none
+                }
+                mode = .holdFn(pressedAtMs: nowMs)
+                return .none
             case .dictationChordToggle(_, let lockedHandsFree) where lockedHandsFree:
-                lastFnTapAtMs = nil
                 mode = .idle
                 return .stopDictation
             case .holdFn, .dictationChordToggle:
@@ -1153,7 +1181,6 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
                 return LiveHotkeyDecision(action: .none, shouldConsume: true)
             }
             mode = .idle
-            lastFnTapAtMs = nil
             return LiveHotkeyDecision(action: .cancelDictation, shouldConsume: true)
         }
 
@@ -1172,13 +1199,12 @@ public struct LiveHotkeyStateMachine: Sendable, Equatable {
             return LiveHotkeyDecision(action: .none, shouldConsume: true)
         }
 
-        lastFnTapAtMs = nil
         switch mode {
         case .idle:
             mode = .dictationChordToggle(startedAtMs: nowMs, lockedHandsFree: false)
             return LiveHotkeyDecision(action: .startDictation(trigger: "hotkey:cmd_shift_d"), shouldConsume: true)
-        case .holdFn:
-            // Promote to hands-free locked toggle so releasing Fn does not cut off dictation.
+        case .holdFn, .pendingFnDoubleTap:
+            // Promote to hands-free locked toggle so releasing Fn or pending timeout does not cut off dictation.
             mode = .dictationChordToggle(startedAtMs: nowMs, lockedHandsFree: true)
             return LiveHotkeyDecision(action: .none, shouldConsume: true)
         case .dictationChordToggle(let startedAtMs, let lockedHandsFree):
@@ -1219,10 +1245,13 @@ public final class LiveHotkeyMonitor {
         }
     }
 
-    private var machine = LiveHotkeyStateMachine()
+    private var machine: LiveHotkeyStateMachine
     private var pendingStarts = 0
     private var clock: (any SpeakClock)?
     private var onAction: (@MainActor (LiveHotkeyAction) -> Void)?
+    private let timerFactory: DoneAutoResetScheduler.TimerFactory
+    private var pendingFnDoubleTapGeneration: UInt64 = 0
+    private var cancelPendingFnDoubleTap: (@MainActor () -> Void)?
 
     private var tapPort: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -1238,17 +1267,24 @@ public final class LiveHotkeyMonitor {
 
     public private(set) var isUsingEventTap = false
     public private(set) var isStarted = false
+    public var isPendingFnDoubleTap: Bool { machine.isPendingFnDoubleTap }
+    public var isLockedHandsFree: Bool { machine.isLockedHandsFree }
+    public var hasPendingFnDoubleTapTimer: Bool { cancelPendingFnDoubleTap != nil }
 
     public init(
         trustChecker: @escaping @MainActor () -> Bool = { AXIsProcessTrusted() },
         eventTapInstaller: (@MainActor () -> Bool)? = nil,
         fallbackInstaller: (@MainActor () -> Void)? = nil,
-        fallbackTeardown: (@MainActor () -> Void)? = nil
+        fallbackTeardown: (@MainActor () -> Void)? = nil,
+        machine: LiveHotkeyStateMachine = LiveHotkeyStateMachine(),
+        timerFactory: @escaping DoneAutoResetScheduler.TimerFactory = DoneAutoResetScheduler.defaultTimerFactory
     ) {
         self.trustChecker = trustChecker
         self.customTapInstaller = eventTapInstaller
         self.customFallbackInstaller = fallbackInstaller
         self.customFallbackTeardown = fallbackTeardown
+        self.machine = machine
+        self.timerFactory = timerFactory
     }
 
     public func syncState(_ state: SpeakState) {
@@ -1258,6 +1294,7 @@ public final class LiveHotkeyMonitor {
         case .idle, .transcribing, .done, .error:
             if pendingStarts == 0 {
                 machine.syncExternalState(isListening: false)
+                cancelPendingFnDoubleTapTimer()
             }
         }
     }
@@ -1270,6 +1307,7 @@ public final class LiveHotkeyMonitor {
         pendingStarts = max(0, pendingStarts - 1)
         if !isListening && pendingStarts == 0 {
             machine.syncExternalState(isListening: false)
+            cancelPendingFnDoubleTapTimer()
         }
     }
 
@@ -1335,6 +1373,8 @@ public final class LiveHotkeyMonitor {
     }
 
     public func stop() {
+        cancelPendingFnDoubleTapTimer()
+        machine.reset()
         if let port = tapPort {
             CGEvent.tapEnable(tap: port, enable: false)
             CFMachPortInvalidate(port)
@@ -1353,6 +1393,22 @@ public final class LiveHotkeyMonitor {
         isStarted = false
         onAction = nil
         clock = nil
+    }
+
+    /// Deterministic flags-changed entry point (reused by `CGEventTap`, `NSEvent` fallback, and unit tests).
+    @discardableResult
+    public func handleFlagsChanged(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        dispatchFlagsChanged(keyCode: keyCode, modifiers: modifiers)
+    }
+
+    /// Deterministic key-down entry point (reused by `CGEventTap`, `NSEvent` fallback, and unit tests).
+    @discardableResult
+    public func handleKeyDown(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        isRepeat: Bool = false
+    ) -> Bool {
+        dispatchKeyDown(keyCode: keyCode, modifiers: modifiers, isRepeat: isRepeat)
     }
 
     private func installCGEventTap() -> Bool {
@@ -1469,7 +1525,14 @@ public final class LiveHotkeyMonitor {
 
     private func dispatchFlagsChanged(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
         guard let clock, let onAction else { return false }
+        let wasPending = machine.isPendingFnDoubleTap
         let action = machine.handleFlagsChanged(keyCode: keyCode, modifiers: modifiers, nowMs: clock.nowMs())
+        let isPending = machine.isPendingFnDoubleTap
+        if !wasPending && isPending {
+            schedulePendingFnDoubleTapTimer(delayMs: machine.doubleTapWindowMs)
+        } else if wasPending && !isPending {
+            cancelPendingFnDoubleTapTimer()
+        }
         if action != .none {
             onAction(action)
         }
@@ -1482,16 +1545,54 @@ public final class LiveHotkeyMonitor {
         isRepeat: Bool
     ) -> Bool {
         guard let clock, let onAction else { return false }
+        let wasPending = machine.isPendingFnDoubleTap
         let decision = machine.evaluateKeyDown(
             keyCode: keyCode,
             modifiers: modifiers,
             isRepeat: isRepeat,
             nowMs: clock.nowMs()
         )
+        if wasPending && !machine.isPendingFnDoubleTap {
+            cancelPendingFnDoubleTapTimer()
+        }
         if decision.action != .none {
             onAction(decision.action)
         }
         return decision.shouldConsume
+    }
+
+    private func schedulePendingFnDoubleTapTimer(delayMs: UInt64) {
+        cancelPendingFnDoubleTapTimer()
+        guard machine.isPendingFnDoubleTap else { return }
+        pendingFnDoubleTapGeneration &+= 1
+        let expectedGeneration = pendingFnDoubleTapGeneration
+        let delaySeconds = TimeInterval(delayMs) / 1_000.0
+        cancelPendingFnDoubleTap = timerFactory(delaySeconds) { [weak self] in
+            self?.handlePendingFnDoubleTapTimerFired(expectedGeneration: expectedGeneration)
+        }
+    }
+
+    private func cancelPendingFnDoubleTapTimer() {
+        pendingFnDoubleTapGeneration &+= 1
+        let pending = cancelPendingFnDoubleTap
+        cancelPendingFnDoubleTap = nil
+        pending?()
+    }
+
+    private func handlePendingFnDoubleTapTimerFired(expectedGeneration: UInt64) {
+        guard pendingFnDoubleTapGeneration == expectedGeneration else { return }
+        cancelPendingFnDoubleTap = nil
+        guard let clock, let onAction else { return }
+        let nowMs = clock.nowMs()
+        let action = machine.handlePendingFnDoubleTapTimeout(nowMs: nowMs)
+        if action != .none {
+            onAction(action)
+            return
+        }
+        if let remainingMs = machine.pendingFnDoubleTapRemainingMs(nowMs: nowMs), remainingMs > 0 {
+            // Reschedule if the dispatch timer fired slightly early relative to `clock.nowMs()`.
+            schedulePendingFnDoubleTapTimer(delayMs: remainingMs)
+        }
     }
 }
 
