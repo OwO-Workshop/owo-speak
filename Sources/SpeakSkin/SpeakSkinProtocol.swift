@@ -2830,10 +2830,10 @@ public struct PixelBiomeSkin: SpeakSkin {
             prims.append(.fillRect(x: ox + 7.0, y: oy + 8.0, width: 2.0, height: 1.0, color: eyeCol))
 
         case .listening(let rmsBands, _, _):
-            // Alert wide eyes + waveform-driven speaking mouth.
+            // Alert wide eyes + waveform-gated, phase-animated speaking mouth.
             prims.append(.fillRect(x: ox + 3.0, y: oy + 4.0, width: 2.0, height: 3.0, color: eyeCol))
             prims.append(.fillRect(x: ox + 11.0, y: oy + 4.0, width: 2.0, height: 3.0, color: eyeCol))
-            switch Self.listeningMouthShape(rmsBands: rmsBands, reduceMotion: reduceMotion) {
+            switch Self.listeningMouthShape(rmsBands: rmsBands, phaseMs: phaseMs, reduceMotion: reduceMotion) {
             case .closed:
                 prims.append(.fillRect(x: ox + 7.0, y: oy + 8.0, width: 2.0, height: 1.0, color: eyeCol))
             case .medium:
@@ -2883,18 +2883,22 @@ public struct PixelBiomeSkin: SpeakSkin {
         case wide
     }
 
-    public static func listeningMouthShape(rmsBands: [Float], reduceMotion: Bool) -> MascotMouthShape {
-        if reduceMotion {
-            return .medium
-        }
+    public static func listeningMouthShape(
+        rmsBands: [Float],
+        phaseMs: UInt64 = 160,
+        reduceMotion: Bool
+    ) -> MascotMouthShape {
         let energy = SpeakState.normalizedBands(rmsBands).max() ?? 0.0
         if energy < 0.12 {
             return .closed
-        } else if energy < 0.42 {
-            return .medium
-        } else {
-            return .wide
         }
+        if reduceMotion {
+            return .medium
+        }
+        guard (phaseMs / 160) % 2 == 1 else {
+            return .closed
+        }
+        return energy >= 0.42 ? .wide : .medium
     }
 
     private func accentColor(for state: SpeakState, tokens: SpeakThemeTokens) -> RGBA8Color {
