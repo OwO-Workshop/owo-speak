@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CODESIGN_IDENTITY="${OWO_CODESIGN_IDENTITY:-${OWO_DEV_CERT:-}}"
-TEAM_ID="${OWO_DEVELOPMENT_TEAM:-${APPLE_TEAM_ID:-}}"
+TEAM_ID="${OWO_TEAM_ID:-${OWO_DEVELOPMENT_TEAM:-${APPLE_TEAM_ID:-}}}"
 DEV_ENTITLEMENTS="$ROOT_DIR/Packaging/OwOSpeak-Dev.entitlements"
 APP_IDENTIFIER="dev.owo-workshop.owo-speak"
 XPC_IDENTIFIER="dev.owo-workshop.owo-core-xpc"
@@ -13,6 +13,10 @@ ALLOW_ADHOC=0
 HARDENED_RUNTIME=0
 PRINT_SIGNING_PLAN=0
 POSITIONAL=()
+
+is_sha1_hex() {
+  [[ "$1" =~ ^[0-9A-Fa-f]{40}$ ]]
+}
 
 validate_team_id() {
   local candidate="$1"
@@ -115,23 +119,38 @@ resolve_team_id() {
   if [ "$identity" = "-" ]; then
     return 0
   fi
-  local from_name
-  from_name="$(printf '%s\n' "$identity" | sed -n 's/.*(\([A-Z0-9]\{10\}\)).*/\1/p' | head -n 1)"
-  if [ -n "$from_name" ]; then
-    printf '%s\n' "$from_name"
-    return 0
-  fi
   if command -v security >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
-    local pem ou
-    pem="$(security find-certificate -c "$identity" -p 2>/dev/null || true)"
+    local pem="" subject="" ou=""
+    if is_sha1_hex "$identity"; then
+      pem="$(security find-certificate -Z -a -p 2>/dev/null | awk -v sha="$(printf '%s' "$identity" | tr '[:lower:]' '[:upper:]')" '
+        /SHA-1 hash:/ { match_sha = (!done && toupper($0) ~ sha) }
+        match_sha && /-----BEGIN CERTIFICATE-----/ { in_pem = 1 }
+        in_pem { print }
+        in_pem && /-----END CERTIFICATE-----/ { in_pem = 0; match_sha = 0; done = 1 }
+      ' || true)"
+    else
+      pem="$(security find-certificate -c "$identity" -p 2>/dev/null || true)"
+    fi
     if [ -n "$pem" ]; then
-      ou="$(printf '%s\n' "$pem" | openssl x509 -noout -subject 2>/dev/null | sed -n 's/.*OU *= *\([A-Z0-9]\{10\}\).*/\1/p' | head -n 1)"
+      subject="$(printf '%s\n' "$pem" | openssl x509 -noout -subject -nameopt RFC2253 2>/dev/null | sed 's/^subject=[[:space:]]*//' || true)"
+      ou="$(printf '%s\n' "$subject" | tr ',' '\n' | sed -n 's/^[[:space:]]*OU=\([A-Z0-9]\{10\}\)[[:space:]]*$/\1/p' | head -n 1)"
       if [ -n "$ou" ]; then
         printf '%s\n' "$ou"
         return 0
       fi
     fi
   fi
+  # Only Developer ID Application CNs embed subject.OU in parentheses; Apple Development CNs embed personal user IDs.
+  case "$identity" in
+    "Developer ID Application:"*)
+      local from_name
+      from_name="$(printf '%s\n' "$identity" | sed -n 's/.*(\([A-Z0-9]\{10\}\)).*/\1/p' | head -n 1)"
+      if [ -n "$from_name" ]; then
+        printf '%s\n' "$from_name"
+        return 0
+      fi
+      ;;
+  esac
   return 0
 }
 
