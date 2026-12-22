@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=signing-common.sh
+source "$ROOT_DIR/scripts/signing-common.sh"
 PROJECT_PATH="$ROOT_DIR/Xcode/OwOSpeak.xcodeproj"
 SCHEME="OwO Speak"
 CONFIGURATION="Release"
@@ -16,18 +18,6 @@ NOTARIZE_PROFILE="${OWO_NOTARIZE_PROFILE:-}"
 LINT_ENTITLEMENTS_PATH=""
 RUN_LINT=0
 PRINT_SIGNING_PLAN=0
-
-is_sha1_hex() {
-  [[ "$1" =~ ^[0-9A-Fa-f]{40}$ ]]
-}
-
-validate_team_id() {
-  local candidate="$1"
-  if [[ ! "$candidate" =~ ^[A-Z0-9]{10}$ ]]; then
-    echo "ERROR: invalid Apple Team ID '$candidate' (expected 10 uppercase alphanumeric characters)" >&2
-    exit 2
-  fi
-}
 
 resolve_release_identity() {
   if [ -n "$SIGN_IDENTITY" ]; then
@@ -58,73 +48,16 @@ build_unified_dr() {
   printf '=designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = "%s" and ((certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]) or (certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.2]))' "$bundle_id" "$team"
 }
 
-resolve_team_id() {
-  local identity="$1"
-  local sysx_bundle="${2:-}"
-  if [ -n "$TEAM_ID" ]; then
-    printf '%s\n' "$TEAM_ID"
-    return 0
-  fi
-  if [ -z "$identity" ] || [ "$identity" = "-" ]; then
-    return 0
-  fi
-  if command -v security >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
-    local pem="" subject="" ou=""
-    if is_sha1_hex "$identity"; then
-      pem="$(security find-certificate -Z -a -p 2>/dev/null | awk -v sha="$(printf '%s' "$identity" | tr '[:lower:]' '[:upper:]')" '
-        /SHA-1 hash:/ { match_sha = (!done && toupper($0) ~ sha) }
-        match_sha && /-----BEGIN CERTIFICATE-----/ { in_pem = 1 }
-        in_pem { print }
-        in_pem && /-----END CERTIFICATE-----/ { in_pem = 0; match_sha = 0; done = 1 }
-      ' || true)"
-    else
-      pem="$(security find-certificate -c "$identity" -p 2>/dev/null || true)"
-    fi
-    if [ -n "$pem" ]; then
-      subject="$(printf '%s\n' "$pem" | openssl x509 -noout -subject -nameopt RFC2253 2>/dev/null | sed 's/^subject=[[:space:]]*//' || true)"
-      ou="$(printf '%s\n' "$subject" | tr ',' '\n' | sed -n 's/^[[:space:]]*OU=\([A-Z0-9]\{10\}\)[[:space:]]*$/\1/p' | head -n 1)"
-      if [ -n "$ou" ]; then
-        printf '%s\n' "$ou"
-        return 0
-      fi
-    fi
-  fi
-  if [ -n "$sysx_bundle" ] && [ -d "$sysx_bundle" ]; then
-    local from_bundle
-    from_bundle="$(codesign -dv "$sysx_bundle" 2>&1 | sed -n 's/^TeamIdentifier=//p' | head -n 1 || true)"
-    if [ -n "$from_bundle" ] && [ "$from_bundle" != "not set" ]; then
-      printf '%s\n' "$from_bundle"
-      return 0
-    fi
-  fi
-  # Only Developer ID Application CNs embed subject.OU in parentheses; Apple Development CNs embed personal user IDs.
-  case "$identity" in
-    "Developer ID Application:"*)
-      local from_name
-      from_name="$(printf '%s\n' "$identity" | sed -n 's/.*(\([A-Z0-9]\{10\}\)).*/\1/p' | head -n 1)"
-      if [ -n "$from_name" ]; then
-        printf '%s\n' "$from_name"
-        return 0
-      fi
-      ;;
-  esac
-  return 0
-}
-
-# Populates CODESIGN_BASE and builds target signing arguments for both --print-signing-plan and live signing.
-init_codesign_base() {
-  # macOS 15.7 codesign(1) requires --sign BEFORE --options runtime.
-  if [ "$SIGN_IDENTITY" = "-" ]; then
-    CODESIGN_BASE=(--force --sign "$SIGN_IDENTITY" --options runtime)
-  else
-    CODESIGN_BASE=(--force --sign "$SIGN_IDENTITY" --options runtime --timestamp)
-  fi
-}
-
+# Builds target signing arguments for both --print-signing-plan and live signing.
 build_target_signing_args() {
   local bundle_id="$1"
   local team="$2"
-  TARGET_SIGN_ARGS=("${CODESIGN_BASE[@]}" --identifier "$bundle_id")
+  # macOS 15.7 codesign(1) requires --sign BEFORE --options runtime.
+  if [ "$SIGN_IDENTITY" = "-" ]; then
+    TARGET_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --options runtime --identifier "$bundle_id")
+  else
+    TARGET_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --options runtime --timestamp --identifier "$bundle_id")
+  fi
   if [ -n "$team" ] && [ "$SIGN_IDENTITY" != "-" ]; then
     validate_team_id "$team"
     TARGET_SIGN_ARGS+=(-r "$(build_unified_dr "$bundle_id" "$team")")
@@ -187,7 +120,11 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --team-id)
-      [ "$#" -ge 2 ] || { echo "ERROR: --team-id requires a Team ID" >&2; exit 2; }
+      if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "ERROR: --team-id requires a non-empty Apple Team ID" >&2
+        exit 2
+      fi
+      validate_team_id "$2"
       TEAM_ID="$2"
       shift 2
       ;;
@@ -244,7 +181,6 @@ if [ "$PRINT_SIGNING_PLAN" -eq 1 ]; then
     exit 1
   fi
   RESOLVED_TEAM="$(resolve_team_id "$SIGN_IDENTITY")"
-  init_codesign_base
   build_target_signing_args "dev.owo-workshop.owo-speak" "$RESOLVED_TEAM"
   printf 'codesign'
   for arg in "${TARGET_SIGN_ARGS[@]}"; do
@@ -271,7 +207,7 @@ XCODE_ARGS=(
   -derivedDataPath "$DERIVED_DATA"
 )
 
-if [ -n "$TEAM_ID" ]; then
+if [ "$UNSIGNED" -eq 0 ] && [ -n "$TEAM_ID" ]; then
   XCODE_ARGS+=("OWO_DEVELOPMENT_TEAM=$TEAM_ID" "DEVELOPMENT_TEAM=$TEAM_ID")
 fi
 
@@ -345,7 +281,6 @@ fi
 if [ "$UNSIGNED" -eq 0 ] && [ -n "$SIGN_IDENTITY" ]; then
   RESOLVED_TEAM="$(resolve_team_id "$SIGN_IDENTITY" "$SYSX_BUNDLE")"
 
-  init_codesign_base
   XPC_ID="dev.owo-workshop.owo-core-xpc"
   SYSX_ID="dev.owo-workshop.owo-speak.camera-extension"
   APP_ID="dev.owo-workshop.owo-speak"

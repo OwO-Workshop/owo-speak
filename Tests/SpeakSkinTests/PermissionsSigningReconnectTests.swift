@@ -961,11 +961,11 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         let decoySHA = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         let decoyCert = try makeSelfSignedCert(
             name: "decoy",
-            subject: "/CN=Apple Development: Other User (DECOY00001)/OU=WRONGTEAM0/O=Other Org"
+            subject: "/CN=\(targetIdentity)/OU=WRONGTEAM0/O=Expired Org"
         )
         let targetCert = try makeSelfSignedCert(
             name: "target",
-            subject: "/CN=\(targetIdentity)/OU=TEAMID5678/O=Test Org"
+            subject: "/CN=\(targetIdentity)/O=Acme,OU=ORGFAKE123/OU=TEAMID5678"
         )
 
         let fakeSecurity = binDir.appendingPathComponent("security")
@@ -978,14 +978,17 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         fi
         if [ "${1:-}" = "find-certificate" ]; then
           if [ "${2:-}" = "-Z" ]; then
+            printf 'SHA-256 hash: 1111111111111111111111111111111111111111111111111111111111111111\\n'
             printf 'SHA-1 hash: %s\\n' "\(decoySHA)"
             cat "\(decoyCert.path)"
+            printf 'SHA-256 hash: 2222222222222222222222222222222222222222222222222222222222222222\\n'
             printf 'SHA-1 hash: %s\\n' "\(targetSHA)"
             cat "\(targetCert.path)"
             exit 0
           fi
           if [ "${2:-}" = "-c" ] && [ "${3:-}" = "\(targetIdentity)" ]; then
-            cat "\(targetCert.path)"
+            # Simulates an older expired same-CN cert appearing first in raw -c Keychain order.
+            cat "\(decoyCert.path)"
             exit 0
           fi
           exit 44
@@ -1027,7 +1030,18 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         ]
 
         for entry in scripts {
-            // 1. Apple Development CN lookup reads subject.OU (TEAMID5678), never CN user ID (USERID1234).
+            // 0. Default auto-discovery (no OWO_CODESIGN_IDENTITY) uses find-identity -> SHA-1 -> subject.OU.
+            let (autoStatus, autoPlan, autoErr) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs,
+                envOverrides: [:]
+            )
+            XCTAssertEqual(autoStatus, 0, "\(entry.path) auto-discovery failed: \(autoErr)")
+            XCTAssertTrue(autoPlan.contains("certificate leaf[subject.OU] = \"TEAMID5678\""), "\(entry.path) auto plan: \(autoPlan)")
+            XCTAssertFalse(autoPlan.contains("ORGFAKE123"), "\(entry.path) fooled by comma in O=: \(autoPlan)")
+            XCTAssertFalse(autoPlan.contains("WRONGTEAM0"), "\(entry.path) picked expired same-CN cert: \(autoPlan)")
+
+            // 1. Apple Development CN lookup prefers valid find-identity SHA-1 over expired -c cert, ignores comma-spoofed O=, and never uses CN user ID.
             let (cnStatus, cnPlan, cnErr) = try runSigningPlan(
                 scriptRelativePath: entry.path,
                 extraArgs: entry.extraArgs,
@@ -1036,6 +1050,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             XCTAssertEqual(cnStatus, 0, "\(entry.path) CN lookup failed: \(cnErr)")
             XCTAssertTrue(cnPlan.contains("certificate leaf[subject.OU] = \"TEAMID5678\""), "\(entry.path) plan: \(cnPlan)")
             XCTAssertFalse(cnPlan.contains("subject.OU] = \"USERID1234\""), "\(entry.path) leaked CN user ID: \(cnPlan)")
+            XCTAssertFalse(cnPlan.contains("ORGFAKE123"), "\(entry.path) fooled by escaped comma in O=: \(cnPlan)")
+            XCTAssertFalse(cnPlan.contains("WRONGTEAM0"), "\(entry.path) picked expired same-CN cert: \(cnPlan)")
 
             // 2. SHA-1 hex lookup selects the matching cert's subject.OU (case-insensitive) over earlier certs.
             let (shaStatus, shaPlan, shaErr) = try runSigningPlan(
@@ -1047,17 +1063,30 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             XCTAssertTrue(shaPlan.contains("certificate leaf[subject.OU] = \"TEAMID5678\""), "\(entry.path) plan: \(shaPlan)")
             XCTAssertFalse(shaPlan.contains("WRONGTEAM0"), "\(entry.path) matched wrong cert: \(shaPlan)")
 
-            // 3. Explicit OWO_TEAM_ID takes precedence over Keychain subject.OU.
+            // 3. Explicit --team-id and OWO_TEAM_ID / OWO_DEVELOPMENT_TEAM / APPLE_TEAM_ID precedence.
             let (explicitStatus, explicitPlan, explicitErr) = try runSigningPlan(
                 scriptRelativePath: entry.path,
                 extraArgs: entry.extraArgs,
                 envOverrides: [
                     "OWO_CODESIGN_IDENTITY": targetIdentity,
                     "OWO_TEAM_ID": "EXPLICIT99",
+                    "OWO_DEVELOPMENT_TEAM": "DEVTEAM888",
+                    "APPLE_TEAM_ID": "APPLETEAM7",
                 ]
             )
             XCTAssertEqual(explicitStatus, 0, "\(entry.path) OWO_TEAM_ID override failed: \(explicitErr)")
             XCTAssertTrue(explicitPlan.contains("certificate leaf[subject.OU] = \"EXPLICIT99\""), "\(entry.path) plan: \(explicitPlan)")
+
+            let (flagStatus, flagPlan, flagErr) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs + ["--team-id", "FLAGTEAM11"],
+                envOverrides: [
+                    "OWO_CODESIGN_IDENTITY": targetIdentity,
+                    "OWO_TEAM_ID": "EXPLICIT99",
+                ]
+            )
+            XCTAssertEqual(flagStatus, 0, "\(entry.path) --team-id override failed: \(flagErr)")
+            XCTAssertTrue(flagPlan.contains("certificate leaf[subject.OU] = \"FLAGTEAM11\""), "\(entry.path) plan: \(flagPlan)")
 
             // 4. Apple Development identity missing from Keychain never falls back to CN parenthesized user ID.
             let (missingStatus, missingPlan, missingErr) = try runSigningPlan(
@@ -1079,8 +1108,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             XCTAssertEqual(devIDStatus, 0, "\(entry.path) Developer ID fallback failed: \(devIDErr)")
             XCTAssertTrue(devIDPlan.contains("certificate leaf[subject.OU] = \"AB12CD34EF\""), "\(entry.path) plan: \(devIDPlan)")
 
-            // 6. Invalid OWO_TEAM_ID fails closed with exit 2.
-            let (badStatus, _, _) = try runSigningPlan(
+            // 6. Invalid OWO_TEAM_ID and empty/invalid --team-id fail closed with exit 2.
+            let (badEnvStatus, _, _) = try runSigningPlan(
                 scriptRelativePath: entry.path,
                 extraArgs: entry.extraArgs,
                 envOverrides: [
@@ -1088,7 +1117,21 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                     "OWO_TEAM_ID": "bad\"inject",
                 ]
             )
-            XCTAssertEqual(badStatus, 2, "\(entry.path) must reject invalid OWO_TEAM_ID with exit 2")
+            XCTAssertEqual(badEnvStatus, 2, "\(entry.path) must reject invalid OWO_TEAM_ID with exit 2")
+
+            let (emptyFlagStatus, _, _) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs + ["--team-id", ""],
+                envOverrides: ["OWO_CODESIGN_IDENTITY": targetIdentity]
+            )
+            XCTAssertEqual(emptyFlagStatus, 2, "\(entry.path) must reject empty --team-id with exit 2")
+
+            let (badFlagStatus, _, _) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs + ["--team-id", "bad\"inject"],
+                envOverrides: ["OWO_CODESIGN_IDENTITY": targetIdentity]
+            )
+            XCTAssertEqual(badFlagStatus, 2, "\(entry.path) must reject invalid --team-id with exit 2")
         }
     }
 }
