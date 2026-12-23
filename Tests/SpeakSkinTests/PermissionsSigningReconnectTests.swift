@@ -1468,9 +1468,451 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             XCTAssertEqual(badFlagStatus, 2, "\(entry.path) must reject invalid --team-id with exit 2")
         }
     }
+
+    // MARK: - 8. #94 owod RPC Non-Prompting Guard, Cold-Launch Silence, auth.perm_report & -v DR Verification
+
+    func testOwodRPCActionsRouteThroughNonPromptingPermissionGuardWithStructuredErrors() throws {
+        let tmpDir = try makeTempDir("owo-rpc-guard")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let vault = try SpeakVault(rootDirectory: tmpDir, encrypt: false, keyStore: InMemoryKeyStore())
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: HardMuteCoordinator(broker: StandaloneHardwareOverlayBroker(), clock: clock, config: try OverlayLeaseConfig()),
+            audioSource: FixtureAudioCaptureSource(),
+            asrEngine: FixtureASREngine(),
+            clock: clock
+        )
+        let registry = SpeakSkinRegistry(initialSkin: "native-minimal")
+        let injector = SpeakInputInjector(controller: controller, skinRegistry: registry)
+        let dispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: registry,
+            injector: injector,
+            isStandaloneProvider: { true }
+        )
+
+        let backend = MockPermissionBackend(
+            microphone: .denied,
+            speech: .notDetermined,
+            accessibility: .denied,
+            camera: .notDetermined
+        )
+        let settingsOpened = LockedCounter()
+        let permChanged = LockedCounter()
+        let guardEngine = SpeakActionPermissionGuard(
+            backend: backend,
+            clock: clock,
+            onOpenSettingsTab: { settingsOpened.increment() },
+            onExecuteAction: { _ in XCTFail("RPC pre-flight must never dispatch deferred UI actions") },
+            onPermissionsChanged: { permChanged.increment() }
+        )
+        dispatcher.permissionGuard = guardEngine
+
+        func sendServiceCall(id: UInt64, action: String, arguments: [String: JSONValue] = [:]) -> WireEnvelope? {
+            dispatcher.handleEnvelope(.req(
+                id: id,
+                method: "service.call",
+                params: [
+                    "service_id": .string("speak"),
+                    "action": .string(action),
+                    "arguments": .object(arguments),
+                ]
+            ))
+        }
+
+        // 1. dictation_start, dictation_toggle (idle), and meeting_start fail closed with structured ErrorCode.forbidden & zero prompts.
+        for (idx, action) in ["dictation_start", "dictation_toggle", "meeting_start"].enumerated() {
+            let reply = sendServiceCall(id: UInt64(idx + 1), action: action)
+            guard case .resErr(let rid, let errObj) = reply else {
+                return XCTFail("expected resErr for \(action), got \(String(describing: reply))")
+            }
+            XCTAssertEqual(rid, UInt64(idx + 1))
+            XCTAssertEqual(errObj.code, .forbidden)
+            XCTAssertFalse(errObj.retryable)
+            XCTAssertNoThrow(try errObj.validate())
+            let data = try XCTUnwrap(errObj.data)
+            XCTAssertEqual(data["error_code"]?.stringValue, "permission_denied")
+            XCTAssertEqual(data["action"]?.stringValue, "speak.\(action)")
+            let missing = data["missing_permissions"]?.arrayValue?.compactMap(\.stringValue)
+            XCTAssertEqual(missing, ["microphone", "speech"])
+            let permMap = try XCTUnwrap(data["permissions"]?.objectValue)
+            XCTAssertEqual(permMap["microphone"]?.stringValue, "denied")
+            XCTAssertEqual(permMap["speech"]?.stringValue, "not_determined")
+            let urls = data["settings_urls"]?.arrayValue?.compactMap(\.stringValue)
+            XCTAssertEqual(urls, [SpeakSetupTarget.microphone.settingsURL, SpeakSetupTarget.speech.settingsURL])
+            XCTAssertFalse((data["remediation"]?.stringValue ?? "").isEmpty)
+        }
+        XCTAssertEqual(controller.currentState, .idle)
+        XCTAssertEqual(backend.activateCount, 0)
+        XCTAssertEqual(backend.micPromptCount, 0)
+        XCTAssertEqual(backend.speechPromptCount, 0)
+        XCTAssertTrue(backend.openedSettingsURLs.isEmpty)
+        XCTAssertEqual(settingsOpened.value, 0)
+        XCTAssertNil(guardEngine.pendingAction)
+        XCTAssertGreaterThanOrEqual(permChanged.value, 3)
+
+        // 2. camera_overlay_set(enabled: true) fails closed with structured ErrorCode.forbidden when Camera not granted; enabled: false succeeds.
+        let camDeniedReply = sendServiceCall(id: 10, action: "camera_overlay_set", arguments: ["enabled": .bool(true)])
+        guard case .resErr(10, let camErr) = camDeniedReply else {
+            return XCTFail("expected resErr for camera_overlay_set(true), got \(String(describing: camDeniedReply))")
+        }
+        XCTAssertEqual(camErr.code, .forbidden)
+        XCTAssertEqual(camErr.data?["missing_permissions"]?.arrayValue?.compactMap(\.stringValue), ["camera"])
+        XCTAssertEqual(camErr.data?["settings_urls"]?.arrayValue?.compactMap(\.stringValue), [SpeakSetupTarget.camera.settingsURL])
+        XCTAssertEqual(backend.cameraPromptCount, 0)
+        XCTAssertTrue(backend.openedSettingsURLs.isEmpty)
+        XCTAssertFalse(controller.isCameraOverlayEnabled)
+
+        let camDisableReply = sendServiceCall(id: 11, action: "camera_overlay_set", arguments: ["enabled": .bool(false)])
+        guard case .resOk(11, _) = camDisableReply else {
+            return XCTFail("expected resOk for camera_overlay_set(false), got \(String(describing: camDisableReply))")
+        }
+
+        // 3. Grant Mic + Speech -> dictation_start succeeds; revoking Mic mid-recording never blocks dictation_toggle (stop) or stop/cancel.
+        backend.set(microphone: .granted, speech: .granted)
+        let startReply = sendServiceCall(id: 20, action: "dictation_start", arguments: ["active_target": .string("cli")])
+        guard case .resOk(20, let startRes) = startReply else {
+            return XCTFail("expected resOk for dictation_start once granted, got \(String(describing: startReply))")
+        }
+        XCTAssertEqual(startRes["state"]?.stringValue, "listening")
+        XCTAssertTrue(controller.currentState.isListening)
+
+        backend.set(microphone: .denied)
+        let stopToggleReply = sendServiceCall(id: 21, action: "dictation_toggle", arguments: ["override_text": .string("stopped cleanly")])
+        guard case .resOk(21, let stopRes) = stopToggleReply else {
+            return XCTFail("stopping active dictation via dictation_toggle must not be blocked, got \(String(describing: stopToggleReply))")
+        }
+        XCTAssertEqual(stopRes["toggled_to"]?.stringValue, "done")
+
+        // 4. Grant Camera -> camera_overlay_set(enabled: true) succeeds cleanly without prompting.
+        backend.set(camera: .granted)
+        let camEnableReply = sendServiceCall(id: 30, action: "camera_overlay_set", arguments: ["enabled": .bool(true)])
+        guard case .resOk(30, _) = camEnableReply else {
+            return XCTFail("expected resOk for camera_overlay_set(true) once camera granted, got \(String(describing: camEnableReply))")
+        }
+        XCTAssertTrue(controller.isCameraOverlayEnabled)
+        XCTAssertEqual(backend.cameraPromptCount, 0)
+    }
+
+    func testColdLaunchNeverOpensSettingsUnprompted() throws {
+        let mainPath = repoRootURL().appendingPathComponent("Sources/OwoSpeakApp/main.swift")
+        let mainSource = try String(contentsOf: mainPath, encoding: .utf8)
+        XCTAssertFalse(
+            mainSource.contains("studioHost.open(tab: .settings, activateApp: false)"),
+            "Cold launch must not pop open Studio Settings unprompted (progressive disclosure)"
+        )
+        XCTAssertFalse(
+            mainSource.contains("permissionGuard?.ensureCameraAccessForOverlay(isExternalSubscriber: false)"),
+            "owod speak.camera_overlay_set must not trigger interactive camera prompt or Settings launch"
+        )
+    }
+
+    func testAuthPermReportSchemaDeduplicationFailSoftAndTier5MockOwodParity() throws {
+        // 1. Canonical owo-authd PermReportRequest schema (`#[serde(deny_unknown_fields)]`, `speech_recognition` slug).
+        let snap = SpeakPermissionsSnapshot(
+            microphone: .granted,
+            speech: .notDetermined,
+            accessibility: .denied,
+            camera: .restricted
+        )
+        let args = snap.authPermReportArguments()
+        XCTAssertEqual(Set(args.keys), ["bundle_id", "permissions"])
+        XCTAssertEqual(args["bundle_id"]?.stringValue, "dev.owo-workshop.owo-speak")
+        let entries = try XCTUnwrap(args["permissions"]?.arrayValue)
+        XCTAssertEqual(entries.count, 4)
+        let pairs: [(String, String)] = entries.compactMap { item in
+            guard let obj = item.objectValue,
+                  Set(obj.keys) == ["permission", "status"],
+                  let p = obj["permission"]?.stringValue,
+                  let s = obj["status"]?.stringValue
+            else { return nil }
+            return (p, s)
+        }
+        XCTAssertEqual(pairs.map(\.0), ["microphone", "speech_recognition", "accessibility", "camera"])
+        XCTAssertEqual(pairs.map(\.1), ["granted", "not_determined", "denied", "restricted"])
+
+        // 2. Dispatcher deduplication, fail-soft error recovery, and standalone suppression.
+        let tmpDir = try makeTempDir("owo-auth-perm-report")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let vault = try SpeakVault(rootDirectory: tmpDir.appendingPathComponent("vault"), encrypt: false, keyStore: InMemoryKeyStore())
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let publishedStates = LockedArray<StatePublishParams>()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: HardMuteCoordinator(broker: StandaloneHardwareOverlayBroker(), clock: clock, config: try OverlayLeaseConfig()),
+            audioSource: FixtureAudioCaptureSource(),
+            asrEngine: FixtureASREngine(),
+            clock: clock,
+            statePublisher: { publishedStates.append($0) }
+        )
+        let registry = SpeakSkinRegistry(initialSkin: "native-minimal")
+        let injector = SpeakInputInjector(controller: controller, skinRegistry: registry)
+        let reportedPayloads = LockedArray<[String: JSONValue]>()
+        let reportErrors = LockedArray<String>()
+        let failNextReport = LockedFlag(false)
+        let standaloneFlag = LockedFlag(false)
+
+        let dispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: registry,
+            injector: injector,
+            authPermReporter: { payload in
+                if failNextReport.get() {
+                    throw OwoCtlError.remoteError(ErrorObject(code: .unavailable, message: "auth restarting", retryable: true))
+                }
+                reportedPayloads.append(payload)
+            },
+            isStandaloneProvider: { standaloneFlag.get() }
+        )
+        dispatcher.onAuthPermReportError = { err in reportErrors.append(String(describing: err)) }
+
+        let status1 = SpeakSetupStatus(permissions: snap, extensionStatus: .devBuildNoExtension)
+        dispatcher.publishPermissionsSnapshot(status: status1, guiCapable: true)
+        dispatcher.publishPermissionsSnapshot(status: status1, guiCapable: true)
+        XCTAssertEqual(reportedPayloads.items.count, 1, "identical snapshots must deduplicate auth.perm_report")
+        XCTAssertEqual(reportedPayloads.items.first, args)
+
+        // Fail soft when authd returns remoteError -> StateTable still publishes, error logged, next call retries.
+        let snap2 = SpeakPermissionsSnapshot(microphone: .granted, speech: .granted, accessibility: .denied, camera: .denied)
+        let status2 = SpeakSetupStatus(permissions: snap2, extensionStatus: .devBuildNoExtension)
+        failNextReport.set(true)
+        let stateCountBefore = publishedStates.items.count
+        dispatcher.publishPermissionsSnapshot(status: status2, guiCapable: true)
+        XCTAssertEqual(publishedStates.items.count, stateCountBefore + 1)
+        XCTAssertEqual(reportErrors.items.count, 1)
+        XCTAssertEqual(reportedPayloads.items.count, 1)
+
+        failNextReport.set(false)
+        dispatcher.publishPermissionsSnapshot(status: status2, guiCapable: true)
+        XCTAssertEqual(reportedPayloads.items.count, 2, "failed auth.perm_report must not latch dedup cache")
+        XCTAssertEqual(reportedPayloads.items.last, snap2.authPermReportArguments())
+
+        // Standalone mode skips auth.perm_report cleanly.
+        standaloneFlag.set(true)
+        let snap3 = SpeakPermissionsSnapshot(microphone: .granted, speech: .granted, accessibility: .granted, camera: .granted)
+        dispatcher.publishPermissionsSnapshot(status: SpeakSetupStatus(permissions: snap3, extensionStatus: .active), guiCapable: true)
+        XCTAssertEqual(reportedPayloads.items.count, 2)
+
+        // 3. Tier 5 live mock-owod AF_UNIX parity: verifies outbound auth.perm_report + inbound guarded dictation_start + reconnect re-report.
+        let sockPath = tmpDir.appendingPathComponent("owod.sock").path
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+
+        let receivedPermReports = LockedArray<[String: JSONValue]>()
+        let inboundRpcReplies = LockedArray<WireEnvelope>()
+        let serverErr = LockedArray<String>()
+        let firstReportReceived = expectation(description: "mock owod received initial auth.perm_report")
+        let reconnectReportReceived = expectation(description: "mock owod received post-reconnect auth.perm_report")
+        let rpcReplyReceived = expectation(description: "mock owod received guarded dictation_start FORBIDDEN reply")
+
+        DispatchQueue.global().async {
+            func readEnv(_ stream: UnixSocketStream) throws -> WireEnvelope {
+                let hdr = try stream.readExact(count: FRAME_HEADER_LEN)
+                let word = (UInt32(hdr[0]) << 24) | (UInt32(hdr[1]) << 16) | (UInt32(hdr[2]) << 8) | UInt32(hdr[3])
+                guard case .json(let len) = try WireCodec.parseWireHeader(word) else {
+                    throw OwoCtlError.invalidFrame("expected JSON control frame")
+                }
+                return try WireCodec.decodePayload(try stream.readExact(count: len))
+            }
+            func writeEnv(_ env: WireEnvelope, to stream: UnixSocketStream) throws {
+                try stream.writeAll(try WireCodec.encodeEnvelope(env))
+            }
+            func acceptHandshakePair(inSessionId: String, outSessionId: String) throws -> (UnixSocketStream, UnixSocketStream) {
+                let inConn = try server.acceptVerified(timeoutMs: 5_000)
+                for expected in ["hello", "config.get", "events.subscribe", "service.register"] {
+                    let env = try readEnv(inConn)
+                    guard case .req(let reqID, let method, _) = env, method == expected else {
+                        throw OwoCtlError.invalidFrame("expected \(expected), got \(env)")
+                    }
+                    let reply: [String: JSONValue]
+                    switch expected {
+                    case "hello":
+                        reply = [
+                            "protocol": .string("owo-ctl"),
+                            "negotiated_protocol_version": .string("2.0.0"),
+                            "server_protocol_version": .string("2.0.0"),
+                            "server_min_protocol_version": .string("2.0.0"),
+                            "daemon_version": .string("2.0.0"),
+                            "session_id": .string(inSessionId),
+                            "max_frame_bytes": .int(262_144),
+                            "ping_interval_ms": .int(0),
+                            "idle_timeout_ms": .int(45_000),
+                            "capabilities": .array([.string("commands"), .string("state")]),
+                            "snapshot": .object(["config_rev": .int(1)]),
+                            "features": .array([.string(FEATURE_INBAND_STREAMS)]),
+                            "hub_epoch": .int(1),
+                        ]
+                    case "config.get":
+                        reply = ["config_rev": .int(1), "file": .string("config"), "config": .object([:])]
+                    case "events.subscribe":
+                        reply = ["subscribed": .array([.string("config.changed")])]
+                    default:
+                        reply = ["registered": .bool(true), "service_id": .string("speak"), "registry_rev": .int(1)]
+                    }
+                    try writeEnv(.resOk(id: reqID, result: reply), to: inConn)
+                }
+                let outConn = try server.acceptVerified(timeoutMs: 5_000)
+                if case .req(let oid, "hello", _) = try readEnv(outConn) {
+                    try writeEnv(.resOk(id: oid, result: [
+                        "protocol": .string("owo-ctl"),
+                        "negotiated_protocol_version": .string("2.0.0"),
+                        "server_protocol_version": .string("2.0.0"),
+                        "server_min_protocol_version": .string("2.0.0"),
+                        "daemon_version": .string("2.0.0"),
+                        "session_id": .string(outSessionId),
+                        "max_frame_bytes": .int(262_144),
+                        "ping_interval_ms": .int(0),
+                        "idle_timeout_ms": .int(45_000),
+                        "capabilities": .array([.string("commands"), .string("state")]),
+                        "snapshot": .object(["config_rev": .int(1)]),
+                        "features": .array([]),
+                        "hub_epoch": .int(1),
+                    ]), to: outConn)
+                }
+                return (inConn, outConn)
+            }
+
+            do {
+                let (in1, out1) = try acceptHandshakePair(
+                    inSessionId: "ses_0000000000000091",
+                    outSessionId: "ses_0000000000000092"
+                )
+                defer { in1.close(); out1.close() }
+
+                // Read outbound auth.perm_report call.
+                let outReq = try readEnv(out1)
+                if case .req(let oid, "service.call", let params) = outReq,
+                   params["service_id"]?.stringValue == "auth",
+                   params["action"]?.stringValue == "perm_report",
+                   let argObj = params["arguments"]?.objectValue {
+                    receivedPermReports.append(argObj)
+                    try writeEnv(.resOk(id: oid, result: ["reported_count": .int(4)]), to: out1)
+                    firstReportReceived.fulfill()
+                } else {
+                    throw OwoCtlError.invalidFrame("unexpected outbound frame: \(outReq)")
+                }
+
+                // Send inbound service.call speak.dictation_start while mic is denied -> expect FORBIDDEN reply.
+                try writeEnv(.req(id: 901, method: "service.call", params: [
+                    "service_id": .string("speak"),
+                    "action": .string("dictation_start"),
+                    "arguments": .object([:]),
+                ]), to: in1)
+                while true {
+                    let frame = try readEnv(in1)
+                    if case .req(let pid, "state.publish", _) = frame {
+                        try writeEnv(.resOk(id: pid, result: ["ok": .bool(true)]), to: in1)
+                        continue
+                    }
+                    inboundRpcReplies.append(frame)
+                    rpcReplyReceived.fulfill()
+                    break
+                }
+
+                // Accept second session pair after reconnectToOwod and verify auth.perm_report is re-sent!
+                let (in2, out2) = try acceptHandshakePair(
+                    inSessionId: "ses_0000000000000093",
+                    outSessionId: "ses_0000000000000094"
+                )
+                defer { in2.close(); out2.close() }
+                let outReq2 = try readEnv(out2)
+                if case .req(let oid2, "service.call", let params2) = outReq2,
+                   params2["service_id"]?.stringValue == "auth",
+                   params2["action"]?.stringValue == "perm_report",
+                   let argObj2 = params2["arguments"]?.objectValue {
+                    receivedPermReports.append(argObj2)
+                    try writeEnv(.resOk(id: oid2, result: ["reported_count": .int(4)]), to: out2)
+                    reconnectReportReceived.fulfill()
+                } else {
+                    throw OwoCtlError.invalidFrame("unexpected post-reconnect outbound frame: \(outReq2)")
+                }
+            } catch {
+                serverErr.append(String(describing: error))
+            }
+        }
+
+        let stack = try SpeakDaemonBootstrap.build(
+            options: try SpeakCLIOptions.parse(["owo-speak", "--headless"]),
+            socketPath: sockPath,
+            vaultRoot: tmpDir.appendingPathComponent("live-vault"),
+            lkgConfigURL: tmpDir.appendingPathComponent("live-lkg.json"),
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path]
+        )
+        defer { stack.close() }
+
+        let mockBackend = MockPermissionBackend(microphone: .denied, speech: .granted, accessibility: .denied, camera: .notDetermined)
+        stack.dispatcher.permissionGuard = SpeakActionPermissionGuard(backend: mockBackend, onExecuteAction: { _ in })
+        stack.dispatcher.permissionsStatusProvider = {
+            SpeakSetupStatus(permissions: mockBackend.snapshot(), extensionStatus: .devBuildNoExtension)
+        }
+        stack.dispatcher.publishPermissionsSnapshot(guiCapable: false, watchingTargets: [])
+
+        wait(for: [firstReportReceived], timeout: 5.0)
+        let inbound = try XCTUnwrap(stack.inboundSession)
+        try stack.dispatcher.serve(on: inbound, maxRequests: 1, pollIntervalMs: 250)
+        wait(for: [rpcReplyReceived], timeout: 5.0)
+
+        guard case .resErr(901, let wireErr) = inboundRpcReplies.items.first else {
+            return XCTFail("expected FORBIDDEN wire reply for dictation_start, got \(inboundRpcReplies.items)")
+        }
+        XCTAssertEqual(wireErr.code, .forbidden)
+        XCTAssertEqual(wireErr.data?["missing_permissions"]?.arrayValue?.compactMap(\.stringValue), ["microphone"])
+
+        // Detach and reconnect -> dedup cache resets and auth.perm_report fires again automatically.
+        stack.detachSessions()
+        var reconnectMachine = ReconnectMachine(seed: 42)
+        _ = try stack.reconnectToOwod(machine: &reconnectMachine)
+        wait(for: [reconnectReportReceived], timeout: 5.0)
+
+        XCTAssertTrue(serverErr.items.isEmpty, "mock owod errors: \(serverErr.items)")
+        XCTAssertEqual(receivedPermReports.items.count, 2)
+        XCTAssertEqual(receivedPermReports.items[0], mockBackend.snapshot().authPermReportArguments())
+        XCTAssertEqual(receivedPermReports.items[1], mockBackend.snapshot().authPermReportArguments())
+    }
+
+    func testLocalDevBundleDefaultsHardenedRuntimeAndEnforcesVerboseVerify() throws {
+        // 1. Default `scripts/bundle-app.sh --print-signing-plan` (WITHOUT --hardened-runtime) preserves --options runtime.
+        let bundleScript = repoRootURL().appendingPathComponent("scripts/bundle-app.sh").path
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = [bundleScript, "--print-signing-plan"]
+        var env = ProcessInfo.processInfo.environment
+        for key in ["OWO_TEAM_ID", "OWO_DEVELOPMENT_TEAM", "APPLE_TEAM_ID", "OWO_DEV_CERT"] {
+            env.removeValue(forKey: key)
+        }
+        env["OWO_CODESIGN_IDENTITY"] = "Developer ID Application: Test Org (AB12CD34EF)"
+        proc.environment = env
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        try proc.run()
+        proc.waitUntilExit()
+        XCTAssertEqual(proc.terminationStatus, 0)
+        let defaultPlan = try XCTUnwrap(String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8))
+        let signRange = try XCTUnwrap(defaultPlan.range(of: "--sign "))
+        let runtimeRange = try XCTUnwrap(defaultPlan.range(of: "--options runtime"))
+        XCTAssertLessThan(signRange.lowerBound, runtimeRange.lowerBound)
+
+        // 2. Both signing scripts enforce `codesign --verify --deep --strict -v` (with `-v` so DR mismatches fail closed).
+        let bundleSrc = try String(contentsOfFile: bundleScript, encoding: .utf8)
+        let releaseSrc = try String(contentsOf: repoRootURL().appendingPathComponent("scripts/build-release-app.sh"), encoding: .utf8)
+        XCTAssertTrue(bundleSrc.contains("codesign --verify --deep --strict -v"))
+        XCTAssertTrue(bundleSrc.contains("codesign --verify --strict -v"))
+        XCTAssertTrue(releaseSrc.contains("codesign --verify --deep --strict -v"))
+        XCTAssertTrue(releaseSrc.contains("codesign --verify --strict -v"))
+    }
 }
 
 // MARK: - Test Doubles (100% Headless, Zero OS TCC)
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+    init(_ initial: Bool) { self.value = initial }
+    func get() -> Bool { lock.withLock { value } }
+    func set(_ next: Bool) { lock.withLock { value = next } }
+}
 
 private final class LockedCounter: @unchecked Sendable {
     private let lock = NSLock()

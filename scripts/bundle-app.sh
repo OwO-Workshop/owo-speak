@@ -12,7 +12,7 @@ XPC_IDENTIFIER="dev.owo-workshop.owo-core-xpc"
 BUNDLE_VERSION=""
 NO_SIGN=0
 ALLOW_ADHOC=0
-HARDENED_RUNTIME=0
+HARDENED_RUNTIME=1
 PRINT_SIGNING_PLAN=0
 POSITIONAL=()
 
@@ -240,11 +240,20 @@ if [ "$NO_SIGN" -eq 0 ]; then
   # Sign inner XPC service before outer app bundle so deep strict verification passes.
   build_signing_args "$RESOLVED_ID" "$RESOLVED_TEAM" "$XPC_IDENTIFIER" ""
   codesign "${SIGN_ARGS[@]}" "$XPC_BUNDLE_DIR"
+  codesign --verify --strict -v "$XPC_BUNDLE_DIR"
 
   build_signing_args "$RESOLVED_ID" "$RESOLVED_TEAM" "$APP_IDENTIFIER" "$DEV_ENTITLEMENTS"
   codesign "${SIGN_ARGS[@]}" "$BUNDLE_DIR"
 
-  codesign --verify --deep --strict "$BUNDLE_DIR"
+  codesign --verify --deep --strict -v "$BUNDLE_DIR"
+  if [ -n "$RESOLVED_TEAM" ] && [ "$RESOLVED_ID" != "-" ]; then
+    DR_OUT="$(codesign -d -r - "$BUNDLE_DIR" 2>&1)"
+    if ! printf '%s\n' "$DR_OUT" | grep -Fq "identifier \"$APP_IDENTIFIER\"" \
+      || ! printf '%s\n' "$DR_OUT" | grep -Fq "certificate leaf[subject.OU] = \"$RESOLVED_TEAM\""; then
+      echo "ERROR: signed bundle Designated Requirement verification failed: $DR_OUT" >&2
+      exit 1
+    fi
+  fi
 fi
 
 echo "Assembled $BUNDLE_DIR"

@@ -23,6 +23,9 @@ private func buildDaemonStack(_ opts: SpeakCLIOptions) throws -> SpeakDaemonStac
     stack.dispatcher.onConfigRefreshError = { error in
         logStderr("Warning: owo-speak failed to refresh config on config.changed: \(error)")
     }
+    stack.dispatcher.onAuthPermReportError = { error in
+        logStderr("Warning: owo-speak auth.perm_report failed: \(error)")
+    }
     return stack
 }
 
@@ -479,12 +482,26 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
     }
 
     if !opts.useFixtureAudio {
-        let headlessPerms = SpeakSetupStatus(
-            permissions: SpeakPermissionsSnapshot.current(),
-            extensionStatus: CameraExtensionActivationGuard.evaluateCurrentBundle()
-        )
+        let statusProvider: @Sendable () -> SpeakSetupStatus = {
+            SpeakSetupStatus(
+                permissions: SpeakPermissionsSnapshot.current(),
+                extensionStatus: CameraExtensionActivationGuard.evaluateCurrentBundle()
+            )
+        }
+        stack.dispatcher.permissionsStatusProvider = statusProvider
+        if opts.useLiveAudio {
+            let dispatcherRef = stack.dispatcher
+            stack.dispatcher.permissionGuard = SpeakActionPermissionGuard(
+                backend: LiveMacOSPermissionBackend(onWarning: logStderr),
+                clock: controller.clock,
+                onExecuteAction: { _ in },
+                onPermissionsChanged: { [weak dispatcherRef] in
+                    dispatcherRef?.publishPermissionsSnapshot(guiCapable: false, watchingTargets: [])
+                }
+            )
+        }
         stack.dispatcher.publishPermissionsSnapshot(
-            status: headlessPerms,
+            status: statusProvider(),
             guiCapable: false,
             watchingTargets: []
         )
@@ -793,6 +810,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 onPermissionsChanged: publishPermissions
             )
             : nil
+        dispatcher.permissionGuard = permissionGuard
 
         let triggerToggleDictation: @MainActor (String) -> Void = { activeTarget in
             let language = dispatcher.latestConfig.language
@@ -904,11 +922,9 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         }
         dispatcher.onCameraOverlayChanged = { [weak cameraBridge] enabled in
             guard enabled else { return }
-            _ = permissionGuard?.ensureCameraAccessForOverlay(isExternalSubscriber: false) {
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        cameraBridge?.recheckCameraAccess()
-                    }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    cameraBridge?.recheckCameraAccess()
                 }
             }
         }
@@ -1075,10 +1091,6 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             publishPermissions()
         }
         if opts.useLiveAudio {
-            let permissions = SpeakPermissionsSnapshot.current()
-            if !permissions.micGranted || !permissions.speechGranted {
-                studioHost.open(tab: .settings, activateApp: false)
-            }
             let usingTap = hotkeyMonitor.start(
                 clock: controller.clock,
                 onAction: executeHotkeyAction,
@@ -1107,6 +1119,8 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             dispatcher.onPanelOpen = nil
             dispatcher.onPanelClose = nil
             dispatcher.onCameraOverlayChanged = nil
+            dispatcher.permissionGuard = nil
+            dispatcher.permissionsStatusProvider = nil
             dispatcher.setup?.onStatusChanged = nil
             dispatcher.setup = nil
             NotificationCenter.default.removeObserver(recheck)

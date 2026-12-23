@@ -293,21 +293,29 @@ if [ "$UNSIGNED" -eq 0 ] && [ -n "$SIGN_IDENTITY" ]; then
   APP_ARGS=("${TARGET_SIGN_ARGS[@]}")
 
   codesign "${XPC_ARGS[@]}" "$XPC_BUNDLE"
-  codesign --verify --strict "$XPC_BUNDLE"
+  codesign --verify --strict -v "$XPC_BUNDLE"
 
   if codesign -d --entitlements - --xml "$SYSX_BUNDLE" 2>/dev/null | grep -q "<plist"; then
     codesign "${SYSX_ARGS[@]}" --preserve-metadata=entitlements "$SYSX_BUNDLE"
   else
     codesign "${SYSX_ARGS[@]}" --entitlements "$ROOT_DIR/Packaging/OwOSpeakCameraExtension.entitlements" "$SYSX_BUNDLE"
   fi
-  codesign --verify --strict "$SYSX_BUNDLE"
+  codesign --verify --strict -v "$SYSX_BUNDLE"
 
   if codesign -d --entitlements - --xml "$DEST_APP" 2>/dev/null | grep -q "<plist"; then
     codesign "${APP_ARGS[@]}" --preserve-metadata=entitlements "$DEST_APP"
   else
     codesign "${APP_ARGS[@]}" --entitlements "$ROOT_DIR/Packaging/OwOSpeak.entitlements" "$DEST_APP"
   fi
-  codesign --verify --deep --strict "$DEST_APP"
+  codesign --verify --deep --strict -v "$DEST_APP"
+  if [ -n "$RESOLVED_TEAM" ] && [ "$SIGN_IDENTITY" != "-" ]; then
+    DR_OUT="$(codesign -d -r - "$DEST_APP" 2>&1)"
+    if ! printf '%s\n' "$DR_OUT" | grep -Fq "identifier \"$APP_ID\"" \
+      || ! printf '%s\n' "$DR_OUT" | grep -Fq "certificate leaf[subject.OU] = \"$RESOLVED_TEAM\""; then
+      echo "ERROR: signed release bundle Designated Requirement verification failed: $DR_OUT" >&2
+      exit 1
+    fi
+  fi
 fi
 
 if [ "$RUN_LINT" -eq 1 ]; then
