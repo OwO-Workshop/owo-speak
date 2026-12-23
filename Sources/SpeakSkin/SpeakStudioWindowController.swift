@@ -437,6 +437,10 @@ public final class SpeakStudioViewModel {
     /// Updates global Appearance (`display.mode` = `"boring"` or `"fun"`), keeping `speak.skin = "auto"`.
     @discardableResult
     public func updateDisplayMode(_ mode: String) -> Bool {
+        let lower = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "fun" && isNativeMinimalOnlyEnforced {
+            return false
+        }
         do {
             let updated: SpeakRuntimeConfig
             if let handler = onUpdateDisplayModeAction {

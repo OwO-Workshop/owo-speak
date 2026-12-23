@@ -776,17 +776,31 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             actions: SpeakUIActions(dispatcher: dispatcher) { _ in [:] },
             skin: registry.currentSkin,
             config: dispatcher.latestConfig,
+            isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced,
             permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true) },
             onUpdateSetting: { key, val in try dispatcher.applyLocalUserSetting(key: key, value: val) },
             onUpdateDisplayMode: { mode in try dispatcher.applyGlobalDisplayMode(mode) }
         )
-        XCTAssertTrue(vm.updateDisplayMode("fun"))
-        XCTAssertEqual(globalWrites.items, [
-            SpeakConfigEntry(key: "display.mode", value: .string("fun")),
-            SpeakConfigEntry(key: "speak.skin", value: .string("auto")),
-        ])
-        XCTAssertEqual(dispatcher.latestConfig.displayMode, "fun")
-        XCTAssertNil(dispatcher.latestConfig.skinOverride)
+        if SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
+            XCTAssertFalse(vm.updateDisplayMode("fun"))
+            XCTAssertTrue(globalWrites.items.isEmpty)
+            XCTAssertEqual(dispatcher.latestConfig.displayMode, "boring")
+            // Direct applyGlobalDisplayMode("fun") also enforces hard floor (heals stale speak.skin without flipping display.mode).
+            _ = try dispatcher.applyGlobalDisplayMode("fun")
+            XCTAssertEqual(speakWrites.items, [SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+            XCTAssertTrue(globalWrites.items.isEmpty)
+            XCTAssertEqual(dispatcher.latestConfig.displayMode, "boring")
+            XCTAssertNil(dispatcher.latestConfig.skinOverride)
+        } else {
+            XCTAssertTrue(vm.updateDisplayMode("fun"))
+            XCTAssertEqual(globalWrites.items, [
+                SpeakConfigEntry(key: "display.mode", value: .string("fun")),
+                SpeakConfigEntry(key: "speak.skin", value: .string("auto")),
+            ])
+            XCTAssertEqual(dispatcher.latestConfig.displayMode, "fun")
+            XCTAssertNil(dispatcher.latestConfig.skinOverride)
+            XCTAssertTrue(speakWrites.items.isEmpty)
+        }
 
         // `speak.skin_set` updates global `display.mode` via `globalConfigWriter` (and clears stale `speak.skin`).
         let setBoringReply = try dispatcher.dispatchRequest(
@@ -797,7 +811,9 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(setBoringReply["display_mode"]?.stringValue, "boring")
         XCTAssertEqual(globalWrites.items.last, SpeakConfigEntry(key: "display.mode", value: .string("boring")))
         XCTAssertEqual(dispatcher.latestConfig.displayMode, "boring")
-        XCTAssertTrue(speakWrites.items.isEmpty)
+        if !SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
+            XCTAssertTrue(speakWrites.items.isEmpty)
+        }
 
         // `speak.skin_set` with `"fun"` writes global `display.mode = "fun"` (unless compile-time NATIVE_MINIMAL_ONLY).
         let setFunReply = try dispatcher.dispatchRequest(
@@ -868,7 +884,41 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(enforcedWrites.items.isEmpty, "nativeMinimalOnly must never write display.mode=fun")
         XCTAssertEqual(enforcedDispatcher.latestConfig.displayMode, "boring")
 
-        // Writer failure rolls back cleanly without mutating live skin or config.
+        // Direct `applyGlobalDisplayMode("fun")` also respects `nativeMinimalOnly` (and init syncs `initialConfig.nativeMinimalOnly`).
+        let configOnlyEnforcedDispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: SpeakSkinRegistry(initialSkin: "pixel-biome"),
+            injector: injector,
+            lkgConfigURL: lkgURL,
+            globalConfigWriter: { entries in
+                for e in entries { enforcedWrites.append(e) }
+            },
+            isStandaloneProvider: { false },
+            initialConfig: SpeakRuntimeConfig(displayMode: "boring", nativeMinimalOnly: true)
+        )
+        XCTAssertTrue(configOnlyEnforcedDispatcher.skinRegistry.isNativeMinimalOnlyEnforced)
+        XCTAssertEqual(configOnlyEnforcedDispatcher.skinRegistry.currentSkin.id, .nativeMinimal)
+        let enforcedDirect = try configOnlyEnforcedDispatcher.applyGlobalDisplayMode("fun")
+        XCTAssertEqual(enforcedDirect.displayMode, "boring")
+        XCTAssertTrue(enforcedWrites.items.isEmpty, "direct applyGlobalDisplayMode must never write display.mode=fun under nativeMinimalOnly")
+
+        // `applyLocalUserSetting(key: "speak.skin", value: "AUTO")` sends normalized `"auto"` on the wire.
+        let normalizedWrites = LockedArray<SpeakConfigEntry>()
+        let normDispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
+            injector: injector,
+            lkgConfigURL: lkgURL,
+            configWriter: { entries in
+                for e in entries { normalizedWrites.append(e) }
+            },
+            isStandaloneProvider: { false },
+            initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayMode: "boring")
+        )
+        _ = try normDispatcher.applyLocalUserSetting(key: "speak.skin", value: .string("AUTO"))
+        XCTAssertEqual(normalizedWrites.items, [SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+
+        // Writer failure rolls back cleanly without mutating live skin or config (PROG-019 exact error).
         let failingDispatcher = SpeakServiceDispatcher(
             controller: controller,
             skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
@@ -882,7 +932,14 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             XCTAssertThrowsError(try failingDispatcher.dispatchRequest(
                 method: "speak.skin_set",
                 params: ["skin": .string("pixel-biome")]
-            ))
+            )) { err in
+                guard case OwoCtlError.ioError(let ctx, let code, _) = err else {
+                    XCTFail("expected OwoCtlError.ioError(EPIPE), got \(err)")
+                    return
+                }
+                XCTAssertEqual(ctx, "config.set")
+                XCTAssertEqual(code, EPIPE)
+            }
             XCTAssertEqual(failingDispatcher.skinRegistry.currentSkin.id, .nativeMinimal)
             XCTAssertEqual(failingDispatcher.latestConfig.displayMode, "boring")
         }
@@ -919,11 +976,17 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         }
         XCTAssertEqual(disconnectedDispatcher.latestConfig.skinOverride, "pixel-biome")
 
-        // Invalid skin alias throws fail-closed.
+        // Invalid skin alias throws fail-closed with invalidParams before touching the writer (PROG-019).
         XCTAssertThrowsError(try failingDispatcher.dispatchRequest(
             method: "speak.skin_set",
             params: ["skin": .string("unknown-skin")]
-        ))
+        )) { err in
+            guard case OwoCtlError.invalidParams(let msg) = err else {
+                XCTFail("expected OwoCtlError.invalidParams, got \(err)")
+                return
+            }
+            XCTAssertTrue(msg.contains("unknown-skin"))
+        }
 
         // `owo-component.json` must NOT expose `speak.skin` as a per-product override knob.
         let compData = try Data(contentsOf: repoRootURL().appendingPathComponent("owo-component.json"))
@@ -1059,6 +1122,36 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         let errRefreshed2 = try errDispatcher.refreshRuntimeConfig()
         XCTAssertEqual(errRefreshed2.skin, "native-minimal")
         XCTAssertEqual(healAttempts.items.count, 1, "must not retry-loop stale speak.skin heal on repeated refresh")
+
+        // 5. Loop guard when writer SUCCEEDS but remote still returns stale speak.skin (e.g., higher-precedence layer or race).
+        let persistentHealWrites = LockedArray<SpeakConfigEntry>()
+        let persistentStaleDispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: SpeakSkinRegistry(initialSkin: "pixel-biome"),
+            injector: injector,
+            lkgConfigURL: lkgURL,
+            configRefresher: {
+                SpeakRuntimeConfig(
+                    skinOverride: "pixel-biome",
+                    displayMode: "boring",
+                    displayBiome: "ancient-temple",
+                    displayPalette: "nord-clean"
+                )
+            },
+            configWriter: { entries in
+                for e in entries { persistentHealWrites.append(e) }
+            },
+            isStandaloneProvider: { false }
+        )
+        _ = try persistentStaleDispatcher.refreshRuntimeConfig()
+        _ = try persistentStaleDispatcher.refreshRuntimeConfig()
+        _ = try persistentStaleDispatcher.refreshRuntimeConfig()
+        XCTAssertEqual(
+            persistentHealWrites.items.count,
+            1,
+            "successful heal write must NOT loop when remote config.get continues returning stale speak.skin"
+        )
+        XCTAssertEqual(persistentStaleDispatcher.skinRegistry.currentSkin.id, .nativeMinimal)
     }
 
     // MARK: - 7. Dev HR Entitlements, Unified Signing Scripts, Bundle Version & --doctor 5 States

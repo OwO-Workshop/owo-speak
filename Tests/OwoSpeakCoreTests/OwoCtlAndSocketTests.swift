@@ -778,17 +778,39 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertEqual(staleFun.skinOverride, "native-minimal")
         XCTAssertEqual(staleFun.skin, "pixel-biome")
 
-        // Local setting path must refuse re-introducing a sticky speak.skin override.
+        // Mixed-case legacy speak.skin is normalized and still ignored in favor of global display.mode.
+        let mixedCaseStale = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "config": .object([
+                "display.mode": .string("boring"),
+                "speak.skin": .string("PIXEL-BIOME"),
+            ]),
+        ])
+        XCTAssertEqual(mixedCaseStale.skinOverride, "pixel-biome")
+        XCTAssertEqual(mixedCaseStale.skin, "native-minimal")
+
+        // Local setting path must refuse re-introducing a sticky speak.skin override with invalidParams (PROG-019).
         XCTAssertThrowsError(try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
             key: "speak.skin",
             value: .string("pixel-biome"),
             markStandaloneDirty: true
-        ))
+        )) { err in
+            guard case OwoCtlError.invalidParams(let msg) = err else {
+                XCTFail("expected OwoCtlError.invalidParams, got \(err)")
+                return
+            }
+            XCTAssertTrue(msg.contains("display.mode"))
+        }
         XCTAssertThrowsError(try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
             key: "speak.skin",
             value: .string("native-minimal"),
             markStandaloneDirty: false
-        ))
+        )) { err in
+            guard case OwoCtlError.invalidParams(let msg) = err else {
+                XCTFail("expected OwoCtlError.invalidParams, got \(err)")
+                return
+            }
+            XCTAssertTrue(msg.contains("display.mode"))
+        }
         let cleared = try staleBoring.updatingSpeakSetting(
             key: "speak.skin",
             value: .string("auto"),
