@@ -776,12 +776,14 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     }
 
     /// Runs the `owod.sock` serve loop cleanly across poll/idle intervals until EOF or `maxRequests`.
+    /// Defaults to infinite blocking (`-1`) when `onIdleTick == nil` so idle daemons wake at 0 Hz.
     public func serve(
         on session: OwoSpeakCtlSession<UnixSocketStream>,
         maxRequests: Int? = nil,
-        pollIntervalMs: Int32 = 50,
+        pollIntervalMs: Int32? = nil,
         onIdleTick: (@Sendable () -> Void)? = nil
     ) throws {
+        let effectivePollIntervalMs: Int32 = pollIntervalMs ?? (onIdleTick == nil ? -1 : 50)
         inboundPublishQueue?.enterServeThread(Thread.current)
         defer {
             inboundPublishQueue?.leaveServeThread(Thread.current)
@@ -792,7 +794,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             let incoming: WireFrame?
             do {
                 incoming = try session.waitForNextFrameOrWake(
-                    timeoutMs: pollIntervalMs,
+                    timeoutMs: effectivePollIntervalMs,
                     wakeFD: inboundPublishQueue?.wakeReadFD
                 )
             } catch OwoCtlError.timeout {
@@ -1078,7 +1080,7 @@ fileprivate final class InboundPublishQueue: @unchecked Sendable {
         }
     }
 
-    private func signalWake() {
+    fileprivate func signalWake() {
         let wfd = lock.withLock { pipeWriteFD }
         guard wfd >= 0 else { return }
         var byte: UInt8 = 1
@@ -1208,6 +1210,11 @@ public final class SpeakDaemonStack: @unchecked Sendable {
     public var registration: RegisterResult? { sessionBridge.registration }
     public var isStandalone: Bool { inboundSession == nil }
 
+    /// Wakes a blocked `serve` poll loop via the self-pipe so shutdown returns promptly at `timeoutMs: -1`.
+    public func wakeInboundServe() {
+        inboundPublishQueue.signalWake()
+    }
+
     /// Closes active `owod` sessions, clears attached RMS streams, and falls back to standalone local overlay leases until reconnected.
     public func detachSessions() {
         controller.detachAllRmsShmStreams()
@@ -1216,6 +1223,7 @@ public final class SpeakDaemonStack: @unchecked Sendable {
         )
         dynamicBroker.setLiveBroker(nil)
         sessionBridge.replace(inbound: nil, outbound: nil, hello: nil, registration: nil)
+        inboundPublishQueue.signalWake()
         dispatcher.resetStaleSkinHealGuard()
     }
 

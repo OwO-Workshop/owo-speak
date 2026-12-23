@@ -1673,3 +1673,105 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
         return NSFont.systemFont(ofSize: size, weight: bold ? .semibold : .regular)
     }
 }
+
+/// Defers `SpeakStudioWindowController` (and `NSPanel`/AppKit layer) allocation until the first `open` or `toggle`.
+@MainActor
+public final class LazySpeakStudioWindowHost {
+    private var factory: (@MainActor () -> SpeakStudioWindowController)?
+    private var controller: SpeakStudioWindowController?
+    private var pendingState: (state: SpeakState, activeMeeting: MeetingSession?)?
+    private var pendingSkin: (any SpeakSkin)?
+    private var pendingConfig: (config: SpeakRuntimeConfig, isNativeMinimalOnlyEnforced: Bool)?
+
+    public init(factory: (@MainActor () -> SpeakStudioWindowController)? = nil) {
+        self.factory = factory
+    }
+
+    public var isInstantiated: Bool {
+        controller != nil
+    }
+
+    public var currentController: SpeakStudioWindowController? {
+        controller
+    }
+
+    public func setFactory(_ factory: @escaping @MainActor () -> SpeakStudioWindowController) {
+        self.factory = factory
+    }
+
+    public func open(tab: SpeakPanelTab? = nil, activateApp: Bool = true) {
+        guard let controller = getOrCreateController() else { return }
+        controller.open(tab: tab, activateApp: activateApp)
+    }
+
+    public func toggle(activateApp: Bool = true) {
+        guard let controller = getOrCreateController() else { return }
+        controller.toggle(activateApp: activateApp)
+    }
+
+    public func close() {
+        controller?.close()
+    }
+
+    public func apply(state: SpeakState, activeMeeting: MeetingSession?) {
+        if let controller {
+            controller.apply(state: state, activeMeeting: activeMeeting)
+        } else {
+            pendingState = (state, activeMeeting)
+        }
+    }
+
+    public func apply(skin: any SpeakSkin) {
+        if let controller {
+            controller.apply(skin: skin)
+        } else {
+            pendingSkin = skin
+        }
+    }
+
+    public func apply(config: SpeakRuntimeConfig, isNativeMinimalOnlyEnforced: Bool) {
+        if let controller {
+            controller.apply(config: config, isNativeMinimalOnlyEnforced: isNativeMinimalOnlyEnforced)
+        } else {
+            pendingConfig = (config, isNativeMinimalOnlyEnforced)
+        }
+    }
+
+    public func refreshCameraExtensionStatus() {
+        controller?.refreshCameraExtensionStatus()
+    }
+
+    public func reset() {
+        controller?.close()
+        controller = nil
+        factory = nil
+        pendingState = nil
+        pendingSkin = nil
+        pendingConfig = nil
+    }
+
+    private func getOrCreateController() -> SpeakStudioWindowController? {
+        if let controller {
+            return controller
+        }
+        guard let factory else { return nil }
+        let created = factory()
+        controller = created
+        if let pendingConfig {
+            self.pendingConfig = nil
+            created.apply(
+                config: pendingConfig.config,
+                isNativeMinimalOnlyEnforced: pendingConfig.isNativeMinimalOnlyEnforced
+            )
+        }
+        if let pendingSkin {
+            self.pendingSkin = nil
+            created.apply(skin: pendingSkin)
+        }
+        if let pendingState {
+            self.pendingState = nil
+            created.apply(state: pendingState.state, activeMeeting: pendingState.activeMeeting)
+        }
+        return created
+    }
+}

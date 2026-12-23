@@ -195,6 +195,130 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
         XCTAssertEqual(source.stopCapture(), [0.8])
     }
 
+    func testAVAudioEngineCaptureSourceEvictIdleResetsWhenIdleSkipsWhileCapturingAndColdReloads() throws {
+        let driver = MockAudioCaptureEngineDriver(sampleRateHz: 48_000)
+        let source = AVAudioEngineCaptureSource(
+            driver: driver,
+            stopFlushGraceSeconds: 0.0,
+            idleEvictionSeconds: 60.0
+        )
+
+        // Fresh cold source: evictIdle() is a safe no-op.
+        XCTAssertFalse(source.isWarm)
+        source.evictIdle()
+        XCTAssertEqual(driver.resetCount, 0)
+
+        // Active capture: evictIdle() must NOT interrupt or reset the live engine.
+        try source.startCapture { _ in }
+        XCTAssertTrue(source.isWarm)
+        source.evictIdle()
+        XCTAssertEqual(driver.resetCount, 0, "evictIdle() must not reset while actively capturing")
+        driver.emitTap(samples: [0.1, 0.2], sampleRateHz: 48_000)
+        XCTAssertEqual(source.stopCapture(), [0.1, 0.2])
+        XCTAssertTrue(source.isWarm, "engine stays warm immediately after stopCapture")
+        XCTAssertEqual(driver.stopAndKeepWarmCount, 1)
+
+        // Idle eviction calls driver.reset() once and becomes idempotent.
+        source.evictIdle()
+        XCTAssertFalse(source.isWarm)
+        XCTAssertEqual(driver.resetCount, 1)
+        source.evictIdle()
+        XCTAssertEqual(driver.resetCount, 1, "repeated evictIdle() when already cold must be a no-op")
+
+        // Cold reload on demand succeeds cleanly on next dictation.
+        try source.startCapture { _ in }
+        XCTAssertTrue(source.isWarm)
+        XCTAssertEqual(driver.startCount, 2)
+        driver.emitTap(samples: [0.5, -0.5], sampleRateHz: 48_000)
+        XCTAssertEqual(source.stopCapture(), [0.5, -0.5])
+    }
+
+    func testAVAudioEngineCaptureSourceAutoEvictsAfterIdleTimeoutAndCancelsOnRestart() throws {
+        let driver = MockAudioCaptureEngineDriver(sampleRateHz: 16_000)
+        let source = AVAudioEngineCaptureSource(
+            driver: driver,
+            stopFlushGraceSeconds: 0.0,
+            idleEvictionSeconds: 0.08
+        )
+
+        // Start and stop -> engine stays warm, then auto-evicts after 80ms idle.
+        try source.startCapture { _ in }
+        _ = source.stopCapture()
+        XCTAssertTrue(source.isWarm)
+        XCTAssertEqual(driver.resetCount, 0)
+
+        let evicted = expectation(description: "AVAudioEngineCaptureSource auto-evicted after idle timeout")
+        DispatchQueue.global().async {
+            let deadline = Date().addingTimeInterval(2.0)
+            while Date() < deadline {
+                if driver.resetCount == 1 && !source.isWarm {
+                    evicted.fulfill()
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+        wait(for: [evicted], timeout: 2.5)
+        XCTAssertEqual(driver.resetCount, 1)
+        XCTAssertFalse(source.isWarm)
+
+        // Restarting capture before idle timeout cancels pending eviction and keeps session uninterrupted.
+        try source.startCapture { _ in }
+        _ = source.stopCapture()
+        Thread.sleep(forTimeInterval: 0.02)
+        try source.startCapture { _ in }
+        Thread.sleep(forTimeInterval: 0.14)
+        XCTAssertEqual(driver.resetCount, 1, "active capture must cancel pending idle eviction timer")
+        driver.emitTap(samples: [0.3], sampleRateHz: 16_000)
+        XCTAssertEqual(source.stopCapture(), [0.3])
+    }
+
+    func testMemoryPressureMonitorEvictsIdleControllerResourcesAndSkipsWhileListening() throws {
+        let tmpRoot = makeTempDir("mem-pressure-evict")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let broker = RendezvousOverlayBroker()
+        let coordinator = HardMuteCoordinator(broker: broker, clock: clock, config: try OverlayLeaseConfig())
+        let vault = try SpeakVault(rootDirectory: tmpRoot, encrypt: false, keyStore: InMemoryKeyStore())
+        let driver = MockAudioCaptureEngineDriver(sampleRateHz: 16_000)
+        let audio = AVAudioEngineCaptureSource(driver: driver, stopFlushGraceSeconds: 0.0, idleEvictionSeconds: 60.0)
+        let spyASR = EvictTrackingASREngine()
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: coordinator,
+            audioSource: audio,
+            asrEngine: spyASR,
+            clock: clock
+        )
+
+        let monitor = SpeakMemoryPressureMonitor {
+            _ = controller.evictIdleResources()
+        }
+        defer { monitor.stop() }
+
+        // While actively listening, memory pressure must NOT evict audio or ASR.
+        _ = try controller.startDictation(activeTarget: "Editor")
+        monitor.simulatePressureEvent()
+        XCTAssertEqual(driver.resetCount, 0)
+        XCTAssertEqual(spyASR.evictCount, 0)
+
+        // Finish dictation (audio stays warm, controller enters .done -> idle-evictable).
+        driver.emitTap(samples: [0.25, -0.25, 0.25, -0.25], sampleRateHz: 16_000)
+        _ = try controller.stopDictation()
+        XCTAssertTrue(audio.isWarm)
+
+        // Memory pressure now evicts both CoreAudio and ASR cleanly.
+        monitor.simulatePressureEvent()
+        XCTAssertEqual(driver.resetCount, 1)
+        XCTAssertFalse(audio.isWarm)
+        XCTAssertEqual(spyASR.evictCount, 1)
+
+        // After stop(), simulated pressure events no-op.
+        monitor.stop()
+        monitor.simulatePressureEvent()
+        XCTAssertEqual(spyASR.evictCount, 1)
+    }
+
     // MARK: - 3. SpeakController Overlapped Startup & Fail-Closed Rollback
 
     func testSpeakControllerOverlapsHardMuteOnCallerThreadWithCaptureStartupAndPreservesLeadingAudio() throws {
@@ -583,5 +707,21 @@ private final class RecordingSamplesASREngine: ASREngine, @unchecked Sendable {
             _sampleRateHz = sampleRateHz
         }
         return TranscriptionResult(text: "captured", language: language, computeUnits: computeUnitsName)
+    }
+}
+
+private final class EvictTrackingASREngine: ASREngine, @unchecked Sendable {
+    let computeUnitsName = "mockANE"
+    private let lock = NSLock()
+    private var _evictCount = 0
+
+    var evictCount: Int { lock.withLock { _evictCount } }
+
+    func transcribe(samples: [Float], sampleRateHz: Int, language: String) throws -> TranscriptionResult {
+        TranscriptionResult(text: "ok", language: language, computeUnits: computeUnitsName)
+    }
+
+    func evictIdle() {
+        lock.withLock { _evictCount += 1 }
     }
 }

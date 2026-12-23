@@ -766,6 +766,83 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         let panelSurface = manifest.surfaces.first { $0.surface == "speak-panel" }
         XCTAssertEqual(panelSurface?.supportsCapture, true)
     }
+
+    @MainActor
+    func testLazySpeakStudioWindowHostDefersInstantiationUntilOpenOrToggleAndSyncsCachedUpdates() throws {
+        let tmpDir = try makeTempDir("owo-lazy-studio")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let stack = try makeTestStack(tmpDir: tmpDir)
+        let actions = SpeakUIActions(dispatcher: stack.dispatcher) { _ in
+            throw OwoCtlError.invalidParams("unexpected RPC")
+        }
+
+        var createCount = 0
+        let host = LazySpeakStudioWindowHost {
+            createCount += 1
+            let vm = SpeakStudioViewModel(
+                actions: actions,
+                skin: NativeMinimalSkin(),
+                config: .defaultConfig,
+                onUpdateSetting: { _, _ in .defaultConfig }
+            )
+            return SpeakStudioWindowController(viewModel: vm, isPanelVisible: { vm.isVisible }, isAppActive: { true })
+        }
+
+        // Boot + updates while never opened must NOT instantiate SpeakStudioWindowController.
+        XCTAssertFalse(host.isInstantiated)
+        XCTAssertEqual(createCount, 0)
+        host.close()
+        host.refreshCameraExtensionStatus()
+        let funSkin = PixelBiomeSkin(biome: .cyberArcade)
+        let updatedConfig = SpeakRuntimeConfig(displayMode: "fun", displayBiome: "cyber-arcade")
+        let listeningState = SpeakState.listening(rmsBands: [0.2, 0.3], elapsedMs: 120, activeTarget: "Editor")
+        host.apply(config: updatedConfig, isNativeMinimalOnlyEnforced: false)
+        host.apply(skin: funSkin)
+        host.apply(state: listeningState, activeMeeting: nil)
+        XCTAssertFalse(host.isInstantiated)
+        XCTAssertEqual(createCount, 0)
+
+        // First open(tab:) instantiates once and syncs all cached config/skin/state updates.
+        host.open(tab: .settings, activateApp: false)
+        XCTAssertTrue(host.isInstantiated)
+        XCTAssertEqual(createCount, 1)
+        let created = try XCTUnwrap(host.currentController)
+        XCTAssertEqual(created.viewModel.selectedTab, .settings)
+        XCTAssertEqual(created.viewModel.skin.id, .pixelBiome)
+        XCTAssertEqual(created.viewModel.config, updatedConfig)
+        XCTAssertEqual(created.viewModel.speakState, listeningState)
+        XCTAssertTrue(created.isVisible)
+
+        // Subsequent open/toggle/close reuse the single instance without re-instantiating.
+        host.toggle(activateApp: false)
+        XCTAssertFalse(created.isVisible)
+        XCTAssertEqual(createCount, 1)
+        host.toggle(activateApp: false)
+        XCTAssertTrue(created.isVisible)
+        XCTAssertEqual(createCount, 1)
+        host.close()
+        XCTAssertFalse(created.isVisible)
+
+        // Calling toggle() on a fresh uninstantiated host instantiates once and opens immediately.
+        var toggleCreateCount = 0
+        let toggleHost = LazySpeakStudioWindowHost {
+            toggleCreateCount += 1
+            let vm = SpeakStudioViewModel(
+                actions: actions,
+                skin: NativeMinimalSkin(),
+                config: .defaultConfig,
+                onUpdateSetting: { _, _ in .defaultConfig }
+            )
+            return SpeakStudioWindowController(viewModel: vm, isPanelVisible: { vm.isVisible }, isAppActive: { true })
+        }
+        XCTAssertFalse(toggleHost.isInstantiated)
+        toggleHost.toggle(activateApp: false)
+        XCTAssertTrue(toggleHost.isInstantiated)
+        XCTAssertEqual(toggleCreateCount, 1)
+        XCTAssertEqual(toggleHost.currentController?.isVisible, true)
+        toggleHost.reset()
+        XCTAssertFalse(toggleHost.isInstantiated)
+    }
 }
 
 private final class StubStudioOverlayBroker: HardwareOverlayBroker, @unchecked Sendable {

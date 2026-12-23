@@ -708,6 +708,23 @@ public final class SpeakController: @unchecked Sendable {
         transition(to: .error(code: code, plainMessage: plainMessage))
     }
 
+    /// Evicts idle CoreAudio and ASR resources when no capture, transcription, or meeting is active.
+    @discardableResult
+    public func evictIdleResources() -> Bool {
+        let isIdle: Bool = stateLock.withLock {
+            switch state {
+            case .idle, .done, .error:
+                return activeStreamingSession == nil && activeMeeting == nil
+            case .listening, .transcribing:
+                return false
+            }
+        }
+        guard isIdle else { return false }
+        audioSource.evictIdle()
+        asrEngine.evictIdle()
+        return true
+    }
+
     /// Outcome returned by an atomic dictation toggle (`speak.dictation_toggle`).
     public enum DictationToggleOutcome: Sendable, Equatable {
         case started(ActiveOverlayLease)
