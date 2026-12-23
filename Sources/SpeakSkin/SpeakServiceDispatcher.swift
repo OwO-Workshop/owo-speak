@@ -776,12 +776,14 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     }
 
     /// Runs the `owod.sock` serve loop cleanly across poll/idle intervals until EOF or `maxRequests`.
+    /// Defaults to infinite blocking (`-1`) when `onIdleTick == nil` so idle daemons wake at 0 Hz.
     public func serve(
         on session: OwoSpeakCtlSession<UnixSocketStream>,
         maxRequests: Int? = nil,
-        pollIntervalMs: Int32 = 50,
+        pollIntervalMs: Int32? = nil,
         onIdleTick: (@Sendable () -> Void)? = nil
     ) throws {
+        let effectivePollIntervalMs: Int32 = pollIntervalMs ?? (onIdleTick == nil ? -1 : 50)
         inboundPublishQueue?.enterServeThread(Thread.current)
         defer {
             inboundPublishQueue?.leaveServeThread(Thread.current)
@@ -792,7 +794,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             let incoming: WireFrame?
             do {
                 incoming = try session.waitForNextFrameOrWake(
-                    timeoutMs: pollIntervalMs,
+                    timeoutMs: effectivePollIntervalMs,
                     wakeFD: inboundPublishQueue?.wakeReadFD
                 )
             } catch OwoCtlError.timeout {
@@ -1460,7 +1462,7 @@ public enum SpeakDaemonBootstrap {
                 asrEngine = SpeakXPCClient(
                     mode: .liveXPC(serviceName: xpcServiceName),
                     computeUnitsName: runtimeConfig.computeUnits,
-                    timeoutSeconds: 5.0
+                    timeoutSeconds: 15.0
                 )
             }
 

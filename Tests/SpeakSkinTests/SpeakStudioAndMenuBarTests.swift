@@ -766,6 +766,93 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         let panelSurface = manifest.surfaces.first { $0.surface == "speak-panel" }
         XCTAssertEqual(panelSurface?.supportsCapture, true)
     }
+
+    @MainActor
+    func testLazySpeakStudioWindowHostDefersInstantiationUntilOpenOrToggleAndSyncsLiveUpdates() throws {
+        let tmpDir = try makeTempDir("owo-lazy-studio")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let stack = try makeTestStack(tmpDir: tmpDir)
+        let actions = SpeakUIActions(dispatcher: stack.dispatcher) { _ in
+            throw OwoCtlError.invalidParams("unexpected RPC")
+        }
+
+        var liveSkin: any SpeakSkin = NativeMinimalSkin()
+        var liveConfig: SpeakRuntimeConfig = .defaultConfig
+        var liveState: SpeakState = .idle
+
+        var createCount = 0
+        let host = LazySpeakStudioWindowHost {
+            createCount += 1
+            let vm = SpeakStudioViewModel(
+                actions: actions,
+                skin: liveSkin,
+                config: liveConfig,
+                onUpdateSetting: { _, _ in liveConfig }
+            )
+            let created = SpeakStudioWindowController(viewModel: vm, isPanelVisible: { vm.isVisible }, isAppActive: { true })
+            created.apply(state: liveState, activeMeeting: nil)
+            return created
+        }
+
+        // Boot + updates while never opened must NOT instantiate SpeakStudioWindowController.
+        XCTAssertFalse(host.isInstantiated)
+        XCTAssertEqual(createCount, 0)
+        host.close()
+        host.refreshCameraExtensionStatus()
+        liveSkin = PixelBiomeSkin(biome: .cyberArcade)
+        liveConfig = SpeakRuntimeConfig(displayMode: "fun", displayBiome: "cyber-arcade")
+        liveState = SpeakState.listening(rmsBands: [0.2, 0.3], elapsedMs: 120, activeTarget: "Editor")
+        host.apply(config: liveConfig, isNativeMinimalOnlyEnforced: false)
+        host.apply(skin: liveSkin)
+        host.apply(state: liveState, activeMeeting: nil)
+        XCTAssertFalse(host.isInstantiated)
+        XCTAssertEqual(createCount, 0)
+
+        // First open(tab:) instantiates once with live state/skin/config and forwards subsequent updates.
+        host.open(tab: .settings, activateApp: false)
+        XCTAssertTrue(host.isInstantiated)
+        XCTAssertEqual(createCount, 1)
+        let created = try XCTUnwrap(host.currentController)
+        XCTAssertEqual(created.viewModel.selectedTab, .settings)
+        XCTAssertEqual(created.viewModel.skin.id, .pixelBiome)
+        XCTAssertEqual(created.viewModel.config, liveConfig)
+        XCTAssertEqual(created.viewModel.speakState, liveState)
+        XCTAssertTrue(created.isVisible)
+
+        let postOpenState: SpeakState = .idle
+        host.apply(state: postOpenState, activeMeeting: nil)
+        XCTAssertEqual(created.viewModel.speakState, postOpenState)
+
+        // Subsequent open/toggle/close reuse the single instance without re-instantiating.
+        host.toggle(activateApp: false)
+        XCTAssertFalse(created.isVisible)
+        XCTAssertEqual(createCount, 1)
+        host.toggle(activateApp: false)
+        XCTAssertTrue(created.isVisible)
+        XCTAssertEqual(createCount, 1)
+        host.close()
+        XCTAssertFalse(created.isVisible)
+
+        // Calling toggle() on a fresh uninstantiated host instantiates once and opens immediately.
+        var toggleCreateCount = 0
+        let toggleHost = LazySpeakStudioWindowHost {
+            toggleCreateCount += 1
+            let vm = SpeakStudioViewModel(
+                actions: actions,
+                skin: NativeMinimalSkin(),
+                config: .defaultConfig,
+                onUpdateSetting: { _, _ in .defaultConfig }
+            )
+            return SpeakStudioWindowController(viewModel: vm, isPanelVisible: { vm.isVisible }, isAppActive: { true })
+        }
+        XCTAssertFalse(toggleHost.isInstantiated)
+        toggleHost.toggle(activateApp: false)
+        XCTAssertTrue(toggleHost.isInstantiated)
+        XCTAssertEqual(toggleCreateCount, 1)
+        XCTAssertEqual(toggleHost.currentController?.isVisible, true)
+        toggleHost.reset()
+        XCTAssertFalse(toggleHost.isInstantiated)
+    }
 }
 
 private final class StubStudioOverlayBroker: HardwareOverlayBroker, @unchecked Sendable {

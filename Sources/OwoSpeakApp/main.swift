@@ -229,8 +229,7 @@ private final class DaemonShutdownGate: @unchecked Sendable {
 private func runOwodReconnectLoop(
     stack: SpeakDaemonStack,
     modeLabel: String,
-    shutdownGate: DaemonShutdownGate,
-    onIdleTick: (@Sendable () -> Void)? = nil
+    shutdownGate: DaemonShutdownGate
 ) {
     let seed = UInt64(max(1, ProcessInfo.processInfo.processIdentifier)) ^ SpeakWallClock.nowUnixMs()
     var reconnect = ReconnectMachine(seed: seed)
@@ -244,7 +243,7 @@ private func runOwodReconnectLoop(
     if let inbound = stack.inboundSession, let hello = stack.hello, let reg = stack.registration {
         reconnect.onHandshakeComplete()
         print("owo-speak \(modeLabel) connected session=\(hello.sessionId) service=\(reg.serviceId) rev=\(reg.registryRev)")
-        serveUntilDisconnect(stack: stack, inbound: inbound, modeLabel: modeLabel, onIdleTick: onIdleTick)
+        serveUntilDisconnect(stack: stack, inbound: inbound, modeLabel: modeLabel)
         stack.detachSessions()
         pendingDelayMs = reconnect.onFailure()
     } else {
@@ -277,7 +276,7 @@ private func runOwodReconnectLoop(
                 return
             }
             print("owo-speak \(modeLabel) reconnected session=\(conn.hello.sessionId) service=\(conn.registration.serviceId) rev=\(conn.registration.registryRev)")
-            serveUntilDisconnect(stack: stack, inbound: conn.inbound, modeLabel: modeLabel, onIdleTick: onIdleTick)
+            serveUntilDisconnect(stack: stack, inbound: conn.inbound, modeLabel: modeLabel)
             stack.detachSessions()
             pendingDelayMs = reconnect.onFailure()
         } catch let err as OwoCtlError {
@@ -313,41 +312,117 @@ private func runOwodReconnectLoop(
 private func serveUntilDisconnect(
     stack: SpeakDaemonStack,
     inbound: OwoSpeakCtlSession<UnixSocketStream>,
-    modeLabel: String,
-    onIdleTick: (@Sendable () -> Void)?
+    modeLabel: String
 ) {
     do {
-        let pollIntervalMs: Int32 = onIdleTick == nil ? 1000 : 50
-        try stack.dispatcher.serve(on: inbound, pollIntervalMs: pollIntervalMs, onIdleTick: onIdleTick)
+        // Default `onIdleTick == nil` blocks infinitely (`timeoutMs: -1`) at 0 Hz on `owod.sock`.
+        try stack.dispatcher.serve(on: inbound)
     } catch {
         logStderr("Warning: owo-speak \(modeLabel) serve loop disconnected: \(error)")
     }
 }
 
-private final class HeadlessErrorResetTracker: @unchecked Sendable {
+/// Drives headless listening ticks (50ms) and error auto-reset (5s) only while active so idle headless blocks at 0 Hz.
+private final class HeadlessIdleTimerCoordinator: @unchecked Sendable {
     private let lock = NSLock()
-    private var errorSinceMs: UInt64?
+    private let queue = DispatchQueue(label: "dev.owo-workshop.owo-speak.headless-timers")
+    private var tickTimer: DispatchSourceTimer?
+    private var errorResetTimer: DispatchSourceTimer?
+    private var errorResetGeneration: UInt64 = 0
+    private var stopped = false
 
-    func tick(controller: SpeakController) {
-        let state = controller.currentState
-        if case .error = state {
-            let now = controller.clock.nowMs()
-            let shouldReset: Bool = lock.withLock {
-                if let since = errorSinceMs {
-                    if now >= since && (now - since) >= 5_000 {
-                        errorSinceMs = nil
-                        return true
-                    }
-                    return false
+    deinit {
+        stop()
+    }
+
+    func syncState(controller: SpeakController) {
+        let toCancel: [DispatchSourceTimer] = lock.withLock {
+            guard !stopped else { return [] }
+            // Re-read authoritative state under lock so out-of-order `onStateChange` callbacks converge cleanly.
+            let state = controller.currentState
+            var cancelled: [DispatchSourceTimer] = []
+
+            if state.isListening {
+                if let errTimer = errorResetTimer {
+                    errorResetTimer = nil
+                    errorResetGeneration &+= 1
+                    cancelled.append(errTimer)
                 }
-                errorSinceMs = now
-                return false
+                if tickTimer == nil {
+                    tickTimer = SpeakDetachedDispatch.makeRepeatingTimer(on: queue, intervalMs: 50) { [weak self, weak controller] in
+                        guard let controller else { return }
+                        guard controller.currentState.isListening else {
+                            self?.syncState(controller: controller)
+                            return
+                        }
+                        do {
+                            try controller.tick()
+                        } catch {
+                            logStderr("Error: owo-speak headless tick failed: \(error)")
+                        }
+                    }
+                }
+                return cancelled
             }
-            if shouldReset {
-                _ = controller.resetErrorToIdleIfNeeded()
+
+            if let activeTick = tickTimer {
+                tickTimer = nil
+                cancelled.append(activeTick)
             }
-        } else {
-            lock.withLock { errorSinceMs = nil }
+            if case .error = state {
+                if errorResetTimer == nil {
+                    errorResetGeneration &+= 1
+                    let expectedGen = errorResetGeneration
+                    let timer = DispatchSource.makeTimerSource(queue: queue)
+                    timer.schedule(deadline: .now() + .seconds(5), repeating: .never)
+                    timer.setEventHandler { [weak self, weak controller] in
+                        guard let self else { return }
+                        let (shouldReset, finished): (Bool, DispatchSourceTimer?) = self.lock.withLock {
+                            guard !self.stopped, self.errorResetGeneration == expectedGen else {
+                                return (false, nil)
+                            }
+                            self.errorResetGeneration &+= 1
+                            let current = self.errorResetTimer
+                            self.errorResetTimer = nil
+                            return (true, current)
+                        }
+                        finished?.cancel()
+                        if shouldReset {
+                            _ = controller?.resetErrorToIdleIfNeeded()
+                        }
+                    }
+                    errorResetTimer = timer
+                    timer.resume()
+                }
+            } else if let errTimer = errorResetTimer {
+                errorResetTimer = nil
+                errorResetGeneration &+= 1
+                cancelled.append(errTimer)
+            }
+            return cancelled
+        }
+        for timer in toCancel {
+            timer.cancel()
+        }
+    }
+
+    func stop() {
+        let toCancel: [DispatchSourceTimer] = lock.withLock {
+            stopped = true
+            errorResetGeneration &+= 1
+            var cancelled: [DispatchSourceTimer] = []
+            if let activeTick = tickTimer {
+                tickTimer = nil
+                cancelled.append(activeTick)
+            }
+            if let errTimer = errorResetTimer {
+                errorResetTimer = nil
+                cancelled.append(errTimer)
+            }
+            return cancelled
+        }
+        for timer in toCancel {
+            timer.cancel()
         }
     }
 }
@@ -367,6 +442,22 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
     let stack = try buildDaemonStack(opts)
     defer { stack.close() }
 
+    let controller = stack.controller
+    let headlessTimers = HeadlessIdleTimerCoordinator()
+    controller.onStateChange = { [weak controller] _ in
+        guard let controller else { return }
+        headlessTimers.syncState(controller: controller)
+    }
+    defer {
+        controller.onStateChange = nil
+        headlessTimers.stop()
+    }
+
+    let memoryPressureMonitor = SpeakMemoryPressureMonitor { [weak controller] in
+        _ = controller?.evictIdleResources()
+    }
+    defer { memoryPressureMonitor.stop() }
+
     let shutdownGate = DaemonShutdownGate()
     let sigQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.headless-signals")
     let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
@@ -375,6 +466,7 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
     signal(SIGTERM, SIG_IGN)
     let triggerStop: @Sendable () -> Void = {
         shutdownGate.signalStop()
+        headlessTimers.stop()
         stack.inboundSession?.close()
     }
     sigintSource.setEventHandler(handler: triggerStop)
@@ -386,7 +478,6 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
         sigtermSource.cancel()
     }
 
-    let errorTracker = HeadlessErrorResetTracker()
     if !opts.useFixtureAudio {
         let headlessPerms = SpeakSetupStatus(
             permissions: SpeakPermissionsSnapshot.current(),
@@ -398,17 +489,7 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
             watchingTargets: []
         )
     }
-    runOwodReconnectLoop(stack: stack, modeLabel: "headless", shutdownGate: shutdownGate) {
-        if stack.controller.currentState.isListening {
-            do {
-                try stack.controller.tick()
-            } catch {
-                logStderr("Error: owo-speak headless tick failed: \(error)")
-            }
-        } else {
-            errorTracker.tick(controller: stack.controller)
-        }
-    }
+    runOwodReconnectLoop(stack: stack, modeLabel: "headless", shutdownGate: shutdownGate)
 }
 
 private func logStderr(_ message: String) {
@@ -602,11 +683,6 @@ private func makeDictationDeliveryHandler(
     }
 }
 
-@MainActor
-private final class StudioControllerSlot {
-    weak var controller: SpeakStudioWindowController?
-}
-
 private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     let instanceLock: SpeakInstanceLock
     do {
@@ -623,11 +699,10 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
     let dispatcher = stack.dispatcher
     let actions = SpeakUIActions(stack: stack)
     let actionQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.ui-actions")
-    if opts.useLiveAudio && !opts.useFixtureAudio && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
-        actionQueue.async {
-            controller.audioSource.prewarm()
-        }
+    let memoryPressureMonitor = SpeakMemoryPressureMonitor(queue: actionQueue) { [weak controller] in
+        _ = controller?.evictIdleResources()
     }
+    defer { memoryPressureMonitor.stop() }
     let serveGroup = DispatchGroup()
     let shutdownGate = DaemonShutdownGate()
 
@@ -667,11 +742,11 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         }
         pushCameraOverlayState()
 
-        let studioControllerSlot = StudioControllerSlot()
-        let openSettingsTab: @Sendable () -> Void = {
+        let studioHost = LazySpeakStudioWindowHost()
+        let openSettingsTab: @Sendable () -> Void = { [weak studioHost] in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    studioControllerSlot.controller?.open(tab: .settings, activateApp: true)
+                    studioHost?.open(tab: .settings, activateApp: true)
                 }
             }
         }
@@ -786,33 +861,36 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             }
         )
 
-        let studioViewModel = SpeakStudioViewModel(
-            actions: actions,
-            skin: stack.skinRegistry.currentSkin,
-            config: dispatcher.latestConfig,
-            isNativeMinimalOnlyEnforced: stack.skinRegistry.isNativeMinimalOnlyEnforced,
-            cameraExtensionStatusProvider: {
-                cameraBridge.setupStatus().extensionStatus
-            },
-            onToggleDictation: {
-                triggerToggleDictation("studio:dock_dictation")
-            },
-            onToggleMeeting: {
-                triggerToggleMeeting()
-            },
-            onUpdateSetting: { key, value in
-                try dispatcher.applyLocalUserSetting(key: key, value: value)
-            },
-            onUpdateDisplayMode: { mode in
-                try dispatcher.applyGlobalDisplayMode(mode)
-            }
-        )
-        let studioController = SpeakStudioWindowController(viewModel: studioViewModel)
-        studioControllerSlot.controller = studioController
+        studioHost.setFactory {
+            let studioViewModel = SpeakStudioViewModel(
+                actions: actions,
+                skin: stack.skinRegistry.currentSkin,
+                config: dispatcher.latestConfig,
+                isNativeMinimalOnlyEnforced: stack.skinRegistry.isNativeMinimalOnlyEnforced,
+                cameraExtensionStatusProvider: {
+                    cameraBridge.setupStatus().extensionStatus
+                },
+                onToggleDictation: {
+                    triggerToggleDictation("studio:dock_dictation")
+                },
+                onToggleMeeting: {
+                    triggerToggleMeeting()
+                },
+                onUpdateSetting: { key, value in
+                    try dispatcher.applyLocalUserSetting(key: key, value: value)
+                },
+                onUpdateDisplayMode: { mode in
+                    try dispatcher.applyGlobalDisplayMode(mode)
+                }
+            )
+            let created = SpeakStudioWindowController(viewModel: studioViewModel)
+            created.apply(state: controller.currentState, activeMeeting: controller.currentMeeting)
+            return created
+        }
 
         dispatcher.setup?.onStatusChanged = publishPermissions
-        cameraBridge.onStatusChanged = { [weak studioController] in
-            studioController?.refreshCameraExtensionStatus()
+        cameraBridge.onStatusChanged = { [weak studioHost] in
+            studioHost?.refreshCameraExtensionStatus()
             publishPermissions()
         }
         cameraBridge.onCameraPermissionNeeded = { [weak cameraBridge] in
@@ -838,12 +916,12 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         let doneAutoReset = DoneAutoResetScheduler()
         let hotkeyMonitor = LiveHotkeyMonitor()
 
-        let upgradeHotkeysAndRecheck: @MainActor () -> Void = { [weak cameraBridge, weak studioController] in
+        let upgradeHotkeysAndRecheck: @MainActor () -> Void = { [weak cameraBridge, weak studioHost] in
             if opts.useLiveAudio && !hotkeyMonitor.isUsingEventTap && hotkeyMonitor.upgradeToEventTapIfTrusted() {
                 logStderr("owo-speak live-audio: upgraded hotkeys to CGEventTap after Accessibility grant.")
             }
             cameraBridge?.recheckCameraAccess()
-            studioController?.refreshCameraExtensionStatus()
+            studioHost?.refreshCameraExtensionStatus()
             if let permissionGuard {
                 // `recheckAndResumeIfReady()` invokes `onPermissionsChanged` (`publishPermissions`) once.
                 _ = permissionGuard.recheckAndResumeIfReady()
@@ -880,10 +958,10 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         let statusItemController = SpeakStatusItemController(
             skin: stack.skinRegistry.currentSkin,
             onToggleStudioWindow: {
-                studioController.toggle()
+                studioHost.toggle()
             },
             onOpenStudioWindow: {
-                studioController.open()
+                studioHost.open()
             },
             onToggleDictation: {
                 triggerToggleDictation("menubar:dictation")
@@ -948,14 +1026,14 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         }
 
         // Read the locked current state/skin on MainActor so out-of-order background callbacks converge to latest.
-        controller.onStateChange = SpeakDetachedDispatch.bridgeToMainActor { [weak controller, weak panelHost, weak statusItemController, weak studioController] in
+        controller.onStateChange = SpeakDetachedDispatch.bridgeToMainActor { [weak controller, weak panelHost, weak statusItemController, weak studioHost] in
             guard let controller else { return }
             let latest = controller.currentState
             let meeting = controller.currentMeeting
             syncTickTimer(latest.isListening)
             panelHost?.apply(state: latest, isMeetingActive: meeting != nil)
             statusItemController?.apply(state: latest, activeMeeting: meeting)
-            studioController?.apply(state: latest, activeMeeting: meeting)
+            studioHost?.apply(state: latest, activeMeeting: meeting)
             pushCameraOverlayState()
             hotkeyMonitor.syncState(latest)
             if opts.useLiveAudio {
@@ -965,14 +1043,14 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 }
             }
         }
-        dispatcher.onSkinChange = SpeakDetachedDispatch.bridgeToMainActor { [weak panelHost, weak statusItemController, weak studioController] in
+        dispatcher.onSkinChange = SpeakDetachedDispatch.bridgeToMainActor { [weak panelHost, weak statusItemController, weak studioHost] in
             let latestSkin = stack.skinRegistry.currentSkin
             panelHost?.apply(skin: latestSkin)
             statusItemController?.apply(skin: latestSkin)
-            studioController?.apply(skin: latestSkin)
+            studioHost?.apply(skin: latestSkin)
             pushCameraOverlayState()
         }
-        dispatcher.onConfigApplied = SpeakDetachedDispatch.bridgeToMainActor { [weak panelHost, weak studioController] in
+        dispatcher.onConfigApplied = SpeakDetachedDispatch.bridgeToMainActor { [weak panelHost, weak studioHost] in
             let latestConfig = dispatcher.latestConfig
             if let panelHost {
                 let nextPosition = SpeakPanelPosition.resolve(latestConfig.panelPosition)
@@ -980,17 +1058,17 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                     panelHost.applyPosition(nextPosition)
                 }
             }
-            studioController?.apply(
+            studioHost?.apply(
                 config: latestConfig,
                 isNativeMinimalOnlyEnforced: stack.skinRegistry.isNativeMinimalOnlyEnforced
             )
             pushCameraOverlayState()
         }
-        dispatcher.onPanelOpen = SpeakDetachedDispatch.bridgeToMainActorValue { [weak studioController] tab in
-            studioController?.open(tab: tab)
+        dispatcher.onPanelOpen = SpeakDetachedDispatch.bridgeToMainActorValue { [weak studioHost] tab in
+            studioHost?.open(tab: tab)
         }
-        dispatcher.onPanelClose = SpeakDetachedDispatch.bridgeToMainActor { [weak studioController] in
-            studioController?.close()
+        dispatcher.onPanelClose = SpeakDetachedDispatch.bridgeToMainActor { [weak studioHost] in
+            studioHost?.close()
         }
 
         if !opts.useFixtureAudio {
@@ -999,7 +1077,7 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         if opts.useLiveAudio {
             let permissions = SpeakPermissionsSnapshot.current()
             if !permissions.micGranted || !permissions.speechGranted {
-                studioController.open(tab: .settings, activateApp: false)
+                studioHost.open(tab: .settings, activateApp: false)
             }
             let usingTap = hotkeyMonitor.start(
                 clock: controller.clock,
@@ -1040,7 +1118,8 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             hotkeyMonitor.stop()
             sigintSource.cancel()
             sigtermSource.cancel()
-            studioController.close()
+            memoryPressureMonitor.stop()
+            studioHost.reset()
             statusItemController.remove()
             panelHost.hide()
             stack.inboundSession?.close()

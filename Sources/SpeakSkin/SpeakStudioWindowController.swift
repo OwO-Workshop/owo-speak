@@ -1673,3 +1673,73 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
         return NSFont.systemFont(ofSize: size, weight: bold ? .semibold : .regular)
     }
 }
+
+/// Defers `SpeakStudioWindowController` (and `NSPanel`/AppKit layer) allocation until the first `open` or `toggle`.
+/// Factories are expected to read live state/skin/config on instantiation, so updates before instantiation are no-ops.
+@MainActor
+public final class LazySpeakStudioWindowHost {
+    private var factory: (@MainActor () -> SpeakStudioWindowController)?
+    private var controller: SpeakStudioWindowController?
+
+    public init(factory: (@MainActor () -> SpeakStudioWindowController)? = nil) {
+        self.factory = factory
+    }
+
+    public var isInstantiated: Bool {
+        controller != nil
+    }
+
+    public var currentController: SpeakStudioWindowController? {
+        controller
+    }
+
+    public func setFactory(_ factory: @escaping @MainActor () -> SpeakStudioWindowController) {
+        self.factory = factory
+    }
+
+    public func open(tab: SpeakPanelTab? = nil, activateApp: Bool = true) {
+        guard let controller = getOrCreateController() else { return }
+        controller.open(tab: tab, activateApp: activateApp)
+    }
+
+    public func toggle(activateApp: Bool = true) {
+        guard let controller = getOrCreateController() else { return }
+        controller.toggle(activateApp: activateApp)
+    }
+
+    public func close() {
+        controller?.close()
+    }
+
+    public func apply(state: SpeakState, activeMeeting: MeetingSession?) {
+        controller?.apply(state: state, activeMeeting: activeMeeting)
+    }
+
+    public func apply(skin: any SpeakSkin) {
+        controller?.apply(skin: skin)
+    }
+
+    public func apply(config: SpeakRuntimeConfig, isNativeMinimalOnlyEnforced: Bool) {
+        controller?.apply(config: config, isNativeMinimalOnlyEnforced: isNativeMinimalOnlyEnforced)
+    }
+
+    public func refreshCameraExtensionStatus() {
+        controller?.refreshCameraExtensionStatus()
+    }
+
+    public func reset() {
+        controller?.close()
+        controller = nil
+        factory = nil
+    }
+
+    private func getOrCreateController() -> SpeakStudioWindowController? {
+        if let controller {
+            return controller
+        }
+        guard let factory else { return nil }
+        let created = factory()
+        controller = created
+        return created
+    }
+}

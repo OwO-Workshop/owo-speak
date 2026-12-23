@@ -9,14 +9,18 @@ do {
     let engine = try CoreMLANEASREngine(
         computeMode: runtimeConfig.computeMode,
         modelURL: resolvedModel.url,
-        searchedModelPaths: resolvedModel.searchedPaths
+        searchedModelPaths: resolvedModel.searchedPaths,
+        loadEagerly: false
     )
+    let memoryPressureMonitor = SpeakMemoryPressureMonitor {
+        engine.unloadModel()
+    }
     let worker = SpeakXPCWorker(engine: engine)
     let delegate = SpeakXPCServiceDelegate(worker: worker)
     let listener = NSXPCListener.service()
     listener.delegate = delegate
-    // Keep `delegate` strongly retained because `NSXPCListener.delegate` is weak.
-    withExtendedLifetime(delegate) {
+    // Keep `delegate` and `memoryPressureMonitor` strongly retained (`NSXPCListener.delegate` is weak).
+    withExtendedLifetime((delegate, memoryPressureMonitor)) {
         listener.resume()
     }
 } catch {

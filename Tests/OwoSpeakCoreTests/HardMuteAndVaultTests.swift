@@ -663,6 +663,96 @@ final class HardMuteAndVaultTests: XCTestCase {
         XCTAssertEqual(gpuResult.computeUnits, "cpuAndGPU")
     }
 
+    func testCoreMLANEASREngineUnloadModelLazyReloadAndIdleAutoUnload() throws {
+        let speechSamples = (0..<1_600).map { Float(sin(Double($0) * 0.12) * 0.45) }
+        let silentSamples = [Float](repeating: 0.0, count: 160)
+
+        let tmpDir = makeTempDir("coreml-lazy-evict")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let rawModelURL = tmpDir.appendingPathComponent("speak-asr.mlmodel")
+        try makeMinimalTranscriptMLModelProto(predictedText: "reloaded coreml transcript").write(to: rawModelURL)
+        let compiledTempURL = try MLModel.compileModel(at: rawModelURL)
+        let installedModelURL = tmpDir.appendingPathComponent("speak-asr.mlmodelc", isDirectory: true)
+        try FileManager.default.moveItem(at: compiledTempURL, to: installedModelURL)
+
+        // 1. Lazy init (`loadEagerly: false`) keeps model unloaded until first non-silent transcribe.
+        let lazyEngine = try CoreMLANEASREngine(
+            computeMode: .cpuAndNeuralEngine,
+            modelURL: installedModelURL,
+            searchedModelPaths: [tmpDir.path],
+            loadEagerly: false,
+            idleUnloadSeconds: 60.0
+        )
+        XCTAssertFalse(lazyEngine.isModelLoaded)
+        XCTAssertNil(lazyEngine.activeMLComputeUnits)
+
+        // Silence must NOT trigger a model load.
+        let silentRes = try lazyEngine.transcribe(samples: silentSamples, sampleRateHz: 16_000, language: "en")
+        XCTAssertEqual(silentRes.text, "")
+        XCTAssertFalse(lazyEngine.isModelLoaded)
+
+        // Updating compute mode while unloaded updates mode without eagerly loading weights.
+        try lazyEngine.updateComputeMode(.cpuAndGPU)
+        XCTAssertFalse(lazyEngine.isModelLoaded)
+
+        // First speech transcribe lazily loads with the updated compute mode and returns real transcript.
+        let firstRes = try lazyEngine.transcribe(samples: speechSamples, sampleRateHz: 16_000, language: "en")
+        XCTAssertEqual(firstRes.text, "reloaded coreml transcript")
+        XCTAssertEqual(firstRes.computeUnits, "cpuAndGPU")
+        XCTAssertTrue(lazyEngine.isModelLoaded)
+        XCTAssertEqual(lazyEngine.activeMLComputeUnits, .cpuAndGPU)
+
+        // 2. Explicit unloadModel() drops compiledModel; subsequent transcribe cold-reloads cleanly.
+        lazyEngine.unloadModel()
+        XCTAssertFalse(lazyEngine.isModelLoaded)
+        XCTAssertNil(lazyEngine.activeMLComputeUnits)
+
+        let reloadedRes = try lazyEngine.transcribe(samples: speechSamples, sampleRateHz: 16_000, language: "en")
+        XCTAssertEqual(reloadedRes.text, "reloaded coreml transcript")
+        XCTAssertTrue(lazyEngine.isModelLoaded)
+
+        // 3. Idle timer automatically unloads model after idleUnloadSeconds and next transcribe reloads.
+        let autoUnloadEngine = try CoreMLANEASREngine(
+            computeMode: .cpuAndNeuralEngine,
+            modelURL: installedModelURL,
+            searchedModelPaths: [tmpDir.path],
+            loadEagerly: true,
+            idleUnloadSeconds: 0.08
+        )
+        XCTAssertTrue(autoUnloadEngine.isModelLoaded)
+        let unloadedExp = expectation(description: "CoreMLANEASREngine auto-unloaded after idle timeout")
+        DispatchQueue.global().async {
+            let deadline = Date().addingTimeInterval(2.0)
+            while Date() < deadline {
+                if !autoUnloadEngine.isModelLoaded {
+                    unloadedExp.fulfill()
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+        wait(for: [unloadedExp], timeout: 2.5)
+        XCTAssertFalse(autoUnloadEngine.isModelLoaded)
+
+        let postIdleRes = try autoUnloadEngine.transcribe(samples: speechSamples, sampleRateHz: 16_000, language: "en")
+        XCTAssertEqual(postIdleRes.text, "reloaded coreml transcript")
+        XCTAssertTrue(autoUnloadEngine.isModelLoaded)
+
+        // 4. Non-finite idleUnloadSeconds (`.infinity`) must never trap on Double->Int leeway conversion.
+        let infiniteIdleEngine = try CoreMLANEASREngine(
+            computeMode: .cpuAndNeuralEngine,
+            modelURL: installedModelURL,
+            searchedModelPaths: [tmpDir.path],
+            loadEagerly: true,
+            idleUnloadSeconds: .infinity
+        )
+        XCTAssertTrue(infiniteIdleEngine.isModelLoaded)
+        infiniteIdleEngine.unloadModel()
+        XCTAssertFalse(infiniteIdleEngine.isModelLoaded)
+    }
+
     func testSnippetsVaultCRUDPlaintextAndOwoeToggleCleanupAndSymlinkFailClosed() throws {
         let tmpRoot = makeTempDir("vault-snippets")
         defer { try? FileManager.default.removeItem(at: tmpRoot) }
