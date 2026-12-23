@@ -63,7 +63,7 @@ The dictation, meeting and snippet lists return a page that fits the 256 KiB Con
   - **Dictations** — browse transcripts, Copy/Delete, Start/End Dictation
   - **Meetings** — manage meeting sessions, Copy/Delete, Start/End Meeting
   - **Snippets** — create, edit, and delete voice-triggered text expansions
-  - **Settings** — configure skin/biome/palette, pill position, encryption, and virtual camera overlay
+  - **Settings** — configure global Appearance (Boring/Fun), pill position, encryption, and virtual camera overlay
 
 ### Virtual Camera Overlay (`CMIOExtension`)
 
