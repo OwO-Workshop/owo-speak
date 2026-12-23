@@ -915,7 +915,6 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public static let defaultConfig = SpeakRuntimeConfig()
 
     private static let knownSpeakKeys: [(dotted: String, short: String)] = [
-        ("speak.skin", "skin"),
         ("speak.position", "position"),
         ("speak.encrypt", "encrypt"),
         ("speak.compute_units", "compute_units"),
@@ -928,7 +927,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         ("speak.filter_disfluencies", "filter_disfluencies"),
     ]
 
-    /// Explicit `speak.skin` override when configured (and not `"auto"` / empty); `nil` defers to `display.mode`.
+    /// Legacy `speak.skin` value parsed for backward-compatible LKG decoding and stale-override auto-healing; never overrides `display.mode`.
     public let skinOverride: String?
     public let displayMode: String
     public let displayBiome: String
@@ -956,12 +955,9 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         )
     }
 
-    /// Resolved skin slug before `NATIVE_MINIMAL_ONLY` enforcement (`skinOverride` else `display.mode`).
+    /// Resolved skin slug before `NATIVE_MINIMAL_ONLY` enforcement, derived strictly from global `display.mode`.
     public var skin: String {
-        if let skinOverride {
-            return skinOverride
-        }
-        return displayMode == "fun" ? "pixel-biome" : "native-minimal"
+        displayMode == "fun" ? "pixel-biome" : "native-minimal"
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1020,7 +1016,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         self.standaloneDirtyKeys = Self.normalizeDirtyKeys(standaloneDirtyKeys)
     }
 
-    /// Source-compatible convenience initializer preserving `SpeakRuntimeConfig(skin:...)` callers.
+    /// Source-compatible convenience initializer preserving `SpeakRuntimeConfig(skin:...)` callers by mapping `skin` onto `displayMode`.
     public init(
         skin: String,
         encrypt: Bool = false,
@@ -1035,9 +1031,11 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         filterDisfluencies: Bool = SpeakRuntimeConfig.defaultFilterDisfluencies,
         standaloneDirtyKeys: [String] = []
     ) {
+        let lower = skin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let derivedDisplayMode = (lower == "pixel-biome" || lower == "fun") ? "fun" : Self.defaultDisplayMode
         self.init(
-            skinOverride: skin,
-            displayMode: Self.defaultDisplayMode,
+            skinOverride: nil,
+            displayMode: derivedDisplayMode,
             displayBiome: Self.defaultDisplayBiome,
             displayPalette: Self.defaultDisplayPalette,
             reduceMotion: false,
@@ -1249,11 +1247,11 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             guard let raw = value.stringValue else {
                 throw OwoCtlError.invalidParams("speak.skin requires a string value")
             }
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed == "native-minimal" || trimmed == "pixel-biome" || trimmed == "auto" || trimmed.isEmpty else {
-                throw OwoCtlError.invalidParams("unsupported speak.skin '\(raw)'")
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard trimmed == "auto" || trimmed.isEmpty else {
+                throw OwoCtlError.invalidParams("speak.skin override '\(raw)' is disabled; update global display.mode instead")
             }
-            nextSkin = Self.normalizeSkinOverride(trimmed)
+            nextSkin = nil
         case "speak.position":
             guard let raw = value.stringValue else {
                 throw OwoCtlError.invalidParams("speak.position requires a string value")
@@ -1366,6 +1364,29 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         )
     }
 
+    /// Returns a validated copy with legacy `skinOverride` cleared while preserving all other fields.
+    public func clearingSkinOverride() -> SpeakRuntimeConfig {
+        guard skinOverride != nil else { return self }
+        return SpeakRuntimeConfig(
+            skinOverride: nil,
+            displayMode: displayMode,
+            displayBiome: displayBiome,
+            displayPalette: displayPalette,
+            reduceMotion: reduceMotion,
+            encrypt: encrypt,
+            computeUnits: computeUnits,
+            overlayTTLMs: overlayTTLMs,
+            nativeMinimalOnly: nativeMinimalOnly,
+            panelPosition: panelPosition,
+            autoPaste: autoPaste,
+            language: language,
+            cameraOverlay: cameraOverlay,
+            normalizeContractions: normalizeContractions,
+            filterDisfluencies: filterDisfluencies,
+            standaloneDirtyKeys: standaloneDirtyKeys
+        )
+    }
+
     public func withStandaloneDirtyKeys(_ keys: [String]) -> SpeakRuntimeConfig {
         SpeakRuntimeConfig(
             skinOverride: skinOverride,
@@ -1445,7 +1466,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     }
 
     private static func normalizeSkinOverride(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !trimmed.isEmpty,
               trimmed != "auto"
         else {

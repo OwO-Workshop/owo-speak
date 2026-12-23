@@ -468,6 +468,9 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
             permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: false, accessibilityTrusted: true) },
             onUpdateSetting: { key, value in
                 try stack.dispatcher.applyLocalUserSetting(key: key, value: value)
+            },
+            onUpdateDisplayMode: { mode in
+                try stack.dispatcher.applyGlobalDisplayMode(mode)
             }
         )
 
@@ -475,7 +478,12 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertTrue(vm.updateSetting(key: "speak.auto_paste", value: .bool(false)))
         XCTAssertTrue(vm.updateSetting(key: "speak.encrypt", value: .bool(true)))
         XCTAssertTrue(vm.updateSetting(key: "speak.compute_units", value: .string("cpuAndGPU")))
-        XCTAssertTrue(vm.updateSetting(key: "speak.skin", value: .string("pixel-biome")))
+        XCTAssertFalse(vm.updateSetting(key: "speak.skin", value: .string("pixel-biome")))
+        if SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
+            XCTAssertFalse(vm.updateDisplayMode("fun"))
+        } else {
+            XCTAssertTrue(vm.updateDisplayMode("fun"))
+        }
 
         let lkg = try XCTUnwrap(SpeakRuntimeConfig.loadLKG(from: stack.lkgURL))
         XCTAssertEqual(lkg.panelPosition, "top")
@@ -483,20 +491,25 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertTrue(lkg.encrypt)
         XCTAssertTrue(stack.vault.isEncryptionEnabled)
         XCTAssertEqual(lkg.computeUnits, "cpuAndGPU")
+        XCTAssertEqual(lkg.displayMode, SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? "boring" : "fun")
+        XCTAssertNil(lkg.skinOverride)
         XCTAssertEqual(
             Set(lkg.standaloneDirtyKeys),
-            ["speak.position", "speak.auto_paste", "speak.encrypt", "speak.compute_units", "speak.skin"]
+            ["speak.position", "speak.auto_paste", "speak.encrypt", "speak.compute_units"]
         )
 
         let expectedSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
         XCTAssertEqual(stack.registry.currentSkin.id, expectedSkin)
 
-        // Runtime native_minimal_only hides Appearance setting and forces Boring skin.
+        // Runtime native_minimal_only hides Appearance setting, forces Boring skin, and blocks flipping to fun.
         XCTAssertTrue(vm.updateSetting(key: "speak.native_minimal_only", value: .bool(true)))
         vm.apply(config: stack.dispatcher.latestConfig, isNativeMinimalOnlyEnforced: stack.registry.isNativeMinimalOnlyEnforced)
         XCTAssertTrue(stack.registry.isNativeMinimalOnlyEnforced)
         XCTAssertEqual(stack.registry.currentSkin.id, .nativeMinimal)
         XCTAssertFalse(vm.showAppearanceSetting)
+        XCTAssertTrue(vm.updateDisplayMode("boring"))
+        XCTAssertFalse(vm.updateDisplayMode("fun"))
+        XCTAssertEqual(stack.dispatcher.latestConfig.displayMode, "boring")
     }
 
     @MainActor

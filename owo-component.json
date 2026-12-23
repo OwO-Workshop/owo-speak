@@ -39,13 +39,6 @@
     "order": 20,
     "x-owo-scope": "product",
     "properties": {
-      "speak.skin": {
-        "type": "string",
-        "enum": ["auto", "native-minimal", "pixel-biome"],
-        "default": "auto",
-        "x-owo-scope": "product",
-        "x-owo-widget": "select"
-      },
       "speak.position": {
         "type": "string",
         "enum": ["bottom", "top"],

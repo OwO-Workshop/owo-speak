@@ -174,6 +174,8 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
 
     private var _onPanelClose: (@Sendable () -> Void)?
     private var _lastPanelTab: SpeakPanelTab = .dictations
+    private let configMutationLock = NSLock()
+    private var _didAttemptStaleSkinHeal = false
 
     public init(
         controller: SpeakController,
@@ -200,6 +202,9 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         self._isStandaloneProvider = isStandaloneProvider
         self._latestConfig = initialConfig
         self.inboundPublishQueue = nil
+        if initialConfig.nativeMinimalOnly {
+            _ = skinRegistry.setConfigNativeMinimalOnly(true)
+        }
         controller.setCameraOverlayEnabled(initialConfig.cameraOverlay)
         controller.setPostProcessorConfig(initialConfig.postProcessorConfig)
         controller.setCameraOverlayAppearance(
@@ -215,7 +220,9 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     }
 
     public var isStandalone: Bool {
-        let (provider, hasWriter) = callbackLock.withLock { (_isStandaloneProvider, _configWriter != nil) }
+        let (provider, hasWriter) = callbackLock.withLock {
+            (_isStandaloneProvider, _configWriter != nil || _globalConfigWriter != nil)
+        }
         return provider?() ?? !hasWriter
     }
 
@@ -279,29 +286,46 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     }
 
     /// Updates global `display.mode` (`"boring"` or `"fun"`) via `role=client` `config.set` (and resets `speak.skin` to `"auto"`),
-    /// or persists locally in LKG when standalone.
+    /// or persists locally in LKG when standalone. Enforces the `NATIVE_MINIMAL_ONLY` enterprise hard floor.
     @discardableResult
     public func applyGlobalDisplayMode(_ rawMode: String) throws -> SpeakRuntimeConfig {
-        let standalone = isStandalone
-        let current = latestConfig
-        let next = try current.updatingDisplayMode(rawMode)
+        let (persisted, callbacks) = try configMutationLock.withLock {
+            () throws -> (SpeakRuntimeConfig, AppliedConfigCallbacks) in
+            let standalone = isStandalone
+            let current = latestConfig
+            let next = try current.updatingDisplayMode(rawMode)
 
-        if !standalone {
-            guard let writer = callbackLock.withLock({ _globalConfigWriter }) else {
-                throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod global config writer unavailable")
+            if next.displayMode == "fun" && (skinRegistry.isNativeMinimalOnlyEnforced || current.nativeMinimalOnly) {
+                // Enterprise hard floor: never flip global display.mode to "fun"; keep native-minimal active.
+                let healed = clearStaleSkinOverrideIfNeeded(current)
+                if let lkgConfigURL, healed != current {
+                    try SpeakRuntimeConfig.saveLKG(healed, to: lkgConfigURL)
+                }
+                return (healed, applyRuntimeConfigLocked(healed))
             }
-            var entries = [SpeakConfigEntry(key: "display.mode", value: .string(next.displayMode))]
-            if current.skinOverride != nil {
-                entries.append(SpeakConfigEntry(key: "speak.skin", value: .string("auto")))
-            }
-            try writer(entries)
-        }
 
-        let persisted = standalone ? next : next.clearingStandaloneDirtyKeys()
-        if let lkgConfigURL {
-            try SpeakRuntimeConfig.saveLKG(persisted, to: lkgConfigURL)
+            if !standalone {
+                guard let writer = callbackLock.withLock({ _globalConfigWriter }) else {
+                    throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod global config writer unavailable")
+                }
+                try writer([SpeakConfigEntry(key: "display.mode", value: .string(next.displayMode))])
+                if current.skinOverride != nil {
+                    do {
+                        try writer([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+                    } catch OwoCtlError.remoteError(let errObj) {
+                        let errHandler = callbackLock.withLock { _onConfigRefreshError }
+                        errHandler?(OwoCtlError.remoteError(errObj))
+                    }
+                }
+            }
+
+            let saved = standalone ? next : next.clearingStandaloneDirtyKeys()
+            if let lkgConfigURL {
+                try SpeakRuntimeConfig.saveLKG(saved, to: lkgConfigURL)
+            }
+            return (saved, applyRuntimeConfigLocked(saved))
         }
-        applyRuntimeConfig(persisted)
+        callbacks.fire()
         return persisted
     }
 
@@ -310,35 +334,50 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     /// - Connected: writes via registered `owod` `config.set`, persists clean LKG, and hot-applies.
     @discardableResult
     public func applyLocalUserSetting(key: String, value: JSONValue) throws -> SpeakRuntimeConfig {
-        let standalone = isStandalone
-        let current = latestConfig
-        let next = try current.updatingSpeakSetting(key: key, value: value, markStandaloneDirty: standalone)
+        let (persisted, callbacks) = try configMutationLock.withLock {
+            () throws -> (SpeakRuntimeConfig, AppliedConfigCallbacks) in
+            let standalone = isStandalone
+            let current = latestConfig
+            let next = try current.updatingSpeakSetting(key: key, value: value, markStandaloneDirty: standalone)
 
-        if !standalone {
-            guard let writer = callbackLock.withLock({ _configWriter }) else {
-                throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod config writer unavailable")
+            if !standalone {
+                guard let writer = callbackLock.withLock({ _configWriter }) else {
+                    throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod config writer unavailable")
+                }
+                let wireValue = next.jsonValue(forSpeakKey: key) ?? value
+                try writer([SpeakConfigEntry(key: key, value: wireValue)])
             }
-            try writer([SpeakConfigEntry(key: key, value: value)])
-        }
 
-        let persisted = standalone ? next : next.clearingStandaloneDirtyKeys()
-        if let lkgConfigURL {
-            try SpeakRuntimeConfig.saveLKG(persisted, to: lkgConfigURL)
+            let saved = standalone ? next : next.clearingStandaloneDirtyKeys()
+            if let lkgConfigURL {
+                try SpeakRuntimeConfig.saveLKG(saved, to: lkgConfigURL)
+            }
+            return (saved, applyRuntimeConfigLocked(saved))
         }
-        applyRuntimeConfig(persisted)
+        callbacks.fire()
         return persisted
     }
 
-    /// Hot-applies a validated `SpeakRuntimeConfig` snapshot to vault, lease TTL, skin registry, and callbacks.
-    public func applyRuntimeConfig(_ config: SpeakRuntimeConfig) {
+    private struct AppliedConfigCallbacks {
+        let active: any SpeakSkin
+        let config: SpeakRuntimeConfig
+        let onSkinChange: (@Sendable (any SpeakSkin) -> Void)?
+        let onConfigApplied: (@Sendable (SpeakRuntimeConfig) -> Void)?
+
+        func fire() {
+            onSkinChange?(active)
+            onConfigApplied?(config)
+        }
+    }
+
+    private func applyRuntimeConfigLocked(_ config: SpeakRuntimeConfig) -> AppliedConfigCallbacks {
         controller.vault.setEncryptionEnabled(config.encrypt)
         controller.setCameraOverlayEnabled(config.cameraOverlay)
         controller.setPostProcessorConfig(config.postProcessorConfig)
         if let leaseCfg = try? OverlayLeaseConfig(ttlMs: config.overlayTTLMs) {
             controller.hardMute.updateLeaseConfig(leaseCfg)
         }
-        let (active, skinCallback, configCallback) = callbackLock.withLock {
-            () -> (any SpeakSkin, (@Sendable (any SpeakSkin) -> Void)?, (@Sendable (SpeakRuntimeConfig) -> Void)?) in
+        return callbackLock.withLock {
             _latestConfig = config
             let selected = skinRegistry.applyConfig(config)
             controller.setCameraOverlayAppearance(
@@ -348,23 +387,68 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                 reduceMotion: skinRegistry.isReduceMotionEnabled
             )
             controller.setActiveSkinID(selected.id.rawValue)
-            return (selected, _onSkinChange, _onConfigApplied)
+            return AppliedConfigCallbacks(
+                active: selected,
+                config: config,
+                onSkinChange: _onSkinChange,
+                onConfigApplied: _onConfigApplied
+            )
         }
-        skinCallback?(active)
-        configCallback?(config)
     }
 
-    /// Re-fetches `config.get` via the wired refresher, updates `0600` LKG on disk, and hot-applies live.
+    /// Hot-applies a validated `SpeakRuntimeConfig` snapshot to vault, lease TTL, skin registry, and callbacks.
+    public func applyRuntimeConfig(_ config: SpeakRuntimeConfig) {
+        applyRuntimeConfigLocked(config).fire()
+    }
+
+    /// Resets the stale `speak.skin` heal latch across session teardown/reconnect.
+    internal func resetStaleSkinHealGuard() {
+        callbackLock.withLock { _didAttemptStaleSkinHeal = false }
+    }
+
+    /// Self-heals a stale non-`"auto"` `speak.skin` value in `owod` back to `"auto"` once per stale observation.
+    /// Logs and recovers cleanly on write failure (`RULE-025`) without retry-looping or blocking display sync.
+    private func clearStaleSkinOverrideIfNeeded(_ config: SpeakRuntimeConfig) -> SpeakRuntimeConfig {
+        guard config.skinOverride != nil else {
+            callbackLock.withLock { _didAttemptStaleSkinHeal = false }
+            return config
+        }
+        guard !isStandalone else { return config }
+        let (writer, errHandler): ((@Sendable ([SpeakConfigEntry]) throws -> Void)?, (@Sendable (any Error) -> Void)?) =
+            callbackLock.withLock {
+                guard !_didAttemptStaleSkinHeal, let resolvedWriter = _configWriter ?? _globalConfigWriter else {
+                    return (nil, nil)
+                }
+                _didAttemptStaleSkinHeal = true
+                return (resolvedWriter, _onConfigRefreshError)
+            }
+        guard let writer else { return config }
+        do {
+            try writer([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+            return config.clearingSkinOverride()
+        } catch {
+            errHandler?(error)
+            return config
+        }
+    }
+
+    /// Re-fetches `config.get` via the wired refresher, self-heals stale `speak.skin` if present,
+    /// updates `0600` LKG on disk, and hot-applies live.
     @discardableResult
     public func refreshRuntimeConfig() throws -> SpeakRuntimeConfig {
-        guard let refresher = callbackLock.withLock({ _configRefresher }) else {
-            throw OwoCtlError.invalidParams("no config refresher wired for config.changed reload")
+        let (fresh, callbacks) = try configMutationLock.withLock {
+            () throws -> (SpeakRuntimeConfig, AppliedConfigCallbacks) in
+            guard let refresher = callbackLock.withLock({ _configRefresher }) else {
+                throw OwoCtlError.invalidParams("no config refresher wired for config.changed reload")
+            }
+            let fetched = try refresher()
+            let healed = clearStaleSkinOverrideIfNeeded(fetched)
+            if let lkgConfigURL {
+                try SpeakRuntimeConfig.saveLKG(healed, to: lkgConfigURL)
+            }
+            return (healed, applyRuntimeConfigLocked(healed))
         }
-        let fresh = try refresher()
-        if let lkgConfigURL {
-            try SpeakRuntimeConfig.saveLKG(fresh, to: lkgConfigURL)
-        }
-        applyRuntimeConfig(fresh)
+        callbacks.fire()
         return fresh
     }
 
@@ -545,21 +629,43 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             guard let requested = arguments["skin"]?.stringValue else {
                 throw OwoCtlError.invalidParams("speak.skin_set requires string 'skin'")
             }
-            let trimmed = requested.trimmingCharacters(in: .whitespacesAndNewlines)
-            let settingValue: String = (trimmed == "auto")
-                ? "auto"
-                : skinRegistry.skinGuard.resolveSkinID(trimmed).rawValue
-            let hasPersistence = isStandalone || callbackLock.withLock { _configWriter != nil }
-            if hasPersistence {
-                _ = try applyLocalUserSetting(key: "speak.skin", value: .string(settingValue))
-            } else {
-                let updated = try latestConfig.updatingSpeakSetting(
-                    key: "speak.skin",
-                    value: .string(settingValue),
-                    markStandaloneDirty: false
+            let normalized = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let targetMode: String?
+            switch normalized {
+            case "pixel-biome", "fun":
+                targetMode = "fun"
+            case "native-minimal", "boring":
+                targetMode = "boring"
+            case "auto":
+                targetMode = nil
+            default:
+                throw OwoCtlError.invalidParams(
+                    "unsupported speak.skin_set value '\(requested)' (expected 'native-minimal', 'pixel-biome', 'boring', 'fun', or 'auto')"
                 )
-                applyRuntimeConfig(updated)
             }
+
+            if let targetMode {
+                _ = try applyGlobalDisplayMode(targetMode)
+            } else {
+                // "auto": clear stale speak.skin without altering global display.mode.
+                let callbacks = try configMutationLock.withLock { () throws -> AppliedConfigCallbacks in
+                    let standalone = isStandalone
+                    let current = latestConfig
+                    if !standalone, current.skinOverride != nil {
+                        guard let writer = callbackLock.withLock({ _configWriter ?? _globalConfigWriter }) else {
+                            throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod config writer unavailable")
+                        }
+                        try writer([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+                    }
+                    let cleared = current.clearingSkinOverride()
+                    if let lkgConfigURL, cleared != current {
+                        try SpeakRuntimeConfig.saveLKG(cleared, to: lkgConfigURL)
+                    }
+                    return applyRuntimeConfigLocked(cleared)
+                }
+                callbacks.fire()
+            }
+
             let active = skinRegistry.currentSkin
             return [
                 "skin": .string(active.id.rawValue),
@@ -1110,6 +1216,7 @@ public final class SpeakDaemonStack: @unchecked Sendable {
         )
         dynamicBroker.setLiveBroker(nil)
         sessionBridge.replace(inbound: nil, outbound: nil, hello: nil, registration: nil)
+        dispatcher.resetStaleSkinHealGuard()
     }
 
     /// Attempts a full `owod` reconnect (`hello` -> `config.get` -> `events.subscribe` -> `service.register` -> outbound `hello`),
@@ -1210,8 +1317,11 @@ public enum SpeakDaemonBootstrap {
             let manifest = SpeakController.buildAbilityManifest()
             let reg = try inbound.register(.speakDefault(abilities: manifest))
 
-            // First-connect reconciliation runs AFTER `service.register` (owod requires registered role=product for config.set).
-            let hydratedConfig: SpeakRuntimeConfig
+            // First-connect reconciliation & stale `speak.skin` self-heal run AFTER `service.register`
+            // (owod requires registered role=product for config.set). They execute as separate RPCs so
+            // rejecting a legacy `speak.skin` key never blocks seeding user standalone settings, and
+            // transport/framing errors propagate fail-closed to abort the broken session.
+            var hydratedConfig: SpeakRuntimeConfig
             if let rawRemoteConfig {
                 if let localLKG, !localLKG.standaloneDirtyKeys.isEmpty {
                     let plan = SpeakRuntimeConfig.reconcileStandalone(localLKG: localLKG, remoteConfigResult: rawRemoteConfig)
@@ -1228,6 +1338,14 @@ public enum SpeakDaemonBootstrap {
                     }
                 } else {
                     hydratedConfig = fetchedConfig
+                }
+                if hydratedConfig.skinOverride != nil {
+                    do {
+                        _ = try inbound.setConfigEntries([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+                        hydratedConfig = hydratedConfig.clearingSkinOverride()
+                    } catch OwoCtlError.remoteError(let errObj) {
+                        onStartupWarning?("Warning: owo-speak failed to clear stale speak.skin in owod: \(errObj.message)")
+                    }
                 }
                 try SpeakRuntimeConfig.saveLKG(hydratedConfig, to: lkgConfigURL)
             } else {

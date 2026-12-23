@@ -586,6 +586,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
                     "config_rev": .int(7),
                     "file": .string("config"),
                     "config": .object([
+                        "display.mode": .string("fun"),
                         "speak.skin": .string("pixel-biome"),
                         "speak.encrypt": .bool(true),
                         "speak.compute_units": .string("cpuAndGPU"),
@@ -674,7 +675,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertNil(funCfg.skinOverride)
         XCTAssertEqual(funCfg.skin, "pixel-biome")
 
-        // 2. speak.skin="auto" or "" falls through to display.mode; explicit speak.skin overrides it.
+        // 2. speak.skin="auto" or explicit legacy speak.skin never overrides global display.mode.
         let autoCfg = SpeakRuntimeConfig.parse(fromConfigResult: [
             "display.mode": .string("fun"),
             "display.biome": .string("space"),
@@ -692,7 +693,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
             "speak.skin": .string("native-minimal"),
         ])
         XCTAssertEqual(overrideCfg.skinOverride, "native-minimal")
-        XCTAssertEqual(overrideCfg.skin, "native-minimal")
+        XCTAssertEqual(overrideCfg.skin, "pixel-biome")
 
         // 3. Nested display/accessibility/speak objects + boring mode fallback.
         let nestedCfg = SpeakRuntimeConfig.parse(fromConfigResult: [
@@ -737,7 +738,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
         let legacyURL = tmpDir.appendingPathComponent("legacy-lkg.json")
         try SpeakVault.atomicWrite0600(data: Data(legacyJSON.utf8), to: legacyURL, ensureSecureParent: true)
         let decodedLegacy = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: legacyURL))
-        XCTAssertEqual(decodedLegacy.skin, "pixel-biome")
+        XCTAssertEqual(decodedLegacy.skin, "native-minimal")
         XCTAssertEqual(decodedLegacy.skinOverride, "pixel-biome")
         XCTAssertEqual(decodedLegacy.displayMode, "boring")
         XCTAssertEqual(decodedLegacy.displayBiome, "ancient-temple")
@@ -750,6 +751,73 @@ final class OwoCtlAndSocketTests: XCTestCase {
         XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: roundTripURL), funCfg)
         try SpeakRuntimeConfig.saveLKG(overrideCfg, to: roundTripURL)
         XCTAssertEqual(try SpeakRuntimeConfig.loadLKG(from: roundTripURL), overrideCfg)
+    }
+
+    func testStaleSpeakSkinNeverOverridesGlobalDisplayMode() throws {
+        // Exact bug reproduction from #96: global display.mode="boring" with stale speak.skin="pixel-biome".
+        let staleBoring = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "config": .object([
+                "display.mode": .string("boring"),
+                "display.biome": .string("ancient-temple"),
+                "display.palette": .string("nord-clean"),
+                "speak.skin": .string("pixel-biome"),
+            ]),
+        ])
+        XCTAssertEqual(staleBoring.displayMode, "boring")
+        XCTAssertEqual(staleBoring.displayBiome, "ancient-temple")
+        XCTAssertEqual(staleBoring.displayPalette, "nord-clean")
+        XCTAssertEqual(staleBoring.skinOverride, "pixel-biome", "stale speak.skin stays detectable for auto-heal")
+        XCTAssertEqual(staleBoring.skin, "native-minimal", "global display.mode must win over stale speak.skin")
+
+        // Inverse: global display.mode="fun" with stale speak.skin="native-minimal" must resolve to pixel-biome.
+        let staleFun = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "display.mode": .string("fun"),
+            "display.biome": .string("cyber-arcade"),
+            "speak.skin": .string("native-minimal"),
+        ])
+        XCTAssertEqual(staleFun.skinOverride, "native-minimal")
+        XCTAssertEqual(staleFun.skin, "pixel-biome")
+
+        // Mixed-case legacy speak.skin is normalized and still ignored in favor of global display.mode.
+        let mixedCaseStale = SpeakRuntimeConfig.parse(fromConfigResult: [
+            "config": .object([
+                "display.mode": .string("boring"),
+                "speak.skin": .string("PIXEL-BIOME"),
+            ]),
+        ])
+        XCTAssertEqual(mixedCaseStale.skinOverride, "pixel-biome")
+        XCTAssertEqual(mixedCaseStale.skin, "native-minimal")
+
+        // Local setting path must refuse re-introducing a sticky speak.skin override with invalidParams (PROG-019).
+        XCTAssertThrowsError(try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
+            key: "speak.skin",
+            value: .string("pixel-biome"),
+            markStandaloneDirty: true
+        )) { err in
+            guard case OwoCtlError.invalidParams(let msg) = err else {
+                XCTFail("expected OwoCtlError.invalidParams, got \(err)")
+                return
+            }
+            XCTAssertTrue(msg.contains("display.mode"))
+        }
+        XCTAssertThrowsError(try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
+            key: "speak.skin",
+            value: .string("native-minimal"),
+            markStandaloneDirty: false
+        )) { err in
+            guard case OwoCtlError.invalidParams(let msg) = err else {
+                XCTFail("expected OwoCtlError.invalidParams, got \(err)")
+                return
+            }
+            XCTAssertTrue(msg.contains("display.mode"))
+        }
+        let cleared = try staleBoring.updatingSpeakSetting(
+            key: "speak.skin",
+            value: .string("auto"),
+            markStandaloneDirty: true
+        )
+        XCTAssertNil(cleared.skinOverride)
+        XCTAssertTrue(cleared.standaloneDirtyKeys.isEmpty)
     }
 
     func testSpeakPositionConfigParsingNormalizationAndBackwardCompatLKG() throws {

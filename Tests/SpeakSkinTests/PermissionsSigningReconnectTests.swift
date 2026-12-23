@@ -776,48 +776,382 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             actions: SpeakUIActions(dispatcher: dispatcher) { _ in [:] },
             skin: registry.currentSkin,
             config: dispatcher.latestConfig,
+            isNativeMinimalOnlyEnforced: registry.isNativeMinimalOnlyEnforced,
             permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true) },
             onUpdateSetting: { key, val in try dispatcher.applyLocalUserSetting(key: key, value: val) },
             onUpdateDisplayMode: { mode in try dispatcher.applyGlobalDisplayMode(mode) }
         )
-        XCTAssertTrue(vm.updateDisplayMode("fun"))
-        XCTAssertEqual(globalWrites.items, [
-            SpeakConfigEntry(key: "display.mode", value: .string("fun")),
-            SpeakConfigEntry(key: "speak.skin", value: .string("auto")),
-        ])
-        XCTAssertEqual(dispatcher.latestConfig.displayMode, "fun")
-        XCTAssertNil(dispatcher.latestConfig.skinOverride)
+        if SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
+            XCTAssertFalse(vm.updateDisplayMode("fun"))
+            XCTAssertTrue(globalWrites.items.isEmpty)
+            XCTAssertEqual(dispatcher.latestConfig.displayMode, "boring")
+            // Direct applyGlobalDisplayMode("fun") also enforces hard floor (heals stale speak.skin without flipping display.mode).
+            _ = try dispatcher.applyGlobalDisplayMode("fun")
+            XCTAssertEqual(speakWrites.items, [SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+            XCTAssertTrue(globalWrites.items.isEmpty)
+            XCTAssertEqual(dispatcher.latestConfig.displayMode, "boring")
+            XCTAssertNil(dispatcher.latestConfig.skinOverride)
+        } else {
+            XCTAssertTrue(vm.updateDisplayMode("fun"))
+            XCTAssertEqual(globalWrites.items, [
+                SpeakConfigEntry(key: "display.mode", value: .string("fun")),
+                SpeakConfigEntry(key: "speak.skin", value: .string("auto")),
+            ])
+            XCTAssertEqual(dispatcher.latestConfig.displayMode, "fun")
+            XCTAssertNil(dispatcher.latestConfig.skinOverride)
+            XCTAssertTrue(speakWrites.items.isEmpty)
+        }
 
-        // `speak.skin_set` persists `speak.skin` via `config.set`, and rolls back cleanly if configWriter fails.
-        let setReply = try dispatcher.dispatchRequest(
+        // `speak.skin_set` updates global `display.mode` via `globalConfigWriter` (and clears stale `speak.skin`).
+        let setBoringReply = try dispatcher.dispatchRequest(
             method: "speak.skin_set",
             params: ["skin": .string("native-minimal")]
         )
-        XCTAssertEqual(setReply["skin"]?.stringValue, "native-minimal")
-        XCTAssertEqual(speakWrites.items.last, SpeakConfigEntry(key: "speak.skin", value: .string("native-minimal")))
+        XCTAssertEqual(setBoringReply["skin"]?.stringValue, "native-minimal")
+        XCTAssertEqual(setBoringReply["display_mode"]?.stringValue, "boring")
+        XCTAssertEqual(globalWrites.items.last, SpeakConfigEntry(key: "display.mode", value: .string("boring")))
+        XCTAssertEqual(dispatcher.latestConfig.displayMode, "boring")
+        if !SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
+            XCTAssertTrue(speakWrites.items.isEmpty)
+        }
 
+        // `speak.skin_set` with `"fun"` writes global `display.mode = "fun"` (unless compile-time NATIVE_MINIMAL_ONLY).
+        let setFunReply = try dispatcher.dispatchRequest(
+            method: "speak.skin_set",
+            params: ["skin": .string("fun")]
+        )
+        if SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
+            XCTAssertEqual(setFunReply["skin"]?.stringValue, "native-minimal")
+            XCTAssertEqual(setFunReply["display_mode"]?.stringValue, "boring")
+            XCTAssertEqual(dispatcher.latestConfig.displayMode, "boring")
+        } else {
+            XCTAssertEqual(setFunReply["skin"]?.stringValue, "pixel-biome")
+            XCTAssertEqual(setFunReply["display_mode"]?.stringValue, "fun")
+            XCTAssertEqual(globalWrites.items.last, SpeakConfigEntry(key: "display.mode", value: .string("fun")))
+            XCTAssertEqual(dispatcher.latestConfig.displayMode, "fun")
+        }
+
+        // `speak.skin_set` with `"auto"` clears stale `speak.skin` without altering global `display.mode`.
+        let staleDispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
+            injector: injector,
+            lkgConfigURL: lkgURL,
+            configWriter: { entries in
+                for e in entries { speakWrites.append(e) }
+            },
+            globalConfigWriter: { entries in
+                for e in entries { globalWrites.append(e) }
+            },
+            isStandaloneProvider: { false },
+            initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayMode: "boring")
+        )
+        let globalCountBeforeAuto = globalWrites.items.count
+        let autoReply = try staleDispatcher.dispatchRequest(
+            method: "speak.skin_set",
+            params: ["skin": .string("auto")]
+        )
+        XCTAssertEqual(autoReply["skin"]?.stringValue, "native-minimal")
+        XCTAssertEqual(autoReply["display_mode"]?.stringValue, "boring")
+        XCTAssertEqual(speakWrites.items.last, SpeakConfigEntry(key: "speak.skin", value: .string("auto")))
+        XCTAssertEqual(globalWrites.items.count, globalCountBeforeAuto, "auto must not mutate global display.mode")
+        XCTAssertNil(staleDispatcher.latestConfig.skinOverride)
+
+        // Runtime `nativeMinimalOnly` blocks `speak.skin_set("pixel-biome")` from flipping global `display.mode` to `"fun"`.
+        let enforcedWrites = LockedArray<SpeakConfigEntry>()
+        let enforcedRegistry = SpeakSkinRegistry(
+            initialSkin: "native-minimal",
+            skinGuard: SpeakSkinGuard(runtimeNativeMinimalOnly: true, environment: [:])
+        )
+        let enforcedDispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: enforcedRegistry,
+            injector: injector,
+            lkgConfigURL: lkgURL,
+            globalConfigWriter: { entries in
+                for e in entries { enforcedWrites.append(e) }
+            },
+            isStandaloneProvider: { false },
+            initialConfig: SpeakRuntimeConfig(displayMode: "boring", nativeMinimalOnly: true)
+        )
+        let enforcedReply = try enforcedDispatcher.dispatchRequest(
+            method: "speak.skin_set",
+            params: ["skin": .string("pixel-biome")]
+        )
+        XCTAssertEqual(enforcedReply["skin"]?.stringValue, "native-minimal")
+        XCTAssertEqual(enforcedReply["display_mode"]?.stringValue, "boring")
+        XCTAssertEqual(enforcedReply["native_minimal_only"]?.boolValue, true)
+        XCTAssertTrue(enforcedWrites.items.isEmpty, "nativeMinimalOnly must never write display.mode=fun")
+        XCTAssertEqual(enforcedDispatcher.latestConfig.displayMode, "boring")
+
+        // Direct `applyGlobalDisplayMode("fun")` also respects `nativeMinimalOnly` (and init syncs `initialConfig.nativeMinimalOnly`).
+        let configOnlyEnforcedDispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: SpeakSkinRegistry(initialSkin: "pixel-biome"),
+            injector: injector,
+            lkgConfigURL: lkgURL,
+            globalConfigWriter: { entries in
+                for e in entries { enforcedWrites.append(e) }
+            },
+            isStandaloneProvider: { false },
+            initialConfig: SpeakRuntimeConfig(displayMode: "boring", nativeMinimalOnly: true)
+        )
+        XCTAssertTrue(configOnlyEnforcedDispatcher.skinRegistry.isNativeMinimalOnlyEnforced)
+        XCTAssertEqual(configOnlyEnforcedDispatcher.skinRegistry.currentSkin.id, .nativeMinimal)
+        let enforcedDirect = try configOnlyEnforcedDispatcher.applyGlobalDisplayMode("fun")
+        XCTAssertEqual(enforcedDirect.displayMode, "boring")
+        XCTAssertTrue(enforcedWrites.items.isEmpty, "direct applyGlobalDisplayMode must never write display.mode=fun under nativeMinimalOnly")
+
+        // `applyLocalUserSetting(key: "speak.skin", value: "AUTO")` sends normalized `"auto"` on the wire.
+        let normalizedWrites = LockedArray<SpeakConfigEntry>()
+        let normDispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
+            injector: injector,
+            lkgConfigURL: lkgURL,
+            configWriter: { entries in
+                for e in entries { normalizedWrites.append(e) }
+            },
+            isStandaloneProvider: { false },
+            initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayMode: "boring")
+        )
+        _ = try normDispatcher.applyLocalUserSetting(key: "speak.skin", value: .string("AUTO"))
+        XCTAssertEqual(normalizedWrites.items, [SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+
+        // Writer failure rolls back cleanly without mutating live skin or config (PROG-019 exact error).
         let failingDispatcher = SpeakServiceDispatcher(
             controller: controller,
             skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
             injector: injector,
             lkgConfigURL: lkgURL,
-            configWriter: { _ in throw OwoCtlError.ioError(context: "config.set", code: EPIPE, message: "simulated write error") },
+            globalConfigWriter: { _ in throw OwoCtlError.ioError(context: "config.set", code: EPIPE, message: "simulated write error") },
             isStandaloneProvider: { false },
-            initialConfig: SpeakRuntimeConfig(skinOverride: "native-minimal", displayMode: "boring")
+            initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayMode: "boring")
         )
+        if !SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
+            XCTAssertThrowsError(try failingDispatcher.dispatchRequest(
+                method: "speak.skin_set",
+                params: ["skin": .string("pixel-biome")]
+            )) { err in
+                guard case OwoCtlError.ioError(let ctx, let code, _) = err else {
+                    XCTFail("expected OwoCtlError.ioError(EPIPE), got \(err)")
+                    return
+                }
+                XCTAssertEqual(ctx, "config.set")
+                XCTAssertEqual(code, EPIPE)
+            }
+            XCTAssertEqual(failingDispatcher.skinRegistry.currentSkin.id, .nativeMinimal)
+            XCTAssertEqual(failingDispatcher.latestConfig.displayMode, "boring")
+        }
+        // Outage / unwired writer in connected mode must fail closed with ENOTCONN (no silent in-memory bypass).
+        let disconnectedDispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: SpeakSkinRegistry(initialSkin: "native-minimal"),
+            injector: injector,
+            lkgConfigURL: lkgURL,
+            isStandaloneProvider: { false },
+            initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayMode: "boring")
+        )
+        XCTAssertThrowsError(try disconnectedDispatcher.dispatchRequest(
+            method: "speak.skin_set",
+            params: ["skin": .string("native-minimal")]
+        )) { err in
+            guard case OwoCtlError.ioError(let ctx, let code, _) = err else {
+                XCTFail("expected OwoCtlError.ioError(ENOTCONN), got \(err)")
+                return
+            }
+            XCTAssertEqual(ctx, "config.set")
+            XCTAssertEqual(code, ENOTCONN)
+        }
+        XCTAssertThrowsError(try disconnectedDispatcher.dispatchRequest(
+            method: "speak.skin_set",
+            params: ["skin": .string("auto")]
+        )) { err in
+            guard case OwoCtlError.ioError(let ctx, let code, _) = err else {
+                XCTFail("expected OwoCtlError.ioError(ENOTCONN), got \(err)")
+                return
+            }
+            XCTAssertEqual(ctx, "config.set")
+            XCTAssertEqual(code, ENOTCONN)
+        }
+        XCTAssertEqual(disconnectedDispatcher.latestConfig.skinOverride, "pixel-biome")
+
+        // Invalid skin alias throws fail-closed with invalidParams before touching the writer (PROG-019).
         XCTAssertThrowsError(try failingDispatcher.dispatchRequest(
             method: "speak.skin_set",
-            params: ["skin": .string("pixel-biome")]
-        ))
-        XCTAssertEqual(failingDispatcher.skinRegistry.currentSkin.id, .nativeMinimal)
+            params: ["skin": .string("unknown-skin")]
+        )) { err in
+            guard case OwoCtlError.invalidParams(let msg) = err else {
+                XCTFail("expected OwoCtlError.invalidParams, got \(err)")
+                return
+            }
+            XCTAssertTrue(msg.contains("unknown-skin"))
+        }
 
-        // `owo-component.json` defaults `speak.skin` to `"auto"` and allows `auto`, `native-minimal`, `pixel-biome`.
+        // `owo-component.json` must NOT expose `speak.skin` as a per-product override knob.
         let compData = try Data(contentsOf: repoRootURL().appendingPathComponent("owo-component.json"))
         let compJSON = try JSONDecoder().decode(JSONValue.self, from: compData)
-        let skinMeta = try XCTUnwrap(compJSON.objectValue?["settings_meta"]?.objectValue?["properties"]?.objectValue?["speak.skin"]?.objectValue)
-        XCTAssertEqual(skinMeta["default"]?.stringValue, "auto")
-        let skinEnum = skinMeta["enum"]?.arrayValue?.compactMap(\.stringValue) ?? []
-        XCTAssertEqual(skinEnum, ["auto", "native-minimal", "pixel-biome"])
+        let props = try XCTUnwrap(compJSON.objectValue?["settings_meta"]?.objectValue?["properties"]?.objectValue)
+        XCTAssertNil(props["speak.skin"], "owo-component.json must not advertise speak.skin")
+    }
+
+    func testRefreshRuntimeConfigAutoHealsStaleSpeakSkinRecoversOnErrorAndHotReloadsDisplayMode() throws {
+        let tmpDir = try makeTempDir("owo-heal-refresh")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let vault = try SpeakVault(rootDirectory: tmpDir.appendingPathComponent("vault"), encrypt: false, keyStore: InMemoryKeyStore())
+        let lkgURL = tmpDir.appendingPathComponent("lkg-config.json")
+        let clock = ManualSpeakClock(initialMs: 1_000)
+        let controller = SpeakController(
+            vault: vault,
+            hardMute: HardMuteCoordinator(broker: StandaloneHardwareOverlayBroker(), clock: clock, config: try OverlayLeaseConfig()),
+            audioSource: FixtureAudioCaptureSource(),
+            asrEngine: FixtureASREngine(),
+            clock: clock
+        )
+        let registry = SpeakSkinRegistry(initialSkin: "pixel-biome")
+        let injector = SpeakInputInjector(controller: controller, skinRegistry: registry)
+
+        let remoteState = LockedConfigBox(SpeakRuntimeConfig(
+            skinOverride: "pixel-biome",
+            displayMode: "boring",
+            displayBiome: "ancient-temple",
+            displayPalette: "nord-clean"
+        ))
+        let healedWrites = LockedArray<SpeakConfigEntry>()
+        let skinHistory = LockedArray<SpeakSkinID>()
+
+        let dispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: registry,
+            injector: injector,
+            lkgConfigURL: lkgURL,
+            configRefresher: {
+                remoteState.get()
+            },
+            configWriter: { entries in
+                for e in entries { healedWrites.append(e) }
+                if entries.contains(where: { $0.key == "speak.skin" && $0.value == .string("auto") }) {
+                    remoteState.set(remoteState.get().clearingSkinOverride())
+                }
+            },
+            isStandaloneProvider: { false },
+            initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayMode: "boring")
+        )
+        dispatcher.onSkinChange = { skin in
+            skinHistory.append(skin.id)
+        }
+
+        // 1. First refresh observes stale speak.skin="pixel-biome" + display.mode="boring" -> resolves Boring & auto-clears once.
+        let refreshed1 = try dispatcher.refreshRuntimeConfig()
+        XCTAssertEqual(refreshed1.displayMode, "boring")
+        XCTAssertEqual(refreshed1.displayPalette, "nord-clean")
+        XCTAssertEqual(refreshed1.skin, "native-minimal")
+        XCTAssertNil(refreshed1.skinOverride)
+        XCTAssertEqual(registry.currentSkin.id, .nativeMinimal)
+        XCTAssertEqual(registry.currentPalette, .nordClean)
+        XCTAssertEqual(healedWrites.items, [SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
+
+        // 2. Toggle display.mode -> "fun" + biome="space" via config.changed notification -> hot-reloads cleanly with no extra heal writes.
+        remoteState.set(SpeakRuntimeConfig(
+            skinOverride: nil,
+            displayMode: "fun",
+            displayBiome: "space",
+            displayPalette: "nord-clean"
+        ))
+        _ = dispatcher.handleEnvelope(.notify(
+            method: "config.changed",
+            seq: 1,
+            tsMs: 2_000,
+            params: ["changed_keys": .array([.string("display.mode"), .string("display.biome")])]
+        ))
+        let expectedFunSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
+        XCTAssertEqual(registry.currentSkin.id, expectedFunSkin)
+        XCTAssertEqual(registry.currentBiome, .space)
+        XCTAssertEqual(healedWrites.items.count, 1)
+
+        // 3. Toggle display.mode back to "boring" + palette="paper-light" -> hot-reloads back to native-minimal.
+        remoteState.set(SpeakRuntimeConfig(
+            skinOverride: nil,
+            displayMode: "boring",
+            displayBiome: "space",
+            displayPalette: "paper-light"
+        ))
+        _ = dispatcher.handleEnvelope(.notify(
+            method: "config.changed",
+            seq: 2,
+            tsMs: 3_000,
+            params: ["changed_keys": .array([.string("display.mode"), .string("display.palette")])]
+        ))
+        XCTAssertEqual(registry.currentSkin.id, .nativeMinimal)
+        XCTAssertEqual(registry.currentPalette, .paperLight)
+        XCTAssertEqual(skinHistory.items, [.nativeMinimal, expectedFunSkin, .nativeMinimal])
+
+        // 4. Auto-heal error recovery (RULE-025): writer failure logs error, still applies Boring display.mode, and avoids write loops.
+        let healAttempts = LockedArray<SpeakConfigEntry>()
+        let refreshErrors = LockedArray<String>()
+        let errDispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: SpeakSkinRegistry(initialSkin: "pixel-biome"),
+            injector: injector,
+            lkgConfigURL: lkgURL,
+            configRefresher: {
+                SpeakRuntimeConfig(
+                    skinOverride: "pixel-biome",
+                    displayMode: "boring",
+                    displayBiome: "ancient-temple",
+                    displayPalette: "nord-clean"
+                )
+            },
+            configWriter: { entries in
+                for e in entries { healAttempts.append(e) }
+                throw OwoCtlError.ioError(context: "config.set", code: EPIPE, message: "heal write failed")
+            },
+            isStandaloneProvider: { false }
+        )
+        errDispatcher.onConfigRefreshError = { err in
+            refreshErrors.append(String(describing: err))
+        }
+
+        let errRefreshed1 = try errDispatcher.refreshRuntimeConfig()
+        XCTAssertEqual(errRefreshed1.skin, "native-minimal")
+        XCTAssertEqual(errDispatcher.skinRegistry.currentSkin.id, .nativeMinimal)
+        XCTAssertEqual(healAttempts.items.count, 1)
+        XCTAssertEqual(refreshErrors.items.count, 1)
+
+        // Second refresh while stale must NOT retry-loop.
+        let errRefreshed2 = try errDispatcher.refreshRuntimeConfig()
+        XCTAssertEqual(errRefreshed2.skin, "native-minimal")
+        XCTAssertEqual(healAttempts.items.count, 1, "must not retry-loop stale speak.skin heal on repeated refresh")
+
+        // 5. Loop guard when writer SUCCEEDS but remote still returns stale speak.skin (e.g., higher-precedence layer or race).
+        let persistentHealWrites = LockedArray<SpeakConfigEntry>()
+        let persistentStaleDispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: SpeakSkinRegistry(initialSkin: "pixel-biome"),
+            injector: injector,
+            lkgConfigURL: lkgURL,
+            configRefresher: {
+                SpeakRuntimeConfig(
+                    skinOverride: "pixel-biome",
+                    displayMode: "boring",
+                    displayBiome: "ancient-temple",
+                    displayPalette: "nord-clean"
+                )
+            },
+            configWriter: { entries in
+                for e in entries { persistentHealWrites.append(e) }
+            },
+            isStandaloneProvider: { false }
+        )
+        _ = try persistentStaleDispatcher.refreshRuntimeConfig()
+        _ = try persistentStaleDispatcher.refreshRuntimeConfig()
+        _ = try persistentStaleDispatcher.refreshRuntimeConfig()
+        XCTAssertEqual(
+            persistentHealWrites.items.count,
+            1,
+            "successful heal write must NOT loop when remote config.get continues returning stale speak.skin"
+        )
+        XCTAssertEqual(persistentStaleDispatcher.skinRegistry.currentSkin.id, .nativeMinimal)
     }
 
     // MARK: - 7. Dev HR Entitlements, Unified Signing Scripts, Bundle Version & --doctor 5 States
@@ -1303,6 +1637,14 @@ private final class MockPermissionBackend: SpeakPermissionBackend, @unchecked Se
     func openSettings(url: String) {
         lock.withLock { _openedURLs.append(url) }
     }
+}
+
+private final class LockedConfigBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: SpeakRuntimeConfig
+    init(_ initial: SpeakRuntimeConfig) { self.value = initial }
+    func get() -> SpeakRuntimeConfig { lock.withLock { value } }
+    func set(_ next: SpeakRuntimeConfig) { lock.withLock { value = next } }
 }
 
 private final class FlakyRenewTransport: OwoSpeakRPCTransport, @unchecked Sendable {

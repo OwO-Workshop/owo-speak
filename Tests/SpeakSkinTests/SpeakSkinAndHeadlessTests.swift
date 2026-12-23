@@ -1345,7 +1345,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         defer { server.close() }
 
         let configState = LockedConfigSnapshot(
-            skin: "pixel-biome",
+            displayMode: "fun",
             encrypt: true,
             computeUnits: "cpuAndNeuralEngine",
             overlayTTLMs: 20_000,
@@ -1448,13 +1448,13 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("timed out awaiting resOk(\(reqID))")
                 }
 
-                // Mutate config #1: toggle encrypt=false, skin=native-minimal, overlay_ttl_ms=12000; push direct config.changed notify.
-                configState.update(skin: "native-minimal", encrypt: false, computeUnits: "cpuAndGPU", overlayTTLMs: 12_000, nativeMinimalOnly: false)
+                // Mutate config #1: toggle encrypt=false, display.mode=boring, overlay_ttl_ms=12000; push direct config.changed notify.
+                configState.update(displayMode: "boring", encrypt: false, computeUnits: "cpuAndGPU", overlayTTLMs: 12_000, nativeMinimalOnly: false)
                 try Self.writeEnvelope(.notify(
                     method: "config.changed",
                     seq: 1,
                     tsMs: 1_000,
-                    params: ["changed_keys": .array([.string("speak.encrypt"), .string("speak.skin")])]
+                    params: ["changed_keys": .array([.string("speak.encrypt"), .string("display.mode")])]
                 ), to: inConn)
                 // FIFO barrier: speak.status must observe hot-reloaded encrypt=false & skin=native-minimal.
                 try Self.writeEnvelope(.req(
@@ -1467,15 +1467,15 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("unexpected status1 after config.changed: \(status1)")
                 }
 
-                // Mutate config #2: toggle encrypt=true, skin=pixel-biome; push events.event notify with topic=config.changed.
-                configState.update(skin: "pixel-biome", encrypt: true, computeUnits: "cpuAndNeuralEngine", overlayTTLMs: 25_000, nativeMinimalOnly: false)
+                // Mutate config #2: toggle encrypt=true, display.mode=fun; push events.event notify with topic=config.changed.
+                configState.update(displayMode: "fun", encrypt: true, computeUnits: "cpuAndNeuralEngine", overlayTTLMs: 25_000, nativeMinimalOnly: false)
                 try Self.writeEnvelope(.notify(
                     method: "events.event",
                     seq: 2,
                     tsMs: 2_000,
                     params: [
                         "topic": .string("config.changed"),
-                        "payload": .object(["changed_keys": .array([.string("speak.encrypt"), .string("speak.skin")])]),
+                        "payload": .object(["changed_keys": .array([.string("speak.encrypt"), .string("display.mode")])]),
                     ]
                 ), to: inConn)
                 // FIFO barrier: speak.status must observe hot-reloaded encrypt=true.
@@ -1514,7 +1514,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(xpcASR.liveServiceName, SpeakXPCClient.defaultServiceName)
         XCTAssertEqual(stack.rmsShmSlot.mappedBytes, 4_096)
 
-        // Startup hydration applied speak.encrypt=true, speak.skin=pixel-biome (subject to compile-time guard), overlay_ttl_ms=20000.
+        // Startup hydration applied speak.encrypt=true, display.mode=fun (subject to compile-time guard), overlay_ttl_ms=20000.
         XCTAssertTrue(stack.controller.vault.isEncryptionEnabled)
         let expectedInitialSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
         XCTAssertEqual(stack.skinRegistry.currentSkin.id, expectedInitialSkin)
@@ -1549,6 +1549,424 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertTrue(updatedLKG.encrypt)
         XCTAssertEqual(updatedLKG.overlayTTLMs, 25_000)
         XCTAssertEqual(updatedLKG.skin, "pixel-biome")
+    }
+
+    func testBootstrapAutoHealsStaleSpeakSkinOnConnectAndSyncsDisplayModeOverControlPlane() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-stale-heal-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let vaultRoot = tmpDir.appendingPathComponent("products/speak", isDirectory: true)
+        let lkgURL = vaultRoot.appendingPathComponent("lkg-config.json")
+        let sockPath = tmpDir.appendingPathComponent("owod.sock").path
+
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+
+        let configState = LockedConfigSnapshot(
+            displayMode: "boring",
+            displayBiome: "ancient-temple",
+            displayPalette: "nord-clean",
+            staleSpeakSkin: "pixel-biome",
+            encrypt: false,
+            computeUnits: "cpuAndNeuralEngine",
+            overlayTTLMs: 20_000,
+            nativeMinimalOnly: false
+        )
+        let healedEntries = LockedStringList()
+        let outboundGlobalWrites = LockedStringList()
+        let serverErr = LockedStringBox()
+        let serverDone = expectation(description: "mock owod handled stale speak.skin auto-heal + display.mode sync")
+        let inboundReady = DispatchSemaphore(value: 0)
+        let outboundReady = DispatchSemaphore(value: 0)
+        let stopOutbound = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global().async {
+            do {
+                let inConn = try server.acceptVerified(timeoutMs: 5_000)
+                defer { inConn.close() }
+
+                // 1. hello
+                guard case .req(let id1, "hello", _) = try Self.readEnvelope(from: inConn) else {
+                    throw OwoCtlError.invalidFrame("expected inbound hello")
+                }
+                try Self.writeEnvelope(.resOk(id: id1, result: Self.helloResultPayload(sessionId: "ses_0000000000000091")), to: inConn)
+
+                // 2. config.get (returns display.mode="boring" + stale speak.skin="pixel-biome")
+                guard case .req(let id2, "config.get", _) = try Self.readEnvelope(from: inConn) else {
+                    throw OwoCtlError.invalidFrame("expected startup config.get")
+                }
+                try Self.writeEnvelope(.resOk(id: id2, result: configState.wireResult()), to: inConn)
+
+                // 3. events.subscribe
+                guard case .req(let id3, "events.subscribe", _) = try Self.readEnvelope(from: inConn) else {
+                    throw OwoCtlError.invalidFrame("expected events.subscribe")
+                }
+                try Self.writeEnvelope(.resOk(id: id3, result: ["subscribed": .array([.string("config.changed")])]), to: inConn)
+
+                // 4. service.register
+                guard case .req(let id4, "service.register", _) = try Self.readEnvelope(from: inConn) else {
+                    throw OwoCtlError.invalidFrame("expected service.register")
+                }
+                try Self.writeEnvelope(.resOk(id: id4, result: [
+                    "registered": .bool(true),
+                    "service_id": .string("speak"),
+                    "registry_rev": .int(1),
+                ]), to: inConn)
+
+                // 5. Auto-heal config.set clearing stale speak.skin -> "auto" after service.register!
+                guard case .req(let id5, "config.set", let p5) = try Self.readEnvelope(from: inConn),
+                      case .array(let entries)? = p5["entries"]
+                else {
+                    throw OwoCtlError.invalidFrame("expected stale speak.skin auto-heal config.set after service.register")
+                }
+                for item in entries {
+                    if let key = item.objectValue?["key"]?.stringValue,
+                       let val = item.objectValue?["value"]?.stringValue {
+                        healedEntries.append("\(key)=\(val)")
+                    }
+                }
+                configState.clearStaleSpeakSkin()
+                try Self.writeEnvelope(.resOk(id: id5, result: ["ok": .bool(true)]), to: inConn)
+
+                let outGroup = DispatchGroup()
+                outGroup.enter()
+                DispatchQueue.global().async {
+                    defer { outGroup.leave() }
+                    do {
+                        let outConn = try server.acceptVerified(timeoutMs: 5_000)
+                        defer { outConn.close() }
+                        guard case .req(let oid, "hello", _) = try Self.readEnvelope(from: outConn) else {
+                            throw OwoCtlError.invalidFrame("expected outbound hello")
+                        }
+                        try Self.writeEnvelope(.resOk(id: oid, result: Self.helloResultPayload(sessionId: "ses_0000000000000092")), to: outConn)
+                        outboundReady.signal()
+
+                        // Expect config.get (config.changed -> fun), then outbound config.set from speak.skin_set("native-minimal").
+                        for _ in 0..<2 {
+                            let req = try Self.readEnvelope(from: outConn)
+                            switch req {
+                            case .req(let rid, "config.get", _):
+                                try Self.writeEnvelope(.resOk(id: rid, result: configState.wireResult()), to: outConn)
+                            case .req(let rid, "config.set", let cp):
+                                if case .array(let setEntries)? = cp["entries"] {
+                                    for item in setEntries {
+                                        if let key = item.objectValue?["key"]?.stringValue,
+                                           let val = item.objectValue?["value"]?.stringValue {
+                                            outboundGlobalWrites.append("\(key)=\(val)")
+                                        }
+                                    }
+                                }
+                                try Self.writeEnvelope(.resOk(id: rid, result: ["ok": .bool(true)]), to: outConn)
+                            default:
+                                throw OwoCtlError.invalidFrame("unexpected outbound request: \(req)")
+                            }
+                        }
+                        _ = stopOutbound.wait(timeout: .now() + 5.0)
+                    } catch {
+                        serverErr.set("outbound: \(error)")
+                    }
+                }
+
+                _ = outboundReady.wait(timeout: .now() + 5.0)
+                inboundReady.signal()
+
+                func awaitReply(reqID: UInt64) throws -> [String: JSONValue] {
+                    for _ in 0..<16 {
+                        let env = try Self.readEnvelope(from: inConn)
+                        switch env {
+                        case .resOk(let id, let result) where id == reqID:
+                            return result
+                        case .req(let pubID, "state.publish", _):
+                            try Self.writeEnvelope(.resOk(id: pubID, result: ["ok": .bool(true)]), to: inConn)
+                        default:
+                            throw OwoCtlError.invalidFrame("expected resOk(\(reqID)), got \(env)")
+                        }
+                    }
+                    throw OwoCtlError.invalidFrame("timed out awaiting resOk(\(reqID))")
+                }
+
+                // Trigger config.changed switching global display.mode -> "fun".
+                configState.update(displayMode: "fun", encrypt: false, computeUnits: "cpuAndNeuralEngine", overlayTTLMs: 20_000, nativeMinimalOnly: false)
+                try Self.writeEnvelope(.notify(
+                    method: "config.changed",
+                    seq: 1,
+                    tsMs: 1_500,
+                    params: ["changed_keys": .array([.string("display.mode")])]
+                ), to: inConn)
+
+                // Control-plane RPC speak.skin_set("native-minimal") must write global display.mode="boring".
+                try Self.writeEnvelope(.req(
+                    id: 20,
+                    method: "service.call",
+                    params: [
+                        "service_id": .string("speak"),
+                        "action": .string("skin_set"),
+                        "arguments": .object(["skin": .string("native-minimal")]),
+                    ]
+                ), to: inConn)
+                let skinReply = try awaitReply(reqID: 20)
+                guard skinReply["skin"]?.stringValue == "native-minimal",
+                      skinReply["display_mode"]?.stringValue == "boring"
+                else {
+                    throw OwoCtlError.invalidFrame("unexpected speak.skin_set reply: \(skinReply)")
+                }
+
+                stopOutbound.signal()
+                outGroup.wait()
+            } catch {
+                serverErr.set("inbound: \(error)")
+            }
+            serverDone.fulfill()
+        }
+
+        let stack = try SpeakDaemonBootstrap.build(
+            options: SpeakCLIOptions(),
+            socketPath: sockPath,
+            vaultRoot: vaultRoot,
+            lkgConfigURL: lkgURL,
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path]
+        )
+        defer { stack.close() }
+
+        // Even though owod started with stale speak.skin="pixel-biome", global display.mode="boring" won immediately!
+        XCTAssertEqual(stack.skinRegistry.currentSkin.id, .nativeMinimal)
+        XCTAssertEqual(stack.skinRegistry.currentPalette, .nordClean)
+        XCTAssertEqual(stack.initialConfig.displayMode, "boring")
+        XCTAssertNil(stack.initialConfig.skinOverride, "connect auto-heal cleared stale speak.skin")
+        XCTAssertEqual(healedEntries.items, ["speak.skin=auto"])
+
+        let savedLKG = try XCTUnwrap(try SpeakRuntimeConfig.loadLKG(from: lkgURL))
+        XCTAssertNil(savedLKG.skinOverride)
+        XCTAssertEqual(savedLKG.skin, "native-minimal")
+
+        _ = inboundReady.wait(timeout: .now() + 5.0)
+        let inbound = try XCTUnwrap(stack.inboundSession)
+        try stack.dispatcher.serve(on: inbound, maxRequests: 1)
+
+        wait(for: [serverDone], timeout: 5.0)
+        XCTAssertNil(serverErr.get())
+        XCTAssertEqual(outboundGlobalWrites.items, ["display.mode=boring"])
+        XCTAssertEqual(stack.skinRegistry.currentSkin.id, .nativeMinimal)
+    }
+
+    func testReconnectAutoHealsStaleSpeakSkinRecoversRemoteErrorAndFailsClosedOnTransportDrop() throws {
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("owo-reconnect-heal-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let vaultRoot = tmpDir.appendingPathComponent("products/speak", isDirectory: true)
+        let lkgURL = vaultRoot.appendingPathComponent("lkg-config.json")
+        let sockPath = tmpDir.appendingPathComponent("owod.sock").path
+
+        // Start standalone with a dirty standalone setting (`speak.position=top`) before owod comes up.
+        let initialDirty = try SpeakRuntimeConfig.defaultConfig.updatingSpeakSetting(
+            key: "speak.position",
+            value: .string("top"),
+            markStandaloneDirty: true
+        )
+        try SpeakRuntimeConfig.saveLKG(initialDirty, to: lkgURL)
+
+        let warnings = LockedStringList()
+        let stack = try SpeakDaemonBootstrap.build(
+            options: SpeakCLIOptions(),
+            socketPath: sockPath,
+            vaultRoot: vaultRoot,
+            lkgConfigURL: lkgURL,
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path],
+            onStartupWarning: { warnings.append($0) }
+        )
+        defer { stack.close() }
+        XCTAssertTrue(stack.isStandalone)
+
+        // Bring up mock owod:
+        // Round 1 (reconnect): accepts standalone seed (`speak.position=top`), rejects `speak.skin=auto` with remoteError -> recovers cleanly!
+        // Round 2 (reconnect after detach): accepts `speak.skin=auto` -> heals cleanly, then Studio `applyGlobalDisplayMode("boring")` writes over outbound!
+        // Round 3 (reconnect after detach): drops inbound socket (EOF) during `speak.skin=auto` heal -> connectSessions fails closed (does NOT swallow transport error)!
+        let server = try UnixSocketListener.bind(path: sockPath)
+        defer { server.close() }
+
+        let seededKeys = LockedStringList()
+        let healedWrites = LockedStringList()
+        let outboundWrites = LockedStringList()
+        let serverErr = LockedStringBox()
+        let serverDone = expectation(description: "mock owod handled 3 reconnect rounds")
+
+        let configState = LockedConfigSnapshot(
+            displayMode: "boring",
+            displayBiome: "ancient-temple",
+            displayPalette: "nord-clean",
+            staleSpeakSkin: "pixel-biome",
+            encrypt: false,
+            computeUnits: "cpuAndNeuralEngine",
+            overlayTTLMs: 20_000,
+            nativeMinimalOnly: false
+        )
+
+        DispatchQueue.global().async {
+            do {
+                func handshakeInbound(conn: UnixSocketStream, sessionID: String) throws {
+                    guard case .req(let id1, "hello", _) = try Self.readEnvelope(from: conn) else {
+                        throw OwoCtlError.invalidFrame("expected hello")
+                    }
+                    try Self.writeEnvelope(.resOk(id: id1, result: Self.helloResultPayload(sessionId: sessionID)), to: conn)
+                    guard case .req(let id2, "config.get", _) = try Self.readEnvelope(from: conn) else {
+                        throw OwoCtlError.invalidFrame("expected config.get")
+                    }
+                    try Self.writeEnvelope(.resOk(id: id2, result: configState.wireResult()), to: conn)
+                    guard case .req(let id3, "events.subscribe", _) = try Self.readEnvelope(from: conn) else {
+                        throw OwoCtlError.invalidFrame("expected events.subscribe")
+                    }
+                    try Self.writeEnvelope(.resOk(id: id3, result: ["subscribed": .array([.string("config.changed")])]), to: conn)
+                    guard case .req(let id4, "service.register", _) = try Self.readEnvelope(from: conn) else {
+                        throw OwoCtlError.invalidFrame("expected service.register")
+                    }
+                    try Self.writeEnvelope(.resOk(id: id4, result: [
+                        "registered": .bool(true),
+                        "service_id": .string("speak"),
+                        "registry_rev": .int(1),
+                    ]), to: conn)
+                }
+
+                // --- Round 1: seed succeeds, separate stale speak.skin heal gets remoteError (must NOT lose seed!) ---
+                let in1 = try server.acceptVerified(timeoutMs: 5_000)
+                try handshakeInbound(conn: in1, sessionID: "ses_0000000000000101")
+                guard case .req(let s1, "config.set", let sp1) = try Self.readEnvelope(from: in1),
+                      case .array(let seedArr)? = sp1["entries"]
+                else {
+                    throw OwoCtlError.invalidFrame("expected standalone seed config.set")
+                }
+                for item in seedArr {
+                    if let k = item.objectValue?["key"]?.stringValue, let v = item.objectValue?["value"]?.stringValue {
+                        seededKeys.append("\(k)=\(v)")
+                    }
+                }
+                try Self.writeEnvelope(.resOk(id: s1, result: ["ok": .bool(true)]), to: in1)
+
+                guard case .req(let h1, "config.set", _) = try Self.readEnvelope(from: in1) else {
+                    throw OwoCtlError.invalidFrame("expected separate stale speak.skin heal config.set")
+                }
+                try Self.writeEnvelope(.resErr(
+                    id: h1,
+                    error: ErrorObject(code: .invalidParams, message: "deprecated speak.skin rejected", retryable: false)
+                ), to: in1)
+
+                let out1 = try server.acceptVerified(timeoutMs: 5_000)
+                guard case .req(let o1, "hello", _) = try Self.readEnvelope(from: out1) else {
+                    throw OwoCtlError.invalidFrame("expected outbound hello 1")
+                }
+                try Self.writeEnvelope(.resOk(id: o1, result: Self.helloResultPayload(sessionId: "ses_0000000000000102")), to: out1)
+                in1.close()
+                out1.close()
+
+                // --- Round 2: reconnect auto-heals speak.skin=auto cleanly, then accepts outbound display.mode write ---
+                let in2 = try server.acceptVerified(timeoutMs: 5_000)
+                defer { in2.close() }
+                try handshakeInbound(conn: in2, sessionID: "ses_0000000000000103")
+                guard case .req(let h2, "config.set", let hp2) = try Self.readEnvelope(from: in2),
+                      case .array(let healArr)? = hp2["entries"]
+                else {
+                    throw OwoCtlError.invalidFrame("expected round 2 speak.skin heal config.set")
+                }
+                for item in healArr {
+                    if let k = item.objectValue?["key"]?.stringValue, let v = item.objectValue?["value"]?.stringValue {
+                        healedWrites.append("\(k)=\(v)")
+                    }
+                }
+                configState.clearStaleSpeakSkin()
+                try Self.writeEnvelope(.resOk(id: h2, result: ["ok": .bool(true)]), to: in2)
+
+                let out2 = try server.acceptVerified(timeoutMs: 5_000)
+                defer { out2.close() }
+                guard case .req(let o2, "hello", _) = try Self.readEnvelope(from: out2) else {
+                    throw OwoCtlError.invalidFrame("expected outbound hello 2")
+                }
+                try Self.writeEnvelope(.resOk(id: o2, result: Self.helloResultPayload(sessionId: "ses_0000000000000104")), to: out2)
+                guard case .req(let m2, "config.set", let mp2) = try Self.readEnvelope(from: out2),
+                      case .array(let modeArr)? = mp2["entries"]
+                else {
+                    throw OwoCtlError.invalidFrame("expected outbound display.mode config.set")
+                }
+                for item in modeArr {
+                    if let k = item.objectValue?["key"]?.stringValue, let v = item.objectValue?["value"]?.stringValue {
+                        outboundWrites.append("\(k)=\(v)")
+                    }
+                }
+                try Self.writeEnvelope(.resOk(id: m2, result: ["ok": .bool(true)]), to: out2)
+
+                // --- Round 3: transport EOF during stale speak.skin heal must fail closed ---
+                let in3 = try server.acceptVerified(timeoutMs: 5_000)
+                // Re-introduce stale speak.skin for round 3 transport-failure verification.
+                let staleState3 = LockedConfigSnapshot(
+                    displayMode: "boring",
+                    staleSpeakSkin: "pixel-biome",
+                    encrypt: false,
+                    computeUnits: "cpuAndNeuralEngine",
+                    overlayTTLMs: 20_000,
+                    nativeMinimalOnly: false
+                )
+                guard case .req(let r3_1, "hello", _) = try Self.readEnvelope(from: in3) else {
+                    throw OwoCtlError.invalidFrame("expected round 3 hello")
+                }
+                try Self.writeEnvelope(.resOk(id: r3_1, result: Self.helloResultPayload(sessionId: "ses_0000000000000105")), to: in3)
+                guard case .req(let r3_2, "config.get", _) = try Self.readEnvelope(from: in3) else {
+                    throw OwoCtlError.invalidFrame("expected round 3 config.get")
+                }
+                try Self.writeEnvelope(.resOk(id: r3_2, result: staleState3.wireResult()), to: in3)
+                guard case .req(let r3_3, "events.subscribe", _) = try Self.readEnvelope(from: in3) else {
+                    throw OwoCtlError.invalidFrame("expected round 3 events.subscribe")
+                }
+                try Self.writeEnvelope(.resOk(id: r3_3, result: ["subscribed": .array([.string("config.changed")])]), to: in3)
+                guard case .req(let r3_4, "service.register", _) = try Self.readEnvelope(from: in3) else {
+                    throw OwoCtlError.invalidFrame("expected round 3 service.register")
+                }
+                try Self.writeEnvelope(.resOk(id: r3_4, result: [
+                    "registered": .bool(true),
+                    "service_id": .string("speak"),
+                    "registry_rev": .int(1),
+                ]), to: in3)
+                _ = try Self.readEnvelope(from: in3) // read heal config.set, then drop connection (EOF)!
+                in3.close()
+            } catch {
+                serverErr.set("server: \(error)")
+            }
+            serverDone.fulfill()
+        }
+
+        // Round 1: reconnect succeeds despite remoteError on speak.skin heal, AND standalone seed succeeded!
+        var machine = ReconnectMachine(seed: 1)
+        _ = try stack.reconnectToOwod(machine: &machine)
+        XCTAssertEqual(seededKeys.items, ["speak.position=top"])
+        XCTAssertEqual(stack.dispatcher.latestConfig.skin, "native-minimal")
+        XCTAssertEqual(stack.dispatcher.latestConfig.skinOverride, "pixel-biome")
+        XCTAssertTrue(warnings.items.contains { $0.contains("clear stale speak.skin") })
+
+        // Round 2: detach + reconnect auto-heals speak.skin=auto cleanly, and Studio applyGlobalDisplayMode writes over outbound!
+        stack.detachSessions()
+        XCTAssertTrue(stack.isStandalone)
+        _ = try stack.reconnectToOwod(machine: &machine)
+        XCTAssertEqual(healedWrites.items, ["speak.skin=auto"])
+        XCTAssertNil(stack.dispatcher.latestConfig.skinOverride)
+        _ = try stack.dispatcher.applyGlobalDisplayMode("boring")
+        XCTAssertEqual(outboundWrites.items, ["display.mode=boring"])
+
+        // Round 3: detach + reconnect fails closed on transport EOF during heal (does NOT return a dead inbound socket).
+        stack.detachSessions()
+        XCTAssertThrowsError(try stack.reconnectToOwod(machine: &machine)) { err in
+            guard case OwoCtlError.invalidFrame(let msg) = err else {
+                XCTFail("expected OwoCtlError.invalidFrame(EOF) on dropped heal socket, got \(err)")
+                return
+            }
+            XCTAssertTrue(msg.contains("EOF"))
+        }
+        XCTAssertTrue(stack.isStandalone, "failed reconnect must keep stack detached")
+
+        wait(for: [serverDone], timeout: 5.0)
+        XCTAssertNil(serverErr.get())
     }
 
     func testStandaloneLKGFallbackAndFailClosedSocketTamperGuard() throws {
@@ -3118,24 +3536,39 @@ private final class LockedSkinIDList: @unchecked Sendable {
 
 private final class LockedConfigSnapshot: @unchecked Sendable {
     private let lock = NSLock()
-    private var skin: String
+    private var displayMode: String
+    private var displayBiome: String
+    private var displayPalette: String
+    private var staleSpeakSkin: String?
     private var encrypt: Bool
     private var computeUnits: String
     private var overlayTTLMs: UInt64
     private var nativeMinimalOnly: Bool
     private var rev: Int64 = 1
 
-    init(skin: String, encrypt: Bool, computeUnits: String, overlayTTLMs: UInt64, nativeMinimalOnly: Bool) {
-        self.skin = skin
+    init(
+        displayMode: String,
+        displayBiome: String = "ancient-temple",
+        displayPalette: String = "slate-dark",
+        staleSpeakSkin: String? = nil,
+        encrypt: Bool,
+        computeUnits: String,
+        overlayTTLMs: UInt64,
+        nativeMinimalOnly: Bool
+    ) {
+        self.displayMode = displayMode
+        self.displayBiome = displayBiome
+        self.displayPalette = displayPalette
+        self.staleSpeakSkin = staleSpeakSkin
         self.encrypt = encrypt
         self.computeUnits = computeUnits
         self.overlayTTLMs = overlayTTLMs
         self.nativeMinimalOnly = nativeMinimalOnly
     }
 
-    func update(skin: String, encrypt: Bool, computeUnits: String, overlayTTLMs: UInt64, nativeMinimalOnly: Bool) {
+    func update(displayMode: String, encrypt: Bool, computeUnits: String, overlayTTLMs: UInt64, nativeMinimalOnly: Bool) {
         lock.withLock {
-            self.skin = skin
+            self.displayMode = displayMode
             self.encrypt = encrypt
             self.computeUnits = computeUnits
             self.overlayTTLMs = overlayTTLMs
@@ -3144,18 +3577,31 @@ private final class LockedConfigSnapshot: @unchecked Sendable {
         }
     }
 
+    func clearStaleSpeakSkin() {
+        lock.withLock {
+            self.staleSpeakSkin = "auto"
+            self.rev += 1
+        }
+    }
+
     func wireResult() -> [String: JSONValue] {
         lock.withLock {
-            [
+            var cfg: [String: JSONValue] = [
+                "display.mode": .string(displayMode),
+                "display.biome": .string(displayBiome),
+                "display.palette": .string(displayPalette),
+                "speak.encrypt": .bool(encrypt),
+                "speak.compute_units": .string(computeUnits),
+                "speak.overlay_ttl_ms": JSONValue.fromUInt64(overlayTTLMs),
+                "speak.native_minimal_only": .bool(nativeMinimalOnly),
+            ]
+            if let staleSpeakSkin {
+                cfg["speak.skin"] = .string(staleSpeakSkin)
+            }
+            return [
                 "config_rev": .int(rev),
                 "file": .string("config"),
-                "config": .object([
-                    "speak.skin": .string(skin),
-                    "speak.encrypt": .bool(encrypt),
-                    "speak.compute_units": .string(computeUnits),
-                    "speak.overlay_ttl_ms": JSONValue.fromUInt64(overlayTTLMs),
-                    "speak.native_minimal_only": .bool(nativeMinimalOnly),
-                ]),
+                "config": .object(cfg),
             ]
         }
     }
