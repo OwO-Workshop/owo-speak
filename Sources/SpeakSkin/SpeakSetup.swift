@@ -52,6 +52,17 @@ public enum SpeakSetupTarget: String, Sendable, CaseIterable {
             return ["speak.camera_overlay"]
         }
     }
+
+    /// Canonical `owo-authd` `PERMISSION_CATALOG` slug, or `nil` for non-TCC targets.
+    public var authdPermissionID: String? {
+        switch self {
+        case .microphone: return "microphone"
+        case .speech: return "speech_recognition"
+        case .accessibility: return "accessibility"
+        case .camera: return "camera"
+        case .cameraExtension: return nil
+        }
+    }
 }
 
 public enum SpeakPermissionMode: String, Sendable, CaseIterable {
@@ -84,11 +95,63 @@ public enum SpeakPermission: String, Sendable {
 }
 
 public struct SpeakPermissionsSnapshot: Sendable, Hashable {
+    public static let canonicalBundleId = "dev.owo-workshop.owo-speak"
+
     public let microphone, speech, accessibility, camera: SpeakPermission
     public var micGranted: Bool { microphone == .granted }
     public var speechGranted: Bool { speech == .granted }
     public var accessibilityTrusted: Bool { accessibility == .granted }
     public var cameraGranted: Bool { camera == .granted }
+
+    private func permissionStatus(for target: SpeakSetupTarget) -> SpeakPermission? {
+        switch target {
+        case .microphone: return microphone
+        case .speech: return speech
+        case .accessibility: return accessibility
+        case .camera: return camera
+        case .cameraExtension: return nil
+        }
+    }
+
+    /// Filtered `(permission, status)` pairs sent to `owo-authd` via `auth.perm_report`.
+    /// Omits optional (`!required`) `.notDetermined` entries (e.g. unused Camera Overlay) so healthy Macs
+    /// do not pin `auth:permissions.local` to `SummaryState::Alert`.
+    private func authReportPairs() -> [(id: String, status: SpeakPermission)] {
+        SpeakSetupTarget.allCases.compactMap { target in
+            guard let authdID = target.authdPermissionID,
+                  let status = permissionStatus(for: target)
+            else { return nil }
+            if !target.isRequired && status == .notDetermined {
+                return nil
+            }
+            return (authdID, status)
+        }
+    }
+
+    /// Compares only the `(id, status)` pairs reported to `owo-authd` via `auth.perm_report`.
+    public func isAuthReportEquivalent(to other: SpeakPermissionsSnapshot) -> Bool {
+        let lhs = authReportPairs()
+        let rhs = other.authReportPairs()
+        guard lhs.count == rhs.count else { return false }
+        return zip(lhs, rhs).allSatisfy { $0.id == $1.id && $0.status == $1.status }
+    }
+
+    /// Encodes the canonical `owo-authd` `PermReportRequest` payload (`#[serde(deny_unknown_fields)]`):
+    /// `{"bundle_id": "dev.owo-workshop.owo-speak", "permissions": [{"permission": "...", "status": "..."}]}`.
+    public func authPermReportArguments(
+        bundleId: String = SpeakPermissionsSnapshot.canonicalBundleId
+    ) -> [String: JSONValue] {
+        let entries: [JSONValue] = authReportPairs().map { pair in
+            .object([
+                "permission": .string(pair.id),
+                "status": .string(pair.status.rawValue),
+            ])
+        }
+        return [
+            "bundle_id": .string(bundleId),
+            "permissions": .array(entries),
+        ]
+    }
 
     public init(microphone: SpeakPermission, speech: SpeakPermission, accessibility: SpeakPermission, camera: SpeakPermission) {
         self.microphone = microphone
@@ -508,8 +571,64 @@ public enum PendingUserAction: Sendable, Equatable {
     case startMeeting(title: String, language: String)
 }
 
+/// Structured fail-closed error returned when an `owod` RPC lacks required macOS TCC permissions.
+public struct SpeakPermissionDeniedError: Error, Sendable, Equatable, CustomStringConvertible {
+    public let action: String
+    public let missingPermissions: [SpeakSetupTarget]
+    public let statuses: [SpeakSetupTarget: SpeakPermission]
+
+    public init(
+        action: String,
+        missingPermissions: [SpeakSetupTarget],
+        statuses: [SpeakSetupTarget: SpeakPermission]
+    ) {
+        self.action = action
+        self.missingPermissions = missingPermissions
+        self.statuses = statuses
+    }
+
+    internal var settingsURLs: [String] {
+        missingPermissions.map(\.settingsURL)
+    }
+
+    internal var remediation: String {
+        let names = missingPermissions.map(\.label).joined(separator: ", ")
+        return "Allow \(names) via speak.request_permission or macOS System Settings -> Privacy & Security."
+    }
+
+    public var description: String {
+        let details = missingPermissions.map { target -> String in
+            let st = statuses[target]?.rawValue ?? SpeakPermission.denied.rawValue
+            return "\(target.label) (\(st))"
+        }.joined(separator: ", ")
+        return "PERMISSION_DENIED: \(details) required for \(action). \(remediation)"
+    }
+
+    public var errorObject: ErrorObject {
+        var permMap: [String: JSONValue] = [:]
+        for target in missingPermissions {
+            permMap[target.rawValue] = .string((statuses[target] ?? .denied).rawValue)
+        }
+        let message = description.utf8.count <= 1024 ? description : String(description.prefix(1000))
+        return ErrorObject(
+            code: .forbidden,
+            message: message,
+            retryable: false,
+            data: [
+                "action": .string(action),
+                "error_code": .string(SpeakErrorCode.permissionDenied.rawValue),
+                "missing_permissions": .array(missingPermissions.map { .string($0.rawValue) }),
+                "permissions": .object(permMap),
+                "settings_urls": .array(settingsURLs.map(JSONValue.string)),
+                "remediation": .string(remediation),
+            ]
+        )
+    }
+}
+
 /// Action-time TCC pre-flight guard with 60s `PendingUserAction` auto-resume TTL,
-/// Camera overlay/CMIO subscriber prompt guard, and Auto-Paste Accessibility prompt helper.
+/// non-prompting `owod` RPC pre-flight checks, Camera overlay/CMIO subscriber prompt guard,
+/// and Auto-Paste Accessibility prompt helper.
 public final class SpeakActionPermissionGuard: @unchecked Sendable {
     public static let defaultResumeTTLMs: UInt64 = 60_000
 
@@ -559,6 +678,40 @@ public final class SpeakActionPermissionGuard: @unchecked Sendable {
                 return nil
             }
             return entry.action
+        }
+    }
+
+    /// Non-prompting pre-flight for `owod` audio RPCs (`speak.dictation_start`, `speak.dictation_toggle` when idle,
+    /// `speak.meeting_start`). Never activates the app, triggers OS TCC dialogs, opens System Settings, or queues UI auto-resume.
+    public func preflightAudioForRPC(action: String) throws {
+        let snap = backend.snapshot()
+        var missing: [SpeakSetupTarget] = []
+        var statuses: [SpeakSetupTarget: SpeakPermission] = [:]
+        if !snap.micGranted {
+            missing.append(.microphone)
+            statuses[.microphone] = snap.microphone
+        }
+        if !snap.speechGranted {
+            missing.append(.speech)
+            statuses[.speech] = snap.speech
+        }
+        guard missing.isEmpty else {
+            onPermissionsChanged()
+            throw SpeakPermissionDeniedError(action: action, missingPermissions: missing, statuses: statuses)
+        }
+    }
+
+    /// Non-prompting pre-flight for `speak.camera_overlay_set(enabled: true)` over `owod`.
+    /// Never activates the app, triggers OS TCC dialogs, or opens System Settings.
+    public func preflightCameraForRPC(action: String) throws {
+        let snap = backend.snapshot()
+        guard snap.cameraGranted else {
+            onPermissionsChanged()
+            throw SpeakPermissionDeniedError(
+                action: action,
+                missingPermissions: [.camera],
+                statuses: [.camera: snap.camera]
+            )
         }
     }
 

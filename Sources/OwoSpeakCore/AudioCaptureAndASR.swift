@@ -352,11 +352,14 @@ public extension AudioCaptureSource {
 
 public enum AudioCaptureError: Error, Sendable, Equatable, CustomStringConvertible {
     case noInputDevice
+    case permissionDenied
 
     public var description: String {
         switch self {
         case .noInputDevice:
             return "No active microphone input format available (check System Settings -> Privacy & Security -> Microphone)."
+        case .permissionDenied:
+            return "Microphone permission is not authorized (grant access in System Settings -> Privacy & Security -> Microphone)."
         }
     }
 }
@@ -409,6 +412,8 @@ private final class LiveAVAudioEngineDriver: AudioCaptureEngineDriver, @unchecke
         let reusedExisting = (engine != nil)
         do {
             return try startEngine(onBuffer: onBuffer)
+        } catch AudioCaptureError.permissionDenied {
+            throw AudioCaptureError.permissionDenied
         } catch {
             // If a previously cached warm engine went stale (e.g., audio route switch), rebuild once cleanly.
             reset()
@@ -474,6 +479,10 @@ private final class LiveAVAudioEngineDriver: AudioCaptureEngineDriver, @unchecke
     }
 
     private func startEngine(onBuffer: @escaping @Sendable ([Float], Int) -> Void) throws -> Int {
+        // Defense-in-depth: fail closed before touching AVAudioEngine.inputNode so unguarded callers never trigger surprise TCC prompts.
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            throw AudioCaptureError.permissionDenied
+        }
         let audioEngine = ensureEngine()
         let input = audioEngine.inputNode
         let format = input.outputFormat(forBus: 0)

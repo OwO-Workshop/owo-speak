@@ -315,14 +315,14 @@ final class CameraBridgeTests: XCTestCase {
     func testCameraExtensionEntitlementsStrictlyMatchB1SysxAllowlist() throws {
         let dict = try loadPlistDictionary(at: "Packaging/OwOSpeakCameraExtension.entitlements")
         XCTAssertEqual(dict["com.apple.security.app-sandbox"] as? Bool, true)
-        let appGroups = try XCTUnwrap(dict["com.apple.security.application-groups"] as? [String])
-        XCTAssertFalse(appGroups.isEmpty)
-        XCTAssertTrue(appGroups.allSatisfy { !$0.contains("$(") && !$0.isEmpty })
+        XCTAssertNil(
+            dict["com.apple.security.application-groups"],
+            "Camera extension communicates via CMIO properties/streams only; unused iOS-style App Groups trigger macOS App Data TCC prompts"
+        )
 
-        // Strictly app-sandbox + application-groups ONLY (zero network, zero mic, zero camera, zero owod.sock).
+        // Strictly app-sandbox ONLY (zero network, zero mic, zero camera, zero owod.sock, zero unused App Groups).
         let exactExpectedKeys: Set<String> = [
             "com.apple.security.app-sandbox",
-            "com.apple.security.application-groups",
         ]
         XCTAssertEqual(Set(dict.keys), exactExpectedKeys)
     }
@@ -332,8 +332,10 @@ final class CameraBridgeTests: XCTestCase {
         XCTAssertEqual(dict["com.apple.developer.system-extension.install"] as? Bool, true)
         XCTAssertEqual(dict["com.apple.security.device.audio-input"] as? Bool, true)
         XCTAssertEqual(dict["com.apple.security.device.camera"] as? Bool, true)
-        let appGroups = try XCTUnwrap(dict["com.apple.security.application-groups"] as? [String])
-        XCTAssertFalse(appGroups.isEmpty)
+        XCTAssertNil(
+            dict["com.apple.security.application-groups"],
+            "Host app must not declare unused iOS-style App Groups (trips macOS 14/15 App Data TCC)"
+        )
 
         let forbiddenKeys: Set<String> = [
             "com.apple.security.network.client",

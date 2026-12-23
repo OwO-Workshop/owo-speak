@@ -112,3 +112,27 @@ resolve_team_id() {
   esac
   return 0
 }
+
+# Verifies that a signed bundle's Designated Requirement binds identifier + Team ID (quoted or unquoted,
+# because macOS csreq quotes digit-leading Team IDs and omits quotes on letter-leading Team IDs) and never pins cdhash.
+verify_dr_text() {
+  local dr_out="$1"
+  local expected_id="$2"
+  local expected_team="$3"
+  validate_team_id "$expected_team"
+  if ! printf '%s\n' "$dr_out" | grep -Fq "identifier \"$expected_id\"" \
+    || ! printf '%s\n' "$dr_out" | grep -Eq "certificate leaf\[subject\.OU\] = \"?${expected_team}\"?([[:space:]);]|$)" \
+    || printf '%s\n' "$dr_out" | grep -Eiq 'cdhash'; then
+    echo "ERROR: Designated Requirement verification failed (expected id='$expected_id', OU='$expected_team', zero cdhash): $dr_out" >&2
+    return 1
+  fi
+}
+
+verify_signed_bundle_dr() {
+  local bundle_path="$1"
+  local expected_id="$2"
+  local expected_team="$3"
+  local dr_out
+  dr_out="$(codesign -d -r - "$bundle_path" 2>&1)"
+  verify_dr_text "$dr_out" "$expected_id" "$expected_team"
+}
