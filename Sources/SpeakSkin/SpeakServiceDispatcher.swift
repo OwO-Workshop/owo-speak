@@ -1080,7 +1080,7 @@ fileprivate final class InboundPublishQueue: @unchecked Sendable {
         }
     }
 
-    fileprivate func signalWake() {
+    private func signalWake() {
         let wfd = lock.withLock { pipeWriteFD }
         guard wfd >= 0 else { return }
         var byte: UInt8 = 1
@@ -1210,11 +1210,6 @@ public final class SpeakDaemonStack: @unchecked Sendable {
     public var registration: RegisterResult? { sessionBridge.registration }
     public var isStandalone: Bool { inboundSession == nil }
 
-    /// Wakes a blocked `serve` poll loop via the self-pipe so shutdown returns promptly at `timeoutMs: -1`.
-    public func wakeInboundServe() {
-        inboundPublishQueue.signalWake()
-    }
-
     /// Closes active `owod` sessions, clears attached RMS streams, and falls back to standalone local overlay leases until reconnected.
     public func detachSessions() {
         controller.detachAllRmsShmStreams()
@@ -1223,7 +1218,6 @@ public final class SpeakDaemonStack: @unchecked Sendable {
         )
         dynamicBroker.setLiveBroker(nil)
         sessionBridge.replace(inbound: nil, outbound: nil, hello: nil, registration: nil)
-        inboundPublishQueue.signalWake()
         dispatcher.resetStaleSkinHealGuard()
     }
 
@@ -1468,7 +1462,7 @@ public enum SpeakDaemonBootstrap {
                 asrEngine = SpeakXPCClient(
                     mode: .liveXPC(serviceName: xpcServiceName),
                     computeUnitsName: runtimeConfig.computeUnits,
-                    timeoutSeconds: 5.0
+                    timeoutSeconds: 15.0
                 )
             }
 

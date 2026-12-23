@@ -433,18 +433,24 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
             return queued
         }
 
-        // Wait for socket readability outside ioLock so concurrent state.publish/outbound RPCs never stall.
-        let readable: Bool
-        if timeoutMs < 0, let unix = rawTransport as? UnixSocketStream {
-            readable = try pollUnixReadableInfinite(unix)
-        } else {
-            readable = try rawTransport.pollReadable(timeoutMs: timeoutMs)
-        }
-        if !readable {
-            return nil
+        // Wait for socket readability outside ioLock when blocking so concurrent outbound RPCs never stall.
+        // For `timeoutMs == 0`, skip unlocked pollReadable and check under ioLock directly to avoid racing `close()`.
+        if timeoutMs != 0 {
+            let readable: Bool
+            if let unix = rawTransport as? UnixSocketStream {
+                readable = try pollUnix(unix, timeoutMs: timeoutMs, wakeFD: nil)
+            } else {
+                readable = try rawTransport.pollReadable(timeoutMs: timeoutMs)
+            }
+            if !readable {
+                return nil
+            }
         }
 
         return try ioLock.withLock {
+            if isClosed {
+                throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
+            }
             if !bufferedFrames.isEmpty {
                 return bufferedFrames.removeFirst()
             }
@@ -461,11 +467,14 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
         }
     }
 
-    private func pollUnixReadableInfinite(_ unix: UnixSocketStream) throws -> Bool {
+    /// Single POSIX `poll(2)` loop shared by `waitForNextFrame` and `waitForNextFrameOrWake`.
+    /// Returns `true` when the socket is readable/hung up, or `false` on timeout or self-pipe wakeup.
+    fileprivate func pollUnix(_ unix: UnixSocketStream, timeoutMs: Int32, wakeFD: Int32?) throws -> Bool {
         let (sockFD, closed) = ioLock.withLock { (unix.fd, isClosed) }
         guard !closed, sockFD >= 0 else {
             throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
         }
+        let pollTimeout: Int32 = timeoutMs < 0 ? -1 : timeoutMs
         var pfds: [pollfd] = [pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0)]
         let closeIdx: Int?
         if closePipeReadFD >= 0 {
@@ -474,23 +483,40 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
         } else {
             closeIdx = nil
         }
+        let wakeIdx: Int?
+        if let wakeFD, wakeFD >= 0 {
+            wakeIdx = pfds.count
+            pfds.append(pollfd(fd: wakeFD, events: Int16(POLLIN), revents: 0))
+        } else {
+            wakeIdx = nil
+        }
         while true {
-            let rc = Darwin.poll(&pfds, nfds_t(pfds.count), -1)
-            if rc > 0 {
-                if let closeIdx, (pfds[closeIdx].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
-                    throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
-                }
-                if (pfds[0].revents & Int16(POLLNVAL)) != 0 {
-                    throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
-                }
-                return true
+            let rc = Darwin.poll(&pfds, nfds_t(pfds.count), pollTimeout)
+            if rc < 0 {
+                let code = errno
+                if code == EINTR { continue }
+                throw OwoCtlError.ioError(context: "poll", code: code, message: String(cString: Darwin.strerror(code)))
             }
             if rc == 0 {
                 return false
             }
-            let code = errno
-            if code == EINTR { continue }
-            throw OwoCtlError.ioError(context: "poll", code: code, message: String(cString: Darwin.strerror(code)))
+            if let closeIdx, (pfds[closeIdx].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
+            }
+            if let wakeIdx, let wakeFD {
+                let wakeEvents = pfds[wakeIdx].revents
+                if (wakeEvents & Int16(POLLIN)) != 0 {
+                    var drain = [UInt8](repeating: 0, count: 64)
+                    while Darwin.read(wakeFD, &drain, drain.count) > 0 {}
+                }
+                if (wakeEvents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                    throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "wake pipe closed")
+                }
+            }
+            if (pfds[0].revents & Int16(POLLNVAL)) != 0 {
+                throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
+            }
+            return (pfds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0
         }
     }
 
@@ -537,51 +563,10 @@ public extension OwoSpeakCtlSession where Transport == UnixSocketStream {
         if hasBufferedIncoming {
             return try waitForNextFrame(timeoutMs: 0)
         }
-        let (sockFD, closed) = ioLock.withLock { (rawTransport.fd, isClosed) }
-        guard !closed, sockFD >= 0 else {
-            throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
-        }
-        let pollTimeout: Int32 = timeoutMs < 0 ? -1 : timeoutMs
-        var pfds: [pollfd] = [pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0)]
-        let closeIdx: Int?
-        if closePipeReadFD >= 0 {
-            closeIdx = pfds.count
-            pfds.append(pollfd(fd: closePipeReadFD, events: Int16(POLLIN), revents: 0))
-        } else {
-            closeIdx = nil
-        }
-        let wakeIdx: Int?
-        if let wakeFD, wakeFD >= 0 {
-            wakeIdx = pfds.count
-            pfds.append(pollfd(fd: wakeFD, events: Int16(POLLIN), revents: 0))
-        } else {
-            wakeIdx = nil
-        }
-        while true {
-            let rc = Darwin.poll(&pfds, nfds_t(pfds.count), pollTimeout)
-            if rc < 0 {
-                let code = errno
-                if code == EINTR { continue }
-                throw OwoCtlError.ioError(context: "poll", code: code, message: String(cString: Darwin.strerror(code)))
-            }
-            if rc == 0 {
-                return nil
-            }
-            if let closeIdx, (pfds[closeIdx].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
-                throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
-            }
-            if let wakeIdx, let wakeFD, (pfds[wakeIdx].revents & Int16(POLLIN)) != 0 {
-                var drain = [UInt8](repeating: 0, count: 64)
-                while Darwin.read(wakeFD, &drain, drain.count) > 0 {}
-            }
-            if (pfds[0].revents & Int16(POLLNVAL)) != 0 {
-                throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
-            }
-            if (pfds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
-                return try waitForNextFrame(timeoutMs: 0)
-            }
+        guard try pollUnix(rawTransport, timeoutMs: timeoutMs, wakeFD: wakeFD) else {
             return nil
         }
+        return try waitForNextFrame(timeoutMs: 0)
     }
 
     /// Sends one verified FD with its 4-byte BE `stream_id` tag via Darwin `SCM_RIGHTS`.

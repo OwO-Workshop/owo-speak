@@ -231,6 +231,12 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
         XCTAssertEqual(driver.startCount, 2)
         driver.emitTap(samples: [0.5, -0.5], sampleRateHz: 48_000)
         XCTAssertEqual(source.stopCapture(), [0.5, -0.5])
+
+        // Failed startCapture on a warm engine resets cleanly so no un-timed warm engine lingers.
+        driver.failNextStart = true
+        XCTAssertThrowsError(try source.startCapture { _ in })
+        XCTAssertFalse(source.isWarm)
+        XCTAssertEqual(driver.resetCount, 2)
     }
 
     func testAVAudioEngineCaptureSourceAutoEvictsAfterIdleTimeoutAndCancelsOnRestart() throws {
@@ -312,6 +318,14 @@ final class AudioWarmupAndBufferPaddingTests: XCTestCase {
         XCTAssertEqual(driver.resetCount, 1)
         XCTAssertFalse(audio.isWarm)
         XCTAssertEqual(spyASR.evictCount, 1)
+
+        // While a meeting is active, memory pressure must NOT evict.
+        _ = try controller.startMeeting(title: "Sync")
+        monitor.simulatePressureEvent()
+        XCTAssertEqual(driver.resetCount, 1)
+        XCTAssertEqual(spyASR.evictCount, 1)
+        driver.emitTap(samples: [0.25, -0.25], sampleRateHz: 16_000)
+        _ = try controller.stopMeeting()
 
         // After stop(), simulated pressure events no-op.
         monitor.stop()
@@ -460,9 +474,15 @@ private final class MockAudioCaptureEngineDriver: AudioCaptureEngineDriver, @unc
     private var _startCount = 0
     private var _stopAndKeepWarmCount = 0
     private var _resetCount = 0
+    private var _failNextStart = false
 
     init(sampleRateHz: Int) {
         self.sampleRateHz = sampleRateHz
+    }
+
+    var failNextStart: Bool {
+        get { lock.withLock { _failNextStart } }
+        set { lock.withLock { _failNextStart = newValue } }
     }
 
     var prepareCount: Int { lock.withLock { _prepareCount } }
@@ -483,7 +503,11 @@ private final class MockAudioCaptureEngineDriver: AudioCaptureEngineDriver, @unc
     }
 
     func start(onBuffer: @escaping @Sendable ([Float], Int) -> Void) throws -> Int {
-        lock.withLock {
+        try lock.withLock {
+            if _failNextStart {
+                _failNextStart = false
+                throw AudioCaptureError.noInputDevice
+            }
             running = true
             activeTap = onBuffer
             lastCapturedTap = onBuffer

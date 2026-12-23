@@ -739,6 +739,18 @@ final class HardMuteAndVaultTests: XCTestCase {
         let postIdleRes = try autoUnloadEngine.transcribe(samples: speechSamples, sampleRateHz: 16_000, language: "en")
         XCTAssertEqual(postIdleRes.text, "reloaded coreml transcript")
         XCTAssertTrue(autoUnloadEngine.isModelLoaded)
+
+        // 4. Non-finite idleUnloadSeconds (`.infinity`) must never trap on Double->Int leeway conversion.
+        let infiniteIdleEngine = try CoreMLANEASREngine(
+            computeMode: .cpuAndNeuralEngine,
+            modelURL: installedModelURL,
+            searchedModelPaths: [tmpDir.path],
+            loadEagerly: true,
+            idleUnloadSeconds: .infinity
+        )
+        XCTAssertTrue(infiniteIdleEngine.isModelLoaded)
+        infiniteIdleEngine.unloadModel()
+        XCTAssertFalse(infiniteIdleEngine.isModelLoaded)
     }
 
     func testSnippetsVaultCRUDPlaintextAndOwoeToggleCleanupAndSymlinkFailClosed() throws {

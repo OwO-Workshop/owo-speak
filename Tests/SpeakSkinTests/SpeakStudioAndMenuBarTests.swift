@@ -768,7 +768,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
     }
 
     @MainActor
-    func testLazySpeakStudioWindowHostDefersInstantiationUntilOpenOrToggleAndSyncsCachedUpdates() throws {
+    func testLazySpeakStudioWindowHostDefersInstantiationUntilOpenOrToggleAndSyncsLiveUpdates() throws {
         let tmpDir = try makeTempDir("owo-lazy-studio")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let stack = try makeTestStack(tmpDir: tmpDir)
@@ -776,16 +776,22 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
             throw OwoCtlError.invalidParams("unexpected RPC")
         }
 
+        var liveSkin: any SpeakSkin = NativeMinimalSkin()
+        var liveConfig: SpeakRuntimeConfig = .defaultConfig
+        var liveState: SpeakState = .idle
+
         var createCount = 0
         let host = LazySpeakStudioWindowHost {
             createCount += 1
             let vm = SpeakStudioViewModel(
                 actions: actions,
-                skin: NativeMinimalSkin(),
-                config: .defaultConfig,
-                onUpdateSetting: { _, _ in .defaultConfig }
+                skin: liveSkin,
+                config: liveConfig,
+                onUpdateSetting: { _, _ in liveConfig }
             )
-            return SpeakStudioWindowController(viewModel: vm, isPanelVisible: { vm.isVisible }, isAppActive: { true })
+            let created = SpeakStudioWindowController(viewModel: vm, isPanelVisible: { vm.isVisible }, isAppActive: { true })
+            created.apply(state: liveState, activeMeeting: nil)
+            return created
         }
 
         // Boot + updates while never opened must NOT instantiate SpeakStudioWindowController.
@@ -793,25 +799,29 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertEqual(createCount, 0)
         host.close()
         host.refreshCameraExtensionStatus()
-        let funSkin = PixelBiomeSkin(biome: .cyberArcade)
-        let updatedConfig = SpeakRuntimeConfig(displayMode: "fun", displayBiome: "cyber-arcade")
-        let listeningState = SpeakState.listening(rmsBands: [0.2, 0.3], elapsedMs: 120, activeTarget: "Editor")
-        host.apply(config: updatedConfig, isNativeMinimalOnlyEnforced: false)
-        host.apply(skin: funSkin)
-        host.apply(state: listeningState, activeMeeting: nil)
+        liveSkin = PixelBiomeSkin(biome: .cyberArcade)
+        liveConfig = SpeakRuntimeConfig(displayMode: "fun", displayBiome: "cyber-arcade")
+        liveState = SpeakState.listening(rmsBands: [0.2, 0.3], elapsedMs: 120, activeTarget: "Editor")
+        host.apply(config: liveConfig, isNativeMinimalOnlyEnforced: false)
+        host.apply(skin: liveSkin)
+        host.apply(state: liveState, activeMeeting: nil)
         XCTAssertFalse(host.isInstantiated)
         XCTAssertEqual(createCount, 0)
 
-        // First open(tab:) instantiates once and syncs all cached config/skin/state updates.
+        // First open(tab:) instantiates once with live state/skin/config and forwards subsequent updates.
         host.open(tab: .settings, activateApp: false)
         XCTAssertTrue(host.isInstantiated)
         XCTAssertEqual(createCount, 1)
         let created = try XCTUnwrap(host.currentController)
         XCTAssertEqual(created.viewModel.selectedTab, .settings)
         XCTAssertEqual(created.viewModel.skin.id, .pixelBiome)
-        XCTAssertEqual(created.viewModel.config, updatedConfig)
-        XCTAssertEqual(created.viewModel.speakState, listeningState)
+        XCTAssertEqual(created.viewModel.config, liveConfig)
+        XCTAssertEqual(created.viewModel.speakState, liveState)
         XCTAssertTrue(created.isVisible)
+
+        let postOpenState: SpeakState = .idle
+        host.apply(state: postOpenState, activeMeeting: nil)
+        XCTAssertEqual(created.viewModel.speakState, postOpenState)
 
         // Subsequent open/toggle/close reuse the single instance without re-instantiating.
         host.toggle(activateApp: false)

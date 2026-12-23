@@ -1675,13 +1675,11 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
 }
 
 /// Defers `SpeakStudioWindowController` (and `NSPanel`/AppKit layer) allocation until the first `open` or `toggle`.
+/// Factories are expected to read live state/skin/config on instantiation, so updates before instantiation are no-ops.
 @MainActor
 public final class LazySpeakStudioWindowHost {
     private var factory: (@MainActor () -> SpeakStudioWindowController)?
     private var controller: SpeakStudioWindowController?
-    private var pendingState: (state: SpeakState, activeMeeting: MeetingSession?)?
-    private var pendingSkin: (any SpeakSkin)?
-    private var pendingConfig: (config: SpeakRuntimeConfig, isNativeMinimalOnlyEnforced: Bool)?
 
     public init(factory: (@MainActor () -> SpeakStudioWindowController)? = nil) {
         self.factory = factory
@@ -1714,27 +1712,15 @@ public final class LazySpeakStudioWindowHost {
     }
 
     public func apply(state: SpeakState, activeMeeting: MeetingSession?) {
-        if let controller {
-            controller.apply(state: state, activeMeeting: activeMeeting)
-        } else {
-            pendingState = (state, activeMeeting)
-        }
+        controller?.apply(state: state, activeMeeting: activeMeeting)
     }
 
     public func apply(skin: any SpeakSkin) {
-        if let controller {
-            controller.apply(skin: skin)
-        } else {
-            pendingSkin = skin
-        }
+        controller?.apply(skin: skin)
     }
 
     public func apply(config: SpeakRuntimeConfig, isNativeMinimalOnlyEnforced: Bool) {
-        if let controller {
-            controller.apply(config: config, isNativeMinimalOnlyEnforced: isNativeMinimalOnlyEnforced)
-        } else {
-            pendingConfig = (config, isNativeMinimalOnlyEnforced)
-        }
+        controller?.apply(config: config, isNativeMinimalOnlyEnforced: isNativeMinimalOnlyEnforced)
     }
 
     public func refreshCameraExtensionStatus() {
@@ -1745,9 +1731,6 @@ public final class LazySpeakStudioWindowHost {
         controller?.close()
         controller = nil
         factory = nil
-        pendingState = nil
-        pendingSkin = nil
-        pendingConfig = nil
     }
 
     private func getOrCreateController() -> SpeakStudioWindowController? {
@@ -1757,21 +1740,6 @@ public final class LazySpeakStudioWindowHost {
         guard let factory else { return nil }
         let created = factory()
         controller = created
-        if let pendingConfig {
-            self.pendingConfig = nil
-            created.apply(
-                config: pendingConfig.config,
-                isNativeMinimalOnlyEnforced: pendingConfig.isNativeMinimalOnlyEnforced
-            )
-        }
-        if let pendingSkin {
-            self.pendingSkin = nil
-            created.apply(skin: pendingSkin)
-        }
-        if let pendingState {
-            self.pendingState = nil
-            created.apply(state: pendingState.state, activeMeeting: pendingState.activeMeeting)
-        }
         return created
     }
 }

@@ -1134,6 +1134,48 @@ final class OwoCtlAndSocketTests: XCTestCase {
         session.close()
         wait(for: [closeDone], timeout: 2.0)
         XCTAssertNotNil(closeErr.get(), "closed socket must fail waitForNextFrameOrWake cleanly")
+
+        // 5. Peer EOF (`serverConn2.close()`) unblocks an infinite waitForNextFrameOrWake(-1) cleanly.
+        let acceptedSem2 = DispatchSemaphore(value: 0)
+        let serverConnBox2 = StreamBox()
+        let acceptErr2 = LockedErrorBox()
+        DispatchQueue.global().async {
+            do {
+                serverConnBox2.set(try server.acceptVerified())
+            } catch {
+                acceptErr2.set(error)
+            }
+            acceptedSem2.signal()
+        }
+        let session2 = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath)
+        defer { session2.close() }
+        XCTAssertEqual(acceptedSem2.wait(timeout: .now() + 5.0), .success)
+        if let err = acceptErr2.get() { XCTFail("accept2 failed: \(err)") }
+        let serverConn2 = try XCTUnwrap(serverConnBox2.get())
+
+        let eofDone = expectation(description: "peer EOF unblocked infinite poll")
+        let eofErr = LockedErrorBox()
+        DispatchQueue.global().async {
+            do {
+                _ = try session2.waitForNextFrameOrWake(timeoutMs: -1, wakeFD: wakeReadFD)
+            } catch {
+                eofErr.set(error)
+            }
+            eofDone.fulfill()
+        }
+        Thread.sleep(forTimeInterval: 0.03)
+        serverConn2.close()
+        wait(for: [eofDone], timeout: 2.0)
+        XCTAssertNotNil(eofErr.get(), "peer EOF must fail waitForNextFrameOrWake cleanly")
+
+        // 6. Closed wake pipe (POLLHUP) throws instead of spinning at 100% CPU.
+        var closedWakePipe: [Int32] = [-1, -1]
+        XCTAssertEqual(Darwin.pipe(&closedWakePipe), 0)
+        _ = Darwin.close(closedWakePipe[1])
+        defer { _ = Darwin.close(closedWakePipe[0]) }
+        let session3 = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath)
+        defer { session3.close() }
+        XCTAssertThrowsError(try session3.waitForNextFrameOrWake(timeoutMs: -1, wakeFD: closedWakePipe[0]))
     }
 
     private static func readEnvelope(from stream: UnixSocketStream) throws -> WireEnvelope {

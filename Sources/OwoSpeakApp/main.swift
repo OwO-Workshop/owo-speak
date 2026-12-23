@@ -229,8 +229,7 @@ private final class DaemonShutdownGate: @unchecked Sendable {
 private func runOwodReconnectLoop(
     stack: SpeakDaemonStack,
     modeLabel: String,
-    shutdownGate: DaemonShutdownGate,
-    onIdleTick: (@Sendable () -> Void)? = nil
+    shutdownGate: DaemonShutdownGate
 ) {
     let seed = UInt64(max(1, ProcessInfo.processInfo.processIdentifier)) ^ SpeakWallClock.nowUnixMs()
     var reconnect = ReconnectMachine(seed: seed)
@@ -244,7 +243,7 @@ private func runOwodReconnectLoop(
     if let inbound = stack.inboundSession, let hello = stack.hello, let reg = stack.registration {
         reconnect.onHandshakeComplete()
         print("owo-speak \(modeLabel) connected session=\(hello.sessionId) service=\(reg.serviceId) rev=\(reg.registryRev)")
-        serveUntilDisconnect(stack: stack, inbound: inbound, modeLabel: modeLabel, onIdleTick: onIdleTick)
+        serveUntilDisconnect(stack: stack, inbound: inbound, modeLabel: modeLabel)
         stack.detachSessions()
         pendingDelayMs = reconnect.onFailure()
     } else {
@@ -277,7 +276,7 @@ private func runOwodReconnectLoop(
                 return
             }
             print("owo-speak \(modeLabel) reconnected session=\(conn.hello.sessionId) service=\(conn.registration.serviceId) rev=\(conn.registration.registryRev)")
-            serveUntilDisconnect(stack: stack, inbound: conn.inbound, modeLabel: modeLabel, onIdleTick: onIdleTick)
+            serveUntilDisconnect(stack: stack, inbound: conn.inbound, modeLabel: modeLabel)
             stack.detachSessions()
             pendingDelayMs = reconnect.onFailure()
         } catch let err as OwoCtlError {
@@ -313,12 +312,11 @@ private func runOwodReconnectLoop(
 private func serveUntilDisconnect(
     stack: SpeakDaemonStack,
     inbound: OwoSpeakCtlSession<UnixSocketStream>,
-    modeLabel: String,
-    onIdleTick: (@Sendable () -> Void)?
+    modeLabel: String
 ) {
     do {
-        let pollIntervalMs: Int32 = onIdleTick == nil ? -1 : 50
-        try stack.dispatcher.serve(on: inbound, pollIntervalMs: pollIntervalMs, onIdleTick: onIdleTick)
+        // Default `onIdleTick == nil` blocks infinitely (`timeoutMs: -1`) at 0 Hz on `owod.sock`.
+        try stack.dispatcher.serve(on: inbound)
     } catch {
         logStderr("Warning: owo-speak \(modeLabel) serve loop disconnected: \(error)")
     }
@@ -330,20 +328,33 @@ private final class HeadlessIdleTimerCoordinator: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.owo-workshop.owo-speak.headless-timers")
     private var tickTimer: DispatchSourceTimer?
     private var errorResetTimer: DispatchSourceTimer?
+    private var errorResetGeneration: UInt64 = 0
     private var stopped = false
 
-    func handleStateChange(_ state: SpeakState, controller: SpeakController) {
+    deinit {
+        stop()
+    }
+
+    func syncState(controller: SpeakController) {
         let toCancel: [DispatchSourceTimer] = lock.withLock {
             guard !stopped else { return [] }
+            // Re-read authoritative state under lock so out-of-order `onStateChange` callbacks converge cleanly.
+            let state = controller.currentState
             var cancelled: [DispatchSourceTimer] = []
+
             if state.isListening {
                 if let errTimer = errorResetTimer {
                     errorResetTimer = nil
+                    errorResetGeneration &+= 1
                     cancelled.append(errTimer)
                 }
                 if tickTimer == nil {
-                    tickTimer = SpeakDetachedDispatch.makeRepeatingTimer(on: queue, intervalMs: 50) { [weak controller] in
-                        guard let controller, controller.currentState.isListening else { return }
+                    tickTimer = SpeakDetachedDispatch.makeRepeatingTimer(on: queue, intervalMs: 50) { [weak self, weak controller] in
+                        guard let controller else { return }
+                        guard controller.currentState.isListening else {
+                            self?.syncState(controller: controller)
+                            return
+                        }
                         do {
                             try controller.tick()
                         } catch {
@@ -351,31 +362,42 @@ private final class HeadlessIdleTimerCoordinator: @unchecked Sendable {
                         }
                     }
                 }
-            } else {
-                if let activeTick = tickTimer {
-                    tickTimer = nil
-                    cancelled.append(activeTick)
-                }
-                if case .error = state {
-                    if errorResetTimer == nil {
-                        let timer = DispatchSource.makeTimerSource(queue: queue)
-                        timer.schedule(deadline: .now() + .seconds(5), repeating: .never)
-                        timer.setEventHandler { [weak self, weak controller] in
-                            let finished = self?.lock.withLock { () -> DispatchSourceTimer? in
-                                let current = self?.errorResetTimer
-                                self?.errorResetTimer = nil
-                                return current
+                return cancelled
+            }
+
+            if let activeTick = tickTimer {
+                tickTimer = nil
+                cancelled.append(activeTick)
+            }
+            if case .error = state {
+                if errorResetTimer == nil {
+                    errorResetGeneration &+= 1
+                    let expectedGen = errorResetGeneration
+                    let timer = DispatchSource.makeTimerSource(queue: queue)
+                    timer.schedule(deadline: .now() + .seconds(5), repeating: .never)
+                    timer.setEventHandler { [weak self, weak controller] in
+                        guard let self else { return }
+                        let (shouldReset, finished): (Bool, DispatchSourceTimer?) = self.lock.withLock {
+                            guard !self.stopped, self.errorResetGeneration == expectedGen else {
+                                return (false, nil)
                             }
-                            finished?.cancel()
+                            self.errorResetGeneration &+= 1
+                            let current = self.errorResetTimer
+                            self.errorResetTimer = nil
+                            return (true, current)
+                        }
+                        finished?.cancel()
+                        if shouldReset {
                             _ = controller?.resetErrorToIdleIfNeeded()
                         }
-                        errorResetTimer = timer
-                        timer.resume()
                     }
-                } else if let errTimer = errorResetTimer {
-                    errorResetTimer = nil
-                    cancelled.append(errTimer)
+                    errorResetTimer = timer
+                    timer.resume()
                 }
+            } else if let errTimer = errorResetTimer {
+                errorResetTimer = nil
+                errorResetGeneration &+= 1
+                cancelled.append(errTimer)
             }
             return cancelled
         }
@@ -387,6 +409,7 @@ private final class HeadlessIdleTimerCoordinator: @unchecked Sendable {
     func stop() {
         let toCancel: [DispatchSourceTimer] = lock.withLock {
             stopped = true
+            errorResetGeneration &+= 1
             var cancelled: [DispatchSourceTimer] = []
             if let activeTick = tickTimer {
                 tickTimer = nil
@@ -421,9 +444,9 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
 
     let controller = stack.controller
     let headlessTimers = HeadlessIdleTimerCoordinator()
-    controller.onStateChange = { [weak controller] latest in
+    controller.onStateChange = { [weak controller] _ in
         guard let controller else { return }
-        headlessTimers.handleStateChange(latest, controller: controller)
+        headlessTimers.syncState(controller: controller)
     }
     defer {
         controller.onStateChange = nil
@@ -445,7 +468,6 @@ private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
         shutdownGate.signalStop()
         headlessTimers.stop()
         stack.inboundSession?.close()
-        stack.wakeInboundServe()
     }
     sigintSource.setEventHandler(handler: triggerStop)
     sigtermSource.setEventHandler(handler: triggerStop)
@@ -721,10 +743,10 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         pushCameraOverlayState()
 
         let studioHost = LazySpeakStudioWindowHost()
-        let openSettingsTab: @Sendable () -> Void = {
+        let openSettingsTab: @Sendable () -> Void = { [weak studioHost] in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    studioHost.open(tab: .settings, activateApp: true)
+                    studioHost?.open(tab: .settings, activateApp: true)
                 }
             }
         }
@@ -1101,7 +1123,6 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             statusItemController.remove()
             panelHost.hide()
             stack.inboundSession?.close()
-            stack.wakeInboundServe()
             if app.isRunning {
                 app.stop(nil)
                 if let wakeup = NSEvent.otherEvent(

@@ -518,6 +518,46 @@ private final class LiveAVAudioEngineDriver: AudioCaptureEngineDriver, @unchecke
     }
 }
 
+/// One-shot generation-guarded idle eviction timer slot (must be mutated only under its owner's lock).
+private struct IdleTimerSlot {
+    private var timer: DispatchSourceTimer?
+    private(set) var generation: UInt64 = 0
+
+    mutating func cancel() -> DispatchSourceTimer? {
+        generation &+= 1
+        let existing = timer
+        timer = nil
+        return existing
+    }
+
+    mutating func schedule(
+        delaySeconds: TimeInterval,
+        queue: DispatchQueue,
+        handler: @escaping @Sendable (_ expectedGeneration: UInt64) -> Void
+    ) -> DispatchSourceTimer? {
+        let previous = cancel()
+        guard delaySeconds.isFinite, delaySeconds > 0 else {
+            return previous
+        }
+        // Clamp finite delay to 24h in Double before Int conversion to prevent Double->Int overflow traps.
+        let safeDelay = min(delaySeconds, 86_400.0)
+        let leewayMs = Int(min(500.0, max(10.0, safeDelay * 100.0)))
+        let expectedGen = generation
+        let next = DispatchSource.makeTimerSource(queue: queue)
+        next.schedule(
+            deadline: .now() + safeDelay,
+            repeating: .never,
+            leeway: .milliseconds(leewayMs)
+        )
+        next.setEventHandler {
+            handler(expectedGen)
+        }
+        timer = next
+        next.resume()
+        return previous
+    }
+}
+
 /// Live macOS `AVAudioEngine` microphone capture source (only started in live non-headless capture).
 public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Sendable {
     // shortcut: fixed 150 ms stop flush blocks caller/engineLock; replace with tap-timestamp drain if sub-50 ms stop latency becomes critical.
@@ -538,8 +578,7 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
     private var isCapturing = false
     private var isPrepared = false
     private var needsReset = false
-    private var idleEvictionTimer: DispatchSourceTimer?
-    private var idleEvictionGeneration: UInt64 = 0
+    private var idleTimer = IdleTimerSlot()
 
     public convenience init() {
         self.init(
@@ -559,7 +598,7 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
         self.deliveryQueue = queue
         self.driver = driver
         self.stopFlushGraceSeconds = max(0.0, stopFlushGraceSeconds)
-        self.idleEvictionSeconds = max(0.0, idleEvictionSeconds)
+        self.idleEvictionSeconds = idleEvictionSeconds.isFinite ? max(0.0, idleEvictionSeconds) : 0.0
         driver.setConfigurationChangeHandler { [weak self] in
             // Mark lazily without touching engineLock or deallocating AVAudioEngine on CoreAudio's notification thread.
             self?.lock.withLock { self?.needsReset = true }
@@ -567,7 +606,7 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
     }
 
     deinit {
-        let timer = lock.withLock { cancelIdleEvictionTimerLocked() }
+        let timer = lock.withLock { idleTimer.cancel() }
         timer?.cancel()
         _ = stopCaptureInternal(flushTrailingAudio: false, scheduleIdleEviction: false)
         driver.reset()
@@ -591,10 +630,10 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
         let timerToCancel: DispatchSourceTimer? = engineLock.withLock {
             let (shouldReset, prevTimer): (Bool, DispatchSourceTimer?) = lock.withLock {
                 guard !isCapturing else { return (false, nil) }
-                if let expectedGeneration, idleEvictionGeneration != expectedGeneration {
+                if let expectedGeneration, idleTimer.generation != expectedGeneration {
                     return (false, nil)
                 }
-                let prev = cancelIdleEvictionTimerLocked()
+                let prev = idleTimer.cancel()
                 let hadState = isPrepared || needsReset
                 isPrepared = false
                 needsReset = false
@@ -608,32 +647,13 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
         timerToCancel?.cancel()
     }
 
-    private func cancelIdleEvictionTimerLocked() -> DispatchSourceTimer? {
-        idleEvictionGeneration &+= 1
-        let existing = idleEvictionTimer
-        idleEvictionTimer = nil
-        return existing
-    }
-
     private func scheduleIdleEvictionTimerLocked() -> DispatchSourceTimer? {
-        let previous = cancelIdleEvictionTimerLocked()
-        guard idleEvictionSeconds > 0, isPrepared, !isCapturing else {
-            return previous
+        guard isPrepared, !isCapturing else {
+            return idleTimer.cancel()
         }
-        let expectedGen = idleEvictionGeneration
-        let timer = DispatchSource.makeTimerSource(queue: evictionQueue)
-        let leewayMs = min(500, max(10, Int(idleEvictionSeconds * 100.0)))
-        timer.schedule(
-            deadline: .now() + idleEvictionSeconds,
-            repeating: .never,
-            leeway: .milliseconds(leewayMs)
-        )
-        timer.setEventHandler { [weak self] in
+        return idleTimer.schedule(delaySeconds: idleEvictionSeconds, queue: evictionQueue) { [weak self] expectedGen in
             self?.evictIdleInternal(expectedGeneration: expectedGen)
         }
-        idleEvictionTimer = timer
-        timer.resume()
-        return previous
     }
 
     /// Pre-warms the underlying `AVAudioEngine` graph without starting microphone capture (safe when mic is already authorized).
@@ -679,7 +699,7 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
         let (wasCapturing, shouldReset, activeSession, prevTimer): (Bool, Bool, UInt64, DispatchSourceTimer?) = lock.withLock {
             let prevCapturing = isCapturing
             let prevReset = needsReset
-            let cancelled = cancelIdleEvictionTimerLocked()
+            let cancelled = idleTimer.cancel()
             isCapturing = false
             needsReset = false
             if prevReset { isPrepared = false }
@@ -695,28 +715,39 @@ public final class AVAudioEngineCaptureSource: AudioCaptureSource, @unchecked Se
             driver.stopAndKeepWarm()
         }
 
-        let sampleRate = try driver.start { [weak self] samples, bufferRate in
-            guard let self else { return }
-            // Keep CoreAudio real-time thread lock/I/O-free by handing samples to the serial delivery queue.
-            self.deliveryQueue.async {
-                let isCurrentSession: Bool = self.lock.withLock {
-                    guard self.sessionID == activeSession else { return false }
-                    self._lastCapturedSampleRateHz = bufferRate
-                    self.capturedSamples.append(contentsOf: samples)
-                    return true
+        let sampleRate: Int
+        do {
+            sampleRate = try driver.start { [weak self] samples, bufferRate in
+                guard let self else { return }
+                // Keep CoreAudio real-time thread lock/I/O-free by handing samples to the serial delivery queue.
+                self.deliveryQueue.async {
+                    let isCurrentSession: Bool = self.lock.withLock {
+                        guard self.sessionID == activeSession else { return false }
+                        self._lastCapturedSampleRateHz = bufferRate
+                        self.capturedSamples.append(contentsOf: samples)
+                        return true
+                    }
+                    guard isCurrentSession else { return }
+                    let vad = VoiceActivityDetector.analyze(samples: samples)
+                    // 8-band voice-range perceptual dB spectrum animates the pill expressively without altering PCM sent to ASR.
+                    let visualBands8 = VoiceActivityDetector.extractVisualBands8(samples: samples, sampleRateHz: bufferRate)
+                    let visualBands32 = VoiceActivityDetector.expandBands8To32(visualBands8)
+                    onFrame(AudioFrame(
+                        samples: samples,
+                        sampleRateHz: bufferRate,
+                        rmsBands: visualBands32,
+                        speechDetected: vad.speechDetected
+                    ))
                 }
-                guard isCurrentSession else { return }
-                let vad = VoiceActivityDetector.analyze(samples: samples)
-                // 8-band voice-range perceptual dB spectrum animates the pill expressively without altering PCM sent to ASR.
-                let visualBands8 = VoiceActivityDetector.extractVisualBands8(samples: samples, sampleRateHz: bufferRate)
-                let visualBands32 = VoiceActivityDetector.expandBands8To32(visualBands8)
-                onFrame(AudioFrame(
-                    samples: samples,
-                    sampleRateHz: bufferRate,
-                    rmsBands: visualBands32,
-                    speechDetected: vad.speechDetected
-                ))
             }
+        } catch {
+            // Reset cleanly on start failure so no stale warm graph lingers without an eviction timer.
+            driver.reset()
+            lock.withLock {
+                isPrepared = false
+                isCapturing = false
+            }
+            throw error
         }
 
         lock.withLock {
@@ -986,10 +1017,10 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
     public let modelURL: URL?
     public let searchedModelPaths: [String]
     private var compiledModel: MLModel?
-    private var idleUnloadTimer: DispatchSourceTimer?
-    private var idleUnloadGeneration: UInt64 = 0
+    private var idleTimer = IdleTimerSlot()
     private var modelGeneration: UInt64 = 0
     private var activeTranscriptions: Int = 0
+    private var pendingUnload: Bool = false
 
     public var computeMode: ComputeMode {
         lock.withLock { _computeMode }
@@ -1017,7 +1048,7 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
         self._computeMode = computeMode
         self.modelURL = modelURL
         self.searchedModelPaths = searchedModelPaths
-        self.idleUnloadSeconds = max(0.0, idleUnloadSeconds)
+        self.idleUnloadSeconds = idleUnloadSeconds.isFinite ? max(0.0, idleUnloadSeconds) : 0.0
         if loadEagerly, let modelURL {
             self.compiledModel = try Self.loadCompiledModel(at: modelURL, computeMode: computeMode)
             let prev = lock.withLock { scheduleIdleUnloadTimerLocked() }
@@ -1028,11 +1059,12 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
     }
 
     deinit {
-        let timer = lock.withLock { cancelIdleUnloadTimerLocked() }
+        let timer = lock.withLock { idleTimer.cancel() }
         timer?.cancel()
     }
 
     /// Releases the loaded `.mlmodelc` weights when idle so RSS/ANE memory is reclaimed; next `transcribe()` reloads lazily.
+    /// If a transcription is currently active, defers eviction until it finishes so one-shot memory pressure events are not lost.
     public func unloadModel() {
         unloadModelInternal(expectedGeneration: nil)
     }
@@ -1043,43 +1075,27 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
 
     private func unloadModelInternal(expectedGeneration: UInt64?) {
         let timerToCancel: DispatchSourceTimer? = lock.withLock {
-            guard activeTranscriptions == 0 else { return nil }
-            if let expectedGeneration, idleUnloadGeneration != expectedGeneration {
-                return nil
+            if let expectedGeneration {
+                guard activeTranscriptions == 0, idleTimer.generation == expectedGeneration else { return nil }
+            } else if activeTranscriptions > 0 {
+                pendingUnload = true
+                return idleTimer.cancel()
             }
+            pendingUnload = false
             modelGeneration &+= 1
             compiledModel = nil
-            return cancelIdleUnloadTimerLocked()
+            return idleTimer.cancel()
         }
         timerToCancel?.cancel()
     }
 
-    private func cancelIdleUnloadTimerLocked() -> DispatchSourceTimer? {
-        idleUnloadGeneration &+= 1
-        let existing = idleUnloadTimer
-        idleUnloadTimer = nil
-        return existing
-    }
-
     private func scheduleIdleUnloadTimerLocked() -> DispatchSourceTimer? {
-        let previous = cancelIdleUnloadTimerLocked()
-        guard idleUnloadSeconds > 0, compiledModel != nil, activeTranscriptions == 0 else {
-            return previous
+        guard compiledModel != nil, activeTranscriptions == 0 else {
+            return idleTimer.cancel()
         }
-        let expectedGen = idleUnloadGeneration
-        let timer = DispatchSource.makeTimerSource(queue: evictionQueue)
-        let leewayMs = min(500, max(10, Int(idleUnloadSeconds * 100.0)))
-        timer.schedule(
-            deadline: .now() + idleUnloadSeconds,
-            repeating: .never,
-            leeway: .milliseconds(leewayMs)
-        )
-        timer.setEventHandler { [weak self] in
+        return idleTimer.schedule(delaySeconds: idleUnloadSeconds, queue: evictionQueue) { [weak self] expectedGen in
             self?.unloadModelInternal(expectedGeneration: expectedGen)
         }
-        idleUnloadTimer = timer
-        timer.resume()
-        return previous
     }
 
     /// Updates `MLComputeUnits` (e.g. on `owod` `config.changed`) and reloads the `.mlmodelc` only if currently loaded.
@@ -1153,14 +1169,21 @@ public final class CoreMLANEASREngine: ASREngine, @unchecked Sendable {
 
         let (mode, cachedModel, expectedModelGen, timerToCancel): (ComputeMode, MLModel?, UInt64, DispatchSourceTimer?) = lock.withLock {
             activeTranscriptions += 1
-            let prev = cancelIdleUnloadTimerLocked()
+            let prev = idleTimer.cancel()
             return (_computeMode, compiledModel, modelGeneration, prev)
         }
         timerToCancel?.cancel()
         defer {
             let prevTimer: DispatchSourceTimer? = lock.withLock {
                 activeTranscriptions = max(0, activeTranscriptions - 1)
-                if activeTranscriptions == 0 && compiledModel != nil {
+                guard activeTranscriptions == 0 else { return nil }
+                if pendingUnload {
+                    pendingUnload = false
+                    modelGeneration &+= 1
+                    compiledModel = nil
+                    return idleTimer.cancel()
+                }
+                if compiledModel != nil {
                     return scheduleIdleUnloadTimerLocked()
                 }
                 return nil
