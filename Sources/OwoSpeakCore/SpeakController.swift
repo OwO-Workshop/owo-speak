@@ -737,11 +737,13 @@ public final class SpeakController: @unchecked Sendable {
     }
 
     /// Atomically toggles dictation and returns whether it started a lease or stopped with a transcript record.
+    /// `preflightStart`, when supplied, runs under `lifecycleLock` in the start branch only (preventing TOCTOU).
     public func toggleDictationWithOutcome(
         activeTarget: String? = nil,
         language: String = "en",
         overrideText: String? = nil,
-        context: CallContext? = nil
+        context: CallContext? = nil,
+        preflightStart: (() throws -> Void)? = nil
     ) throws -> DictationToggleOutcome {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
@@ -761,6 +763,7 @@ public final class SpeakController: @unchecked Sendable {
             )
             return .stopped(rec)
         } else {
+            try preflightStart?()
             let lease = try startCaptureSessionLocked(
                 title: "OwO Speak Dictation",
                 activeTarget: activeTarget,

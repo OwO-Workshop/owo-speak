@@ -686,6 +686,14 @@ private func enqueueResetTerminalStateToIdle(on queue: DispatchQueue, controller
     }
 }
 
+private func isInteractiveUITarget(_ activeTarget: String?) -> Bool {
+    guard let target = activeTarget else { return false }
+    return target.hasPrefix("pill:")
+        || target.hasPrefix("studio:")
+        || target.hasPrefix("menubar:")
+        || target.hasPrefix("hotkey:")
+}
+
 private func makeDictationDeliveryHandler(
     dispatcher: SpeakServiceDispatcher,
     permissionGuard: SpeakActionPermissionGuard?
@@ -694,7 +702,14 @@ private func makeDictationDeliveryHandler(
         if ShadowCapture.shouldSkipDelivery(for: record) { return false }
         let autoPaste = dispatcher.latestConfig.autoPaste
         if autoPaste && !AXIsProcessTrusted() {
-            _ = permissionGuard?.handleAutoPasteAccessibilityMissing()
+            if isInteractiveUITarget(record.activeTarget) {
+                // Dispatch off `controller.lifecycleLock` so interactive AX prompting never blocks `serveThread`.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    _ = permissionGuard?.handleAutoPasteAccessibilityMissing()
+                }
+            } else {
+                dispatcher.publishPermissionsSnapshot()
+            }
         }
         return deliverTranscriptToClipboardAndApp(record.text, autoPaste: autoPaste)
     }
@@ -899,6 +914,21 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 },
                 onUpdateDisplayMode: { mode in
                     try dispatcher.applyGlobalDisplayMode(mode)
+                },
+                onSetCameraOverlay: { enabled in
+                    if enabled, let permissionGuard, !SpeakPermissionsSnapshot.current().cameraGranted {
+                        _ = permissionGuard.ensureCameraAccessForOverlay(isExternalSubscriber: false) {
+                            SpeakDetachedDispatch.async(on: actionQueue) {
+                                do {
+                                    _ = try actions.call("camera_overlay_set", ["enabled": .bool(true)])
+                                } catch {
+                                    logStderr("Warning: owo-speak failed to enable camera overlay after grant: \(error)")
+                                }
+                            }
+                        }
+                        return
+                    }
+                    _ = try actions.call("camera_overlay_set", ["enabled": .bool(enabled)])
                 }
             )
             let created = SpeakStudioWindowController(viewModel: studioViewModel)
@@ -1120,7 +1150,6 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
             dispatcher.onPanelClose = nil
             dispatcher.onCameraOverlayChanged = nil
             dispatcher.permissionGuard = nil
-            dispatcher.permissionsStatusProvider = nil
             dispatcher.setup?.onStatusChanged = nil
             dispatcher.setup = nil
             NotificationCenter.default.removeObserver(recheck)

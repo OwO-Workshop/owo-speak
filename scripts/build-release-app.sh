@@ -309,12 +309,7 @@ if [ "$UNSIGNED" -eq 0 ] && [ -n "$SIGN_IDENTITY" ]; then
   fi
   codesign --verify --deep --strict -v "$DEST_APP"
   if [ -n "$RESOLVED_TEAM" ] && [ "$SIGN_IDENTITY" != "-" ]; then
-    DR_OUT="$(codesign -d -r - "$DEST_APP" 2>&1)"
-    if ! printf '%s\n' "$DR_OUT" | grep -Fq "identifier \"$APP_ID\"" \
-      || ! printf '%s\n' "$DR_OUT" | grep -Fq "certificate leaf[subject.OU] = \"$RESOLVED_TEAM\""; then
-      echo "ERROR: signed release bundle Designated Requirement verification failed: $DR_OUT" >&2
-      exit 1
-    fi
+    verify_signed_bundle_dr "$DEST_APP" "$APP_ID" "$RESOLVED_TEAM"
   fi
 fi
 

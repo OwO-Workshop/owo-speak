@@ -103,17 +103,50 @@ public struct SpeakPermissionsSnapshot: Sendable, Hashable {
     public var accessibilityTrusted: Bool { accessibility == .granted }
     public var cameraGranted: Bool { camera == .granted }
 
+    private func permissionStatus(for target: SpeakSetupTarget) -> SpeakPermission? {
+        switch target {
+        case .microphone: return microphone
+        case .speech: return speech
+        case .accessibility: return accessibility
+        case .camera: return camera
+        case .cameraExtension: return nil
+        }
+    }
+
+    /// Filtered `(permission, status)` pairs sent to `owo-authd` via `auth.perm_report`.
+    /// Omits optional (`!required`) `.notDetermined` entries (e.g. unused Camera Overlay) so healthy Macs
+    /// do not pin `auth:permissions.local` to `SummaryState::Alert`.
+    private func authReportPairs() -> [(id: String, status: SpeakPermission)] {
+        SpeakSetupTarget.allCases.compactMap { target in
+            guard let authdID = target.authdPermissionID,
+                  let status = permissionStatus(for: target)
+            else { return nil }
+            if !target.isRequired && status == .notDetermined {
+                return nil
+            }
+            return (authdID, status)
+        }
+    }
+
+    /// Compares only the `(id, status)` pairs reported to `owo-authd` via `auth.perm_report`.
+    public func isAuthReportEquivalent(to other: SpeakPermissionsSnapshot) -> Bool {
+        let lhs = authReportPairs()
+        let rhs = other.authReportPairs()
+        guard lhs.count == rhs.count else { return false }
+        return zip(lhs, rhs).allSatisfy { $0.id == $1.id && $0.status == $1.status }
+    }
+
     /// Encodes the canonical `owo-authd` `PermReportRequest` payload (`#[serde(deny_unknown_fields)]`):
     /// `{"bundle_id": "dev.owo-workshop.owo-speak", "permissions": [{"permission": "...", "status": "..."}]}`.
     public func authPermReportArguments(
         bundleId: String = SpeakPermissionsSnapshot.canonicalBundleId
     ) -> [String: JSONValue] {
-        let entries: [JSONValue] = [
-            .object(["permission": .string("microphone"), "status": .string(microphone.rawValue)]),
-            .object(["permission": .string("speech_recognition"), "status": .string(speech.rawValue)]),
-            .object(["permission": .string("accessibility"), "status": .string(accessibility.rawValue)]),
-            .object(["permission": .string("camera"), "status": .string(camera.rawValue)]),
-        ]
+        let entries: [JSONValue] = authReportPairs().map { pair in
+            .object([
+                "permission": .string(pair.id),
+                "status": .string(pair.status.rawValue),
+            ])
+        }
         return [
             "bundle_id": .string(bundleId),
             "permissions": .array(entries),
@@ -554,11 +587,11 @@ public struct SpeakPermissionDeniedError: Error, Sendable, Equatable, CustomStri
         self.statuses = statuses
     }
 
-    public var settingsURLs: [String] {
+    internal var settingsURLs: [String] {
         missingPermissions.map(\.settingsURL)
     }
 
-    public var remediation: String {
+    internal var remediation: String {
         let names = missingPermissions.map(\.label).joined(separator: ", ")
         return "Allow \(names) via speak.request_permission or macOS System Settings -> Privacy & Security."
     }

@@ -45,7 +45,11 @@ public final class SpeakInputInjector: @unchecked Sendable {
         self.layout = layout
     }
 
-    public func inject(batch: SpeakInjectBatchParams, context: CallContext? = nil) throws -> SpeakInjectReport {
+    public func inject(
+        batch: SpeakInjectBatchParams,
+        context: CallContext? = nil,
+        preflightAudio: (@Sendable () throws -> Void)? = nil
+    ) throws -> SpeakInjectReport {
         try batch.validate(expectedSurface: "speak")
         var dispatched: [String] = []
         var lastRecordID: String?
@@ -55,6 +59,7 @@ public final class SpeakInputInjector: @unchecked Sendable {
             case .keyDown(let key, _):
                 let lower = key.lowercased()
                 if lower == "fn" || lower == "talk" {
+                    try preflightAudio?()
                     _ = try controller.startDictation(activeTarget: "inject:key_down", context: context)
                     dispatched.append("key_down:\(lower)->listening")
                 } else {
@@ -86,6 +91,7 @@ public final class SpeakInputInjector: @unchecked Sendable {
                             lastRecordID = rec.id
                             dispatched.append("key_tap:\(lower)->done:\(rec.id)")
                         } else {
+                            try preflightAudio?()
                             _ = try controller.startDictation(activeTarget: "inject:key_tap", context: context)
                             dispatched.append("key_tap:\(lower)->listening")
                         }
@@ -97,6 +103,7 @@ public final class SpeakInputInjector: @unchecked Sendable {
             case .keyHold(let key, _, let durationMs):
                 let lower = key.lowercased()
                 if lower == "fn" || lower == "talk" {
+                    try preflightAudio?()
                     _ = try controller.startDictation(activeTarget: "inject:key_hold", context: context)
                     try advanceManualClock(byMs: durationMs, context: context)
                     dispatched.append("key_hold:\(lower):\(durationMs)ms->listening")
@@ -128,6 +135,7 @@ public final class SpeakInputInjector: @unchecked Sendable {
                                 lastRecordID = rec.id
                                 dispatched.append("pointer_click:status_badge->done:\(rec.id)")
                             } else {
+                                try preflightAudio?()
                                 _ = try controller.startDictation(activeTarget: "inject:status_badge", context: context)
                                 dispatched.append("pointer_click:status_badge->listening")
                             }
@@ -183,6 +191,7 @@ public final class SpeakInputInjector: @unchecked Sendable {
             case .hardwareKey(let keyId, let pressed):
                 if keyId == "k1" || keyId == "talk" {
                     if pressed {
+                        try preflightAudio?()
                         _ = try controller.startDictation(activeTarget: "hw:\(keyId)", context: context)
                         dispatched.append("hardware_key:\(keyId):down->listening")
                     } else if controller.currentState.isListening {

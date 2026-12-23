@@ -283,6 +283,8 @@ public extension OwoSpeakRPCTransport {
 /// `events.subscribe`, `service.call`, and `WireCodec` framing directly to `OwoCtlSwift`.
 public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTransport, @unchecked Sendable {
     private let ioLock = NSLock()
+    private let shutdownLock = NSLock()
+    private var unixShutdownFD: Int32
     private let client: OwoCtlClient<Transport>
     private let rawTransport: Transport
     private var bufferedFrames: [WireFrame] = []
@@ -297,6 +299,7 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
         reverifyPeer: OwoCtlClient<Transport>.PeerReverifyHandler? = nil
     ) {
         self.rawTransport = transport
+        self.unixShutdownFD = (transport as? UnixSocketStream)?.fd ?? -1
         self.client = OwoCtlClient(
             transport: transport,
             peer: peer,
@@ -311,6 +314,7 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
     public init(client: OwoCtlClient<Transport>, transport: Transport) {
         self.client = client
         self.rawTransport = transport
+        self.unixShutdownFD = (transport as? UnixSocketStream)?.fd ?? -1
         let (rfd, wfd) = Self.makeCloseWakePipeIfUnix()
         self.closePipeReadFD = rfd
         self.closePipeWriteFD = wfd
@@ -521,6 +525,15 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
     }
 
     public func close() {
+        // Wake any thread blocked inside `ioLock` (e.g. an in-flight outbound RPC) before taking `ioLock`.
+        let fdToShutdown: Int32 = shutdownLock.withLock {
+            let current = unixShutdownFD
+            unixShutdownFD = -1
+            return current
+        }
+        if fdToShutdown >= 0 {
+            _ = Darwin.shutdown(fdToShutdown, SHUT_RDWR)
+        }
         ioLock.withLock {
             isClosed = true
             if closePipeWriteFD >= 0 {

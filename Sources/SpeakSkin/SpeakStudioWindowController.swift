@@ -99,6 +99,7 @@ public final class SpeakStudioViewModel {
     private let onToggleMeetingAction: @MainActor () -> Void
     private let onUpdateSettingAction: @MainActor (String, JSONValue) throws -> SpeakRuntimeConfig
     private let onUpdateDisplayModeAction: (@MainActor (String) throws -> SpeakRuntimeConfig)?
+    private let onSetCameraOverlayAction: (@MainActor (Bool) async throws -> Void)?
     private let onRevealVaultAction: @MainActor (URL) -> Void
     private var showingStateError = false
 
@@ -117,6 +118,7 @@ public final class SpeakStudioViewModel {
         onToggleMeeting: @escaping @MainActor () -> Void = {},
         onUpdateSetting: @escaping @MainActor (String, JSONValue) throws -> SpeakRuntimeConfig,
         onUpdateDisplayMode: (@MainActor (String) throws -> SpeakRuntimeConfig)? = nil,
+        onSetCameraOverlay: (@MainActor (Bool) async throws -> Void)? = nil,
         onRevealVault: @escaping @MainActor (URL) -> Void = SpeakStudioViewModel.defaultRevealVault
     ) {
         self.actions = actions
@@ -133,6 +135,7 @@ public final class SpeakStudioViewModel {
         self.onToggleMeetingAction = onToggleMeeting
         self.onUpdateSettingAction = onUpdateSetting
         self.onUpdateDisplayModeAction = onUpdateDisplayMode
+        self.onSetCameraOverlayAction = onSetCameraOverlay
         self.onRevealVaultAction = onRevealVault
     }
 
@@ -480,7 +483,11 @@ public final class SpeakStudioViewModel {
 
     public func setOverlay(_ enabled: Bool) async {
         do {
-            try await actions.setOverlay(enabled)
+            if let handler = onSetCameraOverlayAction {
+                try await handler(enabled)
+            } else {
+                try await actions.setOverlay(enabled)
+            }
             lastErrorMessage = nil
         } catch {
             lastErrorMessage = "Camera overlay failed: \(error)"

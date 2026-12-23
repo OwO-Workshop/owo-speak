@@ -283,12 +283,13 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     /// TCC status to `owo-authd` (`auth.perm_report`) when connected to `owod`.
     public func publishPermissionsSnapshot(
         status explicitStatus: SpeakSetupStatus? = nil,
-        guiCapable: Bool = true,
+        guiCapable: Bool? = nil,
         watchingTargets explicitWatching: Set<SpeakSetupTarget>? = nil,
         checkedAtUnixMs: UInt64 = SpeakWallClock.nowUnixMs()
     ) {
         let (activeSetup, statusProvider) = callbackLock.withLock { (_setup, _permissionsStatusProvider) }
         guard let resolved = explicitStatus ?? activeSetup?.currentStatus() ?? statusProvider?() else { return }
+        let resolvedGuiCapable = guiCapable ?? (activeSetup != nil)
         let watching: Set<SpeakSetupTarget>
         if let explicitWatching {
             watching = explicitWatching
@@ -302,7 +303,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             watching = []
         }
         let payload = resolved.permissionsStatePayload(
-            guiCapable: guiCapable,
+            guiCapable: resolvedGuiCapable,
             watchingTargets: watching,
             checkedAtUnixMs: checkedAtUnixMs
         )
@@ -318,7 +319,9 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         }
     }
 
-    private func reportPermissionsToAuthd(_ snapshot: SpeakPermissionsSnapshot) {
+    private static let authPermRetryDelaysSec: [TimeInterval] = [2.0, 4.0, 8.0]
+
+    private func reportPermissionsToAuthd(_ snapshot: SpeakPermissionsSnapshot, retryAttempt: Int = 0) {
         guard !isStandalone else { return }
         let (reporter, generation) = callbackLock.withLock { (_authPermReporter, _authReportGeneration) }
         guard let reporter else { return }
@@ -327,7 +330,8 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             guard let self, !self.isStandalone else { return }
             let alreadyReported: Bool = self.callbackLock.withLock {
                 guard self._authReportGeneration == generation else { return true }
-                return self._lastReportedAuthPermissions == snapshot
+                guard let prev = self._lastReportedAuthPermissions else { return false }
+                return prev.isAuthReportEquivalent(to: snapshot)
             }
             guard !alreadyReported else { return }
             do {
@@ -340,6 +344,20 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             } catch {
                 let errHandler = self.callbackLock.withLock { self._onAuthPermReportError }
                 errHandler?(error)
+                // Bounded backoff retry on transient remoteError (e.g. owo-authd still starting at boot).
+                if case OwoCtlError.remoteError = error,
+                   let queue = self.authReportQueue,
+                   retryAttempt < Self.authPermRetryDelaysSec.count {
+                    let delay = Self.authPermRetryDelaysSec[retryAttempt]
+                    queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        guard let self else { return }
+                        let stillCurrent: Bool = self.callbackLock.withLock {
+                            self._authReportGeneration == generation && self._lastReportedAuthPermissions == nil
+                        }
+                        guard stillCurrent else { return }
+                        self.reportPermissionsToAuthd(snapshot, retryAttempt: retryAttempt + 1)
+                    }
+                }
             }
         }
 
@@ -692,7 +710,11 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
 
         case "speak.inject":
             let batch = try JSONValue.object(arguments).decode(SpeakInjectBatchParams.self)
-            let report = try injector.inject(batch: batch, context: callContext)
+            var preflightAudio: (@Sendable () throws -> Void)?
+            if let guardRef = permissionGuard {
+                preflightAudio = { try guardRef.preflightAudioForRPC(action: "speak.inject") }
+            }
+            let report = try injector.inject(batch: batch, context: callContext, preflightAudio: preflightAudio)
             return try JSONValue.fromEncodable(report)
 
         case "speak.skin_set":
@@ -829,10 +851,31 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             return try controller.handleServiceCall(command: commandName, arguments: arguments, context: callContext)
 
         case "speak.dictation_toggle", "dictation.toggle":
-            if !controller.currentState.isListening {
-                try permissionGuard?.preflightAudioForRPC(action: "speak.dictation_toggle")
+            let guardRef = permissionGuard
+            let outcome = try controller.toggleDictationWithOutcome(
+                activeTarget: arguments["active_target"]?.stringValue,
+                language: arguments["language"]?.stringValue ?? "en",
+                overrideText: arguments["override_text"]?.stringValue,
+                context: callContext,
+                preflightStart: {
+                    try guardRef?.preflightAudioForRPC(action: "speak.dictation_toggle")
+                }
+            )
+            switch outcome {
+            case .started(let lease):
+                return [
+                    "toggled_to": .string("listening"),
+                    "state": .string(controller.currentState.kindName),
+                    "lease_id": .string(lease.leaseId),
+                    "ttl_ms": JSONValue.fromUInt64(lease.ttlMs),
+                    "audio_policy": .string(lease.audioPolicy),
+                ]
+            case .stopped(let rec):
+                var payload = try JSONValue.fromEncodable(rec)
+                payload["toggled_to"] = .string("done")
+                payload["state"] = .string(controller.currentState.kindName)
+                return payload
             }
-            return try controller.handleServiceCall(command: commandName, arguments: arguments, context: callContext)
 
         case "speak.meeting_start", "meeting.start":
             try permissionGuard?.preflightAudioForRPC(action: "speak.meeting_start")
@@ -1341,6 +1384,8 @@ public final class SpeakDaemonStack: @unchecked Sendable {
                 onFallbackWarning: onStartupWarning
             )
             dynamicBroker.setLiveBroker(liveBroker)
+            dispatcher.resetStaleSkinHealGuard()
+            dispatcher.resetAuthPermReportGuard()
             dispatcher.applyRuntimeConfig(connected.config)
             controller.republishCurrentState()
             dispatcher.publishPermissionsSnapshot()

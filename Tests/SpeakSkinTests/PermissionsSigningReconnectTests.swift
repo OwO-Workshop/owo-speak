@@ -620,88 +620,26 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         let serverDone = expectation(description: "mock owod received queued state.publish frames on inbound")
 
         DispatchQueue.global().async {
-            func readEnv(_ stream: UnixSocketStream) throws -> WireEnvelope {
-                let hdr = try stream.readExact(count: FRAME_HEADER_LEN)
-                let word = (UInt32(hdr[0]) << 24) | (UInt32(hdr[1]) << 16) | (UInt32(hdr[2]) << 8) | UInt32(hdr[3])
-                guard case .json(let len) = try WireCodec.parseWireHeader(word) else {
-                    throw OwoCtlError.invalidFrame("expected JSON control frame")
-                }
-                return try WireCodec.decodePayload(try stream.readExact(count: len))
-            }
-            func writeEnv(_ env: WireEnvelope, to stream: UnixSocketStream) throws {
-                try stream.writeAll(try WireCodec.encodeEnvelope(env))
-            }
-
             do {
-                let inConn = try server.acceptVerified(timeoutMs: 5_000)
-                defer { inConn.close() }
-                // 1. inbound hello -> config.get -> events.subscribe -> service.register
-                for expected in ["hello", "config.get", "events.subscribe", "service.register"] {
-                    let env = try readEnv(inConn)
-                    guard case .req(let reqID, let method, _) = env, method == expected else {
-                        throw OwoCtlError.invalidFrame("expected \(expected), got \(env)")
-                    }
-                    let reply: [String: JSONValue]
-                    switch expected {
-                    case "hello":
-                        reply = [
-                            "protocol": .string("owo-ctl"),
-                            "negotiated_protocol_version": .string("2.0.0"),
-                            "server_protocol_version": .string("2.0.0"),
-                            "server_min_protocol_version": .string("2.0.0"),
-                            "daemon_version": .string("2.0.0"),
-                            "session_id": .string("ses_0000000000000077"),
-                            "max_frame_bytes": .int(262_144),
-                            "ping_interval_ms": .int(0),
-                            "idle_timeout_ms": .int(45_000),
-                            "capabilities": .array([.string("commands"), .string("state")]),
-                            "snapshot": .object(["config_rev": .int(1)]),
-                            "features": .array([.string(FEATURE_INBAND_STREAMS)]),
-                            "hub_epoch": .int(1),
-                        ]
-                    case "config.get":
-                        reply = ["config_rev": .int(1), "file": .string("config"), "config": .object([:])]
-                    case "events.subscribe":
-                        reply = ["subscribed": .array([.string("config.changed")])]
-                    default:
-                        reply = ["registered": .bool(true), "service_id": .string("speak"), "registry_rev": .int(1)]
-                    }
-                    try writeEnv(.resOk(id: reqID, result: reply), to: inConn)
-                }
+                let (inConn, outConn) = try MockOwodWire.acceptHandshakePair(
+                    on: server,
+                    inSessionId: "ses_0000000000000077",
+                    outSessionId: "ses_0000000000000078"
+                )
+                defer { inConn.close(); outConn.close() }
 
-                // 2. outbound hello
-                let outConn = try server.acceptVerified(timeoutMs: 5_000)
-                defer { outConn.close() }
-                if case .req(let oid, "hello", _) = try readEnv(outConn) {
-                    try writeEnv(.resOk(id: oid, result: [
-                        "protocol": .string("owo-ctl"),
-                        "negotiated_protocol_version": .string("2.0.0"),
-                        "server_protocol_version": .string("2.0.0"),
-                        "server_min_protocol_version": .string("2.0.0"),
-                        "daemon_version": .string("2.0.0"),
-                        "session_id": .string("ses_0000000000000078"),
-                        "max_frame_bytes": .int(262_144),
-                        "ping_interval_ms": .int(0),
-                        "idle_timeout_ms": .int(45_000),
-                        "capabilities": .array([.string("commands"), .string("state")]),
-                        "snapshot": .object(["config_rev": .int(1)]),
-                        "features": .array([]),
-                        "hub_epoch": .int(1),
-                    ]), to: outConn)
-                }
-
-                // 3. Receive queued state.publish frames flushed exclusively by serve(on: inbound), then send ping to terminate.
+                // Receive queued state.publish frames flushed exclusively by serve(on: inbound), then send ping to terminate.
                 while !receivedKeys.items.contains("permissions") {
-                    let frame = try readEnv(inConn)
+                    let frame = try MockOwodWire.readEnv(inConn)
                     if case .req(let pid, "state.publish", let p) = frame {
                         if let k = p["key"]?.stringValue {
                             receivedKeys.append(k)
                         }
-                        try writeEnv(.resOk(id: pid, result: ["ok": .bool(true)]), to: inConn)
+                        try MockOwodWire.writeEnv(.resOk(id: pid, result: ["ok": .bool(true)]), to: inConn)
                     }
                 }
-                try writeEnv(.ping(tsMs: 123), to: inConn)
-                _ = try readEnv(inConn)
+                try MockOwodWire.writeEnv(.ping(tsMs: 123), to: inConn)
+                _ = try MockOwodWire.readEnv(inConn)
             } catch {
                 serverErr.append(String(describing: error))
             }
@@ -1552,6 +1490,26 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertNil(guardEngine.pendingAction)
         XCTAssertGreaterThanOrEqual(permChanged.value, 3)
 
+        // 1b. speak.inject dictation-starting events also route through non-prompting guard; cancel/non-starting events stay unblocked.
+        let injectStartReply = sendServiceCall(id: 9, action: "inject", arguments: [
+            "surface": .string("speak"),
+            "events": .array([.object(["kind": .string("key_down"), "key": .string("fn")])]),
+        ])
+        guard case .resErr(9, let injectErr) = injectStartReply else {
+            return XCTFail("expected resErr for speak.inject key_down fn, got \(String(describing: injectStartReply))")
+        }
+        XCTAssertEqual(injectErr.code, .forbidden)
+        XCTAssertEqual(injectErr.data?["action"]?.stringValue, "speak.inject")
+        XCTAssertEqual(controller.currentState, .idle)
+
+        let injectCancelReply = sendServiceCall(id: 8, action: "inject", arguments: [
+            "surface": .string("speak"),
+            "events": .array([.object(["kind": .string("key_tap"), "key": .string("escape")])]),
+        ])
+        guard case .resOk(8, _) = injectCancelReply else {
+            return XCTFail("non-starting speak.inject escape must remain unblocked, got \(String(describing: injectCancelReply))")
+        }
+
         // 2. camera_overlay_set(enabled: true) fails closed with structured ErrorCode.forbidden when Camera not granted; enabled: false succeeds.
         let camDeniedReply = sendServiceCall(id: 10, action: "camera_overlay_set", arguments: ["enabled": .bool(true)])
         guard case .resErr(10, let camErr) = camDeniedReply else {
@@ -1609,7 +1567,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
     }
 
     func testAuthPermReportSchemaDeduplicationFailSoftAndTier5MockOwodParity() throws {
-        // 1. Canonical owo-authd PermReportRequest schema (`#[serde(deny_unknown_fields)]`, `speech_recognition` slug).
+        // 1. Canonical owo-authd PermReportRequest schema (`#[serde(deny_unknown_fields)]`, `speech_recognition` slug,
+        //    and optional `!required` `.notDetermined` camera omitted so healthy Macs do not pin auth:permissions.local to Alert).
         let snap = SpeakPermissionsSnapshot(
             microphone: .granted,
             speech: .notDetermined,
@@ -1631,6 +1590,21 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         }
         XCTAssertEqual(pairs.map(\.0), ["microphone", "speech_recognition", "accessibility", "camera"])
         XCTAssertEqual(pairs.map(\.1), ["granted", "not_determined", "denied", "restricted"])
+
+        // Optional camera == .notDetermined is omitted while required speech == .notDetermined is always reported.
+        let healthyNoCam = SpeakPermissionsSnapshot(
+            microphone: .granted,
+            speech: .granted,
+            accessibility: .granted,
+            camera: .notDetermined
+        )
+        let healthyEntries = try XCTUnwrap(healthyNoCam.authPermReportArguments()["permissions"]?.arrayValue)
+        let healthyIds = healthyEntries.compactMap { $0.objectValue?["permission"]?.stringValue }
+        XCTAssertEqual(healthyIds, ["microphone", "speech_recognition", "accessibility"])
+        XCTAssertTrue(healthyNoCam.isAuthReportEquivalent(to: healthyNoCam))
+        XCTAssertFalse(healthyNoCam.isAuthReportEquivalent(to: SpeakPermissionsSnapshot(
+            microphone: .granted, speech: .granted, accessibility: .granted, camera: .denied
+        )))
 
         // 2. Dispatcher deduplication, fail-soft error recovery, and standalone suppression.
         let tmpDir = try makeTempDir("owo-auth-perm-report")
@@ -1701,108 +1675,46 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
         let receivedPermReports = LockedArray<[String: JSONValue]>()
         let inboundRpcReplies = LockedArray<WireEnvelope>()
+        let reconnectGuiCapable = LockedArray<Bool>()
         let serverErr = LockedArray<String>()
         let firstReportReceived = expectation(description: "mock owod received initial auth.perm_report")
         let reconnectReportReceived = expectation(description: "mock owod received post-reconnect auth.perm_report")
         let rpcReplyReceived = expectation(description: "mock owod received guarded dictation_start FORBIDDEN reply")
+        let serverDone = expectation(description: "mock owod background server completed cleanly")
 
         DispatchQueue.global().async {
-            func readEnv(_ stream: UnixSocketStream) throws -> WireEnvelope {
-                let hdr = try stream.readExact(count: FRAME_HEADER_LEN)
-                let word = (UInt32(hdr[0]) << 24) | (UInt32(hdr[1]) << 16) | (UInt32(hdr[2]) << 8) | UInt32(hdr[3])
-                guard case .json(let len) = try WireCodec.parseWireHeader(word) else {
-                    throw OwoCtlError.invalidFrame("expected JSON control frame")
-                }
-                return try WireCodec.decodePayload(try stream.readExact(count: len))
-            }
-            func writeEnv(_ env: WireEnvelope, to stream: UnixSocketStream) throws {
-                try stream.writeAll(try WireCodec.encodeEnvelope(env))
-            }
-            func acceptHandshakePair(inSessionId: String, outSessionId: String) throws -> (UnixSocketStream, UnixSocketStream) {
-                let inConn = try server.acceptVerified(timeoutMs: 5_000)
-                for expected in ["hello", "config.get", "events.subscribe", "service.register"] {
-                    let env = try readEnv(inConn)
-                    guard case .req(let reqID, let method, _) = env, method == expected else {
-                        throw OwoCtlError.invalidFrame("expected \(expected), got \(env)")
-                    }
-                    let reply: [String: JSONValue]
-                    switch expected {
-                    case "hello":
-                        reply = [
-                            "protocol": .string("owo-ctl"),
-                            "negotiated_protocol_version": .string("2.0.0"),
-                            "server_protocol_version": .string("2.0.0"),
-                            "server_min_protocol_version": .string("2.0.0"),
-                            "daemon_version": .string("2.0.0"),
-                            "session_id": .string(inSessionId),
-                            "max_frame_bytes": .int(262_144),
-                            "ping_interval_ms": .int(0),
-                            "idle_timeout_ms": .int(45_000),
-                            "capabilities": .array([.string("commands"), .string("state")]),
-                            "snapshot": .object(["config_rev": .int(1)]),
-                            "features": .array([.string(FEATURE_INBAND_STREAMS)]),
-                            "hub_epoch": .int(1),
-                        ]
-                    case "config.get":
-                        reply = ["config_rev": .int(1), "file": .string("config"), "config": .object([:])]
-                    case "events.subscribe":
-                        reply = ["subscribed": .array([.string("config.changed")])]
-                    default:
-                        reply = ["registered": .bool(true), "service_id": .string("speak"), "registry_rev": .int(1)]
-                    }
-                    try writeEnv(.resOk(id: reqID, result: reply), to: inConn)
-                }
-                let outConn = try server.acceptVerified(timeoutMs: 5_000)
-                if case .req(let oid, "hello", _) = try readEnv(outConn) {
-                    try writeEnv(.resOk(id: oid, result: [
-                        "protocol": .string("owo-ctl"),
-                        "negotiated_protocol_version": .string("2.0.0"),
-                        "server_protocol_version": .string("2.0.0"),
-                        "server_min_protocol_version": .string("2.0.0"),
-                        "daemon_version": .string("2.0.0"),
-                        "session_id": .string(outSessionId),
-                        "max_frame_bytes": .int(262_144),
-                        "ping_interval_ms": .int(0),
-                        "idle_timeout_ms": .int(45_000),
-                        "capabilities": .array([.string("commands"), .string("state")]),
-                        "snapshot": .object(["config_rev": .int(1)]),
-                        "features": .array([]),
-                        "hub_epoch": .int(1),
-                    ]), to: outConn)
-                }
-                return (inConn, outConn)
-            }
-
+            defer { serverDone.fulfill() }
             do {
-                let (in1, out1) = try acceptHandshakePair(
+                let (in1, out1) = try MockOwodWire.acceptHandshakePair(
+                    on: server,
                     inSessionId: "ses_0000000000000091",
                     outSessionId: "ses_0000000000000092"
                 )
                 defer { in1.close(); out1.close() }
 
                 // Read outbound auth.perm_report call.
-                let outReq = try readEnv(out1)
+                let outReq = try MockOwodWire.readEnv(out1)
                 if case .req(let oid, "service.call", let params) = outReq,
                    params["service_id"]?.stringValue == "auth",
                    params["action"]?.stringValue == "perm_report",
                    let argObj = params["arguments"]?.objectValue {
                     receivedPermReports.append(argObj)
-                    try writeEnv(.resOk(id: oid, result: ["reported_count": .int(4)]), to: out1)
+                    try MockOwodWire.writeEnv(.resOk(id: oid, result: ["reported_count": .int(3)]), to: out1)
                     firstReportReceived.fulfill()
                 } else {
                     throw OwoCtlError.invalidFrame("unexpected outbound frame: \(outReq)")
                 }
 
                 // Send inbound service.call speak.dictation_start while mic is denied -> expect FORBIDDEN reply.
-                try writeEnv(.req(id: 901, method: "service.call", params: [
+                try MockOwodWire.writeEnv(.req(id: 901, method: "service.call", params: [
                     "service_id": .string("speak"),
                     "action": .string("dictation_start"),
                     "arguments": .object([:]),
                 ]), to: in1)
                 while true {
-                    let frame = try readEnv(in1)
+                    let frame = try MockOwodWire.readEnv(in1)
                     if case .req(let pid, "state.publish", _) = frame {
-                        try writeEnv(.resOk(id: pid, result: ["ok": .bool(true)]), to: in1)
+                        try MockOwodWire.writeEnv(.resOk(id: pid, result: ["ok": .bool(true)]), to: in1)
                         continue
                     }
                     inboundRpcReplies.append(frame)
@@ -1810,23 +1722,36 @@ final class PermissionsSigningReconnectTests: XCTestCase {
                     break
                 }
 
-                // Accept second session pair after reconnectToOwod and verify auth.perm_report is re-sent!
-                let (in2, out2) = try acceptHandshakePair(
+                // Accept second session pair after reconnectToOwod and verify auth.perm_report + headless gui_capable=false!
+                let (in2, out2) = try MockOwodWire.acceptHandshakePair(
+                    on: server,
                     inSessionId: "ses_0000000000000093",
                     outSessionId: "ses_0000000000000094"
                 )
                 defer { in2.close(); out2.close() }
-                let outReq2 = try readEnv(out2)
+                let outReq2 = try MockOwodWire.readEnv(out2)
                 if case .req(let oid2, "service.call", let params2) = outReq2,
                    params2["service_id"]?.stringValue == "auth",
                    params2["action"]?.stringValue == "perm_report",
                    let argObj2 = params2["arguments"]?.objectValue {
                     receivedPermReports.append(argObj2)
-                    try writeEnv(.resOk(id: oid2, result: ["reported_count": .int(4)]), to: out2)
+                    try MockOwodWire.writeEnv(.resOk(id: oid2, result: ["reported_count": .int(3)]), to: out2)
                     reconnectReportReceived.fulfill()
                 } else {
                     throw OwoCtlError.invalidFrame("unexpected post-reconnect outbound frame: \(outReq2)")
                 }
+                while reconnectGuiCapable.items.isEmpty {
+                    let frame = try MockOwodWire.readEnv(in2)
+                    if case .req(let pid, "state.publish", let p) = frame {
+                        if p["key"]?.stringValue == "permissions",
+                           let gui = p["payload"]?.objectValue?["gui_capable"]?.boolValue {
+                            reconnectGuiCapable.append(gui)
+                        }
+                        try MockOwodWire.writeEnv(.resOk(id: pid, result: ["ok": .bool(true)]), to: in2)
+                    }
+                }
+                try MockOwodWire.writeEnv(.ping(tsMs: 456), to: in2)
+                _ = try MockOwodWire.readEnv(in2)
             } catch {
                 serverErr.append(String(describing: error))
             }
@@ -1860,13 +1785,14 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertEqual(wireErr.code, .forbidden)
         XCTAssertEqual(wireErr.data?["missing_permissions"]?.arrayValue?.compactMap(\.stringValue), ["microphone"])
 
-        // Detach and reconnect -> dedup cache resets and auth.perm_report fires again automatically.
-        stack.detachSessions()
+        // Reconnect directly (testing reconnectToOwod self-resetting dedup guard) -> re-sends auth.perm_report and preserves gui_capable=false!
         var reconnectMachine = ReconnectMachine(seed: 42)
-        _ = try stack.reconnectToOwod(machine: &reconnectMachine)
-        wait(for: [reconnectReportReceived], timeout: 5.0)
+        let reconnected = try stack.reconnectToOwod(machine: &reconnectMachine)
+        try stack.dispatcher.serve(on: reconnected.inbound, maxRequests: 1, pollIntervalMs: 250)
+        wait(for: [reconnectReportReceived, serverDone], timeout: 5.0)
 
         XCTAssertTrue(serverErr.items.isEmpty, "mock owod errors: \(serverErr.items)")
+        XCTAssertEqual(reconnectGuiCapable.items, [false], "headless reconnect must keep gui_capable=false")
         XCTAssertEqual(receivedPermReports.items.count, 2)
         XCTAssertEqual(receivedPermReports.items[0], mockBackend.snapshot().authPermReportArguments())
         XCTAssertEqual(receivedPermReports.items[1], mockBackend.snapshot().authPermReportArguments())
@@ -1901,10 +1827,127 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(bundleSrc.contains("codesign --verify --strict -v"))
         XCTAssertTrue(releaseSrc.contains("codesign --verify --deep --strict -v"))
         XCTAssertTrue(releaseSrc.contains("codesign --verify --strict -v"))
+
+        // 3. Shared `verify_dr_text` accepts real macOS `csreq -t` output for BOTH letter-leading (unquoted) and digit-leading (quoted) Team IDs, and rejects cdhash.
+        let signingCommon = repoRootURL().appendingPathComponent("scripts/signing-common.sh").path
+        func checkVerifyDR(teamID: String, drExpr: String, expectedStatus: Int32) throws {
+            let csreq = Process()
+            csreq.executableURL = URL(fileURLWithPath: "/usr/bin/csreq")
+            csreq.arguments = ["-r", "=\(drExpr)", "-t"]
+            let drPipe = Pipe()
+            csreq.standardOutput = drPipe
+            csreq.standardError = Pipe()
+            try csreq.run()
+            csreq.waitUntilExit()
+            XCTAssertEqual(csreq.terminationStatus, 0)
+            let decompiled = try XCTUnwrap(String(data: drPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8))
+
+            let verifier = Process()
+            verifier.executableURL = URL(fileURLWithPath: "/bin/bash")
+            verifier.arguments = ["-c", "source \"$1\" && verify_dr_text \"$2\" \"dev.owo-workshop.owo-speak\" \"$3\"", "--", signingCommon, decompiled, teamID]
+            verifier.standardOutput = Pipe()
+            verifier.standardError = Pipe()
+            try verifier.run()
+            verifier.waitUntilExit()
+            XCTAssertEqual(verifier.terminationStatus, expectedStatus, "team=\(teamID) decompiled=\(decompiled)")
+        }
+
+        // Letter-leading Team ID (csreq omits quotes around AB12CD34EF).
+        try checkVerifyDR(
+            teamID: "AB12CD34EF",
+            drExpr: "designated => identifier \"dev.owo-workshop.owo-speak\" and anchor apple generic and certificate leaf[subject.OU] = \"AB12CD34EF\"",
+            expectedStatus: 0
+        )
+        // Digit-leading Team ID (csreq keeps quotes around "8LQ6QL6WKH").
+        try checkVerifyDR(
+            teamID: "8LQ6QL6WKH",
+            drExpr: "designated => identifier \"dev.owo-workshop.owo-speak\" and anchor apple generic and certificate leaf[subject.OU] = \"8LQ6QL6WKH\"",
+            expectedStatus: 0
+        )
+        // Ad-hoc cdhash DR must fail closed.
+        try checkVerifyDR(
+            teamID: "AB12CD34EF",
+            drExpr: "designated => cdhash H\"0123456789abcdef0123456789abcdef01234567\" and identifier \"dev.owo-workshop.owo-speak\" and certificate leaf[subject.OU] = \"AB12CD34EF\"",
+            expectedStatus: 1
+        )
     }
 }
 
 // MARK: - Test Doubles (100% Headless, Zero OS TCC)
+
+private enum MockOwodWire {
+    static func readEnv(_ stream: UnixSocketStream) throws -> WireEnvelope {
+        let hdr = try stream.readExact(count: FRAME_HEADER_LEN)
+        let word = (UInt32(hdr[0]) << 24) | (UInt32(hdr[1]) << 16) | (UInt32(hdr[2]) << 8) | UInt32(hdr[3])
+        guard case .json(let len) = try WireCodec.parseWireHeader(word) else {
+            throw OwoCtlError.invalidFrame("expected JSON control frame")
+        }
+        return try WireCodec.decodePayload(try stream.readExact(count: len))
+    }
+
+    static func writeEnv(_ env: WireEnvelope, to stream: UnixSocketStream) throws {
+        try stream.writeAll(try WireCodec.encodeEnvelope(env))
+    }
+
+    static func acceptHandshakePair(
+        on server: UnixSocketListener,
+        inSessionId: String,
+        outSessionId: String
+    ) throws -> (UnixSocketStream, UnixSocketStream) {
+        let inConn = try server.acceptVerified(timeoutMs: 5_000)
+        for expected in ["hello", "config.get", "events.subscribe", "service.register"] {
+            let env = try readEnv(inConn)
+            guard case .req(let reqID, let method, _) = env, method == expected else {
+                throw OwoCtlError.invalidFrame("expected \(expected), got \(env)")
+            }
+            let reply: [String: JSONValue]
+            switch expected {
+            case "hello":
+                reply = [
+                    "protocol": .string("owo-ctl"),
+                    "negotiated_protocol_version": .string("2.0.0"),
+                    "server_protocol_version": .string("2.0.0"),
+                    "server_min_protocol_version": .string("2.0.0"),
+                    "daemon_version": .string("2.0.0"),
+                    "session_id": .string(inSessionId),
+                    "max_frame_bytes": .int(262_144),
+                    "ping_interval_ms": .int(0),
+                    "idle_timeout_ms": .int(45_000),
+                    "capabilities": .array([.string("commands"), .string("state")]),
+                    "snapshot": .object(["config_rev": .int(1)]),
+                    "features": .array([.string(FEATURE_INBAND_STREAMS)]),
+                    "hub_epoch": .int(1),
+                ]
+            case "config.get":
+                reply = ["config_rev": .int(1), "file": .string("config"), "config": .object([:])]
+            case "events.subscribe":
+                reply = ["subscribed": .array([.string("config.changed")])]
+            default:
+                reply = ["registered": .bool(true), "service_id": .string("speak"), "registry_rev": .int(1)]
+            }
+            try writeEnv(.resOk(id: reqID, result: reply), to: inConn)
+        }
+        let outConn = try server.acceptVerified(timeoutMs: 5_000)
+        if case .req(let oid, "hello", _) = try readEnv(outConn) {
+            try writeEnv(.resOk(id: oid, result: [
+                "protocol": .string("owo-ctl"),
+                "negotiated_protocol_version": .string("2.0.0"),
+                "server_protocol_version": .string("2.0.0"),
+                "server_min_protocol_version": .string("2.0.0"),
+                "daemon_version": .string("2.0.0"),
+                "session_id": .string(outSessionId),
+                "max_frame_bytes": .int(262_144),
+                "ping_interval_ms": .int(0),
+                "idle_timeout_ms": .int(45_000),
+                "capabilities": .array([.string("commands"), .string("state")]),
+                "snapshot": .object(["config_rev": .int(1)]),
+                "features": .array([]),
+                "hub_epoch": .int(1),
+            ]), to: outConn)
+        }
+        return (inConn, outConn)
+    }
+}
 
 private final class LockedFlag: @unchecked Sendable {
     private let lock = NSLock()
