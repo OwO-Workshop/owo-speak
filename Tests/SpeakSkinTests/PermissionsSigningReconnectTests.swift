@@ -1756,15 +1756,19 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         // 2b. Resetting generation cancels any pending async auth.perm_report retry so stale pre-reconnect state cannot overwrite fresh state.
         let retryQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.test-auth-retry")
         let retryReports = LockedArray<[String: JSONValue]>()
-        let firstFailSeen = expectation(description: "initial async auth.perm_report failed and scheduled retry")
+        let retryAttempts = LockedCounter()
+        let retryErrors = LockedCounter()
+        let firstFailSeen = expectation(description: "initial async auth.perm_report failed before scheduling retry")
+        let proceedAfterReset = DispatchSemaphore(value: 0)
+        defer { proceedAfterReset.signal() }
         let retryFail = LockedFlag(true)
         let retryDispatcher = SpeakServiceDispatcher(
             controller: controller,
             skinRegistry: registry,
             injector: injector,
             authPermReporter: { payload in
+                retryAttempts.increment()
                 if retryFail.get() {
-                    firstFailSeen.fulfill()
                     throw OwoCtlError.remoteError(ErrorObject(code: .unavailable, message: "auth starting", retryable: true))
                 }
                 retryReports.append(payload)
@@ -1772,14 +1776,30 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             authReportQueue: retryQueue,
             isStandaloneProvider: { false }
         )
-        retryDispatcher.authPermRetryDelaysSec = [0.06]
+        // Pause serial retryQueue inside onAuthPermReportError so slow CI runners cannot fire the retry before resetAuthPermReportGuard().
+        retryDispatcher.onAuthPermReportError = { _ in
+            if retryErrors.incrementAndGet() == 1 {
+                firstFailSeen.fulfill()
+                _ = proceedAfterReset.wait(timeout: .now() + .seconds(5))
+            }
+        }
+        retryDispatcher.authPermRetryDelaysSec = [0.04]
         retryDispatcher.publishPermissionsSnapshot(status: status1, guiCapable: true)
-        wait(for: [firstFailSeen], timeout: 2.0)
+        wait(for: [firstFailSeen], timeout: 5.0)
+        XCTAssertEqual(retryAttempts.value, 1)
         retryFail.set(false)
         retryDispatcher.resetAuthPermReportGuard()
+        proceedAfterReset.signal()
         Thread.sleep(forTimeInterval: 0.12)
         retryQueue.sync {}
-        XCTAssertTrue(retryReports.items.isEmpty, "resetAuthPermReportGuard must fence pending retries from prior generation")
+        XCTAssertEqual(retryAttempts.value, 1, "resetAuthPermReportGuard must fence pending retries from prior generation")
+        XCTAssertTrue(retryReports.items.isEmpty)
+
+        // Fresh publish in the new generation succeeds cleanly without interference from the fenced retry.
+        retryDispatcher.publishPermissionsSnapshot(status: status2, guiCapable: true)
+        retryQueue.sync {}
+        XCTAssertEqual(retryAttempts.value, 2)
+        XCTAssertEqual(retryReports.items, [authReportArgs(snap2)])
 
         // 3. Tier 5 live mock-owod AF_UNIX parity: verifies outbound auth.perm_report + inbound guarded dictation_start + reconnect re-report.
         let sockPath = tmpDir.appendingPathComponent("owod.sock").path
