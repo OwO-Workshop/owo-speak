@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import OwoCtlSwift
+import OwoKit
 import OwoSpeakCore
 import XCTest
 
@@ -1052,25 +1053,16 @@ final class OwoCtlAndSocketTests: XCTestCase {
         let serverConn = try XCTUnwrap(serverConnBox.get())
         defer { serverConn.close() }
 
-        var wakePipe: [Int32] = [-1, -1]
-        XCTAssertEqual(Darwin.pipe(&wakePipe), 0)
-        _ = Darwin.fcntl(wakePipe[0], F_SETFL, O_NONBLOCK)
-        _ = Darwin.fcntl(wakePipe[1], F_SETFL, O_NONBLOCK)
-        defer {
-            _ = Darwin.close(wakePipe[0])
-            _ = Darwin.close(wakePipe[1])
-        }
+        let wakePipe = try WakePipe()
+        defer { wakePipe.close() }
 
-        let wakeReadFD = wakePipe[0]
-        let wakeWriteFD = wakePipe[1]
-
-        // 1. Infinite timeout (`timeoutMs: -1`) blocks until self-pipe wake byte arrives, then returns nil promptly.
-        let wakeDone = expectation(description: "woke on self-pipe with timeoutMs = -1")
+        // 1. Infinite timeout (`timeoutMs: -1`) blocks until WakePipe signal arrives, then returns nil promptly.
+        let wakeDone = expectation(description: "woke on WakePipe with timeoutMs = -1")
         let wakeErr = LockedErrorBox()
         let wakeStart = DispatchTime.now().uptimeNanoseconds
         DispatchQueue.global().async {
             do {
-                let frame = try session.waitForNextFrameOrWake(timeoutMs: -1, wakeFD: wakeReadFD)
+                let frame = try session.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: wakePipe)
                 XCTAssertNil(frame)
             } catch {
                 wakeErr.set(error)
@@ -1078,19 +1070,18 @@ final class OwoCtlAndSocketTests: XCTestCase {
             wakeDone.fulfill()
         }
         Thread.sleep(forTimeInterval: 0.04)
-        var wakeByte: UInt8 = 1
-        XCTAssertEqual(Darwin.write(wakeWriteFD, &wakeByte, 1), 1)
+        wakePipe.signal()
         wait(for: [wakeDone], timeout: 2.0)
         XCTAssertNil(wakeErr.get())
         let wakeElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - wakeStart) / 1_000_000.0
         XCTAssertGreaterThanOrEqual(wakeElapsedMs, 30.0, "timeoutMs: -1 must actually block rather than busy-return")
 
-        // 2. Infinite timeout wakes immediately on incoming WireFrame (both with wakeFD and without wakeFD).
+        // 2. Infinite timeout wakes immediately on incoming WireFrame (both with wakePipe and without wakePipe).
         let frameDone = expectation(description: "woke on incoming ping frame with timeoutMs = -1")
         let frameErr = LockedErrorBox()
         DispatchQueue.global().async {
             do {
-                let frame = try session.waitForNextFrameOrWake(timeoutMs: -1, wakeFD: wakeReadFD)
+                let frame = try session.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: wakePipe)
                 XCTAssertEqual(frame, .control(.ping(tsMs: 1234)))
             } catch {
                 frameErr.set(error)
@@ -1102,7 +1093,16 @@ final class OwoCtlAndSocketTests: XCTestCase {
         wait(for: [frameDone], timeout: 2.0)
         XCTAssertNil(frameErr.get())
 
-        // 3. waitForNextFrame(timeoutMs: -1) (no wakeFD) also blocks cleanly and receives incoming frames.
+        // 2b. Simultaneous incoming WireFrame + WakePipe signal returns the frame AND preserves the wake signal.
+        try Self.writeEnvelope(.ping(tsMs: 2468), to: serverConn)
+        wakePipe.signal()
+        Thread.sleep(forTimeInterval: 0.02)
+        let simultaneousFrame = try session.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: wakePipe)
+        XCTAssertEqual(simultaneousFrame, .control(.ping(tsMs: 2468)))
+        let preservedWake = try session.waitForNextFrameOrWake(timeoutMs: 200, wakePipe: wakePipe)
+        XCTAssertNil(preservedWake, "simultaneous socketReadableAndWoken must preserve wake signal for next wait")
+
+        // 3. waitForNextFrame(timeoutMs: -1) (no wakePipe) also blocks cleanly and receives incoming frames.
         let directDone = expectation(description: "waitForNextFrame(-1) received ping")
         let directErr = LockedErrorBox()
         DispatchQueue.global().async {
@@ -1119,12 +1119,12 @@ final class OwoCtlAndSocketTests: XCTestCase {
         wait(for: [directDone], timeout: 2.0)
         XCTAssertNil(directErr.get())
 
-        // 4. Local session.close() unblocks an infinite waitForNextFrameOrWake(-1, wakeFD: nil) cleanly.
+        // 4. Local session.close() unblocks an infinite waitForNextFrameOrWake(-1, wakePipe: nil) cleanly.
         let closeDone = expectation(description: "local close unblocked infinite poll")
         let closeErr = LockedErrorBox()
         DispatchQueue.global().async {
             do {
-                _ = try session.waitForNextFrameOrWake(timeoutMs: -1, wakeFD: nil)
+                _ = try session.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: nil)
             } catch {
                 closeErr.set(error)
             }
@@ -1157,7 +1157,7 @@ final class OwoCtlAndSocketTests: XCTestCase {
         let eofErr = LockedErrorBox()
         DispatchQueue.global().async {
             do {
-                _ = try session2.waitForNextFrameOrWake(timeoutMs: -1, wakeFD: wakeReadFD)
+                _ = try session2.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: wakePipe)
             } catch {
                 eofErr.set(error)
             }
@@ -1168,14 +1168,12 @@ final class OwoCtlAndSocketTests: XCTestCase {
         wait(for: [eofDone], timeout: 2.0)
         XCTAssertNotNil(eofErr.get(), "peer EOF must fail waitForNextFrameOrWake cleanly")
 
-        // 6. Closed wake pipe (POLLHUP) throws instead of spinning at 100% CPU.
-        var closedWakePipe: [Int32] = [-1, -1]
-        XCTAssertEqual(Darwin.pipe(&closedWakePipe), 0)
-        _ = Darwin.close(closedWakePipe[1])
-        defer { _ = Darwin.close(closedWakePipe[0]) }
+        // 6. Closed WakePipe throws EBADF instead of spinning at 100% CPU.
+        let closedWakePipe = try WakePipe()
+        closedWakePipe.close()
         let session3 = try OwoSpeakCtlSession<UnixSocketStream>.connect(path: sockPath)
         defer { session3.close() }
-        XCTAssertThrowsError(try session3.waitForNextFrameOrWake(timeoutMs: -1, wakeFD: closedWakePipe[0]))
+        XCTAssertThrowsError(try session3.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: closedWakePipe))
     }
 
     private static func readEnvelope(from stream: UnixSocketStream) throws -> WireEnvelope {

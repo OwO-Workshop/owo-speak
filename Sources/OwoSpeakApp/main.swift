@@ -5,6 +5,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import OwoCtlSwift
+import OwoKit
 import OwoSpeakCore
 import OwoSpeakXPC
 import SpeakSkin
@@ -237,10 +238,14 @@ private func runOwodReconnectLoop(
     let seed = UInt64(max(1, ProcessInfo.processInfo.processIdentifier)) ^ SpeakWallClock.nowUnixMs()
     var reconnect = ReconnectMachine(seed: seed)
 
-    let dirWatcher = SocketDirectoryWatcher(socketPath: stack.resolvedSocketPath) {
+    let dirWatcher = SocketDirectoryWatcher(
+        socketPath: stack.resolvedSocketPath,
+        queueLabel: "dev.owo-workshop.owo-speak.dir-watcher"
+    ) {
         shutdownGate.signalWake()
     }
-    defer { dirWatcher?.stop() }
+    dirWatcher.start()
+    defer { dirWatcher.stop() }
 
     var pendingDelayMs: UInt64?
     if let inbound = stack.inboundSession, let hello = stack.hello, let reg = stack.registration {
@@ -431,10 +436,12 @@ private final class HeadlessIdleTimerCoordinator: @unchecked Sendable {
 }
 
 private func runHeadlessDaemon(_ opts: SpeakCLIOptions) throws {
-    let instanceLock: SpeakInstanceLock
+    let instanceLock: InstanceLock
     do {
-        instanceLock = try SpeakInstanceLock.acquire()
-    } catch SpeakInstanceLockError.alreadyRunning(let pid, let path) {
+        instanceLock = try InstanceLock.acquire(
+            at: InstanceLock.defaultLockURL(serviceId: OwoCtlConstants.speakServiceID)
+        )
+    } catch InstanceLockError.alreadyRunning(let pid, let path) {
         let pidDesc = pid.map { " (pid \($0))" } ?? ""
         logStderr("OwO Speak is already running\(pidDesc) holding \(path); exiting duplicate headless instance.")
         return
@@ -716,10 +723,12 @@ private func makeDictationDeliveryHandler(
 }
 
 private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
-    let instanceLock: SpeakInstanceLock
+    let instanceLock: InstanceLock
     do {
-        instanceLock = try SpeakInstanceLock.acquire()
-    } catch SpeakInstanceLockError.alreadyRunning(let pid, let path) {
+        instanceLock = try InstanceLock.acquire(
+            at: InstanceLock.defaultLockURL(serviceId: OwoCtlConstants.speakServiceID)
+        )
+    } catch InstanceLockError.alreadyRunning(let pid, let path) {
         let pidDesc = pid.map { " (pid \($0))" } ?? ""
         logStderr("OwO Speak is already running\(pidDesc) holding \(path); exiting duplicate window instance.")
         return

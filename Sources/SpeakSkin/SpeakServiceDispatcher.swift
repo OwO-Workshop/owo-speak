@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import OwoCtlSwift
+import OwoKit
 import OwoSpeakCore
 import OwoSpeakXPC
 
@@ -165,14 +166,15 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     private var _onSkinChange: (@Sendable (any SpeakSkin) -> Void)?
     private var _onConfigApplied: (@Sendable (SpeakRuntimeConfig) -> Void)?
     private var _onConfigRefreshError: (@Sendable (any Error) -> Void)?
+    private var _onStatePublishError: (@Sendable (any Error) -> Void)?
     private var _onAuthPermReportError: (@Sendable (any Error) -> Void)?
     private var _onPanelOpen: (@Sendable (SpeakPanelTab?) -> Void)?
     private var _onCameraOverlayChanged: (@Sendable (Bool) -> Void)?
     private var _setup: SpeakSetupCoordinator?
     private var _permissionGuard: SpeakActionPermissionGuard?
     private var _permissionsStatusProvider: (@Sendable () -> SpeakSetupStatus)?
-    private var _lastReportedAuthPermissions: SpeakPermissionsSnapshot?
-    private var _authReportGeneration: UInt64 = 0
+    private let authPermLatch = AuthPermReportLatch()
+    private var _authPermRetryDelaysSec: [TimeInterval] = [2.0, 4.0, 8.0]
     fileprivate var inboundPublishQueue: InboundPublishQueue?
     public var setup: SpeakSetupCoordinator? {
         get { callbackLock.withLock { _setup } }
@@ -208,6 +210,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         globalConfigWriter: (@Sendable ([SpeakConfigEntry]) throws -> Void)? = nil,
         authPermReporter: (@Sendable ([String: JSONValue]) throws -> Void)? = nil,
         authReportQueue: DispatchQueue? = nil,
+        onStatePublishError: (@Sendable (any Error) -> Void)? = nil,
         isStandaloneProvider: (@Sendable () -> Bool)? = nil,
         initialConfig: SpeakRuntimeConfig = .defaultConfig
     ) {
@@ -222,6 +225,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         self._globalConfigWriter = globalConfigWriter
         self._authPermReporter = authPermReporter
         self.authReportQueue = authReportQueue
+        self._onStatePublishError = onStatePublishError
         self._isStandaloneProvider = isStandaloneProvider
         self._latestConfig = initialConfig
         self.inboundPublishQueue = nil
@@ -302,60 +306,74 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         } else {
             watching = []
         }
-        let payload = resolved.permissionsStatePayload(
+        let snapshotV1 = resolved.permissionsSnapshotV1(
             guiCapable: resolvedGuiCapable,
             watchingTargets: watching,
             checkedAtUnixMs: checkedAtUnixMs
         )
-        controller.publishPermissionsState(payload, allRequiredGranted: resolved.allRequiredPermissionsGranted)
-        reportPermissionsToAuthd(resolved.permissions)
+        do {
+            let payload = try snapshotV1.toStatePayload()
+            controller.publishPermissionsState(payload, allRequiredGranted: resolved.allRequiredPermissionsGranted)
+        } catch {
+            let errHandler = callbackLock.withLock { _onStatePublishError }
+            errHandler?(error)
+        }
+        reportPermissionsToAuthd(snapshotV1)
     }
 
     /// Resets the `auth.perm_report` deduplication latch across session teardown/reconnect.
     internal func resetAuthPermReportGuard() {
-        callbackLock.withLock {
-            _lastReportedAuthPermissions = nil
-            _authReportGeneration &+= 1
-        }
+        authPermLatch.reset()
     }
 
-    private static let authPermRetryDelaysSec: [TimeInterval] = [2.0, 4.0, 8.0]
+    internal var authPermRetryDelaysSec: [TimeInterval] {
+        get { callbackLock.withLock { _authPermRetryDelaysSec } }
+        set { callbackLock.withLock { _authPermRetryDelaysSec = newValue } }
+    }
 
-    private func reportPermissionsToAuthd(_ snapshot: SpeakPermissionsSnapshot, retryAttempt: Int = 0) {
+    private func reportPermissionsToAuthd(
+        _ snapshot: PermissionsSnapshotV1,
+        retryAttempt: Int = 0,
+        expectedGeneration: UInt64? = nil
+    ) {
         guard !isStandalone else { return }
-        let (reporter, generation) = callbackLock.withLock { (_authPermReporter, _authReportGeneration) }
-        guard let reporter else { return }
+        guard let reporter = callbackLock.withLock({ _authPermReporter }) else { return }
+        let startGeneration = expectedGeneration ?? authPermLatch.currentGeneration
 
         let sendIfChanged: @Sendable () -> Void = { [weak self] in
             guard let self, !self.isStandalone else { return }
-            let alreadyReported: Bool = self.callbackLock.withLock {
-                guard self._authReportGeneration == generation else { return true }
-                guard let prev = self._lastReportedAuthPermissions else { return false }
-                return prev.isAuthReportEquivalent(to: snapshot)
+            guard self.authPermLatch.currentGeneration == startGeneration else { return }
+            guard let prepared = self.authPermLatch.prepareIfChanged(
+                bundleId: SpeakPermissionsSnapshot.canonicalBundleId,
+                snapshot: snapshot,
+                permissionId: { SpeakSetupTarget(rawValue: $0.id)?.authdPermissionID }
+            ) else {
+                return
             }
-            guard !alreadyReported else { return }
+            guard prepared.token.generation == startGeneration else { return }
             do {
-                try reporter(snapshot.authPermReportArguments())
-                self.callbackLock.withLock {
-                    if self._authReportGeneration == generation {
-                        self._lastReportedAuthPermissions = snapshot
-                    }
-                }
+                try reporter(prepared.arguments)
+                _ = self.authPermLatch.markReported(prepared.token)
             } catch {
-                let errHandler = self.callbackLock.withLock { self._onAuthPermReportError }
+                let (errHandler, retryDelays) = self.callbackLock.withLock {
+                    (self._onAuthPermReportError, self._authPermRetryDelaysSec)
+                }
                 errHandler?(error)
                 // Bounded backoff retry on transient remoteError (e.g. owo-authd still starting at boot).
                 if case OwoCtlError.remoteError = error,
                    let queue = self.authReportQueue,
-                   retryAttempt < Self.authPermRetryDelaysSec.count {
-                    let delay = Self.authPermRetryDelaysSec[retryAttempt]
+                   retryAttempt < retryDelays.count {
+                    let delay = retryDelays[retryAttempt]
                     queue.asyncAfter(deadline: .now() + delay) { [weak self] in
                         guard let self else { return }
-                        let stillCurrent: Bool = self.callbackLock.withLock {
-                            self._authReportGeneration == generation && self._lastReportedAuthPermissions == nil
-                        }
-                        guard stillCurrent else { return }
-                        self.reportPermissionsToAuthd(snapshot, retryAttempt: retryAttempt + 1)
+                        guard self.authPermLatch.currentGeneration == startGeneration,
+                              self.authPermLatch.lastReportedPairs == nil
+                        else { return }
+                        self.reportPermissionsToAuthd(
+                            snapshot,
+                            retryAttempt: retryAttempt + 1,
+                            expectedGeneration: startGeneration
+                        )
                     }
                 }
             }
@@ -925,7 +943,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             do {
                 incoming = try session.waitForNextFrameOrWake(
                     timeoutMs: effectivePollIntervalMs,
-                    wakeFD: inboundPublishQueue?.wakeReadFD
+                    wakePipe: inboundPublishQueue?.wakePipe
                 )
             } catch OwoCtlError.timeout {
                 inboundPublishQueue?.drain(on: session)
@@ -989,58 +1007,8 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     }
 }
 
-/// Watches the directory containing `owod.sock` via `kqueue` (`DispatchSourceFileSystemObject`) so
-/// `ReconnectMachine.onDirEvent()` wakes immediately (<300ms) when `owod` restarts instead of sleeping up to 10s.
-public final class SocketDirectoryWatcher: @unchecked Sendable {
-    private let lock = NSLock()
-    private var source: DispatchSourceFileSystemObject?
-    private var stopped = false
-
-    public init?(socketPath: String, onEvent: @escaping @Sendable () -> Void) {
-        let queue = DispatchQueue(label: "dev.owo-workshop.owo-speak.dir-watcher")
-        var dirPath = (socketPath as NSString).deletingLastPathComponent
-        while !dirPath.isEmpty && dirPath != "/" && !FileManager.default.fileExists(atPath: dirPath) {
-            let parent = (dirPath as NSString).deletingLastPathComponent
-            if parent == dirPath { break }
-            dirPath = parent
-        }
-        guard !dirPath.isEmpty else { return nil }
-        let fd = Darwin.open(dirPath, O_EVTONLY | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-
-        let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .rename, .link, .attrib, .extend],
-            queue: queue
-        )
-        src.setEventHandler {
-            onEvent()
-        }
-        src.setCancelHandler {
-            _ = Darwin.close(fd)
-        }
-        self.source = src
-        src.resume()
-    }
-
-    public func stop() {
-        let srcToCancel: DispatchSourceFileSystemObject? = lock.withLock {
-            guard !stopped else { return nil }
-            stopped = true
-            let s = source
-            source = nil
-            return s
-        }
-        srcToCancel?.cancel()
-    }
-
-    deinit {
-        stop()
-    }
-}
-
 /// Serializes `state.publish` calls onto the single `serve` thread owning `inbound` (required by `owod` `is_live_owner`
-/// session verification) while waking the poll loop via a non-blocking self-pipe so zero concurrent thread sharing occurs.
+/// session verification) while waking the poll loop via `OwoKit.WakePipe` so zero concurrent thread sharing occurs.
 fileprivate final class InboundPublishQueue: @unchecked Sendable {
     private struct Item {
         let id: UInt64
@@ -1053,34 +1021,10 @@ fileprivate final class InboundPublishQueue: @unchecked Sendable {
     private var nextID: UInt64 = 1
     private var items: [Item] = []
     private var serveThread: Thread?
-    private var pipeReadFD: Int32 = -1
-    private var pipeWriteFD: Int32 = -1
+    let wakePipe: WakePipe
 
-    init() {
-        var fds: [Int32] = [-1, -1]
-        if Darwin.pipe(&fds) == 0 {
-            _ = Darwin.fcntl(fds[0], F_SETFL, O_NONBLOCK)
-            _ = Darwin.fcntl(fds[1], F_SETFL, O_NONBLOCK)
-            _ = Darwin.fcntl(fds[0], F_SETFD, FD_CLOEXEC)
-            _ = Darwin.fcntl(fds[1], F_SETFD, FD_CLOEXEC)
-            self.pipeReadFD = fds[0]
-            self.pipeWriteFD = fds[1]
-        }
-    }
-
-    deinit {
-        let (rfd, wfd) = lock.withLock { () -> (Int32, Int32) in
-            let pair = (pipeReadFD, pipeWriteFD)
-            pipeReadFD = -1
-            pipeWriteFD = -1
-            return pair
-        }
-        if rfd >= 0 { _ = Darwin.close(rfd) }
-        if wfd >= 0 { _ = Darwin.close(wfd) }
-    }
-
-    var wakeReadFD: Int32? {
-        lock.withLock { pipeReadFD >= 0 ? pipeReadFD : nil }
+    init() throws {
+        self.wakePipe = try WakePipe()
     }
 
     func enterServeThread(_ thread: Thread) {
@@ -1145,7 +1089,7 @@ fileprivate final class InboundPublishQueue: @unchecked Sendable {
             }
             return
         }
-        signalWake()
+        wakePipe.signal()
     }
 
     func executeSync(
@@ -1180,7 +1124,7 @@ fileprivate final class InboundPublishQueue: @unchecked Sendable {
             }
             try session.publishState(params)
         case .waitQueued(let itemID):
-            signalWake()
+            wakePipe.signal()
             if sem.wait(timeout: .now() + .seconds(5)) == .timedOut {
                 lock.withLock {
                     items.removeAll { $0.id == itemID }
@@ -1208,13 +1152,6 @@ fileprivate final class InboundPublishQueue: @unchecked Sendable {
                 item.completion?(.failure(error))
             }
         }
-    }
-
-    private func signalWake() {
-        let wfd = lock.withLock { pipeWriteFD }
-        guard wfd >= 0 else { return }
-        var byte: UInt8 = 1
-        _ = Darwin.write(wfd, &byte, 1)
     }
 }
 
@@ -1573,7 +1510,7 @@ public enum SpeakDaemonBootstrap {
                 hello: connected?.hello,
                 registration: connected?.registration
             )
-            let inboundPublishQueue = InboundPublishQueue()
+            let inboundPublishQueue = try InboundPublishQueue()
             let stateTransport = InboundQueuedStateTransport(bridge: sessionBridge, queue: inboundPublishQueue)
             let initialLiveBroker = connected.map {
                 OwoCtlHardwareOverlayBroker(
@@ -1657,8 +1594,8 @@ public enum SpeakDaemonBootstrap {
                     throw OwoCtlError.ioError(context: "auth.perm_report", code: ENOTCONN, message: "owod disconnected")
                 }
                 let params = ServiceCallParams(
-                    serviceId: "auth",
-                    action: "perm_report",
+                    serviceId: AuthPermReport.serviceId,
+                    action: AuthPermReport.action,
                     arguments: arguments,
                     timeoutMs: 2_000,
                     callStack: [OwoCtlConstants.speakServiceID]
@@ -1677,6 +1614,7 @@ public enum SpeakDaemonBootstrap {
                 globalConfigWriter: globalConfigWriter,
                 authPermReporter: authPermReporter,
                 authReportQueue: authReportQueue,
+                onStatePublishError: onStatePublishError,
                 isStandaloneProvider: { sessionBridge.inbound == nil },
                 initialConfig: runtimeConfig
             )
