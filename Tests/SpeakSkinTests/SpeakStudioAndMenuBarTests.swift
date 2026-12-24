@@ -509,12 +509,53 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         vm.apply(config: stack.dispatcher.latestConfig, isNativeMinimalOnlyEnforced: stack.registry.isNativeMinimalOnlyEnforced)
         XCTAssertTrue(stack.registry.isNativeMinimalOnlyEnforced)
         XCTAssertEqual(stack.registry.currentSkin.id, .nativeMinimal)
-        XCTAssertFalse(vm.showAppearanceSetting)
         XCTAssertEqual(vm.availableDisplayBiomes, SpeakRuntimeConfig.canonicalMinimalBiomes)
         XCTAssertTrue(vm.updateDisplayBiome("nord-clean"))
         XCTAssertFalse(vm.updateDisplayBiome("cyber-arcade"))
         XCTAssertEqual(stack.dispatcher.latestConfig.displayBiome, "nord-clean")
         XCTAssertEqual(stack.registry.currentPalette, .nordClean)
+
+        // Studio Settings Theme NSPopUpButton updates on same-family minimal biome switch (nord-clean -> paper-light)
+        // and reverts selection cleanly when onUpdateDisplayBiome throws.
+        let popupVM = SpeakStudioViewModel(
+            actions: SpeakUIActions(dispatcher: stack.dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
+            skin: stack.registry.currentSkin,
+            config: stack.dispatcher.latestConfig,
+            isNativeMinimalOnlyEnforced: stack.registry.isNativeMinimalOnlyEnforced,
+            permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true) },
+            onUpdateSetting: { key, value in try stack.dispatcher.applyLocalUserSetting(key: key, value: value) },
+            onUpdateDisplayBiome: { biome in
+                if biome == "graphite" {
+                    throw OwoCtlError.ioError(context: "config.set", code: EPIPE, message: "simulated write error")
+                }
+                return try stack.dispatcher.applyGlobalDisplayBiome(biome)
+            }
+        )
+        popupVM.selectTab(.settings)
+        let popupController = SpeakStudioWindowController(viewModel: popupVM)
+        func findThemePopup(in root: NSView) -> NSPopUpButton? {
+            if let popup = root as? NSPopUpButton { return popup }
+            for sub in root.subviews {
+                if let found = findThemePopup(in: sub) { return found }
+            }
+            return nil
+        }
+        let contentRoot = try XCTUnwrap(popupController.windowContentView)
+        let initialPopup = try XCTUnwrap(findThemePopup(in: contentRoot))
+        XCTAssertEqual(initialPopup.selectedItem?.representedObject as? String, "nord-clean")
+
+        XCTAssertTrue(popupVM.updateDisplayBiome("paper-light"))
+        let updatedPopup = try XCTUnwrap(findThemePopup(in: contentRoot))
+        XCTAssertEqual(updatedPopup.selectedItem?.representedObject as? String, "paper-light")
+
+        // Simulate user picking "graphite" when the write fails -> popup must revert to "paper-light".
+        let graphiteIdx = try XCTUnwrap(popupVM.availableDisplayBiomes.firstIndex(of: "graphite"))
+        updatedPopup.selectItem(at: graphiteIdx)
+        if let action = updatedPopup.action {
+            _ = updatedPopup.target?.perform(action, with: updatedPopup)
+        }
+        XCTAssertEqual(popupVM.config.displayBiome, "paper-light")
+        XCTAssertEqual(updatedPopup.selectedItem?.representedObject as? String, "paper-light")
     }
 
     @MainActor

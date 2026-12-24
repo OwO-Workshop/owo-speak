@@ -395,22 +395,7 @@ public struct SpeakSkinGuard: Sendable, Equatable {
         if let parsed = SpeakSkinID(rawValue: lower) {
             return parsed
         }
-        if SpeakRuntimeConfig.supportedBiomes.contains(lower) {
-            return SpeakRuntimeConfig.isPixelBiome(lower) ? .pixelBiome : .nativeMinimal
-        }
-        return .nativeMinimal
-    }
-
-    /// Maps any of the 14 canonical `BiomePack` slugs directly to its pill chrome (`native-minimal` vs `pixel-biome`)
-    /// subject to `NATIVE_MINIMAL_ONLY`.
-    public func resolveSkinID(forBiome rawBiome: String?) -> SpeakSkinID {
-        if isEnforced {
-            return .nativeMinimal
-        }
-        guard let rawBiome else {
-            return .nativeMinimal
-        }
-        return SpeakRuntimeConfig.isPixelBiome(rawBiome) ? .pixelBiome : .nativeMinimal
+        return SpeakRuntimeConfig.supportedPixelBiomes.contains(lower) ? .pixelBiome : .nativeMinimal
     }
 }
 
@@ -2983,6 +2968,15 @@ public struct PixelBiomeSkin: SpeakSkin {
     }
 }
 
+/// Atomic snapshot of active overlay appearance tokens read under `SpeakSkinRegistry`'s lock.
+public struct SpeakOverlayAppearanceSnapshot: Sendable, Equatable {
+    public let skinID: SpeakSkinID
+    public let displayBiome: String
+    public let palette: SpeakBoringPaletteID
+    public let reduceMotion: Bool
+    public let isNativeMinimalOnlyEnforced: Bool
+}
+
 /// Resolves and switches active `SpeakSkin` instances, unified `display.biome` packs, and `reduceMotion`
 /// subject to `NATIVE_MINIMAL_ONLY`.
 public final class SpeakSkinRegistry: @unchecked Sendable {
@@ -2990,7 +2984,6 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
     public let skinGuard: SpeakSkinGuard
     private var configNativeMinimalOnly: Bool = false
     private var activeSkinID: SpeakSkinID
-    private var activeDisplayBiome: String
     private var activeBiome: SpeakBiomeID
     private var activePalette: SpeakBoringPaletteID
     private var reduceMotion: Bool
@@ -3004,24 +2997,12 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
     ) {
         self.skinGuard = skinGuard
         let normalizedBiome = initialBiome?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let normalizedBiome, let minimalPack = SpeakBoringPaletteID(rawValue: normalizedBiome) {
-            self.activePalette = minimalPack
-            self.activeBiome = .ancientTemple
-            self.activeDisplayBiome = minimalPack.rawValue
-            self.activeSkinID = skinGuard.resolveSkinID(initialSkin ?? SpeakSkinID.nativeMinimal.rawValue)
-        } else if let normalizedBiome, let pixelPack = SpeakBiomeID(rawValue: normalizedBiome) {
-            self.activeBiome = pixelPack
-            self.activePalette = SpeakBoringPaletteID.resolve(initialPalette)
-            self.activeDisplayBiome = pixelPack.rawValue
-            self.activeSkinID = skinGuard.resolveSkinID(initialSkin ?? SpeakSkinID.pixelBiome.rawValue)
-        } else {
-            let resolvedSkin = skinGuard.resolveSkinID(initialSkin)
-            let resolvedPalette = SpeakBoringPaletteID.resolve(initialPalette)
-            self.activeSkinID = resolvedSkin
-            self.activeBiome = .ancientTemple
-            self.activePalette = resolvedPalette
-            self.activeDisplayBiome = (resolvedSkin == .pixelBiome) ? SpeakBiomeID.ancientTemple.rawValue : resolvedPalette.rawValue
-        }
+        let normalizedSkin = initialSkin?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let biomeCandidate = normalizedBiome ?? normalizedSkin
+        self.activeBiome = SpeakBiomeID.resolve(biomeCandidate)
+        self.activePalette = biomeCandidate.flatMap(SpeakBoringPaletteID.init(rawValue:))
+            ?? SpeakBoringPaletteID.resolve(initialPalette)
+        self.activeSkinID = skinGuard.resolveSkinID(initialSkin ?? normalizedBiome)
         self.reduceMotion = reduceMotion
     }
 
@@ -3029,8 +3010,9 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
         lock.withLock { skinGuard.isEnforced || configNativeMinimalOnly }
     }
 
+    /// Effective unified `BiomePack` slug (automatically clamped to `currentPalette` under `NATIVE_MINIMAL_ONLY`).
     public var currentDisplayBiome: String {
-        lock.withLock { activeDisplayBiome }
+        overlayAppearanceSnapshot().displayBiome
     }
 
     public var currentBiome: SpeakBiomeID {
@@ -3043,6 +3025,21 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
 
     public var isReduceMotionEnabled: Bool {
         lock.withLock { reduceMotion }
+    }
+
+    public func overlayAppearanceSnapshot() -> SpeakOverlayAppearanceSnapshot {
+        lock.withLock {
+            let enforced = effectiveGuardLocked().isEnforced
+            let effectiveSkin: SpeakSkinID = enforced ? .nativeMinimal : activeSkinID
+            let effectiveBiome = (effectiveSkin == .pixelBiome) ? activeBiome.rawValue : activePalette.rawValue
+            return SpeakOverlayAppearanceSnapshot(
+                skinID: effectiveSkin,
+                displayBiome: effectiveBiome,
+                palette: activePalette,
+                reduceMotion: reduceMotion,
+                isNativeMinimalOnlyEnforced: enforced
+            )
+        }
     }
 
     public var currentSkin: any SpeakSkin {
@@ -3085,11 +3082,11 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
             let lower = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if let minimalPack = SpeakBoringPaletteID(rawValue: lower) {
                 activePalette = minimalPack
-                activeDisplayBiome = minimalPack.rawValue
                 activeSkinID = .nativeMinimal
             } else if let pixelPack = SpeakBiomeID(rawValue: lower) {
-                activeBiome = pixelPack
-                activeDisplayBiome = pixelPack.rawValue
+                if !g.isEnforced {
+                    activeBiome = pixelPack
+                }
                 activeSkinID = g.resolveSkinID(SpeakSkinID.pixelBiome.rawValue)
             } else {
                 activeSkinID = g.resolveSkinID(requested)
@@ -3112,7 +3109,6 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
     ) -> any SpeakSkin {
         let snap = lock.withLock { () -> (SpeakSkinID, SpeakBiomeID, SpeakBoringPaletteID, Bool, SpeakSkinGuard) in
             configNativeMinimalOnly = config.nativeMinimalOnly
-            activeDisplayBiome = config.displayBiome
             if let minimalPack = SpeakBoringPaletteID(rawValue: config.displayBiome) {
                 activePalette = minimalPack
             } else {
@@ -3121,7 +3117,7 @@ public final class SpeakSkinRegistry: @unchecked Sendable {
             }
             reduceMotion = config.reduceMotion
             let g = effectiveGuardLocked()
-            let id = explicitSkinOverride.map { g.resolveSkinID($0) } ?? g.resolveSkinID(forBiome: config.displayBiome)
+            let id = g.resolveSkinID(explicitSkinOverride ?? config.displayBiome)
             activeSkinID = id
             return (id, activeBiome, activePalette, reduceMotion, g)
         }

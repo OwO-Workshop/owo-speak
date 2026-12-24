@@ -234,11 +234,12 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         }
         controller.setCameraOverlayEnabled(initialConfig.cameraOverlay)
         controller.setPostProcessorConfig(initialConfig.postProcessorConfig)
+        let appearance = skinRegistry.overlayAppearanceSnapshot()
         controller.setCameraOverlayAppearance(
-            skin: skinRegistry.currentSkin.id.rawValue,
-            biome: skinRegistry.currentBiome.rawValue,
-            palette: skinRegistry.currentPalette.rawValue,
-            reduceMotion: skinRegistry.isReduceMotionEnabled
+            skin: appearance.skinID.rawValue,
+            biome: appearance.displayBiome,
+            palette: appearance.palette.rawValue,
+            reduceMotion: appearance.reduceMotion
         )
     }
 
@@ -408,6 +409,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                 return (healed, applyRuntimeConfigLocked(healed))
             }
 
+            var committed = next
             if !standalone {
                 guard let writer = callbackLock.withLock({ _globalConfigWriter }) else {
                     throw OwoCtlError.ioError(context: "config.set", code: ENOTCONN, message: "owod global config writer unavailable")
@@ -416,14 +418,15 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                 if current.skinOverride != nil {
                     do {
                         try writer([SpeakConfigEntry(key: "speak.skin", value: .string("auto"))])
-                    } catch OwoCtlError.remoteError(let errObj) {
+                    } catch {
                         let errHandler = callbackLock.withLock { _onConfigRefreshError }
-                        errHandler?(OwoCtlError.remoteError(errObj))
+                        errHandler?(error)
+                        committed = try current.updatingDisplayBiome(rawBiome, skinOverride: current.skinOverride)
                     }
                 }
             }
 
-            let saved = standalone ? next : next.clearingStandaloneDirtyKeys()
+            let saved = standalone ? committed : committed.clearingStandaloneDirtyKeys()
             if let lkgConfigURL {
                 try SpeakRuntimeConfig.saveLKG(saved, to: lkgConfigURL)
             }
@@ -484,15 +487,12 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         return callbackLock.withLock {
             _latestConfig = config
             let selected = skinRegistry.applyConfig(config)
-            let effectiveOverlayBiome =
-                (skinRegistry.isNativeMinimalOnlyEnforced && SpeakRuntimeConfig.isPixelBiome(skinRegistry.currentDisplayBiome))
-                ? skinRegistry.currentPalette.rawValue
-                : skinRegistry.currentDisplayBiome
+            let appearance = skinRegistry.overlayAppearanceSnapshot()
             controller.setCameraOverlayAppearance(
-                skin: selected.id.rawValue,
-                biome: effectiveOverlayBiome,
-                palette: skinRegistry.currentPalette.rawValue,
-                reduceMotion: skinRegistry.isReduceMotionEnabled
+                skin: appearance.skinID.rawValue,
+                biome: appearance.displayBiome,
+                palette: appearance.palette.rawValue,
+                reduceMotion: appearance.reduceMotion
             )
             controller.setActiveSkinID(selected.id.rawValue)
             return AppliedConfigCallbacks(
@@ -791,13 +791,12 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             }
 
             let active = skinRegistry.currentSkin
-            let currentDisplayBiome = latestConfig.displayBiome
+            let appearance = skinRegistry.overlayAppearanceSnapshot()
             return [
                 "skin": .string(active.id.rawValue),
-                "biome": .string(currentDisplayBiome),
-                "display_biome": .string(currentDisplayBiome),
+                "display_biome": .string(appearance.displayBiome),
                 "display_mode": .string(active.displayMode),
-                "native_minimal_only": .bool(skinRegistry.isNativeMinimalOnlyEnforced),
+                "native_minimal_only": .bool(appearance.isNativeMinimalOnlyEnforced),
             ]
 
         case "speak.panel_open":
@@ -923,19 +922,19 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
 
     private func currentCameraStatusPayload() throws -> [String: JSONValue] {
         let cfg = latestConfig
-        let enforced = skinRegistry.isNativeMinimalOnlyEnforced
+        let appearance = skinRegistry.overlayAppearanceSnapshot()
         let overlayState = CameraOverlayState.from(
             speakState: controller.currentState,
             activeMeeting: controller.currentMeeting,
             enabled: cfg.cameraOverlay,
-            skin: skinRegistry.currentSkin.id.rawValue,
-            biome: skinRegistry.currentBiome.rawValue,
-            palette: skinRegistry.currentPalette.rawValue,
-            reduceMotion: skinRegistry.isReduceMotionEnabled,
-            nativeMinimalOnly: enforced
+            skin: appearance.skinID.rawValue,
+            biome: appearance.displayBiome,
+            palette: appearance.palette.rawValue,
+            reduceMotion: appearance.reduceMotion,
+            nativeMinimalOnly: appearance.isNativeMinimalOnlyEnforced
         )
         var payload = try JSONValue.fromEncodable(overlayState)
-        payload["native_minimal_only"] = .bool(enforced)
+        payload["native_minimal_only"] = .bool(appearance.isNativeMinimalOnlyEnforced)
         payload["setup"] = setup.map { .object($0.payload) } ?? .null
         return payload
     }
@@ -1573,11 +1572,9 @@ public enum SpeakDaemonBootstrap {
 
             let skinGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: options.nativeMinimalOnly, environment: environment)
             let explicitOverride = options.skinWasExplicit ? options.skin : nil
-            let resolvedInitialBiome = options.biome ?? runtimeConfig.displayBiome
-            let resolvedInitialSkin = explicitOverride ?? SpeakRuntimeConfig.skinSlug(forBiome: resolvedInitialBiome)
             let skinRegistry = SpeakSkinRegistry(
-                initialSkin: resolvedInitialSkin,
-                initialBiome: resolvedInitialBiome,
+                initialSkin: explicitOverride,
+                initialBiome: options.biome ?? runtimeConfig.displayBiome,
                 initialPalette: options.palette ?? runtimeConfig.displayPalette,
                 reduceMotion: runtimeConfig.reduceMotion,
                 skinGuard: skinGuard

@@ -167,10 +167,6 @@ public final class SpeakStudioViewModel {
         !isDictating
     }
 
-    public var showAppearanceSetting: Bool {
-        !isNativeMinimalOnlyEnforced
-    }
-
     /// Canonical `BiomePack` slugs selectable in Studio Settings (restricted to the 4 clean minimal packs when `NATIVE_MINIMAL_ONLY` is enforced).
     public var availableDisplayBiomes: [String] {
         isNativeMinimalOnlyEnforced
@@ -601,6 +597,7 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
     public var hidesOnDeactivate: Bool { panel.hidesOnDeactivate }
     public var isPanelVisible: Bool { panel.isVisible }
     public var isVisible: Bool { viewModel.isVisible }
+    public var windowContentView: NSView? { panel.contentView }
 
     public init(
         viewModel: SpeakStudioViewModel,
@@ -984,7 +981,8 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
         hasher.combine(viewModel.config.autoPaste)
         hasher.combine(viewModel.config.encrypt)
         hasher.combine(viewModel.config.computeUnits)
-        hasher.combine(viewModel.config.skin)
+        hasher.combine(viewModel.config.displayBiome)
+        hasher.combine(viewModel.config.displayPalette)
         hasher.combine(viewModel.config.cameraOverlay)
         hasher.combine(viewModel.isNativeMinimalOnlyEnforced)
         hasher.combine(viewModel.permissions)
@@ -1572,7 +1570,14 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
 
     @objc private func handleDisplayBiomeChanged(_ sender: NSPopUpButton) {
         guard let slug = sender.selectedItem?.representedObject as? String else { return }
-        _ = viewModel.updateDisplayBiome(slug)
+        if !viewModel.updateDisplayBiome(slug) {
+            let activeSlug = (viewModel.isNativeMinimalOnlyEnforced && SpeakRuntimeConfig.isPixelBiome(viewModel.config.displayBiome))
+                ? viewModel.config.displayPalette
+                : viewModel.config.displayBiome
+            if let idx = viewModel.availableDisplayBiomes.firstIndex(of: activeSlug) {
+                sender.selectItem(at: idx)
+            }
+        }
     }
 
     @objc private func handleCameraOverlayChanged(_ sender: NSButton) {

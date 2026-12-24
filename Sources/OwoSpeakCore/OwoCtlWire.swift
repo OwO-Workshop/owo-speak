@@ -908,7 +908,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     public static let canonicalMinimalBiomes: [String] = [
         "slate-dark", "graphite", "paper-light", "nord-clean",
     ]
-    public static let canonicalPixelBiomes: [String] = [
+    private static let canonicalPixelBiomes: [String] = [
         "ancient-temple", "space", "christmas", "cozy-studio", "deep-ocean",
         "sakura-shrine", "cyber-arcade", "enchanted-forest", "fourth-of-july", "halloween",
     ]
@@ -1105,9 +1105,6 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             legacyPalette: rawPalette,
             fallback: Self.defaultDisplayBiome
         )
-        let resolvedPalette = Self.isMinimalBiome(resolvedBiome)
-            ? resolvedBiome
-            : Self.normalizePalette(rawPalette ?? Self.defaultDisplayPalette)
         let rawReduceMotion = try c.decodeIfPresent(Bool.self, forKey: .reduceMotion)
             ?? (try c.decodeIfPresent(Bool.self, forKey: .accessibilityReduceMotion))
             ?? false
@@ -1128,7 +1125,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         self.init(
             skinOverride: rawSkin,
             displayBiome: resolvedBiome,
-            displayPalette: resolvedPalette,
+            displayPalette: rawPalette ?? Self.defaultDisplayPalette,
             reduceMotion: rawReduceMotion,
             encrypt: rawEncrypt,
             computeUnits: rawUnits,
@@ -1198,9 +1195,6 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
             legacyPalette: rawDisplayPalette,
             fallback: defaults.displayBiome
         )
-        let displayPalette = isMinimalBiome(displayBiome)
-            ? displayBiome
-            : normalizePalette(rawDisplayPalette ?? defaults.displayPalette)
         let reduceMotion = lookupDisplay("display.reduce_motion", shortKey: "reduce_motion")?.boolValue
             ?? root["accessibility.reduce_motion"]?.boolValue
             ?? nestedAccessibility?["reduce_motion"]?.boolValue
@@ -1226,7 +1220,7 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
         return SpeakRuntimeConfig(
             skinOverride: skinOverride,
             displayBiome: displayBiome,
-            displayPalette: displayPalette,
+            displayPalette: rawDisplayPalette ?? defaults.displayPalette,
             reduceMotion: reduceMotion,
             encrypt: encrypt,
             computeUnits: computeUnits,
@@ -1390,16 +1384,16 @@ public struct SpeakRuntimeConfig: Sendable, Equatable, Codable {
     }
 
     /// Returns a validated copy with global `display.biome` updated across all 14 canonical `BiomePack`s
-    /// and legacy `speak.skin` cleared (`nil`).
-    public func updatingDisplayBiome(_ rawBiome: String) throws -> SpeakRuntimeConfig {
+    /// and legacy `speak.skin` cleared (`nil`) unless `preserveSkinOverride` is specified.
+    public func updatingDisplayBiome(_ rawBiome: String, skinOverride nextSkinOverride: String? = nil) throws -> SpeakRuntimeConfig {
         let lower = rawBiome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard Self.supportedBiomes.contains(lower) else {
             throw OwoCtlError.invalidParams("display.biome must be one of the 14 canonical BiomePacks (got '\(rawBiome)')")
         }
         return SpeakRuntimeConfig(
-            skinOverride: nil,
+            skinOverride: nextSkinOverride,
             displayBiome: lower,
-            displayPalette: Self.isMinimalBiome(lower) ? lower : displayPalette,
+            displayPalette: displayPalette,
             reduceMotion: reduceMotion,
             encrypt: encrypt,
             computeUnits: computeUnits,

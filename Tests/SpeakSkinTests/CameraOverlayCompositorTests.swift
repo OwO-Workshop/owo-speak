@@ -549,15 +549,30 @@ final class CameraOverlayCompositorTests: XCTestCase {
         }
         XCTAssertEqual(effects.requests, [.camera])
 
-        // Initial RPC state.
+        // Initial RPC state (clamped to active minimal palette under NATIVE_MINIMAL_ONLY).
         let statusBefore = try dispatcher.dispatchRequest(method: "speak.camera_status", params: [:])
         XCTAssertEqual(statusBefore["setup"]?.objectValue?["extension_status"], .string("not_installed"))
         XCTAssertEqual(statusBefore["setup"]?.objectValue?["camera_ready"], .bool(false))
         XCTAssertEqual(statusBefore["enabled"]?.boolValue, false)
-        XCTAssertEqual(statusBefore["biome"]?.stringValue, "space")
+        let expectedBiome = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? "nord-clean" : "space"
+        XCTAssertEqual(statusBefore["biome"]?.stringValue, expectedBiome)
         XCTAssertEqual(statusBefore["palette"]?.stringValue, "nord-clean")
         let expectedSkin = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? "native-minimal" : "pixel-biome"
         XCTAssertEqual(statusBefore["skin"]?.stringValue, expectedSkin)
+        XCTAssertEqual(controller.currentCameraOverlayState().biome, expectedBiome)
+
+        // Switching to a clean minimal pack ("paper-light") emits "paper-light" in speak.camera_status and controller overlay state (never "ancient-temple").
+        _ = try dispatcher.applyGlobalDisplayBiome("paper-light")
+        let minimalCamStatus = try dispatcher.dispatchRequest(method: "speak.camera_status", params: [:])
+        XCTAssertEqual(minimalCamStatus["skin"]?.stringValue, "native-minimal")
+        XCTAssertEqual(minimalCamStatus["biome"]?.stringValue, "paper-light")
+        XCTAssertEqual(minimalCamStatus["palette"]?.stringValue, "paper-light")
+        XCTAssertEqual(controller.currentCameraOverlayState().biome, "paper-light")
+
+        // Restore prior biome before continuing test.
+        if !SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
+            _ = try dispatcher.applyGlobalDisplayBiome("space")
+        }
 
         // Toggle via speak.camera_overlay_set -> persists LKG & updates speak.status.
         let setOn = try dispatcher.dispatchRequest(method: "speak.camera_overlay_set", params: ["enabled": .bool(true)])

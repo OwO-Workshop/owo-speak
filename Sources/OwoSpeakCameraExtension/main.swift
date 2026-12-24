@@ -62,9 +62,12 @@ private enum OverlayStateValidator {
             throw err("unsupported overlay state field value")
         }
         #if NATIVE_MINIMAL_ONLY
-        if skin != "native-minimal" {
+        if skin != "native-minimal" || !CMIOConstants.allowedPalettes.contains(biome) {
             var clampedDict = dict
             clampedDict["skin"] = "native-minimal"
+            if !CMIOConstants.allowedPalettes.contains(biome) {
+                clampedDict["biome"] = palette
+            }
             guard let clampedData = try? JSONSerialization.data(withJSONObject: clampedDict, options: [.sortedKeys]),
                   clampedData.count <= CMIOConstants.maxOverlayStateBytes,
                   let clampedStr = String(data: clampedData, encoding: .utf8)

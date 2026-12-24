@@ -25,7 +25,7 @@ bash scripts/bundle-app.sh
 bash scripts/build-release-app.sh --unsigned
 ```
 
-For enterprise builds that strip all Fun biomes at compile time:
+For enterprise builds that clamp pixel biomes to clean minimal packs at compile time:
 
 ```bash
 swift build -c release -Xswiftc -DNATIVE_MINIMAL_ONLY

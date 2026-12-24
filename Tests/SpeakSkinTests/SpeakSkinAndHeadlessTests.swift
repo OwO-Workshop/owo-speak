@@ -2496,6 +2496,27 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         defer { envGuardedStack.close() }
         XCTAssertTrue(envGuardedStack.skinRegistry.isNativeMinimalOnlyEnforced)
         XCTAssertEqual(envGuardedStack.skinRegistry.currentSkin.id, .nativeMinimal)
+        XCTAssertEqual(envGuardedStack.skinRegistry.currentDisplayBiome, "slate-dark")
+
+        // SpeakSkinRegistry(initialSkin: "<biome>") and selectSkin keep currentDisplayBiome and overlayAppearanceSnapshot consistent.
+        let directMinimalReg = SpeakSkinRegistry(initialSkin: "nord-clean")
+        XCTAssertEqual(directMinimalReg.currentSkin.id, .nativeMinimal)
+        XCTAssertEqual(directMinimalReg.currentPalette, .nordClean)
+        XCTAssertEqual(directMinimalReg.currentDisplayBiome, "nord-clean")
+
+        let directPixelReg = SpeakSkinRegistry(initialSkin: "cyber-arcade")
+        if SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
+            XCTAssertEqual(directPixelReg.currentSkin.id, .nativeMinimal)
+            XCTAssertEqual(directPixelReg.currentDisplayBiome, "slate-dark")
+        } else {
+            XCTAssertEqual(directPixelReg.currentSkin.id, .pixelBiome)
+            XCTAssertEqual(directPixelReg.currentBiome, .cyberArcade)
+            XCTAssertEqual(directPixelReg.currentDisplayBiome, "cyber-arcade")
+            _ = directPixelReg.selectSkin("native-minimal")
+            XCTAssertEqual(directPixelReg.currentDisplayBiome, "slate-dark")
+            _ = directPixelReg.selectSkin("pixel-biome")
+            XCTAssertEqual(directPixelReg.currentDisplayBiome, "cyber-arcade")
+        }
     }
 
     @MainActor
