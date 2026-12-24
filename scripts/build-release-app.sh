@@ -9,9 +9,12 @@ SCHEME="OwO Speak"
 CONFIGURATION="Release"
 
 UNSIGNED=0
+ALLOW_ADHOC=0
+USE_TIMESTAMP=0
 OUT_DIR="$ROOT_DIR/.build/xcode-release"
 DERIVED_DATA=""
 BUNDLE_VERSION="${OWO_RELEASE_VERSION:-}"
+BUNDLE_BUILD_VERSION=""
 TEAM_ID="${OWO_TEAM_ID:-${OWO_DEVELOPMENT_TEAM:-${APPLE_TEAM_ID:-}}}"
 SIGN_IDENTITY="${OWO_CODESIGN_IDENTITY:-${OWO_DEV_CERT:-}}"
 NOTARIZE_PROFILE="${OWO_NOTARIZE_PROFILE:-}"
@@ -21,6 +24,10 @@ PRINT_SIGNING_PLAN=0
 
 resolve_release_identity() {
   if [ -n "$SIGN_IDENTITY" ]; then
+    if is_adhoc_identity "$SIGN_IDENTITY" && [ "$ALLOW_ADHOC" -ne 1 ]; then
+      echo "ERROR: signing identity '$SIGN_IDENTITY' is ad-hoc/self-signed and rejected unless --allow-adhoc is passed explicitly." >&2
+      return 1
+    fi
     printf '%s\n' "$SIGN_IDENTITY"
     return 0
   fi
@@ -38,14 +45,12 @@ resolve_release_identity() {
       return 0
     fi
   fi
-  return 0
-}
-
-build_unified_dr() {
-  local bundle_id="$1"
-  local team="$2"
-  # Leading '=' tells codesign(1) this -r argument is a literal requirement, not a file path.
-  printf '=designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = "%s" and ((certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]) or (certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.2]))' "$bundle_id" "$team"
+  if [ "$ALLOW_ADHOC" -eq 1 ]; then
+    printf '%s\n' "-"
+    return 0
+  fi
+  echo "ERROR: No Developer ID Application or Apple Development signing identity found. Set OWO_CODESIGN_IDENTITY, pass --sign-identity, pass --allow-adhoc for local smoke signing, or pass --unsigned for CI." >&2
+  return 1
 }
 
 # Builds target signing arguments for both --print-signing-plan and live signing.
@@ -53,12 +58,20 @@ build_target_signing_args() {
   local bundle_id="$1"
   local team="$2"
   # macOS 15.7 codesign(1) requires --sign BEFORE --options runtime.
-  if [ "$SIGN_IDENTITY" = "-" ]; then
-    TARGET_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --options runtime --identifier "$bundle_id")
-  else
-    TARGET_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --options runtime --timestamp --identifier "$bundle_id")
+  TARGET_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --options runtime)
+  if [ "$SIGN_IDENTITY" != "-" ]; then
+    if should_use_timestamp "$SIGN_IDENTITY" "$USE_TIMESTAMP"; then
+      TARGET_SIGN_ARGS+=(--timestamp)
+    else
+      TARGET_SIGN_ARGS+=(--timestamp=none)
+    fi
   fi
-  if [ -n "$team" ] && [ "$SIGN_IDENTITY" != "-" ]; then
+  TARGET_SIGN_ARGS+=(--identifier "$bundle_id")
+  if ! is_adhoc_identity "$SIGN_IDENTITY"; then
+    if [ -z "$team" ]; then
+      echo "ERROR: Apple Team ID is required to build Designated Requirement for '$SIGN_IDENTITY'" >&2
+      return 1
+    fi
     validate_team_id "$team"
     TARGET_SIGN_ARGS+=(-r "$(build_unified_dr "$bundle_id" "$team")")
   fi
@@ -91,8 +104,11 @@ via Xcode/OwOSpeak.xcodeproj.
 
 Options:
   --unsigned                      Build without code signing (CI / local compile verification)
+  --allow-adhoc                   Allow ad-hoc ("-") or self-signed ("OwO Dev") local smoke signing
   --out <dir>                     Output directory for OwO Speak.app (default: .build/xcode-release)
   --version <ver>                 Set CFBundleShortVersionString and CFBundleVersion across bundles
+  --bundle-version <ver>          Override CFBundleVersion independently across bundles
+  --timestamp                     Opt into Apple TSA --timestamp (default: on for Developer ID Application*, off otherwise)
   --team-id <id>                  Override DEVELOPMENT_TEAM (or set OWO_TEAM_ID / OWO_DEVELOPMENT_TEAM / APPLE_TEAM_ID)
   --sign-identity <identity>      Developer ID Application identity for inside-out Hardened Runtime signing
   --notarize-profile <profile>    keychain profile for xcrun notarytool submit --wait + stapler staple
@@ -109,15 +125,50 @@ while [ "$#" -gt 0 ]; do
       UNSIGNED=1
       shift
       ;;
+    --allow-adhoc)
+      ALLOW_ADHOC=1
+      shift
+      ;;
+    --timestamp)
+      USE_TIMESTAMP=1
+      shift
+      ;;
     --out)
       [ "$#" -ge 2 ] || { echo "ERROR: --out requires a directory" >&2; exit 2; }
       OUT_DIR="$2"
       shift 2
       ;;
     --version)
-      [ "$#" -ge 2 ] || { echo "ERROR: --version requires a version string" >&2; exit 2; }
+      if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "ERROR: --version requires a non-empty version string" >&2
+        exit 2
+      fi
       BUNDLE_VERSION="$2"
       shift 2
+      ;;
+    --version=*)
+      BUNDLE_VERSION="${1#--version=}"
+      if [ -z "$BUNDLE_VERSION" ]; then
+        echo "ERROR: --version requires a non-empty version string" >&2
+        exit 2
+      fi
+      shift
+      ;;
+    --bundle-version)
+      if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "ERROR: --bundle-version requires a non-empty version string" >&2
+        exit 2
+      fi
+      BUNDLE_BUILD_VERSION="$2"
+      shift 2
+      ;;
+    --bundle-version=*)
+      BUNDLE_BUILD_VERSION="${1#--bundle-version=}"
+      if [ -z "$BUNDLE_BUILD_VERSION" ]; then
+        echo "ERROR: --bundle-version requires a non-empty version string" >&2
+        exit 2
+      fi
+      shift
       ;;
     --team-id)
       if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
@@ -173,13 +224,7 @@ if [ -n "$TEAM_ID" ]; then
 fi
 
 if [ "$PRINT_SIGNING_PLAN" -eq 1 ]; then
-  if [ -z "$SIGN_IDENTITY" ]; then
-    SIGN_IDENTITY="$(resolve_release_identity)"
-  fi
-  if [ -z "$SIGN_IDENTITY" ]; then
-    echo "ERROR: No Developer ID Application or Apple Development signing identity found. Set OWO_CODESIGN_IDENTITY or pass --sign-identity." >&2
-    exit 1
-  fi
+  SIGN_IDENTITY="$(resolve_release_identity)"
   RESOLVED_TEAM="$(resolve_team_id "$SIGN_IDENTITY")"
   build_target_signing_args "dev.owo-workshop.owo-speak" "$RESOLVED_TEAM"
   printf 'codesign'
@@ -188,6 +233,12 @@ if [ "$PRINT_SIGNING_PLAN" -eq 1 ]; then
   done
   printf '\n'
   exit 0
+fi
+
+EXPLICIT_SIGN_IDENTITY="$SIGN_IDENTITY"
+if [ "$UNSIGNED" -eq 0 ]; then
+  # Fail closed before running xcodebuild if signing identity is missing or rejected.
+  SIGN_IDENTITY="$(resolve_release_identity)"
 fi
 
 [ -d "$PROJECT_PATH" ] || { echo "ERROR: Xcode project not found at $PROJECT_PATH" >&2; exit 1; }
@@ -213,8 +264,8 @@ fi
 
 if [ "$UNSIGNED" -eq 1 ]; then
   XCODE_ARGS+=(CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="")
-elif [ -n "$SIGN_IDENTITY" ]; then
-  XCODE_ARGS+=("CODE_SIGN_IDENTITY=$SIGN_IDENTITY")
+elif [ -n "$EXPLICIT_SIGN_IDENTITY" ]; then
+  XCODE_ARGS+=("CODE_SIGN_IDENTITY=$EXPLICIT_SIGN_IDENTITY")
 fi
 
 xcodebuild "${XCODE_ARGS[@]}" build
@@ -254,6 +305,16 @@ if [ -n "$BUNDLE_VERSION" ]; then
   done
 fi
 
+if [ -n "$BUNDLE_BUILD_VERSION" ]; then
+  for plist in \
+    "$DEST_APP/Contents/Info.plist" \
+    "$XPC_BUNDLE/Contents/Info.plist" \
+    "$SYSX_BUNDLE/Contents/Info.plist"; do
+    plutil -replace CFBundleVersion -string "$BUNDLE_BUILD_VERSION" "$plist"
+    chmod 0644 "$plist"
+  done
+fi
+
 plutil -replace OwoBuildCommit -string "$BUILD_COMMIT" "$DEST_APP/Contents/Info.plist"
 chmod 0644 "$DEST_APP/Contents/Info.plist"
 
@@ -274,11 +335,7 @@ chmod -R go-w "$DEST_APP"
 # Strip macOS provenance/Finder xattrs AFTER plutil edits so downstream codesign never sees detritus.
 xattr -cr "$DEST_APP"
 
-if [ "$UNSIGNED" -eq 0 ] && [ -z "$SIGN_IDENTITY" ]; then
-  SIGN_IDENTITY="$(resolve_release_identity)"
-fi
-
-if [ "$UNSIGNED" -eq 0 ] && [ -n "$SIGN_IDENTITY" ]; then
+if [ "$UNSIGNED" -eq 0 ]; then
   RESOLVED_TEAM="$(resolve_team_id "$SIGN_IDENTITY" "$SYSX_BUNDLE")"
 
   XPC_ID="dev.owo-workshop.owo-core-xpc"
@@ -294,6 +351,11 @@ if [ "$UNSIGNED" -eq 0 ] && [ -n "$SIGN_IDENTITY" ]; then
 
   codesign "${XPC_ARGS[@]}" "$XPC_BUNDLE"
   codesign --verify --strict -v "$XPC_BUNDLE"
+  if ! is_adhoc_identity "$SIGN_IDENTITY"; then
+    verify_signed_bundle_dr "$XPC_BUNDLE" "$XPC_ID" "$RESOLVED_TEAM"
+  else
+    verify_signed_bundle_hr "$XPC_BUNDLE"
+  fi
 
   if codesign -d --entitlements - --xml "$SYSX_BUNDLE" 2>/dev/null | grep -q "<plist"; then
     codesign "${SYSX_ARGS[@]}" --preserve-metadata=entitlements "$SYSX_BUNDLE"
@@ -301,6 +363,11 @@ if [ "$UNSIGNED" -eq 0 ] && [ -n "$SIGN_IDENTITY" ]; then
     codesign "${SYSX_ARGS[@]}" --entitlements "$ROOT_DIR/Packaging/OwOSpeakCameraExtension.entitlements" "$SYSX_BUNDLE"
   fi
   codesign --verify --strict -v "$SYSX_BUNDLE"
+  if ! is_adhoc_identity "$SIGN_IDENTITY"; then
+    verify_signed_bundle_dr "$SYSX_BUNDLE" "$SYSX_ID" "$RESOLVED_TEAM"
+  else
+    verify_signed_bundle_hr "$SYSX_BUNDLE"
+  fi
 
   if codesign -d --entitlements - --xml "$DEST_APP" 2>/dev/null | grep -q "<plist"; then
     codesign "${APP_ARGS[@]}" --preserve-metadata=entitlements "$DEST_APP"
@@ -308,8 +375,10 @@ if [ "$UNSIGNED" -eq 0 ] && [ -n "$SIGN_IDENTITY" ]; then
     codesign "${APP_ARGS[@]}" --entitlements "$ROOT_DIR/Packaging/OwOSpeak.entitlements" "$DEST_APP"
   fi
   codesign --verify --deep --strict -v "$DEST_APP"
-  if [ -n "$RESOLVED_TEAM" ] && [ "$SIGN_IDENTITY" != "-" ]; then
+  if ! is_adhoc_identity "$SIGN_IDENTITY"; then
     verify_signed_bundle_dr "$DEST_APP" "$APP_ID" "$RESOLVED_TEAM"
+  else
+    verify_signed_bundle_hr "$DEST_APP"
   fi
 fi
 
