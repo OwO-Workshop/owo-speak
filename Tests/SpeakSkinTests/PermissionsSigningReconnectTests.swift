@@ -1160,12 +1160,27 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         badTeamProc.waitUntilExit()
         XCTAssertEqual(badTeamProc.terminationStatus, 2)
 
-        // 3. build-release-app.sh places --sign BEFORE --options runtime and defines =designated unified DR.
-        let releaseScript = try String(contentsOf: repoRootURL().appendingPathComponent("scripts/build-release-app.sh"), encoding: .utf8)
-        XCTAssertTrue(releaseScript.contains("--force --sign \"$SIGN_IDENTITY\" --options runtime --timestamp"))
-        XCTAssertTrue(releaseScript.contains("=designated =>"))
-        XCTAssertTrue(releaseScript.contains("1.2.840.113635.100.6.2.6"))
-        XCTAssertTrue(releaseScript.contains("1.2.840.113635.100.6.2.1"))
+        // 3. build-release-app.sh places --sign BEFORE --options runtime, uses --timestamp for Developer ID, and defines =designated unified DR.
+        let releaseProc = Process()
+        releaseProc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        releaseProc.arguments = [repoRootURL().appendingPathComponent("scripts/build-release-app.sh").path, "--print-signing-plan"]
+        releaseProc.environment = env
+        let releaseOut = Pipe()
+        releaseProc.standardOutput = releaseOut
+        try releaseProc.run()
+        releaseProc.waitUntilExit()
+        XCTAssertEqual(releaseProc.terminationStatus, 0)
+        let releasePlan = try XCTUnwrap(String(data: releaseOut.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8))
+        let relSignRange = try XCTUnwrap(releasePlan.range(of: "--sign "))
+        let relRuntimeRange = try XCTUnwrap(releasePlan.range(of: "--options runtime"))
+        XCTAssertLessThan(relSignRange.lowerBound, relRuntimeRange.lowerBound)
+        XCTAssertTrue(releasePlan.contains("--options runtime --timestamp "))
+        XCTAssertFalse(releasePlan.contains("--timestamp=none"))
+        XCTAssertTrue(releasePlan.contains("-r =designated =>"))
+        XCTAssertTrue(releasePlan.contains("1.2.840.113635.100.6.2.6"))
+        XCTAssertTrue(releasePlan.contains("1.2.840.113635.100.6.1.13"))
+        XCTAssertTrue(releasePlan.contains("1.2.840.113635.100.6.2.1"))
+        XCTAssertTrue(releasePlan.contains("1.2.840.113635.100.6.1.2"))
 
         // 4. OwoCtlConstants.resolveRuntimeVersion reads Bundle Info.plist version and falls back cleanly.
         let tmpDir = try makeTempDir("owo-ver-bundle")
@@ -1302,7 +1317,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         ]
 
         for entry in scripts {
-            // 0. Default auto-discovery (no OWO_CODESIGN_IDENTITY) uses find-identity -> SHA-1 -> subject.OU.
+            // 0. Default auto-discovery (no OWO_CODESIGN_IDENTITY) uses find-identity -> SHA-1 -> subject.OU and defaults --timestamp=none for Apple Dev.
             let (autoStatus, autoPlan, autoErr) = try runSigningPlan(
                 scriptRelativePath: entry.path,
                 extraArgs: entry.extraArgs,
@@ -1310,6 +1325,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             )
             XCTAssertEqual(autoStatus, 0, "\(entry.path) auto-discovery failed: \(autoErr)")
             XCTAssertTrue(autoPlan.contains("certificate leaf[subject.OU] = \"TEAMID5678\""), "\(entry.path) auto plan: \(autoPlan)")
+            XCTAssertTrue(autoPlan.contains("--timestamp=none"), "\(entry.path) Apple Dev should default to --timestamp=none: \(autoPlan)")
+            XCTAssertFalse(autoPlan.contains("--timestamp "), "\(entry.path) Apple Dev must not pass bare --timestamp by default: \(autoPlan)")
             XCTAssertFalse(autoPlan.contains("ORGFAKE123"), "\(entry.path) fooled by comma in O=: \(autoPlan)")
             XCTAssertFalse(autoPlan.contains("WRONGTEAM0"), "\(entry.path) picked expired same-CN cert: \(autoPlan)")
 
@@ -1321,11 +1338,22 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             )
             XCTAssertEqual(cnStatus, 0, "\(entry.path) CN lookup failed: \(cnErr)")
             XCTAssertTrue(cnPlan.contains("certificate leaf[subject.OU] = \"TEAMID5678\""), "\(entry.path) plan: \(cnPlan)")
+            XCTAssertTrue(cnPlan.contains("--timestamp=none"), "\(entry.path) Apple Dev CN should default to --timestamp=none: \(cnPlan)")
             XCTAssertFalse(cnPlan.contains("subject.OU] = \"USERID1234\""), "\(entry.path) leaked CN user ID: \(cnPlan)")
             XCTAssertFalse(cnPlan.contains("ORGFAKE123"), "\(entry.path) fooled by escaped comma in O=: \(cnPlan)")
             XCTAssertFalse(cnPlan.contains("WRONGTEAM0"), "\(entry.path) picked expired same-CN cert: \(cnPlan)")
 
-            // 2. SHA-1 hex lookup selects the matching cert's subject.OU (case-insensitive) over earlier certs.
+            // 1b. Explicit --timestamp opts Apple Development cert into Apple TSA timestamping.
+            let (tsStatus, tsPlan, tsErr) = try runSigningPlan(
+                scriptRelativePath: entry.path,
+                extraArgs: entry.extraArgs + ["--timestamp"],
+                envOverrides: ["OWO_CODESIGN_IDENTITY": targetIdentity]
+            )
+            XCTAssertEqual(tsStatus, 0, "\(entry.path) explicit --timestamp failed: \(tsErr)")
+            XCTAssertTrue(tsPlan.contains("--options runtime --timestamp "), "\(entry.path) explicit --timestamp missing: \(tsPlan)")
+            XCTAssertFalse(tsPlan.contains("--timestamp=none"), "\(entry.path) explicit --timestamp must not keep --timestamp=none: \(tsPlan)")
+
+            // 2. SHA-1 hex lookup selects the matching cert's subject.OU (case-insensitive) over earlier certs and defaults --timestamp=none for Apple Dev.
             let (shaStatus, shaPlan, shaErr) = try runSigningPlan(
                 scriptRelativePath: entry.path,
                 extraArgs: entry.extraArgs,
@@ -1333,6 +1361,7 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             )
             XCTAssertEqual(shaStatus, 0, "\(entry.path) SHA-1 lookup failed: \(shaErr)")
             XCTAssertTrue(shaPlan.contains("certificate leaf[subject.OU] = \"TEAMID5678\""), "\(entry.path) plan: \(shaPlan)")
+            XCTAssertTrue(shaPlan.contains("--timestamp=none"), "\(entry.path) Apple Dev SHA-1 should default to --timestamp=none: \(shaPlan)")
             XCTAssertFalse(shaPlan.contains("WRONGTEAM0"), "\(entry.path) matched wrong cert: \(shaPlan)")
 
             // 3. Explicit --team-id and OWO_TEAM_ID / OWO_DEVELOPMENT_TEAM / APPLE_TEAM_ID precedence.
@@ -1360,18 +1389,18 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             XCTAssertEqual(flagStatus, 0, "\(entry.path) --team-id override failed: \(flagErr)")
             XCTAssertTrue(flagPlan.contains("certificate leaf[subject.OU] = \"FLAGTEAM11\""), "\(entry.path) plan: \(flagPlan)")
 
-            // 4. Apple Development identity missing from Keychain never falls back to CN parenthesized user ID.
+            // 4. Apple Development identity missing from Keychain never falls back to CN parenthesized user ID and fails closed (no silent missing -r DR).
             let (missingStatus, missingPlan, missingErr) = try runSigningPlan(
                 scriptRelativePath: entry.path,
                 extraArgs: entry.extraArgs,
                 envOverrides: ["OWO_CODESIGN_IDENTITY": "Apple Development: Missing User (USERID9999)"]
             )
-            XCTAssertEqual(missingStatus, 0, "\(entry.path) missing Apple Dev cert failed: \(missingErr)")
-            XCTAssertFalse(missingPlan.contains("USERID9999\" and"), "\(entry.path) must not use Apple Dev CN suffix: \(missingPlan)")
-            XCTAssertFalse(missingPlan.contains("subject.OU] = \"USERID9999\""), "\(entry.path) must not embed Apple Dev CN suffix as OU: \(missingPlan)")
-            XCTAssertFalse(missingPlan.contains("-r =designated =>"), "\(entry.path) should omit -r when Team ID is unknown: \(missingPlan)")
+            XCTAssertNotEqual(missingStatus, 0, "\(entry.path) must fail closed when Team ID cannot be resolved; stdout=\(missingPlan)")
+            XCTAssertTrue(missingErr.contains("Team ID"), "\(entry.path) missing Team ID stderr: \(missingErr)")
+            XCTAssertFalse(missingPlan.contains("USERID9999"), "\(entry.path) must not emit CN suffix: \(missingPlan)")
+            XCTAssertFalse(missingPlan.contains("-r =designated =>"), "\(entry.path) must not emit signing plan on failure: \(missingPlan)")
 
-            // 5. Synthetic Developer ID Application CN fallback continues to work when not in Keychain.
+            // 5. Synthetic Developer ID Application CN fallback continues to work when not in Keychain and uses --timestamp by default.
             let (devIDStatus, devIDPlan, devIDErr) = try runSigningPlan(
                 scriptRelativePath: entry.path,
                 extraArgs: entry.extraArgs,
@@ -1379,6 +1408,8 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             )
             XCTAssertEqual(devIDStatus, 0, "\(entry.path) Developer ID fallback failed: \(devIDErr)")
             XCTAssertTrue(devIDPlan.contains("certificate leaf[subject.OU] = \"AB12CD34EF\""), "\(entry.path) plan: \(devIDPlan)")
+            XCTAssertTrue(devIDPlan.contains("--options runtime --timestamp "), "\(entry.path) Developer ID must use --timestamp: \(devIDPlan)")
+            XCTAssertFalse(devIDPlan.contains("--timestamp=none"), "\(entry.path) Developer ID must not use --timestamp=none: \(devIDPlan)")
 
             // 6. Invalid OWO_TEAM_ID and empty/invalid --team-id fail closed with exit 2.
             let (badEnvStatus, _, _) = try runSigningPlan(
@@ -1852,24 +1883,461 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             XCTAssertEqual(verifier.terminationStatus, expectedStatus, "team=\(teamID) decompiled=\(decompiled)")
         }
 
-        // Letter-leading Team ID (csreq omits quotes around AB12CD34EF).
+        let fullOIDClause = "((certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]) or (certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.2]))"
+
+        // Letter-leading Team ID (csreq omits quotes around AB12CD34EF) with all 4 Dev/Prod OIDs.
         try checkVerifyDR(
             teamID: "AB12CD34EF",
-            drExpr: "designated => identifier \"dev.owo-workshop.owo-speak\" and anchor apple generic and certificate leaf[subject.OU] = \"AB12CD34EF\"",
+            drExpr: "designated => identifier \"dev.owo-workshop.owo-speak\" and anchor apple generic and certificate leaf[subject.OU] = \"AB12CD34EF\" and \(fullOIDClause)",
             expectedStatus: 0
         )
-        // Digit-leading Team ID (csreq keeps quotes around "8LQ6QL6WKH").
+        // Digit-leading Team ID (csreq keeps quotes around "8LQ6QL6WKH") with all 4 Dev/Prod OIDs.
         try checkVerifyDR(
             teamID: "8LQ6QL6WKH",
-            drExpr: "designated => identifier \"dev.owo-workshop.owo-speak\" and anchor apple generic and certificate leaf[subject.OU] = \"8LQ6QL6WKH\"",
+            drExpr: "designated => identifier \"dev.owo-workshop.owo-speak\" and anchor apple generic and certificate leaf[subject.OU] = \"8LQ6QL6WKH\" and \(fullOIDClause)",
             expectedStatus: 0
+        )
+        // Missing any single Dev/Prod OID must fail closed.
+        let incompleteOIDClauses = [
+            "certificate leaf[field.1.2.840.113635.100.6.1.13] or (certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.2])",
+            "certificate 1[field.1.2.840.113635.100.6.2.6] or (certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.2])",
+            "(certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]) or certificate leaf[field.1.2.840.113635.100.6.1.2]",
+            "(certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]) or certificate 1[field.1.2.840.113635.100.6.2.1]",
+        ]
+        for partial in incompleteOIDClauses {
+            try checkVerifyDR(
+                teamID: "AB12CD34EF",
+                drExpr: "designated => identifier \"dev.owo-workshop.owo-speak\" and anchor apple generic and certificate leaf[subject.OU] = \"AB12CD34EF\" and (\(partial))",
+                expectedStatus: 1
+            )
+        }
+        // Missing anchor apple generic must fail closed.
+        try checkVerifyDR(
+            teamID: "AB12CD34EF",
+            drExpr: "designated => identifier \"dev.owo-workshop.owo-speak\" and certificate leaf[subject.OU] = \"AB12CD34EF\" and \(fullOIDClause)",
+            expectedStatus: 1
         )
         // Ad-hoc cdhash DR must fail closed.
         try checkVerifyDR(
             teamID: "AB12CD34EF",
-            drExpr: "designated => cdhash H\"0123456789abcdef0123456789abcdef01234567\" and identifier \"dev.owo-workshop.owo-speak\" and certificate leaf[subject.OU] = \"AB12CD34EF\"",
+            drExpr: "designated => cdhash H\"0123456789abcdef0123456789abcdef01234567\" and identifier \"dev.owo-workshop.owo-speak\" and anchor apple generic and certificate leaf[subject.OU] = \"AB12CD34EF\" and \(fullOIDClause)",
             expectedStatus: 1
         )
+    }
+
+    func testSigningHardeningAdhocGateBundleVersionHardenedRuntimeAndXPCVerify() throws {
+        let tmpDir = try makeTempDir("owo-sign-harden")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let binDir = tmpDir.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+
+        let signingCommon = repoRootURL().appendingPathComponent("scripts/signing-common.sh").path
+        let bundleScript = repoRootURL().appendingPathComponent("scripts/bundle-app.sh").path
+        let releaseScript = repoRootURL().appendingPathComponent("scripts/build-release-app.sh").path
+
+        let owoDevSHA = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+        let devIdSHA = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+        let fakeSecurity = binDir.appendingPathComponent("security")
+        let securityBody = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        mode="${FAKE_SECURITY_MODE:-empty}"
+        if [ "${1:-}" = "find-identity" ]; then
+          if [ "$mode" = "owodev" ]; then
+            # Simulates an untrusted self-signed "OwO Dev" cert omitted by `-v` but present without `-v`.
+            if [[ " $* " != *" -v "* ]]; then
+              printf '  1) %s "OwO Dev"\\n' "\(owoDevSHA)"
+            fi
+            exit 0
+          fi
+          if [ "$mode" = "devid" ]; then
+            printf '  1) %s "Developer ID Application: Test Org (AB12CD34EF)"\\n' "\(devIdSHA)"
+            exit 0
+          fi
+        fi
+        exit 0
+        """
+        try Data(securityBody.utf8).write(to: fakeSecurity)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeSecurity.path)
+
+        let xcodeSentinel = tmpDir.appendingPathComponent("xcodebuild-invoked")
+        let xcodeArgsLog = tmpDir.appendingPathComponent("xcodebuild-args.log")
+        let fakeXcodebuild = binDir.appendingPathComponent("xcodebuild")
+        let appPlistTemplate = repoRootURL().appendingPathComponent("Packaging/Info.plist").path
+        let xpcPlistTemplate = repoRootURL().appendingPathComponent("Packaging/XPC-Info.plist").path
+        let componentTemplate = repoRootURL().appendingPathComponent("owo-component.json").path
+        let xcodeBody = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        touch "\(xcodeSentinel.path)"
+        printf '%s\\n' "$*" > "\(xcodeArgsLog.path)"
+        derived=""
+        config="Release"
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            -derivedDataPath) derived="$2"; shift 2 ;;
+            -configuration) config="$2"; shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        if [ "${FAKE_XCODE_CREATE_APP:-0}" = "1" ] && [ -n "$derived" ]; then
+          app="$derived/Build/Products/$config/OwO Speak.app"
+          xpc="$app/Contents/XPCServices/dev.owo-workshop.owo-core-xpc.xpc"
+          sysx="$app/Contents/Library/SystemExtensions/dev.owo-workshop.owo-speak.camera-extension.systemextension"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$xpc/Contents/MacOS" "$sysx/Contents/MacOS"
+          cp /usr/bin/true "$app/Contents/MacOS/owo-speak"
+          cp /usr/bin/true "$xpc/Contents/MacOS/owo-core-xpc"
+          cp /usr/bin/true "$sysx/Contents/MacOS/dev.owo-workshop.owo-speak.camera-extension"
+          chmod 0755 "$app/Contents/MacOS/owo-speak" "$xpc/Contents/MacOS/owo-core-xpc" "$sysx/Contents/MacOS/dev.owo-workshop.owo-speak.camera-extension"
+          cp "\(appPlistTemplate)" "$app/Contents/Info.plist"
+          cp "\(xpcPlistTemplate)" "$xpc/Contents/Info.plist"
+          cp "\(componentTemplate)" "$app/Contents/Resources/owo-component.json"
+          cat > "$sysx/Contents/Info.plist" <<'PLIST'
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+          <key>CFBundleIdentifier</key>
+          <string>dev.owo-workshop.owo-speak.camera-extension</string>
+          <key>CFBundleShortVersionString</key>
+          <string>2.0.0</string>
+          <key>CFBundleVersion</key>
+          <string>2.0.0</string>
+          <key>CMIOExtension</key>
+          <dict>
+            <key>CMIOExtensionMachServiceName</key>
+            <string>AB12CD34EF.dev.owo-workshop.owo-speak.camera-extension</string>
+          </dict>
+        </dict>
+        </plist>
+        PLIST
+        fi
+        exit 0
+        """
+        try Data(xcodeBody.utf8).write(to: fakeXcodebuild)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeXcodebuild.path)
+
+        func runBash(_ args: [String], envOverrides: [String: String] = [:], prependBin: Bool = true) throws -> (Int32, String, String) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+            proc.arguments = args
+            var env = ProcessInfo.processInfo.environment
+            for key in ["OWO_TEAM_ID", "OWO_DEVELOPMENT_TEAM", "APPLE_TEAM_ID", "OWO_CODESIGN_IDENTITY", "OWO_DEV_CERT", "OWO_RELEASE_VERSION"] {
+                env.removeValue(forKey: key)
+            }
+            if prependBin {
+                let basePath = env["PATH"] ?? "/usr/bin:/bin"
+                env["PATH"] = "\(binDir.path):\(basePath)"
+            }
+            for (k, v) in envOverrides {
+                env[k] = v
+            }
+            proc.environment = env
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+            try proc.run()
+            proc.waitUntilExit()
+            let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return (proc.terminationStatus, out, err)
+        }
+
+        // 1. Direct resolve_team_id fails closed on empty identity and unresolved Apple Development identity.
+        let (emptyIdStatus, _, _) = try runBash(["-c", "source \"$1\" && resolve_team_id \"\"", "--", signingCommon])
+        XCTAssertNotEqual(emptyIdStatus, 0)
+        let (unresolvedStatus, _, _) = try runBash(["-c", "source \"$1\" && resolve_team_id \"Apple Development: Missing User (USERID9999)\"", "--", signingCommon])
+        XCTAssertNotEqual(unresolvedStatus, 0)
+
+        // 2. Both scripts reject "-", "OwO Dev", SHA-1 of "OwO Dev", and empty Keychain unless --allow-adhoc is passed.
+        for script in [bundleScript, releaseScript] {
+            for rejected in ["-", "OwO Dev"] {
+                let (st, _, err) = try runBash([script, "--print-signing-plan"], envOverrides: ["OWO_CODESIGN_IDENTITY": rejected])
+                XCTAssertNotEqual(st, 0, "\(script) must reject '\(rejected)' without --allow-adhoc")
+                XCTAssertTrue(err.contains("--allow-adhoc"), "\(script) stderr for '\(rejected)': \(err)")
+            }
+
+            let (shaDevStatus, _, shaDevErr) = try runBash(
+                [script, "--print-signing-plan"],
+                envOverrides: ["OWO_CODESIGN_IDENTITY": owoDevSHA, "FAKE_SECURITY_MODE": "owodev", "OWO_TEAM_ID": "AB12CD34EF"]
+            )
+            XCTAssertNotEqual(shaDevStatus, 0, "\(script) must reject untrusted SHA-1 of OwO Dev without --allow-adhoc")
+            XCTAssertTrue(shaDevErr.contains("--allow-adhoc"), "\(script) SHA-1 OwO Dev stderr: \(shaDevErr)")
+
+            // Legacy OWO_DEV_CERT="OwO Dev" is also rejected without --allow-adhoc.
+            let (legacyDevSt, _, legacyDevErr) = try runBash(
+                [script, "--print-signing-plan"],
+                envOverrides: ["OWO_DEV_CERT": "OwO Dev"]
+            )
+            XCTAssertNotEqual(legacyDevSt, 0, "\(script) must reject OWO_DEV_CERT='OwO Dev' without --allow-adhoc")
+            XCTAssertTrue(legacyDevErr.contains("--allow-adhoc"), "\(script) OWO_DEV_CERT stderr: \(legacyDevErr)")
+
+            // Generic "Developer ID Application" selector and Developer ID SHA-1 both default to --timestamp.
+            let (genDevIdSt, genDevIdPlan, genDevIdErr) = try runBash(
+                [script, "--print-signing-plan", "--team-id", "AB12CD34EF"],
+                envOverrides: ["OWO_CODESIGN_IDENTITY": "Developer ID Application"]
+            )
+            XCTAssertEqual(genDevIdSt, 0, "\(script) generic Developer ID failed: \(genDevIdErr)")
+            XCTAssertTrue(genDevIdPlan.contains("--options runtime --timestamp "), "\(script) generic Developer ID must use --timestamp: \(genDevIdPlan)")
+            XCTAssertFalse(genDevIdPlan.contains("--timestamp=none"), "\(script) generic Developer ID plan: \(genDevIdPlan)")
+
+            let (shaDevIdSt, shaDevIdPlan, shaDevIdErr) = try runBash(
+                [script, "--print-signing-plan", "--team-id", "AB12CD34EF"],
+                envOverrides: ["OWO_CODESIGN_IDENTITY": devIdSHA.lowercased(), "FAKE_SECURITY_MODE": "devid"]
+            )
+            XCTAssertEqual(shaDevIdSt, 0, "\(script) Developer ID SHA-1 failed: \(shaDevIdErr)")
+            XCTAssertTrue(shaDevIdPlan.contains("--options runtime --timestamp "), "\(script) Developer ID SHA-1 must use --timestamp: \(shaDevIdPlan)")
+            XCTAssertFalse(shaDevIdPlan.contains("--timestamp=none"), "\(script) Developer ID SHA-1 plan: \(shaDevIdPlan)")
+
+            let (noCertStatus, _, _) = try runBash([script, "--print-signing-plan"], envOverrides: ["FAKE_SECURITY_MODE": "empty"])
+            XCTAssertNotEqual(noCertStatus, 0, "\(script) must fail closed when no cert exists without --allow-adhoc")
+
+            // With --allow-adhoc: "-", "OwO Dev", and empty Keychain fallback all succeed with --options runtime and zero -r DR.
+            let (adhocDashStatus, adhocDashPlan, adhocDashErr) = try runBash(
+                [script, "--print-signing-plan", "--allow-adhoc"],
+                envOverrides: ["OWO_CODESIGN_IDENTITY": "-"]
+            )
+            XCTAssertEqual(adhocDashStatus, 0, "\(script) --allow-adhoc '-' failed: \(adhocDashErr)")
+            XCTAssertTrue(adhocDashPlan.contains("--sign - --options runtime"), "\(script) plan: \(adhocDashPlan)")
+            XCTAssertFalse(adhocDashPlan.contains("-r =designated =>"), "\(script) ad-hoc must not emit Apple DR: \(adhocDashPlan)")
+
+            let (adhocDevStatus, adhocDevPlan, adhocDevErr) = try runBash(
+                [script, "--print-signing-plan", "--allow-adhoc"],
+                envOverrides: ["OWO_CODESIGN_IDENTITY": "OwO Dev"]
+            )
+            XCTAssertEqual(adhocDevStatus, 0, "\(script) --allow-adhoc 'OwO Dev' failed: \(adhocDevErr)")
+            XCTAssertTrue(adhocDevPlan.contains("--sign OwO Dev --options runtime --timestamp=none"), "\(script) plan: \(adhocDevPlan)")
+            XCTAssertFalse(adhocDevPlan.contains("-r =designated =>"), "\(script) OwO Dev must not emit Apple DR: \(adhocDevPlan)")
+
+            let (fallbackStatus, fallbackPlan, fallbackErr) = try runBash(
+                [script, "--print-signing-plan", "--allow-adhoc"],
+                envOverrides: ["FAKE_SECURITY_MODE": "empty"]
+            )
+            XCTAssertEqual(fallbackStatus, 0, "\(script) --allow-adhoc fallback failed: \(fallbackErr)")
+            XCTAssertTrue(fallbackPlan.contains("--sign - --options runtime"), "\(script) fallback plan: \(fallbackPlan)")
+
+            // Empty --bundle-version fails closed with exit 2.
+            let (emptyBV1, _, _) = try runBash([script, "--bundle-version", ""])
+            XCTAssertEqual(emptyBV1, 2, "\(script) must reject empty --bundle-version")
+            let (emptyBV2, _, _) = try runBash([script, "--bundle-version="])
+            XCTAssertEqual(emptyBV2, 2, "\(script) must reject empty --bundle-version=")
+        }
+
+        // 3. build-release-app.sh fails closed before xcodebuild when no cert exists, on rejected --sign-identity, empty --sign-identity, or invalid --notarize-profile combos.
+        let (emptySignIdSt, _, _) = try runBash([releaseScript, "--sign-identity", ""])
+        XCTAssertEqual(emptySignIdSt, 2, "empty --sign-identity must exit 2")
+        let (signIdDashSt, _, _) = try runBash([releaseScript, "--print-signing-plan", "--sign-identity", "-"])
+        XCTAssertNotEqual(signIdDashSt, 0, "--sign-identity - must be rejected without --allow-adhoc")
+        let (relNoCertStatus, _, _) = try runBash([releaseScript, "--out", tmpDir.appendingPathComponent("rel-out").path], envOverrides: ["FAKE_SECURITY_MODE": "empty"])
+        XCTAssertNotEqual(relNoCertStatus, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: xcodeSentinel.path), "build-release-app.sh must fail before xcodebuild when no cert exists")
+        let (notaryAdhocSt, _, _) = try runBash([releaseScript, "--allow-adhoc", "--notarize-profile", "test-prof", "--out", tmpDir.appendingPathComponent("rel-out").path], envOverrides: ["FAKE_SECURITY_MODE": "empty"])
+        XCTAssertEqual(notaryAdhocSt, 2, "notarizing an ad-hoc build must fail closed with exit 2 before xcodebuild")
+        let (notaryUnsignedSt, _, _) = try runBash([releaseScript, "--unsigned", "--notarize-profile", "test-prof", "--out", tmpDir.appendingPathComponent("rel-out").path])
+        XCTAssertEqual(notaryUnsignedSt, 2, "notarizing an unsigned build must fail closed with exit 2 before xcodebuild")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: xcodeSentinel.path), "build-release-app.sh must reject invalid notarize combos before xcodebuild")
+
+        // 3b. verify_dr_text ignores Executable=/path/containing/cdhash stderr and matches only the designated => line.
+        let drWithCdhashPath = """
+        Executable=/tmp/fix-cdhash-worktree/OwO Speak.app/Contents/MacOS/owo-speak
+        designated => identifier "dev.owo-workshop.owo-speak" and anchor apple generic and certificate leaf[subject.OU] = AB12CD34EF and (certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.2] /* exists */)
+        """
+        let (cdhashPathSt, _, cdhashPathErr) = try runBash(
+            ["-c", "source \"$1\" && verify_dr_text \"$2\" \"dev.owo-workshop.owo-speak\" \"AB12CD34EF\"", "--", signingCommon, drWithCdhashPath],
+            prependBin: false
+        )
+        XCTAssertEqual(cdhashPathSt, 0, "Executable= path containing 'cdhash' must not falsely fail verify_dr_text: \(cdhashPathErr)")
+
+        // 4. Hardened Runtime verification accepts real runtime-signed Mach-O and rejects non-runtime Mach-O.
+        let hrBin = tmpDir.appendingPathComponent("hr-bin")
+        let noHrBin = tmpDir.appendingPathComponent("no-hr-bin")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: hrBin)
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: noHrBin)
+        let (signHrSt, _, _) = try runBash(["-c", "codesign --force --sign - --options runtime \"$1\"", "--", hrBin.path], prependBin: false)
+        XCTAssertEqual(signHrSt, 0)
+        let (signNoHrSt, _, _) = try runBash(["-c", "codesign --force --sign - \"$1\"", "--", noHrBin.path], prependBin: false)
+        XCTAssertEqual(signNoHrSt, 0)
+        let (verifyHrPass, _, verifyHrErr) = try runBash(["-c", "source \"$1\" && verify_signed_bundle_hr \"$2\"", "--", signingCommon, hrBin.path], prependBin: false)
+        XCTAssertEqual(verifyHrPass, 0, "HR verification should pass: \(verifyHrErr)")
+        let (verifyHrFail, _, _) = try runBash(["-c", "source \"$1\" && verify_signed_bundle_hr \"$2\"", "--", signingCommon, noHrBin.path], prependBin: false)
+        XCTAssertNotEqual(verifyHrFail, 0, "HR verification must reject binary without runtime flag")
+
+        // 5. bundle-app.sh --version + --bundle-version sets CFBundleShortVersionString and CFBundleVersion independently on both App and XPC plists.
+        let dummyAppBin = tmpDir.appendingPathComponent("dummy-owo-speak")
+        let dummyXpcBin = tmpDir.appendingPathComponent("dummy-owo-core-xpc")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: dummyAppBin)
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: dummyXpcBin)
+        let outVerDir = tmpDir.appendingPathComponent("out-version", isDirectory: true)
+        let (bvStatus, _, bvErr) = try runBash(
+            [bundleScript, "--no-sign", "--version", "2.5.0", "--bundle-version", "20261224.9", dummyAppBin.path, dummyXpcBin.path, outVerDir.path],
+            prependBin: false
+        )
+        XCTAssertEqual(bvStatus, 0, "bundle-app.sh --version/--bundle-version failed: \(bvErr)")
+        for plistRel in [
+            "OwO Speak.app/Contents/Info.plist",
+            "OwO Speak.app/Contents/XPCServices/dev.owo-workshop.owo-core-xpc.xpc/Contents/Info.plist",
+        ] {
+            let plistData = try Data(contentsOf: outVerDir.appendingPathComponent(plistRel))
+            let plistDict = try XCTUnwrap(PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any])
+            XCTAssertEqual(plistDict["CFBundleShortVersionString"] as? String, "2.5.0", plistRel)
+            XCTAssertEqual(plistDict["CFBundleVersion"] as? String, "20261224.9", plistRel)
+        }
+
+        // --bundle-version=<VER> alone preserves default CFBundleShortVersionString while overriding CFBundleVersion.
+        let outBVOnlyDir = tmpDir.appendingPathComponent("out-bv-only", isDirectory: true)
+        let (bvOnlyStatus, _, bvOnlyErr) = try runBash(
+            [bundleScript, "--no-sign", "--bundle-version=20261224.10", dummyAppBin.path, dummyXpcBin.path, outBVOnlyDir.path],
+            prependBin: false
+        )
+        XCTAssertEqual(bvOnlyStatus, 0, "bundle-app.sh --bundle-version= failed: \(bvOnlyErr)")
+        let bvOnlyPlistData = try Data(contentsOf: outBVOnlyDir.appendingPathComponent("OwO Speak.app/Contents/Info.plist"))
+        let bvOnlyPlist = try XCTUnwrap(PropertyListSerialization.propertyList(from: bvOnlyPlistData, options: [], format: nil) as? [String: Any])
+        XCTAssertEqual(bvOnlyPlist["CFBundleShortVersionString"] as? String, "2.0.0")
+        XCTAssertEqual(bvOnlyPlist["CFBundleVersion"] as? String, "20261224.10")
+
+        // 6. Live ad-hoc bundle-app.sh --allow-adhoc signs and verifies Hardened Runtime on both nested XPC and OwO Speak.app.
+        let outAdhocDir = tmpDir.appendingPathComponent("out-adhoc", isDirectory: true)
+        let (liveAdhocSt, _, liveAdhocErr) = try runBash(
+            [bundleScript, "--allow-adhoc", dummyAppBin.path, dummyXpcBin.path, outAdhocDir.path],
+            envOverrides: ["OWO_CODESIGN_IDENTITY": "-"],
+            prependBin: false
+        )
+        XCTAssertEqual(liveAdhocSt, 0, "live ad-hoc bundle-app.sh failed: \(liveAdhocErr)")
+
+        // 6b. bundle-app.sh fails closed before clobbering an existing signed bundle on credential failure.
+        let existingApp = outAdhocDir.appendingPathComponent("OwO Speak.app", isDirectory: true)
+        let keepSentinel = existingApp.appendingPathComponent("keep-sentinel.txt")
+        try Data("signed".utf8).write(to: keepSentinel)
+        let (preflightFailSt, _, _) = try runBash(
+            [bundleScript, dummyAppBin.path, dummyXpcBin.path, outAdhocDir.path],
+            envOverrides: ["FAKE_SECURITY_MODE": "empty"]
+        )
+        XCTAssertNotEqual(preflightFailSt, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keepSentinel.path), "bundle-app.sh must not wipe existing app when signing preflight fails")
+
+        // 7. Stubbed codesign proves bundle-app.sh enforces 4-OID DR + Hardened Runtime on BOTH nested owo-core-xpc.xpc and OwO Speak.app.
+        let codesignLog = tmpDir.appendingPathComponent("codesign-calls.log")
+        let fakeCodesign = binDir.appendingPathComponent("codesign")
+        let codesignShim = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        printf '%s\\n' "$*" >> "\(codesignLog.path)"
+        if [ "${1:-}" = "--verify" ]; then
+          exit 0
+        fi
+        if [ "${1:-}" = "-d" ] && [ "${2:-}" = "--entitlements" ]; then
+          exit 1
+        fi
+        if [ "${1:-}" = "-d" ] && [ "${2:-}" = "-r" ]; then
+          target="${4:-}"
+          id="dev.owo-workshop.owo-speak"
+          kind="app"
+          case "$target" in
+            *.xpc) id="dev.owo-workshop.owo-core-xpc"; kind="xpc" ;;
+            *.systemextension) id="dev.owo-workshop.owo-speak.camera-extension"; kind="sysx" ;;
+          esac
+          printf 'Executable=%s/Contents/MacOS/bin\\n' "$target" >&2
+          if [ "${FAKE_DR_BREAK_TARGET:-}" = "$kind" ]; then
+            printf 'designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = AB12CD34EF\\n' "$id"
+            exit 0
+          fi
+          printf 'designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = AB12CD34EF and (certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.2] /* exists */)\\n' "$id"
+          exit 0
+        fi
+        if [ "${1:-}" = "-dv" ]; then
+          target="${2:-}"
+          printf 'TeamIdentifier=AB12CD34EF\\n' >&2
+          if [ "${FAKE_HR_BREAK_TARGET:-}" = "xpc" ] && [[ "$target" == *.xpc ]]; then
+            printf 'CodeDirectory v=20500 size=500 flags=0x0(none) hashes=10+2 location=embedded\\n' >&2
+            exit 0
+          fi
+          if [ "${FAKE_HR_BREAK_TARGET:-}" = "app" ] && [[ "$target" == *.app ]]; then
+            printf 'CodeDirectory v=20500 size=500 flags=0x0(none) hashes=10+2 location=embedded\\n' >&2
+            exit 0
+          fi
+          printf 'CodeDirectory v=20500 size=500 flags=0x10000(runtime) hashes=10+2 location=embedded\\n' >&2
+          exit 0
+        fi
+        exit 0
+        """
+        try Data(codesignShim.utf8).write(to: fakeCodesign)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCodesign.path)
+
+        let outStubDir = tmpDir.appendingPathComponent("out-stub", isDirectory: true)
+        let devIdEnv = ["OWO_CODESIGN_IDENTITY": "Developer ID Application: Test Org (AB12CD34EF)"]
+
+        let (stubOkSt, _, stubOkErr) = try runBash(
+            [bundleScript, dummyAppBin.path, dummyXpcBin.path, outStubDir.path],
+            envOverrides: devIdEnv
+        )
+        XCTAssertEqual(stubOkSt, 0, "stubbed full bundle-app.sh failed: \(stubOkErr)")
+        let logLines = try String(contentsOf: codesignLog, encoding: .utf8).components(separatedBy: .newlines)
+        XCTAssertTrue(logLines.contains { $0.hasPrefix("-d -r - ") && $0.hasSuffix("dev.owo-workshop.owo-core-xpc.xpc") }, "must DR-verify nested XPC: \(logLines)")
+        XCTAssertTrue(logLines.contains { $0.hasPrefix("-dv ") && $0.hasSuffix("dev.owo-workshop.owo-core-xpc.xpc") }, "must HR-verify nested XPC: \(logLines)")
+        XCTAssertTrue(logLines.contains { $0.hasPrefix("-d -r - ") && $0.hasSuffix("OwO Speak.app") }, "must DR-verify outer App: \(logLines)")
+        XCTAssertTrue(logLines.contains { $0.hasPrefix("-dv ") && $0.hasSuffix("OwO Speak.app") }, "must HR-verify outer App: \(logLines)")
+
+        // Breaking 4-OID DR on nested XPC or outer App fails closed.
+        for target in ["xpc", "app"] {
+            var badDrEnv = devIdEnv
+            badDrEnv["FAKE_DR_BREAK_TARGET"] = target
+            let (badDrSt, _, _) = try runBash([bundleScript, dummyAppBin.path, dummyXpcBin.path, outStubDir.path], envOverrides: badDrEnv)
+            XCTAssertNotEqual(badDrSt, 0, "missing 4-OID DR on \(target) must fail closed")
+        }
+
+        // Breaking Hardened Runtime on nested XPC or outer App fails closed.
+        for target in ["xpc", "app"] {
+            var badHrEnv = devIdEnv
+            badHrEnv["FAKE_HR_BREAK_TARGET"] = target
+            let (badHrSt, _, _) = try runBash([bundleScript, dummyAppBin.path, dummyXpcBin.path, outStubDir.path], envOverrides: badHrEnv)
+            XCTAssertNotEqual(badHrSt, 0, "missing Hardened Runtime on \(target) must fail closed")
+        }
+
+        // 8. Stubbed-xcodebuild end-to-end tests for build-release-app.sh (--allow-adhoc + Developer ID 3-bundle verify + --bundle-version).
+        try? FileManager.default.removeItem(at: codesignLog)
+        let relAdhocOut = tmpDir.appendingPathComponent("rel-adhoc-out", isDirectory: true)
+        let (relAdhocSt, _, relAdhocErr) = try runBash(
+            [releaseScript, "--allow-adhoc", "--out", relAdhocOut.path],
+            envOverrides: ["FAKE_SECURITY_MODE": "empty", "FAKE_XCODE_CREATE_APP": "1"]
+        )
+        XCTAssertEqual(relAdhocSt, 0, "build-release-app.sh --allow-adhoc live path failed: \(relAdhocErr)")
+        let adhocXcodeArgs = try String(contentsOf: xcodeArgsLog, encoding: .utf8)
+        XCTAssertTrue(adhocXcodeArgs.contains("CODE_SIGNING_ALLOWED=NO"), "ad-hoc build must disable xcodebuild signing: \(adhocXcodeArgs)")
+        let adhocCsLines = try String(contentsOf: codesignLog, encoding: .utf8).components(separatedBy: .newlines)
+        XCTAssertTrue(adhocCsLines.contains { $0.hasPrefix("-dv ") && $0.hasSuffix("dev.owo-workshop.owo-core-xpc.xpc") })
+        XCTAssertTrue(adhocCsLines.contains { $0.hasPrefix("-dv ") && $0.hasSuffix("dev.owo-workshop.owo-speak.camera-extension.systemextension") })
+        XCTAssertTrue(adhocCsLines.contains { $0.hasPrefix("-dv ") && $0.hasSuffix("OwO Speak.app") })
+
+        try? FileManager.default.removeItem(at: codesignLog)
+        let relDevOut = tmpDir.appendingPathComponent("rel-devid-out", isDirectory: true)
+        var relDevEnv = devIdEnv
+        relDevEnv["FAKE_XCODE_CREATE_APP"] = "1"
+        let (relDevSt, _, relDevErr) = try runBash(
+            [releaseScript, "--version", "2.6.0", "--bundle-version", "20261224.11", "--out", relDevOut.path],
+            envOverrides: relDevEnv
+        )
+        XCTAssertEqual(relDevSt, 0, "build-release-app.sh Developer ID live path failed: \(relDevErr)")
+        for plistRel in [
+            "OwO Speak.app/Contents/Info.plist",
+            "OwO Speak.app/Contents/XPCServices/dev.owo-workshop.owo-core-xpc.xpc/Contents/Info.plist",
+            "OwO Speak.app/Contents/Library/SystemExtensions/dev.owo-workshop.owo-speak.camera-extension.systemextension/Contents/Info.plist",
+        ] {
+            let plistData = try Data(contentsOf: relDevOut.appendingPathComponent(plistRel))
+            let plistDict = try XCTUnwrap(PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any])
+            XCTAssertEqual(plistDict["CFBundleShortVersionString"] as? String, "2.6.0", plistRel)
+            XCTAssertEqual(plistDict["CFBundleVersion"] as? String, "20261224.11", plistRel)
+        }
+        let relCsLines = try String(contentsOf: codesignLog, encoding: .utf8).components(separatedBy: .newlines)
+        XCTAssertTrue(relCsLines.contains { $0.hasPrefix("-d -r - ") && $0.hasSuffix("dev.owo-workshop.owo-core-xpc.xpc") })
+        XCTAssertTrue(relCsLines.contains { $0.hasPrefix("-d -r - ") && $0.hasSuffix("dev.owo-workshop.owo-speak.camera-extension.systemextension") })
+        XCTAssertTrue(relCsLines.contains { $0.hasPrefix("-d -r - ") && $0.hasSuffix("OwO Speak.app") })
+
+        // Broken 4-OID DR on nested SysEx fails closed.
+        var badSysxEnv = relDevEnv
+        badSysxEnv["FAKE_DR_BREAK_TARGET"] = "sysx"
+        let (badSysxSt, _, _) = try runBash([releaseScript, "--out", relDevOut.path], envOverrides: badSysxEnv)
+        XCTAssertNotEqual(badSysxSt, 0, "missing 4-OID DR on Camera System Extension must fail closed")
     }
 }
 
