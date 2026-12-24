@@ -1,0 +1,14 @@
+{
+  "originHash" : "c2ff63e5fc975e90b0a97d292dde241cad215849984c9287b062f1f11a41fea3",
+  "pins" : [
+    {
+      "identity" : "owo-macros",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/OwO-Workshop/owo-macros.git",
+      "state" : {
+        "revision" : "193c7272506be57249a326c0ac253931a3d46ebb"
+      }
+    }
+  ],
+  "version" : 3
+}

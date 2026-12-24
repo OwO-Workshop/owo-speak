@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import OwoCtlSwift
+import OwoKit
 
 /// Speak-specific path and `0700` directory helpers delegating `owod.sock` checks to `OwoCtlSwift`.
 public enum SpeakPathPolicy {
@@ -36,20 +37,7 @@ public enum SpeakPathPolicy {
 
     /// Refuses user/project symlinks on `path` and all existing ancestors (permitting standard macOS `/tmp` and `/var` root links).
     public static func refuseSymlinksOnAncestors(_ path: String) throws {
-        var current = path
-        var visited = Set<String>()
-        while !current.isEmpty && current != "/" && !visited.contains(current) {
-            visited.insert(current)
-            var st = Darwin.stat()
-            if Darwin.lstat(current, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
-                if current != "/tmp" && current != "/var" {
-                    throw OwoCtlError.symlinkRefused(current)
-                }
-            }
-            let parent = (current as NSString).deletingLastPathComponent
-            if parent == current { break }
-            current = parent
-        }
+        try InstanceLock.refuseSymlinksOnAncestors(path)
     }
 
     /// Ensures `dirPath` exists as a user-owned, non-symlink `0700` directory via `OwoCtlSwift.ensureSocketDir`.
@@ -82,133 +70,6 @@ public enum SpeakPathPolicy {
                 offset += written
             }
         }
-    }
-}
-
-@_silgen_name("flock")
-private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
-
-/// Errors thrown by `SpeakInstanceLock` when another `owo-speak` daemon already holds the lock.
-public enum SpeakInstanceLockError: Error, Sendable, Equatable, CustomStringConvertible {
-    case alreadyRunning(pid: Int32?, lockPath: String)
-    case ioError(context: String, code: Int32, path: String)
-
-    public var description: String {
-        switch self {
-        case .alreadyRunning(let pid, let path):
-            if let pid {
-                return "Another OwO Speak instance (pid \(pid)) already holds \(path)."
-            }
-            return "Another OwO Speak instance already holds \(path)."
-        case .ioError(let context, let code, let path):
-            return "Instance lock failed in \(context) at '\(path)': errno=\(code) (\(String(cString: Darwin.strerror(code))))"
-        }
-    }
-}
-
-/// Exclusive non-blocking POSIX `flock(2)` single-instance guard (`~/.owo/products/speak/speak.lock`, `0600`).
-public final class SpeakInstanceLock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var fd: Int32
-    public let lockURL: URL
-
-    public static func defaultLockURL(
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> URL {
-        SpeakPathPolicy.resolveOWOHome(environment: environment)
-            .appendingPathComponent("products", isDirectory: true)
-            .appendingPathComponent("speak", isDirectory: true)
-            .appendingPathComponent("speak.lock", isDirectory: false)
-    }
-
-    /// Acquires an exclusive `LOCK_EX | LOCK_NB` lock on `lockURL`, refusing symlinks and enforcing `0700`/`0600`.
-    public static func acquire(
-        at lockURL: URL = defaultLockURL(),
-        pid: Int32 = ProcessInfo.processInfo.processIdentifier
-    ) throws -> SpeakInstanceLock {
-        let parentDir = lockURL.deletingLastPathComponent().path
-        try SpeakPathPolicy.ensureSecureDirectory(parentDir)
-        try SpeakPathPolicy.refuseSymlinksOnAncestors(lockURL.path)
-
-        let opened = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
-        guard opened >= 0 else {
-            let code = errno
-            if code == ELOOP {
-                throw OwoCtlError.symlinkRefused(lockURL.path)
-            }
-            throw SpeakInstanceLockError.ioError(context: "open", code: code, path: lockURL.path)
-        }
-
-        var st = Darwin.stat()
-        guard Darwin.fstat(opened, &st) == 0 else {
-            let code = errno
-            _ = Darwin.close(opened)
-            throw SpeakInstanceLockError.ioError(context: "fstat", code: code, path: lockURL.path)
-        }
-        guard (st.st_mode & S_IFMT) == S_IFREG else {
-            _ = Darwin.close(opened)
-            throw SpeakInstanceLockError.ioError(context: "fstat(non-regular)", code: EINVAL, path: lockURL.path)
-        }
-        guard st.st_uid == Darwin.getuid() else {
-            _ = Darwin.close(opened)
-            throw OwoCtlError.insecurePermissions(
-                path: lockURL.path,
-                mode: UInt32(st.st_mode & 0o777),
-                uid: st.st_uid,
-                expectedUid: Darwin.getuid(),
-                reason: "lock file owner uid \(st.st_uid) does not match current uid \(Darwin.getuid())"
-            )
-        }
-        guard Darwin.fchmod(opened, mode_t(0o600)) == 0 else {
-            let code = errno
-            _ = Darwin.close(opened)
-            throw SpeakInstanceLockError.ioError(context: "fchmod", code: code, path: lockURL.path)
-        }
-        if posixFlock(opened, LOCK_EX | LOCK_NB) != 0 {
-            let code = errno
-            let existingPid = Self.readPid(fd: opened)
-            _ = Darwin.close(opened)
-            if code == EWOULDBLOCK || code == EAGAIN {
-                throw SpeakInstanceLockError.alreadyRunning(pid: existingPid, lockPath: lockURL.path)
-            }
-            throw SpeakInstanceLockError.ioError(context: "flock", code: code, path: lockURL.path)
-        }
-
-        _ = Darwin.ftruncate(opened, 0)
-        _ = Darwin.lseek(opened, 0, SEEK_SET)
-        let pidData = Data("\(pid)\n".utf8)
-        try? SpeakPathPolicy.writeAllFD(opened, data: pidData)
-        return SpeakInstanceLock(fd: opened, lockURL: lockURL)
-    }
-
-    private static func readPid(fd: Int32) -> Int32? {
-        _ = Darwin.lseek(fd, 0, SEEK_SET)
-        var buf = [UInt8](repeating: 0, count: 64)
-        let n = Darwin.read(fd, &buf, buf.count)
-        guard n > 0 else { return nil }
-        let text = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let text, let parsed = Int32(text), parsed > 0 else { return nil }
-        return parsed
-    }
-
-    private init(fd: Int32, lockURL: URL) {
-        self.fd = fd
-        self.lockURL = lockURL
-    }
-
-    public func release() {
-        let closing: Int32 = lock.withLock {
-            let current = fd
-            fd = -1
-            return current
-        }
-        guard closing >= 0 else { return }
-        _ = posixFlock(closing, LOCK_UN)
-        _ = Darwin.close(closing)
-    }
-
-    deinit {
-        release()
     }
 }
 
@@ -289,8 +150,7 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
     private let rawTransport: Transport
     private var bufferedFrames: [WireFrame] = []
     private var isClosed = false
-    private let closePipeReadFD: Int32
-    private let closePipeWriteFD: Int32
+    private let closeWakePipe: WakePipe?
 
     public init(
         transport: Transport,
@@ -306,34 +166,14 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
             authPolicy: authPolicy,
             reverifyPeer: reverifyPeer
         )
-        let (rfd, wfd) = Self.makeCloseWakePipeIfUnix()
-        self.closePipeReadFD = rfd
-        self.closePipeWriteFD = wfd
+        self.closeWakePipe = Transport.self == UnixSocketStream.self ? (try? WakePipe()) : nil
     }
 
     public init(client: OwoCtlClient<Transport>, transport: Transport) {
         self.client = client
         self.rawTransport = transport
         self.unixShutdownFD = (transport as? UnixSocketStream)?.fd ?? -1
-        let (rfd, wfd) = Self.makeCloseWakePipeIfUnix()
-        self.closePipeReadFD = rfd
-        self.closePipeWriteFD = wfd
-    }
-
-    deinit {
-        if closePipeReadFD >= 0 { _ = Darwin.close(closePipeReadFD) }
-        if closePipeWriteFD >= 0 { _ = Darwin.close(closePipeWriteFD) }
-    }
-
-    private static func makeCloseWakePipeIfUnix() -> (Int32, Int32) {
-        guard Transport.self == UnixSocketStream.self else { return (-1, -1) }
-        var fds: [Int32] = [-1, -1]
-        guard Darwin.pipe(&fds) == 0 else { return (-1, -1) }
-        _ = Darwin.fcntl(fds[0], F_SETFL, O_NONBLOCK)
-        _ = Darwin.fcntl(fds[1], F_SETFL, O_NONBLOCK)
-        _ = Darwin.fcntl(fds[0], F_SETFD, FD_CLOEXEC)
-        _ = Darwin.fcntl(fds[1], F_SETFD, FD_CLOEXEC)
-        return (fds[0], fds[1])
+        self.closeWakePipe = Transport.self == UnixSocketStream.self ? (try? WakePipe()) : nil
     }
 
     public var peer: VerifiedPeer {
@@ -442,7 +282,7 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
         if timeoutMs != 0 {
             let readable: Bool
             if let unix = rawTransport as? UnixSocketStream {
-                readable = try pollUnix(unix, timeoutMs: timeoutMs, wakeFD: nil)
+                readable = try pollUnix(unix, timeoutMs: timeoutMs, wakePipe: nil)
             } else {
                 readable = try rawTransport.pollReadable(timeoutMs: timeoutMs)
             }
@@ -471,56 +311,29 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
         }
     }
 
-    /// Single POSIX `poll(2)` loop shared by `waitForNextFrame` and `waitForNextFrameOrWake`.
-    /// Returns `true` when the socket is readable/hung up, or `false` on timeout or self-pipe wakeup.
-    fileprivate func pollUnix(_ unix: UnixSocketStream, timeoutMs: Int32, wakeFD: Int32?) throws -> Bool {
+    /// Delegates `0 Hz` `Darwin.poll(2)` waiting to `OwoKit.pollSocketOrWake`.
+    /// Returns `true` when the socket is readable/hung up, or `false` on timeout or `WakePipe` wakeup.
+    fileprivate func pollUnix(_ unix: UnixSocketStream, timeoutMs: Int32, wakePipe: WakePipe?) throws -> Bool {
         let (sockFD, closed) = ioLock.withLock { (unix.fd, isClosed) }
         guard !closed, sockFD >= 0 else {
             throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
         }
         let pollTimeout: Int32 = timeoutMs < 0 ? -1 : timeoutMs
-        var pfds: [pollfd] = [pollfd(fd: sockFD, events: Int16(POLLIN), revents: 0)]
-        let closeIdx: Int?
-        if closePipeReadFD >= 0 {
-            closeIdx = pfds.count
-            pfds.append(pollfd(fd: closePipeReadFD, events: Int16(POLLIN), revents: 0))
-        } else {
-            closeIdx = nil
+        let closeFD: Int32? = closeWakePipe.flatMap { pipe in
+            let raw = pipe.readFileDescriptor
+            return raw >= 0 ? raw : nil
         }
-        let wakeIdx: Int?
-        if let wakeFD, wakeFD >= 0 {
-            wakeIdx = pfds.count
-            pfds.append(pollfd(fd: wakeFD, events: Int16(POLLIN), revents: 0))
-        } else {
-            wakeIdx = nil
-        }
-        while true {
-            let rc = Darwin.poll(&pfds, nfds_t(pfds.count), pollTimeout)
-            if rc < 0 {
-                let code = errno
-                if code == EINTR { continue }
-                throw OwoCtlError.ioError(context: "poll", code: code, message: String(cString: Darwin.strerror(code)))
-            }
-            if rc == 0 {
-                return false
-            }
-            if let closeIdx, (pfds[closeIdx].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
-                throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
-            }
-            if let wakeIdx, let wakeFD {
-                let wakeEvents = pfds[wakeIdx].revents
-                if (wakeEvents & Int16(POLLIN)) != 0 {
-                    var drain = [UInt8](repeating: 0, count: 64)
-                    while Darwin.read(wakeFD, &drain, drain.count) > 0 {}
-                }
-                if (wakeEvents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
-                    throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "wake pipe closed")
-                }
-            }
-            if (pfds[0].revents & Int16(POLLNVAL)) != 0 {
-                throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
-            }
-            return (pfds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0
+        let outcome = try pollSocketOrWake(
+            socketFD: sockFD,
+            wakePipe: wakePipe,
+            closeFD: closeFD,
+            timeoutMs: pollTimeout
+        )
+        switch outcome {
+        case .socketReadable, .socketReadableAndWoken:
+            return true
+        case .woken, .timedOut:
+            return false
         }
     }
 
@@ -536,10 +349,8 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
         }
         ioLock.withLock {
             isClosed = true
-            if closePipeWriteFD >= 0 {
-                var wakeByte: UInt8 = 1
-                _ = Darwin.write(closePipeWriteFD, &wakeByte, 1)
-            }
+            // Signal without closing so any in-flight `pollSocketOrWake` wakes with POLLIN without FD reuse; `WakePipe.deinit` closes FDs.
+            closeWakePipe?.signal()
             if let unix = rawTransport as? UnixSocketStream, unix.fd >= 0 {
                 _ = Darwin.shutdown(unix.fd, SHUT_RDWR)
             }
@@ -570,13 +381,13 @@ public extension OwoSpeakCtlSession where Transport == UnixSocketStream {
         return OwoSpeakCtlSession(client: client, transport: stream)
     }
 
-    /// Polls the Unix socket and an optional self-pipe wakeup FD (`timeoutMs < 0` blocks infinitely at 0 Hz)
+    /// Polls the Unix socket and an optional `OwoKit.WakePipe` (`timeoutMs < 0` blocks infinitely at 0 Hz)
     /// so queued outbound publishes or shutdown wake the `serve` thread in <1ms without concurrent socket sharing.
-    func waitForNextFrameOrWake(timeoutMs: Int32, wakeFD: Int32?) throws -> WireFrame? {
+    func waitForNextFrameOrWake(timeoutMs: Int32, wakePipe: WakePipe?) throws -> WireFrame? {
         if hasBufferedIncoming {
             return try waitForNextFrame(timeoutMs: 0)
         }
-        guard try pollUnix(rawTransport, timeoutMs: timeoutMs, wakeFD: wakeFD) else {
+        guard try pollUnix(rawTransport, timeoutMs: timeoutMs, wakePipe: wakePipe) else {
             return nil
         }
         return try waitForNextFrame(timeoutMs: 0)

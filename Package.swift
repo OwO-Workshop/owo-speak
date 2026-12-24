@@ -16,7 +16,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/OwO-Workshop/owo-macros.git",
-            revision: "769eabae396bbfe564914770eb999adf62955655"
+            revision: "193c7272506be57249a326c0ac253931a3d46ebb"
         ),
     ],
     targets: [
@@ -24,6 +24,7 @@ let package = Package(
             name: "OwoSpeakCore",
             dependencies: [
                 .product(name: "OwoCtlSwift", package: "owo-macros"),
+                .product(name: "OwoKit", package: "owo-macros"),
             ],
             path: "Sources/OwoSpeakCore"
         ),
@@ -43,6 +44,7 @@ let package = Package(
                 "OwoSpeakCore",
                 "OwoSpeakXPC",
                 .product(name: "OwoCtlSwift", package: "owo-macros"),
+                .product(name: "OwoKit", package: "owo-macros"),
             ],
             path: "Sources/SpeakSkin"
         ),
@@ -53,6 +55,7 @@ let package = Package(
                 "OwoSpeakXPC",
                 "SpeakSkin",
                 .product(name: "OwoCtlSwift", package: "owo-macros"),
+                .product(name: "OwoKit", package: "owo-macros"),
             ],
             path: "Sources/OwoSpeakApp"
         ),
@@ -62,6 +65,7 @@ let package = Package(
                 "OwoSpeakCore",
                 "OwoSpeakXPC",
                 .product(name: "OwoCtlSwift", package: "owo-macros"),
+                .product(name: "OwoKit", package: "owo-macros"),
             ],
             path: "Tests/OwoSpeakCoreTests"
         ),
@@ -72,6 +76,7 @@ let package = Package(
                 "OwoSpeakXPC",
                 "SpeakSkin",
                 .product(name: "OwoCtlSwift", package: "owo-macros"),
+                .product(name: "OwoKit", package: "owo-macros"),
             ],
             path: "Tests/SpeakSkinTests"
         ),

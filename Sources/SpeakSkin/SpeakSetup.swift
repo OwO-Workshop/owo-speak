@@ -3,6 +3,7 @@ import ApplicationServices
 @preconcurrency import AVFoundation
 import Foundation
 import OwoCtlSwift
+import OwoKit
 import OwoSpeakCore
 @preconcurrency import Speech
 
@@ -72,18 +73,19 @@ public enum SpeakPermissionMode: String, Sendable, CaseIterable {
     case recheck
 }
 
-public enum SpeakPermission: String, Sendable {
-    case notDetermined = "not_determined"
-    case denied, restricted, granted
+public typealias SpeakPermission = PermissionStatusV1
 
-    public var actionTitle: String? {
+public extension SpeakPermission {
+    var actionTitle: String? {
         switch self {
         case .notDetermined: return "Allow"
         case .denied: return "Settings"
         case .granted, .restricted: return nil
         }
     }
+}
 
+extension SpeakPermission {
     var label: String {
         switch self {
         case .notDetermined: return "Not requested"
@@ -113,44 +115,27 @@ public struct SpeakPermissionsSnapshot: Sendable, Hashable {
         }
     }
 
-    /// Filtered `(permission, status)` pairs sent to `owo-authd` via `auth.perm_report`.
-    /// Omits optional (`!required`) `.notDetermined` entries (e.g. unused Camera Overlay) so healthy Macs
-    /// do not pin `auth:permissions.local` to `SummaryState::Alert`.
-    private func authReportPairs() -> [(id: String, status: SpeakPermission)] {
+    /// Raw `OwoKit.AuthPermReportEntry` items for `owo-authd` `auth.perm_report` (filtering delegated to `OwoKit.AuthPermReport`).
+    public func authPermReportEntries() -> [AuthPermReportEntry] {
         SpeakSetupTarget.allCases.compactMap { target in
             guard let authdID = target.authdPermissionID,
                   let status = permissionStatus(for: target)
             else { return nil }
-            if !target.isRequired && status == .notDetermined {
-                return nil
-            }
-            return (authdID, status)
+            return AuthPermReportEntry(permission: authdID, status: status, required: target.isRequired)
         }
     }
 
-    /// Compares only the `(id, status)` pairs reported to `owo-authd` via `auth.perm_report`.
+    /// Compares only the filtered `(permission, status)` pairs reported to `owo-authd` via `auth.perm_report`.
     public func isAuthReportEquivalent(to other: SpeakPermissionsSnapshot) -> Bool {
-        let lhs = authReportPairs()
-        let rhs = other.authReportPairs()
-        guard lhs.count == rhs.count else { return false }
-        return zip(lhs, rhs).allSatisfy { $0.id == $1.id && $0.status == $1.status }
+        AuthPermReport.filteredPairs(from: authPermReportEntries())
+            == AuthPermReport.filteredPairs(from: other.authPermReportEntries())
     }
 
-    /// Encodes the canonical `owo-authd` `PermReportRequest` payload (`#[serde(deny_unknown_fields)]`):
-    /// `{"bundle_id": "dev.owo-workshop.owo-speak", "permissions": [{"permission": "...", "status": "..."}]}`.
+    /// Encodes the canonical `owo-authd` `PermReportRequest` payload (`#[serde(deny_unknown_fields)]`) via `OwoKit.AuthPermReport`.
     public func authPermReportArguments(
         bundleId: String = SpeakPermissionsSnapshot.canonicalBundleId
     ) -> [String: JSONValue] {
-        let entries: [JSONValue] = authReportPairs().map { pair in
-            .object([
-                "permission": .string(pair.id),
-                "status": .string(pair.status.rawValue),
-            ])
-        }
-        return [
-            "bundle_id": .string(bundleId),
-            "permissions": .array(entries),
-        ]
+        AuthPermReport.arguments(bundleId: bundleId, entries: authPermReportEntries())
     }
 
     public init(microphone: SpeakPermission, speech: SpeakPermission, accessibility: SpeakPermission, camera: SpeakPermission) {
@@ -335,37 +320,46 @@ public struct SpeakSetupStatus: Sendable {
         target == .cameraExtension && extensionStatus == .restartRequired
     }
 
-    /// Builds the unified `StateTable` payload for key `"permissions"` (`schema_version: 1`)
-    /// matching `owo-core`/`owo-hw-broker`/`owo-macros` `⌘M` System Health & Permissions contract.
+    /// Builds the typed `OwoKit.PermissionsSnapshotV1` (`schema_version: 1`) matching the
+    /// `owo-core`/`owo-hw-broker`/`owo-macros` `⌘M` System Health & Permissions contract.
+    public func permissionsSnapshotV1(
+        guiCapable: Bool = true,
+        watchingTargets: Set<SpeakSetupTarget> = [],
+        checkedAtUnixMs: UInt64 = SpeakWallClock.nowUnixMs()
+    ) -> PermissionsSnapshotV1 {
+        let items: [PermissionItemV1] = SpeakSetupTarget.allCases.map { target in
+            PermissionItemV1(
+                id: target.rawValue,
+                label: target.label,
+                required: target.isRequired,
+                status: permissionStatus(for: target),
+                canPrompt: canPrompt(target),
+                settingsUrl: target.settingsURL,
+                requiresRestart: requiresRestart(target),
+                watching: watchingTargets.contains(target),
+                affects: target.affects,
+                checkedAtUnixMs: checkedAtUnixMs,
+                extensionStatus: target == .cameraExtension ? extensionStatus.rawValue : nil
+            )
+        }
+        return PermissionsSnapshotV1(
+            serviceId: OwoCtlConstants.speakServiceID,
+            guiCapable: guiCapable,
+            items: items
+        )
+    }
+
+    /// Encodes `permissionsSnapshotV1(...)` into the `StateTable` `"permissions"` JSON payload.
     public func permissionsStatePayload(
         guiCapable: Bool = true,
         watchingTargets: Set<SpeakSetupTarget> = [],
         checkedAtUnixMs: UInt64 = SpeakWallClock.nowUnixMs()
-    ) -> [String: JSONValue] {
-        let items: [JSONValue] = SpeakSetupTarget.allCases.map { target in
-            var entry: [String: JSONValue] = [
-                "id": .string(target.rawValue),
-                "label": .string(target.label),
-                "required": .bool(target.isRequired),
-                "status": .string(permissionStatus(for: target).rawValue),
-                "can_prompt": .bool(canPrompt(target)),
-                "settings_url": .string(target.settingsURL),
-                "requires_restart": .bool(requiresRestart(target)),
-                "watching": .bool(watchingTargets.contains(target)),
-                "affects": .array(target.affects.map(JSONValue.string)),
-                "checked_at_unix_ms": JSONValue.fromUInt64(checkedAtUnixMs),
-            ]
-            if target == .cameraExtension {
-                entry["extension_status"] = .string(extensionStatus.rawValue)
-            }
-            return .object(entry)
-        }
-        return [
-            "schema_version": .int(1),
-            "service_id": .string(OwoCtlConstants.speakServiceID),
-            "gui_capable": .bool(guiCapable),
-            "items": .array(items),
-        ]
+    ) throws -> [String: JSONValue] {
+        try permissionsSnapshotV1(
+            guiCapable: guiCapable,
+            watchingTargets: watchingTargets,
+            checkedAtUnixMs: checkedAtUnixMs
+        ).toStatePayload()
     }
 
     var payload: [String: JSONValue] {

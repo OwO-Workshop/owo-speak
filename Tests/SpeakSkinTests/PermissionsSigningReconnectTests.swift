@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import OwoCtlSwift
+import OwoKit
 import OwoSpeakCore
 import SpeakSkin
 import XCTest
@@ -451,30 +452,41 @@ final class PermissionsSigningReconnectTests: XCTestCase {
     func testSingleInstanceFlockRejectsDuplicateAndReleasesCleanly() throws {
         let tmpDir = try makeTempDir("owo-flock")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
-        let lockURL = tmpDir.appendingPathComponent("speak.lock")
+        let lockURL = InstanceLock.defaultLockURL(
+            serviceId: OwoCtlConstants.speakServiceID,
+            environment: ["OWO_HOME": tmpDir.path]
+        )
+        XCTAssertEqual(lockURL.lastPathComponent, "speak.lock")
 
-        let first = try SpeakInstanceLock.acquire(at: lockURL, pid: 4242)
+        let first = try InstanceLock.acquire(at: lockURL, pid: 4242)
         defer { first.release() }
 
         var st = Darwin.stat()
         XCTAssertEqual(Darwin.lstat(lockURL.path, &st), 0)
         XCTAssertEqual(st.st_mode & 0o777, 0o600)
 
-        XCTAssertThrowsError(try SpeakInstanceLock.acquire(at: lockURL, pid: 4243)) { err in
-            guard case SpeakInstanceLockError.alreadyRunning(let pid, _) = err else {
+        XCTAssertThrowsError(try InstanceLock.acquire(at: lockURL, pid: 4243)) { err in
+            guard case InstanceLockError.alreadyRunning(let pid, _) = err else {
                 return XCTFail("expected alreadyRunning, got \(err)")
             }
             XCTAssertEqual(pid, 4242)
         }
 
         first.release()
-        let second = try SpeakInstanceLock.acquire(at: lockURL, pid: 4244)
+        let second = try InstanceLock.acquire(at: lockURL, pid: 4244)
         second.release()
 
         // Non-regular FIFO at lockURL must be rejected fail-closed (never hang Darwin.read).
         let fifoURL = tmpDir.appendingPathComponent("evil.fifo")
         XCTAssertEqual(Darwin.mkfifo(fifoURL.path, 0o600), 0)
-        XCTAssertThrowsError(try SpeakInstanceLock.acquire(at: fifoURL, pid: 4245))
+        XCTAssertThrowsError(try InstanceLock.acquire(at: fifoURL, pid: 4245))
+
+        // Symlink target must be rejected fail-closed.
+        let realTarget = tmpDir.appendingPathComponent("real.lock")
+        try Data().write(to: realTarget)
+        let symLock = tmpDir.appendingPathComponent("sym.lock")
+        try FileManager.default.createSymbolicLink(at: symLock, withDestinationURL: realTarget)
+        XCTAssertThrowsError(try InstanceLock.acquire(at: symLock, pid: 4246))
     }
 
     func testDetachAllRmsStreamsPrevents32StreamCapLeakAndDirWatcherSignalsOnEvent() throws {
@@ -505,18 +517,36 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(controller.attachRmsShmStream(streamID: 999, slot: extraSlot))
         XCTAssertEqual(controller.attachedRmsStreamCount, 1)
 
-        // SocketDirectoryWatcher fires immediately when a file appears in the watched directory.
+        // OwoKit.SocketDirectoryWatcher uses lazy .start() and fires immediately when a file appears in the watched directory.
         let sockPath = tmpDir.appendingPathComponent("owod.sock").path
         let dirEventFired = expectation(description: "dir watcher fires on file creation")
         let firedOnce = LockedCounter()
-        let watcher = try XCTUnwrap(SocketDirectoryWatcher(socketPath: sockPath) {
+        let watcher = SocketDirectoryWatcher(socketPath: sockPath) {
             if firedOnce.incrementAndGet() == 1 {
                 dirEventFired.fulfill()
             }
-        })
+        }
+        watcher.start()
         defer { watcher.stop() }
         try Data("wake".utf8).write(to: URL(fileURLWithPath: sockPath))
         wait(for: [dirEventFired], timeout: 2.0)
+
+        // Direct-open ancestor walk-up + upgrade (eliminates fileExists TOCTOU when socket directory does not exist yet).
+        let nestedDir = tmpDir.appendingPathComponent("nested-run", isDirectory: true)
+        let nestedSockPath = nestedDir.appendingPathComponent("owod.sock").path
+        let nestedCreatedFired = expectation(description: "dir watcher fires when nested socket dir is created")
+        let nestedCount = LockedCounter()
+        let nestedWatcher = SocketDirectoryWatcher(socketPath: nestedSockPath) {
+            if nestedCount.incrementAndGet() == 1 {
+                nestedCreatedFired.fulfill()
+            }
+        }
+        nestedWatcher.start()
+        defer { nestedWatcher.stop() }
+        XCTAssertEqual(nestedWatcher.currentWatchedPath, tmpDir.standardizedFileURL.path)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        wait(for: [nestedCreatedFired], timeout: 2.0)
+        XCTAssertEqual(nestedWatcher.currentWatchedPath, nestedDir.standardizedFileURL.path)
 
         var machine = ReconnectMachine(seed: 7)
         _ = machine.onFailure()
