@@ -43,9 +43,9 @@ swift build -c release -Xswiftc -DNATIVE_MINIMAL_ONLY
   - `76×10` minimized bar
   - `204×32` hover pill with quick **Dictate** / **Meeting** actions
   - `320×64` expanded live pill with an 8-band real-time audio waveform
-- **Display skins**:
-  - **4 Enterprise Boring palettes**: `slate-dark`, `graphite`, `paper-light`, `nord-clean` (`-DNATIVE_MINIMAL_ONLY` builds compile Boring-only)
-  - **10 Fun Biomes**: `ancient-temple`, `space`, `christmas`, `cozy-studio`, `deep-ocean`, `sakura-shrine`, `cyber-arcade`, `enchanted-forest`, `fourth-of-july`, `halloween`
+- **Display themes (`display.biome`, default `slate-dark`)**:
+  - **4 Clean Minimal `BiomePack`s**: `slate-dark`, `graphite`, `paper-light`, `nord-clean` (`-DNATIVE_MINIMAL_ONLY` builds clamp to these 4 minimal packs)
+  - **10 Pixel `BiomePack`s**: `ancient-temple`, `space`, `christmas`, `cozy-studio`, `deep-ocean`, `sakura-shrine`, `cyber-arcade`, `enchanted-forest`, `fourth-of-july`, `halloween`
 - **Global hotkeys**:
   - `⌘⇧D` — toggle dictation
   - Double-tap `⌘⇧D` — continuous dictation lock
@@ -63,12 +63,12 @@ The dictation, meeting and snippet lists return a page that fits the 256 KiB Con
   - **Dictations** — browse transcripts, Copy/Delete, Start/End Dictation
   - **Meetings** — manage meeting sessions, Copy/Delete, Start/End Meeting
   - **Snippets** — create, edit, and delete voice-triggered text expansions
-  - **Settings** — configure global Appearance (Boring/Fun), pill position, encryption, and virtual camera overlay
+  - **Settings** — configure global Theme (`display.biome`), pill position, encryption, and virtual camera overlay
 
 ### Virtual Camera Overlay (`CMIOExtension`)
 
 [Set up permissions, activate the camera and test a preview](docs/feature-map.md#virtual-camera-and-permissions).
-- **`CameraOverlayCompositor`**: Metal-accelerated per-biome Fun and Enterprise Boring overlays composited onto live video frames.
+- **`CameraOverlayCompositor`**: Metal-accelerated per-biome overlays (all 10 pixel biomes and 4 clean minimal packs) composited onto live video frames.
 - **Sandboxed `OwO Speak Camera` system extension**: Sink→Source `CMIOExtension` (`dev.owo-workshop.owo-speak.camera-extension.systemextension`).
 - **Demand-gated capture (`'owoc'`)**: Host webcam capture activates only while an external video app subscribes to `OwO Speak Camera` — **zero webcam LED when idle**.
 - **Minimal extension entitlements**: The `.systemextension` runs strictly under App Sandbox + App Groups only, with zero network, microphone, or camera entitlements inside the extension.
@@ -82,10 +82,10 @@ The dictation, meeting and snippet lists return a page that fits the 256 KiB Con
 ## Verification
 
 ```bash
-# Fun + Boring default suite
+# Full default suite (all 14 BiomePacks)
 swift test -Xswiftc -warnings-as-errors
 
-# Enterprise Boring-only compile flag
+# Clean minimal-only compile flag (clamps pixel biomes to native-minimal)
 swift test -Xswiftc -DNATIVE_MINIMAL_ONLY -Xswiftc -warnings-as-errors
 
 # Release build (warnings as errors)

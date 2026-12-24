@@ -260,7 +260,8 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
     ) -> [SpeakDrawPrimitive] {
         guard state.recording || state.meeting else { return [] }
 
-        let palette = SpeakBoringPaletteID.resolve(state.palette)
+        let biomeMinimal = SpeakBoringPaletteID(rawValue: state.biome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        let palette = biomeMinimal ?? SpeakBoringPaletteID.resolve(state.palette)
         let spec = CameraOverlayEnterpriseSpec.boring(palette)
 
         let x = (24.0 * s).rounded()
@@ -606,13 +607,19 @@ public final class CameraOverlayCompositor: @unchecked Sendable {
     private func normalizedState(_ state: CameraOverlayState) -> CameraOverlayState {
         let clamped = state.clamped(nativeMinimalOnly: skinGuard.isEnforced)
         let effectiveSkin = skinGuard.resolveSkinID(clamped.skin)
+        let lowerBiome = clamped.biome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let safeBiome = SpeakRuntimeConfig.supportedBiomes.contains(lowerBiome)
+            ? lowerBiome
+            : SpeakRuntimeConfig.defaultDisplayBiome
+        let resolvedPalette = SpeakBoringPaletteID(rawValue: safeBiome)
+            ?? SpeakBoringPaletteID.resolve(clamped.palette)
         return CameraOverlayState(
             enabled: clamped.enabled,
             recording: clamped.recording,
             meeting: clamped.meeting,
             skin: effectiveSkin.rawValue,
-            biome: SpeakBiomeID.resolve(clamped.biome).rawValue,
-            palette: SpeakBoringPaletteID.resolve(clamped.palette).rawValue,
+            biome: safeBiome,
+            palette: resolvedPalette.rawValue,
             elapsedSec: clamped.elapsedSec,
             reduceMotion: clamped.reduceMotion,
             nativeMinimalOnly: skinGuard.isEnforced

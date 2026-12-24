@@ -389,9 +389,10 @@ public enum SpeakOffscreenRenderer {
                 ("Encrypt Vault (.owoe)", snapshot.config.encrypt ? "On" : "Off"),
                 ("Compute Engine", snapshot.config.computeMode == .cpuAndGPU ? "GPU" : "Apple ANE"),
             ]
-            if !snapshot.isNativeMinimalOnlyEnforced {
-                settingRows.append(("Appearance", isFun ? "Fun" : "Boring"))
-            }
+            let activeThemeSlug = (snapshot.isNativeMinimalOnlyEnforced && SpeakRuntimeConfig.isPixelBiome(snapshot.config.displayBiome))
+                ? snapshot.config.displayPalette
+                : snapshot.config.displayBiome
+            settingRows.append(("Theme", SpeakRuntimeConfig.displayName(forBiome: activeThemeSlug)))
             settingRows.append(("Camera Overlay", snapshot.config.cameraOverlay ? "On" : "Off"))
             settingRows.append(("Virtual Camera", snapshot.cameraExtensionStatus.label(permissions: snapshot.permissions)))
             for (k, v) in settingRows {

@@ -95,9 +95,14 @@ private func runDoctor(fix: Bool) {
 
 private func runSelfCapture(_ opts: SpeakCLIOptions) throws {
     let skinGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: opts.nativeMinimalOnly)
-    let resolvedSkin = opts.skinWasExplicit
-        ? opts.skin
-        : (opts.biome != nil ? SpeakSkinID.pixelBiome.rawValue : opts.skin)
+    let resolvedSkin: String
+    if opts.skinWasExplicit {
+        resolvedSkin = opts.skin
+    } else if let biome = opts.biome {
+        resolvedSkin = SpeakRuntimeConfig.skinSlug(forBiome: biome)
+    } else {
+        resolvedSkin = opts.skin
+    }
     let registry = SpeakSkinRegistry(
         initialSkin: resolvedSkin,
         initialBiome: opts.biome,
@@ -921,8 +926,8 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 onUpdateSetting: { key, value in
                     try dispatcher.applyLocalUserSetting(key: key, value: value)
                 },
-                onUpdateDisplayMode: { mode in
-                    try dispatcher.applyGlobalDisplayMode(mode)
+                onUpdateDisplayBiome: { biome in
+                    try dispatcher.applyGlobalDisplayBiome(biome)
                 },
                 onSetCameraOverlay: { enabled in
                     if enabled, let permissionGuard, !SpeakPermissionsSnapshot.current().cameraGranted {

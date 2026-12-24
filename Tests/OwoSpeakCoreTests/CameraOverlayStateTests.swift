@@ -12,6 +12,9 @@ final class CameraOverlayStateTests: XCTestCase {
     }
 
     func testCameraOverlayStateEncodeDecodeRoundTripAndMaxBytes() throws {
+        XCTAssertEqual(CameraOverlayState().biome, "slate-dark")
+        XCTAssertEqual(CameraOverlayState.supportedBiomes.count, 14)
+
         let requestedSkin = CameraOverlayState.isCompileTimeNativeMinimalOnly ? "native-minimal" : "pixel-biome"
         let state = CameraOverlayState(
             enabled: true,
@@ -31,6 +34,43 @@ final class CameraOverlayStateTests: XCTestCase {
 
         let decoded = try CameraOverlayState.decodeValidated(from: data)
         XCTAssertEqual(decoded, state)
+
+        // All 14 canonical BiomePack slugs (4 minimal + 10 pixel) round-trip within <= 512 B.
+        for slug in SpeakRuntimeConfig.supportedBiomes {
+            let expectedSkin = SpeakRuntimeConfig.skinSlug(forBiome: slug)
+            let s = CameraOverlayState(
+                enabled: true,
+                recording: true,
+                meeting: false,
+                skin: expectedSkin,
+                biome: slug,
+                palette: SpeakRuntimeConfig.isMinimalBiome(slug) ? slug : "slate-dark",
+                elapsedSec: 120,
+                reduceMotion: false
+            )
+            let encoded = try s.encodeValidated()
+            XCTAssertLessThanOrEqual(encoded.count, CameraOverlayState.maxEncodedBytes)
+            let rt = try CameraOverlayState.decodeValidated(from: encoded)
+            XCTAssertEqual(rt.biome, slug)
+            XCTAssertEqual(
+                rt.skin,
+                CameraOverlayState.isCompileTimeNativeMinimalOnly ? "native-minimal" : expectedSkin
+            )
+        }
+
+        // Verify OwoSpeakCameraExtension main.swift stays synchronized with all 14 canonical biomes & default "slate-dark".
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let extSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/OwoSpeakCameraExtension/main.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(extSource.contains("\\\"biome\\\":\\\"slate-dark\\\""))
+        for slug in SpeakRuntimeConfig.supportedBiomes {
+            XCTAssertTrue(extSource.contains("\"\(slug)\""), "CMIOExtension missing canonical biome '\(slug)'")
+        }
 
         // Runtime nativeMinimalOnly clamp forces native-minimal regardless of compile flag.
         let clamped = try CameraOverlayState.decodeValidated(from: data, nativeMinimalOnly: true)
