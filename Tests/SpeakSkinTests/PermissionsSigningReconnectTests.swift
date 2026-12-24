@@ -4,7 +4,7 @@ import Foundation
 import OwoCtlSwift
 import OwoKit
 import OwoSpeakCore
-import SpeakSkin
+@testable import SpeakSkin
 import XCTest
 
 final class PermissionsSigningReconnectTests: XCTestCase {
@@ -1629,14 +1629,24 @@ final class PermissionsSigningReconnectTests: XCTestCase {
 
     func testAuthPermReportSchemaDeduplicationFailSoftAndTier5MockOwodParity() throws {
         // 1. Canonical owo-authd PermReportRequest schema (`#[serde(deny_unknown_fields)]`, `speech_recognition` slug,
-        //    and optional `!required` `.notDetermined` camera omitted so healthy Macs do not pin auth:permissions.local to Alert).
+        //    reserved `code_signing` filtered, and optional `!required` `.notDetermined` camera omitted so healthy Macs do not pin auth:permissions.local to Alert).
+        let authReportArgs: (SpeakPermissionsSnapshot) -> [String: JSONValue] = { permissions in
+            let snapV1 = SpeakSetupStatus(permissions: permissions, extensionStatus: .devBuildNoExtension)
+                .permissionsSnapshotV1(guiCapable: true, checkedAtUnixMs: 1_700_000_000_000)
+            return AuthPermReport.arguments(
+                bundleId: SpeakPermissionsSnapshot.canonicalBundleId,
+                snapshot: snapV1,
+                permissionId: { SpeakSetupTarget(rawValue: $0.id)?.authdPermissionID }
+            )
+        }
+
         let snap = SpeakPermissionsSnapshot(
             microphone: .granted,
             speech: .notDetermined,
             accessibility: .denied,
             camera: .restricted
         )
-        let args = snap.authPermReportArguments()
+        let args = authReportArgs(snap)
         XCTAssertEqual(Set(args.keys), ["bundle_id", "permissions"])
         XCTAssertEqual(args["bundle_id"]?.stringValue, "dev.owo-workshop.owo-speak")
         let entries = try XCTUnwrap(args["permissions"]?.arrayValue)
@@ -1659,13 +1669,27 @@ final class PermissionsSigningReconnectTests: XCTestCase {
             accessibility: .granted,
             camera: .notDetermined
         )
-        let healthyEntries = try XCTUnwrap(healthyNoCam.authPermReportArguments()["permissions"]?.arrayValue)
+        let healthyNoCamSnap = SpeakSetupStatus(permissions: healthyNoCam, extensionStatus: .devBuildNoExtension)
+            .permissionsSnapshotV1(guiCapable: true, checkedAtUnixMs: 1_700_000_000_000)
+        let healthyEntries = try XCTUnwrap(authReportArgs(healthyNoCam)["permissions"]?.arrayValue)
         let healthyIds = healthyEntries.compactMap { $0.objectValue?["permission"]?.stringValue }
         XCTAssertEqual(healthyIds, ["microphone", "speech_recognition", "accessibility"])
-        XCTAssertTrue(healthyNoCam.isAuthReportEquivalent(to: healthyNoCam))
-        XCTAssertFalse(healthyNoCam.isAuthReportEquivalent(to: SpeakPermissionsSnapshot(
-            microphone: .granted, speech: .granted, accessibility: .granted, camera: .denied
-        )))
+        let healthyPairs = AuthPermReport.filteredPairs(
+            from: healthyNoCamSnap,
+            permissionId: { SpeakSetupTarget(rawValue: $0.id)?.authdPermissionID }
+        )
+        let deniedCamSnap = SpeakSetupStatus(
+            permissions: SpeakPermissionsSnapshot(microphone: .granted, speech: .granted, accessibility: .granted, camera: .denied),
+            extensionStatus: .devBuildNoExtension
+        ).permissionsSnapshotV1(guiCapable: true, checkedAtUnixMs: 1_700_000_000_000)
+        XCTAssertNotEqual(
+            healthyPairs,
+            AuthPermReport.filteredPairs(from: deniedCamSnap, permissionId: { SpeakSetupTarget(rawValue: $0.id)?.authdPermissionID })
+        )
+        // Reserved `code_signing` is always filtered out by OwoKit.AuthPermReport.
+        XCTAssertTrue(AuthPermReport.filteredPairs(from: [
+            AuthPermReportEntry(permission: AuthPermReport.reservedCodeSigningId, status: .denied, required: true),
+        ]).isEmpty)
 
         // 2. Dispatcher deduplication, fail-soft error recovery, and standalone suppression.
         let tmpDir = try makeTempDir("owo-auth-perm-report")
@@ -1721,13 +1745,41 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         failNextReport.set(false)
         dispatcher.publishPermissionsSnapshot(status: status2, guiCapable: true)
         XCTAssertEqual(reportedPayloads.items.count, 2, "failed auth.perm_report must not latch dedup cache")
-        XCTAssertEqual(reportedPayloads.items.last, snap2.authPermReportArguments())
+        XCTAssertEqual(reportedPayloads.items.last, authReportArgs(snap2))
 
         // Standalone mode skips auth.perm_report cleanly.
         standaloneFlag.set(true)
         let snap3 = SpeakPermissionsSnapshot(microphone: .granted, speech: .granted, accessibility: .granted, camera: .granted)
         dispatcher.publishPermissionsSnapshot(status: SpeakSetupStatus(permissions: snap3, extensionStatus: .active), guiCapable: true)
         XCTAssertEqual(reportedPayloads.items.count, 2)
+
+        // 2b. Resetting generation cancels any pending async auth.perm_report retry so stale pre-reconnect state cannot overwrite fresh state.
+        let retryQueue = DispatchQueue(label: "dev.owo-workshop.owo-speak.test-auth-retry")
+        let retryReports = LockedArray<[String: JSONValue]>()
+        let firstFailSeen = expectation(description: "initial async auth.perm_report failed and scheduled retry")
+        let retryFail = LockedFlag(true)
+        let retryDispatcher = SpeakServiceDispatcher(
+            controller: controller,
+            skinRegistry: registry,
+            injector: injector,
+            authPermReporter: { payload in
+                if retryFail.get() {
+                    firstFailSeen.fulfill()
+                    throw OwoCtlError.remoteError(ErrorObject(code: .unavailable, message: "auth starting", retryable: true))
+                }
+                retryReports.append(payload)
+            },
+            authReportQueue: retryQueue,
+            isStandaloneProvider: { false }
+        )
+        retryDispatcher.authPermRetryDelaysSec = [0.06]
+        retryDispatcher.publishPermissionsSnapshot(status: status1, guiCapable: true)
+        wait(for: [firstFailSeen], timeout: 2.0)
+        retryFail.set(false)
+        retryDispatcher.resetAuthPermReportGuard()
+        Thread.sleep(forTimeInterval: 0.12)
+        retryQueue.sync {}
+        XCTAssertTrue(retryReports.items.isEmpty, "resetAuthPermReportGuard must fence pending retries from prior generation")
 
         // 3. Tier 5 live mock-owod AF_UNIX parity: verifies outbound auth.perm_report + inbound guarded dictation_start + reconnect re-report.
         let sockPath = tmpDir.appendingPathComponent("owod.sock").path
@@ -1855,8 +1907,30 @@ final class PermissionsSigningReconnectTests: XCTestCase {
         XCTAssertTrue(serverErr.items.isEmpty, "mock owod errors: \(serverErr.items)")
         XCTAssertEqual(reconnectGuiCapable.items, [false], "headless reconnect must keep gui_capable=false")
         XCTAssertEqual(receivedPermReports.items.count, 2)
-        XCTAssertEqual(receivedPermReports.items[0], mockBackend.snapshot().authPermReportArguments())
-        XCTAssertEqual(receivedPermReports.items[1], mockBackend.snapshot().authPermReportArguments())
+        XCTAssertEqual(receivedPermReports.items[0], authReportArgs(mockBackend.snapshot()))
+        XCTAssertEqual(receivedPermReports.items[1], authReportArgs(mockBackend.snapshot()))
+    }
+
+    func testOwoMacrosPinStaysInSyncAcrossPackageSwiftAndResolvedFiles() throws {
+        let root = repoRootURL()
+        let packageSwift = try String(contentsOf: root.appendingPathComponent("Package.swift"), encoding: .utf8)
+        let revRegex = try NSRegularExpression(pattern: #"revision:\s*"([0-9a-f]{40})""#)
+        let fullRange = NSRange(packageSwift.startIndex..<packageSwift.endIndex, in: packageSwift)
+        let match = try XCTUnwrap(revRegex.firstMatch(in: packageSwift, range: fullRange))
+        let swiftRange = try XCTUnwrap(Range(match.range(at: 1), in: packageSwift))
+        let expectedRevision = String(packageSwift[swiftRange])
+
+        for relPath in [
+            "Package.resolved",
+            "Xcode/OwOSpeak.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+        ] {
+            let data = try Data(contentsOf: root.appendingPathComponent(relPath))
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let pins = try XCTUnwrap(obj["pins"] as? [[String: Any]])
+            let macrosPin = try XCTUnwrap(pins.first { ($0["identity"] as? String) == "owo-macros" })
+            let state = try XCTUnwrap(macrosPin["state"] as? [String: Any])
+            XCTAssertEqual(state["revision"] as? String, expectedRevision, "pin drift in \(relPath)")
+        }
     }
 
     func testLocalDevBundleDefaultsHardenedRuntimeAndEnforcesVerboseVerify() throws {

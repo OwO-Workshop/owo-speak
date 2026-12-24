@@ -105,39 +105,6 @@ public struct SpeakPermissionsSnapshot: Sendable, Hashable {
     public var accessibilityTrusted: Bool { accessibility == .granted }
     public var cameraGranted: Bool { camera == .granted }
 
-    private func permissionStatus(for target: SpeakSetupTarget) -> SpeakPermission? {
-        switch target {
-        case .microphone: return microphone
-        case .speech: return speech
-        case .accessibility: return accessibility
-        case .camera: return camera
-        case .cameraExtension: return nil
-        }
-    }
-
-    /// Raw `OwoKit.AuthPermReportEntry` items for `owo-authd` `auth.perm_report` (filtering delegated to `OwoKit.AuthPermReport`).
-    public func authPermReportEntries() -> [AuthPermReportEntry] {
-        SpeakSetupTarget.allCases.compactMap { target in
-            guard let authdID = target.authdPermissionID,
-                  let status = permissionStatus(for: target)
-            else { return nil }
-            return AuthPermReportEntry(permission: authdID, status: status, required: target.isRequired)
-        }
-    }
-
-    /// Compares only the filtered `(permission, status)` pairs reported to `owo-authd` via `auth.perm_report`.
-    public func isAuthReportEquivalent(to other: SpeakPermissionsSnapshot) -> Bool {
-        AuthPermReport.filteredPairs(from: authPermReportEntries())
-            == AuthPermReport.filteredPairs(from: other.authPermReportEntries())
-    }
-
-    /// Encodes the canonical `owo-authd` `PermReportRequest` payload (`#[serde(deny_unknown_fields)]`) via `OwoKit.AuthPermReport`.
-    public func authPermReportArguments(
-        bundleId: String = SpeakPermissionsSnapshot.canonicalBundleId
-    ) -> [String: JSONValue] {
-        AuthPermReport.arguments(bundleId: bundleId, entries: authPermReportEntries())
-    }
-
     public init(microphone: SpeakPermission, speech: SpeakPermission, accessibility: SpeakPermission, camera: SpeakPermission) {
         self.microphone = microphone
         self.speech = speech
@@ -347,19 +314,6 @@ public struct SpeakSetupStatus: Sendable {
             guiCapable: guiCapable,
             items: items
         )
-    }
-
-    /// Encodes `permissionsSnapshotV1(...)` into the `StateTable` `"permissions"` JSON payload.
-    public func permissionsStatePayload(
-        guiCapable: Bool = true,
-        watchingTargets: Set<SpeakSetupTarget> = [],
-        checkedAtUnixMs: UInt64 = SpeakWallClock.nowUnixMs()
-    ) throws -> [String: JSONValue] {
-        try permissionsSnapshotV1(
-            guiCapable: guiCapable,
-            watchingTargets: watchingTargets,
-            checkedAtUnixMs: checkedAtUnixMs
-        ).toStatePayload()
     }
 
     var payload: [String: JSONValue] {

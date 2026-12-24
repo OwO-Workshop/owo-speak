@@ -166,6 +166,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     private var _onSkinChange: (@Sendable (any SpeakSkin) -> Void)?
     private var _onConfigApplied: (@Sendable (SpeakRuntimeConfig) -> Void)?
     private var _onConfigRefreshError: (@Sendable (any Error) -> Void)?
+    private var _onStatePublishError: (@Sendable (any Error) -> Void)?
     private var _onAuthPermReportError: (@Sendable (any Error) -> Void)?
     private var _onPanelOpen: (@Sendable (SpeakPanelTab?) -> Void)?
     private var _onCameraOverlayChanged: (@Sendable (Bool) -> Void)?
@@ -173,6 +174,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
     private var _permissionGuard: SpeakActionPermissionGuard?
     private var _permissionsStatusProvider: (@Sendable () -> SpeakSetupStatus)?
     private let authPermLatch = AuthPermReportLatch()
+    private var _authPermRetryDelaysSec: [TimeInterval] = [2.0, 4.0, 8.0]
     fileprivate var inboundPublishQueue: InboundPublishQueue?
     public var setup: SpeakSetupCoordinator? {
         get { callbackLock.withLock { _setup } }
@@ -208,6 +210,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         globalConfigWriter: (@Sendable ([SpeakConfigEntry]) throws -> Void)? = nil,
         authPermReporter: (@Sendable ([String: JSONValue]) throws -> Void)? = nil,
         authReportQueue: DispatchQueue? = nil,
+        onStatePublishError: (@Sendable (any Error) -> Void)? = nil,
         isStandaloneProvider: (@Sendable () -> Bool)? = nil,
         initialConfig: SpeakRuntimeConfig = .defaultConfig
     ) {
@@ -222,6 +225,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         self._globalConfigWriter = globalConfigWriter
         self._authPermReporter = authPermReporter
         self.authReportQueue = authReportQueue
+        self._onStatePublishError = onStatePublishError
         self._isStandaloneProvider = isStandaloneProvider
         self._latestConfig = initialConfig
         self.inboundPublishQueue = nil
@@ -311,7 +315,7 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
             let payload = try snapshotV1.toStatePayload()
             controller.publishPermissionsState(payload, allRequiredGranted: resolved.allRequiredPermissionsGranted)
         } catch {
-            let errHandler = callbackLock.withLock { _onAuthPermReportError }
+            let errHandler = callbackLock.withLock { _onStatePublishError }
             errHandler?(error)
         }
         reportPermissionsToAuthd(snapshotV1)
@@ -322,12 +326,19 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
         authPermLatch.reset()
     }
 
-    private static let authPermRetryDelaysSec: [TimeInterval] = [2.0, 4.0, 8.0]
+    internal var authPermRetryDelaysSec: [TimeInterval] {
+        get { callbackLock.withLock { _authPermRetryDelaysSec } }
+        set { callbackLock.withLock { _authPermRetryDelaysSec = newValue } }
+    }
 
-    private func reportPermissionsToAuthd(_ snapshot: PermissionsSnapshotV1, retryAttempt: Int = 0) {
+    private func reportPermissionsToAuthd(
+        _ snapshot: PermissionsSnapshotV1,
+        retryAttempt: Int = 0,
+        expectedGeneration: UInt64? = nil
+    ) {
         guard !isStandalone else { return }
         guard let reporter = callbackLock.withLock({ _authPermReporter }) else { return }
-        let startGeneration = authPermLatch.currentGeneration
+        let startGeneration = expectedGeneration ?? authPermLatch.currentGeneration
 
         let sendIfChanged: @Sendable () -> Void = { [weak self] in
             guard let self, !self.isStandalone else { return }
@@ -344,19 +355,25 @@ public final class SpeakServiceDispatcher: @unchecked Sendable {
                 try reporter(prepared.arguments)
                 _ = self.authPermLatch.markReported(prepared.token)
             } catch {
-                let errHandler = self.callbackLock.withLock { self._onAuthPermReportError }
+                let (errHandler, retryDelays) = self.callbackLock.withLock {
+                    (self._onAuthPermReportError, self._authPermRetryDelaysSec)
+                }
                 errHandler?(error)
                 // Bounded backoff retry on transient remoteError (e.g. owo-authd still starting at boot).
                 if case OwoCtlError.remoteError = error,
                    let queue = self.authReportQueue,
-                   retryAttempt < Self.authPermRetryDelaysSec.count {
-                    let delay = Self.authPermRetryDelaysSec[retryAttempt]
+                   retryAttempt < retryDelays.count {
+                    let delay = retryDelays[retryAttempt]
                     queue.asyncAfter(deadline: .now() + delay) { [weak self] in
                         guard let self else { return }
                         guard self.authPermLatch.currentGeneration == startGeneration,
                               self.authPermLatch.lastReportedPairs == nil
                         else { return }
-                        self.reportPermissionsToAuthd(snapshot, retryAttempt: retryAttempt + 1)
+                        self.reportPermissionsToAuthd(
+                            snapshot,
+                            retryAttempt: retryAttempt + 1,
+                            expectedGeneration: startGeneration
+                        )
                     }
                 }
             }
@@ -1004,10 +1021,10 @@ fileprivate final class InboundPublishQueue: @unchecked Sendable {
     private var nextID: UInt64 = 1
     private var items: [Item] = []
     private var serveThread: Thread?
-    let wakePipe: WakePipe?
+    let wakePipe: WakePipe
 
-    init() {
-        self.wakePipe = try? WakePipe()
+    init() throws {
+        self.wakePipe = try WakePipe()
     }
 
     func enterServeThread(_ thread: Thread) {
@@ -1072,7 +1089,7 @@ fileprivate final class InboundPublishQueue: @unchecked Sendable {
             }
             return
         }
-        signalWake()
+        wakePipe.signal()
     }
 
     func executeSync(
@@ -1107,7 +1124,7 @@ fileprivate final class InboundPublishQueue: @unchecked Sendable {
             }
             try session.publishState(params)
         case .waitQueued(let itemID):
-            signalWake()
+            wakePipe.signal()
             if sem.wait(timeout: .now() + .seconds(5)) == .timedOut {
                 lock.withLock {
                     items.removeAll { $0.id == itemID }
@@ -1135,10 +1152,6 @@ fileprivate final class InboundPublishQueue: @unchecked Sendable {
                 item.completion?(.failure(error))
             }
         }
-    }
-
-    private func signalWake() {
-        wakePipe?.signal()
     }
 }
 
@@ -1497,7 +1510,7 @@ public enum SpeakDaemonBootstrap {
                 hello: connected?.hello,
                 registration: connected?.registration
             )
-            let inboundPublishQueue = InboundPublishQueue()
+            let inboundPublishQueue = try InboundPublishQueue()
             let stateTransport = InboundQueuedStateTransport(bridge: sessionBridge, queue: inboundPublishQueue)
             let initialLiveBroker = connected.map {
                 OwoCtlHardwareOverlayBroker(
@@ -1601,6 +1614,7 @@ public enum SpeakDaemonBootstrap {
                 globalConfigWriter: globalConfigWriter,
                 authPermReporter: authPermReporter,
                 authReportQueue: authReportQueue,
+                onStatePublishError: onStatePublishError,
                 isStandaloneProvider: { sessionBridge.inbound == nil },
                 initialConfig: runtimeConfig
             )

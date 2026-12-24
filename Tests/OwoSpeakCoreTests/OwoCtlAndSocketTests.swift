@@ -1093,6 +1093,15 @@ final class OwoCtlAndSocketTests: XCTestCase {
         wait(for: [frameDone], timeout: 2.0)
         XCTAssertNil(frameErr.get())
 
+        // 2b. Simultaneous incoming WireFrame + WakePipe signal returns the frame AND preserves the wake signal.
+        try Self.writeEnvelope(.ping(tsMs: 2468), to: serverConn)
+        wakePipe.signal()
+        Thread.sleep(forTimeInterval: 0.02)
+        let simultaneousFrame = try session.waitForNextFrameOrWake(timeoutMs: -1, wakePipe: wakePipe)
+        XCTAssertEqual(simultaneousFrame, .control(.ping(tsMs: 2468)))
+        let preservedWake = try session.waitForNextFrameOrWake(timeoutMs: 200, wakePipe: wakePipe)
+        XCTAssertNil(preservedWake, "simultaneous socketReadableAndWoken must preserve wake signal for next wait")
+
         // 3. waitForNextFrame(timeoutMs: -1) (no wakePipe) also blocks cleanly and receives incoming frames.
         let directDone = expectation(description: "waitForNextFrame(-1) received ping")
         let directErr = LockedErrorBox()

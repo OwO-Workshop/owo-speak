@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import OwoCtlSwift
-import OwoKit
+@_exported import OwoKit
 
 /// Speak-specific path and `0700` directory helpers delegating `owod.sock` checks to `OwoCtlSwift`.
 public enum SpeakPathPolicy {
@@ -166,14 +166,31 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
             authPolicy: authPolicy,
             reverifyPeer: reverifyPeer
         )
-        self.closeWakePipe = Transport.self == UnixSocketStream.self ? (try? WakePipe()) : nil
+        self.closeWakePipe = Self.makeCloseWakePipeIfUnix()
     }
 
     public init(client: OwoCtlClient<Transport>, transport: Transport) {
         self.client = client
         self.rawTransport = transport
         self.unixShutdownFD = (transport as? UnixSocketStream)?.fd ?? -1
-        self.closeWakePipe = Transport.self == UnixSocketStream.self ? (try? WakePipe()) : nil
+        self.closeWakePipe = Self.makeCloseWakePipeIfUnix()
+    }
+
+    fileprivate init(client: OwoCtlClient<Transport>, transport: Transport, closeWakePipe: WakePipe?) {
+        self.client = client
+        self.rawTransport = transport
+        self.unixShutdownFD = (transport as? UnixSocketStream)?.fd ?? -1
+        self.closeWakePipe = closeWakePipe
+    }
+
+    private static func makeCloseWakePipeIfUnix() -> WakePipe? {
+        guard Transport.self == UnixSocketStream.self else { return nil }
+        do {
+            return try WakePipe()
+        } catch {
+            FileHandle.standardError.write(Data("Warning: OwoSpeakCtlSession failed to create close WakePipe: \(error)\n".utf8))
+            return nil
+        }
     }
 
     public var peer: VerifiedPeer {
@@ -318,19 +335,18 @@ public final class OwoSpeakCtlSession<Transport: OwoCtlTransport>: OwoSpeakRPCTr
         guard !closed, sockFD >= 0 else {
             throw OwoCtlError.ioError(context: "poll", code: EBADF, message: "socket is closed")
         }
-        let pollTimeout: Int32 = timeoutMs < 0 ? -1 : timeoutMs
-        let closeFD: Int32? = closeWakePipe.flatMap { pipe in
-            let raw = pipe.readFileDescriptor
-            return raw >= 0 ? raw : nil
-        }
         let outcome = try pollSocketOrWake(
             socketFD: sockFD,
             wakePipe: wakePipe,
-            closeFD: closeFD,
-            timeoutMs: pollTimeout
+            closeFD: closeWakePipe?.readFileDescriptor,
+            timeoutMs: timeoutMs
         )
         switch outcome {
-        case .socketReadable, .socketReadableAndWoken:
+        case .socketReadable:
+            return true
+        case .socketReadableAndWoken:
+            // Preserve the wake signal (matching `OwoKit.waitForFrameOrWake`) so callers that only drain on `nil` never stall.
+            wakePipe?.signal()
             return true
         case .woken, .timedOut:
             return false
@@ -370,6 +386,13 @@ public extension OwoSpeakCtlSession where Transport == UnixSocketStream {
         let resolvedPath = try path ?? SpeakPathPolicy.resolveSocketPath()
         try SpeakPathPolicy.refuseSymlinksOnAncestors(resolvedPath)
         let stream = try UnixSocketStream.connect(path: resolvedPath, timeoutMs: timeoutMs, policy: policy)
+        let closeWakePipe: WakePipe
+        do {
+            closeWakePipe = try WakePipe()
+        } catch {
+            stream.close()
+            throw error
+        }
         let client = OwoCtlClient(
             transport: stream,
             peer: stream.peer,
@@ -378,7 +401,7 @@ public extension OwoSpeakCtlSession where Transport == UnixSocketStream {
                 try transport.reverifyPeer(policy: authPolicy)
             }
         )
-        return OwoSpeakCtlSession(client: client, transport: stream)
+        return OwoSpeakCtlSession(client: client, transport: stream, closeWakePipe: closeWakePipe)
     }
 
     /// Polls the Unix socket and an optional `OwoKit.WakePipe` (`timeoutMs < 0` blocks infinitely at 0 Hz)
