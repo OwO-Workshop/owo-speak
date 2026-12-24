@@ -21,61 +21,7 @@ NOTARIZE_PROFILE="${OWO_NOTARIZE_PROFILE:-}"
 LINT_ENTITLEMENTS_PATH=""
 RUN_LINT=0
 PRINT_SIGNING_PLAN=0
-
-resolve_release_identity() {
-  if [ -n "$SIGN_IDENTITY" ]; then
-    if is_adhoc_identity "$SIGN_IDENTITY" && [ "$ALLOW_ADHOC" -ne 1 ]; then
-      echo "ERROR: signing identity '$SIGN_IDENTITY' is ad-hoc/self-signed and rejected unless --allow-adhoc is passed explicitly." >&2
-      return 1
-    fi
-    printf '%s\n' "$SIGN_IDENTITY"
-    return 0
-  fi
-  if command -v security >/dev/null 2>&1; then
-    local identities dev_id apple_dev
-    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-    dev_id="$(printf '%s\n' "$identities" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
-    if [ -n "$dev_id" ]; then
-      printf '%s\n' "$dev_id"
-      return 0
-    fi
-    apple_dev="$(printf '%s\n' "$identities" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)"
-    if [ -n "$apple_dev" ]; then
-      printf '%s\n' "$apple_dev"
-      return 0
-    fi
-  fi
-  if [ "$ALLOW_ADHOC" -eq 1 ]; then
-    printf '%s\n' "-"
-    return 0
-  fi
-  echo "ERROR: No Developer ID Application or Apple Development signing identity found. Set OWO_CODESIGN_IDENTITY, pass --sign-identity, pass --allow-adhoc for local smoke signing, or pass --unsigned for CI." >&2
-  return 1
-}
-
-# Builds target signing arguments for both --print-signing-plan and live signing.
-build_target_signing_args() {
-  local bundle_id="$1"
-  local team="$2"
-  # macOS 15.7 codesign(1) requires --sign BEFORE --options runtime.
-  TARGET_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --options runtime)
-  if [ "$SIGN_IDENTITY" != "-" ]; then
-    if should_use_timestamp "$SIGN_IDENTITY" "$USE_TIMESTAMP"; then
-      TARGET_SIGN_ARGS+=(--timestamp)
-    else
-      TARGET_SIGN_ARGS+=(--timestamp=none)
-    fi
-  fi
-  TARGET_SIGN_ARGS+=(--identifier "$bundle_id")
-  if ! is_adhoc_identity "$SIGN_IDENTITY"; then
-    if [ -z "$team" ]; then
-      echo "ERROR: Apple Team ID is required to build Designated Requirement for '$SIGN_IDENTITY'" >&2
-      return 1
-    fi
-    validate_team_id "$team"
-    TARGET_SIGN_ARGS+=(-r "$(build_unified_dr "$bundle_id" "$team")")
-  fi
-}
+MISSING_CERT_HINT="Set OWO_CODESIGN_IDENTITY, pass --sign-identity, pass --allow-adhoc for local smoke signing, or pass --unsigned for CI."
 
 resolve_build_commit() {
   local override sha
@@ -180,9 +126,20 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --sign-identity)
-      [ "$#" -ge 2 ] || { echo "ERROR: --sign-identity requires a signing identity" >&2; exit 2; }
+      if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "ERROR: --sign-identity requires a non-empty signing identity" >&2
+        exit 2
+      fi
       SIGN_IDENTITY="$2"
       shift 2
+      ;;
+    --sign-identity=*)
+      SIGN_IDENTITY="${1#--sign-identity=}"
+      if [ -z "$SIGN_IDENTITY" ]; then
+        echo "ERROR: --sign-identity requires a non-empty signing identity" >&2
+        exit 2
+      fi
+      shift
       ;;
     --notarize-profile)
       [ "$#" -ge 2 ] || { echo "ERROR: --notarize-profile requires a notarytool keychain profile" >&2; exit 2; }
@@ -224,11 +181,11 @@ if [ -n "$TEAM_ID" ]; then
 fi
 
 if [ "$PRINT_SIGNING_PLAN" -eq 1 ]; then
-  SIGN_IDENTITY="$(resolve_release_identity)"
+  SIGN_IDENTITY="$(resolve_signing_identity "$SIGN_IDENTITY" "$ALLOW_ADHOC" "$MISSING_CERT_HINT")"
   RESOLVED_TEAM="$(resolve_team_id "$SIGN_IDENTITY")"
-  build_target_signing_args "dev.owo-workshop.owo-speak" "$RESOLVED_TEAM"
+  build_codesign_args "$SIGN_IDENTITY" "$RESOLVED_TEAM" "dev.owo-workshop.owo-speak" "$USE_TIMESTAMP" ""
   printf 'codesign'
-  for arg in "${TARGET_SIGN_ARGS[@]}"; do
+  for arg in "${SIGN_ARGS[@]}"; do
     printf ' %s' "$arg"
   done
   printf '\n'
@@ -238,7 +195,18 @@ fi
 EXPLICIT_SIGN_IDENTITY="$SIGN_IDENTITY"
 if [ "$UNSIGNED" -eq 0 ]; then
   # Fail closed before running xcodebuild if signing identity is missing or rejected.
-  SIGN_IDENTITY="$(resolve_release_identity)"
+  SIGN_IDENTITY="$(resolve_signing_identity "$SIGN_IDENTITY" "$ALLOW_ADHOC" "$MISSING_CERT_HINT")"
+fi
+
+if [ -n "$NOTARIZE_PROFILE" ]; then
+  if [ "$UNSIGNED" -eq 1 ]; then
+    echo "ERROR: cannot notarize an --unsigned build" >&2
+    exit 2
+  fi
+  if is_adhoc_identity "$SIGN_IDENTITY"; then
+    echo "ERROR: cannot notarize an ad-hoc/self-signed build ('$SIGN_IDENTITY')" >&2
+    exit 2
+  fi
 fi
 
 [ -d "$PROJECT_PATH" ] || { echo "ERROR: Xcode project not found at $PROJECT_PATH" >&2; exit 1; }
@@ -258,11 +226,12 @@ XCODE_ARGS=(
   -derivedDataPath "$DERIVED_DATA"
 )
 
-if [ "$UNSIGNED" -eq 0 ] && [ -n "$TEAM_ID" ]; then
+if [ "$UNSIGNED" -eq 0 ] && [ -n "$TEAM_ID" ] && ! is_adhoc_identity "$SIGN_IDENTITY"; then
   XCODE_ARGS+=("OWO_DEVELOPMENT_TEAM=$TEAM_ID" "DEVELOPMENT_TEAM=$TEAM_ID")
 fi
 
-if [ "$UNSIGNED" -eq 1 ]; then
+if [ "$UNSIGNED" -eq 1 ] || is_adhoc_identity "$SIGN_IDENTITY"; then
+  # For --allow-adhoc smoke builds, compile unsigned in xcodebuild and apply ad-hoc/self-signed codesign inside-out below.
   XCODE_ARGS+=(CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="")
 elif [ -n "$EXPLICIT_SIGN_IDENTITY" ]; then
   XCODE_ARGS+=("CODE_SIGN_IDENTITY=$EXPLICIT_SIGN_IDENTITY")
@@ -321,11 +290,11 @@ chmod 0644 "$DEST_APP/Contents/Info.plist"
 plutil -lint "$DEST_APP/Contents/Info.plist"
 plutil -lint "$XPC_BUNDLE/Contents/Info.plist"
 plutil -lint "$SYSX_BUNDLE/Contents/Info.plist"
-# Match Xcode's camera extension template. Compile-only builds have no signing team.
-if [ "$UNSIGNED" -eq 0 ]; then
+# Match Xcode's camera extension template. Compile-only and ad-hoc smoke builds have no Apple signing team.
+if [ "$UNSIGNED" -eq 0 ] && ! is_adhoc_identity "$SIGN_IDENTITY"; then
   extension_id=$(plutil -extract CFBundleIdentifier raw "$SYSX_BUNDLE/Contents/Info.plist")
   service=$(plutil -extract CMIOExtension.CMIOExtensionMachServiceName raw "$SYSX_BUNDLE/Contents/Info.plist")
-  team=$(codesign -dv "$SYSX_BUNDLE" 2>&1 | sed -n 's/^TeamIdentifier=//p')
+  team=$(codesign -dv "$SYSX_BUNDLE" 2>&1 | sed -n 's/^TeamIdentifier=//p' || true)
   if [ -z "$team" ] || [ "$team" = "not set" ] || [ "$service" != "$team.$extension_id" ]; then
     echo "ERROR: camera extension Mach service must use the signing team and bundle identifier" >&2
     exit 1
@@ -342,20 +311,16 @@ if [ "$UNSIGNED" -eq 0 ]; then
   SYSX_ID="dev.owo-workshop.owo-speak.camera-extension"
   APP_ID="dev.owo-workshop.owo-speak"
 
-  build_target_signing_args "$XPC_ID" "$RESOLVED_TEAM"
-  XPC_ARGS=("${TARGET_SIGN_ARGS[@]}")
-  build_target_signing_args "$SYSX_ID" "$RESOLVED_TEAM"
-  SYSX_ARGS=("${TARGET_SIGN_ARGS[@]}")
-  build_target_signing_args "$APP_ID" "$RESOLVED_TEAM"
-  APP_ARGS=("${TARGET_SIGN_ARGS[@]}")
+  build_codesign_args "$SIGN_IDENTITY" "$RESOLVED_TEAM" "$XPC_ID" "$USE_TIMESTAMP" ""
+  XPC_ARGS=("${SIGN_ARGS[@]}")
+  build_codesign_args "$SIGN_IDENTITY" "$RESOLVED_TEAM" "$SYSX_ID" "$USE_TIMESTAMP" ""
+  SYSX_ARGS=("${SIGN_ARGS[@]}")
+  build_codesign_args "$SIGN_IDENTITY" "$RESOLVED_TEAM" "$APP_ID" "$USE_TIMESTAMP" ""
+  APP_ARGS=("${SIGN_ARGS[@]}")
 
   codesign "${XPC_ARGS[@]}" "$XPC_BUNDLE"
   codesign --verify --strict -v "$XPC_BUNDLE"
-  if ! is_adhoc_identity "$SIGN_IDENTITY"; then
-    verify_signed_bundle_dr "$XPC_BUNDLE" "$XPC_ID" "$RESOLVED_TEAM"
-  else
-    verify_signed_bundle_hr "$XPC_BUNDLE"
-  fi
+  verify_signed_bundle "$XPC_BUNDLE" "$SIGN_IDENTITY" "$XPC_ID" "$RESOLVED_TEAM"
 
   if codesign -d --entitlements - --xml "$SYSX_BUNDLE" 2>/dev/null | grep -q "<plist"; then
     codesign "${SYSX_ARGS[@]}" --preserve-metadata=entitlements "$SYSX_BUNDLE"
@@ -363,11 +328,7 @@ if [ "$UNSIGNED" -eq 0 ]; then
     codesign "${SYSX_ARGS[@]}" --entitlements "$ROOT_DIR/Packaging/OwOSpeakCameraExtension.entitlements" "$SYSX_BUNDLE"
   fi
   codesign --verify --strict -v "$SYSX_BUNDLE"
-  if ! is_adhoc_identity "$SIGN_IDENTITY"; then
-    verify_signed_bundle_dr "$SYSX_BUNDLE" "$SYSX_ID" "$RESOLVED_TEAM"
-  else
-    verify_signed_bundle_hr "$SYSX_BUNDLE"
-  fi
+  verify_signed_bundle "$SYSX_BUNDLE" "$SIGN_IDENTITY" "$SYSX_ID" "$RESOLVED_TEAM"
 
   if codesign -d --entitlements - --xml "$DEST_APP" 2>/dev/null | grep -q "<plist"; then
     codesign "${APP_ARGS[@]}" --preserve-metadata=entitlements "$DEST_APP"
@@ -375,11 +336,7 @@ if [ "$UNSIGNED" -eq 0 ]; then
     codesign "${APP_ARGS[@]}" --entitlements "$ROOT_DIR/Packaging/OwOSpeak.entitlements" "$DEST_APP"
   fi
   codesign --verify --deep --strict -v "$DEST_APP"
-  if ! is_adhoc_identity "$SIGN_IDENTITY"; then
-    verify_signed_bundle_dr "$DEST_APP" "$APP_ID" "$RESOLVED_TEAM"
-  else
-    verify_signed_bundle_hr "$DEST_APP"
-  fi
+  verify_signed_bundle "$DEST_APP" "$SIGN_IDENTITY" "$APP_ID" "$RESOLVED_TEAM"
 fi
 
 if [ "$RUN_LINT" -eq 1 ]; then
@@ -394,7 +351,6 @@ if [ "$RUN_LINT" -eq 1 ]; then
 fi
 
 if [ -n "$NOTARIZE_PROFILE" ]; then
-  [ "$UNSIGNED" -eq 0 ] || { echo "ERROR: cannot notarize an --unsigned build" >&2; exit 2; }
   NOTARY_ZIP="$DERIVED_DATA/OwO-Speak-notarize.zip"
   ditto -c -k --keepParent "$DEST_APP" "$NOTARY_ZIP"
   xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$NOTARIZE_PROFILE" --wait

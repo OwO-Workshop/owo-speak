@@ -10,22 +10,30 @@ validate_team_id() {
   local candidate="$1"
   if [[ ! "$candidate" =~ ^[A-Z0-9]{10}$ ]]; then
     echo "ERROR: invalid Apple Team ID '$candidate' (expected 10 uppercase alphanumeric characters)" >&2
-    exit 2
+    return 2
   fi
 }
 
-resolve_valid_identity_sha1() {
-  local identity="$1"
-  security find-identity -v -p codesigning 2>/dev/null | awk -v want="$identity" '
+# Looks up SHA-1 (mode=sha_by_cn, uses -v) or CN (mode=cn_by_sha, omits -v so untrusted self-signed certs match).
+lookup_identity_field() {
+  local mode="$1"
+  local want="$2"
+  local -a cmd=(security find-identity)
+  if [ "$mode" = "sha_by_cn" ]; then
+    cmd+=(-v)
+  fi
+  cmd+=(-p codesigning)
+  "${cmd[@]}" 2>/dev/null | awk -v mode="$mode" -v want="$want" '
     {
       if (match($0, /[0-9A-Fa-f]{40}[[:space:]]+"[^"]+"/)) {
         chunk = substr($0, RSTART, RLENGTH)
         sha = substr(chunk, 1, 40)
         qstart = index(chunk, "\"")
         cn = substr(chunk, qstart + 1, length(chunk) - qstart - 1)
-        if (!found && cn == want) {
-          out = sha
-          found = 1
+        if (!found && mode == "sha_by_cn" && cn == want) {
+          out = sha; found = 1
+        } else if (!found && mode == "cn_by_sha" && toupper(sha) == toupper(want)) {
+          out = cn; found = 1
         }
       }
     }
@@ -33,24 +41,12 @@ resolve_valid_identity_sha1() {
   ' || true
 }
 
+resolve_valid_identity_sha1() {
+  lookup_identity_field "sha_by_cn" "$1"
+}
+
 resolve_identity_cn_by_sha1() {
-  local sha_upper
-  sha_upper="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')"
-  security find-identity -v -p codesigning 2>/dev/null | awk -v want="$sha_upper" '
-    {
-      if (match($0, /[0-9A-Fa-f]{40}[[:space:]]+"[^"]+"/)) {
-        chunk = substr($0, RSTART, RLENGTH)
-        sha = toupper(substr(chunk, 1, 40))
-        qstart = index(chunk, "\"")
-        cn = substr(chunk, qstart + 1, length(chunk) - qstart - 1)
-        if (!found && sha == want) {
-          out = cn
-          found = 1
-        }
-      }
-    }
-    END { if (found) print out }
-  ' || true
+  lookup_identity_field "cn_by_sha" "$1"
 }
 
 is_adhoc_identity() {
@@ -85,9 +81,43 @@ should_use_timestamp() {
     fi
   fi
   case "$cn" in
-    "Developer ID Application:"*) return 0 ;;
+    "Developer ID Application"|"Developer ID Application:"*) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+resolve_signing_identity() {
+  local explicit_id="$1"
+  local allow_adhoc="$2"
+  local missing_hint="$3"
+  if [ -n "$explicit_id" ]; then
+    if is_adhoc_identity "$explicit_id" && [ "$allow_adhoc" -ne 1 ]; then
+      echo "ERROR: signing identity '$explicit_id' is ad-hoc/self-signed and rejected unless --allow-adhoc is passed explicitly." >&2
+      return 1
+    fi
+    printf '%s\n' "$explicit_id"
+    return 0
+  fi
+  if command -v security >/dev/null 2>&1; then
+    local identities dev_id apple_dev
+    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    dev_id="$(printf '%s\n' "$identities" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
+    if [ -n "$dev_id" ]; then
+      printf '%s\n' "$dev_id"
+      return 0
+    fi
+    apple_dev="$(printf '%s\n' "$identities" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)"
+    if [ -n "$apple_dev" ]; then
+      printf '%s\n' "$apple_dev"
+      return 0
+    fi
+  fi
+  if [ "$allow_adhoc" -eq 1 ]; then
+    printf '%s\n' "-"
+    return 0
+  fi
+  echo "ERROR: No Developer ID Application or Apple Development signing identity found. $missing_hint" >&2
+  return 1
 }
 
 build_unified_dr() {
@@ -95,6 +125,37 @@ build_unified_dr() {
   local team="$2"
   # Leading '=' tells codesign(1) this -r argument is a literal requirement, not a file path.
   printf '=designated => identifier "%s" and anchor apple generic and certificate leaf[subject.OU] = "%s" and ((certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]) or (certificate 1[field.1.2.840.113635.100.6.2.1] and certificate leaf[field.1.2.840.113635.100.6.1.2]))' "$bundle_id" "$team"
+}
+
+# Populates SIGN_ARGS with the exact codesign argument vector used by --print-signing-plan and live signing.
+build_codesign_args() {
+  local identity="$1"
+  local team="$2"
+  local bundle_id="$3"
+  local use_timestamp="$4"
+  local entitlements_path="${5:-}"
+
+  # macOS 15.7 codesign(1) requires --sign BEFORE --options runtime.
+  SIGN_ARGS=(--force --sign "$identity" --options runtime)
+  if [ "$identity" != "-" ]; then
+    if should_use_timestamp "$identity" "$use_timestamp"; then
+      SIGN_ARGS+=(--timestamp)
+    else
+      SIGN_ARGS+=(--timestamp=none)
+    fi
+  fi
+  SIGN_ARGS+=(--identifier "$bundle_id")
+  if [ -n "$entitlements_path" ]; then
+    SIGN_ARGS+=(--entitlements "$entitlements_path")
+  fi
+  if ! is_adhoc_identity "$identity"; then
+    if [ -z "$team" ]; then
+      echo "ERROR: Apple Team ID is required to build Designated Requirement for '$identity'" >&2
+      return 1
+    fi
+    validate_team_id "$team" || return 2
+    SIGN_ARGS+=(-r "$(build_unified_dr "$bundle_id" "$team")")
+  fi
 }
 
 find_certificate_pem_by_sha1() {
@@ -137,7 +198,7 @@ resolve_team_id() {
     return 0
   fi
   if [ -n "${TEAM_ID:-}" ]; then
-    validate_team_id "$TEAM_ID"
+    validate_team_id "$TEAM_ID" || return 2
     printf '%s\n' "$TEAM_ID"
     return 0
   fi
@@ -192,24 +253,19 @@ verify_dr_text() {
   local dr_out="$1"
   local expected_id="$2"
   local expected_team="$3"
-  validate_team_id "$expected_team"
-  if ! printf '%s\n' "$dr_out" | grep -Fq "identifier \"$expected_id\"" \
-    || ! printf '%s\n' "$dr_out" | grep -Fq "anchor apple generic" \
-    || ! printf '%s\n' "$dr_out" | grep -Eq "certificate leaf\[subject\.OU\] = \"?${expected_team}\"?([[:space:]);]|$)" \
-    || ! printf '%s\n' "$dr_out" | grep -Fq "certificate 1[field.1.2.840.113635.100.6.2.6]" \
-    || ! printf '%s\n' "$dr_out" | grep -Fq "certificate leaf[field.1.2.840.113635.100.6.1.13]" \
-    || ! printf '%s\n' "$dr_out" | grep -Fq "certificate 1[field.1.2.840.113635.100.6.2.1]" \
-    || ! printf '%s\n' "$dr_out" | grep -Fq "certificate leaf[field.1.2.840.113635.100.6.1.2]" \
-    || printf '%s\n' "$dr_out" | grep -Eiq 'cdhash'; then
+  validate_team_id "$expected_team" || return 2
+  local dr_line
+  dr_line="$(printf '%s\n' "$dr_out" | grep -E -- '^designated => ' | head -n 1 || true)"
+  if [ -z "$dr_line" ] \
+    || ! printf '%s\n' "$dr_line" | grep -Fq -- "identifier \"$expected_id\"" \
+    || ! printf '%s\n' "$dr_line" | grep -Fq -- "anchor apple generic" \
+    || ! printf '%s\n' "$dr_line" | grep -Eq -- "certificate leaf\[subject\.OU\] = \"?${expected_team}\"?([[:space:]);]|$)" \
+    || ! printf '%s\n' "$dr_line" | grep -Fq -- "certificate 1[field.1.2.840.113635.100.6.2.6]" \
+    || ! printf '%s\n' "$dr_line" | grep -Fq -- "certificate leaf[field.1.2.840.113635.100.6.1.13]" \
+    || ! printf '%s\n' "$dr_line" | grep -Fq -- "certificate 1[field.1.2.840.113635.100.6.2.1]" \
+    || ! printf '%s\n' "$dr_line" | grep -Fq -- "certificate leaf[field.1.2.840.113635.100.6.1.2]" \
+    || printf '%s\n' "$dr_line" | grep -Eiq -- 'cdhash'; then
     echo "ERROR: Designated Requirement verification failed (expected id='$expected_id', OU='$expected_team', 4 Dev/Prod OIDs, zero cdhash): $dr_out" >&2
-    return 1
-  fi
-}
-
-verify_hardened_runtime_text() {
-  local dv_out="$1"
-  if ! printf '%s\n' "$dv_out" | grep -Eq 'CodeDirectory.*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)'; then
-    echo "ERROR: Hardened Runtime (runtime) flag missing from codesign metadata: $dv_out" >&2
     return 1
   fi
 }
@@ -221,7 +277,10 @@ verify_signed_bundle_hr() {
     echo "ERROR: codesign -dv failed for $bundle_path: $dv_out" >&2
     return 1
   fi
-  verify_hardened_runtime_text "$dv_out"
+  if ! printf '%s\n' "$dv_out" | grep -Eq -- '^CodeDirectory[[:space:]].*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)'; then
+    echo "ERROR: Hardened Runtime (runtime) flag missing from codesign metadata: $dv_out" >&2
+    return 1
+  fi
 }
 
 verify_signed_bundle_dr() {
@@ -233,6 +292,18 @@ verify_signed_bundle_dr() {
     echo "ERROR: codesign -d -r - failed for $bundle_path: $dr_out" >&2
     return 1
   fi
-  verify_dr_text "$dr_out" "$expected_id" "$expected_team" || return 1
+  verify_dr_text "$dr_out" "$expected_id" "$expected_team" || return $?
   verify_signed_bundle_hr "$bundle_path"
+}
+
+verify_signed_bundle() {
+  local bundle_path="$1"
+  local identity="$2"
+  local expected_id="$3"
+  local expected_team="$4"
+  if ! is_adhoc_identity "$identity"; then
+    verify_signed_bundle_dr "$bundle_path" "$expected_id" "$expected_team"
+  else
+    verify_signed_bundle_hr "$bundle_path"
+  fi
 }

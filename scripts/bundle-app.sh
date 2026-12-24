@@ -13,7 +13,6 @@ BUNDLE_VERSION=""
 BUNDLE_BUILD_VERSION=""
 NO_SIGN=0
 ALLOW_ADHOC=0
-HARDENED_RUNTIME=1
 USE_TIMESTAMP=0
 PRINT_SIGNING_PLAN=0
 POSITIONAL=()
@@ -61,7 +60,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --hardened-runtime)
-      HARDENED_RUNTIME=1
+      # Preserved CLI contract: Hardened Runtime (--options runtime) is always enabled.
       shift
       ;;
     --timestamp)
@@ -103,36 +102,7 @@ if [ -n "$TEAM_ID" ]; then
   validate_team_id "$TEAM_ID"
 fi
 
-resolve_codesign_identity() {
-  if [ -n "$CODESIGN_IDENTITY" ]; then
-    if is_adhoc_identity "$CODESIGN_IDENTITY" && [ "$ALLOW_ADHOC" -ne 1 ]; then
-      echo "ERROR: signing identity '$CODESIGN_IDENTITY' is ad-hoc/self-signed and rejected unless --allow-adhoc is passed explicitly." >&2
-      return 1
-    fi
-    printf '%s\n' "$CODESIGN_IDENTITY"
-    return 0
-  fi
-  if command -v security >/dev/null 2>&1; then
-    local identities dev_id apple_dev
-    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-    dev_id="$(printf '%s\n' "$identities" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
-    if [ -n "$dev_id" ]; then
-      printf '%s\n' "$dev_id"
-      return 0
-    fi
-    apple_dev="$(printf '%s\n' "$identities" | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)"
-    if [ -n "$apple_dev" ]; then
-      printf '%s\n' "$apple_dev"
-      return 0
-    fi
-  fi
-  if [ "$ALLOW_ADHOC" -eq 1 ]; then
-    printf '%s\n' "-"
-    return 0
-  fi
-  echo "ERROR: No Developer ID Application or Apple Development signing identity found. Set OWO_CODESIGN_IDENTITY, pass --allow-adhoc for local smoke signing, or pass --no-sign for CI." >&2
-  return 1
-}
+MISSING_CERT_HINT="Set OWO_CODESIGN_IDENTITY, pass --allow-adhoc for local smoke signing, or pass --no-sign for CI."
 
 resolve_build_commit() {
   local override sha
@@ -152,50 +122,25 @@ resolve_build_commit() {
   printf '%s\n' "$sha"
 }
 
-# Populates SIGN_ARGS with the exact codesign argument vector used by both --print-signing-plan and live signing.
-build_signing_args() {
-  local identity="$1"
-  local team="$2"
-  local bundle_id="$3"
-  local entitlements_path="${4:-}"
-
-  # macOS 15.7 codesign(1) requires --sign BEFORE --options runtime.
-  SIGN_ARGS=(--force --sign "$identity")
-  if [ "$HARDENED_RUNTIME" -eq 1 ]; then
-    SIGN_ARGS+=(--options runtime)
-  fi
-  if [ "$identity" != "-" ]; then
-    if should_use_timestamp "$identity" "$USE_TIMESTAMP"; then
-      SIGN_ARGS+=(--timestamp)
-    else
-      SIGN_ARGS+=(--timestamp=none)
-    fi
-  fi
-  SIGN_ARGS+=(--identifier "$bundle_id")
-  if [ -n "$entitlements_path" ]; then
-    SIGN_ARGS+=(--entitlements "$entitlements_path")
-  fi
-  if ! is_adhoc_identity "$identity"; then
-    if [ -z "$team" ]; then
-      echo "ERROR: Apple Team ID is required to build Designated Requirement for '$identity'" >&2
-      return 1
-    fi
-    validate_team_id "$team"
-    SIGN_ARGS+=(-r "$(build_unified_dr "$bundle_id" "$team")")
-  fi
-}
-
 if [ "$PRINT_SIGNING_PLAN" -eq 1 ]; then
   [ -f "$DEV_ENTITLEMENTS" ] || { echo "ERROR: missing dev entitlements at $DEV_ENTITLEMENTS" >&2; exit 1; }
-  RESOLVED_ID="$(resolve_codesign_identity)"
+  RESOLVED_ID="$(resolve_signing_identity "$CODESIGN_IDENTITY" "$ALLOW_ADHOC" "$MISSING_CERT_HINT")"
   RESOLVED_TEAM="$(resolve_team_id "$RESOLVED_ID")"
-  build_signing_args "$RESOLVED_ID" "$RESOLVED_TEAM" "$APP_IDENTIFIER" "$DEV_ENTITLEMENTS"
+  build_codesign_args "$RESOLVED_ID" "$RESOLVED_TEAM" "$APP_IDENTIFIER" "$USE_TIMESTAMP" "$DEV_ENTITLEMENTS"
   printf 'codesign'
   for arg in "${SIGN_ARGS[@]}"; do
     printf ' %s' "$arg"
   done
   printf '\n'
   exit 0
+fi
+
+# Fail closed before swift build or clobbering an existing signed $BUNDLE_DIR.
+RESOLVED_ID=""
+RESOLVED_TEAM=""
+if [ "$NO_SIGN" -eq 0 ]; then
+  RESOLVED_ID="$(resolve_signing_identity "$CODESIGN_IDENTITY" "$ALLOW_ADHOC" "$MISSING_CERT_HINT")"
+  RESOLVED_TEAM="$(resolve_team_id "$RESOLVED_ID")"
 fi
 
 BINARY_PATH="${POSITIONAL[0]:-$ROOT_DIR/.build/release/owo-speak}"
@@ -276,28 +221,17 @@ chmod -R go-w "$BUNDLE_DIR"
 xattr -cr "$BUNDLE_DIR"
 
 if [ "$NO_SIGN" -eq 0 ]; then
-  RESOLVED_ID="$(resolve_codesign_identity)"
-  RESOLVED_TEAM="$(resolve_team_id "$RESOLVED_ID")"
-
   # Sign inner XPC service before outer app bundle so deep strict verification passes.
-  build_signing_args "$RESOLVED_ID" "$RESOLVED_TEAM" "$XPC_IDENTIFIER" ""
+  build_codesign_args "$RESOLVED_ID" "$RESOLVED_TEAM" "$XPC_IDENTIFIER" "$USE_TIMESTAMP" ""
   codesign "${SIGN_ARGS[@]}" "$XPC_BUNDLE_DIR"
   codesign --verify --strict -v "$XPC_BUNDLE_DIR"
-  if ! is_adhoc_identity "$RESOLVED_ID"; then
-    verify_signed_bundle_dr "$XPC_BUNDLE_DIR" "$XPC_IDENTIFIER" "$RESOLVED_TEAM"
-  else
-    verify_signed_bundle_hr "$XPC_BUNDLE_DIR"
-  fi
+  verify_signed_bundle "$XPC_BUNDLE_DIR" "$RESOLVED_ID" "$XPC_IDENTIFIER" "$RESOLVED_TEAM"
 
-  build_signing_args "$RESOLVED_ID" "$RESOLVED_TEAM" "$APP_IDENTIFIER" "$DEV_ENTITLEMENTS"
+  build_codesign_args "$RESOLVED_ID" "$RESOLVED_TEAM" "$APP_IDENTIFIER" "$USE_TIMESTAMP" "$DEV_ENTITLEMENTS"
   codesign "${SIGN_ARGS[@]}" "$BUNDLE_DIR"
 
   codesign --verify --deep --strict -v "$BUNDLE_DIR"
-  if ! is_adhoc_identity "$RESOLVED_ID"; then
-    verify_signed_bundle_dr "$BUNDLE_DIR" "$APP_IDENTIFIER" "$RESOLVED_TEAM"
-  else
-    verify_signed_bundle_hr "$BUNDLE_DIR"
-  fi
+  verify_signed_bundle "$BUNDLE_DIR" "$RESOLVED_ID" "$APP_IDENTIFIER" "$RESOLVED_TEAM"
 fi
 
 echo "Assembled $BUNDLE_DIR"
