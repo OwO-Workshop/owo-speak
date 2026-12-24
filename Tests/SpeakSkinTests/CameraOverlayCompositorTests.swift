@@ -279,6 +279,39 @@ final class CameraOverlayCompositorTests: XCTestCase {
         }
         XCTAssertEqual(paletteDigests.count, 4)
 
+        // Unified display.biome: passing any of the 4 minimal packs in state.biome resolves its tokens directly
+        // even when state.palette is left at the default "slate-dark", and keeps idle passthrough intact.
+        var biomeDrivenDigests = Set<String>()
+        for minimalPack in SpeakBoringPaletteID.allCases {
+            let idleMinimal = CameraOverlayState(
+                enabled: true,
+                recording: false,
+                meeting: false,
+                skin: "native-minimal",
+                biome: minimalPack.rawValue,
+                palette: "slate-dark"
+            )
+            XCTAssertTrue(compositor.isPassthrough(state: idleMinimal))
+
+            let activeMinimal = CameraOverlayState(
+                enabled: true,
+                recording: true,
+                meeting: true,
+                skin: "native-minimal",
+                biome: minimalPack.rawValue,
+                palette: "slate-dark",
+                elapsedSec: 65,
+                reduceMotion: true
+            )
+            let minimalImg = try XCTUnwrap(compositor.renderOverlayCGImage(state: activeMinimal, width: w, height: h))
+            let (minimalRgba, _, _) = try rgbaBytes(from: minimalImg)
+            XCTAssertTrue(
+                biomeDrivenDigests.insert(sha256Hex(minimalRgba)).inserted,
+                "minimal biome '\(minimalPack.rawValue)' must drive its distinct palette tokens"
+            )
+        }
+        XCTAssertEqual(biomeDrivenDigests, paletteDigests)
+
         // Runtime NATIVE_MINIMAL_ONLY guard clamps Fun pixel-biome request to Enterprise Boring.
         let enforcedGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: true, environment: [:])
         let enforcedCompositor = CameraOverlayCompositor(skinGuard: enforcedGuard)
@@ -472,7 +505,7 @@ final class CameraOverlayCompositorTests: XCTestCase {
             capturesRoot: tmp.appendingPathComponent("captures"),
             lkgConfigURL: lkgURL,
             isStandaloneProvider: { true },
-            initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayMode: "fun", displayBiome: "space", displayPalette: "nord-clean")
+            initialConfig: SpeakRuntimeConfig(skinOverride: "pixel-biome", displayBiome: "space", displayPalette: "nord-clean")
         )
 
         XCTAssertThrowsError(try dispatcher.dispatchRequest(method: "speak.setup_request", params: ["target": .string("camera")]))
@@ -516,15 +549,30 @@ final class CameraOverlayCompositorTests: XCTestCase {
         }
         XCTAssertEqual(effects.requests, [.camera])
 
-        // Initial RPC state.
+        // Initial RPC state (clamped to active minimal palette under NATIVE_MINIMAL_ONLY).
         let statusBefore = try dispatcher.dispatchRequest(method: "speak.camera_status", params: [:])
         XCTAssertEqual(statusBefore["setup"]?.objectValue?["extension_status"], .string("not_installed"))
         XCTAssertEqual(statusBefore["setup"]?.objectValue?["camera_ready"], .bool(false))
         XCTAssertEqual(statusBefore["enabled"]?.boolValue, false)
-        XCTAssertEqual(statusBefore["biome"]?.stringValue, "space")
+        let expectedBiome = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? "nord-clean" : "space"
+        XCTAssertEqual(statusBefore["biome"]?.stringValue, expectedBiome)
         XCTAssertEqual(statusBefore["palette"]?.stringValue, "nord-clean")
         let expectedSkin = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? "native-minimal" : "pixel-biome"
         XCTAssertEqual(statusBefore["skin"]?.stringValue, expectedSkin)
+        XCTAssertEqual(controller.currentCameraOverlayState().biome, expectedBiome)
+
+        // Switching to a clean minimal pack ("paper-light") emits "paper-light" in speak.camera_status and controller overlay state (never "ancient-temple").
+        _ = try dispatcher.applyGlobalDisplayBiome("paper-light")
+        let minimalCamStatus = try dispatcher.dispatchRequest(method: "speak.camera_status", params: [:])
+        XCTAssertEqual(minimalCamStatus["skin"]?.stringValue, "native-minimal")
+        XCTAssertEqual(minimalCamStatus["biome"]?.stringValue, "paper-light")
+        XCTAssertEqual(minimalCamStatus["palette"]?.stringValue, "paper-light")
+        XCTAssertEqual(controller.currentCameraOverlayState().biome, "paper-light")
+
+        // Restore prior biome before continuing test.
+        if !SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
+            _ = try dispatcher.applyGlobalDisplayBiome("space")
+        }
 
         // Toggle via speak.camera_overlay_set -> persists LKG & updates speak.status.
         let setOn = try dispatcher.dispatchRequest(method: "speak.camera_overlay_set", params: ["enabled": .bool(true)])

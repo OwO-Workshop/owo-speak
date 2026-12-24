@@ -98,7 +98,7 @@ public final class SpeakStudioViewModel {
     private let onToggleDictationAction: @MainActor () -> Void
     private let onToggleMeetingAction: @MainActor () -> Void
     private let onUpdateSettingAction: @MainActor (String, JSONValue) throws -> SpeakRuntimeConfig
-    private let onUpdateDisplayModeAction: (@MainActor (String) throws -> SpeakRuntimeConfig)?
+    private let onUpdateDisplayBiomeAction: (@MainActor (String) throws -> SpeakRuntimeConfig)?
     private let onSetCameraOverlayAction: (@MainActor (Bool) async throws -> Void)?
     private let onRevealVaultAction: @MainActor (URL) -> Void
     private var showingStateError = false
@@ -117,7 +117,7 @@ public final class SpeakStudioViewModel {
         onToggleDictation: @escaping @MainActor () -> Void = {},
         onToggleMeeting: @escaping @MainActor () -> Void = {},
         onUpdateSetting: @escaping @MainActor (String, JSONValue) throws -> SpeakRuntimeConfig,
-        onUpdateDisplayMode: (@MainActor (String) throws -> SpeakRuntimeConfig)? = nil,
+        onUpdateDisplayBiome: (@MainActor (String) throws -> SpeakRuntimeConfig)? = nil,
         onSetCameraOverlay: (@MainActor (Bool) async throws -> Void)? = nil,
         onRevealVault: @escaping @MainActor (URL) -> Void = SpeakStudioViewModel.defaultRevealVault
     ) {
@@ -134,7 +134,7 @@ public final class SpeakStudioViewModel {
         self.onToggleDictationAction = onToggleDictation
         self.onToggleMeetingAction = onToggleMeeting
         self.onUpdateSettingAction = onUpdateSetting
-        self.onUpdateDisplayModeAction = onUpdateDisplayMode
+        self.onUpdateDisplayBiomeAction = onUpdateDisplayBiome
         self.onSetCameraOverlayAction = onSetCameraOverlay
         self.onRevealVaultAction = onRevealVault
     }
@@ -167,8 +167,11 @@ public final class SpeakStudioViewModel {
         !isDictating
     }
 
-    public var showAppearanceSetting: Bool {
-        !isNativeMinimalOnlyEnforced
+    /// Canonical `BiomePack` slugs selectable in Studio Settings (restricted to the 4 clean minimal packs when `NATIVE_MINIMAL_ONLY` is enforced).
+    public var availableDisplayBiomes: [String] {
+        isNativeMinimalOnlyEnforced
+            ? SpeakRuntimeConfig.canonicalMinimalBiomes
+            : SpeakRuntimeConfig.canonicalBiomes
     }
 
     public var cameraExtensionStatusLabel: String {
@@ -437,19 +440,19 @@ public final class SpeakStudioViewModel {
         }
     }
 
-    /// Updates global Appearance (`display.mode` = `"boring"` or `"fun"`), keeping `speak.skin = "auto"`.
+    /// Updates global Theme (`display.biome` across canonical `BiomePack`s), keeping `speak.skin = "auto"`.
     @discardableResult
-    public func updateDisplayMode(_ mode: String) -> Bool {
-        let lower = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower == "fun" && isNativeMinimalOnlyEnforced {
+    public func updateDisplayBiome(_ biome: String) -> Bool {
+        let lower = biome.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if SpeakRuntimeConfig.isPixelBiome(lower) && isNativeMinimalOnlyEnforced {
             return false
         }
         do {
             let updated: SpeakRuntimeConfig
-            if let handler = onUpdateDisplayModeAction {
-                updated = try handler(mode)
+            if let handler = onUpdateDisplayBiomeAction {
+                updated = try handler(lower)
             } else {
-                updated = try config.updatingDisplayMode(mode)
+                updated = try config.updatingDisplayBiome(lower)
             }
             config = updated
             lastErrorMessage = nil
@@ -457,7 +460,7 @@ public final class SpeakStudioViewModel {
             onDidChange?()
             return true
         } catch {
-            lastErrorMessage = "Appearance update failed: \(error)"
+            lastErrorMessage = "Theme update failed: \(error)"
             showingStateError = false
             onDidChange?()
             return false
@@ -594,6 +597,7 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
     public var hidesOnDeactivate: Bool { panel.hidesOnDeactivate }
     public var isPanelVisible: Bool { panel.isVisible }
     public var isVisible: Bool { viewModel.isVisible }
+    public var windowContentView: NSView? { panel.contentView }
 
     public init(
         viewModel: SpeakStudioViewModel,
@@ -977,7 +981,8 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
         hasher.combine(viewModel.config.autoPaste)
         hasher.combine(viewModel.config.encrypt)
         hasher.combine(viewModel.config.computeUnits)
-        hasher.combine(viewModel.config.skin)
+        hasher.combine(viewModel.config.displayBiome)
+        hasher.combine(viewModel.config.displayPalette)
         hasher.combine(viewModel.config.cameraOverlay)
         hasher.combine(viewModel.isNativeMinimalOnlyEnforced)
         hasher.combine(viewModel.permissions)
@@ -1356,13 +1361,23 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
         computeSeg.selectedSegment = (viewModel.config.computeMode == .cpuAndGPU) ? 1 : 0
         addRow(title: "Compute Engine", control: computeSeg)
 
-        // 5. Appearance (Boring / Fun -> global display.mode), hidden when SpeakSkinGuard enforces native-minimal
-        if viewModel.showAppearanceSetting {
-            let skinSeg = NSSegmentedControl(labels: ["Boring", "Fun"], trackingMode: .selectOne, target: self, action: #selector(handleSkinChanged(_:)))
-            skinSeg.frame = NSRect(x: rowW - 156, y: 7, width: 144, height: 24)
-            skinSeg.selectedSegment = (viewModel.skin.id == .pixelBiome) ? 1 : 0
-            addRow(title: "Appearance", control: skinSeg)
+        // 5. Theme (canonical BiomePacks -> global display.biome; restricted to the 4 clean minimal packs under NATIVE_MINIMAL_ONLY)
+        let biomePopup = NSPopUpButton(frame: NSRect(x: rowW - 186, y: 6, width: 174, height: 26), pullsDown: false)
+        biomePopup.target = self
+        biomePopup.action = #selector(handleDisplayBiomeChanged(_:))
+        let available = viewModel.availableDisplayBiomes
+        for slug in available {
+            let item = NSMenuItem(title: SpeakRuntimeConfig.displayName(forBiome: slug), action: nil, keyEquivalent: "")
+            item.representedObject = slug
+            biomePopup.menu?.addItem(item)
         }
+        let activeSlug = (viewModel.isNativeMinimalOnlyEnforced && SpeakRuntimeConfig.isPixelBiome(viewModel.config.displayBiome))
+            ? viewModel.config.displayPalette
+            : viewModel.config.displayBiome
+        if let idx = available.firstIndex(of: activeSlug) {
+            biomePopup.selectItem(at: idx)
+        }
+        addRow(title: "Theme", control: biomePopup)
 
         scroll.identifier = NSUserInterfaceItemIdentifier("settings")
         let camToggle = NSButton(checkboxWithTitle: "", target: self, action: #selector(handleCameraOverlayChanged(_:)))
@@ -1553,9 +1568,16 @@ public final class SpeakStudioWindowController: NSObject, NSTextFieldDelegate, N
         _ = viewModel.updateSetting(key: "speak.compute_units", value: .string(raw))
     }
 
-    @objc private func handleSkinChanged(_ sender: NSSegmentedControl) {
-        let mode = (sender.selectedSegment == 1) ? "fun" : "boring"
-        _ = viewModel.updateDisplayMode(mode)
+    @objc private func handleDisplayBiomeChanged(_ sender: NSPopUpButton) {
+        guard let slug = sender.selectedItem?.representedObject as? String else { return }
+        if !viewModel.updateDisplayBiome(slug) {
+            let activeSlug = (viewModel.isNativeMinimalOnlyEnforced && SpeakRuntimeConfig.isPixelBiome(viewModel.config.displayBiome))
+                ? viewModel.config.displayPalette
+                : viewModel.config.displayBiome
+            if let idx = viewModel.availableDisplayBiomes.firstIndex(of: activeSlug) {
+                sender.selectItem(at: idx)
+            }
+        }
     }
 
     @objc private func handleCameraOverlayChanged(_ sender: NSButton) {

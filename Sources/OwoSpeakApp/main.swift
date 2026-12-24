@@ -95,11 +95,8 @@ private func runDoctor(fix: Bool) {
 
 private func runSelfCapture(_ opts: SpeakCLIOptions) throws {
     let skinGuard = SpeakSkinGuard(runtimeNativeMinimalOnly: opts.nativeMinimalOnly)
-    let resolvedSkin = opts.skinWasExplicit
-        ? opts.skin
-        : (opts.biome != nil ? SpeakSkinID.pixelBiome.rawValue : opts.skin)
     let registry = SpeakSkinRegistry(
-        initialSkin: resolvedSkin,
+        initialSkin: opts.skinWasExplicit ? opts.skin : nil,
         initialBiome: opts.biome,
         initialPalette: opts.palette,
         skinGuard: skinGuard
@@ -769,15 +766,16 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
         let pushCameraOverlayState: @Sendable () -> Void = { [weak controller, weak dispatcher, weak cameraBridge] in
             guard let controller, let dispatcher, let cameraBridge else { return }
             let cfg = dispatcher.latestConfig
+            let appearance = skinRegistry.overlayAppearanceSnapshot()
             let state = CameraOverlayState.from(
                 speakState: controller.currentState,
                 activeMeeting: controller.currentMeeting,
                 enabled: cfg.cameraOverlay,
-                skin: skinRegistry.currentSkin.id.rawValue,
-                biome: skinRegistry.currentBiome.rawValue,
-                palette: skinRegistry.currentPalette.rawValue,
-                reduceMotion: skinRegistry.isReduceMotionEnabled,
-                nativeMinimalOnly: skinRegistry.isNativeMinimalOnlyEnforced
+                skin: appearance.skinID.rawValue,
+                biome: appearance.displayBiome,
+                palette: appearance.palette.rawValue,
+                reduceMotion: appearance.reduceMotion,
+                nativeMinimalOnly: appearance.isNativeMinimalOnlyEnforced
             )
             cameraBridge.updateOverlayState(state)
         }
@@ -921,8 +919,8 @@ private func runWindowDaemon(_ opts: SpeakCLIOptions) throws {
                 onUpdateSetting: { key, value in
                     try dispatcher.applyLocalUserSetting(key: key, value: value)
                 },
-                onUpdateDisplayMode: { mode in
-                    try dispatcher.applyGlobalDisplayMode(mode)
+                onUpdateDisplayBiome: { biome in
+                    try dispatcher.applyGlobalDisplayBiome(biome)
                 },
                 onSetCameraOverlay: { enabled in
                     if enabled, let permissionGuard, !SpeakPermissionsSnapshot.current().cameraGranted {

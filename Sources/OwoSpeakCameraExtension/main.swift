@@ -22,11 +22,12 @@ private enum CMIOConstants {
     static let subscriberCountProp = CMIOExtensionProperty(rawValue: "4cc_owoc_glob_0000")
     static let overlayStateProp = CMIOExtensionProperty(rawValue: "4cc_owos_glob_0000")
     static let defaultOverlayStateJSON =
-        "{\"biome\":\"ancient-temple\",\"elapsed_sec\":0,\"enabled\":false,\"meeting\":false,\"palette\":\"slate-dark\",\"recording\":false,\"reduce_motion\":false,\"skin\":\"native-minimal\"}"
+        "{\"biome\":\"slate-dark\",\"elapsed_sec\":0,\"enabled\":false,\"meeting\":false,\"palette\":\"slate-dark\",\"recording\":false,\"reduce_motion\":false,\"skin\":\"native-minimal\"}"
 
     static let allowedKeys: Set<String> = ["enabled", "recording", "meeting", "skin", "biome", "palette", "elapsed_sec", "reduce_motion"]
     static let allowedSkins: Set<String> = ["native-minimal", "pixel-biome"]
     static let allowedBiomes: Set<String> = [
+        "slate-dark", "graphite", "paper-light", "nord-clean",
         "ancient-temple", "space", "christmas", "cozy-studio", "deep-ocean",
         "sakura-shrine", "cyber-arcade", "enchanted-forest", "fourth-of-july", "halloween",
     ]
@@ -60,6 +61,22 @@ private enum OverlayStateValidator {
         else {
             throw err("unsupported overlay state field value")
         }
+        #if NATIVE_MINIMAL_ONLY
+        if skin != "native-minimal" || !CMIOConstants.allowedPalettes.contains(biome) {
+            var clampedDict = dict
+            clampedDict["skin"] = "native-minimal"
+            if !CMIOConstants.allowedPalettes.contains(biome) {
+                clampedDict["biome"] = palette
+            }
+            guard let clampedData = try? JSONSerialization.data(withJSONObject: clampedDict, options: [.sortedKeys]),
+                  clampedData.count <= CMIOConstants.maxOverlayStateBytes,
+                  let clampedStr = String(data: clampedData, encoding: .utf8)
+            else {
+                throw err("failed to clamp overlay state JSON")
+            }
+            return clampedStr
+        }
+        #endif
         return raw
     }
 

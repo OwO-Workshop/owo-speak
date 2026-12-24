@@ -1345,7 +1345,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         defer { server.close() }
 
         let configState = LockedConfigSnapshot(
-            displayMode: "fun",
+            displayBiome: "ancient-temple",
             encrypt: true,
             computeUnits: "cpuAndNeuralEngine",
             overlayTTLMs: 20_000,
@@ -1448,13 +1448,13 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("timed out awaiting resOk(\(reqID))")
                 }
 
-                // Mutate config #1: toggle encrypt=false, display.mode=boring, overlay_ttl_ms=12000; push direct config.changed notify.
-                configState.update(displayMode: "boring", encrypt: false, computeUnits: "cpuAndGPU", overlayTTLMs: 12_000, nativeMinimalOnly: false)
+                // Mutate config #1: toggle encrypt=false, display.biome=slate-dark, overlay_ttl_ms=12000; push direct config.changed notify.
+                configState.update(displayBiome: "slate-dark", encrypt: false, computeUnits: "cpuAndGPU", overlayTTLMs: 12_000, nativeMinimalOnly: false)
                 try Self.writeEnvelope(.notify(
                     method: "config.changed",
                     seq: 1,
                     tsMs: 1_000,
-                    params: ["changed_keys": .array([.string("speak.encrypt"), .string("display.mode")])]
+                    params: ["changed_keys": .array([.string("speak.encrypt"), .string("display.biome")])]
                 ), to: inConn)
                 // FIFO barrier: speak.status must observe hot-reloaded encrypt=false & skin=native-minimal.
                 try Self.writeEnvelope(.req(
@@ -1467,15 +1467,15 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("unexpected status1 after config.changed: \(status1)")
                 }
 
-                // Mutate config #2: toggle encrypt=true, display.mode=fun; push events.event notify with topic=config.changed.
-                configState.update(displayMode: "fun", encrypt: true, computeUnits: "cpuAndNeuralEngine", overlayTTLMs: 25_000, nativeMinimalOnly: false)
+                // Mutate config #2: toggle encrypt=true, display.biome=cyber-arcade; push events.event notify with topic=config.changed.
+                configState.update(displayBiome: "cyber-arcade", encrypt: true, computeUnits: "cpuAndNeuralEngine", overlayTTLMs: 25_000, nativeMinimalOnly: false)
                 try Self.writeEnvelope(.notify(
                     method: "events.event",
                     seq: 2,
                     tsMs: 2_000,
                     params: [
                         "topic": .string("config.changed"),
-                        "payload": .object(["changed_keys": .array([.string("speak.encrypt"), .string("display.mode")])]),
+                        "payload": .object(["changed_keys": .array([.string("speak.encrypt"), .string("display.biome")])]),
                     ]
                 ), to: inConn)
                 // FIFO barrier: speak.status must observe hot-reloaded encrypt=true.
@@ -1514,7 +1514,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(xpcASR.liveServiceName, SpeakXPCClient.defaultServiceName)
         XCTAssertEqual(stack.rmsShmSlot.mappedBytes, 4_096)
 
-        // Startup hydration applied speak.encrypt=true, display.mode=fun (subject to compile-time guard), overlay_ttl_ms=20000.
+        // Startup hydration applied speak.encrypt=true, display.biome=ancient-temple (subject to compile-time guard), overlay_ttl_ms=20000.
         XCTAssertTrue(stack.controller.vault.isEncryptionEnabled)
         let expectedInitialSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
         XCTAssertEqual(stack.skinRegistry.currentSkin.id, expectedInitialSkin)
@@ -1551,7 +1551,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(updatedLKG.skin, "pixel-biome")
     }
 
-    func testBootstrapAutoHealsStaleSpeakSkinOnConnectAndSyncsDisplayModeOverControlPlane() throws {
+    func testBootstrapAutoHealsStaleSpeakSkinOnConnectAndSyncsDisplayBiomeOverControlPlane() throws {
         let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("owo-stale-heal-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
@@ -1565,9 +1565,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         defer { server.close() }
 
         let configState = LockedConfigSnapshot(
-            displayMode: "boring",
-            displayBiome: "ancient-temple",
-            displayPalette: "nord-clean",
+            displayBiome: "nord-clean",
             staleSpeakSkin: "pixel-biome",
             encrypt: false,
             computeUnits: "cpuAndNeuralEngine",
@@ -1577,7 +1575,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let healedEntries = LockedStringList()
         let outboundGlobalWrites = LockedStringList()
         let serverErr = LockedStringBox()
-        let serverDone = expectation(description: "mock owod handled stale speak.skin auto-heal + display.mode sync")
+        let serverDone = expectation(description: "mock owod handled stale speak.skin auto-heal + display.biome sync")
         let inboundReady = DispatchSemaphore(value: 0)
         let outboundReady = DispatchSemaphore(value: 0)
         let stopOutbound = DispatchSemaphore(value: 0)
@@ -1593,7 +1591,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 }
                 try Self.writeEnvelope(.resOk(id: id1, result: Self.helloResultPayload(sessionId: "ses_0000000000000091")), to: inConn)
 
-                // 2. config.get (returns display.mode="boring" + stale speak.skin="pixel-biome")
+                // 2. config.get (returns display.biome="nord-clean" + stale speak.skin="pixel-biome")
                 guard case .req(let id2, "config.get", _) = try Self.readEnvelope(from: inConn) else {
                     throw OwoCtlError.invalidFrame("expected startup config.get")
                 }
@@ -1643,7 +1641,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                         try Self.writeEnvelope(.resOk(id: oid, result: Self.helloResultPayload(sessionId: "ses_0000000000000092")), to: outConn)
                         outboundReady.signal()
 
-                        // Expect config.get (config.changed -> fun), then outbound config.set from speak.skin_set("native-minimal").
+                        // Expect config.get (config.changed -> cyber-arcade), then outbound config.set from speak.skin_set("native-minimal").
                         for _ in 0..<2 {
                             let req = try Self.readEnvelope(from: outConn)
                             switch req {
@@ -1687,16 +1685,16 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                     throw OwoCtlError.invalidFrame("timed out awaiting resOk(\(reqID))")
                 }
 
-                // Trigger config.changed switching global display.mode -> "fun".
-                configState.update(displayMode: "fun", encrypt: false, computeUnits: "cpuAndNeuralEngine", overlayTTLMs: 20_000, nativeMinimalOnly: false)
+                // Trigger config.changed switching global display.biome -> "cyber-arcade".
+                configState.update(displayBiome: "cyber-arcade", encrypt: false, computeUnits: "cpuAndNeuralEngine", overlayTTLMs: 20_000, nativeMinimalOnly: false)
                 try Self.writeEnvelope(.notify(
                     method: "config.changed",
                     seq: 1,
                     tsMs: 1_500,
-                    params: ["changed_keys": .array([.string("display.mode")])]
+                    params: ["changed_keys": .array([.string("display.biome")])]
                 ), to: inConn)
 
-                // Control-plane RPC speak.skin_set("native-minimal") must write global display.mode="boring".
+                // Control-plane RPC speak.skin_set("native-minimal") must write global display.biome="slate-dark".
                 try Self.writeEnvelope(.req(
                     id: 20,
                     method: "service.call",
@@ -1708,7 +1706,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 ), to: inConn)
                 let skinReply = try awaitReply(reqID: 20)
                 guard skinReply["skin"]?.stringValue == "native-minimal",
-                      skinReply["display_mode"]?.stringValue == "boring"
+                      skinReply["display_biome"]?.stringValue == "slate-dark"
                 else {
                     throw OwoCtlError.invalidFrame("unexpected speak.skin_set reply: \(skinReply)")
                 }
@@ -1731,10 +1729,10 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         )
         defer { stack.close() }
 
-        // Even though owod started with stale speak.skin="pixel-biome", global display.mode="boring" won immediately!
+        // Even though owod started with stale speak.skin="pixel-biome", global display.biome="nord-clean" won immediately!
         XCTAssertEqual(stack.skinRegistry.currentSkin.id, .nativeMinimal)
         XCTAssertEqual(stack.skinRegistry.currentPalette, .nordClean)
-        XCTAssertEqual(stack.initialConfig.displayMode, "boring")
+        XCTAssertEqual(stack.initialConfig.displayBiome, "nord-clean")
         XCTAssertNil(stack.initialConfig.skinOverride, "connect auto-heal cleared stale speak.skin")
         XCTAssertEqual(healedEntries.items, ["speak.skin=auto"])
 
@@ -1748,7 +1746,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
         wait(for: [serverDone], timeout: 5.0)
         XCTAssertNil(serverErr.get())
-        XCTAssertEqual(outboundGlobalWrites.items, ["display.mode=boring"])
+        XCTAssertEqual(outboundGlobalWrites.items, ["display.biome=slate-dark"])
         XCTAssertEqual(stack.skinRegistry.currentSkin.id, .nativeMinimal)
     }
 
@@ -1785,7 +1783,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
 
         // Bring up mock owod:
         // Round 1 (reconnect): accepts standalone seed (`speak.position=top`), rejects `speak.skin=auto` with remoteError -> recovers cleanly!
-        // Round 2 (reconnect after detach): accepts `speak.skin=auto` -> heals cleanly, then Studio `applyGlobalDisplayMode("boring")` writes over outbound!
+        // Round 2 (reconnect after detach): accepts `speak.skin=auto` -> heals cleanly, then Studio `applyGlobalDisplayBiome("paper-light")` writes over outbound!
         // Round 3 (reconnect after detach): drops inbound socket (EOF) during `speak.skin=auto` heal -> connectSessions fails closed (does NOT swallow transport error)!
         let server = try UnixSocketListener.bind(path: sockPath)
         defer { server.close() }
@@ -1797,9 +1795,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let serverDone = expectation(description: "mock owod handled 3 reconnect rounds")
 
         let configState = LockedConfigSnapshot(
-            displayMode: "boring",
-            displayBiome: "ancient-temple",
-            displayPalette: "nord-clean",
+            displayBiome: "nord-clean",
             staleSpeakSkin: "pixel-biome",
             encrypt: false,
             computeUnits: "cpuAndNeuralEngine",
@@ -1863,7 +1859,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 in1.close()
                 out1.close()
 
-                // --- Round 2: reconnect auto-heals speak.skin=auto cleanly, then accepts outbound display.mode write ---
+                // --- Round 2: reconnect auto-heals speak.skin=auto cleanly, then accepts outbound display.biome write ---
                 let in2 = try server.acceptVerified(timeoutMs: 5_000)
                 defer { in2.close() }
                 try handshakeInbound(conn: in2, sessionID: "ses_0000000000000103")
@@ -1889,7 +1885,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 guard case .req(let m2, "config.set", let mp2) = try Self.readEnvelope(from: out2),
                       case .array(let modeArr)? = mp2["entries"]
                 else {
-                    throw OwoCtlError.invalidFrame("expected outbound display.mode config.set")
+                    throw OwoCtlError.invalidFrame("expected outbound display.biome config.set")
                 }
                 for item in modeArr {
                     if let k = item.objectValue?["key"]?.stringValue, let v = item.objectValue?["value"]?.stringValue {
@@ -1902,7 +1898,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
                 let in3 = try server.acceptVerified(timeoutMs: 5_000)
                 // Re-introduce stale speak.skin for round 3 transport-failure verification.
                 let staleState3 = LockedConfigSnapshot(
-                    displayMode: "boring",
+                    displayBiome: "slate-dark",
                     staleSpeakSkin: "pixel-biome",
                     encrypt: false,
                     computeUnits: "cpuAndNeuralEngine",
@@ -1945,14 +1941,14 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertEqual(stack.dispatcher.latestConfig.skinOverride, "pixel-biome")
         XCTAssertTrue(warnings.items.contains { $0.contains("clear stale speak.skin") })
 
-        // Round 2: detach + reconnect auto-heals speak.skin=auto cleanly, and Studio applyGlobalDisplayMode writes over outbound!
+        // Round 2: detach + reconnect auto-heals speak.skin=auto cleanly, and Studio applyGlobalDisplayBiome writes over outbound!
         stack.detachSessions()
         XCTAssertTrue(stack.isStandalone)
         _ = try stack.reconnectToOwod(machine: &machine)
         XCTAssertEqual(healedWrites.items, ["speak.skin=auto"])
         XCTAssertNil(stack.dispatcher.latestConfig.skinOverride)
-        _ = try stack.dispatcher.applyGlobalDisplayMode("boring")
-        XCTAssertEqual(outboundWrites.items, ["display.mode=boring"])
+        _ = try stack.dispatcher.applyGlobalDisplayBiome("paper-light")
+        XCTAssertEqual(outboundWrites.items, ["display.biome=paper-light"])
 
         // Round 3: detach + reconnect fails closed on transport EOF during heal (does NOT return a dead inbound socket).
         stack.detachSessions()
@@ -2409,7 +2405,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         }
     }
 
-    func testDisplayModeBiomePaletteAndReduceMotionHotReload() throws {
+    func testDisplayBiomeAndReduceMotionHotReloadAndAllFourNativeMinimalOnlyGuards() throws {
         let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("owo-biome-sync-\(UUID().uuidString.prefix(8))", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
@@ -2434,10 +2430,9 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         let injector = SpeakInputInjector(controller: controller, skinRegistry: registry, fixtureAudio: audio, manualClock: clock)
         let dispatcher = SpeakServiceDispatcher(controller: controller, skinRegistry: registry, injector: injector)
 
-        // Fun mode + sakura-shrine + reduce_motion=true (no explicit speak.skin override).
+        // Pixel biome + reduce_motion=true resolves pixel-biome (unless compile-time NATIVE_MINIMAL_ONLY).
         let funConfig = SpeakRuntimeConfig(
             skinOverride: nil,
-            displayMode: "fun",
             displayBiome: "sakura-shrine",
             displayPalette: "nord-clean",
             reduceMotion: true
@@ -2450,19 +2445,78 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertTrue(registry.isReduceMotionEnabled)
         XCTAssertTrue(registry.currentSkin.reduceMotion)
 
-        // Switch to boring mode + paper-light + reduce_motion=false.
-        let boringConfig = SpeakRuntimeConfig(
+        // Minimal BiomePack ("paper-light") resolves native-minimal with light appearance.
+        let minimalConfig = SpeakRuntimeConfig(
             skinOverride: nil,
-            displayMode: "boring",
-            displayBiome: "space",
-            displayPalette: "paper-light",
+            displayBiome: "paper-light",
             reduceMotion: false
         )
-        dispatcher.applyRuntimeConfig(boringConfig)
+        dispatcher.applyRuntimeConfig(minimalConfig)
         XCTAssertEqual(registry.currentSkin.id, .nativeMinimal)
         XCTAssertEqual(registry.currentPalette, .paperLight)
+        XCTAssertEqual(registry.currentDisplayBiome, "paper-light")
         XCTAssertTrue(registry.currentSkin.isLightAppearance)
         XCTAssertFalse(registry.isReduceMotionEnabled)
+
+        // CLI --biome works cleanly across both minimal and pixel packs under SpeakDaemonBootstrap.build,
+        // and OWO_SPEAK_NATIVE_MINIMAL_ONLY / --native-minimal-only clamp pixel biomes while preserving minimal packs.
+        let missingSock = tmpDir.appendingPathComponent("missing/owod.sock").path
+        let minimalOpts = try SpeakCLIOptions.parse(["owo-speak", "--headless", "--biome", "paper-light"])
+        let minimalStack = try SpeakDaemonBootstrap.build(
+            options: minimalOpts,
+            socketPath: missingSock,
+            vaultRoot: tmpDir.appendingPathComponent("v-min", isDirectory: true),
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path]
+        )
+        defer { minimalStack.close() }
+        XCTAssertEqual(minimalStack.skinRegistry.currentSkin.id, .nativeMinimal)
+        XCTAssertEqual(minimalStack.skinRegistry.currentPalette, .paperLight)
+
+        let pixelCliOpts = try SpeakCLIOptions.parse(["owo-speak", "--headless", "--biome", "cyber-arcade", "--native-minimal-only"])
+        let cliGuardedStack = try SpeakDaemonBootstrap.build(
+            options: pixelCliOpts,
+            socketPath: missingSock,
+            vaultRoot: tmpDir.appendingPathComponent("v-cli", isDirectory: true),
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path]
+        )
+        defer { cliGuardedStack.close() }
+        XCTAssertTrue(cliGuardedStack.skinRegistry.isNativeMinimalOnlyEnforced)
+        XCTAssertEqual(cliGuardedStack.skinRegistry.currentSkin.id, .nativeMinimal)
+
+        let envGuardedOpts = try SpeakCLIOptions.parse(["owo-speak", "--headless", "--biome", "cyber-arcade"])
+        let envGuardedStack = try SpeakDaemonBootstrap.build(
+            options: envGuardedOpts,
+            socketPath: missingSock,
+            vaultRoot: tmpDir.appendingPathComponent("v-env", isDirectory: true),
+            keyStore: InMemoryKeyStore(),
+            environment: ["OWO_HOME": tmpDir.path, "OWO_SPEAK_NATIVE_MINIMAL_ONLY": "1"]
+        )
+        defer { envGuardedStack.close() }
+        XCTAssertTrue(envGuardedStack.skinRegistry.isNativeMinimalOnlyEnforced)
+        XCTAssertEqual(envGuardedStack.skinRegistry.currentSkin.id, .nativeMinimal)
+        XCTAssertEqual(envGuardedStack.skinRegistry.currentDisplayBiome, "slate-dark")
+
+        // SpeakSkinRegistry(initialSkin: "<biome>") and selectSkin keep currentDisplayBiome and overlayAppearanceSnapshot consistent.
+        let directMinimalReg = SpeakSkinRegistry(initialSkin: "nord-clean")
+        XCTAssertEqual(directMinimalReg.currentSkin.id, .nativeMinimal)
+        XCTAssertEqual(directMinimalReg.currentPalette, .nordClean)
+        XCTAssertEqual(directMinimalReg.currentDisplayBiome, "nord-clean")
+
+        let directPixelReg = SpeakSkinRegistry(initialSkin: "cyber-arcade")
+        if SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
+            XCTAssertEqual(directPixelReg.currentSkin.id, .nativeMinimal)
+            XCTAssertEqual(directPixelReg.currentDisplayBiome, "slate-dark")
+        } else {
+            XCTAssertEqual(directPixelReg.currentSkin.id, .pixelBiome)
+            XCTAssertEqual(directPixelReg.currentBiome, .cyberArcade)
+            XCTAssertEqual(directPixelReg.currentDisplayBiome, "cyber-arcade")
+            _ = directPixelReg.selectSkin("native-minimal")
+            XCTAssertEqual(directPixelReg.currentDisplayBiome, "slate-dark")
+            _ = directPixelReg.selectSkin("pixel-biome")
+            XCTAssertEqual(directPixelReg.currentDisplayBiome, "cyber-arcade")
+        }
     }
 
     @MainActor
@@ -3353,7 +3407,7 @@ final class SpeakSkinAndHeadlessTests: XCTestCase {
         XCTAssertTrue(stack.isStandalone)
 
         // Writing display.* is refused cleanly even standalone.
-        XCTAssertThrowsError(try stack.dispatcher.applyLocalUserSetting(key: "display.mode", value: .string("fun")))
+        XCTAssertThrowsError(try stack.dispatcher.applyLocalUserSetting(key: "display.biome", value: .string("cyber-arcade")))
 
         let updated1 = try stack.dispatcher.applyLocalUserSetting(key: "speak.auto_paste", value: .bool(false))
         XCTAssertFalse(updated1.autoPaste)
@@ -3536,9 +3590,7 @@ private final class LockedSkinIDList: @unchecked Sendable {
 
 private final class LockedConfigSnapshot: @unchecked Sendable {
     private let lock = NSLock()
-    private var displayMode: String
     private var displayBiome: String
-    private var displayPalette: String
     private var staleSpeakSkin: String?
     private var encrypt: Bool
     private var computeUnits: String
@@ -3547,18 +3599,14 @@ private final class LockedConfigSnapshot: @unchecked Sendable {
     private var rev: Int64 = 1
 
     init(
-        displayMode: String,
-        displayBiome: String = "ancient-temple",
-        displayPalette: String = "slate-dark",
+        displayBiome: String = "slate-dark",
         staleSpeakSkin: String? = nil,
         encrypt: Bool,
         computeUnits: String,
         overlayTTLMs: UInt64,
         nativeMinimalOnly: Bool
     ) {
-        self.displayMode = displayMode
         self.displayBiome = displayBiome
-        self.displayPalette = displayPalette
         self.staleSpeakSkin = staleSpeakSkin
         self.encrypt = encrypt
         self.computeUnits = computeUnits
@@ -3566,9 +3614,9 @@ private final class LockedConfigSnapshot: @unchecked Sendable {
         self.nativeMinimalOnly = nativeMinimalOnly
     }
 
-    func update(displayMode: String, encrypt: Bool, computeUnits: String, overlayTTLMs: UInt64, nativeMinimalOnly: Bool) {
+    func update(displayBiome: String, encrypt: Bool, computeUnits: String, overlayTTLMs: UInt64, nativeMinimalOnly: Bool) {
         lock.withLock {
-            self.displayMode = displayMode
+            self.displayBiome = displayBiome
             self.encrypt = encrypt
             self.computeUnits = computeUnits
             self.overlayTTLMs = overlayTTLMs
@@ -3587,9 +3635,7 @@ private final class LockedConfigSnapshot: @unchecked Sendable {
     func wireResult() -> [String: JSONValue] {
         lock.withLock {
             var cfg: [String: JSONValue] = [
-                "display.mode": .string(displayMode),
                 "display.biome": .string(displayBiome),
-                "display.palette": .string(displayPalette),
                 "speak.encrypt": .bool(encrypt),
                 "speak.compute_units": .string(computeUnits),
                 "speak.overlay_ttl_ms": JSONValue.fromUInt64(overlayTTLMs),

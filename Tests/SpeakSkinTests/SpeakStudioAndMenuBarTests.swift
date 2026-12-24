@@ -469,8 +469,8 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
             onUpdateSetting: { key, value in
                 try stack.dispatcher.applyLocalUserSetting(key: key, value: value)
             },
-            onUpdateDisplayMode: { mode in
-                try stack.dispatcher.applyGlobalDisplayMode(mode)
+            onUpdateDisplayBiome: { biome in
+                try stack.dispatcher.applyGlobalDisplayBiome(biome)
             }
         )
 
@@ -480,9 +480,12 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertTrue(vm.updateSetting(key: "speak.compute_units", value: .string("cpuAndGPU")))
         XCTAssertFalse(vm.updateSetting(key: "speak.skin", value: .string("pixel-biome")))
         if SpeakSkinGuard.isCompileTimeNativeMinimalOnly {
-            XCTAssertFalse(vm.updateDisplayMode("fun"))
+            XCTAssertEqual(vm.availableDisplayBiomes, SpeakRuntimeConfig.canonicalMinimalBiomes)
+            XCTAssertFalse(vm.updateDisplayBiome("cyber-arcade"))
+            XCTAssertTrue(vm.updateDisplayBiome("graphite"))
         } else {
-            XCTAssertTrue(vm.updateDisplayMode("fun"))
+            XCTAssertEqual(vm.availableDisplayBiomes.count, 14)
+            XCTAssertTrue(vm.updateDisplayBiome("cyber-arcade"))
         }
 
         let lkg = try XCTUnwrap(SpeakRuntimeConfig.loadLKG(from: stack.lkgURL))
@@ -491,7 +494,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         XCTAssertTrue(lkg.encrypt)
         XCTAssertTrue(stack.vault.isEncryptionEnabled)
         XCTAssertEqual(lkg.computeUnits, "cpuAndGPU")
-        XCTAssertEqual(lkg.displayMode, SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? "boring" : "fun")
+        XCTAssertEqual(lkg.displayBiome, SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? "graphite" : "cyber-arcade")
         XCTAssertNil(lkg.skinOverride)
         XCTAssertEqual(
             Set(lkg.standaloneDirtyKeys),
@@ -501,15 +504,58 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         let expectedSkin: SpeakSkinID = SpeakSkinGuard.isCompileTimeNativeMinimalOnly ? .nativeMinimal : .pixelBiome
         XCTAssertEqual(stack.registry.currentSkin.id, expectedSkin)
 
-        // Runtime native_minimal_only hides Appearance setting, forces Boring skin, and blocks flipping to fun.
+        // Runtime native_minimal_only restricts available themes to the 4 minimal packs, forces minimal skin, and blocks pixel biomes.
         XCTAssertTrue(vm.updateSetting(key: "speak.native_minimal_only", value: .bool(true)))
         vm.apply(config: stack.dispatcher.latestConfig, isNativeMinimalOnlyEnforced: stack.registry.isNativeMinimalOnlyEnforced)
         XCTAssertTrue(stack.registry.isNativeMinimalOnlyEnforced)
         XCTAssertEqual(stack.registry.currentSkin.id, .nativeMinimal)
-        XCTAssertFalse(vm.showAppearanceSetting)
-        XCTAssertTrue(vm.updateDisplayMode("boring"))
-        XCTAssertFalse(vm.updateDisplayMode("fun"))
-        XCTAssertEqual(stack.dispatcher.latestConfig.displayMode, "boring")
+        XCTAssertEqual(vm.availableDisplayBiomes, SpeakRuntimeConfig.canonicalMinimalBiomes)
+        XCTAssertTrue(vm.updateDisplayBiome("nord-clean"))
+        XCTAssertFalse(vm.updateDisplayBiome("cyber-arcade"))
+        XCTAssertEqual(stack.dispatcher.latestConfig.displayBiome, "nord-clean")
+        XCTAssertEqual(stack.registry.currentPalette, .nordClean)
+
+        // Studio Settings Theme NSPopUpButton updates on same-family minimal biome switch (nord-clean -> paper-light)
+        // and reverts selection cleanly when onUpdateDisplayBiome throws.
+        let popupVM = SpeakStudioViewModel(
+            actions: SpeakUIActions(dispatcher: stack.dispatcher) { _ in throw OwoCtlError.invalidParams("unexpected RPC") },
+            skin: stack.registry.currentSkin,
+            config: stack.dispatcher.latestConfig,
+            isNativeMinimalOnlyEnforced: stack.registry.isNativeMinimalOnlyEnforced,
+            permissionsProvider: { SpeakPermissionsSnapshot(micGranted: true, speechGranted: true, accessibilityTrusted: true) },
+            onUpdateSetting: { key, value in try stack.dispatcher.applyLocalUserSetting(key: key, value: value) },
+            onUpdateDisplayBiome: { biome in
+                if biome == "graphite" {
+                    throw OwoCtlError.ioError(context: "config.set", code: EPIPE, message: "simulated write error")
+                }
+                return try stack.dispatcher.applyGlobalDisplayBiome(biome)
+            }
+        )
+        popupVM.selectTab(.settings)
+        let popupController = SpeakStudioWindowController(viewModel: popupVM)
+        func findThemePopup(in root: NSView) -> NSPopUpButton? {
+            if let popup = root as? NSPopUpButton { return popup }
+            for sub in root.subviews {
+                if let found = findThemePopup(in: sub) { return found }
+            }
+            return nil
+        }
+        let contentRoot = try XCTUnwrap(popupController.windowContentView)
+        let initialPopup = try XCTUnwrap(findThemePopup(in: contentRoot))
+        XCTAssertEqual(initialPopup.selectedItem?.representedObject as? String, "nord-clean")
+
+        XCTAssertTrue(popupVM.updateDisplayBiome("paper-light"))
+        let updatedPopup = try XCTUnwrap(findThemePopup(in: contentRoot))
+        XCTAssertEqual(updatedPopup.selectedItem?.representedObject as? String, "paper-light")
+
+        // Simulate user picking "graphite" when the write fails -> popup must revert to "paper-light".
+        let graphiteIdx = try XCTUnwrap(popupVM.availableDisplayBiomes.firstIndex(of: "graphite"))
+        updatedPopup.selectItem(at: graphiteIdx)
+        if let action = updatedPopup.action {
+            _ = updatedPopup.target?.perform(action, with: updatedPopup)
+        }
+        XCTAssertEqual(popupVM.config.displayBiome, "paper-light")
+        XCTAssertEqual(updatedPopup.selectedItem?.representedObject as? String, "paper-light")
     }
 
     @MainActor
@@ -800,7 +846,7 @@ final class SpeakStudioAndMenuBarTests: XCTestCase {
         host.close()
         host.refreshCameraExtensionStatus()
         liveSkin = PixelBiomeSkin(biome: .cyberArcade)
-        liveConfig = SpeakRuntimeConfig(displayMode: "fun", displayBiome: "cyber-arcade")
+        liveConfig = SpeakRuntimeConfig(displayBiome: "cyber-arcade")
         liveState = SpeakState.listening(rmsBands: [0.2, 0.3], elapsedMs: 120, activeTarget: "Editor")
         host.apply(config: liveConfig, isNativeMinimalOnlyEnforced: false)
         host.apply(skin: liveSkin)

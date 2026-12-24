@@ -507,7 +507,7 @@ public final class SpeakController: @unchecked Sendable {
             ),
             CommandSpec(
                 name: "speak.skin_set",
-                description: "Sync global display.mode ('boring'/'fun' or 'native-minimal'/'pixel-biome') or clear legacy speak.skin ('auto'), subject to NATIVE_MINIMAL_ONLY guard.",
+                description: "Set global display.biome (all 14 canonical BiomePacks, 'native-minimal'/'pixel-biome' aliases, or 'auto' stale-override cleanup), subject to NATIVE_MINIMAL_ONLY guard.",
                 inputSchema: [
                     "type": .string("object"),
                     "additionalProperties": .bool(false),

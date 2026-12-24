@@ -279,6 +279,24 @@ final class CameraBridgeTests: XCTestCase {
         controller.republishOverlayState()
         XCTAssertEqual(sink.pushedStates.count, 3)
         XCTAssertEqual(sink.pushedStates[2], sink.pushedStates[1])
+
+        // Unified minimal BiomePack slugs push validly as `biome` within <= 512 B.
+        let minimalPackState = CameraOverlayState(
+            enabled: true,
+            recording: true,
+            meeting: false,
+            skin: "native-minimal",
+            biome: "nord-clean",
+            palette: "nord-clean",
+            elapsedSec: 4,
+            reduceMotion: true
+        )
+        controller.updateOverlayState(minimalPackState)
+        XCTAssertEqual(sink.pushedStates.count, 4)
+        let decodedMinimal = try CameraOverlayState.decodeValidated(from: Data(sink.pushedStates[3].utf8))
+        XCTAssertEqual(decodedMinimal.skin, "native-minimal")
+        XCTAssertEqual(decodedMinimal.biome, "nord-clean")
+        XCTAssertEqual(decodedMinimal.palette, "nord-clean")
     }
 
     func testConstantsMatchCMIOFourCCAndBundleIDs() {

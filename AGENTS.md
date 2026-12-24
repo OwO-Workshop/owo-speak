@@ -1,6 +1,6 @@
 # Agent Guide — `OwO-Workshop/owo-speak`
 
-Local zero-network Apple Silicon voice dictation service (CoreML/ANE + pluggable Fun/Boring pill) for **The OwO Line v2 ("Playfully Powerful")**.
+Local zero-network Apple Silicon voice dictation service (CoreML/ANE + unified `display.biome` pill) for **The OwO Line v2 ("Playfully Powerful")**.
 
 ## Before Making Any Change
 
@@ -8,7 +8,7 @@ Local zero-network Apple Silicon voice dictation service (CoreML/ANE + pluggable
 2. **`owod` & Zero-Network Boundaries:**
    - Integrate with `owod` strictly over `0600` `AF_UNIX` (`owod.sock`) via `owo-ctl` and an `AbilityManifest` v2 (`service_id: "speak"`).
    - Keep voice inference and dictation 100% local and zero-network (Zone B1: zero HTTP/network clients in core audio/dictation daemons).
-   - Isolate product state under `~/.owo/products/speak/` (`0700` dirs, `0600` files) and keep product logic display-blind (`Fun`/`Boring` pill styling lives strictly in the display layer).
+   - Isolate product state under `~/.owo/products/speak/` (`0700` dirs, `0600` files) and keep product logic display-blind (pill chrome derives strictly from `display.biome` in the display layer, subject to `NATIVE_MINIMAL_ONLY`).
 3. **Verify before opening or merging any PR:** Run the repository test suite, linter, and `ADR-0002` path leak check.
 
 ## Ticket runbook
